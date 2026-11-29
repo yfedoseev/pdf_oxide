@@ -2291,7 +2291,9 @@ impl PyPdfDocument {
 
     /// Extract text with OCR, even when the page has a text layer.
     ///
-    /// OCRs the largest embedded image; a page with no image gives "".
+    /// OCRs only the largest embedded image (by its pixel size, not the area
+    /// it covers on the page); the page is not rendered and its text layer is
+    /// ignored. A page with no embedded image gives "".
     fn extract_text_ocr_only(
         &mut self,
         _py: Python<'_>,
@@ -2301,7 +2303,8 @@ impl PyPdfDocument {
         #[cfg(feature = "ocr")]
         {
             let ocr_engine = engine.extract::<PyRef<PyOcrEngine>>()?;
-            // The caller asked for OCR text, so a page with no image must not give the native text instead.
+            // The caller asked for OCR text, so a page with no image must not
+            // give the native text instead.
             let options = crate::ocr::OcrExtractOptions {
                 fallback_to_native: false,
                 ..Default::default()
