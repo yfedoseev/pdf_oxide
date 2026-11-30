@@ -2328,6 +2328,39 @@ impl PyPdfDocument {
         }
     }
 
+    /// Extract the OCR lines of a scanned page as `TextSpan` objects.
+    ///
+    /// A page with usable native text gives its native spans.
+    fn extract_spans_ocr(
+        &mut self,
+        _py: Python<'_>,
+        page: usize,
+        engine: Bound<'_, PyAny>,
+    ) -> PyResult<Vec<PyTextSpan>> {
+        #[cfg(feature = "ocr")]
+        {
+            let ocr_engine = engine.extract::<PyRef<PyOcrEngine>>()?;
+            let options = crate::ocr::OcrExtractOptions::default();
+            self.inner
+                .extract_spans_with_ocr(page, Some(&ocr_engine.inner), &options)
+                .map(|spans| spans.into_iter().map(|s| PyTextSpan { inner: s }).collect())
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        }
+        #[cfg(not(feature = "ocr"))]
+        {
+            let _ = (engine, page);
+            // Keep the same actionable message as extract_text_ocr.
+            Err(PyRuntimeError::new_err(
+                "OCR is unavailable: this pdf_oxide build was compiled \
+                 without the `ocr` feature. Fix: install the OCR-enabled \
+                 wheel with `pip install 'pdf_oxide[ocr]'`, then build an \
+                 OcrEngine with detection/recognition/dictionary model \
+                 paths and pass it as extract_spans_ocr(page, engine) — \
+                 see examples/python/09-new-features/ocr_scanned_pdf.",
+            ))
+        }
+    }
+
     /// Python wrapper: returns True if the page has a
     /// text layer; False for image-only / genuinely-empty pages.
     /// Callers route image-only pages to OCR.

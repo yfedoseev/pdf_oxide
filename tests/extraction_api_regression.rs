@@ -277,6 +277,26 @@ fn test_python_binding_exposes_extract_text_ocr_only() {
     );
 }
 
+/// The Python binding exposes `extract_spans_ocr` and calls
+/// `PdfDocument::extract_spans_with_ocr`, which uses `ocr::ocr_page_spans`.
+#[test]
+fn test_python_binding_exposes_extract_spans_ocr() {
+    let source = include_str!("../src/python.rs");
+    let start = source
+        .find("fn extract_spans_ocr(")
+        .expect("the Python binding must define extract_spans_ocr");
+    // Search only the method body, so a call elsewhere cannot hide a dropped call.
+    let end = start
+        + source[start..]
+            .find("\n    }\n")
+            .expect("extract_spans_ocr must have a closing brace");
+    let body = &source[start..end];
+    assert!(
+        body.contains(".extract_spans_with_ocr("),
+        "extract_spans_ocr must call PdfDocument::extract_spans_with_ocr",
+    );
+}
+
 /// `set_preserve_unmapped_glyphs` global atomic
 /// gating all 8 filter sites in `src/extractors/text.rs`. When the
 /// flag is true, `extract_text` / `extract_words` / `extract_spans`
