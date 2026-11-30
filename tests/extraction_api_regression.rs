@@ -258,21 +258,32 @@ fn extract_text_ocr_only_companion_present() {
     );
 }
 
+/// The source of one `PyPdfDocument` method in `src/python.rs`, from its
+/// `fn` line to its closing brace.
+fn python_method_body(name: &str) -> &'static str {
+    let source = include_str!("../src/python.rs");
+    let start = source
+        .find(&format!("fn {name}("))
+        .unwrap_or_else(|| panic!("the Python binding must define {name}"));
+    // Search only the method body, so a match elsewhere cannot hide a dropped call.
+    let end = start
+        + source[start..]
+            .find("\n    }\n")
+            .unwrap_or_else(|| panic!("{name} must have a closing brace"));
+    &source[start..end]
+}
+
 /// The Python binding exposes `extract_text_ocr_only`, calls the
 /// OCR-always Rust method, and turns off its fallback to the native text.
 #[test]
 fn test_python_binding_exposes_extract_text_ocr_only() {
-    let source = include_str!("../src/python.rs");
+    let body = python_method_body("extract_text_ocr_only");
     assert!(
-        source.contains("fn extract_text_ocr_only("),
-        "the Python binding must define extract_text_ocr_only",
-    );
-    assert!(
-        source.contains(".extract_text_ocr_only("),
+        body.contains(".extract_text_ocr_only("),
         "the binding must call PdfDocument::extract_text_ocr_only",
     );
     assert!(
-        source.contains("fallback_to_native: false"),
+        body.contains("fallback_to_native: false"),
         "the binding must not return the native text for a page with no image",
     );
 }
@@ -281,16 +292,7 @@ fn test_python_binding_exposes_extract_text_ocr_only() {
 /// `PdfDocument::extract_spans_with_ocr`, which uses `ocr::ocr_page_spans`.
 #[test]
 fn test_python_binding_exposes_extract_spans_ocr() {
-    let source = include_str!("../src/python.rs");
-    let start = source
-        .find("fn extract_spans_ocr(")
-        .expect("the Python binding must define extract_spans_ocr");
-    // Search only the method body, so a call elsewhere cannot hide a dropped call.
-    let end = start
-        + source[start..]
-            .find("\n    }\n")
-            .expect("extract_spans_ocr must have a closing brace");
-    let body = &source[start..end];
+    let body = python_method_body("extract_spans_ocr");
     assert!(
         body.contains(".extract_spans_with_ocr("),
         "extract_spans_ocr must call PdfDocument::extract_spans_with_ocr",

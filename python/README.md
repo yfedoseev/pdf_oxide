@@ -293,8 +293,9 @@ text = doc.extract_text_auto(0)         # recommended
 ```
 
 For manual `OcrEngine(det, rec, dict)` usage,
-`doc.extract_text_ocr(page, engine)`, OCR lines with a bbox from
-`doc.extract_spans_ocr(page, engine)`, page-type classification, model
+`doc.extract_text_ocr(page, engine)`, OCR of a page with a text layer
+from `doc.extract_text_ocr_only(page, engine)`, OCR lines with a bbox
+from `doc.extract_spans_ocr(page, engine)`, page-type classification, model
 selection, and ONNX Runtime install recipes:
 **[OCR Guide](https://github.com/yfedoseev/pdf_oxide/blob/main/docs/OCR_GUIDE.md)**.
 
