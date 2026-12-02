@@ -7,6 +7,7 @@ All notable changes to PDFOxide are documented here.
 ### Added
 
 - **Python: `PdfDocument.extract_text_ocr_only(page, engine)`** — runs OCR on the largest embedded image of the page, even when the page has a text layer. It calls the Rust `PdfDocument::extract_text_ocr_only`. `extract_text_ocr` returns the native text of such a page. Thus Python had no way to replace a poor invisible OCR layer from a scanner pipeline. A page with no embedded image gives an empty string, not the native text (#3335).
+- **Python: `PdfDocument.extract_spans_ocr(page, engine)`** — gives the OCR lines of a scanned page as the same `TextSpan` objects as `extract_spans()`, each with its bbox. It calls the Rust `PdfDocument::extract_spans_with_ocr`, which uses `ocr::ocr_page_spans`. Before this, Python had only `extract_text_ocr`, which joins all OCR lines into one string. A page with usable native text gives its native spans (#3164).
 
 ### Fixed
 

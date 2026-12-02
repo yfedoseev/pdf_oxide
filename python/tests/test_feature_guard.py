@@ -158,6 +158,22 @@ def test_extract_text_ocr_only_requires_an_ocr_engine():
         )
 
 
+def test_extract_spans_ocr_requires_an_ocr_engine():
+    """``extract_spans_ocr(page, engine)`` has no default engine, and it
+    accepts only an ``OcrEngine``. A build without the ``ocr`` feature
+    raises the same actionable error as ``extract_text_ocr`` instead."""
+    doc = _make_doc()
+    with pytest.raises(TypeError):
+        doc.extract_spans_ocr(0)
+    with pytest.raises((TypeError, RuntimeError)) as info:
+        doc.extract_spans_ocr(0, object())
+    if info.type is RuntimeError:
+        low = str(info.value).lower()
+        assert "pip install" in low and "[ocr]" in low, (
+            f"extract_spans_ocr error must say how to fix it: {info.value!r}"
+        )
+
+
 # ── HTML + CSS creation (always available) ────────────────────────────────────
 
 
