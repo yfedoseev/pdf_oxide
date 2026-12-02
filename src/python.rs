@@ -2330,7 +2330,19 @@ impl PyPdfDocument {
 
     /// Extract the OCR lines of a scanned page as `TextSpan` objects.
     ///
-    /// A page with usable native text gives its native spans.
+    /// Args:
+    ///     page: Zero-based page index.
+    ///     engine: The `OcrEngine` to use.
+    ///
+    /// Returns:
+    ///     list[TextSpan]: The same `TextSpan` objects as `extract_spans`.
+    ///         OCR lines have `font_name` "OCR". A page with usable native
+    ///         text gives its native spans. If OCR fails or finds no text,
+    ///         the native spans come back, and the list can be empty.
+    ///
+    /// Raises:
+    ///     RuntimeError: The page cannot be read, or this build has no
+    ///         `ocr` feature.
     fn extract_spans_ocr(
         &mut self,
         _py: Python<'_>,
