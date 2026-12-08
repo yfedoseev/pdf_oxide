@@ -2226,6 +2226,18 @@ struct MarkedContentContext {
     own_mcid: Option<u32>,
 }
 
+/// What a self-contained Form XObject drew, kept for its next `Do` at the
+/// same CTM (`PdfDocument::xobject_spans_cache`).
+#[derive(Debug, Clone)]
+pub(crate) struct CachedFormSpans {
+    /// The spans, exactly as the form's walk produced them.
+    pub(crate) spans: Vec<TextSpan>,
+    /// The fonts those spans name that only the form's own resources define,
+    /// by resource name: a replay notes them as the walk did
+    /// (`TextExtractor::form_span_fonts`).
+    pub(crate) fonts: Vec<(String, Arc<FontInfo>)>,
+}
+
 /// Text extractor that processes content streams.
 ///
 /// This structure maintains the graphics state stack and font information
@@ -2350,6 +2362,14 @@ pub struct TextExtractor<'doc> {
     /// Used as a tie-breaker when sorting spans by Y-coordinate. Ensures
     /// that spans with identical Y-coordinates maintain extraction order.
     span_sequence_counter: usize,
+    /// The fonts that Form XObjects' own `/Resources` define under names the
+    /// page's fonts lack, by resource name, for the spans the forms drew. A
+    /// resource name is local to its content stream (ISO 32000-1:2008 §7.8.3),
+    /// so after the form ends the page's fonts cannot resolve it, and the
+    /// final span pass reads the font here to report its `/BaseFont`, as
+    /// `extract_chars` does. `None` marks a name that two forms of the page
+    /// give to different fonts: those spans keep the resource name.
+    form_span_fonts: HashMap<String, Option<Arc<FontInfo>>>,
     /// History of TJ array offsets for statistical analysis
     ///
     /// Tracks TJ offset values to detect justified vs. normal text through
@@ -2465,6 +2485,7 @@ impl<'doc> TextExtractor<'doc> {
             extract_spans: true,      // Default to span mode (PDF spec compliant)
             tj_span_buffer: None,     // No buffer initially
             span_sequence_counter: 0, // Initialize sequence counter
+            form_span_fonts: HashMap::new(),
             marked_content_stack: Vec::new(), // Track marked content contexts
             saw_reversed_chars: false,
             inside_artifact: false, // Track artifact state
@@ -2597,6 +2618,7 @@ impl<'doc> TextExtractor<'doc> {
         self.extract_spans = true;
         self.spans.clear();
         self.span_sequence_counter = 0;
+        self.form_span_fonts.clear();
     }
 
     /// Public wrapper for execute_operator (normally private).
@@ -3446,6 +3468,7 @@ impl<'doc> TextExtractor<'doc> {
         // Enable span extraction mode
         self.extract_spans = true;
         self.spans.clear();
+        self.form_span_fonts.clear();
         self.span_sequence_counter = 0; // Reset sequence counter for this page
                                         // Decide per page whether a whole-body `/PlacedPDF` region must be kept
                                         // rather than suppressed (see `placed_pdf_text_dominates`).
@@ -3509,6 +3532,11 @@ impl<'doc> TextExtractor<'doc> {
             .map(|s| {
                 self.fonts
                     .get(&s.font_name)
+                    .or_else(|| {
+                        self.form_span_fonts
+                            .get(&s.font_name)
+                            .and_then(Option::as_ref)
+                    })
                     .map(|f| f.base_font.clone())
                     .filter(|b| !b.is_empty())
             })
@@ -3531,6 +3559,49 @@ impl<'doc> TextExtractor<'doc> {
         }
 
         Ok(std::mem::take(&mut self.spans))
+    }
+
+    /// The font of each span from `spans_before` on whose resource name the
+    /// caller's fonts lack: a font that only the form's own resources define
+    /// (or, for a span a nested form drew, that form's, noted when it ended).
+    fn form_only_span_fonts(
+        &self,
+        spans_before: usize,
+        caller_fonts: &HashMap<String, Arc<FontInfo>>,
+    ) -> Vec<(String, Arc<FontInfo>)> {
+        let mut found: Vec<(String, Arc<FontInfo>)> = Vec::new();
+        for span in self.spans.get(spans_before..).unwrap_or(&[]) {
+            let name = span.font_name.as_str();
+            if caller_fonts.contains_key(name) || found.iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            let font = self
+                .fonts
+                .get(name)
+                .or_else(|| self.form_span_fonts.get(name).and_then(Option::as_ref));
+            if let Some(font) = font {
+                found.push((name.to_string(), Arc::clone(font)));
+            }
+        }
+        found
+    }
+
+    /// Record that a form's span names `font` by `name`. A name another form
+    /// already gave a font of a different `/BaseFont` is marked ambiguous and
+    /// resolves to nothing, so those spans keep the resource name rather than
+    /// take either form's font.
+    fn note_form_span_font(&mut self, name: &str, font: &Arc<FontInfo>) {
+        match self.form_span_fonts.get_mut(name) {
+            None => {
+                self.form_span_fonts
+                    .insert(name.to_string(), Some(Arc::clone(font)));
+            },
+            Some(slot) => {
+                if slot.as_ref().is_some_and(|f| f.base_font != font.base_font) {
+                    *slot = None;
+                }
+            },
+        }
     }
 
     /// Feed a content stream's operators to `execute_operator`.
@@ -6801,8 +6872,11 @@ impl<'doc> TextExtractor<'doc> {
                     .cloned()
             };
             if let Some(cached_spans) = cached_spans {
-                if let Some(spans) = cached_spans {
-                    self.spans.extend(spans.iter().cloned());
+                if let Some(cached) = cached_spans {
+                    self.spans.extend(cached.spans.iter().cloned());
+                    for (name, font) in &cached.fonts {
+                        self.note_form_span_font(name, font);
+                    }
                 }
                 return Ok(());
             }
@@ -7176,9 +7250,24 @@ impl<'doc> TextExtractor<'doc> {
                 // We still require `has_own_resources` so that font lookups are
                 // self-contained; XObjects that inherit page-level fonts would
                 // produce spans whose glyph mappings depend on caller context.
+                // The fonts the form's spans name that only its own resources
+                // define: read here, while the form's fonts are still loaded.
+                let form_fonts = match &saved_fonts {
+                    Some(caller_fonts) if self.extract_spans => {
+                        self.form_only_span_fonts(spans_before, caller_fonts)
+                    },
+                    _ => Vec::new(),
+                };
+                for (name, font) in &form_fonts {
+                    self.note_form_span_font(name, font);
+                }
+
                 if has_own_resources && self.extract_spans && !has_filters {
                     let new_spans = if self.spans.len() > spans_before {
-                        Some(self.spans[spans_before..].to_vec())
+                        Some(CachedFormSpans {
+                            spans: self.spans[spans_before..].to_vec(),
+                            fonts: form_fonts,
+                        })
                     } else {
                         None
                     };
@@ -9487,6 +9576,62 @@ mod tests {
     fn test_text_extractor_new() {
         let extractor = TextExtractor::new();
         assert_eq!(extractor.char_count(), 0);
+    }
+
+    fn font_named(base_font: &str) -> Arc<FontInfo> {
+        let mut font = create_test_font();
+        font.base_font = base_font.to_string();
+        Arc::new(font)
+    }
+
+    /// Two forms of a page that name the same font by one resource name
+    /// resolve it; two that give the name different fonts leave it unresolved,
+    /// for good, rather than report either form's font for both.
+    #[test]
+    fn test_form_span_font_name_resolves_only_while_every_form_agrees() {
+        let mut extractor = TextExtractor::new();
+        extractor.note_form_span_font("F7", &font_named("Courier"));
+        extractor.note_form_span_font("F7", &font_named("Courier"));
+        let resolved = extractor.form_span_fonts["F7"]
+            .as_ref()
+            .map(|f| f.base_font.as_str());
+        assert_eq!(resolved, Some("Courier"));
+
+        extractor.note_form_span_font("F7", &font_named("Times-Roman"));
+        assert!(extractor.form_span_fonts["F7"].is_none(), "F7 names two fonts");
+        extractor.note_form_span_font("F7", &font_named("Courier"));
+        assert!(extractor.form_span_fonts["F7"].is_none(), "an ambiguous name stays so");
+    }
+
+    /// Only the spans a form drew are read, and of those only the ones whose
+    /// resource name the caller's fonts lack: a name the caller defines is
+    /// already resolved by the caller's fonts.
+    #[test]
+    fn test_form_only_span_fonts_skip_names_the_caller_defines() {
+        let mut extractor = TextExtractor::new();
+        let caller: HashMap<String, Arc<FontInfo>> = [("F1".to_string(), font_named("Helvetica"))]
+            .into_iter()
+            .collect();
+        extractor.fonts = caller.clone();
+        extractor
+            .fonts
+            .insert("F7".to_string(), font_named("Courier"));
+        let span = |name: &str| TextSpan {
+            font_name: name.to_string(),
+            ..TextSpan::default()
+        };
+        // The first span was drawn before the form, under a name only it uses.
+        extractor.spans = vec![span("F8"), span("F1"), span("F7"), span("F7")];
+        extractor
+            .fonts
+            .insert("F8".to_string(), font_named("Symbol"));
+
+        let found = extractor.form_only_span_fonts(1, &caller);
+        let found: Vec<(&str, &str)> = found
+            .iter()
+            .map(|(name, font)| (name.as_str(), font.base_font.as_str()))
+            .collect();
+        assert_eq!(found, [("F7", "Courier")]);
     }
 
     #[test]
