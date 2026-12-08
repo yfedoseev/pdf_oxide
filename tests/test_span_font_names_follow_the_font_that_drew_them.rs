@@ -539,46 +539,47 @@ fn test_spans_carry_the_mapping_provenance_of_the_font_that_drew_them() {
     assert_eq!(provenance_of("Pagerun"), vec![Some(MappingProvenance::ToUnicode)]);
     let form = provenance_of("Formrun");
     assert_eq!(form.len(), 1, "one span holds the form's run");
-    assert!(
-        form[0].is_some_and(|p| p != MappingProvenance::ToUnicode),
-        "the form's run maps through its own font, not the page's: {form:?}"
-    );
+    // A simple font with no /ToUnicode maps through its encoding's glyph
+    // names, not through the page font's CMap.
+    assert_eq!(form[0], Some(MappingProvenance::EncodingName), "{form:?}");
 }
 
 /// A form that leaves its text object open still owns its last run: drawn
-/// twice, once walked and once replayed from the form cache, it shows the
-/// run twice, each named by the form's own font.
+/// on two pages at one position, walked on the first and replayed from the
+/// form cache on the second, it shows the run on both, named by the form's
+/// own font.
 #[test]
 fn test_a_run_a_form_leaves_open_is_the_forms_on_every_draw() {
+    let draw = "BT /F7 12 Tf 72 700 Td (Pagerun) Tj ET q 1 0 0 1 72 600 cm /Fm Do Q";
     let doc = PdfDocument::from_bytes(pdf_from_objects(&[
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 9 0 R] /Count 2 >>".into(),
         page(4, "/Font << /F7 6 0 R >> /XObject << /Fm 5 0 R >>"),
-        content_stream(
-            "",
-            "BT /F7 12 Tf 72 700 Td (Pagerun) Tj ET \
-             q 1 0 0 1 72 600 cm /Fm Do Q q 1 0 0 1 72 500 cm /Fm Do Q",
-        ),
+        content_stream("", draw),
         form("/Resources << /Font << /F7 7 0 R >> >> ", "BT /F7 12 Tf 0 10 Td (Openrun) Tj"),
         type1("Helvetica"),
         type1("Courier"),
+        content_stream("", draw),
+        page(8, "/Font << /F7 6 0 R >> /XObject << /Fm 5 0 R >>"),
     ]))
     .unwrap();
-    let spans = doc.extract_spans(0).unwrap();
-    let open: Vec<_> = spans
-        .iter()
-        .filter(|s| s.text.contains("Openrun"))
-        .collect();
-    assert_eq!(
-        open.len(),
-        2,
-        "the open run on both draws: {:?}",
-        spans
+    for page_index in 0..2 {
+        let spans = doc.extract_spans(page_index).unwrap();
+        let open: Vec<_> = spans
             .iter()
-            .map(|s| (&s.text, &s.font_name))
-            .collect::<Vec<_>>()
-    );
-    assert!(open.iter().all(|s| s.font_name == "Courier"), "{open:?}");
+            .filter(|s| s.text.contains("Openrun"))
+            .collect();
+        assert_eq!(
+            open.len(),
+            1,
+            "page {page_index}: {:?}",
+            spans
+                .iter()
+                .map(|s| (&s.text, &s.font_name))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(open[0].font_name, "Courier", "page {page_index}");
+    }
 }
 
 /// A run a form leaves open is clipped to the form's bounding box like any
