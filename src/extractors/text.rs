@@ -2428,6 +2428,10 @@ pub struct TextExtractor<'doc> {
     /// graphics state (ISO 32000-1 §8.4.1, §9.3), so `Q` puts back the font
     /// object saved, not whatever its name means in the stream it ends in.
     font_stack: Vec<Option<Arc<FontInfo>>>,
+    /// The depth of `state_stack` a `Q` may not pop below: 1 on the page,
+    /// and inside a form XObject the depth of the form's own implicit `q`,
+    /// so a stray `Q` in a form cannot restore the caller's saved state.
+    state_floor: usize,
     /// Stack of MCID content-stream scopes (ISO 32000-1:2008 §14.7.4.3).
     ///
     /// Bottom of the stack is the page's own content-stream scope
@@ -2528,6 +2532,7 @@ impl<'doc> TextExtractor<'doc> {
             word_boundary_mode,             // Word boundary detection mode
             cached_current_font: None,      // Set on first Tf
             font_stack: Vec::new(),
+            state_floor: 1,
             // Default to Page(0); `set_page_index` overrides before
             // extraction. Form XObject `Do` invocations push their
             // own scope on top.
@@ -2703,10 +2708,9 @@ impl<'doc> TextExtractor<'doc> {
 
         // Get font from current text state to access space glyph width
         // ISO 32000-1:2008 Section 9.6.3: Font metrics (glyph widths)
-        let space_width_units = state
-            .font_name
-            .as_ref()
-            .and_then(|name| self.fonts.get(name))
+        let space_width_units = self
+            .cached_current_font
+            .as_deref()
             .map(|font| font.get_space_glyph_width())
             .unwrap_or(250.0); // Fallback: Times-Roman typical space width
 
@@ -3567,9 +3571,9 @@ impl<'doc> TextExtractor<'doc> {
     }
 
     /// `Q`: restore the graphics state and the font object saved with it. A
-    /// `Q` with no open `q` changes nothing, as for the state stack.
+    /// `Q` with no open `q` of its own content stream changes nothing.
     fn restore_graphics_state(&mut self) {
-        if self.state_stack.depth() > 1 {
+        if self.state_stack.depth() > self.state_floor.max(1) {
             self.state_stack.restore();
             if let Some(font) = self.font_stack.pop() {
                 self.cached_current_font = font;
@@ -5775,9 +5779,7 @@ impl<'doc> TextExtractor<'doc> {
                                                 .sqrt();
 
                                         // Get font for determining weight
-                                        let font = font_name
-                                            .as_ref()
-                                            .and_then(|name| self.fonts.get(name));
+                                        let font = self.cached_current_font.as_deref();
                                         let font_weight = if let Some(font) = font {
                                             if font.is_bold() {
                                                 FontWeight::Bold
@@ -5793,11 +5795,8 @@ impl<'doc> TextExtractor<'doc> {
                                         let text_pos = text_matrix.transform_point(0.0, 0.0);
                                         let pos = ctm.transform_point(text_pos.x, text_pos.y);
                                         let (r, g, b) = fill_color_rgb;
-                                        let is_italic_space = font_name
-                                            .as_ref()
-                                            .and_then(|name| self.fonts.get(name))
-                                            .map(|font| font.is_italic())
-                                            .unwrap_or(false);
+                                        let is_italic_space =
+                                            font.is_some_and(|font| font.is_italic());
                                         let font_name_str = font_name.unwrap_or_default();
                                         // Compose CTM and text_matrix for full transformation
                                         let final_matrix = ctm.multiply(&text_matrix);
@@ -7165,8 +7164,13 @@ impl<'doc> TextExtractor<'doc> {
                 // populating. Only one of the two grows per run.
                 let chars_before = self.chars.len();
 
-                // Save graphics state (implicit q per ISO 32000-1 §8.10.1)
+                // Save graphics state (implicit q per ISO 32000-1 §8.10.1).
+                // The form's own `Q`s may not pop below it, and its end
+                // restores the state of the `Do` however many `q`s the form
+                // left open.
+                let depth_at_do = self.state_stack.depth();
                 self.save_graphics_state();
+                let caller_floor = std::mem::replace(&mut self.state_floor, depth_at_do + 1);
 
                 // Concatenate Form XObject /Matrix with CTM
                 let state = self.state_stack.current_mut();
@@ -7336,7 +7340,10 @@ impl<'doc> TextExtractor<'doc> {
 
                 // Restore graphics state (implicit Q per ISO 32000-1 §8.10.1),
                 // with the font object in effect at the form's `Do`.
-                self.restore_graphics_state();
+                self.state_floor = caller_floor;
+                while self.state_stack.depth() > depth_at_do {
+                    self.restore_graphics_state();
+                }
 
                 // Restore fonts, resources, and XObject cache only if saved
                 if let Some(fonts) = saved_fonts {
@@ -7562,8 +7569,8 @@ impl<'doc> TextExtractor<'doc> {
                 TextElement::String(s) => {
                     // Collect character-level data before processing buffer
                     // Extract individual characters with their properties
-                    if let Some(ref name) = font_name {
-                        if let Some(font) = self.fonts.get(name) {
+                    if font_name.is_some() {
+                        if let Some(font) = self.cached_current_font.clone() {
                             // Process each byte in the string
                             for &byte in s.iter() {
                                 // Normalize character code through encoding.
@@ -7882,8 +7889,8 @@ impl<'doc> TextExtractor<'doc> {
 
         // Step 3: Convert characters to Unicode string
         // Use same decoding as existing code
-        let mut unicode_text = if let Some(font_name) = state.font_name.as_ref() {
-            if let Some(font) = self.fonts.get(font_name) {
+        let mut unicode_text = if state.font_name.is_some() {
+            if let Some(font) = self.cached_current_font.as_deref() {
                 let mut text = String::new();
                 for char_info in cluster {
                     if let Some(decoded) = font.char_to_unicode(char_info.code) {
@@ -8719,12 +8726,10 @@ impl<'doc> TextExtractor<'doc> {
             .font_name
             .clone()
             .unwrap_or_else(|| "Unknown".to_string());
-        let is_italic_space = state
-            .font_name
-            .as_ref()
-            .and_then(|name| self.fonts.get(name))
-            .map(|font| font.is_italic())
-            .unwrap_or(false);
+        let is_italic_space = self
+            .cached_current_font
+            .as_deref()
+            .is_some_and(|font| font.is_italic());
         // Bbox geometry follows the writing axis: a horizontal gap is
         // wide and font-tall; a vertical gap is glyph-em-wide and tall
         // along the writing direction. Downstream layout heuristics
@@ -9839,6 +9844,52 @@ mod tests {
         let names: Vec<&str> = spans.iter().map(|s| s.font_name.as_str()).collect();
         assert_eq!(names, ["Helvetica"]);
         assert!(extractor.font_stack.is_empty());
+    }
+
+    /// A `Q` inside a form cannot pop below the form's own save: the floor
+    /// holds the caller's saved states out of its reach.
+    #[test]
+    fn test_a_q_cannot_pop_below_the_floor() {
+        let mut extractor = TextExtractor::new();
+        extractor.save_graphics_state();
+        extractor.save_graphics_state();
+        extractor.state_floor = extractor.state_stack.depth();
+        extractor.restore_graphics_state();
+        assert_eq!(extractor.state_stack.depth(), 3);
+        assert_eq!(extractor.font_stack.len(), 2);
+        extractor.state_floor = 1;
+        extractor.restore_graphics_state();
+        assert_eq!(extractor.state_stack.depth(), 2);
+        assert_eq!(extractor.font_stack.len(), 1);
+    }
+
+    /// In the TJ word-boundary path (a `TJ` after the first in a text
+    /// object) a run's weight and italic come from the font object that draws
+    /// it: an inherited plain font is not bold
+    /// because the current stream gives its name to a bold font.
+    #[test]
+    fn test_a_tj_cluster_takes_its_weight_from_the_font_that_draws_it() {
+        let mut extractor = TextExtractor::with_config(TextExtractionConfig {
+            word_boundary_mode: WordBoundaryMode::Primary,
+            ..TextExtractionConfig::default()
+        });
+        extractor.add_font_shared("F7".to_string(), font_named("Helvetica-Bold"));
+        extractor.cached_current_font = Some(font_named("Helvetica"));
+        extractor.state_stack.current_mut().font_name = Some("F7".to_string());
+        extractor.state_stack.current_mut().font_size = 12.0;
+        let spans = extractor
+            .extract_text_spans(b"BT 72 700 Td [(Plain) -200 (run)] TJ [(More) -200 (words)] TJ ET")
+            .unwrap();
+        assert!(!spans.is_empty());
+        assert!(
+            spans.iter().all(|s| !s.font_weight.is_bold()),
+            "inherited plain font reported bold: {:?}",
+            spans
+                .iter()
+                .map(|s| (&s.text, s.font_weight))
+                .collect::<Vec<_>>()
+        );
+        assert!(spans.iter().all(|s| s.font_name == "Helvetica"));
     }
 
     /// A form replayed from the cache on a page whose first span shares the

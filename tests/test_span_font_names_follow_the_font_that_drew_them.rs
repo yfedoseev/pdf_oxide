@@ -421,3 +421,84 @@ fn test_an_inherited_font_gives_the_run_its_weight_not_a_forms_font_of_that_name
         "inherited plain font reported bold: {weights:?}"
     );
 }
+
+/// A form whose own `/F7` is Courier leaves a `q` open. Its end restores
+/// the state of the `Do`, so the page's later text is drawn with the
+/// page's `/F7`, Times-Roman.
+#[test]
+fn test_a_form_leaving_a_q_open_does_not_leak_its_font_to_the_page() {
+    let doc = PdfDocument::from_bytes(pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        page(4, "/Font << /F7 6 0 R >> /XObject << /Fm 5 0 R >>"),
+        content_stream("", "BT /F7 12 Tf ET /Fm Do BT 72 700 Td (Afterrun) Tj ET"),
+        form(
+            "/Resources << /Font << /F7 7 0 R >> >> ",
+            "BT /F7 12 Tf 0 10 Td (Formrun) Tj ET q",
+        ),
+        type1("Times-Roman"),
+        type1("Courier"),
+    ]))
+    .unwrap();
+    assert_runs_named(&doc, 0, &[("Formrun", "Courier"), ("Afterrun", "Times-Roman")]);
+}
+
+/// A form with two stray `Q`s cannot restore the page's own `q`: after the
+/// form the font in effect is the one at its `Do`, Helvetica.
+#[test]
+fn test_stray_q_in_a_form_does_not_restore_the_pages_saved_state() {
+    let doc = PdfDocument::from_bytes(pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        page(4, "/Font << /F7 6 0 R /F8 7 0 R >> /XObject << /Fm 5 0 R >>"),
+        content_stream(
+            "",
+            "BT /F7 12 Tf ET q BT /F8 12 Tf ET /Fm Do BT 72 700 Td (Afterrun) Tj ET Q",
+        ),
+        form(
+            "/Resources << /Font << /F9 8 0 R >> >> ",
+            "Q Q BT /F9 12 Tf 0 10 Td (Formrun) Tj ET",
+        ),
+        type1("Times-Roman"),
+        type1("Helvetica"),
+        type1("Courier"),
+    ]))
+    .unwrap();
+    assert_runs_named(&doc, 0, &[("Formrun", "Courier"), ("Afterrun", "Helvetica")]);
+}
+
+/// A page's spans come out in the same order, with the same sequence
+/// numbers, whether or not an earlier page that drew the same form was
+/// extracted first (the second page then replays the form from the cache).
+#[test]
+fn test_a_pages_span_order_does_not_depend_on_earlier_pages_being_read() {
+    let pdf = pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        page(5, "/Font << /F7 7 0 R >> /XObject << /Fm 6 0 R >>"),
+        page(5, "/Font << /F7 7 0 R >> /XObject << /Fm 6 0 R >>"),
+        content_stream(
+            "",
+            "BT /F7 12 Tf 72 700 Td (Firstrun) Tj ET q 1 0 0 1 72 600 cm /Fm Do Q \
+             BT /F7 12 Tf 300 610 Td (Lastrun) Tj ET",
+        ),
+        form(
+            "/Resources << /Font << /F7 8 0 R >> >> ",
+            "BT /F7 12 Tf 0 10 Td (Cachedrun) Tj ET",
+        ),
+        type1("Helvetica"),
+        type1("Courier"),
+    ]);
+    let order = |doc: &PdfDocument| -> Vec<(String, usize)> {
+        doc.extract_spans(1)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.text, s.sequence))
+            .collect()
+    };
+    let fresh = PdfDocument::from_bytes(pdf.clone()).unwrap();
+    let alone = order(&fresh);
+    let after_first = PdfDocument::from_bytes(pdf).unwrap();
+    after_first.extract_spans(0).unwrap();
+    assert_eq!(order(&after_first), alone);
+}
