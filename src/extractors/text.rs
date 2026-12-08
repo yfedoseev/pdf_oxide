@@ -2423,6 +2423,11 @@ pub struct TextExtractor<'doc> {
     /// Cached current font (updated on Tf). Avoids per-Tj HashMap lookup
     /// in advance_position_for_string.
     cached_current_font: Option<Arc<FontInfo>>,
+    /// The font object in effect at each `q` (and each form's implicit `q`)
+    /// still open, in step with `state_stack`: the text font belongs to the
+    /// graphics state (ISO 32000-1 §8.4.1, §9.3), so `Q` puts back the font
+    /// object saved, not whatever its name means in the stream it ends in.
+    font_stack: Vec<Option<Arc<FontInfo>>>,
     /// Stack of MCID content-stream scopes (ISO 32000-1:2008 §14.7.4.3).
     ///
     /// Bottom of the stack is the page's own content-stream scope
@@ -2522,6 +2527,7 @@ impl<'doc> TextExtractor<'doc> {
             current_x_position: 0.0,        // Start at origin
             word_boundary_mode,             // Word boundary detection mode
             cached_current_font: None,      // Set on first Tf
+            font_stack: Vec::new(),
             // Default to Page(0); `set_page_index` overrides before
             // extraction. Form XObject `Do` invocations push their
             // own scope on top.
@@ -3554,10 +3560,27 @@ impl<'doc> TextExtractor<'doc> {
         Ok(std::mem::take(&mut self.spans))
     }
 
+    /// `q`: save the graphics state and the font object in effect.
+    fn save_graphics_state(&mut self) {
+        self.state_stack.save();
+        self.font_stack.push(self.cached_current_font.clone());
+    }
+
+    /// `Q`: restore the graphics state and the font object saved with it. A
+    /// `Q` with no open `q` changes nothing, as for the state stack.
+    fn restore_graphics_state(&mut self) {
+        if self.state_stack.depth() > 1 {
+            self.state_stack.restore();
+            if let Some(font) = self.font_stack.pop() {
+                self.cached_current_font = font;
+            }
+        }
+        debug_assert_eq!(self.font_stack.len() + 1, self.state_stack.depth());
+    }
+
     /// Record that the span of `sequence`, under resource name `name`, was
     /// drawn with `font`. A second record of the same span and name with
-    /// another font (a form replayed from the cache whose spans' sequence
-    /// numbers meet this page's own) marks it ambiguous.
+    /// another font marks it ambiguous.
     fn note_drawn_font(&mut self, sequence: usize, name: &str, font: DrawnFont) {
         let records = self.drawn_fonts.entry(sequence).or_default();
         match records.iter_mut().find(|(n, _)| n == name) {
@@ -5923,19 +5946,11 @@ impl<'doc> TextExtractor<'doc> {
                 // the active CTM. Flush so each q/Q block emits its
                 // own clean cluster.
                 self.flush_tj_span_buffer()?;
-                self.state_stack.save();
+                self.save_graphics_state();
             },
             Operator::RestoreState => {
                 self.flush_tj_span_buffer()?;
-                self.state_stack.restore();
-                // Sync cached font with restored state
-                self.cached_current_font = self
-                    .state_stack
-                    .current()
-                    .font_name
-                    .as_ref()
-                    .and_then(|name| self.fonts.get(name))
-                    .cloned();
+                self.restore_graphics_state();
                 // Re-evaluate ink exclusion for the restored color space
                 if !self.excluded_inks.is_empty() {
                     let cs = self.state_stack.current().fill_color_space.clone();
@@ -6916,12 +6931,19 @@ impl<'doc> TextExtractor<'doc> {
             };
             if let Some(cached_spans) = cached_spans {
                 if let Some(cached) = cached_spans {
+                    // Number the replayed spans as a walk of the form here
+                    // would: the numbers they were cached with belong to the
+                    // page that walked it and may be this page's own.
+                    self.spans.reserve(cached.spans.len());
                     for (span, font) in cached.spans.iter().zip(&cached.fonts) {
+                        let mut span = span.clone();
+                        span.sequence = self.span_sequence_counter;
+                        self.span_sequence_counter += 1;
                         if let Some(font) = font {
                             self.note_drawn_font(span.sequence, &span.font_name, font.clone());
                         }
+                        self.spans.push(span);
                     }
-                    self.spans.extend(cached.spans.iter().cloned());
                 }
                 return Ok(());
             }
@@ -7144,7 +7166,7 @@ impl<'doc> TextExtractor<'doc> {
                 let chars_before = self.chars.len();
 
                 // Save graphics state (implicit q per ISO 32000-1 §8.10.1)
-                self.state_stack.save();
+                self.save_graphics_state();
 
                 // Concatenate Form XObject /Matrix with CTM
                 let state = self.state_stack.current_mut();
@@ -7312,24 +7334,14 @@ impl<'doc> TextExtractor<'doc> {
                         .insert(spans_cache_key, new_spans);
                 }
 
-                // Restore graphics state (implicit Q per ISO 32000-1 §8.10.1)
-                self.state_stack.restore();
+                // Restore graphics state (implicit Q per ISO 32000-1 §8.10.1),
+                // with the font object in effect at the form's `Do`.
+                self.restore_graphics_state();
 
                 // Restore fonts, resources, and XObject cache only if saved
                 if let Some(fonts) = saved_fonts {
                     self.fonts = fonts;
                 }
-                // Sync cached font with restored state, looked up in the
-                // caller's fonts now that they are back: in the form's, a name
-                // the form gives a font of its own would select the form's
-                // font for the caller's text.
-                self.cached_current_font = self
-                    .state_stack
-                    .current()
-                    .font_name
-                    .as_ref()
-                    .and_then(|name| self.fonts.get(name))
-                    .cloned();
                 if let Some(res) = saved_resources {
                     self.resources = Some(res);
                 }
@@ -7952,28 +7964,18 @@ impl<'doc> TextExtractor<'doc> {
             }
         }
 
-        // Step 4: Determine font weight
-        let font_weight = if let Some(font_name) = state.font_name.as_ref() {
-            if let Some(font) = self.fonts.get(font_name) {
-                if font.is_bold() {
-                    FontWeight::Bold
-                } else {
-                    FontWeight::Normal
-                }
-            } else {
-                FontWeight::Normal
-            }
-        } else {
-            FontWeight::Normal
+        // Step 4: Determine font weight, from the font object that draws
+        // (the one the span is named by), not the name looked up again.
+        let font_weight = match self.cached_current_font.as_deref() {
+            Some(font) if font.is_bold() => FontWeight::Bold,
+            _ => FontWeight::Normal,
         };
 
-        // Determine if italic
-        let is_italic = state
-            .font_name
-            .as_ref()
-            .and_then(|name| self.fonts.get(name))
-            .map(|font| font.is_italic())
-            .unwrap_or(false);
+        // Determine if italic, from the same font object
+        let is_italic = self
+            .cached_current_font
+            .as_deref()
+            .is_some_and(|font| font.is_italic());
 
         // Step 5: Create TextSpan with primary_detected flag
         let span = TextSpan {
@@ -9760,8 +9762,7 @@ mod tests {
         assert_eq!(extractor.spans[0].font_name, "F7");
     }
 
-    /// Two records of one span that disagree (replayed form spans whose
-    /// sequence numbers meet the page's own) keep the resource name rather
+    /// Two records of one span that disagree keep the resource name rather
     /// than report either font; records that agree name the span.
     #[test]
     fn test_disagreeing_records_of_one_span_keep_its_name() {
@@ -9809,6 +9810,74 @@ mod tests {
         };
         assert_eq!(lookups(64), 64);
         assert_eq!(lookups(512), 512);
+    }
+
+    /// `Q` puts back the font object saved by its `q`, even when the name
+    /// in effect now names another font (as inside a form whose own
+    /// resources reuse the name).
+    #[test]
+    fn test_q_puts_back_the_font_object_saved_not_the_name_looked_up_again() {
+        let mut extractor = TextExtractor::new();
+        extractor.add_font_shared("F7".to_string(), font_named("Helvetica"));
+        extractor.extract_text_spans(b"BT /F7 12 Tf ET q").unwrap();
+        extractor.add_font_shared("F7".to_string(), font_named("Courier"));
+        let spans = extractor
+            .extract_text_spans(b"Q BT 72 700 Td (Kept) Tj ET")
+            .unwrap();
+        let names: Vec<&str> = spans.iter().map(|s| s.font_name.as_str()).collect();
+        assert_eq!(names, ["Helvetica"]);
+    }
+
+    /// A `Q` with no open `q` leaves the font in effect as it is.
+    #[test]
+    fn test_an_unmatched_q_leaves_the_font_in_effect() {
+        let mut extractor = TextExtractor::new();
+        extractor.add_font_shared("F7".to_string(), font_named("Helvetica"));
+        let spans = extractor
+            .extract_text_spans(b"BT /F7 12 Tf ET Q Q BT 72 700 Td (Kept) Tj ET")
+            .unwrap();
+        let names: Vec<&str> = spans.iter().map(|s| s.font_name.as_str()).collect();
+        assert_eq!(names, ["Helvetica"]);
+        assert!(extractor.font_stack.is_empty());
+    }
+
+    /// A form replayed from the cache on a page whose first span shares the
+    /// number the form's span was cached with: both keep their own font.
+    #[test]
+    fn test_replayed_form_spans_are_numbered_after_the_pages_own() {
+        let pdf = pdf_from_objects(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R \
+             /Resources << /Font << /F7 8 0 R >> /XObject << /Fm 7 0 R >> >> >>"
+                .into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R \
+             /Resources << /Font << /F7 9 0 R >> /XObject << /Fm 7 0 R >> >> >>"
+                .into(),
+            content_stream("", "q 1 0 0 1 72 600 cm /Fm Do Q BT /F7 12 Tf 72 700 Td (One) Tj ET"),
+            content_stream("", "BT /F7 12 Tf 72 700 Td (Two) Tj ET q 1 0 0 1 72 600 cm /Fm Do Q"),
+            content_stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 300 30] \
+                 /Resources << /Font << /F7 10 0 R >> >> ",
+                "BT /F7 12 Tf 0 10 Td (Cached) Tj ET",
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".into(),
+        ]);
+        let doc = crate::document::PdfDocument::from_bytes(pdf).unwrap();
+        let named = |page: usize, run: &str| -> Vec<String> {
+            doc.extract_spans(page)
+                .unwrap()
+                .into_iter()
+                .filter(|s| s.text.contains(run))
+                .map(|s| s.font_name)
+                .collect()
+        };
+        assert_eq!(named(0, "One"), ["Times-Roman"]);
+        assert_eq!(named(0, "Cached"), ["Courier"]);
+        assert_eq!(named(1, "Two"), ["Helvetica"]);
+        assert_eq!(named(1, "Cached"), ["Courier"]);
     }
 
     /// After a form XObject with a font of its own under the page's name

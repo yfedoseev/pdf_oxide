@@ -312,3 +312,112 @@ fn test_markdown_and_html_bold_follow_the_font_that_drew_the_run() {
     assert!(bold(&before("Strongwords")), "form run not bold in html:\n{html}");
     assert!(!bold(&before("Plainwords")), "page run bold in html:\n{html}");
 }
+
+/// The first page draws a form first, so its run is the page's first span;
+/// the second page draws its own `/F7` run first and then replays the form
+/// from the cache. The replayed span must not be taken for the page's first
+/// span: each keeps its own font.
+#[test]
+fn test_a_replayed_form_span_numbered_like_a_pages_own_keeps_both_fonts() {
+    let doc = PdfDocument::from_bytes(pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        page(5, "/Font << /F7 8 0 R >> /XObject << /Fm 7 0 R >>"),
+        page(6, "/Font << /F7 9 0 R >> /XObject << /Fm 7 0 R >>"),
+        content_stream("", "q 1 0 0 1 72 600 cm /Fm Do Q BT /F7 12 Tf 72 700 Td (Firstpage) Tj ET"),
+        content_stream(
+            "",
+            "BT /F7 12 Tf 72 700 Td (Secondpage) Tj ET q 1 0 0 1 72 600 cm /Fm Do Q",
+        ),
+        form(
+            "/Resources << /Font << /F7 10 0 R >> >> ",
+            "BT /F7 12 Tf 0 10 Td (Cachedrun) Tj ET",
+        ),
+        type1("Times-Roman"),
+        type1("Helvetica"),
+        type1("Courier"),
+    ]))
+    .unwrap();
+    assert_runs_named(&doc, 0, &[("Firstpage", "Times-Roman"), ("Cachedrun", "Courier")]);
+    assert_runs_named(&doc, 1, &[("Secondpage", "Helvetica"), ("Cachedrun", "Courier")]);
+}
+
+/// The page selects its `/F7` (Helvetica) and draws a form whose own `/F7`
+/// is Courier. The form draws a run in its `/F7` inside `q ... Q`, then
+/// shows text without a `Tf`: `Q` puts back the font object in effect at
+/// `q`, the page's Helvetica, not the form's font of that name.
+#[test]
+fn test_q_q_inside_a_form_keeps_the_font_object_in_effect() {
+    let doc = PdfDocument::from_bytes(pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        page(4, "/Font << /F7 6 0 R >> /XObject << /Fm 5 0 R >>"),
+        content_stream("", "BT /F7 12 Tf 72 700 Td (Pagerun) Tj ET q 1 0 0 1 72 600 cm /Fm Do Q"),
+        form(
+            "/Resources << /Font << /F7 7 0 R >> >> ",
+            "q BT /F7 10 Tf 0 20 Td (Ownrun) Tj ET Q BT 200 0 Td (Keptrun) Tj ET",
+        ),
+        type1("Helvetica"),
+        type1("Courier"),
+    ]))
+    .unwrap();
+    assert_runs_named(
+        &doc,
+        0,
+        &[
+            ("Pagerun", "Helvetica"),
+            ("Ownrun", "Courier"),
+            ("Keptrun", "Helvetica"),
+        ],
+    );
+}
+
+/// The form's own fonts have no `/F7`; it draws in its `/F9` inside
+/// `q ... Q`, then shows text without a `Tf`: the run is drawn with the
+/// page's Helvetica and named by it.
+#[test]
+fn test_q_q_inside_a_form_without_the_name_keeps_the_font_object_in_effect() {
+    let doc = PdfDocument::from_bytes(pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        page(4, "/Font << /F7 6 0 R >> /XObject << /Fm 5 0 R >>"),
+        content_stream("", "BT /F7 12 Tf 72 700 Td (Pagerun) Tj ET q 1 0 0 1 72 600 cm /Fm Do Q"),
+        form(
+            "/Resources << /Font << /F9 7 0 R >> >> ",
+            "q BT /F9 10 Tf 0 20 Td (Ownrun) Tj ET Q BT 200 0 Td (Keptrun) Tj ET",
+        ),
+        type1("Helvetica"),
+        type1("Courier"),
+    ]))
+    .unwrap();
+    assert_runs_named(&doc, 0, &[("Pagerun", "Helvetica"), ("Keptrun", "Helvetica")]);
+}
+
+/// The page selects its `/F7` (Helvetica); a form whose own `/F7` is
+/// Helvetica-Bold shows text without a `Tf`. The run is drawn with the
+/// page's plain font: named Helvetica and not bold.
+#[test]
+fn test_an_inherited_font_gives_the_run_its_weight_not_a_forms_font_of_that_name() {
+    let doc = PdfDocument::from_bytes(pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        page(4, "/Font << /F7 6 0 R >> /XObject << /Fm 5 0 R >>"),
+        content_stream("", "BT /F7 12 Tf 72 700 Td (Pagerun) Tj ET q 1 0 0 1 72 600 cm /Fm Do Q"),
+        form("/Resources << /Font << /F7 7 0 R >> >> ", "BT 0 10 Td (Inheritedrun) Tj ET"),
+        type1("Helvetica"),
+        type1("Helvetica-Bold"),
+    ]))
+    .unwrap();
+    assert_runs_named(&doc, 0, &[("Inheritedrun", "Helvetica")]);
+    let weights: Vec<_> = doc
+        .extract_spans(0)
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.text.contains("Inheritedrun"))
+        .map(|s| s.font_weight)
+        .collect();
+    assert!(
+        weights.iter().all(|w| !w.is_bold()),
+        "inherited plain font reported bold: {weights:?}"
+    );
+}
