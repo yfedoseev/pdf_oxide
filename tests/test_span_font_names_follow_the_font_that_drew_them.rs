@@ -434,7 +434,7 @@ fn test_a_form_leaving_a_q_open_does_not_leak_its_font_to_the_page() {
         content_stream("", "BT /F7 12 Tf ET /Fm Do BT 72 700 Td (Afterrun) Tj ET"),
         form(
             "/Resources << /Font << /F7 7 0 R >> >> ",
-            "BT /F7 12 Tf 0 10 Td (Formrun) Tj ET q",
+            "BT /F7 12 Tf 0 10 Td (Formrun) Tj ET q 0 g",
         ),
         type1("Times-Roman"),
         type1("Courier"),
@@ -501,4 +501,35 @@ fn test_a_pages_span_order_does_not_depend_on_earlier_pages_being_read() {
     let after_first = PdfDocument::from_bytes(pdf).unwrap();
     after_first.extract_spans(0).unwrap();
     assert_eq!(order(&after_first), alone);
+}
+
+/// Every span carries the mapping provenance of the font that drew it,
+/// whether the page or a form drew it and whatever name it now reports.
+#[test]
+fn test_spans_carry_the_mapping_provenance_of_the_font_that_drew_them() {
+    let doc = PdfDocument::from_bytes(pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        page(4, "/Font << /F7 6 0 R >> /XObject << /Fm 5 0 R >>"),
+        content_stream("", "BT /F7 12 Tf 72 700 Td (Pagerun) Tj ET q 1 0 0 1 72 600 cm /Fm Do Q"),
+        form(
+            "/Resources << /Font << /F7 7 0 R >> >> ",
+            "BT /F7 12 Tf 0 10 Td (Formrun) Tj ET",
+        ),
+        type1("Helvetica"),
+        type1("Courier"),
+    ]))
+    .unwrap();
+    let spans = doc.extract_spans(0).unwrap();
+    for run in ["Pagerun", "Formrun"] {
+        let held: Vec<_> = spans.iter().filter(|s| s.text.contains(run)).collect();
+        assert!(!held.is_empty(), "no span holds {run}");
+        assert!(
+            held.iter().all(|s| s.provenance.is_some()),
+            "{run} has no provenance: {:?}",
+            held.iter()
+                .map(|s| (&s.font_name, s.provenance))
+                .collect::<Vec<_>>()
+        );
+    }
 }

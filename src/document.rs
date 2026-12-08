@@ -519,9 +519,8 @@ pub struct PdfDocument {
     /// as millipoint-rounded integers, allowing the same Form XObject to cache
     /// distinct results for each unique CTM it is painted with.
     /// Bounded at [`DEFAULT_XOBJECT_CACHE_MAX_ENTRIES`] entries with FIFO eviction.
-    pub(crate) xobject_spans_cache: Mutex<
-        BoundedEntryCache<(ObjectRef, [i64; 6]), Option<crate::extractors::text::CachedFormSpans>>,
-    >,
+    pub(crate) xobject_spans_cache:
+        Mutex<BoundedEntryCache<(ObjectRef, [i64; 6]), Option<Vec<crate::layout::TextSpan>>>>,
     /// Cache of extracted images from Form XObjects (keyed by ObjectRef).
     /// Images are stored without CTM applied — caller applies its own CTM.
     /// Bounded at [`DEFAULT_XOBJECT_CACHE_MAX_ENTRIES`] entries with FIFO eviction.

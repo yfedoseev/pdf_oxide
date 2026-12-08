@@ -3550,17 +3550,6 @@ impl<'doc> TextExtractor<'doc> {
 
         self.name_spans_by_base_font();
 
-        // Attach the §9.10.2 mapping provenance now that each span's font name
-        // is finalized: the tier the span's font offered, or `Fallback` when it
-        // carries no mapping resource (the text is then a fabricated glyph-index
-        // echo, not read from the file). `None` when the font is unresolvable.
-        for span in self.spans.iter_mut() {
-            span.provenance = self
-                .fonts
-                .get(span.font_name.as_str())
-                .map(|f| f.best_mapping_provenance());
-        }
-
         Ok(std::mem::take(&mut self.spans))
     }
 
@@ -3634,21 +3623,23 @@ impl<'doc> TextExtractor<'doc> {
         let mut recorded = 0;
         let mut spans = std::mem::take(&mut self.spans);
         for span in spans.iter_mut() {
-            let base_font = match self.drawn_font(span.sequence, &span.font_name) {
+            let font: Option<&FontInfo> = match self.drawn_font(span.sequence, &span.font_name) {
                 Some(DrawnFont::Font(font)) => {
                     recorded += 1;
-                    Some(font.base_font.as_str())
+                    Some(font.as_ref())
                 },
                 Some(DrawnFont::NoFont | DrawnFont::Ambiguous) => {
                     recorded += 1;
                     None
                 },
-                None => self
-                    .fonts
-                    .get(&span.font_name)
-                    .map(|f| f.base_font.as_str()),
+                None => self.fonts.get(&span.font_name).map(|f| f.as_ref()),
             };
-            if let Some(base_font) = base_font.filter(|b| !b.is_empty()) {
+            // The §9.10.2 mapping provenance of the same font: the tier it
+            // offered, or `Fallback` when it carries no mapping resource (the
+            // text is then a fabricated glyph-index echo, not read from the
+            // file). `None` when no font is known for the span.
+            span.provenance = font.map(|f| f.best_mapping_provenance());
+            if let Some(base_font) = font.map(|f| f.base_font.as_str()).filter(|b| !b.is_empty()) {
                 span.font_name = base_font.to_string();
             }
         }
@@ -7340,6 +7331,11 @@ impl<'doc> TextExtractor<'doc> {
 
                 // Restore graphics state (implicit Q per ISO 32000-1 §8.10.1),
                 // with the font object in effect at the form's `Do`.
+                // A run the form left open in its text object is drawn with the
+                // form's font: emit it before the caller's state comes back.
+                if let Err(e) = self.flush_tj_span_buffer() {
+                    log::warn!("flushing a form's last run failed: {e}");
+                }
                 self.state_floor = caller_floor;
                 while self.state_stack.depth() > depth_at_do {
                     self.restore_graphics_state();
@@ -7936,7 +7932,7 @@ impl<'doc> TextExtractor<'doc> {
                 // string has more chars than the cluster (e.g. ligature
                 // expansion `fi` → "fi"), use the first decoded char as
                 // a representative since they share the same source x.
-                let font_for_cluster = state.font_name.as_ref().and_then(|n| self.fonts.get(n));
+                let font_for_cluster = self.cached_current_font.as_deref();
                 let mut chars_with_x: Vec<(char, f32)> = Vec::with_capacity(cluster.len());
                 for ci in cluster {
                     let decoded_first = font_for_cluster
