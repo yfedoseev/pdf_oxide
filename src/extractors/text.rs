@@ -7183,6 +7183,12 @@ impl<'doc> TextExtractor<'doc> {
 
                 self.xobject_depth += 1;
                 let parse_result = self.run_content_stream(&stream_data);
+                // A run the form left open in its text object is the form's:
+                // emit it while the form's marked-content scope, clip and span
+                // cache still take it and its font is still in effect.
+                if let Err(e) = self.flush_tj_span_buffer() {
+                    log::warn!("flushing a form's last run failed: {e}");
+                }
                 self.xobject_depth -= 1;
                 // Pop the Form XObject scope pushed before the
                 // content-stream walk. Cleared regardless of parse
@@ -7331,11 +7337,6 @@ impl<'doc> TextExtractor<'doc> {
 
                 // Restore graphics state (implicit Q per ISO 32000-1 §8.10.1),
                 // with the font object in effect at the form's `Do`.
-                // A run the form left open in its text object is drawn with the
-                // form's font: emit it before the caller's state comes back.
-                if let Err(e) = self.flush_tj_span_buffer() {
-                    log::warn!("flushing a form's last run failed: {e}");
-                }
                 self.state_floor = caller_floor;
                 while self.state_stack.depth() > depth_at_do {
                     self.restore_graphics_state();

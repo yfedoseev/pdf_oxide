@@ -504,9 +504,16 @@ fn test_a_pages_span_order_does_not_depend_on_earlier_pages_being_read() {
 }
 
 /// Every span carries the mapping provenance of the font that drew it,
-/// whether the page or a form drew it and whatever name it now reports.
+/// whether the page or a form drew it and whatever name it now reports: the
+/// page's font maps through a /ToUnicode CMap, the form's font of the same
+/// resource name through its encoding, and each run reports its own.
 #[test]
 fn test_spans_carry_the_mapping_provenance_of_the_font_that_drew_them() {
+    use pdf_oxide::fonts::MappingProvenance;
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+                /CMapName /Synthetic def 1 begincodespacerange <00> <FF> endcodespacerange \
+                1 beginbfrange <20> <7E> <0020> endbfrange endcmap \
+                CMapName currentdict /CMap defineresource pop end end";
     let doc = PdfDocument::from_bytes(pdf_from_objects(&[
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
@@ -516,20 +523,83 @@ fn test_spans_carry_the_mapping_provenance_of_the_font_that_drew_them() {
             "/Resources << /Font << /F7 7 0 R >> >> ",
             "BT /F7 12 Tf 0 10 Td (Formrun) Tj ET",
         ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 8 0 R >>".into(),
+        type1("Courier"),
+        content_stream("", cmap),
+    ]))
+    .unwrap();
+    let spans = doc.extract_spans(0).unwrap();
+    let provenance_of = |run: &str| -> Vec<Option<MappingProvenance>> {
+        spans
+            .iter()
+            .filter(|s| s.text.contains(run))
+            .map(|s| s.provenance)
+            .collect()
+    };
+    assert_eq!(provenance_of("Pagerun"), vec![Some(MappingProvenance::ToUnicode)]);
+    let form = provenance_of("Formrun");
+    assert_eq!(form.len(), 1, "one span holds the form's run");
+    assert!(
+        form[0].is_some_and(|p| p != MappingProvenance::ToUnicode),
+        "the form's run maps through its own font, not the page's: {form:?}"
+    );
+}
+
+/// A form that leaves its text object open still owns its last run: drawn
+/// twice, once walked and once replayed from the form cache, it shows the
+/// run twice, each named by the form's own font.
+#[test]
+fn test_a_run_a_form_leaves_open_is_the_forms_on_every_draw() {
+    let doc = PdfDocument::from_bytes(pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        page(4, "/Font << /F7 6 0 R >> /XObject << /Fm 5 0 R >>"),
+        content_stream(
+            "",
+            "BT /F7 12 Tf 72 700 Td (Pagerun) Tj ET \
+             q 1 0 0 1 72 600 cm /Fm Do Q q 1 0 0 1 72 500 cm /Fm Do Q",
+        ),
+        form("/Resources << /Font << /F7 7 0 R >> >> ", "BT /F7 12 Tf 0 10 Td (Openrun) Tj"),
         type1("Helvetica"),
         type1("Courier"),
     ]))
     .unwrap();
     let spans = doc.extract_spans(0).unwrap();
-    for run in ["Pagerun", "Formrun"] {
-        let held: Vec<_> = spans.iter().filter(|s| s.text.contains(run)).collect();
-        assert!(!held.is_empty(), "no span holds {run}");
-        assert!(
-            held.iter().all(|s| s.provenance.is_some()),
-            "{run} has no provenance: {:?}",
-            held.iter()
-                .map(|s| (&s.font_name, s.provenance))
-                .collect::<Vec<_>>()
-        );
-    }
+    let open: Vec<_> = spans
+        .iter()
+        .filter(|s| s.text.contains("Openrun"))
+        .collect();
+    assert_eq!(
+        open.len(),
+        2,
+        "the open run on both draws: {:?}",
+        spans
+            .iter()
+            .map(|s| (&s.text, &s.font_name))
+            .collect::<Vec<_>>()
+    );
+    assert!(open.iter().all(|s| s.font_name == "Courier"), "{open:?}");
+}
+
+/// A run a form leaves open is clipped to the form's bounding box like any
+/// other run the form draws: drawn above the box, it is not on the page.
+#[test]
+fn test_a_run_a_form_leaves_open_is_clipped_to_the_forms_box() {
+    let doc = PdfDocument::from_bytes(pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        page(4, "/Font << /F7 6 0 R >> /XObject << /Fm 5 0 R >>"),
+        content_stream("", "BT /F7 12 Tf 72 700 Td (Pagerun) Tj ET q 1 0 0 1 72 600 cm /Fm Do Q"),
+        form(
+            "/Resources << /Font << /F7 7 0 R >> >> ",
+            "BT /F7 12 Tf 0 10 Td (Inside) Tj ET BT /F7 12 Tf 0 80 Td (Outside) Tj",
+        ),
+        type1("Helvetica"),
+        type1("Courier"),
+    ]))
+    .unwrap();
+    let spans = doc.extract_spans(0).unwrap();
+    let texts: Vec<&str> = spans.iter().map(|s| s.text.as_str()).collect();
+    assert!(texts.iter().any(|t| t.contains("Inside")), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("Outside")), "{texts:?}");
 }
