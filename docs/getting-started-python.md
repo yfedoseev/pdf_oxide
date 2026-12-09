@@ -300,6 +300,18 @@ text = doc.extract_text_ocr(page=0, engine=engine)
 print(text)
 ```
 
+### OCR Lines with a Bounding Box
+
+`extract_text_ocr` joins the OCR lines of a page into one string. `extract_spans_ocr` gives the lines as the same `TextSpan` objects as `extract_spans`, each with its `bbox`:
+
+```python
+doc = PdfDocument("scanned.pdf")
+for span in doc.extract_spans_ocr(page=0, engine=engine):
+    print(span.bbox, span.text)
+```
+
+A page with usable native text gives its native spans, as `extract_spans_with_ocr` in Rust decides. OCR spans have the `font_name` "OCR". OCR reads only the largest embedded image of the page, so on a page split into several image strips, only the largest strip gets OCR.
+
 ### Processing Multiple Pages
 
 ```python
