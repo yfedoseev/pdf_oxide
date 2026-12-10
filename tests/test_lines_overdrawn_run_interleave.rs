@@ -17,6 +17,11 @@
 //!   of the last leader. No overlap, so x order equals drawing order and
 //!   the line must read identically before and after any fix.
 //!
+//! The threshold behavior (sub-point overlaps must not reorder) is
+//! pinned by unit tests in `src/layout/clustering.rs`: the extractor
+//! fuses same-font adjacent text objects before line assembly, so the
+//! integration fixture cannot isolate the noise class.
+//!
 //! The assertion: the overdrawn run's words stay contiguous after the
 //! printed run they overlap. It encodes run-keeping in the default
 //! output; if the agreed resolution is an opt-in grouping option instead,
@@ -143,7 +148,8 @@ fn test_overdrawn_run_words_stay_contiguous_in_lines() {
     expected.extend(std::iter::repeat_n(".", 16));
     expected.extend(["123", "Main", "St"]);
     assert_eq!(
-        pos, expected,
+        pos,
+        expected,
         "the overdrawn run's words interleave with the printed leaders \
          (x-only band sort; the drawing order carried by `sequence` is \
          ignored); lines: {:?}",
@@ -161,7 +167,8 @@ fn test_overdrawn_run_words_stay_contiguous_in_lines() {
     expected_ctrl.extend(std::iter::repeat_n(".", 11));
     expected_ctrl.push("42");
     assert_eq!(
-        ctrl, expected_ctrl,
+        ctrl,
+        expected_ctrl,
         "control line (value clear of the leaders) does not read in x \
          order — fixture broken; lines: {:?}",
         dump()
