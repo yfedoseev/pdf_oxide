@@ -17,6 +17,11 @@
 //!   of the last leader. No overlap, so x order equals drawing order and
 //!   the line must read identically before and after any fix.
 //!
+//! The threshold behavior (sub-point overlaps must not reorder) is
+//! pinned by unit tests in `src/layout/clustering.rs`: the extractor
+//! fuses same-font adjacent text objects before line assembly, so the
+//! integration fixture cannot isolate the noise class.
+//!
 //! The assertion: the overdrawn run's words stay contiguous after the
 //! printed run they overlap. It encodes run-keeping in the default
 //! output; if the agreed resolution is an opt-in grouping option instead,
