@@ -147,6 +147,7 @@ impl DebugVisualizer {
             width: base_image.width,
             height: base_image.height,
             format: crate::rendering::ImageFormat::Png,
+            achieved_scale: base_image.achieved_scale,
         })
     }
 

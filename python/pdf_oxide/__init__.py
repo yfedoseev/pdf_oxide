@@ -181,11 +181,30 @@ class RenderedPixmap(NamedTuple):
             spec §11 transparency model).
         width (int): Image width in pixels.
         height (int): Image height in pixels.
+        scale (float): The scale actually used for this render; over the
+            pixel budget the renderer reduces it to fit instead of failing.
+            Default 0.0 for pixmaps constructed without it.
     """
 
     data: bytes
     width: int
     height: int
+    scale: float = 0.0
+
+
+class RenderPageInfo(NamedTuple):
+    """Size and achieved scale from :meth:`PdfDocument.render_page_info`.
+
+    Attributes:
+        width (int): Output width in pixels.
+        height (int): Output height in pixels.
+        scale (float): The scale actually used; over the pixel budget the
+            renderer reduces it to fit instead of failing.
+    """
+
+    width: int
+    height: int
+    scale: float
 
 
 class SeparationPlate(NamedTuple):
@@ -286,6 +305,7 @@ from .pdf_oxide import (  # noqa: E402
 
 __all__ = [
     "RenderedPixmap",
+    "RenderPageInfo",
     "SeparationPlate",
     "PdfDocument",
     "AsyncPdfDocument",
