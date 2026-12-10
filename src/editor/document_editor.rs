@@ -7490,6 +7490,25 @@ impl DocumentEditor {
     // Image Repositioning & Resizing
     // ========================================================================
 
+    /// Concatenate a `/Contents` array's streams in order
+    /// (ISO 32000-1:2008 §7.7.3.3). Items that are not references, or
+    /// that do not decode, are skipped, as before: the array form is
+    /// legal only for stream elements, and one malformed element must
+    /// not take the whole page's images down with it.
+    fn concat_contents_array(&self, arr: &[Object]) -> Result<Vec<u8>> {
+        let mut data = Vec::new();
+        for item in arr {
+            if let Object::Reference(ref_obj) = item {
+                let obj = self.source.load_object(*ref_obj)?;
+                if let Ok(stream_data) = obj.decode_stream_data() {
+                    data.extend_from_slice(&stream_data);
+                    data.push(b'\n');
+                }
+            }
+        }
+        Ok(data)
+    }
+
     /// Get information about images on a page.
     ///
     /// Returns a list of images with their names, positions, and sizes.
@@ -7537,22 +7556,15 @@ impl DocumentEditor {
         let content_data = match contents {
             Object::Reference(ref_obj) => {
                 let obj = self.source.load_object(ref_obj)?;
-                obj.decode_stream_data()?
-            },
-            Object::Array(arr) => {
-                // Concatenate multiple content streams
-                let mut data = Vec::new();
-                for item in arr {
-                    if let Object::Reference(ref_obj) = item {
-                        let obj = self.source.load_object(ref_obj)?;
-                        if let Ok(stream_data) = obj.decode_stream_data() {
-                            data.extend_from_slice(&stream_data);
-                            data.push(b'\n');
-                        }
-                    }
+                // §7.7.3.3: the entry may be an indirect reference to
+                // either a single stream or an array of streams; only
+                // the single-stream form used to resolve here.
+                match obj {
+                    Object::Array(arr) => self.concat_contents_array(&arr)?,
+                    other => other.decode_stream_data()?,
                 }
-                data
             },
+            Object::Array(arr) => self.concat_contents_array(&arr)?,
             _ => return Ok(Vec::new()),
         };
 
