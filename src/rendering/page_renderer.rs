@@ -223,6 +223,11 @@ pub struct RenderedImage {
     pub height: u32,
     /// Format of the image data
     pub format: ImageFormat,
+    /// The scale actually used for this render. Over a pixel budget the
+    /// renderer reduces the scale to fit instead of failing; this reports
+    /// it so callers can tell requested from achieved size. Equals the
+    /// dpi-derived scale when no reduction happened.
+    pub achieved_scale: f32,
 }
 
 impl RenderedImage {
@@ -677,6 +682,7 @@ impl PageRenderer {
             width,
             height,
             format: self.options.format,
+            achieved_scale: scale,
         })
     }
 

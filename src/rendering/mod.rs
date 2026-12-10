@@ -549,6 +549,7 @@ pub fn render_page_region(
         width: w,
         height: h,
         format: full.format,
+        achieved_scale: full.achieved_scale,
     })
 }
 
