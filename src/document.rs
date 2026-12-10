@@ -12684,6 +12684,11 @@ impl PdfDocument {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// Page content only: text drawn by widget/field appearance streams
+    /// (annotation values) reaches [`Self::extract_text`] and the converters
+    /// via the widget-span walk, but not this pipeline; use `extract_text`,
+    /// or `flatten_forms` before extraction, for field values.
     pub fn extract_spans(&self, page_index: usize) -> Result<Vec<crate::layout::TextSpan>> {
         // Serve repeat per-page extractions from cache (the converters reach
         // here twice per page; see `page_spans_cache`).
@@ -18230,6 +18235,11 @@ impl PdfDocument {
     ///
     /// Character extraction is typically 30-50% faster than span extraction
     /// because it skips the text grouping and merging logic.
+    ///
+    /// Page content only: text drawn by widget/field appearance streams
+    /// (annotation values) reaches [`Self::extract_text`] and the converters
+    /// via the widget-span walk, but not this pipeline; use `extract_text`,
+    /// or `flatten_forms` before extraction, for field values.
     pub fn extract_chars(&self, page_index: usize) -> Result<Vec<crate::layout::TextChar>> {
         Ok((*self.cached_page_chars(page_index)?).clone())
     }
@@ -18356,6 +18366,11 @@ impl PdfDocument {
     ///     println!("Word: {} at {:?}", word.text, word.bbox);
     /// }
     /// ```
+    ///
+    /// Page content only: text drawn by widget/field appearance streams
+    /// (annotation values) reaches [`Self::extract_text`] and the converters
+    /// via the widget-span walk, but not this pipeline; use `extract_text`,
+    /// or `flatten_forms` before extraction, for field values.
     pub fn extract_words(&self, page_index: usize) -> Result<Vec<crate::layout::Word>> {
         self.extract_words_with_thresholds(page_index, None, None)
     }
@@ -18694,6 +18709,11 @@ impl PdfDocument {
     ///     println!("Line: {} at {:?}", line.text, line.bbox);
     /// }
     /// ```
+    ///
+    /// Page content only: text drawn by widget/field appearance streams
+    /// (annotation values) reaches [`Self::extract_text`] and the converters
+    /// via the widget-span walk, but not this pipeline; use `extract_text`,
+    /// or `flatten_forms` before extraction, for field values.
     pub fn extract_text_lines(&self, page_index: usize) -> Result<Vec<crate::layout::TextLine>> {
         self.extract_text_lines_with_thresholds(page_index, None, None, None)
     }

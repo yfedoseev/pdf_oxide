@@ -735,6 +735,12 @@ impl PyPdfDocument {
     ///     region (tuple, optional): Bounding box (x, y, width, height) to restrict extraction
     ///     exclude_layers (list[str], optional): OCG layer names to exclude from extraction
     ///     exclude_inks (list[str], optional): Separation/DeviceN ink names to exclude
+    ///
+    /// Note: page content only. Text drawn by widget/field appearance
+    /// streams (annotation values) is included by `extract_text` (and the
+    /// converters) via the widget-span walk, but not here; use
+    /// `extract_text`, or `flatten_forms()` before extraction, for field
+    /// values.
     #[pyo3(signature = (page, region=None, exclude_layers=None, exclude_inks=None))]
     fn extract_chars(
         &mut self,
@@ -803,6 +809,12 @@ impl PyPdfDocument {
     ///         Passing any of these emits a DeprecationWarning. They will
     ///         move to a separate `extract_words_advanced` method in a
     ///         future minor release.
+    ///
+    /// Note: page content only. Text drawn by widget/field appearance
+    /// streams (annotation values) is included by `extract_text` (and the
+    /// converters) via the widget-span walk, but not here; use
+    /// `extract_text`, or `flatten_forms()` before extraction, for field
+    /// values.
     #[pyo3(signature = (page, *, include_artifacts=true, region=None, word_gap_threshold=None, profile=None))]
     fn extract_words(
         &mut self,
@@ -865,6 +877,12 @@ impl PyPdfDocument {
     ///         backward compatibility. Passing any of these emits a
     ///         DeprecationWarning. They will move to a separate
     ///         `extract_text_lines_advanced` method in a future release.
+    ///
+    /// Note: page content only. Text drawn by widget/field appearance
+    /// streams (annotation values) is included by `extract_text` (and the
+    /// converters) via the widget-span walk, but not here; use
+    /// `extract_text`, or `flatten_forms()` before extraction, for field
+    /// values.
     #[pyo3(signature = (page, *, include_artifacts=true, region=None, word_gap_threshold=None, line_gap_threshold=None, profile=None))]
     fn extract_text_lines(
         &mut self,
@@ -1965,6 +1983,12 @@ impl PyPdfDocument {
     ///     reading_order: Optional reading order strategy. One of "top_to_bottom"
     ///         (default), "column_aware" (XY-Cut column detection), or "structure"
     ///         (follow the tagged structure tree for table cells).
+    ///
+    /// Note: page content only. Text drawn by widget/field appearance
+    /// streams (annotation values) is included by `extract_text` (and the
+    /// converters) via the widget-span walk, but not here; use
+    /// `extract_text`, or `flatten_forms()` before extraction, for field
+    /// values.
     #[pyo3(signature = (page, region=None, reading_order=None))]
     fn extract_spans(
         &mut self,
