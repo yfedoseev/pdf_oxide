@@ -241,7 +241,7 @@ pub fn cluster_words_into_lines(words: &[TextBlock], epsilon_y: f32) -> Vec<Vec<
         } else {
             current_cluster
                 .sort_by(|&a, &b| crate::utils::safe_float_cmp(words[a].bbox.x, words[b].bbox.x));
-            clusters.push(std::mem::take(&mut current_cluster));
+            clusters.push(reorder_overdrawn_runs(words, std::mem::take(&mut current_cluster)));
             current_cluster.push(idx);
             cluster_y = words[idx].bbox.y;
         }
@@ -250,10 +250,102 @@ pub fn cluster_words_into_lines(words: &[TextBlock], epsilon_y: f32) -> Vec<Vec<
     if !current_cluster.is_empty() {
         current_cluster
             .sort_by(|&a, &b| crate::utils::safe_float_cmp(words[a].bbox.x, words[b].bbox.x));
-        clusters.push(current_cluster);
+        clusters.push(reorder_overdrawn_runs(words, current_cluster));
     }
 
     clusters
+}
+
+/// Overlap fraction of the narrower word that counts as an overprint.
+///
+/// Sub-point contact between separately drawn runs is bbox float noise
+/// (adjacent runs, a value appended at a label's right edge); reordering
+/// on it scrambles the line. Only a real cover reorders. 0.3 mirrors the
+/// corpus detector's overprint profile; the filled-form case (a value
+/// word over a leader dot) sits near 0.9.
+const OVERDRAWN_OVERLAP_RATIO: f32 = 0.3;
+
+/// True when any two words of `cluster` have bounding boxes that overlap.
+///
+/// `cluster` arrives x-sorted from the line-clustering call sites; this
+/// sorts a copy by left edge and sweeps, tracking the rightmost edge seen
+/// so far. A word whose left edge falls left of that maximum overlaps an
+/// earlier word, and because every overlapping pair has a leftmost member,
+/// a single pass decides the question exactly. O(k log k), no all-pairs
+/// scan.
+///
+/// This is the security pre-filter for [`reorder_overdrawn_runs`]: a word is
+/// only ever moved when it overlaps another word on the line, so "no overlap
+/// at all" proves the reorder would change nothing. See that function for why
+/// the filter exists.
+fn cluster_words_overlap(words: &[TextBlock], cluster: &[usize]) -> bool {
+    let mut order: Vec<usize> = cluster.to_vec();
+    order
+        .sort_by(|&a, &b| crate::utils::safe_float_cmp(words[a].bbox.left(), words[b].bbox.left()));
+
+    let mut rightmost = f32::NEG_INFINITY;
+    for &idx in &order {
+        let bbox = &words[idx].bbox;
+        if bbox.left() < rightmost {
+            return true;
+        }
+        rightmost = rightmost.max(bbox.right());
+    }
+    false
+}
+
+/// Keep overdrawn drawing-order runs contiguous within one line cluster.
+///
+/// A word that overlaps a word drawn earlier by more than
+/// `OVERDRAWN_OVERLAP_RATIO` of the narrower word (the filled-form
+/// shape: a field value painted last over printed leaders) lands between
+/// the earlier words under an x-only sort, fragmenting both runs. Such words
+/// are moved after the line's non-overdrawn words; the moved words keep their
+/// x order among themselves, so a last-drawn run stays together at the line's
+/// end instead of interleaving with the earlier words it covers. Words that
+/// do not overlap that threshold are untouched, so ordinary lines read
+/// exactly as before.
+///
+/// # Why the overlap presweep
+///
+/// The witness scan below is O(k^2) in the word count `k` of the line, and
+/// `k` is attacker-controlled: nothing upstream caps how many words a PDF may
+/// place on a single line. The scan used to run on every line, including lines
+/// whose words never touch, so a small file of ordinary, non-overlapping text
+/// was enough to burn CPU for minutes.
+///
+/// Overlap is a necessary condition for a move: a word is only ever moved
+/// when it significantly overlaps another word on the line, and "significantly
+/// overlaps" implies "overlaps". So a line whose words do not overlap at all
+/// cannot contain a moved word, and the reorder is provably a no-op. The
+/// O(k log k) [`cluster_words_overlap`] sweep below establishes that and
+/// returns the cluster untouched, so the quadratic scan runs only on lines
+/// that genuinely overlap. The scan itself is unchanged, so output is
+/// byte-identical to the ungated version on every input.
+fn reorder_overdrawn_runs(words: &[TextBlock], cluster: Vec<usize>) -> Vec<usize> {
+    if !cluster_words_overlap(words, &cluster) {
+        return cluster;
+    }
+
+    let overlaps_earlier_draw = |idx: usize| {
+        let w = &words[idx];
+        cluster.iter().any(|&j| {
+            j != idx && words[j].sequence < w.sequence && {
+                let left = w.bbox.left().max(words[j].bbox.left());
+                let right = w.bbox.right().min(words[j].bbox.right());
+                let overlap = right - left;
+                overlap > OVERDRAWN_OVERLAP_RATIO * w.bbox.width.min(words[j].bbox.width)
+            }
+        })
+    };
+
+    let (mut kept, mut moved): (Vec<usize>, Vec<usize>) = cluster
+        .iter()
+        .copied()
+        .partition(|&idx| !overlaps_earlier_draw(idx));
+    moved.sort_by(|&a, &b| crate::utils::safe_float_cmp(words[a].bbox.x, words[b].bbox.x));
+    kept.extend(moved);
+    kept
 }
 
 // Fallback implementations when ML feature is not enabled
@@ -415,12 +507,12 @@ pub fn cluster_words_into_lines(words: &[TextBlock], epsilon_y: f32) -> Vec<Vec<
             if x_dist < column_gap_threshold {
                 cluster.push(idx);
             } else {
-                clusters.push(std::mem::take(&mut cluster));
+                clusters.push(reorder_overdrawn_runs(words, std::mem::take(&mut cluster)));
                 cluster.push(idx);
             }
         }
 
-        clusters.push(cluster);
+        clusters.push(reorder_overdrawn_runs(words, cluster));
     }
 
     clusters
@@ -548,6 +640,42 @@ mod tests {
         );
     }
 
+    // Scaling guard for the overdrawn-reorder presweep, the line-level twin of
+    // the PDX-2 guard above. The witness scan inside `reorder_overdrawn_runs`
+    // is O(k^2) in the words-per-line count k, and k is attacker-controlled:
+    // nothing upstream caps how many words a PDF may put on one line. A line of
+    // many NON-overlapping words must not pay that cost. The O(k log k) overlap
+    // presweep in `cluster_words_overlap` proves no word can be moved (overlap
+    // is necessary for a move) and returns the cluster untouched. This test pins
+    // correctness on a large non-overlapping line; a regression to the all-pairs
+    // scan would surface as a hang well inside the test timeout. The words carry
+    // distinct increasing `sequence` values so a regressed scan reaches the
+    // float-math witness check for every earlier pair, the worst case the
+    // presweep exists to short-circuit.
+    #[test]
+    fn test_large_non_overlapping_line_clusters_into_one_line() {
+        let count = 50_000usize;
+        // Pitch above the word width (10) so neighbours never overlap, and
+        // below the font-relative column-gap threshold ((12 * 3).max(30) = 36)
+        // so the fallback keeps them on one line instead of splitting columns.
+        let pitch = 25.0f32;
+        let mut words = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut word = TextBlock::from_chars(vec![mock_char('w', i as f32 * pitch, 0.0)]);
+            word.sequence = i;
+            words.push(word);
+        }
+
+        let lines = cluster_words_into_lines(&words, 5.0);
+
+        assert_eq!(lines.len(), 1, "non-overlapping words on one baseline must stay a single line");
+        assert_eq!(lines[0].len(), count);
+        assert!(
+            lines[0].iter().enumerate().all(|(pos, &idx)| idx == pos),
+            "a line with no overdraw must keep pure x order"
+        );
+    }
+
     #[test]
     fn test_cluster_words_empty() {
         let words: Vec<TextBlock> = vec![];
@@ -649,5 +777,45 @@ mod tests {
             "wide-word value row with the same column gutters must also split into 3 cells, \
              not merge into 1 just because its words are wider"
         );
+    }
+
+    /// Overprint ordering must require a meaningful overlap: sub-point
+    /// contact between a later-drawn word and an earlier one is bbox
+    /// float noise (adjacent runs, a value appended at a label's right
+    /// edge), and reordering on it scrambles the line.
+    #[test]
+    fn test_sub_point_overlap_stays_in_x_order() {
+        let a = TextBlock::from_chars(vec![mock_char('A', 0.0, 0.0)]);
+        let mut b = TextBlock::from_chars(vec![mock_char('B', 9.99, 0.0)]); // 0.01 pt overlap
+        b.sequence = 1;
+        let mut c = TextBlock::from_chars(vec![mock_char('C', 25.0, 0.0)]);
+        c.sequence = 2;
+
+        let words = vec![a, b, c];
+        let lines = cluster_words_into_lines(&words, 5.0);
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0],
+            vec![0, 1, 2],
+            "sub-point overlap must not reorder; x order is the reading order"
+        );
+    }
+
+    /// A real overprint (the value covering the leader) still moves to
+    /// keep the drawing-order run contiguous.
+    #[test]
+    fn test_real_overdrawn_overlap_moves_after_the_run() {
+        let a = TextBlock::from_chars(vec![mock_char('A', 0.0, 0.0)]);
+        let mut b = TextBlock::from_chars(vec![mock_char('B', 5.0, 0.0)]); // 5 pt of a 10 pt word
+        b.sequence = 1;
+        let mut c = TextBlock::from_chars(vec![mock_char('C', 25.0, 0.0)]);
+        c.sequence = 2;
+
+        let words = vec![a, b, c];
+        let lines = cluster_words_into_lines(&words, 5.0);
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0], vec![0, 2, 1], "the overdrawn run moves after the words it overlaps");
     }
 }
