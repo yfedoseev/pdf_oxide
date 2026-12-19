@@ -1,7 +1,7 @@
 # Requirements for benchmarking PDF libraries
 
 # Top Python PDF Libraries
-pymupdf>=1.28.2
+pymupdf>=2.2
 pymupdf4llm>=1.28.2
 pdfplumber>=0.11.10
 pypdf>=6.17.0
