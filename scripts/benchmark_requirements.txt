@@ -4,7 +4,7 @@
 pymupdf>=1.28.2
 pymupdf4llm>=1.28.2
 pdfplumber>=0.11.10
-pypdf>=6.17.0
+pypdf>=7.4.0
 pdfminer.six>=20260107
 pikepdf>=10.13.0
 pypdfium2>=5.13.0
