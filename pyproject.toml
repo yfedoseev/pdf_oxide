@@ -78,7 +78,7 @@ dev = [
 test = ["pytest>=7.0.0", "pytest-cov>=4.0.0"]
 benchmark = [
     "pikepdf>=9.2.1",
-    "borb>=3.0.4",
+    "borb>=3.0.9",
     "pymupdf>=1.24.11",
     "pymupdf4llm>=0.0.17",
     "pdfplumber>=0.11.5",
