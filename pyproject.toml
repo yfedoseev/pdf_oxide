@@ -79,7 +79,7 @@ test = ["pytest>=7.0.0", "pytest-cov>=4.0.0"]
 benchmark = [
     "pikepdf>=9.2.1",
     "borb>=3.0.4",
-    "pymupdf>=1.24.11",
+    "pymupdf>=2.2",
     "pymupdf4llm>=0.0.17",
     "pdfplumber>=0.11.5",
     "pypdf>=5.9.0",
@@ -89,9 +89,9 @@ benchmark = [
 ]
 seg-edgar = ["sec-edgar-downloader>=5.0.3"]
 convert-models = ["torch>=2.4.1", "onnxruntime>=1.20.1", "transformers>=4.46.3"]
-inspect-tj-array = ["pymupdf>=1.24.11"]
+inspect-tj-array = ["pymupdf>=2.2"]
 check-pdf-structure = ["pypdf"]
-analyze-pdf-spacing = ["pymupdf>=1.24.11"]
+analyze-pdf-spacing = ["pymupdf>=2.2"]
 
 
 [tool.maturin]
