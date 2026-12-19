@@ -65,7 +65,7 @@ ocr = [
 [dependency-groups]
 dev = [
     # Linter and formatter (fast, all-in-one tool written in Rust)
-    "ruff>=0.1.0",
+    "ruff>=0.17.7",
     # Testing
     "pytest>=7.0",
     "pytest-cov>=4.0",
