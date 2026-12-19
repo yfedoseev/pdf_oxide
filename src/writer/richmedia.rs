@@ -384,6 +384,11 @@ pub struct RichMediaAnnotation {
     pub flags: AnnotationFlags,
     /// Contents/description
     pub contents: Option<String>,
+    /// A JPEG or PNG image shown in place of the content by a reader that
+    /// does not run it (the annotation's normal appearance, §12.5.5). Without
+    /// one the annotation's appearance is an empty rectangle with a grey
+    /// border.
+    pub poster: Option<Vec<u8>>,
 }
 
 impl RichMediaAnnotation {
@@ -396,7 +401,22 @@ impl RichMediaAnnotation {
             title: None,
             flags: AnnotationFlags::printable(),
             contents: None,
+            poster: None,
         }
+    }
+
+    /// Set the poster: a JPEG or PNG image, written as the annotation's
+    /// normal appearance (`/AP /N`) for readers that do not run the content
+    /// (§12.5.5). Without a poster the appearance is an empty rectangle with
+    /// a grey border, not a picture of the content.
+    ///
+    /// Fails for bytes that are neither a JPEG nor a PNG image. The image is
+    /// stretched to the annotation's rectangle, and a PNG's alpha channel is
+    /// not written.
+    pub fn with_poster(mut self, poster: Vec<u8>) -> crate::error::Result<Self> {
+        super::movie::MovieData::poster_image(&poster)?;
+        self.poster = Some(poster);
+        Ok(self)
     }
 
     /// Create a RichMedia annotation with a single video asset.
@@ -503,6 +523,13 @@ impl RichMediaAnnotation {
             dict.insert("Contents".to_string(), Object::text_string(contents));
         }
 
+        // The appearance for readers that do not run the content; the writer
+        // replaces it with the poster's when there is one.
+        dict.insert(
+            "AP".to_string(),
+            super::annotation_builder::empty_bordered_appearance(self.rect),
+        );
+
         // RichMediaContent - embedded content dictionary
         dict.insert("RichMediaContent".to_string(), Object::Dictionary(self.content.build()));
 
@@ -520,6 +547,16 @@ impl RichMediaAnnotation {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_built_richmedia_annotation_has_an_empty_bordered_appearance() {
+        let annot = RichMediaAnnotation::video(Rect::new(0.0, 0.0, 50.0, 20.0), "a.mp4", vec![1]);
+        let dict = annot.build(&[]);
+        let Some(Object::Dictionary(ap)) = dict.get("AP") else {
+            panic!("no /AP: {dict:?}");
+        };
+        assert!(matches!(ap.get("N"), Some(Object::Stream { .. })));
+    }
+
     use super::*;
 
     #[test]

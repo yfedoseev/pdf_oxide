@@ -1,321 +1,83 @@
-#![allow(clippy::manual_flatten)]
-//! Integration tests for OCR with actual PaddleOCR models
+//! The OCR models load, and the configuration that points at them is kept.
 //!
-//! These tests verify that the OCR module can load and initialize
-//! with actual ONNX/Paddle models.
+//! The models are found where the engine looks for them
+//! (`PDF_OXIDE_MODEL_DIR`, else the model cache) and are provisioned by
+//! `scripts/setup_ocr_models.sh`. Tests that load them run under the
+//! `ocr-model-tests` feature and fail if a model is missing; without the
+//! feature they are reported as ignored — never a pass that checked nothing.
+//! The configuration tests need no model and always run.
 
-#[cfg(feature = "ocr")]
-mod ocr_model_tests {
-    use pdf_oxide::ocr::{OcrConfig, TextDetector, TextRecognizer};
-    use std::path::Path;
+#![cfg(feature = "ocr")]
 
-    // Models are located in .models/ directory
-    const DET_MODEL_PATH: &str = ".models/ch_PP-OCRv3_det_infer/inference.pdmodel";
-    const REC_MODEL_PATH: &str = ".models/ch_PP-OCRv3_rec_infer/inference.pdmodel";
-    const DICT_PATH: &str = ".models/ppocr_keys_v1.txt";
+use pdf_oxide::extractors::auto::AutoExtractor;
+use pdf_oxide::ocr::{OcrConfig, TextDetector, TextRecognizer};
+use std::path::PathBuf;
 
-    fn models_exist() -> bool {
-        Path::new(DET_MODEL_PATH).exists()
-            && Path::new(REC_MODEL_PATH).exists()
-            && Path::new(DICT_PATH).exists()
-    }
-
-    // ========================================================================
-    // MODEL LOADING TESTS
-    // ========================================================================
-
-    #[test]
-    fn test_ocr_model_files_present() {
-        if models_exist() {
-            println!("✓ All OCR model files are present");
-            println!("  Detection model: {}", DET_MODEL_PATH);
-            println!("  Recognition model: {}", REC_MODEL_PATH);
-            println!("  Dictionary: {}", DICT_PATH);
-        } else {
-            println!("⚠ OCR models not found. Skipping model loading tests.");
-            println!("  Expected files:");
-            println!("  - {}", DET_MODEL_PATH);
-            println!("  - {}", REC_MODEL_PATH);
-            println!("  - {}", DICT_PATH);
-            println!("  Download models using: ./scripts/setup_ocr_models.sh");
-        }
-    }
-
-    #[test]
-    #[ignore] // Ignored by default as it requires ONNX initialization
-    fn test_ocr_detector_model_loading() {
-        if !models_exist() {
-            println!("Skipping: Models not present");
-            return;
-        }
-
-        let config = OcrConfig::builder()
-            .det_threshold(0.3)
-            .num_threads(4)
-            .build();
-
-        match TextDetector::new(DET_MODEL_PATH, config) {
-            Ok(_detector) => {
-                println!("✓ Detection model loaded successfully");
-            },
-            Err(e) => {
-                eprintln!("Failed to load detection model: {:?}", e);
-                panic!("Could not load detection model");
-            },
-        }
-    }
-
-    #[test]
-    #[ignore] // Ignored by default as it requires ONNX initialization
-    fn test_ocr_recognizer_model_loading() {
-        if !models_exist() {
-            println!("Skipping: Models not present");
-            return;
-        }
-
-        let config = OcrConfig::builder()
-            .rec_threshold(0.5)
-            .num_threads(4)
-            .build();
-
-        match TextRecognizer::new(REC_MODEL_PATH, DICT_PATH, config) {
-            Ok(_recognizer) => {
-                println!("✓ Recognition model loaded successfully");
-            },
-            Err(e) => {
-                eprintln!("Failed to load recognition model: {:?}", e);
-                panic!("Could not load recognition model");
-            },
-        }
-    }
-
-    #[test]
-    #[ignore] // Ignored by default as it requires ONNX initialization
-    fn test_ocr_both_models_load() {
-        if !models_exist() {
-            println!("Skipping: Models not present");
-            return;
-        }
-
-        let config = OcrConfig::default();
-
-        let det_result = TextDetector::new(DET_MODEL_PATH, config.clone());
-        let rec_result = TextRecognizer::new(REC_MODEL_PATH, DICT_PATH, config);
-
-        match (det_result, rec_result) {
-            (Ok(_), Ok(_)) => {
-                println!("✓ Both detection and recognition models loaded");
-            },
-            (Err(e), _) => panic!("Detection model failed: {:?}", e),
-            (_, Err(e)) => panic!("Recognition model failed: {:?}", e),
-        }
-    }
-
-    // ========================================================================
-    // MODEL CONFIGURATION TESTS
-    // ========================================================================
-
-    #[test]
-    fn test_ocr_config_with_model_paths() {
-        if !models_exist() {
-            println!("Skipping: Models not present");
-            return;
-        }
-
-        use std::path::PathBuf;
-
-        let det_path = PathBuf::from(DET_MODEL_PATH);
-        let rec_path = PathBuf::from(REC_MODEL_PATH);
-        let dict_path = PathBuf::from(DICT_PATH);
-
-        let config = OcrConfig::builder()
-            .det_model_path(det_path.clone())
-            .rec_model_path(rec_path.clone())
-            .dict_path(dict_path.clone())
-            .det_threshold(0.35)
-            .num_threads(4)
-            .build();
-
-        assert_eq!(config.det_model_path, Some(det_path));
-        assert_eq!(config.rec_model_path, Some(rec_path));
-        assert_eq!(config.dict_path, Some(dict_path));
-        assert!((config.det_threshold - 0.35).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn test_ocr_model_configuration_for_cpu_inference() {
-        // Configuration optimized for CPU-only inference
-        let config = OcrConfig::builder()
-            .det_threshold(0.35) // Balanced detection sensitivity
-            .box_threshold(0.55) // Balanced box filtering
-            .rec_threshold(0.50) // Balanced recognition confidence
-            .num_threads(4) // Typical CPU core count
-            .det_max_side(960) // Reasonable input size
-            .rec_target_height(48) // Standard recognition height
-            .max_candidates(1000) // Reasonable upper limit
-            .build();
-
-        assert_eq!(config.num_threads, 4);
-        assert_eq!(config.det_max_side, 960);
-        assert_eq!(config.rec_target_height, 48);
-        println!("✓ CPU-optimized OCR configuration created");
-    }
-
-    // ========================================================================
-    // PERFORMANCE METRICS TESTS
-    // ========================================================================
-
-    #[test]
-    fn test_ocr_model_path_information() {
-        println!("\n=== OCR Model Information ===");
-        println!("Detection Model:  {}", DET_MODEL_PATH);
-        println!("Recognition Model: {}", REC_MODEL_PATH);
-        println!("Dictionary:       {}", DICT_PATH);
-
-        if let Ok(metadata) = std::fs::metadata(DET_MODEL_PATH) {
-            println!(
-                "Detection size:   {} bytes ({:.1} MB)",
-                metadata.len(),
-                metadata.len() as f64 / 1024.0 / 1024.0
-            );
-        }
-
-        if let Ok(metadata) = std::fs::metadata(REC_MODEL_PATH) {
-            println!(
-                "Recognition size: {} bytes ({:.1} MB)",
-                metadata.len(),
-                metadata.len() as f64 / 1024.0 / 1024.0
-            );
-        }
-
-        if let Ok(metadata) = std::fs::metadata(DICT_PATH) {
-            println!("Dictionary size:  {} bytes", metadata.len());
-        }
-
-        println!("========================\n");
-    }
-
-    #[test]
-    fn test_ocr_dictionary_can_be_read() {
-        if !Path::new(DICT_PATH).exists() {
-            println!("Dictionary not found at {}", DICT_PATH);
-            return;
-        }
-
-        match std::fs::read_to_string(DICT_PATH) {
-            Ok(content) => {
-                let line_count = content.lines().count();
-                println!("✓ Dictionary loaded: {} characters", line_count);
-
-                // Show first few characters
-                let first_chars: Vec<&str> = content.lines().take(5).collect();
-                println!("  First characters: {:?}", first_chars);
-            },
-            Err(e) => {
-                eprintln!("Failed to read dictionary: {}", e);
-            },
-        }
-    }
-
-    // ========================================================================
-    // REALISTIC WORKFLOW TESTS (WITH MODELS)
-    // ========================================================================
-
-    #[test]
-    #[ignore] // Requires actual image data and model inference
-    fn test_ocr_workflow_legal_document_with_models() {
-        if !models_exist() {
-            println!("Skipping: Models not present");
-            return;
-        }
-
-        // Configuration for high-accuracy legal document OCR
-        let config = OcrConfig::builder()
-            .det_threshold(0.45) // Conservative detection
-            .box_threshold(0.65) // Conservative boxes
-            .rec_threshold(0.60) // Conservative recognition
-            .num_threads(4)
-            .detect_styles(true) // Preserve formatting
-            .build();
-
-        // In real usage, would load models here
-        let _det_result = TextDetector::new(DET_MODEL_PATH, config.clone());
-        let _rec_result = TextRecognizer::new(REC_MODEL_PATH, DICT_PATH, config);
-
-        // Would then process page images and extract text
-        println!("Legal document OCR workflow configured");
-    }
-
-    #[test]
-    #[ignore] // Requires actual image data and model inference
-    fn test_ocr_workflow_batch_processing_with_models() {
-        if !models_exist() {
-            println!("Skipping: Models not present");
-            return;
-        }
-
-        // Configuration for fast batch processing
-        let config = OcrConfig::builder()
-            .det_threshold(0.25) // Aggressive detection
-            .box_threshold(0.40) // Aggressive boxes
-            .num_threads(8) // More cores for batch
-            .det_max_side(512) // Smaller input
-            .build();
-
-        let _det_result = TextDetector::new(DET_MODEL_PATH, config.clone());
-        let _rec_result = TextRecognizer::new(REC_MODEL_PATH, DICT_PATH, config);
-
-        println!("Batch processing OCR workflow configured");
-    }
-
-    // ========================================================================
-    // VALIDATION TESTS
-    // ========================================================================
-
-    #[test]
-    fn test_ocr_models_directory_structure() {
-        let models_dir = Path::new(".models");
-        let det_dir = models_dir.join("ch_PP-OCRv3_det_infer");
-        let rec_dir = models_dir.join("ch_PP-OCRv3_rec_infer");
-
-        println!("\n=== Model Directory Structure ===");
-        if det_dir.exists() {
-            println!("Detection model directory: ✓");
-            if let Ok(entries) = std::fs::read_dir(&det_dir) {
-                for entry in entries {
-                    if let Ok(entry) = entry {
-                        println!("  - {}", entry.path().display());
-                    }
-                }
-            }
-        } else {
-            println!("Detection model directory: ✗");
-        }
-
-        if rec_dir.exists() {
-            println!("Recognition model directory: ✓");
-            if let Ok(entries) = std::fs::read_dir(&rec_dir) {
-                for entry in entries {
-                    if let Ok(entry) = entry {
-                        println!("  - {}", entry.path().display());
-                    }
-                }
-            }
-        } else {
-            println!("Recognition model directory: ✗");
-        }
-        println!("================================\n");
-    }
+/// A provisioned model file, which must be there.
+fn model(name: &str) -> PathBuf {
+    let path = AutoExtractor::model_cache_dir().join(name);
+    assert!(
+        path.is_file(),
+        "OCR model {} missing — run scripts/setup_ocr_models.sh or set PDF_OXIDE_MODEL_DIR",
+        path.display()
+    );
+    path
 }
 
-// ============================================================================
-// TESTS FOR WHEN OCR FEATURE IS NOT ENABLED
-// ============================================================================
+#[test]
+#[cfg_attr(not(feature = "ocr-model-tests"), ignore)]
+fn test_the_detection_model_loads() {
+    TextDetector::new(model("det.onnx"), OcrConfig::default()).expect("load det.onnx");
+}
 
-#[cfg(not(feature = "ocr"))]
-mod ocr_models_not_enabled_tests {
-    #[test]
-    fn test_ocr_models_feature_disabled() {
-        println!("OCR feature is not enabled - model tests skipped");
-    }
+#[test]
+#[cfg_attr(not(feature = "ocr-model-tests"), ignore)]
+fn test_the_recognition_model_loads_with_its_dictionary() {
+    TextRecognizer::new(model("rec.onnx"), model("en_dict.txt"), OcrConfig::default())
+        .expect("load rec.onnx with en_dict.txt");
+}
+
+#[test]
+#[cfg_attr(not(feature = "ocr-model-tests"), ignore)]
+fn test_the_dictionary_lists_characters() {
+    let dict = std::fs::read_to_string(model("en_dict.txt")).expect("read en_dict.txt");
+    let entries = dict.lines().filter(|l| !l.is_empty()).count();
+    assert!(entries > 50, "a recognition dictionary lists its characters, got {entries}");
+}
+
+#[test]
+fn test_ocr_config_keeps_model_paths() {
+    let (det, rec, dict) = (
+        PathBuf::from("models/det.onnx"),
+        PathBuf::from("models/rec.onnx"),
+        PathBuf::from("models/en_dict.txt"),
+    );
+    let config = OcrConfig::builder()
+        .det_model_path(det.clone())
+        .rec_model_path(rec.clone())
+        .dict_path(dict.clone())
+        .det_threshold(0.35)
+        .num_threads(4)
+        .build();
+    assert_eq!(config.det_model_path, Some(det));
+    assert_eq!(config.rec_model_path, Some(rec));
+    assert_eq!(config.dict_path, Some(dict));
+    assert!((config.det_threshold - 0.35).abs() < f32::EPSILON);
+}
+
+#[test]
+fn test_ocr_config_for_cpu_inference_is_kept() {
+    let config = OcrConfig::builder()
+        .det_threshold(0.35)
+        .box_threshold(0.55)
+        .rec_threshold(0.50)
+        .num_threads(4)
+        .det_max_side(960)
+        .rec_target_height(48)
+        .max_candidates(1000)
+        .build();
+    assert_eq!(config.num_threads, 4);
+    assert_eq!(config.det_max_side, 960);
+    assert_eq!(config.rec_target_height, 48);
+    assert_eq!(config.max_candidates, 1000);
 }

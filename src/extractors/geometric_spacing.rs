@@ -1,26 +1,29 @@
-//! Geometric space detection - pdfplumber-style single rule.
-//!
-//! This module implements position-based space detection without heuristics,
-//! confidence scoring, or document-type awareness. The algorithm is:
+//! Geometric space detection by one margin rule, kept for the deprecated
+//! Markdown converter.
 //!
 //! ```text
 //! insert_space = (prev.x1 + margin) < next.x0
 //! where margin = word_margin * max(prev.width, prev.height)
 //! ```
 //!
-//! This matches pdfplumber and pdfminer.six LAParams approach, achieving
-//! 0 spurious spaces on policy documents and maintaining quality on academic papers.
-//!
-//! Reference: pdfplumber (<https://github.com/jsvine/pdfplumber>)
-//! Reference: pdfminer.six LAParams (word_margin parameter)
+//! No extraction path reads this module: each surface decides the space
+//! between two runs on one line by its own bar
+//! (`pipeline::converters::word_space_bar`). Its items are deprecated, and
+//! removal is planned for 0.4.0.
 
-use crate::layout::TextSpan;
+// The module's own items use one another.
+#![allow(deprecated)]
+
+use crate::model::TextSpan;
 
 /// Result of geometric space detection.
 ///
-/// Per pdfplumber architecture: spaces are determined purely by position.
-/// No confidence scoring, no heuristics, no document-type awareness.
+/// Spaces are determined purely by position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[deprecated(
+    since = "0.3.79",
+    note = "no extraction path reads it: each surface decides a word space between two runs by its own bar, in `pipeline::converters::word_space_bar`; removal is planned for 0.4.0"
+)]
 pub struct SpaceInsertion {
     /// Whether to insert a space between characters/spans
     pub insert: bool,
@@ -42,13 +45,16 @@ impl SpaceInsertion {
 
 /// Configuration for geometric space detection.
 ///
-/// Matches pdfplumber/pdfminer.six LAParams approach. This single parameter
-/// replaces the previous 5+ threshold parameters in the old system.
+/// One margin, as a ratio of the previous character's size.
 #[derive(Debug, Clone, Copy)]
+#[deprecated(
+    since = "0.3.79",
+    note = "no extraction path reads it: each surface decides a word space between two runs by its own bar, in `pipeline::converters::word_space_bar`; removal is planned for 0.4.0"
+)]
 pub struct SpacingConfig {
     /// Word margin as ratio of character size.
     ///
-    /// Default: 0.1 (matches pdfminer.six default)
+    /// Default: 0.1
     ///
     /// - Lower values (0.05): More spaces inserted, catches tight kerning
     /// - Higher values (0.15): Fewer spaces, more conservative
@@ -86,7 +92,7 @@ impl SpacingConfig {
 
 /// Determine if space should be inserted between consecutive spans.
 ///
-/// Uses pdfplumber's single geometric rule: if the gap between spans
+/// Uses a single geometric rule: if the gap between spans
 /// exceeds a margin relative to character size, insert a space.
 ///
 /// # Algorithm
@@ -105,6 +111,10 @@ impl SpacingConfig {
 /// # Returns
 ///
 /// `SpaceInsertion` indicating whether to insert a space.
+#[deprecated(
+    since = "0.3.79",
+    note = "no extraction path reads it: each surface decides a word space between two runs by its own bar, in `pipeline::converters::word_space_bar`; removal is planned for 0.4.0"
+)]
 pub fn should_insert_space(
     prev: &TextSpan,
     next: &TextSpan,
@@ -120,7 +130,7 @@ pub fn should_insert_space(
     let next_left = next.bbox.left();
     let gap = next_left - prev_right;
 
-    // Use character size for relative margin (pdfplumber approach)
+    // Use character size for relative margin
     let char_size = prev.bbox.width.max(prev.bbox.height);
     let margin = config.word_margin * char_size;
 
@@ -142,11 +152,13 @@ fn has_boundary_whitespace(prev: &str, next: &str) -> bool {
 mod tests {
     use super::*;
     use crate::geometry::Rect;
-    use crate::layout::{Color, FontWeight};
+    use crate::model::{Color, FontWeight};
 
     fn make_span(text: &str, x: f32, width: f32) -> TextSpan {
         TextSpan {
             provenance: None,
+            snap_shift: 0.0,
+            drawn_parts: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: text.to_string(),
@@ -160,6 +172,7 @@ mod tests {
             mcid: None,
             mcid_scope: None,
             sequence: 0,
+            bdc_seq: 0,
             split_boundary_before: false,
             offset_semantic: false,
             char_spacing: 0.0,
@@ -170,10 +183,17 @@ mod tests {
             char_x_offsets: Vec::new(),
             heading_level: None,
             rotation_degrees: 0.0,
+            bidi_settled: false,
             wmode: 0,
             rtl_draw_logical: false,
+            visual_order: false,
             mirrored: false,
             page_rotation_applied: 0,
+            render_mode: 0,
+            replacement_text: false,
+            caps: Default::default(),
+            clipped: false,
+            font_key: 0,
         }
     }
 

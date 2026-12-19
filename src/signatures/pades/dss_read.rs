@@ -1,5 +1,4 @@
-//! Document Security Store reader (#235, feature plan §3.3 / §5.2,
-//! TODO #9).
+//! Document Security Store reader.
 //!
 //! Parses the Catalog `/DSS` dictionary (ISO 32000-2:2020 §12.8.4.3 /
 //! ETSI EN 319 142-1): `/Certs`, `/CRLs`, `/OCSPs` are arrays of
@@ -11,7 +10,7 @@
 //! step is split out so it is fully unit-testable against synthetic
 //! objects without a real PDF (the EU DSS validator is the *writer*'s
 //! conformance oracle; the reader is proven here + by a checked-in
-//! reference sample per the feature plan §5.5).
+//! reference sample).
 
 use super::{DocumentSecurityStore, VriEntry};
 use crate::document::PdfDocument;
@@ -66,7 +65,11 @@ pub fn parse_dss(dss: &Object, resolve: &Resolver) -> DocumentSecurityStore {
 
     if let Some(vri_obj) = d.get("VRI").and_then(|o| deref(o, resolve)) {
         if let Some(vri_dict) = vri_obj.as_dict() {
-            for (key, val) in vri_dict {
+            // By digest: a dictionary's entries carry no order (§7.3.7), and
+            // iterating the HashMap listed the same DSS differently per parse.
+            let mut entries: Vec<(&String, &Object)> = vri_dict.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            for (key, val) in entries {
                 // The /Type key (if present) is not a VRI entry.
                 if key == "Type" {
                     continue;
@@ -215,5 +218,27 @@ mod tests {
         let dss = dict(&[("Certs", Object::Array(vec![stream(b"INLINE")]))]);
         let s = parse_dss(&dss, &resolve);
         assert_eq!(s.certificates, vec![b"INLINE".to_vec()]);
+    }
+
+    /// `/VRI` is a dictionary, and a dictionary's entries carry no order
+    /// (ISO 32000-1:2008 §7.3.7); the entries were pushed in `HashMap`
+    /// iteration order, so the same DSS listed its VRI differently per
+    /// parse. They come out by signature digest.
+    #[test]
+    fn test_vri_entries_come_out_in_digest_order() {
+        let digests = ["C3C3", "A1A1", "D4D4", "B2B2", "E5E5"];
+        let parse = || {
+            let vri: Vec<(&str, Object)> = digests.iter().map(|d| (*d, dict(&[]))).collect();
+            let dss = dict(&[("VRI", dict(&vri))]);
+            let resolve = |_: ObjectRef| None;
+            parse_dss(&dss, &resolve)
+                .vri
+                .into_iter()
+                .map(|e| e.signature_digest)
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..8 {
+            assert_eq!(parse(), vec!["A1A1", "B2B2", "C3C3", "D4D4", "E5E5"]);
+        }
     }
 }

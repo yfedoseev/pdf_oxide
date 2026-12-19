@@ -92,7 +92,7 @@ fn round_trip_hebrew() {
     // Hebrew is RTL but at this layer (no shaping) we just round-trip
     // the codepoints as-is. Phase LAYOUT will add proper BiDi.
     //
-    // v0.3.54 (#537): the extractor now runs a geometric visual-vs-
+    // v0.3.54: the extractor now runs a geometric visual-vs-
     // logical detector over RTL runs. Our writer above draws Hebrew
     // glyphs in *input-stream order* at increasing x (no shaping),
     // which the detector correctly classifies as visual-order and
@@ -140,12 +140,11 @@ fn pdf_validates_as_pdf_1_7() {
 }
 
 #[test]
-fn unknown_font_resource_silently_noops() {
-    // Caller passes a resource name we never registered. Should not
-    // panic; the page just has no text.
+fn unknown_font_resource_fails_the_build() {
+    // Caller passes a resource name we never registered. It does not
+    // panic, and the text is not dropped silently: `finish` fails.
     let mut writer = PdfWriter::new();
     let mut page = writer.add_letter_page();
     page.add_embedded_text("ignored", 100.0, 700.0, "EF999", 12.0);
-    let bytes = writer.finish().expect("must finish despite unknown font");
-    assert!(bytes.starts_with(b"%PDF-1.7"));
+    assert!(writer.finish().is_err(), "text in an unknown font was dropped silently");
 }

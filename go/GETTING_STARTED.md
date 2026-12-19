@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- **Go 1.21+**
+- **Go 1.26+**
 - **One of:**
   - **CGo + C compiler** (gcc, clang, or MSVC) — default, full API coverage.
   - **CGO_ENABLED=0** — pure-Go build via the [purego](https://github.com/ebitengine/purego) backend (read-side API only).

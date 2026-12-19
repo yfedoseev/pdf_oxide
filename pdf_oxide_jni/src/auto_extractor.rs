@@ -18,10 +18,14 @@ use crate::error::throw_pdf;
 
 /// SAFETY: see [`crate::pdf_document::doc_ref`].
 #[inline]
-unsafe fn doc_ref<'h>(handle: jlong) -> &'h PdfDocument {
-    debug_assert!(handle != 0, "JNI: AutoExtractor handle was 0");
+unsafe fn doc_ref<'h>(handle: jlong) -> Result<&'h PdfDocument, JniError> {
+    // Checked in every build: a `debug_assert!` compiled out of the shipped
+    // release library, which then dereferenced a zero handle.
+    if handle == 0 {
+        return Err(JniError::NullPtr("AutoExtractor handle"));
+    }
     // SAFETY: caller upholds the unsafe fn contract — handle was checked by the JNI panic-barrier and Java's checked-handle pattern guarantees non-null + valid lifetime.
-    unsafe { &*(handle as *const PdfDocument) }
+    Ok(unsafe { &*(handle as *const PdfDocument) })
 }
 
 /// Map Rust `PageKind` → Java `PageClass` ordinal:
@@ -52,7 +56,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_AutoExtractor_nativeClassifyPageOrdina
 ) -> jint {
     env.with_env(|env| -> Result<jint, JniError> {
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         match doc.classify_page(page_index as usize) {
             Ok(c) => Ok(page_class_ordinal(c.kind)),
             Err(e) => {
@@ -78,7 +82,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_AutoExtractor_nativeExtractPageJson<'l
 ) -> JString<'local> {
     env.with_env(|env| -> Result<JString<'local>, JniError> {
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         let extractor = RsAutoExtractor::new();
         match extractor.extract_page(doc, page_index as usize) {
             Ok(page) => {
@@ -88,7 +92,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_AutoExtractor_nativeExtractPageJson<'l
                     // invalid JSON if `e` contained quotes/backslashes.
                     serde_json::json!({ "_serde_error": e.to_string() }).to_string()
                 });
-                Ok(env.new_string(json)?)
+                Ok(crate::java_string(env, json)?)
             },
             Err(e) => {
                 throw_pdf(env, &e)?;
@@ -109,7 +113,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_AutoExtractor_nativeExtractDocumentJso
 ) -> JString<'local> {
     env.with_env(|env| -> Result<JString<'local>, JniError> {
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         let extractor = RsAutoExtractor::new();
         match extractor.extract_document(doc) {
             Ok(d) => {
@@ -119,7 +123,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_AutoExtractor_nativeExtractDocumentJso
                     // invalid JSON if `e` contained quotes/backslashes.
                     serde_json::json!({ "_serde_error": e.to_string() }).to_string()
                 });
-                Ok(env.new_string(json)?)
+                Ok(crate::java_string(env, json)?)
             },
             Err(e) => {
                 throw_pdf(env, &e)?;
@@ -140,7 +144,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_AutoExtractor_nativeClassifyDocumentOr
 ) -> jni::sys::jintArray {
     env.with_env(|env| -> Result<jni::sys::jintArray, JniError> {
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         match doc.classify_document() {
             Ok(c) => {
                 let ords: Vec<jint> = c.pages.iter().map(|k| page_class_ordinal(*k)).collect();

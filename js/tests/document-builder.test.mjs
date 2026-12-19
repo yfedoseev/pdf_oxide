@@ -7,7 +7,7 @@
 //   * EmbeddedFont from file and bytes
 //   * PageBuilder content + annotation methods
 //   * AES-256 encryption (saveEncrypted / toBytesEncrypted)
-//   * CJK round-trip via extract_text (the #382 cross-language gate)
+//   * CJK round-trip via extract_text (the an earlier report cross-language gate)
 //   * Subset pipeline is wired (PDF much smaller than face)
 //   * HTML+CSS pipeline (Phase 2)
 //

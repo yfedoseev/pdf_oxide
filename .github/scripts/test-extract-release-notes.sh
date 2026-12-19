@@ -1,5 +1,5 @@
 #!/bin/bash
-# Regression tests for extract-release-notes.sh (issue #506).
+# Regression tests for extract-release-notes.sh.
 #
 # Covers the bug classes that shipped three consecutive wrong release titles:
 #   * missing version section            → must fail loudly (not silent)

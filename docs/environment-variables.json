@@ -1,0 +1,810 @@
+{
+ "about": "Every environment variable the pdf_oxide code reads: the library, the bindings and their installers and builds, the tests, and the repository's scripts. `supported` variables are the project's own; `external` ones are defined by another tool or the operating system and listed so that every read is accounted for; a `deprecated` name still works when its replacement is unset, warns once, and names its replacement; when both are set to different values the new name wins and the warning names both. scripts/check_env_registry.py fails when code reads a variable missing here.",
+ "version": 1,
+ "loader_order": "A binding that loads the pdf_oxide native library at run time looks for it in one order: (1) `PDF_OXIDE_LIB_PATH`, the library file itself — set to a file that does not exist, or to a directory, loading fails naming it instead of falling back; (2) `PDF_OXIDE_LIB_DIR`, a directory holding the library under its platform name (a directory without it is passed over); (3) the copy the package installed or bundles; (4) the build of a source checkout: PHP and Ruby look in `target/release` at the repository root the package sits in; Dart and Julia look in `../target/release` and `target/release` relative to the current directory, a convenience for working in a checkout that only applies when the package installed no library — in production install the library or set the variables; (5) the system loader's search path. Whichever it finds, the loader then compares the library's `pdf_oxide_version()` with its own version and fails naming both when they differ. Because the C++, Elixir, Objective-C, R and Zig builds read the same two variables, a shell that exports them for a development build makes these loaders use that build too. Each loader below reads the two variables in that order, which scripts/check_env_registry.py checks.",
+ "native_loaders": [
+  {
+   "binding": "C#",
+   "file": "csharp/PdfOxide/Internal/NativeLibraryLoader.cs"
+  },
+  {
+   "binding": "Dart",
+   "file": "dart/lib/pdf_oxide.dart"
+  },
+  {
+   "binding": "Go (purego, `CGO_ENABLED=0`)",
+   "file": "go/pdf_oxide_purego.go"
+  },
+  {
+   "binding": "Julia",
+   "file": "julia/src/PdfOxide.jl"
+  },
+  {
+   "binding": "PHP",
+   "file": "php/src/FFI/NativeLibrary.php"
+  },
+  {
+   "binding": "Ruby",
+   "file": "ruby/lib/pdf_oxide/ffi/library.rb"
+  }
+ ],
+ "loader_notes": "The other bindings do not load the library at run time by name. Python and Node.js ship it inside their extension module, and WASM is the library compiled to WebAssembly. Java, Kotlin, Scala and Clojure load the JNI library `pdf_oxide_jni` (Java: system property `fyi.oxide.pdf.lib.path`; the Kotlin, Scala and Clojure builds: `PDF_OXIDE_JNI_LIB`). Go with cgo, C++, Elixir, Objective-C, R, Swift and Zig link against the library when they are built: the Elixir and Objective-C Makefiles and R's `configure` read `PDF_OXIDE_LIB_DIR` and `PDF_OXIDE_INCLUDE_DIR`, CMake and `zig build` take options of the same names (`-DPDF_OXIDE_LIB_DIR=...`), Swift reads `pdf_oxide.pc` (written by `swift/scripts/write-pkg-config.sh`), and Go's installer writes the cgo flags; at run time the system loader finds the library.",
+ "variables": [
+  {
+   "name": "PDF_OXIDE_MAX_DECOMPRESS_MB",
+   "kind": "runtime",
+   "status": "supported",
+   "purpose": "Upper bound, in MiB, on the bytes one compressed stream may decode to; a stream that would decode past it fails instead of exhausting memory.",
+   "default": "256 MiB (`DEFAULT_MAX_DECOMPRESSED_BYTES`); `0` or a value that is not a whole number logs a warning and keeps the default",
+   "read_by": [
+    "src/decoders/flate.rs"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_MODEL_DIR",
+   "kind": "runtime",
+   "status": "supported",
+   "purpose": "Directory holding the OCR and layout model files.",
+   "default": "`<cache>/pdf_oxide/models`, where `<cache>` is `XDG_CACHE_HOME`, else `~/.cache` (`%LOCALAPPDATA%` on Windows)",
+   "read_by": [
+    "src/extractors/auto.rs",
+    "src/ocr/backend.rs",
+    "tests/test_ocr.rs"
+   ]
+  },
+  {
+   "name": "ORT_DYLIB_PATH",
+   "kind": "runtime",
+   "status": "external",
+   "purpose": "Path of the ONNX Runtime shared library loaded by the native-ONNX OCR backend (`ocr` feature). The Python package sets it to the copy it bundles when it is unset.",
+   "default": "unset: the backend reports that ONNX Runtime is unavailable",
+   "read_by": [
+    "go/ocr_unclip_verify_test.go",
+    "python/pdf_oxide/__init__.py",
+    "src/ocr/backend.rs"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_LIB_PATH",
+   "kind": "runtime",
+   "status": "supported",
+   "purpose": "Full path of the pdf_oxide native library (`libpdf_oxide.so`, `.dylib`, `pdf_oxide.dll`) a binding loads at run time. Checked first; set to a file that does not exist it is an error, not a fallback.",
+   "default": "unset",
+   "read_by": [
+    "csharp/PdfOxide/Internal/NativeLibraryLoader.cs",
+    "dart/lib/pdf_oxide.dart",
+    "dart/test/list_reads_match_the_per_field_getters_test.dart",
+    "dart/test/native_install_test.dart",
+    "go/a_wrong_password_is_refused_test.go",
+    "go/pdf_oxide_purego.go",
+    "go/pdf_oxide_purego_test.go",
+    "go/signing_into_an_existing_signature_field_test.go",
+    "julia/src/PdfOxide.jl",
+    "julia/test/native_install.jl",
+    "php/src/FFI/NativeLibrary.php",
+    "php/tests/bootstrap.php",
+    "ruby/lib/pdf_oxide/ffi/library.rb",
+    "ruby/spec/native_library_lookup_spec.rb"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_LIB_DIR",
+   "kind": "runtime",
+   "status": "supported",
+   "purpose": "Directory holding the pdf_oxide native library. A runtime loader looks there second, after `PDF_OXIDE_LIB_PATH`; a binding built against the C header (C++, Elixir, Objective-C, R, Swift, Zig) links against the library in it.",
+   "default": "unset (each build names its default, normally `../target/release`)",
+   "read_by": [
+    ".github/workflows/cpp.yml",
+    ".github/workflows/elixir.yml",
+    ".github/workflows/julia.yml",
+    ".github/workflows/objc.yml",
+    ".github/workflows/php.yml",
+    ".github/workflows/r.yml",
+    ".github/workflows/swift.yml",
+    ".github/workflows/zig.yml",
+    "csharp/PdfOxide/Internal/NativeLibraryLoader.cs",
+    "dart/lib/pdf_oxide.dart",
+    "dart/test/native_install_test.dart",
+    "elixir/Makefile",
+    "go/native_library_lookup_purego_test.go",
+    "go/pdf_oxide_purego.go",
+    "julia/src/PdfOxide.jl",
+    "julia/test/native_install.jl",
+    "objc/Makefile",
+    "php/src/FFI/NativeLibrary.php",
+    "php/tests/bootstrap.php",
+    "r/configure",
+    "ruby/lib/pdf_oxide/ffi/library.rb",
+    "ruby/spec/native_library_lookup_spec.rb"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_INCLUDE_DIR",
+   "kind": "build",
+   "status": "supported",
+   "purpose": "Directory holding `pdf_oxide_c/pdf_oxide.h`, for bindings compiled against the C header.",
+   "default": "unset (each build names its default, normally `../include`)",
+   "read_by": [
+    ".github/workflows/cpp.yml",
+    ".github/workflows/objc.yml",
+    ".github/workflows/swift.yml",
+    ".github/workflows/zig.yml",
+    "elixir/Makefile",
+    "objc/Makefile",
+    "r/configure"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_JNI_LIB",
+   "kind": "build",
+   "status": "supported",
+   "purpose": "Full path of the JNI library (`libpdf_oxide_jni`) the Kotlin, Scala and Clojure builds load in their tests. The Java package itself reads the system property `fyi.oxide.pdf.lib.path` instead.",
+   "default": "`../target/release/libpdf_oxide_jni.so`",
+   "read_by": [
+    ".github/workflows/clojure.yml",
+    ".github/workflows/kotlin.yml",
+    ".github/workflows/scala.yml",
+    "kotlin/build.gradle.kts",
+    "scala/build.sbt"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_CDYLIB_PATH",
+   "kind": "runtime",
+   "status": "deprecated",
+   "purpose": "Former name of `PDF_OXIDE_LIB_PATH` in the PHP and Ruby loaders and the Ruby gem packaging task. Read only when `PDF_OXIDE_LIB_PATH` is unset, with a deprecation warning; when both are set and differ, `PDF_OXIDE_LIB_PATH` wins and the warning names both.",
+   "default": "unset",
+   "read_by": [
+    "php/src/FFI/NativeLibrary.php",
+    "ruby/lib/pdf_oxide/ffi/library.rb",
+    "ruby/spec/native_library_lookup_spec.rb"
+   ],
+   "replaced_by": "PDF_OXIDE_LIB_PATH",
+   "alias_readers": [
+    "php/src/FFI/NativeLibrary.php",
+    "ruby/lib/pdf_oxide/ffi/library.rb",
+    "ruby/spec/native_library_lookup_spec.rb"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_AUTO_DOWNLOAD",
+   "kind": "install",
+   "status": "deprecated",
+   "purpose": "Former PHP switch: `0` stopped only the first-use download. `PDF_OXIDE_SKIP_DOWNLOAD=1` now stops both the install-time and the first-use download; `PDF_OXIDE_AUTO_DOWNLOAD=0` is still read when `PDF_OXIDE_SKIP_DOWNLOAD` is unset, with a deprecation notice.",
+   "default": "unset",
+   "read_by": [
+    "php/src/FFI/NativeLibrary.php"
+   ],
+   "replaced_by": "PDF_OXIDE_SKIP_DOWNLOAD",
+   "alias_readers": [
+    "php/src/FFI/NativeLibrary.php"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_SKIP_DOWNLOAD",
+   "kind": "install",
+   "status": "supported",
+   "purpose": "`1` stops a package from downloading the native library: the install step (PHP Composer plugin and script, Julia `Pkg.build`) and PHP's first-use download. You provide the library (`PDF_OXIDE_LIB_PATH` or `PDF_OXIDE_LIB_DIR`).",
+   "default": "downloads",
+   "read_by": [
+    "julia/deps/build.jl",
+    "php/scripts/download-native-lib.php",
+    "php/src/FFI/NativeLibrary.php"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_NATIVE_BASE_URL",
+   "kind": "install",
+   "status": "supported",
+   "purpose": "Base URL of the release assets a package installer downloads the native library from (a mirror).",
+   "default": "the project's GitHub release download URL",
+   "read_by": [
+    "dart/lib/src/native_install.dart",
+    "julia/src/install.jl",
+    "php/scripts/download-native-lib.php"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_NATIVE_VERSION",
+   "kind": "install",
+   "status": "supported",
+   "purpose": "PHP installer: the release version of the native library to download.",
+   "default": "the package version",
+   "read_by": [
+    "php/scripts/download-native-lib.php"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_CACHE_DIR",
+   "kind": "install",
+   "status": "supported",
+   "purpose": "Root of the per-user cache the Dart and Julia installers put the native library in.",
+   "default": "Dart: the platform cache directory; Julia: `<depot>/pdf_oxide`",
+   "read_by": [
+    "dart/lib/src/native_install.dart",
+    "julia/src/install.jl"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_INSTALL_DIR",
+   "kind": "install",
+   "status": "supported",
+   "purpose": "Directory `install.sh` / `install.ps1` put the CLI binary in.",
+   "default": "`~/.local/bin` (Windows: `%LOCALAPPDATA%\\pdf_oxide\\bin`)",
+   "read_by": [
+    "install.ps1",
+    "install.sh"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_RELEASE_BASE",
+   "kind": "install",
+   "status": "supported",
+   "purpose": "Base URL `install.sh` / `install.ps1` download release assets from.",
+   "default": "the project's GitHub release download URL",
+   "read_by": [
+    "install.ps1",
+    "install.sh"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_VERSION",
+   "kind": "install",
+   "status": "supported",
+   "purpose": "Release `install.sh` / `install.ps1` install.",
+   "default": "the latest release",
+   "read_by": [
+    "install.ps1",
+    "install.sh"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_GEM_PLATFORM",
+   "kind": "build",
+   "status": "supported",
+   "purpose": "Ruby: build a platform gem for this platform, carrying the native library.",
+   "default": "unset: the pure-Ruby gem",
+   "read_by": [
+    "ruby/pdf_oxide.gemspec"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_RSRC",
+   "kind": "build",
+   "status": "supported",
+   "purpose": "R `configure`: a local copy of the Rust source bundle, used instead of downloading it.",
+   "default": "downloads the bundle",
+   "read_by": [
+    "r/configure"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_FEATURES",
+   "kind": "build",
+   "status": "supported",
+   "purpose": "R `configure`: the Cargo features the bundled library is built with.",
+   "default": "`rendering,signatures,barcodes,tsa-client,system-fonts`",
+   "read_by": [
+    "r/configure"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_CARGO_TARGET",
+   "kind": "build",
+   "status": "supported",
+   "purpose": "R `configure`: a Cargo target triple to build the bundled library for.",
+   "default": "the host",
+   "read_by": [
+    "r/configure"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_CORPUS",
+   "kind": "test",
+   "status": "supported",
+   "purpose": "Root(s) of the private PDF corpus, separated like `PATH` (`:`; `;` on Windows). Rust and Python corpus tests look documents up by file name under every root; a script that needs one root uses the first; a script that reports per corpus names each root by its last path component.",
+   "default": "unset: corpus tests fail with a message naming the variable (they are ignored unless the `corpus-tests` feature is on)",
+   "read_by": [
+    "scripts/corpus_env.py",
+    "scripts/corpus_env.sh",
+    "tests/common/corpus.rs",
+    "tests/test_corpus_extraction_quality.rs",
+    "tests/test_editor_api_regression.rs",
+    "tests/test_icc_cmyk_conversion.rs",
+    "tests/test_no_absolute_fixture_paths.rs",
+    "tests/test_spatial_filter_and_font_stats.rs",
+    "tools/probes/analyze_office_conversion.rs"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_CORPUS_FILE",
+   "kind": "test",
+   "status": "deprecated",
+   "purpose": "Former full path of the one mixed body-and-figure PDF a span-exclusion test reads; the test now looks the document up under `PDF_OXIDE_CORPUS`. Read first when set, with a warning.",
+   "default": "unset",
+   "read_by": [
+    "tests/test_spatial_filter_and_font_stats.rs"
+   ],
+   "replaced_by": "PDF_OXIDE_CORPUS",
+   "alias_readers": [
+    "tests/test_spatial_filter_and_font_stats.rs"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_CORPORA",
+   "kind": "tooling",
+   "status": "deprecated",
+   "purpose": "Former `name=path` list of corpora used by the benchmark scripts. Read only when `PDF_OXIDE_CORPUS` is unset, with a warning.",
+   "default": "unset",
+   "read_by": [
+    "scripts/corpus_env.py"
+   ],
+   "replaced_by": "PDF_OXIDE_CORPUS",
+   "alias_readers": [
+    "scripts/corpus_env.py"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_TESTS_DIR",
+   "kind": "tooling",
+   "status": "deprecated",
+   "purpose": "Former name of the corpus root used by the regression scripts and probes. Read only when `PDF_OXIDE_CORPUS` is unset, with a warning.",
+   "default": "unset",
+   "read_by": [
+    "scripts/corpus_env.py",
+    "scripts/corpus_env.sh",
+    "tools/probes/analyze_office_conversion.rs"
+   ],
+   "replaced_by": "PDF_OXIDE_CORPUS",
+   "alias_readers": [
+    "scripts/corpus_env.py",
+    "scripts/corpus_env.sh",
+    "tools/probes/analyze_office_conversion.rs"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_BASELINE_EXAMPLES",
+   "kind": "tooling",
+   "status": "supported",
+   "purpose": "Regression harness: the `target/release/examples` directory of the baseline build.",
+   "default": "`/tmp/base-rel/target/release/examples`",
+   "read_by": [
+    "scripts/regression_harness.py"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_ORACLES_REQUIRED",
+   "kind": "test",
+   "status": "supported",
+   "purpose": "`1` makes a test whose external checking tool (an oracle) is missing fail instead of skip.",
+   "default": "unset: a missing oracle skips with a printed reason",
+   "read_by": [
+    "tests/common/oracles.rs"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_REGENERATE_FIXTURES",
+   "kind": "test",
+   "status": "supported",
+   "purpose": "Set to rewrite the binding fixtures from their generators instead of checking them.",
+   "default": "unset: check",
+   "read_by": [
+    "tests/test_binding_fixtures_match_their_generators.rs"
+   ]
+  },
+  {
+   "name": "PDF_OXIDE_TSA_URL",
+   "kind": "test",
+   "status": "supported",
+   "purpose": "Java integration test: a time-stamp authority URL to sign against.",
+   "default": "unset: the test is skipped",
+   "read_by": [
+    "java/src/test/java/fyi/oxide/pdf/PdfSignerSignIntegrationTest.java"
+   ]
+  },
+  {
+   "name": "COVERAGE_LCOV",
+   "kind": "test",
+   "status": "external",
+   "purpose": "Ruby specs: `1` writes an LCOV coverage report.",
+   "default": "unset",
+   "read_by": [
+    "ruby/spec/spec_helper.rb"
+   ]
+  },
+  {
+   "name": "CGO_ENABLED",
+   "kind": "test",
+   "status": "external",
+   "purpose": "Go tests: `0` selects the purego backend, which needs `PDF_OXIDE_LIB_PATH`.",
+   "default": "Go's default",
+   "read_by": [
+    "go/a_wrong_password_is_refused_test.go",
+    "go/signing_into_an_existing_signature_field_test.go"
+   ]
+  },
+  {
+   "name": "DEBUG_DATES",
+   "kind": "tooling",
+   "status": "external",
+   "purpose": "Office-conversion probe: print the date fields it parses.",
+   "default": "unset",
+   "read_by": [
+    "tools/probes/analyze_office_conversion.rs"
+   ]
+  },
+  {
+   "name": "OFFICE_OXIDE_TESTS_DIR",
+   "kind": "tooling",
+   "status": "external",
+   "purpose": "Office-conversion probe: root of the Office document corpus.",
+   "default": "unset: the probe exits naming the variable",
+   "read_by": [
+    "tools/probes/analyze_office_conversion.rs"
+   ]
+  },
+  {
+   "name": "DUMP_OPEN",
+   "kind": "tooling",
+   "status": "external",
+   "purpose": "`dump_corpus` example: `path` opens each document from its path instead of from bytes.",
+   "default": "from bytes",
+   "read_by": [
+    "examples/dump_corpus.rs"
+   ]
+  },
+  {
+   "name": "DUMP_SPANS",
+   "kind": "tooling",
+   "status": "external",
+   "purpose": "`dump_text` example: also print the spans.",
+   "default": "unset",
+   "read_by": [
+    "examples/dump_text.rs"
+   ]
+  },
+  {
+   "name": "DUMP_SURFACES",
+   "kind": "tooling",
+   "status": "external",
+   "purpose": "`dump_corpus` example: comma-separated outputs to write.",
+   "default": "`text,md,html`",
+   "read_by": [
+    "examples/dump_corpus.rs"
+   ]
+  },
+  {
+   "name": "N",
+   "kind": "tooling",
+   "status": "external",
+   "purpose": "`dump_text` example: how many spans to print.",
+   "default": "all",
+   "read_by": [
+    "examples/dump_text.rs"
+   ]
+  },
+  {
+   "name": "NO_IMAGES",
+   "kind": "tooling",
+   "status": "external",
+   "purpose": "HTML and Markdown examples: leave images out.",
+   "default": "unset: images included",
+   "read_by": [
+    "examples/extract_html_simple.rs",
+    "examples/extract_markdown_simple.rs"
+   ]
+  },
+  {
+   "name": "OCR_DET_MODEL",
+   "kind": "tooling",
+   "status": "external",
+   "purpose": "Python OCR example: the detection model file.",
+   "default": "`det.onnx`",
+   "read_by": [
+    "examples/python/09-new-features/ocr_scanned_pdf/main.py"
+   ]
+  },
+  {
+   "name": "OCR_REC_MODEL",
+   "kind": "tooling",
+   "status": "external",
+   "purpose": "Python OCR example: the recognition model file.",
+   "default": "`rec.onnx`",
+   "read_by": [
+    "examples/python/09-new-features/ocr_scanned_pdf/main.py"
+   ]
+  },
+  {
+   "name": "OCR_DICT",
+   "kind": "tooling",
+   "status": "external",
+   "purpose": "Python OCR example: the recognition dictionary file.",
+   "default": "`en_dict.txt`",
+   "read_by": [
+    "examples/python/09-new-features/ocr_scanned_pdf/main.py"
+   ]
+  },
+  {
+   "name": "NODE_ENV",
+   "kind": "runtime",
+   "status": "external",
+   "purpose": "Node: `development` lets the loader fall back to a locally built addon (`build/Release`).",
+   "default": "unset",
+   "read_by": [
+    "js/src/native-loader.ts"
+   ]
+  },
+  {
+   "name": "NAPI_DEV",
+   "kind": "runtime",
+   "status": "external",
+   "purpose": "Node: set, the loader falls back to a locally built addon (`build/Release`).",
+   "default": "unset",
+   "read_by": [
+    "js/src/native-loader.ts"
+   ]
+  },
+  {
+   "name": "NO_COLOR",
+   "kind": "runtime",
+   "status": "external",
+   "purpose": "CLI: set, output is not coloured (https://no-color.org).",
+   "default": "unset",
+   "read_by": [
+    "pdf_oxide_cli/src/cli/colors.rs"
+   ]
+  },
+  {
+   "name": "CI",
+   "kind": "runtime",
+   "status": "external",
+   "purpose": "CLI: set, output is not coloured.",
+   "default": "unset",
+   "read_by": [
+    "pdf_oxide_cli/src/cli/colors.rs"
+   ]
+  },
+  {
+   "name": "COLORTERM",
+   "kind": "runtime",
+   "status": "external",
+   "purpose": "CLI: `truecolor` or `24bit` enables 24-bit colour.",
+   "default": "unset",
+   "read_by": [
+    "pdf_oxide_cli/src/cli/colors.rs"
+   ]
+  },
+  {
+   "name": "CARGO",
+   "kind": "cargo",
+   "status": "external",
+   "purpose": "Path of the running Cargo, used by a test that builds a dependent crate.",
+   "default": "set by Cargo",
+   "read_by": [
+    "tests/test_dependent_crate_builds_only_an_rlib.rs"
+   ]
+  },
+  {
+   "name": "CARGO_MANIFEST_DIR",
+   "kind": "cargo",
+   "status": "external",
+   "purpose": "Directory of the crate being built; tests and fixtures resolve paths against it.",
+   "default": "set by Cargo",
+   "read_by": [
+    "pdf_oxide_cli/tests/split_bookmarks.rs",
+    "pdf_oxide_cli/tests/structured_format.rs",
+    "pdf_oxide_mcp/src/extract.rs",
+    "src/batch.rs",
+    "src/fonts/font_subsetter.rs",
+    "src/fonts/truetype_parser.rs",
+    "src/parallel.rs",
+    "tests/test_a_slow_network_service_cannot_fail_a_build.rs",
+    "tests/test_artifact_switch_is_documented_where_it_is_used.rs",
+    "tests/test_barcode_bars_are_drawn_in_tree.rs",
+    "tests/test_c_header_declares_every_export.rs",
+    "tests/test_ccitt_streams_are_decoded_in_tree.rs",
+    "tests/test_cjk_predefined_cidfont_render.rs",
+    "tests/test_comments_do_not_contradict_the_code.rs",
+    "tests/test_compliance.rs",
+    "tests/test_debian_eleven_smoke_test_reads_the_archive_mirror.rs",
+    "tests/test_declared_diagnostics_are_raised.rs",
+    "tests/test_dependent_crate_builds_only_an_rlib.rs",
+    "tests/test_document_pipeline_integration.rs",
+    "tests/test_documented_bool_defaults_match_the_default_impl.rs",
+    "tests/test_elixir_package_is_self_contained.rs",
+    "tests/test_every_action_pin_names_its_release.rs",
+    "tests/test_every_artifact_upload_declares_a_retention_window.rs",
+    "tests/test_every_binding_declares_the_release_version.rs",
+    "tests/test_every_spec_citation_names_a_real_clause.rs",
+    "tests/test_extract_chars_integration.rs",
+    "tests/test_first_publish_provisioning_fails_with_the_remedy.rs",
+    "tests/test_font_parser_advisory_suppression_is_rechecked.rs",
+    "tests/test_fuzz_seeds_reach_their_decoders.rs",
+    "tests/test_go_lint_hook_matches_its_config_schema.rs",
+    "tests/test_jvm_bindings_publish_to_central_the_same_way.rs",
+    "tests/test_jvm_native_libraries_come_from_the_release.rs",
+    "tests/test_lzw_streams_are_decoded_in_tree.rs",
+    "tests/test_manifest_declares_the_features_the_code_uses.rs",
+    "tests/test_native_library_checksums_ship_with_the_release.rs",
+    "tests/test_no_absolute_fixture_paths.rs",
+    "tests/test_no_exempted_dependency_is_unused.rs",
+    "tests/test_no_name_in_the_code_is_another_products.rs",
+    "tests/test_no_shebang_in_crate_sources.rs",
+    "tests/test_no_test_passes_because_its_fixture_is_absent.rs",
+    "tests/test_object_resolution.rs",
+    "tests/test_ocr_defaults_to_the_pure_rust_backend.rs",
+    "tests/test_one_question_has_one_answer.rs",
+    "tests/test_path_extraction.rs",
+    "tests/test_pdf_header_parsing.rs",
+    "tests/test_php_package_publishes_from_a_split_tree.rs",
+    "tests/test_public_corpus_job_compares_against_a_pinned_baseline.rs",
+    "tests/test_render_resolution_pipeline_qa_wave1.rs",
+    "tests/test_saslprep_is_done_in_tree.rs",
+    "tests/test_spec_deviations_point_at_real_code.rs",
+    "tests/test_the_fallback_font_metrics_are_named_once.rs",
+    "tests/test_the_release_chain_cannot_fail_silently.rs",
+    "tests/test_the_shared_helpers_sit_below_the_layers_that_use_them.rs",
+    "tests/test_the_shipped_wasm_binary_is_the_gated_binary.rs",
+    "tests/test_the_text_model_depends_on_no_layer_above_it.rs",
+    "tests/test_untrusted_codec_decoders_are_pinned.rs",
+    "tests/test_writer_exports_are_reachable.rs",
+    "tests/test_written_dates_keep_their_formats.rs",
+    "tests/test_xobject_path_extraction.rs"
+   ]
+  },
+  {
+   "name": "CARGO_PKG_NAME",
+   "kind": "cargo",
+   "status": "external",
+   "purpose": "Crate name, exposed as `pdf_oxide::NAME`.",
+   "default": "set by Cargo",
+   "read_by": [
+    "src/lib.rs"
+   ]
+  },
+  {
+   "name": "CARGO_PKG_VERSION",
+   "kind": "cargo",
+   "status": "external",
+   "purpose": "Crate version, exposed as `pdf_oxide::VERSION` and written as the producer of created PDFs.",
+   "default": "set by Cargo",
+   "read_by": [
+    "pdf_oxide_mcp/src/protocol.rs",
+    "src/crypto/cbom.rs",
+    "src/ffi.rs",
+    "src/lib.rs",
+    "src/python.rs",
+    "src/writer/pdf_writer.rs",
+    "src/writer/xmp_metadata.rs",
+    "tests/core_parity.rs"
+   ]
+  },
+  {
+   "name": "HOME",
+   "kind": "system",
+   "status": "external",
+   "purpose": "Home directory; the default model and install caches are under it.",
+   "default": "set by the OS",
+   "read_by": [
+    "dart/lib/src/native_install.dart",
+    "src/extractors/auto.rs",
+    "src/ocr/backend.rs",
+    "tests/test_ocr.rs"
+   ]
+  },
+  {
+   "name": "XDG_CACHE_HOME",
+   "kind": "system",
+   "status": "external",
+   "purpose": "Cache root on Linux and other XDG systems; the default model and install caches are under it.",
+   "default": "`~/.cache`",
+   "read_by": [
+    "dart/lib/src/native_install.dart",
+    "java/src/main/java/fyi/oxide/pdf/internal/NativeLoader.java",
+    "src/extractors/auto.rs"
+   ]
+  },
+  {
+   "name": "LOCALAPPDATA",
+   "kind": "system",
+   "status": "external",
+   "purpose": "Windows per-user application-data root; the default caches are under it.",
+   "default": "set by Windows",
+   "read_by": [
+    "dart/lib/src/native_install.dart",
+    "java/src/main/java/fyi/oxide/pdf/internal/NativeLoader.java",
+    "src/extractors/auto.rs"
+   ]
+  },
+  {
+   "name": "USERPROFILE",
+   "kind": "system",
+   "status": "external",
+   "purpose": "Windows home directory, used when `LOCALAPPDATA` is unset.",
+   "default": "set by Windows",
+   "read_by": [
+    "src/extractors/auto.rs"
+   ]
+  },
+  {
+   "name": "APPDATA",
+   "kind": "system",
+   "status": "external",
+   "purpose": "Windows roaming application-data root, a fallback for the Dart install cache.",
+   "default": "set by Windows",
+   "read_by": [
+    "dart/lib/src/native_install.dart"
+   ]
+  },
+  {
+   "name": "PATH",
+   "kind": "system",
+   "status": "external",
+   "purpose": "Executable search path: the PHP loader searches it for `pdf_oxide.dll` on Windows; tests look oracle tools up on it.",
+   "default": "set by the OS",
+   "read_by": [
+    "php/src/FFI/NativeLibrary.php",
+    "tests/common/oracles.rs"
+   ]
+  },
+  {
+   "name": "LD_LIBRARY_PATH",
+   "kind": "system",
+   "status": "external",
+   "purpose": "Linux shared-library search path: the PHP loader also searches it; the C++ tests run with the library directory prepended.",
+   "default": "set by the OS",
+   "read_by": [
+    "cpp/CMakeLists.txt",
+    "php/src/FFI/NativeLibrary.php"
+   ]
+  },
+  {
+   "name": "DYLD_LIBRARY_PATH",
+   "kind": "system",
+   "status": "external",
+   "purpose": "macOS shared-library search path: the PHP loader also searches it.",
+   "default": "set by the OS",
+   "read_by": [
+    "php/src/FFI/NativeLibrary.php"
+   ]
+  },
+  {
+   "name": "RUST_LOG",
+   "kind": "tooling",
+   "status": "external",
+   "purpose": "Log filter for the developer binaries under `src/bin/` and the examples that start `env_logger` (for example `RUST_LOG=pdf_oxide=debug`). The library itself only emits through the `log` facade; the application decides how to show it.",
+   "default": "unset: errors only",
+   "read_by": [
+    "examples/extract_structured.rs",
+    "examples/ocr_scanned_pdf.rs",
+    "src/bin/analyze_gaps.rs",
+    "src/bin/debug_extraction.rs",
+    "src/bin/export_to_markdown.rs",
+    "src/bin/validate_dataset.rs",
+    "src/bin/validate_structured.rs",
+    "tools/debug/debug_text.rs",
+    "tools/diagnose_font_encoding.rs"
+   ]
+  },
+  {
+   "name": "SCRIPT_FILENAME",
+   "kind": "system",
+   "status": "external",
+   "purpose": "PHP: the script PHP is running (`$_SERVER`), which the installer compares with itself to run only when invoked directly.",
+   "default": "set by PHP",
+   "read_by": [
+    "php/scripts/download-native-lib.php"
+   ]
+  },
+  {
+   "name": "GITHUB_STEP_SUMMARY",
+   "kind": "tooling",
+   "status": "external",
+   "purpose": "Set by GitHub Actions: the file a step appends Markdown to for the run summary. The public-corpus compare writes its report there as well as to stdout.",
+   "default": "unset outside GitHub Actions (no summary is written)",
+   "read_by": [
+    "scripts/public_corpus.py"
+   ]
+  }
+ ]
+}

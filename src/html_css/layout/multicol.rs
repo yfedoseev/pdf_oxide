@@ -1,7 +1,7 @@
-//! Multi-column layout (LAYOUT-6).
+//! Multi-column layout.
 //!
 //! CSS Multi-column Layout L1: split a block's flow into N
-//! side-by-side columns. v0.3.35 ships the core distribution
+//! side-by-side columns. The current implementation ships the core distribution
 //! algorithm — a paragraph that wants to flow into a multi-column
 //! container is split greedily across columns of fixed height. Column
 //! balancing on the last page (so the last paragraph isn't shorter
@@ -232,9 +232,9 @@ mod tests {
             parse_stylesheet("div { column-count: 3; column-gap: 20px }").unwrap(),
         ));
         let styles = cascade(ss, E, None);
-        // CSS-8 doesn't yet type column-count specifically; we read
-        // it as a Number through the parse_property fallback. For
-        // v0.3.35 that means column-count needs an explicit
+        // The property parsers don't yet type column-count specifically; we read
+        // it as a Number through the parse_property fallback. That
+        // means column-count needs an explicit
         // typed-parser entry — for now skip the cascade path and
         // verify column_rects directly.
         let _ = styles;

@@ -2,7 +2,7 @@
 % Please edit documentation in R/pdf_oxide.R
 \name{pdf_version}
 \alias{pdf_version}
-\title{PDF version as `c(major, minor)`.}
+\title{PDF version as a named list `list(major=, minor=)`.}
 \usage{
 pdf_version(doc)
 }
@@ -10,5 +10,5 @@ pdf_version(doc)
 \item{doc}{A `pdfoxide_document`.}
 }
 \description{
-PDF version as `c(major, minor)`.
+PDF version as a named list `list(major=, minor=)`.
 }

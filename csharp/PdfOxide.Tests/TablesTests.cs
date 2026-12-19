@@ -8,7 +8,7 @@ namespace PdfOxide.Tests
 {
     /// <summary>
     /// Tests for the v0.3.39 <c>DocumentBuilder</c> table surface
-    /// (issue #393) and the accompanying primitives
+    /// and the accompanying primitives
     /// (<see cref="PageBuilder.Measure"/>, <see cref="PageBuilder.TextInRect"/>,
     /// <see cref="PageBuilder.StrokeRect"/>, <see cref="PageBuilder.StrokeLine"/>,
     /// <see cref="PageBuilder.NewPageSameSize"/>).

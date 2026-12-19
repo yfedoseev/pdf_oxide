@@ -1,4 +1,4 @@
-//! Integration tests for the `merge_tm_tj_runs` opt-out flag on `SpanMergingConfig` (#488).
+//! Integration tests for the `merge_tm_tj_runs` opt-out flag on `SpanMergingConfig`.
 //!
 //! These tests open a real PDF from `tests/fixtures/` and verify that:
 //! - `merge_tm_tj_runs: true` (default) returns a span count at most as large as

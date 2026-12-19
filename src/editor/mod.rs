@@ -59,6 +59,7 @@
 //!         owner_password: "owner456".to_string(),
 //!         algorithm: EncryptionAlgorithm::Aes256,
 //!         permissions: Permissions::default(),
+//!         encrypt_metadata: true,
 //!     })
 //! )?;
 //! ```
@@ -89,10 +90,17 @@ mod document_editor;
 pub mod dom;
 pub mod form_fields;
 pub mod resource_manager;
+mod text_patch;
+pub use text_patch::TextEditLayout;
+mod xmp_sync;
 
+#[cfg(feature = "rendering")]
+pub(crate) use document_editor::da_font_codes;
+// `EditableDocument` is deprecated (removed in 0.4.0) but still re-exported.
+#[allow(deprecated)]
 pub use document_editor::{
     DocumentEditor, DocumentInfo, EditableDocument, EncryptionAlgorithm, EncryptionConfig,
-    ImageInfo, PageInfo, Permissions, SaveOptions,
+    FormDataImport, ImageInfo, PageInfo, Permissions, SaveOptions,
 };
 pub use dom::{
     AnnotationId, AnnotationWrapper, ElementId, ImageElementCollectionEditor, PageEditor,

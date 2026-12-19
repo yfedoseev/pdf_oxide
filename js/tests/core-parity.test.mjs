@@ -71,6 +71,35 @@ describe('core parity (Node)', () => {
     }
   });
 
+  it('embedded images report bbox, rotation and matrix', () => {
+    const imageFixture = join(
+      here,
+      '..',
+      '..',
+      'tests',
+      'fixtures',
+      'ocr',
+      'auto_image_text_en.pdf'
+    );
+    const doc = PdfDocument.open(imageFixture);
+    try {
+      const images = doc.getEmbeddedImages(0);
+      assert.ok(images.length > 0);
+      for (const img of images) {
+        if (img.bbox !== null) {
+          assert.deepStrictEqual(Object.keys(img.bbox).sort(), ['height', 'width', 'x', 'y']);
+          for (const v of Object.values(img.bbox)) assert.strictEqual(typeof v, 'number');
+        }
+        assert.ok(Number.isInteger(img.rotation));
+        assert.ok(Array.isArray(img.matrix));
+        assert.strictEqual(img.matrix.length, 6);
+        for (const v of img.matrix) assert.strictEqual(typeof v, 'number');
+      }
+    } finally {
+      doc.close();
+    }
+  });
+
   it('opening a missing path throws', () => {
     assert.throws(() => PdfDocument.open('/no/such/file/does/not/exist.pdf'));
   });

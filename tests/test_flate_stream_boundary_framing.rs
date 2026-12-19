@@ -1,13 +1,12 @@
-//! B6 / #364 — FlateDecode content stream must decompress correctly across
+//! FlateDecode content stream must decompress correctly across
 //! the stream-framing patterns PDF producers use in the wild.
 //!
-//! MS Reporting Services PDFs (nougat_026.pdf in the Kreuzberg corpus) are
-//! reported to decompress to 128 bytes of repeating garbage where `pdftotext`
+//! Report-server PDFs are reported to decompress to 128 bytes of repeating garbage where `pdftotext`
 //! extracts normal prose. The issue hypothesises stream-boundary off-by-one
 //! handling around CRLF terminators and/or a partial-recovery path in the
 //! FlateDecoder that accepts mid-stream-error output.
 //!
-//! Without the actual nougat_026 fixture we cannot reproduce the exact byte
+//! Without the original file we cannot reproduce the exact byte
 //! pattern. These synthetic tests instead pin every boundary shape that the
 //! parser is expected to accept per ISO 32000-1 §7.3.8.1:
 //!
@@ -21,7 +20,7 @@
 //!
 //! Each sub-test compresses the same multi-kB text-operator payload and
 //! verifies that text extraction yields the first and last line, so a
-//! silent truncation to "Line 00" only (the #364 failure mode) surfaces
+//! silent truncation to "Line 00" only (the reported failure mode) surfaces
 //! immediately.
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -127,7 +126,7 @@ fn assert_both_ends_present(text: &str, variant: &str) {
     );
     assert!(
         text.contains("Line 63"),
-        "[{variant}] missing last line — stream was truncated (the #364 symptom). Text: {text:?}"
+        "[{variant}] missing last line — stream was truncated (the reported symptom). Text: {text:?}"
     );
     let distinct_words: std::collections::HashSet<&str> = text
         .split_whitespace()

@@ -1,11 +1,11 @@
-//! `calc()` / `min()` / `max()` / `clamp()` evaluator (CSS-6).
+//! `calc()` / `min()` / `max()` / `clamp()` evaluator.
 //!
 //! Turns the body of a `calc(...)` (or sibling math function) — a
-//! `Vec<ComponentValue>` produced by the parser (CSS-2) — into an
+//! `Vec<ComponentValue>` produced by the parser — into an
 //! [`Expr`] tree, and evaluates it to a single resolved px length
 //! given a [`Context`] that supplies em / rem / vw / vh / % bases.
 //!
-//! Property parsing (CSS-8) consumes this when a length-bearing
+//! Property parsing consumes this when a length-bearing
 //! property has a `Function { name: "calc", body }` value:
 //!
 //! ```ignore
@@ -16,7 +16,7 @@
 //! let px = evaluate_function("calc", &body, &ctx)?;  // → 580.0
 //! ```
 //!
-//! v0.3.35 supports the units listed in [`Unit`], the four basic
+//! The current implementation supports the units listed in [`Unit`], the four basic
 //! operators, parentheses, `min(a, b, ...)`, `max(a, b, ...)`, and
 //! `clamp(min, val, max)`. Constants (`pi`, `e`, `infinity`) and
 //! advanced math functions (`sin`, `mod`, `round`, …) are deferred —
@@ -85,7 +85,7 @@ pub enum Unit {
     /// `rem` = root font-size.
     Rem,
     /// `ex` ≈ 0.5em (DejaVu-style approximation; no per-font ex height
-    /// here, refine in CSS-8 once the typed length supports per-font
+    /// here, refine once the typed length supports per-font
     /// metrics).
     Ex,
     /// `ch` ≈ 0.5em (rough; same caveat as `ex`).

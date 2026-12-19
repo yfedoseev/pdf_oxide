@@ -56,7 +56,7 @@ mod font_discovery;
 mod font_manager;
 mod font_pdf_objects;
 #[cfg(feature = "system-fonts")]
-mod font_shaping;
+pub(crate) mod font_shaping;
 pub mod form_fields;
 mod freetext;
 mod graphics_state;
@@ -64,8 +64,10 @@ mod image_handler;
 mod ink;
 pub mod layers;
 pub mod linearization;
+pub(crate) mod linearized;
 mod movie;
 mod object_serializer;
+pub(crate) mod object_streams;
 pub mod outline_builder;
 mod page_labels;
 mod page_template;
@@ -84,15 +86,18 @@ mod text_annotations;
 mod text_markup;
 mod threed;
 mod watermark;
+pub(crate) mod whole_file;
 mod xmp_metadata;
 
 pub use acroform::AcroFormBuilder;
 pub use annotation_builder::{
-    Annotation, AnnotationBuilder, BorderStyle, HighlightMode, LinkAction, LinkAnnotation,
+    Annotation, AnnotationBuilder, BorderStyle, EmbeddedTargetStep, HighlightMode, LinkAction,
+    LinkAnnotation,
 };
 pub use appearance_stream::AppearanceStreamBuilder;
 pub use barcode::{
-    BarcodeGenerator, BarcodeOptions, BarcodeType, QrCodeOptions, QrErrorCorrection,
+    BarcodeGenerator, BarcodeOptions, BarcodeType, DataMatrixOptions, QrCodeOptions,
+    QrErrorCorrection,
 };
 pub use content_stream::{
     BlendMode, ContentStreamBuilder, ContentStreamOp, LineCap, LineJoin, PendingImage,
@@ -133,7 +138,7 @@ pub use linearization::{
     LinearizedPdfBuilder, ObjectInfo, PageOffsetEntry, PageOffsetHeader, SharedObjectEntry,
     SharedObjectHeader,
 };
-pub use movie::{MovieActivation, MovieAnnotation, MovieData, MoviePlayMode};
+pub use movie::{MovieActivation, MovieAnnotation, MovieData, MoviePlayMode, MovieTime};
 pub(crate) use object_serializer::hoist_appearance_streams;
 pub use object_serializer::ObjectSerializer;
 pub use outline_builder::{
@@ -148,14 +153,17 @@ pub use pattern::{
     PatternPaintType, PatternPresets, PatternTilingType, ShadingPatternBuilder,
     TilingPatternBuilder,
 };
-pub use pdf_writer::{PageBuilder, PdfWriter, PdfWriterConfig};
+pub(crate) use pdf_writer::file_identifier;
+pub use pdf_writer::{PageBuilder, PdfWriter, PdfWriterConfig, WriterWarning};
 pub use richmedia::{
     RichMediaActivation, RichMediaAnnotation, RichMediaAsset, RichMediaContent,
     RichMediaDeactivation, RichMediaSettings, RichMediaWindow,
 };
 pub use screen::{
-    MediaClip, MediaPermissions, MediaPlayParams, MediaRendition, RenditionOperation,
-    ScreenAnnotation, TemporalAccess, WindowType,
+    FloatingWindow, MediaClip, MediaClipSection, MediaDuration, MediaOffset, MediaPermissions,
+    MediaPlayParams, MediaPlayers, MediaRendition, MediaScreenParams, OffscreenBehavior,
+    RenditionOperation, ScreenAnnotation, SelectorRendition, SoftwareIdentifier, TempFileAccess,
+    TemporalAccess, WindowPosition, WindowRelativeTo, WindowResize, WindowType,
 };
 pub use shading::{
     ColorSpace as ShadingColorSpace, GradientPresets, GradientStop, LinearGradientBuilder,
@@ -175,7 +183,7 @@ pub use table_renderer::{
     Borders, CellAlign, CellPadding, CellPosition, CellVAlign, ColumnWidth, FontMetrics,
     SimpleFontMetrics, Table, TableBorderStyle, TableCell, TableLayout, TableRow, TableStyle,
 };
-pub use text_annotations::TextAnnotation;
+pub use text_annotations::{ReplyTo, TextAnnotation};
 pub use text_markup::TextMarkupAnnotation;
 pub use threed::{
     ThreeDActivation, ThreeDAnnotation, ThreeDBackground, ThreeDCamera, ThreeDDeactivation,
@@ -190,6 +198,10 @@ use crate::error::Result;
 /// Trait for building content streams from elements.
 ///
 /// Content streams contain the PDF operators that render content on a page.
+#[deprecated(
+    since = "0.3.79",
+    note = "no type implements it and nothing calls it; page content is written by `ContentStreamBuilder`. Removed in 0.4.0"
+)]
 pub trait ContentBuilder: Send + Sync {
     /// Build a content stream from elements.
     fn build(&self, elements: &[ContentElement]) -> Result<Vec<u8>>;

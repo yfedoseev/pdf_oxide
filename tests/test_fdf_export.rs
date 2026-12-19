@@ -4,7 +4,7 @@
 //! XFDF (XML Forms Data Format) per ISO 32000-1:2008 Section 12.7.7.
 
 use pdf_oxide::api::Pdf;
-use pdf_oxide::editor::{DocumentEditor, EditableDocument};
+use pdf_oxide::editor::DocumentEditor;
 use pdf_oxide::fdf::{FdfField, FdfValue, FdfWriter, XfdfWriter};
 use pdf_oxide::geometry::Rect;
 use pdf_oxide::writer::form_fields::{

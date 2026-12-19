@@ -1,4 +1,7 @@
 #![allow(dead_code)]
+// Exercises an API deprecated until its removal in 0.4.0.
+#![allow(deprecated)]
+
 //! Tests for ISO 32000-1:2008 Section 9.4.4 Word Boundary Detection
 //!
 //! The PDF spec defines word boundaries through multiple mechanisms:

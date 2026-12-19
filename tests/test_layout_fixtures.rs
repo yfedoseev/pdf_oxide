@@ -168,7 +168,7 @@ fn fixture_body_two_column_narrow_gutter_still_splits() {
 /// `mixed_size_columns.pdf` — left col 12pt, right col 10pt. Dominant
 /// font (mode by char count) should resolve to 12pt and the resulting
 /// thresholds should still split the page correctly.
-// TODO(#405): Re-enable once the table-detector density gate
+// TODO: Re-enable once the table-detector density gate
 // tightens. Cross-PR: accurate standard-14 font widths expose a
 // pre-existing false-positive in the spatial table detector on
 // mixed-size two-column body text — the detector fires because
@@ -210,7 +210,7 @@ fn fixture_mixed_size_columns_dominant_em_picks_mode() {
 }
 
 // =====================================================================
-// Multi-column interleave invariants (issue #319).
+// Multi-column interleave invariants.
 //
 // On the prior release the row-aware sort that ran after column
 // detection re-interleaved the left- and right-column lines, producing
@@ -264,7 +264,7 @@ fn fixture_two_column_accompa_nying_no_interleave() {
 }
 
 /// `two_column_correla_tion_no_interleave.pdf` — second canonical
-/// #319 case (`correlaanonymous`). `correla-` / `tion` hyphenation
+/// Case (`correlaanonymous`). `correla-` / `tion` hyphenation
 /// in the left column, `anonymous` on the right side at interleave Y.
 #[test]
 fn fixture_two_column_correla_tion_no_interleave() {
@@ -304,7 +304,7 @@ fn fixture_two_column_correla_tion_no_interleave() {
 /// with hyphenated word breaks in both columns and an indented marker
 /// (mimics CFR-style § section IDs without quoting any real regulation).
 /// Validates that markers from the right column don't appear mid-sentence
-/// in left-column text — the failure pattern that #319 fixed on real
+/// in left-column text — the failure pattern that an earlier report fixed on real
 /// CFR PDFs.
 #[test]
 fn fixture_legal_style_columns_no_section_marker_interleave() {

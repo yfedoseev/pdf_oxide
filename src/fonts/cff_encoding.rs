@@ -14,7 +14,7 @@
 //!    *name*; the CFF Charset then resolves the name → SID → GID.
 //!    [`parse_cff_gid_mapping_with_pdf_encoding`] implements this path.
 //!
-//! 2. **The CFF font program's own Encoding table** (CFF Tech Note #5176
+//! 2. **The CFF font program's own Encoding table** (CFF Tech Note an earlier report
 //!    §12) supplies byte → GID directly. This is the *fallback* when no
 //!    PDF-level encoding is supplied (e.g. an `Encoding::Identity` caller).
 //!    [`parse_cff_gid_mapping`] implements this path.
@@ -561,7 +561,7 @@ fn parse_dict_operand(data: &[u8], pos: usize) -> Option<(i32, usize)> {
 
 /// Decode a CFF DICT real number (`b0 == 30`) into an `f64`.
 ///
-/// Adobe Technical Note #5176 §4 encodes a real as packed nibbles: `0`-`9` are
+/// Adobe Technical Note an earlier report §4 encodes a real as packed nibbles: `0`-`9` are
 /// digits, `0xa` a decimal point, `0xb` `E`, `0xc` `E-`, `0xe` a minus sign and
 /// `0xf` terminates. `parse_dict_operand` deliberately discards these — it only
 /// needs the integer offsets — so this reads them properly where the value
@@ -605,6 +605,61 @@ fn parse_dict_real(data: &[u8], pos: usize) -> Option<(f64, usize)> {
 ///
 /// Returns `None` for a skewed, rotated, non-uniform or absent matrix — the
 /// caller keeps its 1000-unit default, which is also the CFF default.
+/// The weight a CFF program's Top DICT names (`Weight`, operator 4): `Bold`,
+/// `Regular`, `Medium`, … — a string ID into the CFF standard strings or the
+/// program's String INDEX (CFF spec, Appendix A). `None` when it names none.
+pub(crate) fn parse_cff_weight_name(font_data: &[u8]) -> Option<String> {
+    // The standard strings at the SIDs a Weight uses (CFF Appendix A).
+    const STANDARD: [(usize, &str); 7] = [
+        (384, "Bold"),
+        (385, "Book"),
+        (386, "Light"),
+        (387, "Medium"),
+        (388, "Regular"),
+        (389, "Roman"),
+        (390, "Semibold"),
+    ];
+    let cff_data = extract_cff_from_opentype(font_data).unwrap_or(font_data);
+    if cff_data.len() < 4 || cff_data[0] != 1 {
+        return None;
+    }
+    let hdr_size = cff_data[2] as usize;
+    let (_, after_name) = parse_index(cff_data, hdr_size)?;
+    let (top_dicts, after_top) = parse_index(cff_data, after_name)?;
+    let dict = top_dicts.first()?;
+    let mut operands: Vec<f64> = Vec::new();
+    let mut sid = None;
+    let mut pos = 0usize;
+    while pos < dict.len() {
+        let b0 = dict[pos];
+        if b0 <= 21 {
+            if b0 == 12 {
+                pos += 1;
+            } else if b0 == 4 {
+                sid = operands.last().map(|v| *v as usize);
+                break;
+            }
+            operands.clear();
+            pos += 1;
+        } else if b0 == 30 {
+            let (v, used) = parse_dict_real(dict, pos)?;
+            operands.push(v);
+            pos += used;
+        } else {
+            let (v, used) = parse_dict_operand(dict, pos)?;
+            operands.push(v as f64);
+            pos += used;
+        }
+    }
+    let sid = sid?;
+    if let Some((_, name)) = STANDARD.iter().find(|(s, _)| *s == sid) {
+        return Some((*name).to_string());
+    }
+    let (strings, _) = parse_index(cff_data, after_top)?;
+    let custom = strings.get(sid.checked_sub(391)?)?;
+    Some(String::from_utf8_lossy(custom).into_owned())
+}
+
 pub(crate) fn parse_cff_font_matrix_scale(font_data: &[u8]) -> Option<f64> {
     let cff_data = extract_cff_from_opentype(font_data).unwrap_or(font_data);
     if cff_data.len() < 4 || cff_data[0] != 1 {
@@ -713,7 +768,7 @@ pub(crate) fn parse_cff_cid_to_gid(font_data: &[u8]) -> Option<HashMap<u16, u16>
 }
 
 /// Whether a Top DICT carries the ROS operator (12 30), which marks the font
-/// CID-keyed per Adobe Technical Note #5176.
+/// CID-keyed per Adobe Technical Note an earlier report.
 fn top_dict_has_ros(dict: &[u8]) -> bool {
     let mut pos = 0usize;
     while pos < dict.len() {
@@ -900,7 +955,11 @@ fn parse_charset(data: &[u8], offset: usize, num_glyphs: usize) -> Option<Vec<u1
                     if sids.len() >= num_glyphs {
                         break;
                     }
-                    sids.push(first_sid + i);
+                    // SIDs are 16-bit: a range cannot name one past 0xFFFF.
+                    let Some(sid) = first_sid.checked_add(i) else {
+                        break;
+                    };
+                    sids.push(sid);
                 }
             }
         },
@@ -914,7 +973,11 @@ fn parse_charset(data: &[u8], offset: usize, num_glyphs: usize) -> Option<Vec<u1
                     if sids.len() >= num_glyphs {
                         break;
                     }
-                    sids.push(first_sid + i);
+                    // SIDs are 16-bit: a range cannot name one past 0xFFFF.
+                    let Some(sid) = first_sid.checked_add(i) else {
+                        break;
+                    };
+                    sids.push(sid);
                 }
             }
         },
@@ -1058,7 +1121,17 @@ fn extract_cff_from_opentype(data: &[u8]) -> Option<&[u8]> {
 /// Returns a HashMap mapping character codes (u8) to Unicode characters.
 /// This implements the CFF encoding → charset → glyph name → Unicode pipeline.
 /// Also handles OpenType-wrapped CFF data (FontFile3 with sfnt container).
+/// A code whose glyph name stands for several characters (`f_f_i`) has no
+/// single character and is left out; `parse_cff_encoding_text` keeps it.
 pub fn parse_cff_encoding(font_data: &[u8]) -> Option<HashMap<u8, char>> {
+    let map = super::font_dict::single_char_entries(&parse_cff_encoding_text(font_data)?);
+    (!map.is_empty()).then_some(map)
+}
+
+/// [`parse_cff_encoding`] as code → text, the text of a compound glyph name
+/// being every component's character (Adobe Glyph List specification
+/// section 2: `f_f_i` → "ffi").
+pub(crate) fn parse_cff_encoding_text(font_data: &[u8]) -> Option<HashMap<u8, String>> {
     if font_data.len() < 4 {
         return None;
     }
@@ -1122,9 +1195,9 @@ pub fn parse_cff_encoding(font_data: &[u8]) -> Option<HashMap<u8, char>> {
                     continue;
                 }
                 if let Some(glyph_name) = resolve_glyph_name(sid, &string_index) {
-                    if let Some(unicode_char) = super::font_dict::glyph_name_to_unicode(&glyph_name)
+                    if let Some(text) = super::font_dict::glyph_name_to_unicode_string(&glyph_name)
                     {
-                        encoding_map.insert(gid as u8, unicode_char);
+                        encoding_map.insert(gid as u8, text);
                     }
                 }
             }
@@ -1159,6 +1232,7 @@ pub fn parse_cff_encoding(font_data: &[u8]) -> Option<HashMap<u8, char>> {
     // Build the final encoding map: code → Unicode
     let mut encoding_map = HashMap::new();
 
+    #[expect(clippy::iter_over_hash_type, reason = "the codes are distinct keys")]
     for (&code, &gid) in &code_to_gid {
         let sid = if (gid as usize) < charset_sids.len() {
             charset_sids[gid as usize]
@@ -1167,8 +1241,8 @@ pub fn parse_cff_encoding(font_data: &[u8]) -> Option<HashMap<u8, char>> {
         };
 
         if let Some(glyph_name) = resolve_glyph_name(sid, &string_index) {
-            if let Some(unicode_char) = super::font_dict::glyph_name_to_unicode(&glyph_name) {
-                encoding_map.insert(code, unicode_char);
+            if let Some(text) = super::font_dict::glyph_name_to_unicode_string(&glyph_name) {
+                encoding_map.insert(code, text);
             }
         }
     }
@@ -1179,6 +1253,80 @@ pub fn parse_cff_encoding(font_data: &[u8]) -> Option<HashMap<u8, char>> {
         log::debug!("CFF built-in encoding parsed: {} character mappings", encoding_map.len());
         Some(encoding_map)
     }
+}
+
+/// The built-in encoding of a name-keyed CFF program, as code → text,
+/// for a simple font whose dictionary has no `/Encoding` (ISO 32000-1:2008
+/// §9.6.6.1: the font program's built-in encoding applies).
+///
+/// A Top DICT with no `Encoding` operator (offset 0) has StandardEncoding
+/// built in (Adobe TN #5176; Annex D.2): code 0x48 is the glyph named `H`,
+/// found in the charset by name, never glyph 72. A code whose standard name
+/// the charset does not hold shows `.notdef` and gets no entry. A custom
+/// encoding is read as `parse_cff_encoding_text` reads it. `None` for a
+/// CID-keyed program, an expert encoding or charset, or a program that
+/// cannot be read.
+pub(crate) fn parse_cff_builtin_encoding(font_data: &[u8]) -> Option<HashMap<u8, String>> {
+    if font_data.len() < 4 {
+        return None;
+    }
+    let cff_data = if font_data[0] != 1 {
+        extract_cff_from_opentype(font_data)?
+    } else {
+        font_data
+    };
+    if cff_data.len() < 4 || cff_data[0] != 1 {
+        return None;
+    }
+    let hdr_size = cff_data[2] as usize;
+    let (_, after_name) = parse_index(cff_data, hdr_size)?;
+    let (top_dicts, after_top_dict) = parse_index(cff_data, after_name)?;
+    let top = *top_dicts.first()?;
+    if top_dict_has_ros(top) {
+        return None;
+    }
+    let (charstrings_offset, encoding_offset, charset_offset) =
+        parse_top_dict_with_charstrings(top);
+    if encoding_offset != 0 {
+        return parse_cff_encoding_text(font_data);
+    }
+    // The names the program has glyphs for: the ISOAdobe charset (offset 0)
+    // holds every StandardEncoding name; a custom one lists its own.
+    let charset_names: Option<std::collections::HashSet<String>> = match charset_offset {
+        0 => None,
+        1 | 2 => return None,
+        _ => {
+            if charstrings_offset <= 0 {
+                return None;
+            }
+            let (string_index, _) = parse_index(cff_data, after_top_dict)?;
+            let n_glyphs = read_index_count(cff_data, usize::try_from(charstrings_offset).ok()?)?;
+            let sids =
+                parse_charset(cff_data, usize::try_from(charset_offset).ok()?, n_glyphs as usize)?;
+            Some(
+                sids.iter()
+                    .skip(1)
+                    .filter_map(|&sid| resolve_glyph_name(sid, &string_index))
+                    .collect(),
+            )
+        },
+    };
+    let mut map = HashMap::new();
+    for code in 0u8..=255 {
+        let Some(name) = standard_encoding_byte_to_name(code) else {
+            continue;
+        };
+        if charset_names
+            .as_ref()
+            .is_some_and(|names| !names.contains(name))
+        {
+            continue;
+        }
+        if let Some(text) = super::font_dict::glyph_name_to_unicode_string(name) {
+            map.insert(code, text);
+        }
+    }
+    (!map.is_empty()).then_some(map)
 }
 
 /// Parse a CFF font program and return a byte_code → glyph_id mapping.
@@ -1225,8 +1373,8 @@ pub fn parse_cff_gid_mapping(font_data: &[u8]) -> Option<HashMap<u8, u16>> {
             // Map byte codes through standard encoding to SIDs, then to GIDs
             let mut map = HashMap::new();
             for byte_code in 0u16..256 {
-                // Get the glyph name for this byte code using standard encoding
-                let glyph_name = super::font_dict::FontInfo::gid_to_standard_glyph_name(byte_code);
+                // The glyph StandardEncoding names for this byte code.
+                let glyph_name = standard_encoding_byte_to_name(byte_code as u8);
                 if let Some(name) = glyph_name {
                     // Find the SID for this glyph name
                     if let Some(sid) = glyph_name_to_sid(name) {
@@ -1375,17 +1523,16 @@ fn resolve_bytes_via_pdf_encoding(
     // (0x20-0x7E) but diverge in 0x80-0xFF; the wrong table mis-resolves
     // high bytes for fonts whose /BaseEncoding is non-WinAnsi.
     //
-    // `Encoding::Custom(_)` carries the byte→Unicode result of /BaseEncoding
-    // + /Differences merge but loses the named base, so we can't tell whether
-    // the unmodified bytes came from MacRoman or WinAnsi. The high-byte path
-    // for Custom encodings defaults to WinAnsi for backward compatibility;
-    // threading /BaseEncoding through `Encoding::Custom` is a separate
-    // follow-up.
+    // `Encoding::Custom(_)` carries the byte→Unicode result of the base +
+    // /Differences merge rather than the base's name; its bytes resolve by
+    // that character below, and WinAnsi names are only the fallback for a
+    // byte whose character no charset glyph's name means.
     let resolve_base_byte = |byte: u8| -> Option<&'static str> {
         match pdf_encoding {
             Encoding::Standard(name) => match name.as_str() {
                 "MacRomanEncoding" => mac_roman_byte_to_name(byte),
                 "StandardEncoding" => standard_encoding_byte_to_name(byte),
+                "MacExpertEncoding" => crate::fonts::font_dict::mac_expert_byte_to_name(byte),
                 // WinAnsiEncoding, MacExpertEncoding, PDFDocEncoding, and any
                 // unrecognised string fall through to WinAnsi. Mac Expert is
                 // a non-text variant; PDF Doc Encoding overlaps WinAnsi.
@@ -1396,13 +1543,47 @@ fn resolve_bytes_via_pdf_encoding(
         }
     };
 
+    // An encoding dictionary's map holds, for every byte, the character its
+    // base encoding (or the program's built-in one) and /Differences give
+    // it (Table 114). The glyph whose name means that character is the
+    // byte's glyph — rather than the WinAnsi name of the byte, which
+    // differs from MacRoman, Standard and a built-in encoding above 0x7F.
+    let unicode_to_gid: HashMap<char, u16> = match pdf_encoding {
+        Encoding::Custom(_) => {
+            let mut m = HashMap::new();
+            let mut by_gid: Vec<(&String, &u16)> = name_to_gid.iter().collect();
+            by_gid.sort_by_key(|(_, gid)| **gid);
+            for (name, &gid) in by_gid {
+                if let Some(ch) = crate::fonts::font_dict::glyph_name_to_unicode(name) {
+                    m.entry(ch).or_insert(gid);
+                }
+            }
+            m
+        },
+        _ => HashMap::new(),
+    };
+
     let mut out: HashMap<u8, u16> = HashMap::new();
     for byte_code in 0u16..256 {
         let byte = byte_code as u8;
 
         // §9.6.6: /Differences entries override the base predefined encoding.
+        // A name of `.notdef` selects GID 0 (§9.6.6.2), not the base glyph —
+        // except over the base `space`, which producers rename `.notdef` and
+        // still draw word spaces with.
         if let Some(diff_name) = differences.get(&byte) {
+            if diff_name == ".notdef" && resolve_base_byte(byte) != Some("space") {
+                out.insert(byte, 0);
+                continue;
+            }
             if let Some(&gid) = name_to_gid.get(diff_name) {
+                out.insert(byte, gid);
+                continue;
+            }
+        }
+
+        if let Encoding::Custom(map) = pdf_encoding {
+            if let Some(&gid) = map.get(&byte).and_then(|ch| unicode_to_gid.get(ch)) {
                 out.insert(byte, gid);
                 continue;
             }
@@ -1417,219 +1598,202 @@ fn resolve_bytes_via_pdf_encoding(
     out
 }
 
-/// Annex D Table D.2 (MacRomanEncoding) byte → glyph name.
+/// MacRomanEncoding byte → glyph name: Annex D.2, over the Mac OS Roman
+/// symbols that Annex D leaves undefined in MacRomanEncoding.
 ///
-/// ASCII range 0x20-0x7E shares glyph names with WinAnsi; 0x80-0xFF is
-/// the Mac OS Roman repertoire (which is *not* ISO-8859-1). The Apple-logo
-/// glyph at 0xF0 (PUA U+F8FF) has no portable glyph name and returns `None`.
-fn mac_roman_byte_to_name(byte: u8) -> Option<&'static str> {
-    use crate::fonts::font_dict::FontInfo;
-    if (0x20..=0x7E).contains(&byte) {
-        return FontInfo::gid_to_standard_glyph_name(byte as u16);
-    }
-    match byte {
-        0x80 => Some("Adieresis"),
-        0x81 => Some("Aring"),
-        0x82 => Some("Ccedilla"),
-        0x83 => Some("Eacute"),
-        0x84 => Some("Ntilde"),
-        0x85 => Some("Odieresis"),
-        0x86 => Some("Udieresis"),
-        0x87 => Some("aacute"),
-        0x88 => Some("agrave"),
-        0x89 => Some("acircumflex"),
-        0x8A => Some("adieresis"),
-        0x8B => Some("atilde"),
-        0x8C => Some("aring"),
-        0x8D => Some("ccedilla"),
-        0x8E => Some("eacute"),
-        0x8F => Some("egrave"),
-        0x90 => Some("ecircumflex"),
-        0x91 => Some("edieresis"),
-        0x92 => Some("iacute"),
-        0x93 => Some("igrave"),
-        0x94 => Some("icircumflex"),
-        0x95 => Some("idieresis"),
-        0x96 => Some("ntilde"),
-        0x97 => Some("oacute"),
-        0x98 => Some("ograve"),
-        0x99 => Some("ocircumflex"),
-        0x9A => Some("odieresis"),
-        0x9B => Some("otilde"),
-        0x9C => Some("uacute"),
-        0x9D => Some("ugrave"),
-        0x9E => Some("ucircumflex"),
-        0x9F => Some("udieresis"),
-        0xA0 => Some("dagger"),
-        0xA1 => Some("degree"),
-        0xA2 => Some("cent"),
-        0xA3 => Some("sterling"),
-        0xA4 => Some("section"),
-        0xA5 => Some("bullet"),
-        0xA6 => Some("paragraph"),
-        0xA7 => Some("germandbls"),
-        0xA8 => Some("registered"),
-        0xA9 => Some("copyright"),
-        0xAA => Some("trademark"),
-        0xAB => Some("acute"),
-        0xAC => Some("dieresis"),
+/// Annex D lists only the Latin character set, so the mathematical symbols
+/// Mac OS Roman puts at 0xAD, 0xB0, … have no code in its MacRomanEncoding
+/// column. A font encoded MacRoman that carries them names them the Mac OS
+/// way, as other readers resolve them; no code Annex D assigns is changed.
+pub(crate) fn mac_roman_byte_to_name(byte: u8) -> Option<&'static str> {
+    super::annex_d_names::mac_roman(byte).or(match byte {
         0xAD => Some("notequal"),
-        0xAE => Some("AE"),
-        0xAF => Some("Oslash"),
         0xB0 => Some("infinity"),
-        0xB1 => Some("plusminus"),
         0xB2 => Some("lessequal"),
         0xB3 => Some("greaterequal"),
-        0xB4 => Some("yen"),
-        0xB5 => Some("mu"),
         0xB6 => Some("partialdiff"),
         0xB7 => Some("summation"),
         0xB8 => Some("product"),
         0xB9 => Some("pi"),
         0xBA => Some("integral"),
-        0xBB => Some("ordfeminine"),
-        0xBC => Some("ordmasculine"),
         0xBD => Some("Omega"),
-        0xBE => Some("ae"),
-        0xBF => Some("oslash"),
-        0xC0 => Some("questiondown"),
-        0xC1 => Some("exclamdown"),
-        0xC2 => Some("logicalnot"),
         0xC3 => Some("radical"),
-        0xC4 => Some("florin"),
         0xC5 => Some("approxequal"),
         0xC6 => Some("Delta"),
-        0xC7 => Some("guillemotleft"),
-        0xC8 => Some("guillemotright"),
-        0xC9 => Some("ellipsis"),
-        0xCA => Some("space"), // nonbreakingspace; the canonical glyph name is "space"
-        0xCB => Some("Agrave"),
-        0xCC => Some("Atilde"),
-        0xCD => Some("Otilde"),
-        0xCE => Some("OE"),
-        0xCF => Some("oe"),
-        0xD0 => Some("endash"),
-        0xD1 => Some("emdash"),
-        0xD2 => Some("quotedblleft"),
-        0xD3 => Some("quotedblright"),
-        0xD4 => Some("quoteleft"),
-        0xD5 => Some("quoteright"),
-        0xD6 => Some("divide"),
         0xD7 => Some("lozenge"),
-        0xD8 => Some("ydieresis"),
-        0xD9 => Some("Ydieresis"),
-        0xDA => Some("fraction"),
-        0xDB => Some("currency"),
-        0xDC => Some("guilsinglleft"),
-        0xDD => Some("guilsinglright"),
-        0xDE => Some("fi"),
-        0xDF => Some("fl"),
-        0xE0 => Some("daggerdbl"),
-        0xE1 => Some("periodcentered"),
-        0xE2 => Some("quotesinglbase"),
-        0xE3 => Some("quotedblbase"),
-        0xE4 => Some("perthousand"),
-        0xE5 => Some("Acircumflex"),
-        0xE6 => Some("Ecircumflex"),
-        0xE7 => Some("Aacute"),
-        0xE8 => Some("Edieresis"),
-        0xE9 => Some("Egrave"),
-        0xEA => Some("Iacute"),
-        0xEB => Some("Icircumflex"),
-        0xEC => Some("Idieresis"),
-        0xED => Some("Igrave"),
-        0xEE => Some("Oacute"),
-        0xEF => Some("Ocircumflex"),
-        0xF0 => None, // Apple-logo PUA glyph; no portable name
-        0xF1 => Some("Ograve"),
-        0xF2 => Some("Uacute"),
-        0xF3 => Some("Ucircumflex"),
-        0xF4 => Some("Ugrave"),
-        0xF5 => Some("dotlessi"),
-        0xF6 => Some("circumflex"),
-        0xF7 => Some("tilde"),
-        0xF8 => Some("macron"),
-        0xF9 => Some("breve"),
-        0xFA => Some("dotaccent"),
-        0xFB => Some("ring"),
-        0xFC => Some("cedilla"),
-        0xFD => Some("hungarumlaut"),
-        0xFE => Some("ogonek"),
-        0xFF => Some("caron"),
         _ => None,
+    })
+}
+
+/// StandardEncoding byte → glyph name (Annex D.2).
+pub(crate) fn standard_encoding_byte_to_name(byte: u8) -> Option<&'static str> {
+    super::annex_d_names::standard(byte)
+}
+
+/// The glyph names of a name-keyed CFF table, read once for all glyphs:
+/// each glyph's string id from the charset, and the String INDEX.
+///
+/// `cff::Table::glyph_name` finds a glyph's string id by walking the
+/// charset's ranges from the first each time, so naming every glyph of a
+/// font of range charsets was quadratic in its glyph count.
+pub(crate) struct CffGlyphNames<'a> {
+    charset: CffCharsetSids,
+    strings: Vec<&'a [u8]>,
+}
+
+/// A charset's string id for each glyph id.
+enum CffCharsetSids {
+    /// The predefined ISOAdobe charset: glyph `g` is string `g`, to 228.
+    IsoAdobe,
+    /// A charset of format 0, 1 or 2, by glyph id; `None` where a range
+    /// runs past the last string id.
+    Read(Vec<Option<u16>>),
+}
+
+impl<'a> CffGlyphNames<'a> {
+    /// The names of `cff_data`, a CFF table (version 1). `None` for a
+    /// CID-keyed table, whose glyphs are named by CID and not by string;
+    /// for the predefined Expert and Expert Subset charsets; and for a
+    /// table this reader does not follow to its end — the caller then asks
+    /// the table glyph by glyph.
+    pub(crate) fn parse(cff_data: &'a [u8]) -> Option<Self> {
+        if cff_data.len() < 4 || cff_data[0] != 1 {
+            return None;
+        }
+        let (_, after_name) = parse_index(cff_data, usize::from(cff_data[2]))?;
+        let (top_dicts, after_top_dict) = parse_index(cff_data, after_name)?;
+        let top_dict = *top_dicts.first()?;
+        if top_dict_has_ros(top_dict) {
+            return None;
+        }
+        let (strings, _) = parse_index(cff_data, after_top_dict)?;
+        let (charstrings_offset, _, charset_offset) = parse_top_dict_with_charstrings(top_dict);
+        let charstrings_offset = usize::try_from(charstrings_offset)
+            .ok()
+            .filter(|&o| o > 0)?;
+        let glyphs = usize::try_from(read_index_count(cff_data, charstrings_offset)?).ok()?;
+        if glyphs == 0 {
+            return None;
+        }
+        let charset = match charset_offset {
+            0 => CffCharsetSids::IsoAdobe,
+            1 | 2 => return None,
+            offset => CffCharsetSids::Read(read_charset_sids(
+                cff_data,
+                usize::try_from(offset).ok()?,
+                glyphs,
+            )?),
+        };
+        Some(Self { charset, strings })
+    }
+
+    /// The name of glyph `gid`: a standard string for a string id below
+    /// 391, else the String INDEX entry, as `cff::Table::glyph_name` reads it.
+    pub(crate) fn name(&self, gid: u16) -> Option<&'a str> {
+        let sid = match &self.charset {
+            CffCharsetSids::IsoAdobe => (gid <= 228).then_some(gid)?,
+            CffCharsetSids::Read(sids) => (*sids.get(usize::from(gid))?)?,
+        };
+        match sid_to_name(sid) {
+            Some(name) if sid <= 390 => Some(name),
+            _ => std::str::from_utf8(self.strings.get(usize::from(sid.checked_sub(391)?))?).ok(),
+        }
     }
 }
 
-/// Annex D Table D.1 (StandardEncoding, PostScript) byte → glyph name.
-///
-/// ASCII range 0x20-0x7E shares glyph names with WinAnsi except a handful
-/// (0x27 quoteright, 0x60 quoteleft, etc.) — those overlap the existing
-/// WinAnsi table's choice of `quoteright` for 0x27. The high-byte range
-/// has its own PostScript repertoire (fraction at 0xA4, ligature `fi`/`fl`
-/// at 0xAE/0xAF, etc.) which differs sharply from WinAnsi.
-///
-/// Bytes left unassigned by StandardEncoding return `None`.
-fn standard_encoding_byte_to_name(byte: u8) -> Option<&'static str> {
-    use crate::fonts::font_dict::FontInfo;
-    if (0x20..=0x7E).contains(&byte) {
-        return FontInfo::gid_to_standard_glyph_name(byte as u16);
+/// The string id of each of `glyphs` glyphs in the charset of format 0, 1
+/// or 2 at `offset`, glyph 0 being `.notdef` (string 0). `None` when the
+/// charset is cut short, its ranges do not cover the glyphs exactly, or its
+/// format is none of these.
+fn read_charset_sids(data: &[u8], offset: usize, glyphs: usize) -> Option<Vec<Option<u16>>> {
+    let be16 = |at: usize| -> Option<u16> {
+        Some(u16::from_be_bytes([*data.get(at)?, *data.get(at + 1)?]))
+    };
+    let mut sids = Vec::with_capacity(glyphs);
+    sids.push(Some(0));
+    let format = *data.get(offset)?;
+    let mut pos = offset + 1;
+    match format {
+        0 => {
+            for _ in 1..glyphs {
+                sids.push(Some(be16(pos)?));
+                pos += 2;
+            }
+        },
+        1 | 2 => {
+            let mut left_to_cover = glyphs - 1;
+            while left_to_cover > 0 {
+                let first = be16(pos)?;
+                let left = if format == 1 {
+                    pos += 3;
+                    u16::from(*data.get(pos - 1)?)
+                } else {
+                    pos += 4;
+                    be16(pos - 2)?
+                };
+                let count = usize::from(left) + 1;
+                left_to_cover = left_to_cover.checked_sub(count)?;
+                sids.extend((0..=left).map(|k| first.checked_add(k)));
+            }
+        },
+        _ => return None,
     }
-    match byte {
-        0xA1 => Some("exclamdown"),
-        0xA2 => Some("cent"),
-        0xA3 => Some("sterling"),
-        0xA4 => Some("fraction"),
-        0xA5 => Some("yen"),
-        0xA6 => Some("florin"),
-        0xA7 => Some("section"),
-        0xA8 => Some("currency"),
-        0xA9 => Some("quotesingle"),
-        0xAA => Some("quotedblleft"),
-        0xAB => Some("guillemotleft"),
-        0xAC => Some("guilsinglleft"),
-        0xAD => Some("guilsinglright"),
-        0xAE => Some("fi"),
-        0xAF => Some("fl"),
-        0xB1 => Some("endash"),
-        0xB2 => Some("dagger"),
-        0xB3 => Some("daggerdbl"),
-        0xB4 => Some("periodcentered"),
-        0xB6 => Some("paragraph"),
-        0xB7 => Some("bullet"),
-        0xB8 => Some("quotesinglbase"),
-        0xB9 => Some("quotedblbase"),
-        0xBA => Some("quotedblright"),
-        0xBB => Some("guillemotright"),
-        0xBC => Some("ellipsis"),
-        0xBD => Some("perthousand"),
-        0xBF => Some("questiondown"),
-        0xC1 => Some("grave"),
-        0xC2 => Some("acute"),
-        0xC3 => Some("circumflex"),
-        0xC4 => Some("tilde"),
-        0xC5 => Some("macron"),
-        0xC6 => Some("breve"),
-        0xC7 => Some("dotaccent"),
-        0xC8 => Some("dieresis"),
-        0xCA => Some("ring"),
-        0xCB => Some("cedilla"),
-        0xCD => Some("hungarumlaut"),
-        0xCE => Some("ogonek"),
-        0xCF => Some("caron"),
-        0xE1 => Some("AE"),
-        0xE3 => Some("ordfeminine"),
-        0xE8 => Some("Lslash"),
-        0xE9 => Some("Oslash"),
-        0xEA => Some("OE"),
-        0xEB => Some("ordmasculine"),
-        0xF1 => Some("ae"),
-        0xF5 => Some("dotlessi"),
-        0xF8 => Some("lslash"),
-        0xF9 => Some("oslash"),
-        0xFA => Some("oe"),
-        0xFB => Some("germandbls"),
-        _ => None,
+    Some(sids)
+}
+
+/// A name-keyed CFF table of `glyphs` glyphs whose charset is `charset`
+/// (its format byte first; `None` for the predefined ISOAdobe charset)
+/// and whose String INDEX holds `strings`.
+#[cfg(test)]
+pub(crate) fn cff_with_charset(charset: Option<&[u8]>, strings: &[String], glyphs: u16) -> Vec<u8> {
+    fn index(entries: &[&[u8]]) -> Vec<u8> {
+        if entries.is_empty() {
+            return vec![0, 0];
+        }
+        let mut out = (entries.len() as u16).to_be_bytes().to_vec();
+        out.push(4);
+        let mut offset: u32 = 1;
+        out.extend_from_slice(&offset.to_be_bytes());
+        for e in entries {
+            offset += e.len() as u32;
+            out.extend_from_slice(&offset.to_be_bytes());
+        }
+        for e in entries {
+            out.extend_from_slice(e);
+        }
+        out
     }
+    let int = |v: usize| {
+        let mut b = vec![29];
+        b.extend_from_slice(&(v as i32).to_be_bytes());
+        b
+    };
+    let strings: Vec<&[u8]> = strings.iter().map(|s| s.as_bytes()).collect();
+    let name = index(&[b"Sample"]);
+    let string_index = index(&strings);
+    let global_subrs = index(&[]);
+    // The Top DICT INDEX is of fixed length: one entry of two five-byte
+    // offsets and their operators, with four-byte INDEX offsets.
+    let top_len = 3 + 4 * 2 + 12;
+    let charset_at = 4 + name.len() + top_len + string_index.len() + global_subrs.len();
+    let charset_bytes = charset.unwrap_or(&[]);
+    let charstrings_at = charset_at + charset_bytes.len();
+    let mut top = Vec::new();
+    top.extend(int(if charset.is_some() { charset_at } else { 0 }));
+    top.push(15);
+    top.extend(int(charstrings_at));
+    top.push(17);
+    let top_index = index(&[&top]);
+    assert_eq!(top_index.len(), top_len);
+    let endchar: &[u8] = &[14];
+    let charstrings = index(&vec![endchar; usize::from(glyphs)]);
+    let mut out = vec![1, 0, 4, 4];
+    for part in [&name, &top_index, &string_index, &global_subrs] {
+        out.extend_from_slice(part);
+    }
+    out.extend_from_slice(charset_bytes);
+    out.extend_from_slice(&charstrings);
+    out
 }
 
 #[cfg(test)]
@@ -2062,6 +2226,17 @@ mod tests {
         assert_eq!(sids[3], 36); // C
     }
 
+    /// A charset range names consecutive SIDs from its first; SIDs are 16-bit,
+    /// so a range from 0xFF00 cannot run 0xFFFF further. `first_sid + i`
+    /// overflowed; the range now stops at the last SID.
+    #[test]
+    fn test_a_charset_range_stops_at_the_last_sid() {
+        // Format 2, one range: first SID 0xFFFE, nLeft 0xFFFF.
+        let data = [2u8, 0xFF, 0xFE, 0xFF, 0xFF];
+        let sids = parse_charset(&data, 0, 10).unwrap();
+        assert_eq!(sids, vec![0, 0xFFFE, 0xFFFF]);
+    }
+
     #[test]
     fn test_parse_charset_format2() {
         // format=2, range: first_sid=66, n_left=3 => SIDs 66,67,68,69
@@ -2430,6 +2605,69 @@ mod tests {
         }
     }
 
+    /// A name-keyed CFF subset with no `Encoding` operator and a format-0
+    /// charset: glyph 1 `space`, glyph 2 `H`, glyph 3 `e`, glyphs 4..=128
+    /// the standard strings 96..=220. Codes 0x20, 0x48 and 0x65 are glyph
+    /// ids of other glyphs.
+    fn standard_encoding_subset_cff() -> Vec<u8> {
+        let last_glyph: u16 = 128;
+        let mut charset = vec![0u8];
+        for gid in 1u16..=last_glyph {
+            let sid: u16 = match gid {
+                1 => 1,
+                2 => 41,
+                3 => 70,
+                _ => 96 + (gid - 4),
+            };
+            charset.extend_from_slice(&sid.to_be_bytes());
+        }
+        let glyphs: Vec<&[u8]> = vec![&[14]; usize::from(last_glyph) + 1];
+        let mut charstrings = Vec::new();
+        append_index(&mut charstrings, &glyphs);
+        let mut data = vec![1, 0, 4, 1];
+        append_index(&mut data, &[b"SubsetSerif"]);
+        // Top DICT: charset and CharStrings offsets in the five-byte form,
+        // so its length does not depend on their values.
+        let top_len = 12;
+        let top_index_len = 2 + 1 + 2 + top_len;
+        let charset_at = data.len() + top_index_len + 2 + 2;
+        let charstrings_at = charset_at + charset.len();
+        let mut top = vec![29];
+        top.extend_from_slice(&(charset_at as i32).to_be_bytes());
+        top.push(15);
+        top.push(29);
+        top.extend_from_slice(&(charstrings_at as i32).to_be_bytes());
+        top.push(17);
+        assert_eq!(top.len(), top_len);
+        append_index(&mut data, &[&top]);
+        append_index(&mut data, &[]);
+        append_index(&mut data, &[]);
+        assert_eq!(data.len(), charset_at);
+        data.extend_from_slice(&charset);
+        data.extend_from_slice(&charstrings);
+        data
+    }
+
+    #[test]
+    fn test_a_standard_encoding_subset_reads_codes_by_glyph_name() {
+        let map = parse_cff_builtin_encoding(&standard_encoding_subset_cff())
+            .expect("StandardEncoding is the program's built-in encoding");
+        assert_eq!(map.get(&0x48).map(String::as_str), Some("H"));
+        assert_eq!(map.get(&0x65).map(String::as_str), Some("e"));
+        assert_eq!(map.get(&0x20).map(String::as_str), Some(" "));
+        // `A` sits at 0x41 in StandardEncoding but the subset's charset has
+        // no glyph of that name, so the code shows `.notdef`.
+        assert_eq!(map.get(&0x41), None);
+    }
+
+    #[test]
+    fn test_a_standard_encoding_program_with_the_isoadobe_charset_reads_every_standard_code() {
+        let map = parse_cff_builtin_encoding(&build_minimal_cff(0, 0))
+            .expect("the ISOAdobe charset holds every StandardEncoding name");
+        assert_eq!(map.get(&0x41).map(String::as_str), Some("A"));
+        assert_eq!(map.get(&0x27).map(String::as_str), Some("\u{2019}"));
+    }
+
     // ==========================================
     // glyph_name_to_sid tests
     // ==========================================
@@ -2536,6 +2774,55 @@ mod tests {
         assert_eq!(map.get(&0x95), Some(&1));
     }
 
+    /// A /Differences name of `.notdef` selects GID 0 (§9.6.6.2), not the
+    /// base glyph — except over the base `space`, which producers rename
+    /// `.notdef` and still draw word spaces with.
+    #[test]
+    fn resolve_via_pdf_encoding_differences_notdef_selects_gid_zero() {
+        // GID 1 = space (SID 1), 2 = A (SID 34), 3 = B (SID 35).
+        let charset = [0u16, 1, 34, 35];
+        let string_index: Vec<&[u8]> = Vec::new();
+        let pdf_enc = Encoding::Standard("WinAnsiEncoding".to_string());
+        let mut differences = HashMap::new();
+        differences.insert(0x41u8, ".notdef".to_string());
+        differences.insert(0x20u8, ".notdef".to_string());
+
+        let map = resolve_bytes_via_pdf_encoding(&charset, &string_index, &pdf_enc, &differences);
+        assert_eq!(map.get(&0x41), Some(&0), "0x41 → .notdef, not A");
+        assert_eq!(map.get(&0x42), Some(&3), "0x42 keeps B");
+        assert_eq!(map.get(&0x20), Some(&1), "0x20 keeps the space");
+    }
+
+    /// Table 114: an encoding dictionary's codes keep their base encoding's
+    /// glyphs. With `/BaseEncoding /MacRomanEncoding`, byte 0x80 is
+    /// `Adieresis` (the character the encoding map holds), not WinAnsi's
+    /// `Euro`.
+    #[test]
+    fn resolve_via_pdf_encoding_custom_keeps_its_base_encodings_glyph() {
+        // GID 1 = Adieresis, 2 = Euro (custom strings, SIDs 391 and 392).
+        let charset = [0u16, 391, 392];
+        let string_index: Vec<&[u8]> = vec![b"Adieresis", b"Euro"];
+        let mut map = HashMap::new();
+        map.insert(0x80u8, '\u{00C4}');
+        let pdf_enc = Encoding::Custom(map);
+        let map =
+            resolve_bytes_via_pdf_encoding(&charset, &string_index, &pdf_enc, &HashMap::new());
+        assert_eq!(map.get(&0x80), Some(&1), "0x80 → Adieresis, not Euro");
+    }
+
+    /// Annex D.4: the name `MacExpertEncoding` selects expert glyphs, byte
+    /// 0x61 (octal 141) is `Asmall`.
+    #[test]
+    fn resolve_via_pdf_encoding_mac_expert_names_expert_glyphs() {
+        // GID 1 = A (standard SID 34), 2 = Asmall (custom string, SID 391).
+        let charset = [0u16, 34, 391];
+        let string_index: Vec<&[u8]> = vec![b"Asmall"];
+        let pdf_enc = Encoding::Standard("MacExpertEncoding".to_string());
+        let map =
+            resolve_bytes_via_pdf_encoding(&charset, &string_index, &pdf_enc, &HashMap::new());
+        assert_eq!(map.get(&0x61), Some(&2), "0x61 → Asmall");
+    }
+
     /// Identity encoding short-circuits via the outer function; the
     /// helper itself is a no-op for Identity.
     #[test]
@@ -2569,24 +2856,37 @@ mod tests {
     //
     // /BaseEncoding picks which byte→glyph-name table resolves high bytes
     // 0x80-0xFF. The three predefined bases diverge:
-    //   - WinAnsi 0x80   = "euro"      (Windows-1252)
+    //   - WinAnsi 0x80   = "Euro"      (Annex D Table D.2)
     //   - MacRoman 0x80  = "Adieresis" (Annex D Table D.2)
     //   - Standard 0xA4  = "fraction"  (Annex D Table D.1; WinAnsi = "currency")
     // Resolving the wrong table for a non-WinAnsi base would mis-route bytes.
     // ==========================================
 
-    /// MacRomanEncoding: byte 0x80 must resolve via "Adieresis", not "euro".
+    /// MacRomanEncoding: byte 0x80 must resolve via "Adieresis", not "Euro".
     #[test]
     fn resolve_via_pdf_encoding_uses_mac_roman_table_for_mac_base() {
         // GID 1 = Adieresis (SID 173, predefined)
-        // GID 2 = euro (custom SID 391 → string_index[0])
+        // GID 2 = Euro (custom SID 391 → string_index[0])
         let charset: Vec<u16> = vec![0, 173, 391];
-        let string_index: Vec<&[u8]> = vec![b"euro"];
+        let string_index: Vec<&[u8]> = vec![b"Euro"];
         let differences: HashMap<u8, String> = HashMap::new();
         let pdf_enc = Encoding::Standard("MacRomanEncoding".to_string());
 
         let map = resolve_bytes_via_pdf_encoding(&charset, &string_index, &pdf_enc, &differences);
         assert_eq!(map.get(&0x80), Some(&1), "MacRoman 0x80 → Adieresis (GID 1)");
+    }
+
+    /// MacRomanEncoding is Annex D's column, with the Mac OS Roman symbols at
+    /// codes Annex D leaves undefined; StandardEncoding is Annex D's column.
+    #[test]
+    fn test_named_base_encodings_follow_annex_d() {
+        assert_eq!(mac_roman_byte_to_name(0x27), Some("quotesingle"));
+        assert_eq!(mac_roman_byte_to_name(0xDB), Some("currency"));
+        assert_eq!(mac_roman_byte_to_name(0xAD), Some("notequal"));
+        assert_eq!(mac_roman_byte_to_name(0xF0), None);
+        assert_eq!(standard_encoding_byte_to_name(0x27), Some("quoteright"));
+        assert_eq!(standard_encoding_byte_to_name(0xD0), Some("emdash"));
+        assert_eq!(standard_encoding_byte_to_name(0x80), None);
     }
 
     /// StandardEncoding: byte 0xA4 must resolve via "fraction", not "currency".
@@ -2602,17 +2902,17 @@ mod tests {
         assert_eq!(map.get(&0xA4), Some(&1), "StandardEncoding 0xA4 → fraction (GID 1)");
     }
 
-    /// WinAnsiEncoding regression guard: byte 0x80 still resolves to "euro".
+    /// WinAnsiEncoding regression guard: byte 0x80 still resolves to "Euro".
     #[test]
     fn resolve_via_pdf_encoding_uses_winansi_table_for_winansi_base() {
         // Same fixture as the MacRoman test — only the declared base differs.
         let charset: Vec<u16> = vec![0, 173, 391];
-        let string_index: Vec<&[u8]> = vec![b"euro"];
+        let string_index: Vec<&[u8]> = vec![b"Euro"];
         let differences: HashMap<u8, String> = HashMap::new();
         let pdf_enc = Encoding::Standard("WinAnsiEncoding".to_string());
 
         let map = resolve_bytes_via_pdf_encoding(&charset, &string_index, &pdf_enc, &differences);
-        assert_eq!(map.get(&0x80), Some(&2), "WinAnsi 0x80 → euro (GID 2)");
+        assert_eq!(map.get(&0x80), Some(&2), "WinAnsi 0x80 → Euro (GID 2)");
     }
 
     // ==========================================
@@ -2770,5 +3070,87 @@ mod tests {
             None,
             "a font whose Top DICT has no ROS operator must not produce a CID map"
         );
+    }
+
+    /// Every glyph of a CFF table is named as `cff::Table::glyph_name` names
+    /// it, on generated charsets of formats 0, 1 and 2 and the predefined
+    /// ISOAdobe charset: standard strings, the font's own strings, string
+    /// ids past both, and ranges running past the last string id.
+    #[test]
+    fn test_cff_glyph_names_read_in_one_pass_are_the_tables_names() {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        for round in 0..120 {
+            let glyphs = 1 + next(400) as u16;
+            let strings: Vec<String> = (0..next(30)).map(|i| format!("g{round}x{i}")).collect();
+            let sid = |next: &mut dyn FnMut(u64) -> u64| -> u16 {
+                match next(4) {
+                    0 => next(391) as u16,
+                    1 => 391 + next(strings.len() as u64 + 3) as u16,
+                    2 => u16::MAX - next(4) as u16,
+                    _ => next(500) as u16,
+                }
+            };
+            let format = round % 4;
+            let charset: Option<Vec<u8>> = match format {
+                0 => {
+                    let mut c = vec![0];
+                    for _ in 1..glyphs {
+                        c.extend_from_slice(&sid(&mut next).to_be_bytes());
+                    }
+                    Some(c)
+                },
+                1 | 2 => {
+                    let mut c = vec![format as u8];
+                    let mut left = usize::from(glyphs) - 1;
+                    while left > 0 {
+                        let take =
+                            1 + next(left.min(if format == 1 { 256 } else { 600 }) as u64) as usize;
+                        c.extend_from_slice(&sid(&mut next).to_be_bytes());
+                        if format == 1 {
+                            c.push((take - 1) as u8);
+                        } else {
+                            c.extend_from_slice(&((take - 1) as u16).to_be_bytes());
+                        }
+                        left -= take;
+                    }
+                    Some(c)
+                },
+                _ => None,
+            };
+            let data = cff_with_charset(charset.as_deref(), &strings, glyphs);
+            let table = ttf_parser::cff::Table::parse(&data).expect("a valid table");
+            let names = CffGlyphNames::parse(&data).expect("a name-keyed table");
+            for gid in 0..glyphs.saturating_add(300) {
+                assert_eq!(
+                    names.name(gid),
+                    table.glyph_name(ttf_parser::GlyphId(gid)),
+                    "round {round} format {format} glyph {gid}"
+                );
+            }
+        }
+    }
+
+    /// Naming every glyph of a large font whose charset is one range per
+    /// glyph is linear in its glyph count.
+    #[test]
+    fn test_naming_every_glyph_of_a_large_range_charset_is_linear() {
+        let glyphs: u16 = 60_000;
+        let mut charset = vec![1];
+        for g in 1..glyphs {
+            charset.extend_from_slice(&(g % 391).to_be_bytes());
+            charset.push(0);
+        }
+        let data = cff_with_charset(Some(&charset), &[], glyphs);
+        let started = std::time::Instant::now();
+        let names = CffGlyphNames::parse(&data).expect("a name-keyed table");
+        let named = (0..glyphs).filter(|&g| names.name(g).is_some()).count();
+        assert_eq!(named, usize::from(glyphs));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
     }
 }

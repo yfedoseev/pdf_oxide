@@ -61,6 +61,7 @@ expect_true(words[[1]]$rotation_degrees %in% c(0, 90, 180, -90))
 chars <- pdf_extract_chars(doc, 0)                      # pdf_extract_chars
 expect_true(length(chars) > 0)
 expect_true(is.integer(chars[[1]]$character) && chars[[1]]$character > 0)
+expect_true(is.logical(chars[[1]]$synthetic))
 lines <- pdf_extract_text_lines(doc, 0)                 # pdf_extract_text_lines
 expect_true(length(lines) > 0)
 expect_true(nchar(lines[[1]]$text) > 0)
@@ -213,7 +214,7 @@ expect_true(is.character(pdf_a_errors(ares)))          # pdf_a_errors (list/vect
 expect_true(pdf_a_warning_count(ares) >= 0)            # pdf_a_warning_count
 pdf_a_results_close(ares); pdf_a_results_close(ares)   # close (idempotent)
 # PDF/UA
-ures <- pdf_validate_pdf_ua(vdoc, 0L)                   # pdf_validate_pdf_ua
+ures <- pdf_validate_pdf_ua(vdoc)                       # pdf_validate_pdf_ua
 expect_true(is.logical(pdf_ua_is_accessible(ures)))    # pdf_ua_is_accessible (bool)
 expect_true(is.character(pdf_ua_errors(ures)))         # pdf_ua_errors
 expect_true(is.character(pdf_ua_warnings(ures)))       # pdf_ua_warnings
@@ -399,6 +400,18 @@ pdf_editor_close(red)
 # from_image_bytes: invalid image bytes must raise the binding error
 expect_error(pdf_from_image_bytes(as.raw(c(1, 2, 3, 4))))  # pdf_from_image_bytes
 expect_true(is.function(pdf_from_image))                   # pdf_from_image (present)
+# an image page reports each image's bbox, rotation and matrix
+imgqr <- pdf_generate_qr_code("placement", 1L, 256L)
+imgdoc <- pdf_open_from_bytes(pdf_to_bytes(
+  pdf_from_image_bytes(pdf_barcode_get_image_png(imgqr, 128L))))
+pdf_barcode_close(imgqr)
+placed <- pdf_embedded_images(imgdoc, 0)
+expect_true(length(placed) >= 1)
+expect_true(all(c("bbox", "rotation", "matrix") %in% names(placed[[1]])))
+expect_equal(names(placed[[1]]$bbox), c("x", "y", "width", "height"))
+expect_true(all(vapply(placed[[1]]$bbox, is.numeric, logical(1))))
+expect_true(is.integer(placed[[1]]$rotation))
+expect_true(is.double(placed[[1]]$matrix) && length(placed[[1]]$matrix) == 6)
 # from_html_css: builds when the html-render path is available, else errors
 # (e.g. no default font in this cdylib). Either outcome exercises the wrapper.
 hpdf <- tryCatch(pdf_from_html_css("<h1>Hi</h1><p>body</p>", "h1{color:red}"), # pdf_from_html_css
@@ -465,6 +478,11 @@ roe(pdf_extract_text_auto(p8doc, 0), is.character)     # pdf_extract_text_auto
 roe(pdf_extract_page_auto(p8doc, 0), is.character)     # pdf_extract_page_auto
 roe(pdf_classify_page(p8doc, 0), is.character)         # pdf_classify_page
 roe(pdf_classify_document(p8doc), is.character)        # pdf_classify_document
+roe(pdf_structured_warnings_json(p8doc), is.character)  # pdf_structured_warnings_json
+roe(pdf_take_structured_warnings_json(p8doc), is.character) # pdf_take_structured_warnings_json
+roe(pdf_structured_warnings(p8doc), is.data.frame)     # pdf_structured_warnings
+roe(pdf_take_structured_warnings(p8doc), is.data.frame) # pdf_take_structured_warnings
+roe(pdf_warning_categories(), is.character)            # pdf_warning_categories
 
 # Header / footer / artifact removal (int return).
 roe(pdf_remove_headers(p8doc), is.numeric)             # pdf_remove_headers
@@ -477,13 +495,12 @@ roe(pdf_erase_artifacts(p8doc, 0), is.numeric)         # pdf_erase_artifacts
 # Forms (empty list ok for a non-form PDF).
 roe(pdf_get_form_fields(p8doc), is.list)               # pdf_get_form_fields
 roe(pdf_export_form_data_to_bytes(p8doc, 0), is.raw)   # pdf_export_form_data_to_bytes
-ftmp <- tempfile(fileext = ".fdf")
-roe(pdf_import_form_data(p8doc, ftmp))                 # pdf_import_form_data
-roe(pdf_form_import_from_file(p8doc, ftmp))            # pdf_form_import_from_file
-unlink(ftmp)
 ed8 <- pdf_editor_open_from_bytes(sample_pdf())
-roe(pdf_editor_import_fdf_bytes(ed8, as.raw(integer(0))))   # pdf_editor_import_fdf_bytes
-roe(pdf_editor_import_xfdf_bytes(ed8, as.raw(integer(0))))  # pdf_editor_import_xfdf_bytes
+# Form data the form has no field for is accepted; bytes that are not form data are an error.
+expect_silent(pdf_editor_import_fdf_bytes(ed8, charToRaw("%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [ << /T (unknown) /V (x) >> ] >> >>\nendobj\n")))   # pdf_editor_import_fdf_bytes
+expect_silent(pdf_editor_import_xfdf_bytes(ed8, charToRaw("<xfdf xmlns=\"http://ns.adobe.com/xfdf/\"><fields><field name=\"unknown\"><value>x</value></field></fields></xfdf>")))  # pdf_editor_import_xfdf_bytes
+expect_error(pdf_editor_import_fdf_bytes(ed8, charToRaw("not an fdf")))
+expect_error(pdf_editor_import_xfdf_bytes(ed8, charToRaw("not xml")))
 pdf_editor_close(ed8)
 
 # Structure / metadata.
@@ -491,6 +508,15 @@ roe(pdf_get_outline(p8doc), is.character)              # pdf_get_outline
 roe(pdf_get_page_labels(p8doc), is.character)          # pdf_get_page_labels
 roe(pdf_get_xmp_metadata(p8doc), is.character)         # pdf_get_xmp_metadata
 roe(pdf_get_source_bytes(p8doc), is.raw)               # pdf_get_source_bytes
+info <- pdf_get_document_info(p8doc)                   # pdf_get_document_info
+expect_identical(names(info), c("title", "author", "subject", "keywords", "creator",
+                                "producer", "creation_date", "modification_date"))
+expect_true(all(vapply(info, function(x) is.null(x) || is.character(x), logical(1))))
+viewer <- pdf_get_viewer_settings(p8doc)               # pdf_get_viewer_settings
+expect_identical(viewer$page_mode, "UseNone")
+expect_identical(viewer$page_layout, "SinglePage")
+expect_true(is.list(viewer$preferences))
+expect_null(pdf_get_open_action(p8doc))                # pdf_get_open_action
 roe(pdf_has_xfa(p8doc), is.logical)                    # pdf_has_xfa
 roe(pdf_plan_split_by_bookmarks(p8doc), is.character)  # pdf_plan_split_by_bookmarks
 # pdf_get_page_count (Pdf-builder page-count alias) errors (code 1) on a

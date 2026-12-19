@@ -11,7 +11,7 @@ import java.util.Objects;
 
 /**
  * PAdES B-B / B-T / B-LT digital-signature signer + verifier
- * (v0.3.50 #235).
+ * (v0.3.50).
  *
  * <p>Thread-safe after construction: multiple threads can call
  * {@link #sign(byte[], fyi.oxide.pdf.signature.SignOptions)} or
@@ -22,8 +22,6 @@ import java.util.Objects;
  * <p>Signing routes through the v0.3.50 crypto-governance policy
  * ({@link PdfPolicy}) — bypassing the policy is impossible.
  *
- * <p><b>Status (v0.3.53)</b>: API surface complete; native bindings
- * stub until Phase 4 T15.
  */
 public final class PdfSigner {
 
@@ -83,21 +81,73 @@ public final class PdfSigner {
         return nativeSign(pdf, keystoreBytes, password, opts.level().ordinal(), tsaUrl);
     }
 
-    public boolean verify(byte[] pdf) {
+    /**
+     * Sign a PDF into its existing, empty signature field named
+     * {@code fieldName} (the field's fully qualified name: its ancestors'
+     * names and its own, joined by periods). The field's seed values
+     * ({@code /SV}) are checked and its lock ({@code /Lock}) recorded. A
+     * field the document does not have, one that is not a signature field or
+     * one already signed throws; the signature never goes into a new field
+     * instead.
+     *
+     * @param reason the signing reason, or {@code null} to omit it
+     * @param location the signing location, or {@code null} to omit it
+     * @return the signed PDF bytes.
+     */
+    public byte[] signIntoField(byte[] pdf, String fieldName, String reason, String location) {
         Objects.requireNonNull(pdf, "pdf");
-        // Verify success ≈ classify returns any valid level + the sig
-        // chain is well-formed. v0.3.53 simplified: returns true if
-        // classifyLevel succeeds (signature is parseable).
-        try {
-            classifyLevel(pdf);
-            return true;
-        } catch (IllegalStateException e) {
-            // No signatures present — verify-against-nothing is false.
-            return false;
+        Objects.requireNonNull(fieldName, "fieldName");
+        if (fieldName.isEmpty()) {
+            throw new IllegalArgumentException("fieldName must not be empty");
+        }
+        return nativeSignIntoField(pdf, keystoreBytes, password, fieldName, reason, location);
+    }
+
+    /** {@link #signIntoField(byte[], String, String, String)} with no reason or location. */
+    public byte[] signIntoField(byte[] pdf, String fieldName) {
+        return signIntoField(pdf, fieldName, null, null);
+    }
+
+    /**
+     * Whether every signature of the PDF holds over its bytes and the latest
+     * covers the whole file. {@code false} for a file with no signature, one
+     * changed after its latest signature, one with a signature that does not
+     * hold, and one whose signatures could not all be checked: a result that
+     * is not a verification is never {@code true}. No certificate chain is
+     * validated; see {@link #verifyAll(byte[])} for the distinction.
+     */
+    public boolean verify(byte[] pdf) {
+        return verifyAll(pdf) == fyi.oxide.pdf.signature.SignatureVerdict.INTACT;
+    }
+
+    /**
+     * What the checks that need no trust store say of every signature in the
+     * PDF taken together. Requires {@code pdf_oxide_jni} built with the
+     * {@code signatures} feature; without it this throws
+     * {@link fyi.oxide.pdf.exception.PdfUnsupportedException}.
+     */
+    public static fyi.oxide.pdf.signature.SignatureVerdict verifyAll(byte[] pdf) {
+        Objects.requireNonNull(pdf, "pdf");
+        switch (nativeVerifyAllSignatures(pdf)) {
+            case 1:
+                return fyi.oxide.pdf.signature.SignatureVerdict.INTACT;
+            case 2:
+                return fyi.oxide.pdf.signature.SignatureVerdict.MODIFIED;
+            case 0:
+                return fyi.oxide.pdf.signature.SignatureVerdict.INVALID;
+            case -1:
+                return fyi.oxide.pdf.signature.SignatureVerdict.NO_SIGNATURES;
+            default:
+                return fyi.oxide.pdf.signature.SignatureVerdict.UNKNOWN;
         }
     }
 
+    private static native int nativeVerifyAllSignatures(byte[] pdf);
+
     private static native byte[] nativeSignBB(byte[] pdf, byte[] pkcs12, String password);
+
+    private static native byte[] nativeSignIntoField(
+            byte[] pdf, byte[] pkcs12, String password, String fieldName, String reason, String location);
 
     private static native byte[] nativeSign(
             byte[] pdf, byte[] pkcs12, String password, int levelOrdinal, String tsaUrl);

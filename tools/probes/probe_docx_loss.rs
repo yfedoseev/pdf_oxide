@@ -18,7 +18,7 @@
 ///
 /// Usage:
 ///   cargo run --release --features rendering --example probe_docx_loss -- \
-///     /home/yfedoseev/projects/pdf_oxide_tests/pdfs/academic/arxiv_2510.21165v1.pdf
+///     <document.pdf>...
 use office_oxide::ir::{DocumentIR, Element, InlineContent};
 use office_oxide::{Document, DocumentFormat};
 use pdf_oxide::{
@@ -34,15 +34,11 @@ use std::path::Path;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let default_paths = [
-        "/home/yfedoseev/projects/pdf_oxide_tests/pdfs/academic/arxiv_2510.21165v1.pdf",
-        "/home/yfedoseev/projects/pdf_oxide_tests/pdfs/academic/arxiv_2510.21368v1.pdf",
-    ];
-    let paths: Vec<String> = if args.len() > 1 {
-        args[1..].to_vec()
-    } else {
-        default_paths.iter().map(|s| s.to_string()).collect()
-    };
+    let paths: Vec<String> = args[1..].to_vec();
+    if paths.is_empty() {
+        eprintln!("usage: probe_docx_loss <document.pdf>...");
+        std::process::exit(2);
+    }
 
     for path in &paths {
         probe_one(path);

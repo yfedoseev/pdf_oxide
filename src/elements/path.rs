@@ -3,9 +3,9 @@
 //! This module provides the `PathContent` type for representing
 //! vector graphics in PDFs.
 
-use crate::extractors::text::ArtifactType;
 use crate::geometry::Rect;
-use crate::layout::Color;
+use crate::model::ArtifactType;
+use crate::model::Color;
 
 /// Vector path content that can be extracted from or written to a PDF.
 ///
@@ -33,12 +33,21 @@ pub struct PathContent {
     /// line solid.
     #[serde(default)]
     pub dash_pattern: Option<(Vec<f32>, f32)>,
+    /// Miter limit (§8.4.3.5): the longest miter, as a ratio of the line
+    /// width, before a miter join is drawn bevelled. Default 10.
+    #[serde(default)]
+    pub miter_limit: f32,
+    /// Whether the path is filled by the even-odd rule (`f*`, `B*`, `b*`)
+    /// rather than the nonzero winding rule (§8.5.3.3). Only meaningful
+    /// when the path is filled.
+    #[serde(default)]
+    pub even_odd_fill: bool,
     /// Optional 2D affine transform in PDF row order `[a b c d e f]`.
     /// When set, the path is wrapped in `q ... cm ... Q` on emission
     /// so graphics-state stays scoped. Populated by
     /// `FluentPageBuilder::{rotated, scaled, translated, with_transform}`
     /// closures — v0.3.39 (text-only) extended here to cover paths.
-    /// #393 Bundle A-2 follow-up.
+    /// Bundle A-2 follow-up.
     #[serde(default)]
     pub matrix: Option<[f32; 6]>,
     /// Reading order index
@@ -61,6 +70,11 @@ pub struct PathContent {
     /// (Marked Content).
     #[serde(default)]
     pub layer: Option<String>,
+    /// The clipping region in force when the path was painted (§8.5.4), as
+    /// the box of the clipping paths in the space of `bbox`; `None` where
+    /// nothing clipped. `PdfDocument::extract_paths` applies it.
+    #[serde(skip)]
+    pub clip_box: Option<Rect>,
 }
 
 impl PathContent {
@@ -75,10 +89,13 @@ impl PathContent {
             line_cap: LineCap::Butt,
             line_join: LineJoin::Miter,
             dash_pattern: None,
+            miter_limit: 10.0,
+            even_odd_fill: false,
             matrix: None,
             reading_order: None,
             artifact_type: None,
             layer: None,
+            clip_box: None,
         }
     }
 
@@ -94,10 +111,13 @@ impl PathContent {
             line_cap: LineCap::Butt,
             line_join: LineJoin::Miter,
             dash_pattern: None,
+            miter_limit: 10.0,
+            even_odd_fill: false,
             matrix: None,
             reading_order: None,
             artifact_type: None,
             layer: None,
+            clip_box: None,
         }
     }
 
@@ -307,6 +327,128 @@ impl PathContent {
         }
 
         false
+    }
+
+    /// The straight pieces of a path of several subpaths with no curves: one
+    /// path per rule (a segment on the axes, of a stroked path) and per box (a
+    /// rectangle, or a closed four-sided subpath on the axes), each with its
+    /// own box and this path's paint; a diagonal segment, hatching or a plot,
+    /// gives none. A stroke paints every subpath of its path (ISO
+    /// 32000-1:2008 §8.5.2), so a table's rules drawn as one path of many
+    /// `m … l` pairs are the same rules as one stroke each; read whole, the
+    /// path's box is the table's, neither a line nor a box of one cell.
+    /// `None` for a path of one subpath or one with a curve.
+    pub fn straight_pieces(&self) -> Option<Vec<PathContent>> {
+        let starts = self
+            .operations
+            .iter()
+            .filter(|op| matches!(op, PathOperation::MoveTo(..) | PathOperation::Rectangle(..)))
+            .count();
+        if starts < 2
+            || self
+                .operations
+                .iter()
+                .any(|op| matches!(op, PathOperation::CurveTo(..)))
+        {
+            return None;
+        }
+        // The paint, copied once: a piece is this path without its
+        // operations (copying them per piece made a long path quadratic).
+        let mut template = self.clone();
+        template.operations = Vec::new();
+        let piece = |ops: Vec<PathOperation>, bbox: Rect| PathContent {
+            bbox,
+            operations: ops,
+            ..template.clone()
+        };
+        // A path of more pieces than any table draws is a drawing; it stays
+        // whole rather than flooding the rule search.
+        if self.operations.len() > MAX_STRAIGHT_PIECES {
+            return None;
+        }
+        // Subpaths as point lists, and whether each was closed.
+        let mut subpaths: Vec<(Vec<(f32, f32)>, bool)> = Vec::new();
+        let mut rects: Vec<(f32, f32, f32, f32)> = Vec::new();
+        for op in &self.operations {
+            match *op {
+                PathOperation::MoveTo(x, y) => subpaths.push((vec![(x, y)], false)),
+                PathOperation::LineTo(x, y) => match subpaths.last_mut() {
+                    Some((points, false)) => points.push((x, y)),
+                    _ => subpaths.push((vec![(x, y)], false)),
+                },
+                PathOperation::ClosePath => {
+                    if let Some(last) = subpaths.last_mut() {
+                        last.1 = true;
+                    }
+                },
+                PathOperation::Rectangle(x, y, w, h) => rects.push((x, y, w, h)),
+                PathOperation::CurveTo(..) => return None,
+            }
+        }
+        const AXIS: f32 = 0.5;
+        let axis =
+            |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() <= AXIS || (a.1 - b.1).abs() <= AXIS;
+        let mut out = Vec::new();
+        for (x, y, w, h) in rects {
+            let bbox = Rect::new(x.min(x + w), y.min(y + h), w.abs(), h.abs());
+            out.push(piece(vec![PathOperation::Rectangle(x, y, w, h)], bbox));
+        }
+        let filled = self.fill_color.is_some() && self.stroke_color.is_none();
+        for (mut points, closed) in subpaths {
+            if closed && points.first() != points.last() {
+                let first = points[0];
+                points.push(first);
+            }
+            if points.first() == points.last() && points.len() > 1 {
+                points.pop();
+            }
+            // A closed subpath of four sides on the axes is a box.
+            let as_box = points.len() == 4
+                && (closed || filled)
+                && (0..4).all(|i| axis(points[i], points[(i + 1) % 4]));
+            if as_box {
+                let (x0, x1) = points
+                    .iter()
+                    .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
+                let (y0, y1) = points
+                    .iter()
+                    .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
+                out.push(piece(
+                    vec![PathOperation::Rectangle(x0, y0, x1 - x0, y1 - y0)],
+                    Rect::new(x0, y0, x1 - x0, y1 - y0),
+                ));
+                continue;
+            }
+            // A fill draws areas, not rules; a stroke draws its segments on
+            // the axes as rules (a diagonal is hatching or a plot, no rule).
+            if filled {
+                continue;
+            }
+            let mut segments: Vec<((f32, f32), (f32, f32))> =
+                points.windows(2).map(|w| (w[0], w[1])).collect();
+            if closed && points.len() > 2 {
+                segments.push((points[points.len() - 1], points[0]));
+            }
+            for (p0, p1) in segments {
+                if p0 == p1 || !axis(p0, p1) {
+                    continue;
+                }
+                let bbox = Rect::new(
+                    p0.0.min(p1.0),
+                    p0.1.min(p1.1),
+                    (p1.0 - p0.0).abs(),
+                    (p1.1 - p0.1).abs(),
+                );
+                out.push(piece(
+                    vec![
+                        PathOperation::MoveTo(p0.0, p0.1),
+                        PathOperation::LineTo(p1.0, p1.1),
+                    ],
+                    bbox,
+                ));
+            }
+        }
+        (out.len() >= 2).then_some(out)
     }
 
     /// Check if this path is "box-like" or "line-like" based on its dimensions (v0.3.16).
@@ -616,6 +758,11 @@ impl PathContent {
     }
 }
 
+/// The most operations a path may have and still be split into its straight
+/// pieces for table detection ([`PathContent::straight_pieces`]); a table's
+/// grid drawn as one path stays far under it.
+const MAX_STRAIGHT_PIECES: usize = 20_000;
+
 /// Minimum flattening tolerance (path units) used by [`PathContent::to_points`]
 /// when given a non-positive or non-finite value, so subdivision terminates.
 const FLATTEN_TOLERANCE_FLOOR: f32 = 1e-3;
@@ -701,10 +848,13 @@ impl Default for PathContent {
             line_cap: LineCap::Butt,
             line_join: LineJoin::Miter,
             dash_pattern: None,
+            miter_limit: 10.0,
+            even_odd_fill: false,
             matrix: None,
             reading_order: None,
             artifact_type: None,
             layer: None,
+            clip_box: None,
         }
     }
 }
@@ -752,6 +902,78 @@ pub enum LineJoin {
 
 #[cfg(test)]
 mod tests {
+    /// Rules drawn as one path of several `m … l` subpaths come apart into
+    /// one line each; a single subpath and a curved path stay whole.
+    #[test]
+    fn test_a_path_of_several_straight_subpaths_comes_apart_into_its_pieces() {
+        let mut grid = PathContent::line(0.0, 0.0, 100.0, 0.0);
+        grid.operations = vec![
+            PathOperation::MoveTo(0.0, 0.0),
+            PathOperation::LineTo(100.0, 0.0),
+            PathOperation::MoveTo(0.0, 20.0),
+            PathOperation::LineTo(100.0, 20.0),
+            PathOperation::MoveTo(50.0, 0.0),
+            PathOperation::LineTo(50.0, 20.0),
+        ];
+        grid.bbox = Rect::new(0.0, 0.0, 100.0, 20.0);
+        let pieces = grid.straight_pieces().expect("three rules");
+        assert_eq!(pieces.len(), 3);
+        assert!(pieces[0].is_horizontal_line(1.0) && pieces[1].is_horizontal_line(1.0));
+        assert!(pieces[2].is_vertical_line(1.0));
+        assert_eq!(pieces[2].bbox, Rect::new(50.0, 0.0, 0.0, 20.0));
+        assert!(PathContent::line(0.0, 0.0, 10.0, 0.0)
+            .straight_pieces()
+            .is_none());
+        let mut curved = grid.clone();
+        curved
+            .operations
+            .push(PathOperation::CurveTo(0.0, 0.0, 1.0, 1.0, 2.0, 2.0));
+        assert!(curved.straight_pieces().is_none());
+        // Diagonal segments are no rules; filled quads are boxes.
+        let mut hatch = grid.clone();
+        hatch.operations = vec![
+            PathOperation::MoveTo(0.0, 0.0),
+            PathOperation::LineTo(10.0, 10.0),
+            PathOperation::MoveTo(10.0, 0.0),
+            PathOperation::LineTo(20.0, 10.0),
+            PathOperation::MoveTo(0.0, 30.0),
+            PathOperation::LineTo(40.0, 30.0),
+        ];
+        let rules = hatch.straight_pieces();
+        assert!(rules.is_none(), "one rule is not several pieces: {rules:?}");
+        let mut shading = grid.clone();
+        shading.stroke_color = None;
+        shading.fill_color = Some(crate::model::Color::black());
+        shading.operations = vec![
+            PathOperation::MoveTo(0.0, 0.0),
+            PathOperation::LineTo(50.0, 0.0),
+            PathOperation::LineTo(50.0, 12.0),
+            PathOperation::LineTo(0.0, 12.0),
+            PathOperation::ClosePath,
+            PathOperation::MoveTo(60.0, 0.0),
+            PathOperation::LineTo(90.0, 0.0),
+            PathOperation::LineTo(90.0, 12.0),
+            PathOperation::LineTo(60.0, 12.0),
+            PathOperation::ClosePath,
+        ];
+        let boxes = shading.straight_pieces().expect("two boxes");
+        assert_eq!(boxes.len(), 2);
+        assert!(boxes.iter().all(|b| b.is_rectangle()));
+        assert_eq!(boxes[1].bbox, Rect::new(60.0, 0.0, 30.0, 12.0));
+        // A path of more segments than any table draws stays whole.
+        let mut drawing = grid.clone();
+        drawing.operations = (0..=MAX_STRAIGHT_PIECES)
+            .map(|i| {
+                if i % 2 == 0 {
+                    PathOperation::MoveTo(i as f32, 0.0)
+                } else {
+                    PathOperation::LineTo(i as f32, 5.0)
+                }
+            })
+            .collect();
+        assert!(drawing.straight_pieces().is_none());
+    }
+
     use super::*;
 
     #[test]
@@ -803,7 +1025,7 @@ mod tests {
         assert_eq!(path.bbox.height, 50.0);
     }
 
-    // === to_points (issue #147) ===
+    // === to_points ===
 
     /// Ground-truth cubic Bézier evaluation, used to validate flattening.
     fn cubic_at(

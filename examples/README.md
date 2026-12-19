@@ -35,6 +35,28 @@ examples/
 PDF/A & PDF/UA, encryption, image embedding, …) are demonstrated per language
 where supported.
 
+## Top-level Rust examples
+
+The curated scenarios above are the tutorials. The `.rs` files directly under
+`examples/` are separate: cargo auto-discovers each one as an example target, so
+they also appear in `cargo run --example`. They are small single-purpose tools,
+not tutorials, and fall into three groups.
+
+- **Writer and editor samples**: `create_pdf_from_markdown`,
+  `create_pdf_with_custom_font`, `create_pdf_with_images`, `edit_existing_pdf`,
+  `edit_text_content`, `html_to_pdf`, `ocr_scanned_pdf`.
+- **Inspection and debugging aids** (take a PDF path): `dump_text`,
+  `dump_one`, `dump_all_formats`, `dump_page_spans`, `span_dump`, `table_dump`,
+  `dump_font`, `ink_bbox`, `extract_markdown`, `extract_markdown_clean`,
+  `extract_structured`, `render_png`, `render_page_simple`.
+- **Regression-sweep instruments** that read a manifest or fixed paths of
+  documents you supply (the project corpus is private) and write one result row
+  per document, so two builds can be compared: `dump_corpus`, `extract_pages`,
+  `extract_text_simple`, `extract_markdown_simple`, `extract_html_simple`,
+  `render_pages`, `render_sig`, `render_timing`, `timing_sig`,
+  `timing_isolated`, `html_to_pdf_arg`. Each takes its inputs as arguments
+  and fails without them.
+
 ## Running
 
 ```bash

@@ -97,13 +97,25 @@ impl ByteRangeCalculator {
     ///
     /// The bytes that should be signed
     pub fn extract_signed_bytes(pdf_data: &[u8], byte_range: &[i64; 4]) -> Result<Vec<u8>> {
-        let offset1 = byte_range[0] as usize;
-        let length1 = byte_range[1] as usize;
-        let offset2 = byte_range[2] as usize;
-        let length2 = byte_range[3] as usize;
+        // The four values come from the file. ISO 32000-1:2008 Table 252
+        // makes them byte offsets and lengths, so a negative one is a
+        // malformed range, and a sum past `usize` is too; both were cast and
+        // added unchecked, which panicked on overflow.
+        let field = |i: usize| {
+            usize::try_from(byte_range[i]).map_err(|_| {
+                Error::InvalidPdf(format!("ByteRange entry {i} is negative: {}", byte_range[i]))
+            })
+        };
+        let (offset1, length1, offset2, length2) = (field(0)?, field(1)?, field(2)?, field(3)?);
+        let end1 = offset1
+            .checked_add(length1)
+            .ok_or_else(|| Error::InvalidPdf("ByteRange first range overflows".to_string()))?;
+        let end2 = offset2
+            .checked_add(length2)
+            .ok_or_else(|| Error::InvalidPdf("ByteRange second range overflows".to_string()))?;
 
         // Validate ranges
-        if offset1 + length1 > pdf_data.len() {
+        if end1 > pdf_data.len() {
             return Err(Error::InvalidPdf(format!(
                 "ByteRange first range exceeds file size: {} + {} > {}",
                 offset1,
@@ -111,7 +123,7 @@ impl ByteRangeCalculator {
                 pdf_data.len()
             )));
         }
-        if offset2 + length2 > pdf_data.len() {
+        if end2 > pdf_data.len() {
             return Err(Error::InvalidPdf(format!(
                 "ByteRange second range exceeds file size: {} + {} > {}",
                 offset2,
@@ -122,8 +134,8 @@ impl ByteRangeCalculator {
 
         // Extract and concatenate the two ranges
         let mut signed_bytes = Vec::with_capacity(length1 + length2);
-        signed_bytes.extend_from_slice(&pdf_data[offset1..offset1 + length1]);
-        signed_bytes.extend_from_slice(&pdf_data[offset2..offset2 + length2]);
+        signed_bytes.extend_from_slice(&pdf_data[offset1..end1]);
+        signed_bytes.extend_from_slice(&pdf_data[offset2..end2]);
 
         Ok(signed_bytes)
     }
@@ -134,6 +146,13 @@ impl ByteRangeCalculator {
     /// - Start at offset 0
     /// - End at the file size
     /// - Have no gaps except for the signature placeholder
+    ///
+    /// This is the shape of a range that covers the whole file; it does not
+    /// read the gap, so it cannot tell that the gap holds exactly the
+    /// `/Contents` string (§12.8.1). [`crate::signatures::SignatureVerifier::verify`]
+    /// and [`crate::signatures::verify_detached`] check that as well, and
+    /// accept a range that ends before the file does (a signature followed
+    /// by later updates) as covering the revision it signed.
     pub fn validate_byte_range(byte_range: &[i64; 4], file_size: usize) -> Result<()> {
         let offset1 = byte_range[0];
         let length1 = byte_range[1];
@@ -147,7 +166,11 @@ impl ByteRangeCalculator {
 
         // Second range must end at file size
         let expected_end = file_size as i64;
-        let actual_end = offset2 + length2;
+        let actual_end = offset2.checked_add(length2).ok_or_else(|| {
+            Error::InvalidPdf(format!(
+                "ByteRange second range {offset2} + {length2} runs past the integer range"
+            ))
+        })?;
         if actual_end != expected_end {
             return Err(Error::InvalidPdf(format!(
                 "ByteRange must end at file size {}, got {}",

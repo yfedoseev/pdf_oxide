@@ -5,7 +5,7 @@
 //! garbage-collected full rewrite so no residual recoverable bytes
 //! survive.
 
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+use pdf_oxide::editor::{DocumentEditor, SaveOptions};
 use pdf_oxide::{Error, RedactionOptions};
 use std::path::Path;
 
@@ -51,9 +51,11 @@ pub fn run(
     let mut opts = RedactionOptions::default();
     opts.scrub_metadata = !no_scrub_metadata;
     let report = editor.apply_redactions_destructive(opts)?;
-    eprintln!(
+    status!(
         "Redacted {} region(s): {} glyphs removed, {} bytes removed",
-        report.regions, report.glyphs_removed, report.bytes_removed
+        report.regions,
+        report.glyphs_removed,
+        report.bytes_removed
     );
 
     let out_path = output
@@ -69,27 +71,17 @@ pub fn run(
             ..Default::default()
         },
     )?;
-    eprintln!("Saved to {}", out_path.display());
+    status!("Saved to {}", out_path.display());
     Ok(())
 }
 
 /// Parse `R,G,B` (each 0..1) into a fill colour, or `None`.
 fn parse_fill(s: Option<&str>) -> pdf_oxide::Result<Option<[f32; 3]>> {
-    let Some(v) = s else { return Ok(None) };
-    let parts = v
-        .split(',')
-        .map(|p| p.trim().parse::<f32>())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| Error::InvalidOperation(format!("redact: bad --fill '{v}' (want R,G,B)")))?;
-    if parts.len() != 3 {
-        return Err(Error::InvalidOperation(format!(
-            "redact: --fill needs 3 components, got '{v}'"
-        )));
-    }
-    Ok(Some([parts[0], parts[1], parts[2]]))
+    s.map(|v| super::parse_rgb("--fill", v)).transpose()
 }
 
-/// Parse `PAGE:x0,y0,x1,y1` into `(page, rect)`.
+/// Parse `PAGE:x0,y0,x1,y1` into `(page index, rect)`. `PAGE` counts from 1,
+/// as every other command's page arguments do; the returned index is 0-based.
 fn parse_rect(spec: &str) -> pdf_oxide::Result<(usize, [f32; 4])> {
     let (page_s, rest) = spec.split_once(':').ok_or_else(|| {
         Error::InvalidOperation(format!("redact: --rect '{spec}' must be PAGE:x0,y0,x1,y1"))
@@ -98,6 +90,9 @@ fn parse_rect(spec: &str) -> pdf_oxide::Result<(usize, [f32; 4])> {
         .trim()
         .parse()
         .map_err(|_| Error::InvalidOperation(format!("redact: bad page in '{spec}'")))?;
+    let page = page.checked_sub(1).ok_or_else(|| {
+        Error::InvalidOperation(format!("redact: page numbers start at 1 in '{spec}'"))
+    })?;
     let nums = rest
         .split(',')
         .map(|p| p.trim().parse::<f32>())
@@ -117,15 +112,28 @@ mod tests {
 
     #[test]
     fn parse_rect_ok() {
+        // Page 2 of the document is index 1.
         let (p, r) = parse_rect("2:10,20,110,70").unwrap();
-        assert_eq!(p, 2);
+        assert_eq!(p, 1);
         assert_eq!(r, [10.0, 20.0, 110.0, 70.0]);
+    }
+
+    /// `--rect PAGE:…` counts pages from 1, as every other command's page
+    /// arguments do. Taking the number as an index redacted the page after
+    /// the one asked for and reported success, leaving the named page's text
+    /// in the output of a destructive redaction.
+    #[test]
+    fn test_rect_page_is_counted_from_one() {
+        assert_eq!(parse_rect("1:10,20,110,70").unwrap().0, 0);
+        assert_eq!(parse_rect("3:10,20,110,70").unwrap().0, 2);
+        let err = parse_rect("0:10,20,110,70").unwrap_err().to_string();
+        assert!(err.contains("start at 1"), "{err}");
     }
 
     #[test]
     fn parse_rect_rejects_bad_shapes() {
         assert!(parse_rect("nopage").is_err());
-        assert!(parse_rect("0:1,2,3").is_err());
+        assert!(parse_rect("1:1,2,3").is_err());
         assert!(parse_rect("x:1,2,3,4").is_err());
         assert!(parse_rect("0:a,b,c,d").is_err());
     }

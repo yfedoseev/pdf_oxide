@@ -9,7 +9,7 @@ using Xunit;
 namespace PdfOxide.Tests
 {
     /// <summary>
-    /// Regression tests for issue #481: concurrent access to a single PdfDocument
+    /// Regression tests: concurrent access to a single PdfDocument
     /// must not corrupt internal state or crash the process.
     /// </summary>
     public class ThreadSafetyTests

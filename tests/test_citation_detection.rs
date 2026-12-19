@@ -3,6 +3,8 @@
 //! Tests verify that common citation formats are properly detected and preserved
 //! in extracted text without corruption or fragmentation.
 
+#![allow(deprecated)]
+
 #[test]
 fn test_detect_numeric_citation_brackets() {
     use pdf_oxide::pipeline::text_processing::CitationDetector;

@@ -5,6 +5,52 @@
 
 #![forbid(unsafe_code)]
 
+/// The four numbers of a PDF rectangle, reordered to lower-left then
+/// upper-right.
+///
+/// ISO 32000-1:2008 §7.9.5 (`docs/spec/pdf.md:6443`):
+///
+/// > Although rectangles are conventionally specified by their lower-left and
+/// > upper-right corners, it is acceptable to specify any two diagonally
+/// > opposite corners. Applications that process PDF should be prepared to
+/// > normalize such rectangles in situations where specific corners are
+/// > required.
+///
+/// So a file may write `/Rect [300 400 100 200]` for the same rectangle as
+/// `/Rect [100 200 300 400]`, and neither ordering is privileged. Every
+/// rectangle read from a file goes through here — the page boxes via
+/// [`Rect::from_points`], and the readers that keep the four numbers rather
+/// than a [`Rect`]: annotation and widget `/Rect`, and the PDF/X `/BleedBox`,
+/// `/TrimBox` and `/ArtBox` containment checks. An earlier report found each of them
+/// comparing or subtracting corners that could be in either order, and none of
+/// them reported an error when they were: the page allocated a zero-size
+/// pixmap, the validator raised a compliance error against a conforming file,
+/// and the PDF/A converter skipped the annotation it had been invoked to fix.
+///
+/// Generic over the element type because the readers do not agree on one — the
+/// public `Annotation::rect` and `FormField::bounds` are `[f64; 4]`, the
+/// renderer works in `f32`. Written with comparisons rather than `min`/`max` so
+/// it needs only `PartialOrd`, and so a `NaN` coordinate is passed through
+/// rather than silently reordered: a malformed number is the caller's to
+/// reject, and this function must not disguise it as a valid rectangle.
+///
+/// # Examples
+///
+/// ```
+/// use pdf_oxide::geometry::normalized_corners;
+///
+/// assert_eq!(normalized_corners(300.0, 400.0, 100.0, 200.0), [100.0, 200.0, 300.0, 400.0]);
+/// // Already conventional: unchanged.
+/// assert_eq!(normalized_corners(100.0, 200.0, 300.0, 400.0), [100.0, 200.0, 300.0, 400.0]);
+/// // Only one axis reversed.
+/// assert_eq!(normalized_corners(100.0, 400.0, 300.0, 200.0), [100.0, 200.0, 300.0, 400.0]);
+/// ```
+pub fn normalized_corners<T: PartialOrd + Copy>(x0: T, y0: T, x1: T, y1: T) -> [T; 4] {
+    let (lx, ux) = if x1 < x0 { (x1, x0) } else { (x0, x1) };
+    let (ly, uy) = if y1 < y0 { (y1, y0) } else { (y0, y1) };
+    [lx, ly, ux, uy]
+}
+
 /// A 2D point in document space.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, Default)]
 pub struct Point {
@@ -31,12 +77,20 @@ impl Point {
     }
 }
 
-/// A rectangle in document space.
+/// A rectangle: the corner with the smallest x and y, and a width and height.
+///
+/// The type does not know which way y points. Rectangles taken from a page
+/// (text spans, paths, table and cell bounding boxes) are in page space, with
+/// the origin at the lower left and y increasing upwards; there `y` is the
+/// **lower** edge and [`y_max`](Rect::y_max) the upper one. [`top`](Rect::top)
+/// and [`bottom`](Rect::bottom) are named for a space whose y axis points down
+/// and return the smaller and the larger y respectively.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, Default)]
 pub struct Rect {
-    /// X coordinate of top-left corner
+    /// X coordinate of the left edge
     pub x: f32,
-    /// Y coordinate of top-left corner
+    /// Y coordinate of the edge with the smaller y: the lower edge in page
+    /// space (y up), the top edge in a space with y down
     pub y: f32,
     /// Width of rectangle
     pub width: f32,
@@ -116,7 +170,8 @@ impl Rect {
     /// assert_eq!(Rect::from_points(110.0, 70.0, 10.0, 20.0), rect);
     /// ```
     pub fn from_points(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
-        Self::new(x0, y0, x1 - x0, y1 - y0)
+        let [lx, ly, ux, uy] = normalized_corners(x0, y0, x1, y1);
+        Self::new(lx, ly, ux - lx, uy - ly)
     }
 
     /// Get the left edge x-coordinate.
@@ -129,12 +184,49 @@ impl Rect {
         self.x + self.width
     }
 
-    /// Get the top edge y-coordinate.
+    /// The smaller y coordinate of the rectangle: the `y` field.
+    ///
+    /// Which edge of a page this is depends on the space the rectangle is in.
+    /// Page space (text, paths, table and cell bounding boxes, `/MediaBox`)
+    /// has its origin at the lower left and y increasing **upwards** (ISO
+    /// 32000-1:2008 §8.3.2.3): `y_min` is the lower edge there. Prefer this and
+    /// [`y_max`](Self::y_max) to [`top`](Self::top) and
+    /// [`bottom`](Self::bottom), whose names follow a space with y increasing
+    /// downwards.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pdf_oxide::geometry::Rect;
+    ///
+    /// // A rectangle from y = 690 to y = 755 in page space: the upper edge is 755.
+    /// let rect = Rect::from_points(53.0, 755.0, 539.0, 690.0);
+    /// assert_eq!(rect.y_min(), 690.0);
+    /// assert_eq!(rect.y_max(), 755.0);
+    /// ```
+    pub fn y_min(&self) -> f32 {
+        self.y
+    }
+
+    /// The larger y coordinate of the rectangle: `y + height`. In page space,
+    /// where y increases upwards, this is the **upper** edge; see
+    /// [`y_min`](Self::y_min).
+    pub fn y_max(&self) -> f32 {
+        self.y + self.height
+    }
+
+    /// The edge at the smaller y coordinate (`y`), named for a space whose y
+    /// axis points **down** (an image, a screen), where the smaller y is the
+    /// top. In page space, where y increases upwards, this is the *lower*
+    /// edge: use [`y_max`](Self::y_max) for the upper one.
     pub fn top(&self) -> f32 {
         self.y
     }
 
-    /// Get the bottom edge y-coordinate.
+    /// The edge at the larger y coordinate (`y + height`), named for a space
+    /// whose y axis points **down**, where the larger y is the bottom. In page
+    /// space, where y increases upwards, this is the *upper* edge: use
+    /// [`y_min`](Self::y_min) for the lower one.
     pub fn bottom(&self) -> f32 {
         self.y + self.height
     }

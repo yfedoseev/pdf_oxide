@@ -3,7 +3,6 @@
 
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
-import { arch, platform } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import {
   Align,
@@ -25,6 +24,7 @@ import {
   EncryptionException,
   ErrorCategory,
   ErrorSeverity,
+  InvalidPassword,
   InvalidStateException,
   IoException,
   mapFfiErrorCode,
@@ -65,9 +65,15 @@ import {
   SearchManager,
   SearchStream,
   SecurityManager,
+  WorkerExtractionStream,
 } from './managers/index';
+import { getNative } from './native-loader.js';
 import type {
+  Char,
   Column,
+  DocumentInfo,
+  EmbeddedImage,
+  ImageHandle,
   Path,
   SpanCell,
   StreamingTableConfig,
@@ -76,6 +82,7 @@ import type {
   TableSpec,
   Word,
 } from './types/common.js';
+import { type PdfWarning, parseWarnings } from './warnings';
 import type { WorkerResult, WorkerTask } from './workers/index';
 import { WorkerPool, workerPool } from './workers/index';
 
@@ -106,10 +113,6 @@ const {
   FormFieldType,
   FieldVisibility,
   ResultAccessorsManager,
-  SearchResultProperties,
-  FontProperties,
-  ImageProperties,
-  AnnotationProperties,
   ThumbnailManager,
   ThumbnailSize,
   ImageFormat,
@@ -128,133 +131,8 @@ const {
 // OcrLanguage re-exported from canonical OcrManager
 const { OcrLanguage: OCRLanguage } = require('../lib/managers/ocr-manager.js') as any;
 
-/**
- * Platform-specific prebuild paths (relative to compiled lib/index.js).
- * At runtime lib/index.js lives at js/lib/index.js, so ../prebuilds/
- * resolves to js/prebuilds/.
- */
-const PLATFORMS: Record<string, Record<string, string>> = {
-  darwin: {
-    x64: '../prebuilds/darwin-x64/pdf_oxide.node',
-    arm64: '../prebuilds/darwin-arm64/pdf_oxide.node',
-  },
-  linux: {
-    x64: '../prebuilds/linux-x64/pdf_oxide.node',
-    arm64: '../prebuilds/linux-arm64/pdf_oxide.node',
-  },
-  win32: {
-    x64: '../prebuilds/win32-x64/pdf_oxide.node',
-  },
-};
-
-/**
- * Gets the prebuild path for the current platform and architecture
- * @returns Path to the prebuild .node file (relative to lib/index.js)
- * @throws Error if platform or architecture is not supported
- */
-function getPrebuildPath(): string {
-  const osPaths = PLATFORMS[platform];
-  if (!osPaths) {
-    throw new Error(
-      `Unsupported platform: ${platform}. Supported platforms: ${Object.keys(PLATFORMS).join(', ')}`
-    );
-  }
-
-  const prebuildPath = osPaths[arch];
-  if (!prebuildPath) {
-    throw new Error(
-      `Unsupported architecture: ${arch} for ${platform}. Supported architectures: ${Object.keys(osPaths).join(', ')}`
-    );
-  }
-
-  return prebuildPath;
-}
-
-let nativeModule: any;
-
-/**
- * Loads the native module dynamically based on platform and architecture.
- * Prebuilt .node files are bundled under prebuilds/<triple>/ in the package.
- * @returns Native module
- * @throws Error if native module cannot be loaded
- */
-function loadNativeModule(): any {
-  if (nativeModule) {
-    return nativeModule;
-  }
-
-  try {
-    const prebuildPath = getPrebuildPath();
-    try {
-      // Load the bundled prebuild .node file
-      nativeModule = require(prebuildPath);
-    } catch (e) {
-      // Fallback to local build output if in development
-      if (process.env.NODE_ENV === 'development' || process.env.NAPI_DEV) {
-        try {
-          nativeModule = require('./pdf-oxide');
-        } catch {
-          throw e;
-        }
-      } else {
-        throw e;
-      }
-    }
-    return nativeModule;
-  } catch (error) {
-    throw new Error(`Failed to load native module: ${(error as Error).message}`);
-  }
-}
-
-// Load native module
-const native = loadNativeModule();
-
-/**
- * Wraps native class methods to convert errors to proper JavaScript Error subclasses.
- * This ensures that errors thrown from native code are instanceof the appropriate Error class.
- * @param nativeClass - The native class to wrap
- * @param asyncMethods - Names of async methods to wrap specially
- * @returns Wrapped class with error-handling methods
- */
-function wrapNativeClass(nativeClass: any, asyncMethods: string[] = []): any {
-  if (!nativeClass) return nativeClass;
-
-  // For static methods like PdfDocument.open()
-  for (const key of Object.getOwnPropertyNames(nativeClass)) {
-    if (
-      key !== 'prototype' &&
-      key !== 'length' &&
-      key !== 'name' &&
-      typeof nativeClass[key] === 'function'
-    ) {
-      const isAsync = asyncMethods.includes(key);
-      if (isAsync) {
-        nativeClass[key] = wrapAsyncMethod(nativeClass[key], nativeClass);
-      } else {
-        nativeClass[key] = wrapMethod(nativeClass[key], nativeClass);
-      }
-    }
-  }
-
-  // For instance methods, wrap the prototype
-  if (nativeClass.prototype) {
-    for (const key of Object.getOwnPropertyNames(nativeClass.prototype)) {
-      if (key !== 'constructor' && typeof nativeClass.prototype[key] === 'function') {
-        const isAsync = asyncMethods.includes(key);
-        const descriptor = Object.getOwnPropertyDescriptor(nativeClass.prototype, key);
-        if (descriptor && descriptor.writable) {
-          if (isAsync) {
-            nativeClass.prototype[key] = wrapAsyncMethod(nativeClass.prototype[key]);
-          } else {
-            nativeClass.prototype[key] = wrapMethod(nativeClass.prototype[key]);
-          }
-        }
-      }
-    }
-  }
-
-  return nativeClass;
-}
+// Load native module through the one shared loader (typed errors included)
+const native = getNative();
 
 // ---------------------------------------------------------------------------
 // JS wrapper classes around native loose-function exports.
@@ -284,7 +162,21 @@ export interface RenderOptions {
   renderAnnotations?: boolean;
   /** JPEG quality 1..=100 (default 85). */
   jpegQuality?: number;
+  /** The `/Name` of each optional-content group (layer) to leave out
+   *  (ISO 32000-1 §8.11); content in a membership dictionary that resolves
+   *  to one of them is left out too. The same name as the text options'. */
+  excludeLayers?: string[];
 }
+
+const RENDER_OPTION_KEYS: ReadonlySet<string> = new Set([
+  'dpi',
+  'format',
+  'background',
+  'transparentBackground',
+  'renderAnnotations',
+  'jpegQuality',
+  'excludeLayers',
+]);
 
 /**
  * Raw premultiplied RGBA8888 pixel buffer. Layout: row-major, top-left origin,
@@ -299,7 +191,7 @@ export interface RgbaPixmap {
 
 /**
  * Parsed Document Security Store (`/DSS`, ISO 32000-2:2020 §12.8.4.3) —
- * PAdES-B-LT offline long-term-validation material (#235). `certs` /
+ * PAdES-B-LT offline long-term-validation material. `certs` /
  * `crls` / `ocsps` are document-level DER blobs; `vriCount` is the
  * number of per-signature `/VRI` entries.
  */
@@ -312,7 +204,7 @@ export interface DocumentSecurityStore {
 
 /**
  * PAdES baseline level (ETSI EN 319 142-1). The integer mapping is
- * frozen and shared with the C ABI and every binding (#235).
+ * frozen and shared with the C ABI and every binding.
  */
 export const PadesLevel = {
   /** B-B: signed attrs incl. ESS signing-certificate-v2. */
@@ -326,14 +218,14 @@ export const PadesLevel = {
 } as const;
 export type PadesLevelValue = (typeof PadesLevel)[keyof typeof PadesLevel];
 
-/** Offline B-LT validation set (DER X.509 certs / CRLs / OCSPs) (#235). */
+/** Offline B-LT validation set (DER X.509 certs / CRLs / OCSPs). */
 export interface RevocationMaterial {
   certs?: Buffer[];
   crls?: Buffer[];
   ocsps?: Buffer[];
 }
 
-/** Options for {@link PdfDocument.signPdfBytesPades}-class signing (#235). */
+/** Options for {@link PdfDocument.signPdfBytesPades}-class signing. */
 export interface PadesSignOptions {
   /** RFC 3161 TSA URL — required for B-T/B-LT/B-LTA. */
   tsaUrl?: string;
@@ -343,7 +235,7 @@ export interface PadesSignOptions {
   revocation?: RevocationMaterial;
 }
 
-/** One planned output segment of a bookmark split (#482). */
+/** One planned output segment of a bookmark split. */
 export interface SplitSegment {
   index: number;
   start_page: number;
@@ -353,7 +245,7 @@ export interface SplitSegment {
   page_label: string | null;
 }
 
-/** Options controlling a {@link PdfDocument.planSplitByBookmarks} (#482). */
+/** Options controlling a {@link PdfDocument.planSplitByBookmarks}. */
 export interface SplitByBookmarksOptions {
   /** Only split at bookmarks whose title starts with this prefix. */
   titlePrefix?: string;
@@ -363,6 +255,105 @@ export interface SplitByBookmarksOptions {
   level?: number;
   /** Emit a leading front-matter segment for pre-bookmark pages. */
   includeFrontMatter?: boolean;
+}
+
+/** A text order of `extractChars` and `getPageElements`. */
+export type ReadingOrder = 'top_to_bottom' | 'column_aware' | 'structure' | 'content_stream';
+
+/** The conversion options by their Rust `ConversionOptions` names. */
+export interface ConversionOptions {
+  preserve_layout?: boolean;
+  detect_headings?: boolean;
+  extract_tables?: boolean;
+  table_mode?: 'full' | 'ruled-only' | 'off';
+  include_images?: boolean;
+  image_output_dir?: string | null;
+  embed_images?: boolean;
+  include_form_fields?: boolean;
+  include_artifacts?: boolean;
+  strip_running_headers_footers?: boolean;
+  expand_ligatures?: boolean;
+  max_image_pixels?: number | null;
+  reading_order?: 'top_to_bottom' | 'column_aware' | 'structure';
+}
+
+/** A text span of `getPageElements`. */
+export interface PageElement {
+  type: string | null;
+  text: string | null;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  pageX: number;
+  pageY: number;
+  pageWidth: number;
+  pageHeight: number;
+  /** The span's place in the content stream. */
+  sequence: number;
+  /** How the span's text was mapped to Unicode (ISO 32000-1 §9.10.2):
+   *  `'to_unicode'`, `'encoding'`, `'predefined_cmap'`, `'embedded_cmap'`,
+   *  `'actual_text'` or `'fallback'` (a glyph-index echo, not read from the
+   *  file); `null` when the span's font could not be resolved. */
+  provenance: string | null;
+}
+
+const READING_ORDERS: Record<ReadingOrder, number> = {
+  top_to_bottom: 0,
+  column_aware: 1,
+  structure: 2,
+  content_stream: 3,
+};
+
+/** The C ABI value of a reading order; throws on one it does not define
+ *  (and, for characters, on the column and structure orders). */
+function readingOrderCode(order: string | undefined, spans: boolean): number {
+  if (order === undefined) return 0;
+  const code = (READING_ORDERS as Record<string, number>)[order];
+  if (code === undefined || (!spans && (code === 1 || code === 2))) {
+    throw new RangeError(`unknown reading order '${order}'`);
+  }
+  return code;
+}
+
+/** The options of {@link PdfDocumentImpl.extractText}. */
+export interface TextExtractionOptions {
+  /** Only the text intersecting this rectangle, in PDF points. */
+  region?: { x: number; y: number; width: number; height: number };
+  /** Optional-content group (layer) names whose content is left out. */
+  excludeLayers?: string[];
+  /** Separation or DeviceN ink names whose content is left out. */
+  excludeInks?: string[];
+  /** Detect tables (default true; whole-page extraction only). */
+  extractTables?: boolean;
+  /** Include content marked as an artifact (default true; whole-page
+   *  extraction only). */
+  includeArtifacts?: boolean;
+}
+
+const TEXT_OPTION_KEYS: Record<keyof TextExtractionOptions, string> = {
+  region: 'region',
+  excludeLayers: 'exclude_layers',
+  excludeInks: 'exclude_inks',
+  extractTables: 'extract_tables',
+  includeArtifacts: 'include_artifacts',
+};
+
+/** The C ABI's JSON for text-extraction options; an unknown key throws. */
+function textOptionsJson(options: TextExtractionOptions): string {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(options)) {
+    const wire = (TEXT_OPTION_KEYS as Record<string, string>)[key];
+    if (wire === undefined) throw new TypeError(`unknown text extraction option '${key}'`);
+    if (value === undefined) continue;
+    if (key === 'region') {
+      const r = value as TextExtractionOptions['region'] & object;
+      out[wire] = [r.x, r.y, r.width, r.height];
+    } else {
+      out[wire] = value;
+    }
+  }
+  return JSON.stringify(out);
 }
 
 class PdfDocumentImpl {
@@ -386,13 +377,33 @@ class PdfDocumentImpl {
     return new PdfDocumentImpl(handle);
   }
 
-  static openFromBuffer(buffer: Buffer | Uint8Array): PdfDocumentImpl {
+  /** Open a document from its bytes (the binding contract's `open_from_bytes`). */
+  static openFromBytes(buffer: Buffer | Uint8Array): PdfDocumentImpl {
     const handle = native.openFromBuffer(buffer);
     return new PdfDocumentImpl(handle);
   }
 
+  /** The same as {@link openFromBytes}; kept for existing callers. */
+  static openFromBuffer(buffer: Buffer | Uint8Array): PdfDocumentImpl {
+    return PdfDocumentImpl.openFromBytes(buffer);
+  }
+
+  /** Open a password-protected PDF with its user or owner password. A
+   *  password that opens neither throws `InvalidPassword` (its `ffiCode` is
+   *  the C ABI's 1). */
   static openWithPassword(path: string, password: string): PdfDocumentImpl {
-    const handle = native.openWithPassword(path, password);
+    let handle;
+    try {
+      handle = native.openWithPassword(path, password);
+    } catch (e) {
+      if (e instanceof PdfException && e.ffiCode === 1) {
+        const refused = new InvalidPassword(e.message);
+        refused.ffiCode = e.ffiCode;
+        refused.op = e.op;
+        throw refused;
+      }
+      throw e;
+    }
     return new PdfDocumentImpl(handle);
   }
 
@@ -430,12 +441,56 @@ class PdfDocumentImpl {
     return this.pageCount();
   }
 
-  extractText(pageIndex: number): string {
+  /** The text of a page. With `options`, only the text in `region`, without
+   *  the content of `excludeLayers` (optional-content group names) or
+   *  `excludeInks` (Separation/DeviceN ink names), or the whole page without
+   *  table detection (`extractTables: false`) or without artifacts
+   *  (`includeArtifacts: false`). The last two apply to whole-page extraction
+   *  only: turning one off together with a region or an exclusion throws
+   *  rather than being ignored. An option this method does not know throws a
+   *  TypeError. */
+  extractText(pageIndex: number, options?: TextExtractionOptions): string {
     this.ensureOpen();
-    return native.extractText(this._handle, pageIndex);
+    if (options === undefined) {
+      return native.extractText(this._handle, pageIndex);
+    }
+    return native.extractTextWithOptions(this._handle, pageIndex, textOptionsJson(options));
   }
 
-  /** #517: cheap per-page text-vs-OCR classification → JSON
+  /** The structured extraction of a page as the C ABI's JSON text (the
+   *  binding contract's `extract_structured_json`); `JSON.parse` it. */
+  extractStructuredJson(pageIndex: number): string {
+    this.ensureOpen();
+    return native.extractStructuredJson(this._handle, pageIndex);
+  }
+
+  /** The names of the document's optional-content groups (layers), which
+   *  `extractText`'s `excludeLayers` takes. */
+  getLayers(): string[] {
+    this.ensureOpen();
+    return JSON.parse(native.getLayersJson(this._handle));
+  }
+
+  /** The Separation and DeviceN ink names a page uses, which `extractText`'s
+   *  `excludeInks` takes. */
+  getPageInks(pageIndex: number): string[] {
+    this.ensureOpen();
+    return JSON.parse(native.getPageInksJson(this._handle, pageIndex));
+  }
+
+  /** The page label of every page, as `{page, label}` records. */
+  getPageLabels(): Array<{ page: number; label: string }> {
+    this.ensureOpen();
+    return JSON.parse(native.getPageLabels(this._handle));
+  }
+
+  /** The document's XMP metadata fields (an empty object when it has none). */
+  getXmpMetadata(): Record<string, any> {
+    this.ensureOpen();
+    return JSON.parse(native.getXmpMetadata(this._handle));
+  }
+
+  /** an earlier report: cheap per-page text-vs-OCR classification → JSON
    * PageClassification string (the frozen cross-binding envelope;
    * `JSON.parse` it). No OCR/rasterisation. */
   classifyPage(pageIndex: number): string {
@@ -443,39 +498,57 @@ class PdfDocumentImpl {
     return native.classifyPage(this._handle, pageIndex);
   }
 
-  /** #517: cheap whole-document classification → JSON
+  /** an earlier report: cheap whole-document classification → JSON
    * DocumentClassification (per-page kinds + pagesNeedingOcr). */
   classifyDocument(): string {
     this.ensureOpen();
     return native.classifyDocument(this._handle);
   }
 
-  /** The document's structured diagnostics as a raw JSON array string
-   * (`'[]'` when there are none; `JSON.parse` it). Non-destructive: a
-   * later call returns the same entries plus any raised since. Each
-   * entry's `category` is an open-ended snake_case token — tolerate
-   * tokens this version does not know. */
-  structuredWarnings(): string {
+  /** The document's structured diagnostics as the raw C ABI JSON array
+   * string (`'[]'` when there are none). Prefer {@link structuredWarnings},
+   * which returns records; this is for callers forwarding the wire format
+   * verbatim. Non-destructive: a later call returns the same entries plus
+   * any raised since. */
+  structuredWarningsJson(): string {
     this.ensureOpen();
     return native.structuredWarnings(this._handle);
   }
 
-  /** As {@link structuredWarnings}, but drains: the returned entries
+  /** As {@link structuredWarningsJson}, but drains: the returned entries
    * are removed, so a batch pipeline can read per document without the
    * sink growing across the run. */
-  takeStructuredWarnings(): string {
+  takeStructuredWarningsJson(): string {
     this.ensureOpen();
     return native.takeStructuredWarnings(this._handle);
   }
 
-  /** #517/#513: one-shot auto text extraction — graceful native
+  /** The document's structured diagnostics as records. Non-destructive: a
+   * later call returns the same entries plus any raised since.
+   *
+   * `category` is a plain `string`, never a union of known tokens: the
+   * underlying category set is `#[non_exhaustive]` and gains variants in
+   * minor releases, so a token this version has never seen is returned
+   * verbatim rather than rejected. */
+  structuredWarnings(): PdfWarning[] {
+    return parseWarnings(this.structuredWarningsJson());
+  }
+
+  /** As {@link structuredWarnings}, but drains: the returned entries are
+   * removed, so a batch pipeline can read per document without the sink
+   * growing across the run. */
+  takeStructuredWarnings(): PdfWarning[] {
+    return parseWarnings(this.takeStructuredWarningsJson());
+  }
+
+  /** One-shot auto text extraction — graceful native
    * fallback (never an opaque OCR error). */
   extractTextAuto(pageIndex: number): string {
     this.ensureOpen();
     return native.extractTextAuto(this._handle, pageIndex);
   }
 
-  /** #517: rich per-page extraction → JSON PageExtraction (per-region
+  /** an earlier report: rich per-page extraction → JSON PageExtraction (per-region
    * bbox + typed reason). `optionsJson` is `{}`-tolerant
    * AutoExtractOptions; omitted → defaults. */
   extractPageAuto(pageIndex: number, optionsJson?: string): string {
@@ -483,32 +556,62 @@ class PdfDocumentImpl {
     return native.extractPageAuto(this._handle, pageIndex, optionsJson ?? '');
   }
 
-  toMarkdown(pageIndex: number): string {
+  /** Convert a page; with `options` (`ConversionOptions` fields by their
+   * Rust names, e.g. `{ include_artifacts: false }`) through the C ABI's
+   * `_with_options` call, which refuses an unknown key. */
+  toMarkdown(pageIndex: number, options?: ConversionOptions): string {
     this.ensureOpen();
+    if (options !== undefined) {
+      return native.convertWithOptions(this._handle, 0, pageIndex, JSON.stringify(options), false);
+    }
     return native.toMarkdown(this._handle, pageIndex);
   }
-  toHtml(pageIndex: number): string {
+  /** Convert a page; with `options` (`ConversionOptions` fields by their
+   * Rust names, e.g. `{ include_artifacts: false }`) through the C ABI's
+   * `_with_options` call, which refuses an unknown key. */
+  toHtml(pageIndex: number, options?: ConversionOptions): string {
     this.ensureOpen();
+    if (options !== undefined) {
+      return native.convertWithOptions(this._handle, 1, pageIndex, JSON.stringify(options), false);
+    }
     return native.toHtml(this._handle, pageIndex);
   }
-  toPlainText(pageIndex: number): string {
+  /** Convert a page; with `options` (`ConversionOptions` fields by their
+   * Rust names, e.g. `{ include_artifacts: false }`) through the C ABI's
+   * `_with_options` call, which refuses an unknown key. */
+  toPlainText(pageIndex: number, options?: ConversionOptions): string {
     this.ensureOpen();
+    if (options !== undefined) {
+      return native.convertWithOptions(this._handle, 2, pageIndex, JSON.stringify(options), false);
+    }
     return native.toPlainText(this._handle, pageIndex);
   }
-  toMarkdownAll(): string {
+  /** Convert every page; `options` as for the single-page form. */
+  toMarkdownAll(options?: ConversionOptions): string {
     this.ensureOpen();
+    if (options !== undefined) {
+      return native.convertWithOptions(this._handle, 0, 0, JSON.stringify(options), true);
+    }
     return native.toMarkdownAll(this._handle);
   }
   extractAllText(): string {
     this.ensureOpen();
     return native.extractAllText(this._handle);
   }
-  toHtmlAll(): string {
+  /** Convert every page; `options` as for the single-page form. */
+  toHtmlAll(options?: ConversionOptions): string {
     this.ensureOpen();
+    if (options !== undefined) {
+      return native.convertWithOptions(this._handle, 1, 0, JSON.stringify(options), true);
+    }
     return native.toHtmlAll(this._handle);
   }
-  toPlainTextAll(): string {
+  /** Convert every page; `options` as for the single-page form. */
+  toPlainTextAll(options?: ConversionOptions): string {
     this.ensureOpen();
+    if (options !== undefined) {
+      return native.convertWithOptions(this._handle, 2, 0, JSON.stringify(options), true);
+    }
     return native.toPlainTextAll(this._handle);
   }
   toDocxBytes(): Buffer {
@@ -528,6 +631,12 @@ class PdfDocumentImpl {
     this.ensureOpen();
     return native.getVersion(this._handle);
   }
+
+  /** The PDF version (the binding contract's `version`); the same as
+   *  {@link getVersion}. */
+  version(): { major: number; minor: number } {
+    return this.getVersion();
+  }
   hasStructureTree(): boolean {
     this.ensureOpen();
     return native.hasStructureTree(this._handle);
@@ -540,7 +649,7 @@ class PdfDocumentImpl {
   /**
    * Reads the document's Document Security Store (`/DSS`,
    * ISO 32000-2:2020 §12.8.4.3), or `null` when the PDF has no DSS
-   * (not an error). PAdES-B-LT long-term-validation material (#235).
+   * (not an error). PAdES-B-LT long-term-validation material.
    */
   getDocumentSecurityStore(): DocumentSecurityStore | null {
     this.ensureOpen();
@@ -551,7 +660,7 @@ class PdfDocumentImpl {
    * Whether the document carries a document-scoped RFC 3161
    * `/DocTimeStamp` archival timestamp (PAdES-B-LTA,
    * ISO 32000-2:2020 §12.8.5). This is the document-level reader
-   * signal; per-signature classification tops out at B-LT (#235).
+   * signal; per-signature classification tops out at B-LT.
    */
   hasDocumentTimestamp(): boolean {
     this.ensureOpen();
@@ -560,7 +669,7 @@ class PdfDocumentImpl {
 
   /**
    * Plans (does not produce) a split of the document at outline /
-   * bookmark boundaries (#482), mirroring the core
+   * bookmark boundaries, mirroring the core
    * `plan_split_by_bookmarks`. Returns the planned segments.
    */
   planSplitByBookmarks(options: SplitByBookmarksOptions = {}): SplitSegment[] {
@@ -590,12 +699,55 @@ class PdfDocumentImpl {
 
   searchPage(pageIndex: number, query: string, caseSensitive = false): any {
     this.ensureOpen();
-    return native.searchPage(this._handle, pageIndex, query, caseSensitive);
+    return native.searchPage(this._handle, query, pageIndex, caseSensitive);
   }
 
   searchAll(query: string, caseSensitive = false): any {
     this.ensureOpen();
     return native.searchAll(this._handle, query, caseSensitive);
+  }
+
+  /**
+   * The matches of `query` as plain objects, on one page or (without
+   * `pageIndex`) on every page. Each has `text`, `pageIndex`, a
+   * `boundingBox` of `{ x, y, width, height }` (the union of `spanBoxes`),
+   * `spanBoxes` (one such box per text run the match touches, so one per
+   * line: highlight or redact these, not `boundingBox`) and `bboxFromGlyphs`
+   * (false when a run kept its whole box because its glyph positions were
+   * not recorded).
+   */
+  searchMatches(
+    query: string,
+    caseSensitive = false,
+    pageIndex?: number
+  ): Array<{
+    text: string;
+    pageIndex: number;
+    boundingBox: { x: number; y: number; width: number; height: number };
+    spanBoxes: Array<{ x: number; y: number; width: number; height: number }>;
+    bboxFromGlyphs: boolean;
+  }> {
+    this.ensureOpen();
+    const results =
+      pageIndex === undefined
+        ? native.searchAll(this._handle, query, caseSensitive)
+        : native.searchPage(this._handle, query, pageIndex, caseSensitive);
+    try {
+      // One crossing for the whole list (pdf_oxide_search_results_to_json).
+      type Box = { x: number; y: number; width: number; height: number };
+      const rows: Array<
+        Box & { text: string; page: number; span_boxes: Box[]; bbox_from_glyphs: boolean }
+      > = JSON.parse(native.searchResultsToJson(results));
+      return rows.map((r) => ({
+        text: r.text,
+        pageIndex: r.page,
+        boundingBox: { x: r.x, y: r.y, width: r.width, height: r.height },
+        spanBoxes: r.span_boxes.map((b) => ({ x: b.x, y: b.y, width: b.width, height: b.height })),
+        bboxFromGlyphs: r.bbox_from_glyphs,
+      }));
+    } finally {
+      native.searchResultFree(results);
+    }
   }
 
   /**
@@ -625,6 +777,48 @@ class PdfDocumentImpl {
     this.ensureOpen();
     return native.getOutline(this._handle);
   }
+
+  /** The catalog's viewer settings (ISO 32000-1 §7.7.2 Table 28, §12.2
+   * Table 150): `page_mode`, `page_layout`, `preferences` (`hide_toolbar`,
+   * `fit_window`, `right_to_left`, ...), `uri_base`, `needs_rendering`,
+   * `requirements`, `permissions`, `legal` and `collection`, in the C ABI's
+   * JSON shape. An entry the document leaves out reads as its default. */
+  getViewerSettings(): Record<string, any> {
+    this.ensureOpen();
+    return JSON.parse(native.getViewerSettingsJson(this._handle));
+  }
+
+  /** What the document does when opened (the catalog's `/OpenAction`), or
+   * `null` when it has none: `{ kind: 'destination', destination }` (an
+   * `explicit` destination has a 0-based `page`, `fit` and `params`; a
+   * `named` one a `name`) or `{ kind: 'action', action }` (whose `type` is
+   * the PDF action name, e.g. `'URI'`). */
+  getOpenAction(): Record<string, any> | null {
+    this.ensureOpen();
+    return JSON.parse(native.getOpenActionJson(this._handle));
+  }
+
+  /** The document information dictionary (`/Info`). Entries the document
+   * does not carry are `null`; dates are raw PDF date strings. */
+  getDocumentInfo(): DocumentInfo {
+    this.ensureOpen();
+    const raw = JSON.parse(native.getDocumentInfoJson(this._handle));
+    return {
+      title: raw.title ?? null,
+      author: raw.author ?? null,
+      subject: raw.subject ?? null,
+      keywords: raw.keywords ?? null,
+      creator: raw.creator ?? null,
+      producer: raw.producer ?? null,
+      creationDate: raw.creation_date ?? null,
+      modificationDate: raw.mod_date ?? null,
+    };
+  }
+
+  /** Property form of {@link getDocumentInfo}; what `MetadataManager` reads. */
+  get documentInfo(): DocumentInfo {
+    return this.getDocumentInfo();
+  }
   getPageAnnotations(pageIndex: number): any {
     this.ensureOpen();
     return native.getPageAnnotations(this._handle, pageIndex);
@@ -633,13 +827,220 @@ class PdfDocumentImpl {
     this.ensureOpen();
     return native.getEmbeddedFonts(this._handle, pageIndex);
   }
-  getEmbeddedImages(pageIndex: number): any {
+  /** A page's annotations as the C ABI's JSON array
+   *  (`pdf_oxide_annotations_to_json`), read in one call. */
+  getPageAnnotationsJson(pageIndex: number): string {
+    this.ensureOpen();
+    return native.getPageAnnotationsJson(this._handle, pageIndex);
+  }
+  /** A page's fonts as the C ABI's JSON array (`pdf_oxide_fonts_to_json`):
+   *  `name`, `type`, `encoding`, `isEmbedded`, `isSubset`, read in one call. */
+  getEmbeddedFontsJson(pageIndex: number): string {
+    this.ensureOpen();
+    return native.getEmbeddedFontsJson(this._handle, pageIndex);
+  }
+  /** A page's text spans as the C ABI's JSON array
+   *  (`pdf_oxide_elements_to_json`), in `readingOrder`, read in one call; each
+   *  has the fields of {@link PageElement}, `provenance` omitted when none. */
+  getPageElementsJson(pageIndex: number, readingOrder?: ReadingOrder): string {
+    this.ensureOpen();
+    return native.getPageElementsJson(
+      this._handle,
+      pageIndex,
+      readingOrderCode(readingOrder, true)
+    );
+  }
+  getEmbeddedImages(pageIndex: number): EmbeddedImage[] {
     this.ensureOpen();
     return native.getEmbeddedImages(this._handle, pageIndex);
+  }
+  /** The images a page paints, in paint order, read without decoding any
+   *  of them: the size, colour space and depth each image dictionary
+   *  declares and where the page paints it, as {@link getEmbeddedImages}
+   *  reports them, without its `format` and data. An Indexed image reports
+   *  the colour space `Indexed`, and images `getEmbeddedImages` leaves out
+   *  as too small are listed. */
+  pageImageHandles(pageIndex: number): ImageHandle[] {
+    this.ensureOpen();
+    return native.pageImageHandles(this._handle, pageIndex);
   }
   extractWords(pageIndex: number): Word[] {
     this.ensureOpen();
     return native.extractWords(this._handle, pageIndex);
+  }
+  /** The characters of a page, each with its box, font, metrics, place in
+   *  the content stream and whether the library inserted it (`synthetic`).
+   *  `readingOrder` is `'top_to_bottom'` (default) or `'content_stream'`
+   *  (sorted by `sequence`); any other value throws. */
+  extractChars(pageIndex: number, readingOrder?: 'top_to_bottom' | 'content_stream'): Char[] {
+    this.ensureOpen();
+    return native.extractChars(this._handle, pageIndex, readingOrderCode(readingOrder, false));
+  }
+
+  /** The text spans of a page in `readingOrder`: `'top_to_bottom'`
+   *  (default), `'column_aware'`, `'structure'` or `'content_stream'` (one
+   *  span per text run, unmerged, in drawing order). Each has its text,
+   *  boxes and `sequence`. */
+  getPageElements(pageIndex: number, readingOrder?: ReadingOrder): PageElement[] {
+    this.ensureOpen();
+    return native.getPageElements(this._handle, pageIndex, readingOrderCode(readingOrder, true));
+  }
+
+  /** The text spans of a page (the Rust and Python `extract_spans`); the same
+   *  as {@link getPageElements}. */
+  extractSpans(pageIndex: number, readingOrder?: ReadingOrder): PageElement[] {
+    return this.getPageElements(pageIndex, readingOrder);
+  }
+
+  /** One read of the C ABI's `pdf_document_read_json`, parsed. */
+  private readJson(name: string, pageIndex: number, arg: string | null): any {
+    this.ensureOpen();
+    return JSON.parse(native.readJson(this._handle, name, pageIndex, arg));
+  }
+
+  /** The document information with the XMP metadata's precedence applied. */
+  getEffectiveMetadata(): any {
+    return this.readJson('effective_metadata', -1, null);
+  }
+
+  /** The trailer /ID pair as two base64 strings, or null. */
+  getFileIdentifier(): any {
+    return this.readJson('file_identifier', -1, null);
+  }
+
+  /** The optional content properties (/OCProperties), or null. */
+  getOptionalContent(): any {
+    return this.readJson('optional_content', -1, null);
+  }
+
+  /** The catalog's additional actions (/AA) as [{event, action}]. */
+  getDocumentAdditionalActions(): any {
+    return this.readJson('document_actions', -1, null);
+  }
+
+  /** The /Lock and /SV entries of each signature field. */
+  getSignatureFieldConstraints(): any {
+    return this.readJson('signature_field_constraints', -1, null);
+  }
+
+  /** The developer extensions the catalog declares (/Extensions). */
+  getPdfExtensions(): any {
+    return this.readJson('extensions', -1, null);
+  }
+
+  /** The items of a portable collection. */
+  getCollectionItems(): any {
+    return this.readJson('collection_items', -1, null);
+  }
+
+  /** The alternate presentations (slide shows). */
+  getAlternatePresentations(): any {
+    return this.readJson('alternate_presentations', -1, null);
+  }
+
+  /** The related-files arrays (/RF) of the embedded files. */
+  getRelatedFiles(): any {
+    return this.readJson('related_files', -1, null);
+  }
+
+  /** The document-level JavaScript as [{name, script}]. */
+  getDocumentJavascript(): any {
+    return this.readJson('document_javascript', -1, null);
+  }
+
+  /** The web capture information, or null. */
+  getWebCapture(): any {
+    return this.readJson('web_capture', -1, null);
+  }
+
+  /** The entries of one name tree, by its key (Dests, AP, JavaScript, Pages, Templates, IDS, URLS, EmbeddedFiles, AlternatePresentations, Renditions). */
+  getNameTree(tree: string): any {
+    return this.readJson('name_tree', -1, tree);
+  }
+
+  /** The structure element with this /ID, or null. */
+  getStructureElementById(id: string): any {
+    return this.readJson('structure_element', -1, id);
+  }
+
+  /** The associated files (/AF) of a page, or of the document when no page is given. */
+  getAssociatedFiles(pageIndex?: number): any {
+    return this.readJson('associated_files', pageIndex ?? -1, null);
+  }
+
+  /** The page-piece data (/PieceInfo) of a page, or of the document when no page is given. */
+  getPieceInfo(pageIndex?: number): any {
+    return this.readJson('piece_info', pageIndex ?? -1, null);
+  }
+
+  /** The page's own XMP metadata, or null. */
+  getPageXmpMetadata(pageIndex: number): any {
+    return this.readJson('xmp_metadata', pageIndex, null);
+  }
+
+  /** The page's thumbnail as {width, height, png}, or null. */
+  getPageThumbnail(pageIndex: number): any {
+    return this.readJson('thumbnail', pageIndex, null);
+  }
+
+  /** The page's transition (/Trans), or null. */
+  getPageTransition(pageIndex: number): any {
+    return this.readJson('transition', pageIndex, null);
+  }
+
+  /** The page's user unit (/UserUnit, 1 when absent). */
+  getPageUserUnit(pageIndex: number): any {
+    return this.readJson('user_unit', pageIndex, null);
+  }
+
+  /** The page's tab order (/Tabs), or null. */
+  getPageTabOrder(pageIndex: number): any {
+    return this.readJson('tab_order', pageIndex, null);
+  }
+
+  /** The page's display duration in seconds (/Dur), or null. */
+  getPageDisplayDuration(pageIndex: number): any {
+    return this.readJson('display_duration', pageIndex, null);
+  }
+
+  /** The page's modification date (/LastModified), or null. */
+  getPageLastModified(pageIndex: number): any {
+    return this.readJson('last_modified', pageIndex, null);
+  }
+
+  /** The font descriptors of the page's fonts. */
+  getPageFontDescriptors(pageIndex: number): any {
+    return this.readJson('font_descriptors', pageIndex, null);
+  }
+
+  /** The page's viewports (/VP) and their measures. */
+  getPageViewports(pageIndex: number): any {
+    return this.readJson('viewports', pageIndex, null);
+  }
+
+  /** The page's separation information, or null. */
+  getSeparationInfo(pageIndex: number): any {
+    return this.readJson('separation_info', pageIndex, null);
+  }
+
+  /** The page's box colour information, or null. */
+  getPageBoxColorInfo(pageIndex: number): any {
+    return this.readJson('box_color_info', pageIndex, null);
+  }
+
+  /** The page's additional actions (/AA) as [{event, action}]. */
+  getPageAdditionalActions(pageIndex: number): any {
+    return this.readJson('page_actions', pageIndex, null);
+  }
+
+  /** The page's 3D annotations. */
+  getThreeD(pageIndex: number): any {
+    return this.readJson('three_d', pageIndex, null);
+  }
+
+  /** The page's rich media annotations. */
+  getRichMedia(pageIndex: number): any {
+    return this.readJson('rich_media', pageIndex, null);
   }
   extractTextLines(pageIndex: number): any {
     this.ensureOpen();
@@ -665,6 +1066,9 @@ class PdfDocumentImpl {
    */
   renderPageWithOptions(pageIndex: number, options: RenderOptions = {}): Uint8Array {
     this.ensureOpen();
+    for (const key of Object.keys(options)) {
+      if (!RENDER_OPTION_KEYS.has(key)) throw new TypeError(`unknown render option '${key}'`);
+    }
     const dpi = options.dpi ?? 150;
     if (dpi <= 0) throw new RangeError(`dpi must be > 0, got ${dpi}`);
     const format = options.format === 'jpeg' ? 1 : 0;
@@ -675,6 +1079,13 @@ class PdfDocumentImpl {
     const bg = options.background ?? [1, 1, 1, 1];
     const renderAnnotations = options.renderAnnotations === false ? 0 : 1;
     const transparent = options.transparentBackground ? 1 : 0;
+    const layers = options.excludeLayers;
+    if (
+      layers !== undefined &&
+      (!Array.isArray(layers) || layers.some((l) => typeof l !== 'string'))
+    ) {
+      throw new TypeError('excludeLayers must be an array of strings');
+    }
 
     const imgHandle = native.renderPageWithOptions(
       this._handle,
@@ -687,7 +1098,8 @@ class PdfDocumentImpl {
       bg[3],
       transparent,
       renderAnnotations,
-      quality
+      quality,
+      layers ?? null
     );
     try {
       const buf = native.pdfGetRenderedImageData(imgHandle);
@@ -713,7 +1125,7 @@ class PdfDocumentImpl {
    * Render a page to fit inside a `width × height` pixel box, preserving
    * aspect ratio. Picks the largest DPI such that both rendered
    * dimensions are ≤ the target box, so the output may be smaller than
-   * `width × height` on one axis. Issue #448.
+   * `width × height` on one axis. Issue an earlier report.
    *
    * @param pageIndex   zero-based page index
    * @param width       target box width (pixels, must be > 0)
@@ -803,10 +1215,52 @@ class PdfDocumentImpl {
 
   page(index: number): Page {
     this.ensureOpen();
-    const count = this.pageCount();
-    const idx = index < 0 ? count + index : index;
-    if (idx < 0 || idx >= count) throw new RangeError(`page index ${index} out of range`);
-    return new Page(this, idx);
+    if (!Number.isInteger(index) || index < 0 || index >= this.pageCount()) {
+      throw new RangeError(`page index ${index} out of range`);
+    }
+    return new Page(this, index);
+  }
+
+  /** Unlocks an encrypted document; true when the password was accepted. */
+  authenticate(password: string): boolean {
+    this.ensureOpen();
+    return native.authenticate(this._handle, password);
+  }
+
+  /** The page's /MediaBox as { x, y, width, height }. */
+  getMediaBox(pageIndex: number): { x: number; y: number; width: number; height: number } {
+    this.ensureOpen();
+    return native.getPageMediaBox(this._handle, pageIndex);
+  }
+
+  /** The page's /CropBox as { x, y, width, height }. */
+  getCropBox(pageIndex: number): { x: number; y: number; width: number; height: number } {
+    this.ensureOpen();
+    return native.getPageCropBox(this._handle, pageIndex);
+  }
+
+  /** The page's /ArtBox as { x, y, width, height }. */
+  getArtBox(pageIndex: number): { x: number; y: number; width: number; height: number } {
+    this.ensureOpen();
+    return native.getPageArtBox(this._handle, pageIndex);
+  }
+
+  /** The page's /BleedBox as { x, y, width, height }. */
+  getBleedBox(pageIndex: number): { x: number; y: number; width: number; height: number } {
+    this.ensureOpen();
+    return native.getPageBleedBox(this._handle, pageIndex);
+  }
+
+  /** The page's /TrimBox as { x, y, width, height }. */
+  getTrimBox(pageIndex: number): { x: number; y: number; width: number; height: number } {
+    this.ensureOpen();
+    return native.getPageTrimBox(this._handle, pageIndex);
+  }
+
+  /** Whether the document is encrypted. */
+  isEncrypted(): boolean {
+    this.ensureOpen();
+    return native.isEncrypted(this._handle);
   }
 
   [Symbol.iterator](): Iterator<Page> {
@@ -823,7 +1277,7 @@ class PdfDocumentImpl {
   }
 
   /**
-   * Async iteration over the document's pages — issue #447. The body
+   * Async iteration over the document's pages — an earlier report. The body
    * is identical to the sync iterator (page handles are constructed
    * synchronously) but exposing this surface lets consumers `for await`
    * uniformly with other async resources without an explicit
@@ -865,6 +1319,53 @@ class PdfDocumentImpl {
     const levelInt = levelMap[level];
     if (levelInt === undefined) throw new RangeError(`Unknown PDF/A level: "${level}"`);
     return native.validatePdfALevel(this._handle, levelInt);
+  }
+
+  /**
+   * Validate PDF/X conformance at a given level.
+   * @param level - "1a_2001" (PDF/X-1a:2001), "3_2002" (PDF/X-3:2002) or "4" (PDF/X-4); default "1a_2001"
+   * @returns the verdict, its errors and warnings, and the rules not checked
+   */
+  validatePdfX(level: '1a_2001' | '3_2002' | '4' = '1a_2001'): {
+    compliant: boolean;
+    errors: string[];
+    warnings: string[];
+    /** Rules the validator did not check: their absence from `errors` is no pass. */
+    uncheckedRules: string[];
+  } {
+    this.ensureOpen();
+    const levelMap: Record<string, number> = { '1a_2001': 0, '3_2002': 1, '4': 2 };
+    const levelInt = levelMap[level];
+    if (levelInt === undefined) throw new RangeError(`Unknown PDF/X level: "${level}"`);
+    return native.validatePdfXLevel(this._handle, levelInt);
+  }
+
+  /**
+   * Validate PDF/UA accessibility at a given level.
+   * @param level - "ua1" (PDF/UA-1) or "ua2" (PDF/UA-2); default "ua1"
+   * @returns `compliant` (the same verdict as `accessible`), the errors and
+   *   warnings, and counts of what was checked
+   */
+  validatePdfUA(level: 'ua1' | 'ua2' = 'ua1'): {
+    compliant: boolean;
+    accessible: boolean;
+    errors: string[];
+    warnings: string[];
+    stats: {
+      structureElements: number;
+      images: number;
+      tables: number;
+      formFields: number;
+      annotations: number;
+      pages: number;
+    };
+  } {
+    this.ensureOpen();
+    const levelMap: Record<string, number> = { ua1: 1, ua2: 2 };
+    const levelInt = levelMap[level];
+    if (levelInt === undefined) throw new RangeError(`Unknown PDF/UA level: "${level}"`);
+    const report = native.validatePdfUA(this._handle, levelInt);
+    return { compliant: report.accessible, ...report };
   }
 
   /**
@@ -955,13 +1456,16 @@ class Page {
   words(): Word[] {
     return this._doc.extractWords(this._index);
   }
+  chars(): Char[] {
+    return this._doc.extractChars(this._index);
+  }
   lines(): any {
     return this._doc.extractTextLines(this._index);
   }
   tables(): Table[] {
     return this._doc.extractTables(this._index);
   }
-  images(): any {
+  images(): EmbeddedImage[] {
     return this._doc.getEmbeddedImages(this._index);
   }
   paths(): Path[] {
@@ -1085,13 +1589,11 @@ function generateQrCodeSvg(
 }
 
 // Export as ES module
-const getVersion = native.getVersion;
-const getPdfOxideVersion = native.getPdfOxideVersion;
 const getActiveCryptoProvider = native.getActiveCryptoProvider;
 const isFipsCryptoAvailable = native.isFipsCryptoAvailable;
 const useFipsCryptoProvider = native.useFipsCryptoProvider;
 
-// ── OCR model provisioning (#519) — process-wide, no handle ──
+// ── OCR model provisioning — process-wide, no handle ──
 /**
  * Build-time / first-run OCR model prefetch. Downloads the shared
  * detector + the recognition model & dict for each requested language
@@ -1106,7 +1608,7 @@ const modelManifest: () => string = native.modelManifest;
 /** Whether this build can actually download models (`ocr` feature). */
 const prefetchAvailable: () => boolean = native.prefetchAvailable;
 
-// ── Runtime crypto-governance policy (#230) — process-wide, no handle ──
+// ── Runtime crypto-governance policy — process-wide, no handle ──
 /**
  * Install the process-wide runtime crypto policy from its grammar
  * string (`"compat"|"strict"|"fips-strict"[;…]`). Fail-closed: throws
@@ -1115,14 +1617,34 @@ const prefetchAvailable: () => boolean = native.prefetchAvailable;
 const setCryptoPolicy: (spec: string) => void = native.setCryptoPolicy;
 /** The active crypto policy as its canonical grammar string. */
 const cryptoPolicy: () => string = native.cryptoPolicy;
+/**
+ * Set the process-wide cap on the operators read from one content stream; a
+ * negative `limit` restores the default (1,000,000). Returns the previous
+ * cap, or -1 when the default was in force.
+ */
+function setMaxOpsPerStream(limit: number): number {
+  if (!Number.isSafeInteger(limit)) throw new TypeError('limit must be a safe integer');
+  return native.setMaxOpsPerStream(limit);
+}
+
+/**
+ * Set, for the whole process, whether text reads keep U+FFFD for glyphs
+ * that map to no character (default: they are dropped). Returns the
+ * previous setting.
+ */
+function setPreserveUnmappedGlyphs(preserve: boolean): boolean {
+  if (typeof preserve !== 'boolean') throw new TypeError('preserve must be a boolean');
+  return native.setPreserveUnmappedGlyphs(preserve);
+}
+
 /** Algorithm tokens exercised so far this process (governance report). */
 const cryptoInventory: () => string[] = native.cryptoInventory;
-/** CycloneDX 1.6 Cryptographic Bill of Materials (JSON) (#230). */
+/** CycloneDX 1.6 Cryptographic Bill of Materials (JSON). */
 const cryptoCbom: () => string = native.cryptoCbom;
 
 /**
  * Sign raw PDF bytes at a PAdES baseline level (ETSI EN 319 142-1) and
- * return the signed PDF (#235). The certificate is loaded and freed
+ * return the signed PDF. The certificate is loaded and freed
  * within this call. For B-T/B-LT/B-LTA an `opts.tsaUrl` is required.
  */
 function signPdfBytesPades(
@@ -1138,7 +1660,8 @@ function signPdfBytesPades(
   if (!certHandle) throw new Error('Failed to load signing certificate');
   try {
     const out = native.signPdfBytesPades(
-      Buffer.isBuffer(pdfData) ? pdfData : Buffer.from(pdfData),
+      // A Buffer or any typed array is read in place: no copy.
+      pdfData,
       certHandle,
       level,
       opts?.tsaUrl ?? null,
@@ -1153,35 +1676,80 @@ function signPdfBytesPades(
         : undefined
     );
     if (!out) throw new Error('signPdfBytesPades returned null');
-    return Buffer.from(out);
+    // Already a Buffer V8 owns (transferable): returned as it is.
+    return out;
   } finally {
     native.certificateFree?.(certHandle);
+  }
+}
+
+/** Signing credentials: a PEM certificate and key, or a PKCS#12 blob and its password. */
+type SigningCredentialsInput =
+  | { certPem: string; keyPem: string }
+  | { pkcs12: Buffer | Uint8Array; password: string };
+
+/**
+ * Sign raw PDF bytes into the document's existing, empty signature field
+ * named `fieldName` (its fully qualified name: its ancestors' names and its
+ * own, joined by periods) and return the signed PDF. The field's seed values
+ * (`/SV`) are checked against the signing and its lock (`/Lock`) is recorded
+ * in the signature. A field the document does not have, one that is not a
+ * signature field or one already signed throws; the signature never goes
+ * into a new field instead. The certificate is loaded and freed within this
+ * call.
+ */
+function signPdfBytesIntoField(
+  pdfData: Buffer | Uint8Array,
+  cert: SigningCredentialsInput,
+  fieldName: string,
+  opts?: { reason?: string; location?: string }
+): Buffer {
+  const certHandle =
+    'certPem' in cert
+      ? native.certificateLoadFromPem(cert.certPem, cert.keyPem)
+      : native.certificateLoadFromBytes(Buffer.from(cert.pkcs12), cert.password);
+  if (!certHandle) throw new Error('Failed to load signing certificate');
+  try {
+    return native.signPdfBytesIntoField(
+      // A Buffer or any typed array is read in place: no copy.
+      pdfData,
+      certHandle,
+      fieldName,
+      opts?.reason ?? null,
+      opts?.location ?? null
+    );
+  } finally {
+    native.certificateFree(certHandle);
   }
 }
 
 const PdfDocument = PdfDocumentImpl as any;
 const Pdf = PdfImpl as any;
 const PdfError = PdfException;
-const PageSize = native.PageSize;
-const Rect = native.Rect;
-const Point = native.Point;
-const Color = native.Color;
-const ConversionOptions = native.ConversionOptions;
-const SearchOptions = native.SearchOptions;
-const SearchResult = native.SearchResult;
-const TextSearcher = native.TextSearcher;
 
 // RFC 3161 Timestamp + TSA Client — standalone, re-exported from
 // their own modules so downstream users get the full API surface.
+export type {
+  AnnotationProperties,
+  FontProperties,
+  ImageProperties,
+  SearchResultProperties,
+  WorkerExtractionStreamOptions,
+} from './managers/index';
 export { Timestamp, TimestampHashAlgorithm } from './timestamp.js';
 export { TsaClient, type TsaClientOptions } from './tsa-client.js';
+export { type PdfWarning, parseWarnings, WarningCategory } from './warnings.js';
 export type {
   BatchDocument,
   BatchOptions,
   BatchProgress,
   BatchResult,
   BatchStatistics,
+  Char,
   Column,
+  DocumentInfo,
+  EmbeddedImage,
+  ImageHandle,
   Path,
   SpanCell,
   StreamingTableConfig,
@@ -1195,11 +1763,10 @@ export type {
 export {
   AccessibilityException,
   AccessibilityManager,
-  // v0.3.39 — DocumentBuilder tables (#393)
+  // v0.3.39 — DocumentBuilder tables
   Align,
   AnnotationBuilder,
   AnnotationManager,
-  AnnotationProperties,
   BarcodeErrorCorrection,
   BarcodeFormat,
   BarcodeManager,
@@ -1207,12 +1774,10 @@ export {
   BatchManager,
   CacheManager,
   CertificateLoadFailed,
-  Color,
   ComplianceException,
   ComplianceIssueType,
   ComplianceManager,
   ContentType,
-  ConversionOptions,
   ConversionOptionsBuilder,
   createExtractionStream,
   createMetadataStream,
@@ -1235,18 +1800,14 @@ export {
   ExtractionManager,
   ExtractionStream,
   FieldVisibility,
-  FontProperties,
   FormFieldManager,
   FormFieldType,
   generateBarcodeSvg,
   generateQrCodeSvg,
   getActiveCryptoProvider,
-  getPdfOxideVersion,
-  // Version info
-  getVersion,
   HybridMLManager,
   ImageFormat,
-  ImageProperties,
+  InvalidPassword,
   InvalidStateException,
   IoException,
   IssueSeverity,
@@ -1271,7 +1832,6 @@ export {
   PageBuilder,
   PageComplexity,
   // Types
-  PageSize,
   ParseException,
   Pdf,
   PdfALevel,
@@ -1284,20 +1844,15 @@ export {
   PdfException,
   PdfUALevel,
   PdfXLevel,
-  Point,
   prefetchAvailable,
   prefetchModels,
-  Rect,
   RedactionException,
   RenderingException,
   RenderingManager,
   ResultAccessorsManager,
   SearchException,
   SearchManager,
-  SearchOptions,
   SearchOptionsBuilder,
-  SearchResult,
-  SearchResultProperties,
   // Phase 2.4: Stream API
   SearchStream,
   SecurityManager,
@@ -1305,12 +1860,14 @@ export {
   SignatureException,
   SignatureManager,
   SigningFailed,
-  // v0.3.39 — managed streaming-table adapter (#393)
+  // v0.3.39 — managed streaming-table adapter
   StreamingTable,
   setCryptoPolicy,
+  setMaxOpsPerStream,
+  setPreserveUnmappedGlyphs,
+  signPdfBytesIntoField,
   signPdfBytesPades,
   // Utilities
-  TextSearcher,
   ThumbnailManager,
   ThumbnailSize,
   UnknownError,
@@ -1318,6 +1875,7 @@ export {
   useFipsCryptoProvider,
   ValidationException,
   // Worker Threads API
+  WorkerExtractionStream,
   WorkerPool,
   workerPool,
   wrapAsyncMethod,

@@ -1,10 +1,11 @@
 # Diagnostic probes
 
 One-off instrumentation scripts written during specific debugging sessions
-(PDF→Office round-trip page-count investigations, May 2026). Each file
-hardcodes corpus paths under `/home/yfedoseev/projects/pdf_oxide_tests/`
-and has no general user value — they exist to make the original bugs
-reproducible if regression hunting is needed later.
+(PDF→Office round-trip page-count investigations, May 2026). Each takes the
+documents it examines as arguments or from the environment variables it
+names — none of the project's corpora is distributed, and no probe names a
+folder of one — and has no general user value; they exist to make the
+original bugs reproducible if regression hunting is needed later.
 
 To run one, copy it back into `examples/` and `cargo run --release
 --example <name> --features rendering`. Keeping them out of `examples/`

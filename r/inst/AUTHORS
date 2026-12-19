@@ -1,0 +1,433 @@
+pdfoxide bundles the pdf_oxide Rust library and the Rust crates it depends on.
+Their authors and licences, from each crate's Cargo.toml:
+
+adler2 2.0.1 (0BSD OR MIT OR Apache-2.0):     Jonas Schievink , oyvindln , 
+aead 0.6.1 (MIT OR Apache-2.0): RustCrypto Developers
+aes 0.9.4 (MIT OR Apache-2.0): RustCrypto Developers
+aes-gcm 0.11.1 (Apache-2.0 OR MIT): RustCrypto Developers
+aho-corasick 1.1.5 (Unlicense OR MIT): Andrew Gallant 
+alloca 0.4.0 (MIT):     Adel Prokurov , StackOverflowExcept1on, 
+alloc-no-stdlib 3.0.0 (BSD-3-Clause): Daniel Reiter Horn 
+alloc-stdlib 0.3.0 (BSD-3-Clause): Daniel Reiter Horn 
+anes 0.1.6 (MIT OR Apache-2.0): Robert Vojta 
+anstream 1.0.0 (MIT OR Apache-2.0): the anstream authors
+anstyle 1.0.14 (MIT OR Apache-2.0): the anstyle authors
+anstyle-parse 1.0.0 (MIT OR Apache-2.0): the anstyle-parse authors
+anstyle-query 1.1.5 (MIT OR Apache-2.0): the anstyle-query authors
+anstyle-wincon 3.0.11 (MIT OR Apache-2.0): the anstyle-wincon authors
+anyhow 1.0.104 (MIT OR Apache-2.0): David Tolnay 
+anymap3 1.1.0 (BlueOak-1.0.0 OR MIT OR Apache-2.0):     Olivier 'reivilibre' (fork maintainer) , Chris Morgan (original author) , 
+arc-swap 1.9.5 (MIT OR Apache-2.0): Michal 'vorner' Vaner 
+arrayref 0.3.9 (BSD-2-Clause): David Roundy 
+arrayvec 0.7.8 (MIT OR Apache-2.0): bluss
+asn1-rs 0.7.2 (MIT OR Apache-2.0): Pierre Chifflier 
+asn1-rs-derive 0.6.0 (MIT OR Apache-2.0): Pierre Chifflier 
+asn1-rs-impl 0.2.0 (MIT/Apache-2.0): Pierre Chifflier 
+atoi_simd 0.18.1 (MIT OR Apache-2.0): Dmitry Rodionov 
+autocfg 1.5.1 (Apache-2.0 OR MIT): Josh Stone 
+aws-lc-fips-sys 0.14.4 (ISC AND (Apache-2.0 OR ISC) AND OpenSSL): AWS-LC
+aws-lc-rs 1.19.0 (ISC AND (Apache-2.0 OR ISC)): AWS-LibCrypto
+aws-lc-sys 0.47.0 (ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)): AWS-LC
+barcoders 2.0.0 (MIT OR Apache-2.0): Andrew Buntine 
+base16ct 1.0.0 (Apache-2.0 OR MIT): RustCrypto Developers
+base64 0.23.1 (MIT OR Apache-2.0): Marshall Pierce 
+base64ct 1.8.3 (Apache-2.0 OR MIT): RustCrypto Developers
+bindgen 0.73.2 (BSD-3-Clause): the bindgen authors
+bitflags 2.13.2 (MIT OR Apache-2.0): The Rust Project Developers
+bit-set 0.11.1 (Apache-2.0 OR MIT): Alexis Beingessner 
+bit-vec 0.10.2 (Apache-2.0 OR MIT): Alexis Beingessner 
+block-buffer 0.12.1 (MIT OR Apache-2.0): RustCrypto Developers
+block-padding 0.4.2 (MIT OR Apache-2.0): RustCrypto Developers
+borsh 1.8.1 (MIT OR Apache-2.0): Near Inc 
+borsh-derive 1.8.1 (Apache-2.0): Near Inc 
+brotli 9.1.3 (BSD-3-Clause AND MIT):     Daniel Reiter Horn , The Brotli Authors, 
+brotli-decompressor 6.3.2 (BSD-3-Clause/MIT):     Daniel Reiter Horn , The Brotli Authors, 
+bumpalo 3.20.4 (MIT OR Apache-2.0): Nick Fitzgerald 
+bytemuck 1.25.2 (Zlib OR Apache-2.0 OR MIT): Lokathor 
+bytemuck_derive 1.12.1 (Zlib OR Apache-2.0 OR MIT): Lokathor 
+byteorder 1.5.0 (Unlicense OR MIT): Andrew Gallant 
+byteorder-lite 0.1.0 (Unlicense OR MIT): the byteorder-lite authors
+bytes 1.12.2 (MIT):     Carl Lerche , Sean McArthur , 
+cast 0.3.0 (MIT OR Apache-2.0): Jorge Aparicio 
+cbc 0.2.1 (MIT OR Apache-2.0): RustCrypto Developers
+cc 1.11.3 (MIT OR Apache-2.0): the cc authors
+cexpr 0.6.0 (Apache-2.0/MIT): Jethro Beekman 
+cfg_aliases 0.2.2 (MIT): Zicklag 
+cfg-if 1.0.5 (MIT OR Apache-2.0): Alex Crichton 
+chacha20 0.10.2 (MIT OR Apache-2.0): RustCrypto Developers
+ciborium 0.2.2 (Apache-2.0): Nathaniel McCallum 
+ciborium-io 0.2.2 (Apache-2.0): Nathaniel McCallum 
+ciborium-ll 0.2.2 (Apache-2.0): Nathaniel McCallum 
+cipher 0.5.2 (MIT OR Apache-2.0): RustCrypto Developers
+clang-sys 1.9.1 (Apache-2.0): Kyle Mayes 
+clap 4.6.9 (MIT OR Apache-2.0): the clap authors
+clap_builder 4.6.7 (MIT OR Apache-2.0): the clap_builder authors
+clap_lex 1.1.2 (MIT OR Apache-2.0): the clap_lex authors
+cmake 0.1.58 (MIT OR Apache-2.0): Alex Crichton 
+cmov 0.5.4 (Apache-2.0 OR MIT): RustCrypto Developers
+cms 0.3.0-rc.2 (Apache-2.0 OR MIT): RustCrypto Developers
+colorchoice 1.0.5 (MIT OR Apache-2.0): the colorchoice authors
+console_error_panic_hook 0.1.7 (Apache-2.0/MIT): Nick Fitzgerald 
+console_log 1.1.0 (MIT/Apache-2.0): Matthew Nicholson 
+constant_time_eq 0.6.1 (CC0-1.0 OR MIT-0 OR Apache-2.0): Cesar Eduardo Barros 
+const-oid 0.10.3 (Apache-2.0 OR MIT): RustCrypto Developers
+core_detect 1.0.0 (MIT/Apache-2.0): Thom Chiovoloni 
+cpubits 0.1.1 (MIT OR Apache-2.0): RustCrypto Developers
+cpufeatures 0.3.1 (MIT OR Apache-2.0): RustCrypto Developers
+crc32fast 1.5.5 (MIT OR Apache-2.0):     Sam Rijs , Alex Crichton , 
+criterion 0.8.2 (Apache-2.0 OR MIT):     Jorge Aparicio , Brook Heisler , 
+criterion-plot 0.8.2 (Apache-2.0 OR MIT):     Jorge Aparicio , Brook Heisler , 
+crossbeam-deque 0.8.8 (MIT OR Apache-2.0): the crossbeam-deque authors
+crossbeam-epoch 0.9.21 (MIT OR Apache-2.0): the crossbeam-epoch authors
+crossbeam-utils 0.8.23 (MIT OR Apache-2.0): the crossbeam-utils authors
+crunchy 0.2.4 (MIT): Eira Fransham 
+crypto-bigint 0.7.11 (Apache-2.0 OR MIT): RustCrypto Developers
+crypto-common 0.2.2 (MIT OR Apache-2.0): RustCrypto Developers
+crypto-primes 0.7.2 (Apache-2.0 OR MIT): the crypto-primes authors
+ctr 0.10.1 (MIT OR Apache-2.0): RustCrypto Developers
+ctutils 0.4.8 (Apache-2.0 OR MIT): RustCrypto Developers
+data-encoding 2.11.1 (MIT): the data-encoding authors
+datamatrix 0.3.3 (Apache-2.0 OR MIT): Jannik Schürg 
+debug_unsafe 0.1.4 (MIT OR Apache-2.0): Dmitry Rodionov 
+der 0.8.3 (Apache-2.0 OR MIT): RustCrypto Developers
+deranged 0.5.9 (MIT OR Apache-2.0): Jacob Pratt 
+der_derive 0.8.0 (Apache-2.0 OR MIT): RustCrypto Developers
+derive-new 0.7.0 (MIT): Nick Cameron 
+der-parser 10.0.0 (MIT OR Apache-2.0): Pierre Chifflier 
+des 0.9.0 (MIT OR Apache-2.0): RustCrypto Developers
+digest 0.11.3 (MIT OR Apache-2.0): RustCrypto Developers
+displaydoc 0.2.7 (MIT OR Apache-2.0): Jane Lusby 
+document-features 0.2.12 (MIT OR Apache-2.0): Slint Developers 
+downcast-rs 2.0.2 (MIT OR Apache-2.0): the downcast-rs authors
+dunce 1.0.5 (CC0-1.0 OR MIT-0 OR Apache-2.0): Kornel 
+dyn-clone 1.0.20 (MIT OR Apache-2.0): David Tolnay 
+dyn-hash 1.0.0 (MIT OR Apache-2.0): David Tolnay 
+ecdsa 0.17.0 (Apache-2.0 OR MIT): RustCrypto Developers
+either 1.19.0 (MIT OR Apache-2.0): the either authors
+elliptic-curve 0.14.3 (Apache-2.0 OR MIT): RustCrypto Developers
+encoding_rs 0.8.44 ((Apache-2.0 OR MIT) AND BSD-3-Clause): Henri Sivonen 
+env_filter 2.1.0 (MIT OR Apache-2.0): the env_filter authors
+env_logger 0.11.12 (MIT OR Apache-2.0): the env_logger authors
+equivalent 1.0.3 (Apache-2.0 OR MIT): the equivalent authors
+erased-serde 0.4.11 (MIT OR Apache-2.0): David Tolnay 
+errno 0.3.15 (MIT OR Apache-2.0):     Chris Wong , Dan Gohman , 
+euclid 0.22.14 (MIT OR Apache-2.0): The Servo Project Developers
+fast-float2 0.2.4 (MIT OR Apache-2.0):     Ivan Smirnov , Alex Huszagh , 
+fast_image_resize 6.2.0 (MIT OR Apache-2.0): Kirill Kuzminykh 
+fastrand 2.5.0 (Apache-2.0 OR MIT): Stjepan Glavina 
+fax 0.2.7 (MIT): Sebastian K 
+fax 0.3.0 (MIT): Sebastian K 
+fdeflate 0.3.7 (MIT OR Apache-2.0): The image-rs Developers
+ff 0.14.0 (MIT/Apache-2.0):     Sean Bowe , Jack Grigg , 
+fiat-crypto 0.3.0 (MIT OR Apache-2.0 OR BSD-1-Clause): Fiat Crypto library authors 
+filetime 0.2.30 (MIT/Apache-2.0): Alex Crichton 
+find-msvc-tools 0.1.15 (MIT OR Apache-2.0): the find-msvc-tools authors
+flagset 0.4.7 (Apache-2.0): Nathaniel McCallum 
+flate2 1.1.11 (MIT OR Apache-2.0):     Alex Crichton , Josh Triplett , 
+float-ord 0.3.2 (MIT / Apache-2.0): Michael Howell 
+foldhash 0.2.0 (Zlib): Orson Peters 
+fontconfig-parser 0.5.8 (MIT): the fontconfig-parser authors
+fontdb 0.24.0 (MIT): Yevhenii Reizner 
+font-types 0.11.3 (MIT OR Apache-2.0): the font-types authors
+font-types 0.12.7 (MIT OR Apache-2.0): the font-types authors
+foreign-types 0.5.0 (MIT/Apache-2.0): Steven Fackler 
+foreign-types-macros 0.2.4 (MIT/Apache-2.0): Steven Fackler 
+foreign-types-shared 0.3.1 (MIT/Apache-2.0): Steven Fackler 
+fs_extra 1.3.0 (MIT): Denis Kurilenko 
+futures-core 0.3.34 (MIT OR Apache-2.0): the futures-core authors
+futures-task 0.3.34 (MIT OR Apache-2.0): the futures-task authors
+futures-util 0.3.34 (MIT OR Apache-2.0): the futures-util authors
+getrandom 0.2.17 (MIT OR Apache-2.0): The Rand Project Developers
+getrandom 0.3.4 (MIT OR Apache-2.0): The Rand Project Developers
+getrandom 0.4.3 (MIT OR Apache-2.0): The Rand Project Developers
+ghash 0.6.0 (Apache-2.0 OR MIT): RustCrypto Developers
+glob 0.3.4 (MIT OR Apache-2.0): The Rust Project Developers
+group 0.14.0 (MIT/Apache-2.0):     Sean Bowe , Jack Grigg , 
+half 2.7.1 (MIT OR Apache-2.0): Kathryn Long 
+harfrust 0.16.1 (MIT): the harfrust authors
+hashbrown 0.16.1 (MIT OR Apache-2.0): Amanieu d'Antras 
+hashbrown 0.17.1 (MIT OR Apache-2.0): the hashbrown authors
+hayro-ccitt 0.5.0 (Apache-2.0 OR MIT): Laurenz Stampfl 
+hayro-jbig2 0.4.0 (Apache-2.0 OR MIT): Laurenz Stampfl 
+hayro-jpeg2000 0.5.0 (Apache-2.0 OR MIT): Laurenz Stampfl 
+heck 0.5.0 (MIT OR Apache-2.0): the heck authors
+hex 0.4.3 (MIT OR Apache-2.0): KokaKiwi 
+hex-literal 1.1.0 (MIT OR Apache-2.0): RustCrypto Developers
+hmac 0.13.0 (MIT OR Apache-2.0): RustCrypto Developers
+http 1.5.0 (MIT OR Apache-2.0):     Alex Crichton , Carl Lerche , Sean McArthur , 
+httparse 1.10.1 (MIT OR Apache-2.0): Sean McArthur 
+hybrid-array 0.4.15 (MIT OR Apache-2.0): RustCrypto Developers
+image 0.25.10 (MIT OR Apache-2.0): The image-rs Developers
+indexmap 2.14.2 (Apache-2.0 OR MIT): the indexmap authors
+inout 0.2.6 (MIT OR Apache-2.0): RustCrypto Developers
+inventory 0.3.25 (MIT OR Apache-2.0): David Tolnay 
+is_terminal_polyfill 1.70.2 (MIT OR Apache-2.0): the is_terminal_polyfill authors
+itertools 0.13.0 (MIT OR Apache-2.0): bluss
+itertools 0.15.0 (MIT OR Apache-2.0): bluss
+itoa 1.0.19 (MIT OR Apache-2.0): David Tolnay 
+jiff 1.0.1 (Unlicense OR MIT): Andrew Gallant 
+jiff-core 1.0.1 (Unlicense OR MIT): Andrew Gallant 
+jiff-static 1.0.1 (Unlicense OR MIT): Andrew Gallant 
+jiff-tzdb 1.0.0 (Unlicense OR MIT): Andrew Gallant 
+jiff-tzdb-platform 1.0.0 (Unlicense OR MIT): Andrew Gallant 
+jobserver 0.1.35 (MIT OR Apache-2.0): Alex Crichton 
+jpeg-decoder 0.3.2 (MIT OR Apache-2.0): The image-rs Developers
+jpeg-encoder 0.7.1 ((MIT OR Apache-2.0) AND IJG): Volker Ströbel 
+js-sys 0.3.107 (MIT OR Apache-2.0): The wasm-bindgen Developers
+kurbo 0.13.1 (Apache-2.0 OR MIT): the kurbo authors
+lazy_static 1.5.1 (MIT OR Apache-2.0): Marvin Löbel 
+lcms2 6.3.0 (MIT): Kornel Lesiński 
+lcms2-sys 4.2.0 (MIT): Kornel Lesiński 
+libc 0.2.191 (MIT OR Apache-2.0): the libc authors
+libloading 0.8.9 (ISC): Simonas Kazlauskas 
+libloading 0.9.1 (ISC): Simonas Kazlauskas 
+libm 0.2.16 (MIT):     Alex Crichton , Amanieu d'Antras , Jorge Aparicio , Trevor Gross , 
+linux-raw-sys 0.12.1 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT): Dan Gohman 
+litrs 1.0.1 (MIT OR Apache-2.0): Lukas Kalbertodt 
+lock_api 0.4.14 (MIT OR Apache-2.0): Amanieu d'Antras 
+log 0.4.35 (MIT OR Apache-2.0): The Rust Project Developers
+maplit 1.0.2 (MIT/Apache-2.0): bluss
+matrixmultiply 0.3.11 (MIT/Apache-2.0):     bluss, R. Janis Goldschmidt, 
+md-5 0.11.0 (MIT OR Apache-2.0): RustCrypto Developers
+memchr 2.8.3 (Unlicense OR MIT):     Andrew Gallant , bluss, 
+memmap2 0.9.12 (MIT OR Apache-2.0):     Dan Burkert , Yevhenii Reizner , The Contributors, 
+metrics 0.24.6 (MIT): Toby Lawrence 
+minicov 0.3.8 (Apache-2.0/MIT): Amanieu d'Antras 
+minijinja 3.1.0 (Apache-2.0): Armin Ronacher 
+minimal-lexical 0.2.1 (MIT/Apache-2.0): Alex Huszagh 
+miniz_oxide 0.8.9 (MIT OR Zlib OR Apache-2.0):     Frommi , oyvindln , Rich Geldreich richgel99@gmail.com, 
+miniz_oxide 0.9.1 (MIT OR Zlib OR Apache-2.0):     Frommi , oyvindln , Rich Geldreich richgel99@gmail.com, 
+moxcms 0.8.1 (BSD-3-Clause OR Apache-2.0): Radzivon Bartoshyk
+multiversion_no_op 1.0.0 (Apache-2.0 OR MIT): Henri Sivonen 
+ndarray 0.17.2 (MIT OR Apache-2.0):     'Ulrik Sverdrup bluss', Jim Turner, 
+nix 0.32.0 (MIT): the nix authors
+nom 7.1.3 (MIT): contact@geoffroycouprie.com
+nom 8.0.0 (MIT): contact@geoffroycouprie.com
+nom-language 0.1.0 (MIT): contact@geoffroycouprie.com
+nu-ansi-term 0.50.3 (MIT):     ogham@bsago.me, Ryan Scheel (Havvy) , Josh Triplett , The Nushell Project Developers, 
+num-bigint 0.4.8 (MIT OR Apache-2.0): The Rust Project Developers
+num-complex 0.4.6 (MIT OR Apache-2.0): The Rust Project Developers
+num-conv 0.2.2 (MIT OR Apache-2.0): Jacob Pratt 
+num-integer 0.1.47 (MIT OR Apache-2.0): The Rust Project Developers
+num-rational 0.4.2 (MIT OR Apache-2.0): The Rust Project Developers
+num-traits 0.2.19 (MIT OR Apache-2.0): The Rust Project Developers
+office_oxide 0.1.17 (MIT OR Apache-2.0): the office_oxide authors
+oid-registry 0.8.1 (MIT OR Apache-2.0): Pierre Chifflier 
+once_cell 1.21.4 (MIT OR Apache-2.0): Aleksey Kladov 
+once_cell_polyfill 1.70.2 (MIT OR Apache-2.0): the once_cell_polyfill authors
+oorandom 11.1.5 (MIT): Simon Heath 
+ort 2.0.0-rc.15 (MIT OR Apache-2.0):     pyke.io , Nicolas Bigaouette , 
+ort-sys 2.0.0-rc.15 (MIT OR Apache-2.0): pyke.io 
+p12-keystore 0.4.1 (MIT/Apache-2.0): Dmitry Pankratov 
+p256 0.14.0 (Apache-2.0 OR MIT): RustCrypto Developers
+p384 0.14.0 (Apache-2.0 OR MIT):     RustCrypto Developers, Frank Denis , 
+page_size 0.6.0 (MIT/Apache-2.0): Philip Woods 
+parking_lot 0.12.5 (MIT OR Apache-2.0): Amanieu d'Antras 
+parking_lot_core 0.9.12 (MIT OR Apache-2.0): Amanieu d'Antras 
+pastey 0.2.3 (MIT OR Apache-2.0):     Aditya Kumar , David Tolnay , 
+pbkdf2 0.13.0 (MIT OR Apache-2.0): RustCrypto Developers
+pem-rfc7468 1.0.0 (Apache-2.0 OR MIT): RustCrypto Developers
+percent-encoding 2.3.2 (MIT OR Apache-2.0): The rust-url developers
+phf 0.14.0 (MIT): Steven Fackler 
+phf_generator 0.14.0 (MIT): Steven Fackler 
+phf_macros 0.14.0 (MIT): Steven Fackler 
+phf_shared 0.14.0 (MIT): Steven Fackler 
+pin-project-lite 0.2.19 (Apache-2.0 OR MIT): the pin-project-lite authors
+pkcs1 0.8.0 (Apache-2.0 OR MIT): RustCrypto Developers
+pkcs12 0.2.0-rc.0 (Apache-2.0 OR MIT): RustCrypto Developers
+pkcs5 0.8.1 (Apache-2.0 OR MIT): RustCrypto Developers
+pkcs8 0.11.0 (Apache-2.0 OR MIT): RustCrypto Developers
+pkg-config 0.3.34 (MIT OR Apache-2.0): Alex Crichton 
+plotters 0.3.7 (MIT): Hao Hou 
+plotters-backend 0.3.7 (MIT): Hao Hou 
+plotters-svg 0.3.7 (MIT): Hao Hou 
+png 0.18.1 (MIT OR Apache-2.0): The image-rs Developers
+polycool 0.4.0 (MIT OR Apache-2.0): the polycool authors
+polyval 0.7.3 (Apache-2.0 OR MIT): RustCrypto Developers
+portable-atomic 1.15.0 (Apache-2.0 OR MIT): the portable-atomic authors
+portable-atomic-util 0.2.8 (Apache-2.0 OR MIT): the portable-atomic-util authors
+powerfmt 0.2.1 (MIT OR Apache-2.0): Jacob Pratt 
+prettyplease 0.3.0 (MIT OR Apache-2.0): David Tolnay 
+primal-check 0.3.4 (MIT OR Apache-2.0): Huon Wilson 
+primefield 0.14.0 (Apache-2.0 OR MIT): RustCrypto Developers
+primeorder 0.14.0 (Apache-2.0 OR MIT): RustCrypto Developers
+proc-macro2 1.0.107 (MIT OR Apache-2.0):     David Tolnay , Alex Crichton , 
+proc-macro-crate 3.5.0 (MIT OR Apache-2.0): Bastian Köcher 
+prost 0.14.6 (Apache-2.0):     Dan Burkert , Lucio Franco , Casper Meijn , Tokio Contributors , 
+prost-derive 0.14.6 (Apache-2.0):     Dan Burkert , Lucio Franco , Casper Meijn , Tokio Contributors , 
+pxfm 0.1.30 (BSD-3-Clause OR Apache-2.0): Radzivon Bartoshyk
+pyo3 0.30.1 (MIT OR Apache-2.0): PyO3 Project and Contributors 
+pyo3-build-config 0.30.1 (MIT OR Apache-2.0): PyO3 Project and Contributors 
+pyo3-ffi 0.30.1 (MIT OR Apache-2.0): PyO3 Project and Contributors 
+pyo3-log 0.13.5 (Apache-2.0 OR MIT): Michal 'vorner' Vaner 
+pyo3-macros 0.30.1 (MIT OR Apache-2.0): PyO3 Project and Contributors 
+pyo3-macros-backend 0.30.1 (MIT OR Apache-2.0): PyO3 Project and Contributors 
+qcms 0.3.0 (MIT):     Jeff Muizelaar, Benoit Girard, Andrew Osmond, 
+qrcode 0.15.0 (MIT OR Apache-2.0): kennytm 
+quick-error 2.0.1 (MIT/Apache-2.0): Paul Colomiets , Colin Kiegel 
+quick-xml 0.42.0 (MIT): the quick-xml authors
+quote 1.0.47 (MIT OR Apache-2.0): David Tolnay 
+rand 0.10.4 (MIT OR Apache-2.0):     The Rand Project Developers, The Rust Project Developers, 
+rand_core 0.10.1 (MIT OR Apache-2.0): The Rand Project Developers
+rand_distr 0.6.0 (MIT OR Apache-2.0): The Rand Project Developers
+rapidhash 4.5.1 (MIT OR Apache-2.0): Liam Gray 
+rawpointer 0.2.1 (MIT/Apache-2.0): bluss
+rayon 1.12.0 (MIT OR Apache-2.0): the rayon authors
+rayon-core 1.13.0 (MIT OR Apache-2.0): the rayon-core authors
+rc2 0.9.0 (MIT OR Apache-2.0): RustCrypto Developers
+read-fonts 0.39.2 (MIT OR Apache-2.0): the read-fonts authors
+read-fonts 0.47.0 (MIT OR Apache-2.0): the read-fonts authors
+redox_syscall 0.5.18 (MIT): Jeremy Soller 
+r-efi 5.3.0 (MIT OR Apache-2.0 OR LGPL-2.1-or-later): the r-efi authors
+r-efi 6.0.0 (MIT OR Apache-2.0 OR LGPL-2.1-or-later): the r-efi authors
+regex 1.13.2 (MIT OR Apache-2.0):     The Rust Project Developers, Andrew Gallant , 
+regex-automata 0.4.19 (MIT OR Apache-2.0):     The Rust Project Developers, Andrew Gallant , 
+regex-syntax 0.8.12 (MIT OR Apache-2.0):     The Rust Project Developers, Andrew Gallant , 
+rfc6979 0.6.0 (Apache-2.0 OR MIT): RustCrypto Developers
+ring 0.17.14 (Apache-2.0 AND ISC): the ring authors
+roxmltree 0.20.0 (MIT OR Apache-2.0): Yevhenii Reizner 
+rsa 0.10.0 (MIT OR Apache-2.0):     RustCrypto Developers, dignifiedquire , 
+rustc-hash 2.1.3 (Apache-2.0 OR MIT): The Rust Project Developers
+rustfft 6.4.1 (MIT OR Apache-2.0):     Allen Welkie , Elliott Mahler , 
+rusticata-macros 4.1.0 (MIT/Apache-2.0): Pierre Chifflier 
+rustix 1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT):     Dan Gohman , Jakub Konka , 
+rustls 0.23.46 (Apache-2.0 OR ISC OR MIT): the rustls authors
+rustls-pki-types 1.16.0 (MIT OR Apache-2.0): the rustls-pki-types authors
+rustls-webpki 0.103.17 (ISC): the rustls-webpki authors
+rustversion 1.0.23 (MIT OR Apache-2.0): David Tolnay 
+salsa20 0.11.0 (MIT OR Apache-2.0): RustCrypto Developers
+same-file 1.0.6 (Unlicense/MIT): Andrew Gallant 
+scopeguard 1.2.0 (MIT OR Apache-2.0): bluss
+scrypt 0.12.0 (MIT OR Apache-2.0): RustCrypto Developers
+sec1 0.8.1 (Apache-2.0 OR MIT): RustCrypto Developers
+serde 1.0.230 (MIT OR Apache-2.0):     Erick Tryzelaar , David Tolnay , 
+serde_core 1.0.230 (MIT OR Apache-2.0):     Erick Tryzelaar , David Tolnay , 
+serdect 0.4.3 (Apache-2.0 OR MIT): RustCrypto Developers
+serde_derive 1.0.230 (MIT OR Apache-2.0):     Erick Tryzelaar , David Tolnay , 
+serde_json 1.0.157 (MIT OR Apache-2.0): the serde_json authors
+serde-wasm-bindgen 0.6.5 (MIT): Ingvar Stepanyan 
+sha1 0.11.0 (MIT OR Apache-2.0): RustCrypto Developers
+sha2 0.11.1 (MIT OR Apache-2.0): RustCrypto Developers
+shlex 2.0.1 (MIT OR Apache-2.0):     comex , Fenhl , Adrian Taylor , Alex Touchet , Daniel Parks , Garrett Berg , 
+signature 3.0.0 (Apache-2.0 OR MIT): RustCrypto Developers
+simd-adler32 0.3.10 (MIT): Marvin Countryman 
+simdutf8 0.1.5 (MIT OR Apache-2.0): Hans Kratz 
+siphasher 1.0.4 (MIT OR Apache-2.0): Frank Denis 
+skrifa 0.42.1 (MIT OR Apache-2.0): the skrifa authors
+slab 0.4.12 (MIT): Carl Lerche 
+slotmap 1.1.1 (Zlib): Orson Peters 
+smallvec 1.16.6 (MIT OR Apache-2.0): The Servo Project Developers
+spki 0.8.1 (Apache-2.0 OR MIT): RustCrypto Developers
+stable_deref_trait 1.2.1 (MIT OR Apache-2.0): Robert Grosse 
+strength_reduce 0.2.4 (MIT OR Apache-2.0): Elliott Mahler 
+strict-num 0.1.1 (MIT): Yevhenii Reizner 
+string-interner 0.20.0 (MIT/Apache-2.0): Robbepop
+stringprep 0.1.5 (MIT/Apache-2.0): Steven Fackler 
+subsetter 0.2.6 (MIT OR Apache-2.0):     Laurenz Mädje , Laurenz Stampfl , 
+subtle 2.6.1 (BSD-3-Clause):     Isis Lovecruft , Henry de Valence , 
+syn 2.0.119 (MIT OR Apache-2.0): David Tolnay 
+syn 3.0.10 (MIT OR Apache-2.0): David Tolnay 
+synstructure 0.13.2 (MIT): Nika Layzell 
+synstructure 0.14.0 (MIT): Nika Layzell 
+taffy 0.15.1 (MIT):     Alice Cecile , Johnathan Kelley , Nico Burns , 
+tar 0.4.46 (MIT OR Apache-2.0): Alex Crichton 
+target-lexicon 0.13.6 (Apache-2.0 WITH LLVM-exception): Dan Gohman 
+tempfile 3.27.0 (MIT OR Apache-2.0):     Steven Allen , The Rust Project Developers, Ashley Mannix , Jason White , 
+thiserror 2.0.21 (MIT OR Apache-2.0): David Tolnay 
+thiserror-impl 2.0.21 (MIT OR Apache-2.0): David Tolnay 
+tiff 0.11.3 (MIT): The image-rs Developers
+time 0.3.55 (MIT OR Apache-2.0):     Jacob Pratt , Time contributors, 
+time-core 0.1.9 (MIT OR Apache-2.0):     Jacob Pratt , Time contributors, 
+time-macros 0.2.32 (MIT OR Apache-2.0):     Jacob Pratt , Time contributors, 
+tiny-skia 0.12.0 (BSD-3-Clause): Yevhenii Reizner 
+tiny-skia-path 0.12.0 (BSD-3-Clause): Yevhenii Reizner 
+tinytemplate 1.2.1 (Apache-2.0 OR MIT): Brook Heisler 
+tinyvec 1.13.3 (Zlib OR Apache-2.0 OR MIT): Lokathor 
+tokio 1.54.1 (MIT): Tokio Contributors 
+toml_datetime 1.1.3+spec-1.1.0 (MIT OR Apache-2.0): the toml_datetime authors
+toml_edit 0.25.19+spec-1.1.0 (MIT OR Apache-2.0): the toml_edit authors
+toml_parser 1.1.5+spec-1.1.0 (MIT OR Apache-2.0): the toml_parser authors
+tracing 0.1.44 (MIT):     Eliza Weisman , Tokio Contributors , 
+tracing-core 0.1.36 (MIT): Tokio Contributors 
+tract-core 0.23.10 (MIT OR Apache-2.0): Mathieu Poumeyrol 
+tract-data 0.23.10 (MIT OR Apache-2.0): Mathieu Poumeyrol 
+tract-extra 0.23.10 (MIT OR Apache-2.0): Mathieu Poumeyrol 
+tract-hir 0.23.10 (MIT OR Apache-2.0): Mathieu Poumeyrol 
+tract-linalg 0.23.10 (MIT OR Apache-2.0): Mathieu Poumeyrol 
+tract-nnef 0.23.10 (MIT OR Apache-2.0): Mathieu Poumeyrol 
+tract-onnx 0.23.10 (MIT OR Apache-2.0): Mathieu Poumeyrol 
+tract-onnx-opl 0.23.10 (MIT OR Apache-2.0): Mathieu Poumeyrol 
+tract-transformers 0.23.10 (MIT OR Apache-2.0):     Mathieu Poumeyrol , Louis Chouraki , 
+transpose 0.2.3 (MIT OR Apache-2.0): Elliott Mahler 
+ttf-parser 0.25.1 (MIT OR Apache-2.0):     Caleb Maclennan , Laurenz Stampfl , Yevhenii Reizner , خالد حسني (Khaled Hosny) , 
+typed-path 0.13.0 (MIT OR Apache-2.0): Chip Senkbeil 
+typeid 1.0.3 (MIT OR Apache-2.0): David Tolnay 
+typenum 1.20.1 (MIT OR Apache-2.0): the typenum authors
+unicode-bidi 0.3.18 (MIT OR Apache-2.0): The Servo Project Developers
+unicode-ident 1.0.27 ((MIT OR Apache-2.0) AND Unicode-3.0): David Tolnay 
+unicode-linebreak 0.1.5 (Apache-2.0): Axel Forsman 
+unicode-normalization 0.1.26 ((MIT OR Apache-2.0) AND Unicode-3.0):     kwantam , Manish Goregaokar , 
+unicode-properties 0.1.5 ((MIT OR Apache-2.0) AND Unicode-3.0):     Charles Lew , Manish Goregaokar , 
+unicode-script 0.5.9 (MIT OR Apache-2.0): Manish Goregaokar 
+unicode-segmentation 1.13.3 (MIT OR Apache-2.0):     kwantam , Manish Goregaokar , 
+universal-hash 0.6.1 (MIT OR Apache-2.0): RustCrypto Developers
+untrusted 0.7.1 (ISC): Brian Smith 
+untrusted 0.9.0 (ISC): Brian Smith 
+ureq 3.5.2 (MIT OR Apache-2.0):     Martin Algesten , Jacob Hoffman-Andrews , 
+ureq-proto 0.7.1 (MIT OR Apache-2.0): Martin Algesten 
+utf8parse 0.2.2 (Apache-2.0 OR MIT):     Joe Wilm , Christian Duerr , 
+utf8-zero 0.8.1 (MIT OR Apache-2.0):     Simon Sapin , Martin Algesten , 
+uuid 1.29.3 (Apache-2.0 OR MIT): the uuid authors
+version_check 0.9.5 (MIT/Apache-2.0): Sergio Benitez 
+walkdir 2.5.0 (Unlicense/MIT): Andrew Gallant 
+wasi 0.11.1+wasi-snapshot-preview1 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT): The Cranelift Project Developers
+wasip2 1.0.4+wasi-0.2.12 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT): the wasip2 authors
+wasm-bindgen 0.2.130 (MIT OR Apache-2.0): The wasm-bindgen Developers
+wasm-bindgen-futures 0.4.80 (MIT OR Apache-2.0): The wasm-bindgen Developers
+wasm-bindgen-macro 0.2.130 (MIT OR Apache-2.0): The wasm-bindgen Developers
+wasm-bindgen-macro-support 0.2.130 (MIT OR Apache-2.0): The wasm-bindgen Developers
+wasm-bindgen-shared 0.2.130 (MIT OR Apache-2.0): The wasm-bindgen Developers
+wasm-bindgen-test 0.3.80 (MIT OR Apache-2.0): The wasm-bindgen Developers
+wasm-bindgen-test-macro 0.3.80 (MIT OR Apache-2.0): The wasm-bindgen Developers
+wasm-bindgen-test-shared 0.2.130 (MIT OR Apache-2.0): The wasm-bindgen Developers
+webpki-roots 1.0.12 (CDLA-Permissive-2.0): the webpki-roots authors
+web-sys 0.3.107 (MIT OR Apache-2.0): The wasm-bindgen Developers
+weezl 0.1.12 (MIT OR Apache-2.0): The image-rs Developers
+weezl 0.2.1 (MIT OR Apache-2.0): The image-rs Developers
+winapi 0.3.9 (MIT/Apache-2.0): Peter Atashian 
+winapi-i686-pc-windows-gnu 0.4.0 (MIT/Apache-2.0): Peter Atashian 
+winapi-util 0.1.11 (Unlicense OR MIT): Andrew Gallant 
+winapi-x86_64-pc-windows-gnu 0.4.0 (MIT/Apache-2.0): Peter Atashian 
+windows_aarch64_gnullvm 0.52.6 (MIT OR Apache-2.0): Microsoft
+windows_aarch64_msvc 0.52.6 (MIT OR Apache-2.0): Microsoft
+windows_i686_gnu 0.52.6 (MIT OR Apache-2.0): Microsoft
+windows_i686_gnullvm 0.52.6 (MIT OR Apache-2.0): Microsoft
+windows_i686_msvc 0.52.6 (MIT OR Apache-2.0): Microsoft
+windows-link 0.2.1 (MIT OR Apache-2.0): the windows-link authors
+windows-sys 0.52.0 (MIT OR Apache-2.0): Microsoft
+windows-sys 0.61.2 (MIT OR Apache-2.0): the windows-sys authors
+windows-targets 0.52.6 (MIT OR Apache-2.0): Microsoft
+windows_x86_64_gnu 0.52.6 (MIT OR Apache-2.0): Microsoft
+windows_x86_64_gnullvm 0.52.6 (MIT OR Apache-2.0): Microsoft
+windows_x86_64_msvc 0.52.6 (MIT OR Apache-2.0): Microsoft
+winnow 1.0.5 (MIT): the winnow authors
+wit-bindgen 0.57.1 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT): Alex Crichton 
+wnaf 0.14.1 (Apache-2.0 OR MIT): RustCrypto Developers
+write-fonts 0.48.1 (MIT OR Apache-2.0): the write-fonts authors
+x509-cert 0.3.1 (Apache-2.0 OR MIT): RustCrypto Developers
+x509-parser 0.18.1 (MIT OR Apache-2.0): Pierre Chifflier 
+xattr 1.7.0 (MIT OR Apache-2.0): Steven Allen 
+yoke 0.8.4 (Unicode-3.0): Manish Goregaokar 
+yoke-derive 0.8.4 (Unicode-3.0): Manish Goregaokar 
+zerocopy 0.8.63 (BSD-2-Clause OR Apache-2.0 OR MIT): the zerocopy authors
+zerocopy-derive 0.8.63 (BSD-2-Clause OR Apache-2.0 OR MIT): the zerocopy-derive authors
+zerofrom 0.1.8 (Unicode-3.0): The ICU4X Project Developers
+zerofrom-derive 0.1.8 (Unicode-3.0): Manish Goregaokar 
+zeroize 1.9.2 (Apache-2.0 OR MIT): The RustCrypto Project Developers
+zeroize_derive 1.5.0 (Apache-2.0 OR MIT): The RustCrypto Project Developers
+zip 9.8.1 (MIT):     Mathijs van de Nes , Marli Frost , Ryan Levick , Chris Hennick , 
+zlib-rs 0.6.8 (Zlib): the zlib-rs authors
+zmij 1.0.23 (MIT): David Tolnay 
+zopfli 0.8.4 (Apache-2.0): the zopfli authors
+zune-core 0.5.3 (MIT OR Apache-2.0 OR Zlib): the zune-core authors
+zune-jpeg 0.5.15 (MIT OR Apache-2.0 OR Zlib): caleb 

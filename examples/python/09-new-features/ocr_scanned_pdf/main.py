@@ -59,7 +59,7 @@ def main() -> None:
     )
 
     doc = pdf_oxide.PdfDocument(pdf_path)
-    total = doc.page_count()
+    total = doc.page_count
     print(f"Processing {total} page(s) from {pdf_path}")
 
     for page in range(total):

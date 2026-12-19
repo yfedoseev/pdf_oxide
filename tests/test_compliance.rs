@@ -4,10 +4,12 @@ use pdf_oxide::compliance::{PdfALevel, PdfAValidator, ValidationResult};
 use pdf_oxide::document::PdfDocument;
 use std::path::PathBuf;
 
+/// Tracked fixtures (`tests/fixtures/TRACKED_PDFS.txt`): a missing file is a
+/// broken checkout, so `open` fails loudly rather than the test skipping.
 fn get_test_pdf_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
-        .join("data")
+        .join("fixtures")
         .join(name)
 }
 
@@ -51,16 +53,11 @@ fn test_validator_creation() {
 fn test_validate_simple_pdf() {
     // Test validation of a simple PDF from test data
     let pdf_path = get_test_pdf_path("simple.pdf");
-    if !pdf_path.exists() {
-        // Skip if test file doesn't exist
-        eprintln!("Skipping test: {} not found", pdf_path.display());
-        return;
-    }
 
-    let mut doc = PdfDocument::open(&pdf_path).expect("Failed to open PDF");
+    let doc = PdfDocument::open(&pdf_path).expect("Failed to open PDF");
     let validator = PdfAValidator::new();
     let result = validator
-        .validate(&mut doc, PdfALevel::A2b)
+        .validate(&doc, PdfALevel::A2b)
         .expect("Validation failed");
 
     // Simple PDFs typically won't be PDF/A compliant
@@ -73,16 +70,12 @@ fn test_validate_simple_pdf() {
 #[test]
 fn test_validate_encyclopedia_pdf() {
     // Test validation of a more complex PDF
-    let pdf_path = get_test_pdf_path("encyclopedia.pdf");
-    if !pdf_path.exists() {
-        eprintln!("Skipping test: {} not found", pdf_path.display());
-        return;
-    }
+    let pdf_path = get_test_pdf_path("1008.3918v2.pdf");
 
-    let mut doc = PdfDocument::open(&pdf_path).expect("Failed to open PDF");
+    let doc = PdfDocument::open(&pdf_path).expect("Failed to open PDF");
     let validator = PdfAValidator::new();
     let result = validator
-        .validate(&mut doc, PdfALevel::A2b)
+        .validate(&doc, PdfALevel::A2b)
         .expect("Validation failed");
 
     println!("Encyclopedia validation result: compliant={}", result.is_compliant);
@@ -95,28 +88,24 @@ fn test_validate_encyclopedia_pdf() {
 #[test]
 fn test_individual_validators() {
     let pdf_path = get_test_pdf_path("simple.pdf");
-    if !pdf_path.exists() {
-        eprintln!("Skipping test: {} not found", pdf_path.display());
-        return;
-    }
 
-    let mut doc = PdfDocument::open(&pdf_path).expect("Failed to open PDF");
+    let doc = PdfDocument::open(&pdf_path).expect("Failed to open PDF");
     let validator = PdfAValidator::new();
 
     // Test individual check methods
     let metadata_result = validator
-        .check_metadata(&mut doc, PdfALevel::A2b)
+        .check_metadata(&doc, PdfALevel::A2b)
         .expect("Check failed");
     println!("Metadata check: compliant={}", metadata_result.is_compliant);
 
     let color_result = validator
-        .check_colors(&mut doc, PdfALevel::A2b)
+        .check_colors(&doc, PdfALevel::A2b)
         .expect("Check failed");
     println!("Color check: compliant={}", color_result.is_compliant);
 
     // PDF/A-1 specific checks
     let transparency_result = validator
-        .check_transparency(&mut doc, PdfALevel::A1b)
+        .check_transparency(&doc, PdfALevel::A1b)
         .expect("Check failed");
     println!("Transparency check (A1b): warnings={}", transparency_result.warnings.len());
 }
@@ -124,23 +113,19 @@ fn test_individual_validators() {
 #[test]
 fn test_level_a_structure_requirements() {
     let pdf_path = get_test_pdf_path("simple.pdf");
-    if !pdf_path.exists() {
-        eprintln!("Skipping test: {} not found", pdf_path.display());
-        return;
-    }
 
-    let mut doc = PdfDocument::open(&pdf_path).expect("Failed to open PDF");
+    let doc = PdfDocument::open(&pdf_path).expect("Failed to open PDF");
     let validator = PdfAValidator::new();
 
     // Level A requires structure tree
     let result_a = validator
-        .check_structure(&mut doc, PdfALevel::A2a)
+        .check_structure(&doc, PdfALevel::A2a)
         .expect("Check failed");
     println!("Structure check (A2a): errors={}", result_a.errors.len());
 
     // Level B doesn't require structure tree
     let result_b = validator
-        .check_structure(&mut doc, PdfALevel::A2b)
+        .check_structure(&doc, PdfALevel::A2b)
         .expect("Check failed");
     println!("Structure check (A2b): errors={}", result_b.errors.len());
 }
@@ -166,17 +151,13 @@ fn test_pdf_a_level_from_xmp() {
 #[test]
 fn test_stop_on_first_error() {
     let pdf_path = get_test_pdf_path("simple.pdf");
-    if !pdf_path.exists() {
-        eprintln!("Skipping test: {} not found", pdf_path.display());
-        return;
-    }
 
-    let mut doc = PdfDocument::open(&pdf_path).expect("Failed to open PDF");
+    let doc = PdfDocument::open(&pdf_path).expect("Failed to open PDF");
 
     // With stop_on_first_error, we should get at most 1 error for some validators
     let validator = PdfAValidator::new().stop_on_first_error(true);
     let result = validator
-        .validate(&mut doc, PdfALevel::A2b)
+        .validate(&doc, PdfALevel::A2b)
         .expect("Validation failed");
 
     println!("Stop-on-first-error result: errors={}", result.errors.len());
@@ -185,17 +166,13 @@ fn test_stop_on_first_error() {
 #[test]
 fn test_include_warnings() {
     let pdf_path = get_test_pdf_path("simple.pdf");
-    if !pdf_path.exists() {
-        eprintln!("Skipping test: {} not found", pdf_path.display());
-        return;
-    }
 
-    let mut doc = PdfDocument::open(&pdf_path).expect("Failed to open PDF");
+    let doc = PdfDocument::open(&pdf_path).expect("Failed to open PDF");
 
     // With include_warnings(false), we should get no warnings
     let validator = PdfAValidator::new().include_warnings(false);
     let result = validator
-        .validate(&mut doc, PdfALevel::A2b)
+        .validate(&doc, PdfALevel::A2b)
         .expect("Validation failed");
 
     assert!(

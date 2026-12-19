@@ -2,8 +2,8 @@
 
 > The fastest PDF library for Python, Rust, Go, JavaScript/Node.js, and C#.
 > Text extraction, image extraction, PDF creation, editing, and markdown conversion.
-> 0.8ms mean per document. 100% pass rate on 3,830 real-world PDFs.
-> 5× faster than PyMuPDF, 15× faster than pypdf.
+> Median 0.8 ms per document on a conformance corpus, 5× faster than PyMuPDF and 15× faster than pypdf there.
+> 100% pass rate on its 3,830 conformance and regression PDFs.
 > MIT / Apache-2.0 license. Current version: 0.3.24.
 
 - Python: `pip install pdf-oxide`
@@ -30,7 +30,7 @@
 
 ## Performance (v0.3.24)
 
-Benchmarked on 3,830 PDFs (veraPDF, Mozilla pdf.js, DARPA SafeDocs). Text extraction libraries only (no OCR).
+Benchmarked on 3,830 conformance and regression PDFs (veraPDF, Mozilla pdf.js, DARPA SafeDocs; 4.4 KB median file size), not a sample of real-world documents. Text extraction libraries only (no OCR).
 
 Python: pdf_oxide 0.8ms, pypdfium2 4.1ms, PyMuPDF 4.6ms, pdftext 7.3ms, pypdf 12.1ms, pdfminer 16.8ms, pdfplumber 23.2ms, pymupdf4llm 55.5ms, markitdown 108.8ms.
 Rust: pdf_oxide 0.8ms (100% pass), lopdf 0.3ms (80% pass, no text extraction), unpdf 2.8ms (95.1%), pdf_extract 4.08ms (91.5%), oxidize_pdf 13.5ms (99.1%).

@@ -1,7 +1,7 @@
-//! Regression tests for #408: Layer 4 font-name-set cache combined-hash verification.
+//! Regression tests for an earlier report: Layer 4 font-name-set cache combined-hash verification.
 //!
-//! The #407 fix added a *single-font* spot-check (only the first font alphabetically).
-//! The #408 fix replaced it with a combined hash over ALL fonts in the set.
+//! The an earlier report fix added a *single-font* spot-check (only the first font alphabetically).
+//! The an earlier report fix replaced it with a combined hash over ALL fonts in the set.
 //!
 //! These tests cover the gap: when F1 matches but F2 or F3 differs across pages,
 //! the single-font check would pass and return wrong fonts; the combined-hash
@@ -146,9 +146,9 @@ fn build_three_font_two_page_pdf(
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
-/// Core #408 regression: 3-font page where F1 is the same across pages but F2/F3 differ.
-/// The single-font spot-check (#407 fix) would PASS on F1 and return the wrong F2/F3.
-/// The combined-hash check (#408 fix) detects the full set mismatch and reloads.
+/// Core an earlier report regression: 3-font page where F1 is the same across pages but F2/F3 differ.
+/// The single-font spot-check (fix) would PASS on F1 and return the wrong F2/F3.
+/// The combined-hash check (fix) detects the full set mismatch and reloads.
 #[test]
 fn layer4_combined_hash_catches_f2_mismatch_when_f1_matches() {
     // Page 1: F1→'X', F2→'Y', F3→'Z'

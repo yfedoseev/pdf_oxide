@@ -48,6 +48,7 @@
       (is (vector? (pdf/chars pg)))
       (is (vector? (pdf/tables pg)))
       (is (vector? (pdf/images pg)))
+      (is (vector? (pdf/image-handles pg)))
       (is (vector? (pdf/annotations pg)))
       (is (let [t (pdf/page-text pg)] (or (.contains t "Hello") (.contains t "Alpha"))))
       (is (string? (pdf/page-text pg (BBox. 0.0 0.0 1000.0 1000.0)))))))
@@ -57,7 +58,8 @@
     (let [ms (pdf/search d "Hello")]
       (is (seq ms))
       (is (.contains (.text (first ms)) "Hello")))
-    (is (vector? (pdf/form-fields d)))))
+    ;; The sample is built from Markdown: it has no form, so no fields.
+    (is (= [] (pdf/form-fields d)))))
 
 (deftest prepare-and-clear-search-index
   (with-open [d (pdf/open (sample-pdf))]
@@ -72,9 +74,28 @@
     (is (> (count (pdf/render d 0 150)) 100))))
 
 (deftest metadata-optional->nil
+  ;; The writer names itself: Producer "pdf_oxide <version>", default Creator
+  ;; "pdf_oxide". A broken Optional -> nil conversion would give nil here.
   (with-open [d (pdf/open (sample-pdf))]
-    (is (or (nil? (pdf/producer d)) (string? (pdf/producer d))))
-    (is (or (nil? (pdf/creator d)) (string? (pdf/creator d))))))
+    (is (.startsWith ^String (pdf/producer d) "pdf_oxide "))
+    (is (= "pdf_oxide" (pdf/creator d)))))
+
+(deftest document-info-reads-the-information-dictionary
+  (with-open [d (pdf/open (sample-pdf))]
+    (let [info (pdf/document-info d)]
+      (is (= #{:title :author :subject :keywords :creator :producer
+               :creation-date :modification-date}
+             (set (keys info))))
+      (is (= (pdf/producer d) (:producer info)))
+      (is (= "pdf_oxide" (:creator info)))
+      (is (nil? (:keywords info))))))
+
+(deftest viewer-settings-and-open-action-are-json
+  (with-open [d (pdf/open "../tests/fixtures/viewer_settings_open_action.pdf")]
+    (is (.contains ^String (pdf/viewer-settings-json d) "\"page_mode\":\"UseOutlines\""))
+    (is (.contains ^String (pdf/open-action-json d) "\"kind\":\"destination\"")))
+  (with-open [d (pdf/open (sample-pdf))]
+    (is (.contains ^String (pdf/viewer-settings-json d) "\"page_mode\":\"UseNone\""))))
 
 (deftest document-editor-redaction-and-save
   (with-open [ed (pdf/editor (sample-pdf))]
@@ -82,7 +103,7 @@
     (pdf/scrub-metadata ed)
     (pdf/add-redaction ed 0 (BBox. 10.0 10.0 50.0 20.0))
     (let [result (pdf/apply-redactions ed)]
-      (is (some? result)))
+      (is (= 1 (.regionsApplied ^fyi.oxide.pdf.redaction.RedactResult result))))
     (is (> (count (pdf/editor-save ed)) 100))))
 
 (deftest auto-extractor
@@ -105,3 +126,30 @@
     (is (pdf/open? d))
     (pdf/close d)
     (is (not (pdf/open? d)))))
+
+(deftest reads-options-and-text-order-are-reachable
+  (with-open [d (pdf/open "../tests/fixtures/read_surface.pdf")]
+    (is (.contains ^String (pdf/effective-metadata-json d) "\"title\":\"Read surface\""))
+    (is (= "2.0" (pdf/page-user-unit-json d 0)))
+    (is (= "\"Structure\"" (pdf/page-tab-order-json d 0)))
+    (is (.contains ^String (pdf/name-tree-json d "Dests") "\"name\":\"Intro\""))
+    (is (.contains ^String (pdf/piece-info-json d) "SyntheticApp"))
+    (is (= "[]" (pdf/piece-info-json d 0)))
+    (let [out (pdf/to-plain-text-with-options d 0 {:include_artifacts false})]
+      (is (not (.contains ^String out "Running header")))
+      (is (.contains ^String out "Ledger")))
+    (is (thrown? Exception (pdf/to-html-with-options d -1 {})))
+    (let [spans ^String (pdf/spans-json d 0 :content-stream)]
+      (is (< (.indexOf spans "\"tail\"") (.indexOf spans "\"Title\"") (.indexOf spans "\"Bo\""))))
+    (is (.contains ^String (pdf/chars-json d 0 :top-to-bottom) "\"font_ascent\":0.8"))))
+
+(deftest signing-into-an-existing-signature-field
+  (let [fixtures (java.nio.file.Paths/get "../tests/fixtures" (make-array String 0))
+        pdf-bytes (java.nio.file.Files/readAllBytes (.resolve fixtures "empty_signature_field.pdf"))
+        p12 (java.nio.file.Files/readAllBytes (.resolve fixtures "test_signing.p12"))
+        signed (pdf/sign-into-field pdf-bytes p12 "testpass" "Approval" "Approved" nil)]
+    (is (> (count signed) (count pdf-bytes)))
+    (with-open [d (pdf/open signed)]
+      (is (= 1 (pdf/page-count d))))
+    (is (thrown? Exception (pdf/sign-into-field pdf-bytes p12 "testpass" "Missing")))))
+

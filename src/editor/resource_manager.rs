@@ -81,6 +81,10 @@ impl ResourceManager {
         let key = format!("font:{}", font_name);
         if self.fonts.contains_key(&key) {
             // Find existing ID
+            #[expect(
+                clippy::iter_over_hash_type,
+                reason = "looks up one key; the keys are distinct"
+            )]
             for (existing_key, obj_ref) in &self.fonts {
                 if existing_key == &key {
                     return format!("/F{}", obj_ref.id);
@@ -94,7 +98,7 @@ impl ResourceManager {
         let resource_name = format!("F{}", id);
         self.fonts.insert(key, ObjectRef::new(id, 0));
 
-        format!("/{}", resource_name)
+        crate::lexer::name_token(&resource_name).to_string()
     }
 
     /// Get a font resource name by its font name.

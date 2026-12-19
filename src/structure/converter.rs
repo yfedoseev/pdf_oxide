@@ -70,7 +70,7 @@ impl StructureConverter {
                     }
                     // If MCID not found, silently skip (per spec, missing MCIDs may occur)
                 },
-                StructChild::ObjectRef(_, _) => {
+                StructChild::ObjectRef(_, _) | StructChild::ObjectReference { .. } => {
                     // Object references to other struct elements are deferred
                     // In a full implementation, would resolve indirect references
                 },
@@ -81,7 +81,13 @@ impl StructureConverter {
         let bbox = Self::calculate_bbox(&children);
 
         // Extract accessibility attributes
-        let alt_text = Self::extract_alt_text(&elem.attributes);
+        // §14.9.3: /Alt is an entry of the structure element itself (a text
+        // string, decoded when the element is parsed); an attribute
+        // dictionary's `Alt` is only a fallback some producers write.
+        let alt_text = elem
+            .alt_text
+            .clone()
+            .or_else(|| Self::extract_alt_text(&elem.attributes));
         let language = Self::extract_language(&elem.attributes);
 
         Ok(StructureElement {
@@ -192,6 +198,8 @@ impl StructureConverter {
             StructType::Form => "Form".to_string(),
             StructType::WB => "WordBreak".to_string(),
             StructType::Custom(name) => name.clone(),
+            // The further standard types read as their own names.
+            other => format!("{other:?}"),
         }
     }
 }
@@ -403,6 +411,20 @@ mod tests {
         let result = converter.convert_struct_elem(&elem).unwrap();
         assert_eq!(result.alt_text, Some("A photo".to_string()));
         assert_eq!(result.language, Some("en".to_string()));
+    }
+
+    /// §14.9.3: the element's own `/Alt` (decoded as a text string when the
+    /// element is parsed) is the alternate description, ahead of any
+    /// attribute-dictionary `Alt`.
+    #[test]
+    fn test_element_alt_comes_before_an_attribute_alt() {
+        let converter = StructureConverter::new(HashMap::new());
+        let mut elem = StructElem::new(StructType::Figure);
+        elem.alt_text = Some("Ünïcode description".to_string());
+        elem.attributes
+            .insert("Alt".to_string(), Object::String(b"attribute".to_vec()));
+        let result = converter.convert_struct_elem(&elem).unwrap();
+        assert_eq!(result.alt_text.as_deref(), Some("Ünïcode description"));
     }
 
     #[test]

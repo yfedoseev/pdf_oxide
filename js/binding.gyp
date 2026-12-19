@@ -3,6 +3,7 @@
     {
       "target_name": "pdf_oxide",
       "sources": ["binding.cc"],
+      "defines": ["NODE_API_NO_EXTERNAL_BUFFERS_ALLOWED"],
       "include_dirs": [
         "<!@(node -p \"require('node-addon-api').include\")"
       ],

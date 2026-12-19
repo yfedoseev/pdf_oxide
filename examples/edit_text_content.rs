@@ -12,7 +12,7 @@
 //! ```
 
 use pdf_oxide::api::PdfBuilder;
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+use pdf_oxide::editor::{DocumentEditor, SaveOptions};
 use pdf_oxide::writer::PageSize;
 use pdf_oxide::PdfDocument;
 use std::error::Error;

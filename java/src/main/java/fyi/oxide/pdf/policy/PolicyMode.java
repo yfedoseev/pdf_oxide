@@ -5,7 +5,7 @@
 package fyi.oxide.pdf.policy;
 
 /**
- * Crypto-governance policy modes per v0.3.50 #230. Selects which
+ * Crypto-governance policy modes per v0.3.50. Selects which
  * algorithms the engine will use for reads vs writes.
  *
  * <ul>

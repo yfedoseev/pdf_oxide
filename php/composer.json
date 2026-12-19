@@ -1,7 +1,7 @@
 {
     "name": "oxide/pdf-oxide",
-    "description": "The fastest PHP PDF library — 0.8ms mean, 5× faster than the industry leaders, 100% pass rate on 3,830 real-world PDFs. Text extraction, Markdown/HTML conversion, and PDF creation over a Rust core via FFI.",
-    "type": "library",
+    "description": "The fastest PHP PDF library — median 0.8 ms per document and 5× faster than the industry leaders on 3,830 conformance and regression PDFs, all of which pass. Text extraction, Markdown/HTML conversion, and PDF creation over a Rust core via FFI.",
+    "type": "composer-plugin",
     "license": ["MIT", "Apache-2.0"],
     "keywords": [
         "pdf",
@@ -25,20 +25,25 @@
         "source": "https://github.com/yfedoseev/pdf_oxide"
     },
     "require": {
-        "php": ">=8.2",
+        "php": ">=8.3",
+        "composer-plugin-api": "^2.0",
         "ext-ffi": "*",
         "ext-mbstring": "*"
     },
     "require-dev": {
-        "phpunit/phpunit": "^11.5",
-        "phpstan/phpstan": "^2.2",
+        "phpunit/phpunit": "^12.5",
+        "phpstan/phpstan": "^2.3",
         "friendsofphp/php-cs-fixer": "^3.95",
         "roave/security-advisories": "dev-latest"
     },
     "autoload": {
         "psr-4": {
-            "PdfOxide\\": "src/"
+            "PdfOxide\\": "src/",
+            "PdfOxide\\Composer\\": "composer-plugin/"
         }
+    },
+    "extra": {
+        "class": "PdfOxide\\Composer\\NativeLibraryPlugin"
     },
     "autoload-dev": {
         "psr-4": {

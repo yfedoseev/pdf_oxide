@@ -273,7 +273,7 @@ impl StructuredExtractor {
         page_num: u32,
     ) -> Result<StructuredDocument> {
         // Step 1: Extract text spans (already grouped by PDF text operators)
-        let spans = document.extract_spans(page_num as usize)?;
+        let spans = document.visible_spans_in_rows(page_num as usize)?;
 
         if spans.is_empty() {
             return Ok(StructuredDocument {
@@ -311,7 +311,7 @@ impl StructuredExtractor {
     ///
     /// Spans are already properly grouped by the PDF content stream operators,
     /// so we just convert the data structure.
-    fn spans_to_blocks(&self, spans: &[crate::layout::TextSpan]) -> Vec<TextBlock> {
+    fn spans_to_blocks(&self, spans: &[crate::model::TextSpan]) -> Vec<TextBlock> {
         spans
             .iter()
             .map(|span| TextBlock {
@@ -320,17 +320,20 @@ impl StructuredExtractor {
                 text: span.text.clone(),
                 avg_font_size: span.font_size,
                 dominant_font: span.font_name.clone(),
-                is_bold: span.font_weight == crate::layout::FontWeight::Bold,
+                is_bold: span.font_weight == crate::model::FontWeight::Bold,
                 is_italic: span.is_italic,
                 mcid: span.mcid,
                 sequence: span.sequence,
+                bdc_seq: span.bdc_seq,
                 rotation_degrees: span.rotation_degrees,
+                // Travels with `bbox`, not with `rotation_degrees`.
+                page_rotation_applied: span.page_rotation_applied,
             })
             .collect()
     }
 
     /// Calculate page size from text spans.
-    fn calculate_page_size_from_spans(&self, spans: &[crate::layout::TextSpan]) -> (f32, f32) {
+    fn calculate_page_size_from_spans(&self, spans: &[crate::model::TextSpan]) -> (f32, f32) {
         if spans.is_empty() {
             return (0.0, 0.0);
         }

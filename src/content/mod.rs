@@ -5,6 +5,7 @@
 //!
 //! Phase 4
 
+pub(crate) mod ext_gstate;
 pub mod graphics_state;
 pub mod operators;
 pub mod parser;
@@ -17,3 +18,5 @@ pub use parser::parse_content_stream_images_only;
 pub use parser::parse_content_stream_paths_only;
 #[allow(deprecated)]
 pub use parser::parse_content_stream_text_only;
+pub use parser::parse_content_stream_with_inline_image_colour_spaces;
+pub use parser::with_inline_image_colour_spaces;

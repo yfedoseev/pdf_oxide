@@ -5,18 +5,12 @@
 //! [`OverprintPlan`] the backend can consume. ISO 32000-1:2008 §11.7.4
 //! defines the model.
 //!
-//! Today this stage carries informational metadata for the composite
-//! backend — the composite renderer has never honoured overprint and we
-//! aren't changing that behaviour in this branch (a deliberate
-//! out-of-scope item documented in the scope review). The plan exists so
-//! that:
-//!
-//! 1. The separation backend, once migrated onto the pipeline, gets a
-//!    single resolution call instead of the inline branching in
-//!    `separation_renderer.rs:714-822`.
-//! 2. A future composite backend can opt into overprint simulation
-//!    (PDF/X-style press preview) by consuming the same plan without any
-//!    additional resolver work.
+//! The composite renderer applies overprint after each paint
+//! (`PageRenderer::apply_overprint_after_paint` and
+//! `apply_overprint_after_paint_with_coverage`), and the separation renderer
+//! applies it per plate. The plan gathers the graphics-state values both
+//! read, so a backend resolves them with one call instead of branching
+//! inline.
 
 use smallvec::SmallVec;
 

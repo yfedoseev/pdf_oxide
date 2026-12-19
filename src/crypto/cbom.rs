@@ -1,4 +1,4 @@
-//! CBOM (Cryptographic Bill of Materials) export — #230 Phase F.
+//! CBOM (Cryptographic Bill of Materials) export — Phase F.
 //!
 //! Serialises [`super::inventory`] (the set of [`AlgorithmId`]s
 //! actually exercised this process — the lock-free `AtomicU64` bitset,
@@ -69,11 +69,13 @@ fn component(alg: AlgorithmId) -> serde_json::Value {
 pub fn cbom_json() -> String {
     let components: Vec<serde_json::Value> =
         super::inventory().into_iter().map(component).collect();
+    let (secs, nanos) = crate::pdf_date::now_unix_secs_nanos();
+    let timestamp = crate::pdf_date::rfc3339_utc(secs, nanos);
     let doc = serde_json::json!({
         "bomFormat": "CycloneDX",
         "specVersion": "1.6",
         "metadata": {
-            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "timestamp": timestamp,
             "tools": {
                 "components": [{
                     "type": "application",

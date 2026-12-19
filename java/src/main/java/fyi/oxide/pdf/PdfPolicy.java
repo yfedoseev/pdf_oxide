@@ -8,7 +8,7 @@ import fyi.oxide.pdf.internal.NativeLoader;
 import fyi.oxide.pdf.policy.PolicyMode;
 
 /**
- * Process-global crypto-governance policy (v0.3.50 #230).
+ * Process-global crypto-governance policy (v0.3.50).
  *
  * <p>Selects which cryptographic algorithms are accepted for reads
  * and writes. Composes with the build-time feature flags

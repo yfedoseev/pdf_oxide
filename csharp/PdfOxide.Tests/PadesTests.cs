@@ -8,7 +8,7 @@ namespace PdfOxide.Tests
 {
     /// <summary>
     /// Cross-binding mirror of the Rust <c>tests/pades_ltv.rs</c> /
-    /// <c>signatures::sign_bytes</c> PAdES suite (#235). Covers the
+    /// <c>signatures::sign_bytes</c> PAdES suite. Covers the
     /// frozen <see cref="PadesLevel"/> ABI contract and the B-B signing
     /// round-trip.
     ///

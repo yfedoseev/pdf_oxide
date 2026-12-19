@@ -19,7 +19,7 @@
 //!     .build();
 //! ```
 
-use crate::layout::Color;
+use crate::model::Color;
 use crate::object::Object;
 use std::collections::HashMap;
 

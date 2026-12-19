@@ -6,7 +6,6 @@ package fyi.oxide.pdf;
 
 import fyi.oxide.pdf.auto.AutoExtractConfig;
 import fyi.oxide.pdf.auto.AutoResult;
-import fyi.oxide.pdf.auto.ClassifyResult;
 import fyi.oxide.pdf.internal.NativeLoader;
 import java.util.Objects;
 
@@ -25,10 +24,8 @@ import java.util.Objects;
  * Re-use the same {@code AutoExtractor} across many extractions on
  * the same document to amortise model-loading cost.
  *
- * <p><b>Status (v0.3.53)</b>: API surface is complete; the native
- * side is stubbed until the JSON-envelope wire format from v0.3.51's
- * C-ABI is plumbed through (Phase 2 T9). Calling any method on a
- * v0.3.53 build throws {@link UnsupportedOperationException} for now.
+ * <p>Every method is backed by the library; the typed results carry what it
+ * measured (reason, confidence, regions).
  */
 public final class AutoExtractor {
 
@@ -90,9 +87,9 @@ public final class AutoExtractor {
      * graceful fallback otherwise). Concatenates per-page output
      * with a single newline between pages.
      *
-     * <p>v0.3.53 surface: returns plain {@code String}. The richer
-     * {@link AutoResult} with typed reasons + per-region regions +
-     * confidence lands via the JSON-envelope follow-up.
+     * <p>Returns plain {@code String}. The richer {@link AutoResult}
+     * with typed reasons, per-region regions and confidence is not
+     * produced by this call.
      */
     public String extractText() {
         int n = doc.pageCount();
@@ -113,54 +110,20 @@ public final class AutoExtractor {
     }
 
     /**
-     * Extract a single page as a simplified {@link AutoResult}.
-     *
-     * <p><b>v0.3.53 limitation</b>: this surface returns text +
-     * {@link fyi.oxide.pdf.auto.ExtractReason#OK} + confidence=1.0 +
-     * ocrUsed=false + empty regions list + empty pagesNeedingOcr.
-     * The full AutoResult with typed reasons per region + bbox +
-     * confidence per region needs the JSON-envelope wire format
-     * (v0.3.51 #517) which is a follow-up.
-     *
-     * <p>If OCR fallback was triggered, the underlying
-     * {@link PdfDocument#extractTextAuto(int)} call still returns
-     * the native text content (per v0.3.51 graceful-fallback
-     * contract) — but this simplified surface doesn't surface that
-     * via {@code reason=FALLBACK_FROM_OCR}; for that, use
-     * {@link #extractTextForPage(int)} and check the {@code ocr}
-     * feature was enabled at build time.
+     * Extract a single page as an {@link AutoResult}. The same result as
+     * {@link #extractPage(int)}: the reason, confidence, OCR use and regions
+     * are the core's, not constants.
      */
     public AutoResult extractAutoPage(int pageIndex) {
-        if (pageIndex < 0 || pageIndex >= doc.pageCount()) {
-            throw new IndexOutOfBoundsException("page " + pageIndex + " out of [0, " + doc.pageCount() + ")");
-        }
-        String text = doc.extractTextAuto(pageIndex);
-        return new AutoResult(
-                text,
-                null, // markdown
-                null, // html
-                fyi.oxide.pdf.auto.ExtractReason.OK,
-                1.0, // confidence
-                false, // ocrUsed
-                java.util.Collections.emptyList(), // regions
-                java.util.Collections.emptyList()); // pagesNeedingOcr
+        return extractPage(pageIndex);
     }
 
     /**
-     * Whole-document simplified {@link AutoResult}. See
-     * {@link #extractAutoPage(int)} for the per-page surface and
-     * v0.3.53 limitations.
+     * Whole-document {@link AutoResult}. The same result as
+     * {@link #extractDocument()}.
      */
     public AutoResult extractAutoDocument() {
-        return new AutoResult(
-                extractText(),
-                null,
-                null,
-                fyi.oxide.pdf.auto.ExtractReason.OK,
-                1.0,
-                false,
-                java.util.Collections.emptyList(),
-                java.util.Collections.emptyList());
+        return extractDocument();
     }
 
     /**
@@ -269,43 +232,24 @@ public final class AutoExtractor {
         }
     }
 
-    /** Classify the entire document (cheap preflight). */
-    public ClassifyResult classifyDocument() {
-        throw new UnsupportedOperationException(
-                "AutoExtractor.classifyDocument: native wiring lands in Phase 2 T9 follow-up");
-    }
-
     /**
      * Classify a single page — quick preflight that decides whether
      * OCR routing is needed. Returns the page's
      * {@link fyi.oxide.pdf.auto.PageClass}.
      *
-     * <p>v0.3.53 surface: simplified single-value return. The full
-     * {@link ClassifyResult} with confidence / typed reason / signals
-     * lands in a follow-up via the v0.3.51 JSON-envelope wire format.
      */
     public fyi.oxide.pdf.auto.PageClass classifyPageKind(int pageIndex) {
-        int ordinal = nativeClassifyPageOrdinal(doc.requireHandleForCallers(), pageIndex);
+        int ordinal = doc.withHandle(nativePtr -> nativeClassifyPageOrdinal(nativePtr, pageIndex));
         return fyi.oxide.pdf.auto.PageClass.values()[ordinal];
-    }
-
-    /** @deprecated v0.3.53 ships {@link #classifyPageKind} as a simpler returning the enum. */
-    @Deprecated
-    public ClassifyResult classifyPage(int pageIndex) {
-        throw new UnsupportedOperationException(
-                "AutoExtractor.classifyPage: ClassifyResult marshaller pending — use classifyPageKind(int) for the v0.3.53 simplified surface");
     }
 
     /**
      * Classify every page in the document; returns a per-page
      * {@link fyi.oxide.pdf.auto.PageClass} list.
      *
-     * <p>v0.3.53 surface: simplified list return. The richer
-     * {@link ClassifyResult} (with pagesNeedingOcr / pagesWithChart /
-     * pagesEncrypted sublists) lands via the JSON-envelope follow-up.
      */
     public java.util.List<fyi.oxide.pdf.auto.PageClass> classifyDocumentKinds() {
-        int[] ords = nativeClassifyDocumentOrdinals(doc.requireHandleForCallers());
+        int[] ords = doc.withHandle(nativePtr -> nativeClassifyDocumentOrdinals(nativePtr));
         fyi.oxide.pdf.auto.PageClass[] all = fyi.oxide.pdf.auto.PageClass.values();
         java.util.List<fyi.oxide.pdf.auto.PageClass> out = new java.util.ArrayList<>(ords.length);
         for (int o : ords) {
@@ -329,12 +273,12 @@ public final class AutoExtractor {
         if (pageIndex < 0 || pageIndex >= doc.pageCount()) {
             throw new IndexOutOfBoundsException("page " + pageIndex + " out of [0, " + doc.pageCount() + ")");
         }
-        return nativeExtractPageJson(doc.requireHandleForCallers(), pageIndex);
+        return doc.withHandle(nativePtr -> nativeExtractPageJson(nativePtr, pageIndex));
     }
 
     /** Escape-hatch: rich whole-document extraction as JSON. See {@link #extractPageJson(int)}. */
     public String extractDocumentJson() {
-        return nativeExtractDocumentJson(doc.requireHandleForCallers());
+        return doc.withHandle(nativePtr -> nativeExtractDocumentJson(nativePtr));
     }
 
     private static native int nativeClassifyPageOrdinal(long handle, int pageIndex);

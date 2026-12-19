@@ -3,7 +3,10 @@
 //! This module provides the `ImageContent` type for representing
 //! images in PDFs.
 
+use crate::error::Error;
 use crate::geometry::Rect;
+use crate::object::Object;
+use std::collections::HashMap;
 
 /// Image content that can be extracted from or written to a PDF.
 ///
@@ -47,15 +50,144 @@ pub struct ImageContent {
     /// When set, the image is wrapped in `q ... cm ... Q` on emission
     /// so graphics-state stays scoped. Populated by
     /// `FluentPageBuilder::{rotated, scaled, translated, with_transform}`
-    /// closures. #393 Bundle A-2 follow-up.
+    /// closures. Bundle A-2 follow-up.
     pub matrix: Option<[f32; 6]>,
     /// When `true` the image is purely decorative and must be marked as an
     /// `/Artifact` in the content stream so assistive technology ignores it.
     /// PDF/UA-1 §7.1 (F-3). Mutually exclusive with `alt_text`.
     pub is_artifact: bool,
+    /// What an Indexed or Lab image needs to name its colour space: those
+    /// families only exist as arrays (`[/Indexed base hival lookup]`,
+    /// `[/Lab << /WhitePoint [...] >>]`). `None` for the device spaces.
+    pub colour_data: Option<ColourSpaceData>,
+}
+
+/// The parameters that turn the `Indexed` or `Lab` family into a colour space.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColourSpaceData {
+    /// A palette for [`ColorSpace::Indexed`].
+    Indexed(IndexedPalette),
+    /// Calibration data for [`ColorSpace::Lab`].
+    Lab(LabParams),
+}
+
+/// Palette of an Indexed image.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexedPalette {
+    /// Base colour space the palette entries are in (a device space).
+    pub base: ColorSpace,
+    /// Largest valid sample value; the palette holds `hival + 1` entries.
+    pub hival: u8,
+    /// `(hival + 1) * components(base)` bytes of palette entries.
+    pub lookup: Vec<u8>,
+}
+
+/// Calibration of a Lab image.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LabParams {
+    /// CIE XYZ white point `[Xw Yw Zw]`; required, `Yw` must be 1.
+    pub white_point: [f32; 3],
+    /// CIE XYZ black point, when not the default `[0 0 0]`.
+    pub black_point: Option<[f32; 3]>,
+    /// `[amin amax bmin bmax]`, when not the default `[-100 100 -100 100]`.
+    pub range: Option<[f32; 4]>,
 }
 
 impl ImageContent {
+    /// The image dictionary's `/ColorSpace` value (ISO 32000-1 Table 89).
+    ///
+    /// The device spaces are names. `Indexed` and `Lab` are only families:
+    /// §8.6.6.3 defines Indexed as `[/Indexed base hival lookup]` and
+    /// §8.6.5.4 defines Lab as `[/Lab dict]` with a required `/WhitePoint`,
+    /// so an image of either kind without that data cannot be written as a
+    /// colour space at all and the save fails instead of naming a family.
+    pub(crate) fn colour_space_object(&self) -> Result<Object, Error> {
+        use self::{ColorSpace as Cs, ColourSpaceData};
+
+        let device = |cs: Cs| match cs {
+            Cs::Gray => Some(("DeviceGray", 1usize)),
+            Cs::RGB => Some(("DeviceRGB", 3)),
+            Cs::CMYK => Some(("DeviceCMYK", 4)),
+            Cs::Indexed | Cs::Lab => None,
+        };
+        let name = |n: &str| Object::Name(n.to_string());
+        let reals =
+            |v: &[f32]| Object::Array(v.iter().map(|x| Object::Real(f64::from(*x))).collect());
+
+        if let Some((device_name, _)) = device(self.color_space) {
+            return Ok(name(device_name));
+        }
+        match self.color_space {
+            Cs::Indexed => {
+                let Some(ColourSpaceData::Indexed(palette)) = &self.colour_data else {
+                    return Err(Error::InvalidOperation(
+                        "an Indexed image needs its palette (base space, hival, lookup)".into(),
+                    ));
+                };
+                let Some((base, components)) = device(palette.base) else {
+                    return Err(Error::InvalidOperation(
+                        "an Indexed image's base colour space must be a device space".into(),
+                    ));
+                };
+                let expected = (usize::from(palette.hival) + 1) * components;
+                if palette.lookup.len() != expected {
+                    return Err(Error::InvalidOperation(format!(
+                        "an Indexed image with hival {} needs a {}-byte palette, got {}",
+                        palette.hival,
+                        expected,
+                        palette.lookup.len()
+                    )));
+                }
+                // Table 89: an Indexed image has 1, 2, 4 or 8 bits per sample.
+                if !matches!(self.bits_per_component, 1 | 2 | 4 | 8) {
+                    return Err(Error::InvalidOperation(format!(
+                        "an Indexed image cannot have {} bits per component",
+                        self.bits_per_component
+                    )));
+                }
+                Ok(Object::Array(vec![
+                    name("Indexed"),
+                    name(base),
+                    Object::Integer(i64::from(palette.hival)),
+                    Object::String(palette.lookup.clone()),
+                ]))
+            },
+            _ => {
+                let Some(ColourSpaceData::Lab(lab)) = &self.colour_data else {
+                    return Err(Error::InvalidOperation(
+                        "a Lab image needs its white point".into(),
+                    ));
+                };
+                let [xw, yw, zw] = lab.white_point;
+                // Table 64: Xw and Zw are positive and Yw is 1.0.
+                if !(xw > 0.0 && zw > 0.0 && yw == 1.0) {
+                    return Err(Error::InvalidOperation(format!(
+                        "a Lab white point must have positive X and Z and Y of 1, got {:?}",
+                        lab.white_point
+                    )));
+                }
+                let mut params = HashMap::new();
+                params.insert("WhitePoint".to_string(), reals(&lab.white_point));
+                if let Some(black) = lab.black_point {
+                    params.insert("BlackPoint".to_string(), reals(&black));
+                }
+                if let Some(range) = lab.range {
+                    // Table 64: /Range is [amin amax bmin bmax].
+                    if range.iter().any(|v| !v.is_finite())
+                        || range[0] > range[1]
+                        || range[2] > range[3]
+                    {
+                        return Err(Error::InvalidOperation(format!(
+                            "a Lab range must be [amin amax bmin bmax] with amin <= amax and \
+                             bmin <= bmax, got {range:?}"
+                        )));
+                    }
+                    params.insert("Range".to_string(), reals(&range));
+                }
+                Ok(Object::Array(vec![name("Lab"), Object::Dictionary(params)]))
+            },
+        }
+    }
     /// Create a new image content element.
     pub fn new(bbox: Rect, format: ImageFormat, data: Vec<u8>, width: u32, height: u32) -> Self {
         let mut image = Self {
@@ -73,6 +205,7 @@ impl ImageContent {
             soft_mask: None,
             matrix: None,
             is_artifact: false,
+            colour_data: None,
         };
         image.calculate_dpi();
         image
@@ -228,6 +361,7 @@ impl ImageContent {
             soft_mask,
             matrix: None,
             is_artifact: false,
+            colour_data: None,
         };
         image.calculate_dpi();
         Ok(image)
@@ -251,6 +385,7 @@ impl Default for ImageContent {
             soft_mask: None,
             matrix: None,
             is_artifact: false,
+            colour_data: None,
         }
     }
 }

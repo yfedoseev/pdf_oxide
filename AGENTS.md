@@ -32,7 +32,9 @@ The rules there apply to agent-assisted work; the essentials:
    silent plausible-but-wrong result.
 7. **Green across the whole feature matrix**, not just `cargo test` — run the
    tiers you touch (`rendering`, `fips,icc`, `ml`, the affected binding). Never
-   `--all-features` (`fips` and `legacy-crypto` are mutually exclusive).
+   `--all-features`: it turns on `fips`, which refuses the legacy algorithms
+   (MD5, RC4) the default build reads, so the encryption tests are not the
+   ones you meant to run.
 
 ## PDF Specification Reference
 

@@ -3,7 +3,7 @@
 //! Provides functionality to create and write page labels to PDF documents.
 //! See ISO 32000-1:2008, Section 12.4.2 - Page Labels.
 
-use crate::extractors::page_labels::{PageLabelRange, PageLabelStyle};
+use crate::model::{PageLabelRange, PageLabelStyle};
 use crate::object::Object;
 use std::collections::HashMap;
 
@@ -66,7 +66,7 @@ impl PageLabelsBuilder {
     }
 
     /// Add a prefixed decimal numbering range.
-    pub fn prefixed(self, start_page: usize, prefix: &str, start_value: u32) -> Self {
+    pub fn prefixed(self, start_page: usize, prefix: &str, start_value: u64) -> Self {
         self.add_range(
             PageLabelRange::new(start_page)
                 .with_style(PageLabelStyle::Decimal)
@@ -81,6 +81,14 @@ impl PageLabelsBuilder {
     pub fn build(mut self) -> Object {
         // Sort ranges by start_page
         self.ranges.sort_by_key(|r| r.start_page);
+
+        // Table 28: the tree "shall include a value for page index 0". The
+        // pages before the first range are labelled as a reader with no
+        // labels shows them — decimal from 1.
+        if self.ranges.first().is_some_and(|r| r.start_page > 0) {
+            self.ranges
+                .insert(0, PageLabelRange::new(0).with_style(PageLabelStyle::Decimal));
+        }
 
         // Build the /Nums array
         let mut nums = Vec::new();
@@ -133,7 +141,10 @@ fn range_to_object(range: &PageLabelRange) -> Object {
 
     // /St - starting value (optional, only if != 1)
     if range.start_value != 1 {
-        dict.insert("St".to_string(), Object::Integer(range.start_value as i64));
+        dict.insert(
+            "St".to_string(),
+            Object::Integer(i64::try_from(range.start_value).unwrap_or(i64::MAX)),
+        );
     }
 
     Object::Dictionary(dict)

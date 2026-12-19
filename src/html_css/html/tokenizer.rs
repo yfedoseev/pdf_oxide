@@ -20,7 +20,7 @@
 //! - **Raw-text contexts**: inside `<style>` and `<script>` we run a
 //!   raw-text scan that ends only at the matching `</style>` /
 //!   `</script>` — so embedded CSS isn't tokenised as HTML tags.
-//!   `<style>` bodies are surfaced as `RawText` so HTML-3 can hand
+//!   `<style>` bodies are surfaced as `RawText` so stylesheet extraction can hand
 //!   them to the CSS engine without re-decoding entities.
 //! - **Self-closing void elements** are recognised by name (br, img,
 //!   hr, input, meta, link, area, base, col, embed, source, track,
@@ -296,21 +296,25 @@ impl<'a> Tokenizer<'a> {
             body_end = self.pos;
         }
         let body = self.input[body_start..body_end].to_string();
-        // Skip the close tag itself: `</tagname>`.
-        self.pos += needle.len();
-        // Skip until `>`.
-        while let Some(c) = self.peek() {
-            if c == '>' {
+        // Skip the close tag itself, `</tagname>` — when there is one. An
+        // unclosed element's body is the rest of the input, and skipping a
+        // close tag that was never found moved past the end of it.
+        if self.pos < self.input.len() {
+            self.pos += needle.len();
+            // Skip until `>`.
+            while let Some(c) = self.peek() {
+                if c == '>' {
+                    self.bump();
+                    break;
+                }
                 self.bump();
-                break;
             }
-            self.bump();
         }
         // Emit a Compound token by stashing on the side. We don't have
         // multi-token return, so represent as a RawText whose host_tag
         // is the original tag name; the dom builder synthesises the
         // start/end pair around it.
-        let _ = attrs; // dropped; <style>/<script> attrs aren't used in v0.3.35
+        let _ = attrs; // dropped; <style>/<script> attrs aren't used
         HtmlToken::RawText { host_tag, body }
     }
 
@@ -488,6 +492,15 @@ static NAMED_ENTITIES: std::sync::LazyLock<HashMap<&'static str, &'static str>> 
         m.insert("quot", "\"");
         m.insert("apos", "'");
         m.insert("nbsp", "\u{00A0}");
+        // Spaces, joiners and direction marks
+        m.insert("shy", "\u{00AD}");
+        m.insert("ensp", "\u{2002}");
+        m.insert("emsp", "\u{2003}");
+        m.insert("thinsp", "\u{2009}");
+        m.insert("zwnj", "\u{200C}");
+        m.insert("zwj", "\u{200D}");
+        m.insert("lrm", "\u{200E}");
+        m.insert("rlm", "\u{200F}");
         // Punctuation / typography
         m.insert("ndash", "–");
         m.insert("mdash", "—");

@@ -1,34 +1,11 @@
 # Overrides on top of detekt's default rules (buildUponDefaultConfig = true).
-# Only rules that conflict with the FFI binding's required shape are relaxed;
-# everything else stays at detekt defaults. Formatting/line-length is owned by
-# ktlint (a separate gate), so detekt here focuses on complexity & bug rules.
-naming:
-  FunctionNaming:
-    # The JNA CLib interface must use snake_case to map the C-ABI symbol names.
-    active: false
-  ClassNaming:
-    # The internal `Native_` object mirrors the C namespace.
-    active: false
+# This module is one extensions file over the Java artifact, plus examples;
+# only what those need is relaxed, and formatting is owned by ktlint.
 style:
   MagicNumber:
-    active: false
-  MaxLineLength:
-    # ktlint governs formatting/line length; avoid double-governance.
-    active: false
+    # An example prints the page it picks; a named constant would say less.
+    excludes: ['**/examples/**', '**/test/**', '**/androidTest/**', '**/*Test.kt', '**/*Tests.kt']
 complexity:
   TooManyFunctions:
-    # An FFI binding surfaces one function per C entry point; the JNA interface
-    # mirrors all ~hundreds of C symbols. Raise the thresholds accordingly.
-    thresholdInFiles: 400
-    thresholdInClasses: 200
-    thresholdInInterfaces: 400
-    thresholdInObjects: 50
-  LongParameterList:
-    # The bbox/out-param C-ABI signatures take (list,index,x,y,w,h,code) etc.
-    # — these mirror the native function shape, not our design.
-    functionThreshold: 9
-    constructorThreshold: 9
-  LargeClass:
-    # The internal CLib JNA interface mirrors the entire C ABI (~hundreds of
-    # extern fns) in one place by design; splitting it would not aid clarity.
-    active: false
+    # The extensions file is one extension function per Java method it adapts.
+    thresholdInFiles: 20

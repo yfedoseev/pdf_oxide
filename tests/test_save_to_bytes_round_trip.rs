@@ -1,4 +1,4 @@
-//! save_to_bytes / open_from_bytes in-memory round-trip test (#409).
+//! save_to_bytes / open_from_bytes in-memory round-trip test.
 //!
 //! Builds a PDF entirely in memory (no filesystem), then re-opens it from
 //! bytes and verifies that the original text is still extractable.

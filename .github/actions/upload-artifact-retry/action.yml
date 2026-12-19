@@ -1,0 +1,61 @@
+name: Upload artifact with retry
+description: >
+  actions/upload-artifact, attempted up to three times. A transient 403 from
+  the artifact service used to fail the job outright, and in release.yml every
+  job downstream of that upload is then skipped — so the release looked
+  finished from the outside while the publish chain silently did not run.
+
+  actions/upload-artifact has no retry input, and nick-fields/retry runs shell
+  commands rather than wrapping a `uses:` step, so the retry is spelled out
+  here: two attempts under continue-on-error, then a third that is allowed to
+  fail the job. Three is the same count the repository's existing hand-rolled
+  retries use (`curl --retry 3`, `for n in 1 2 3` around brew install).
+
+inputs:
+  name:
+    description: Artifact name.
+    required: true
+  path:
+    description: Files to upload. Newline-separated for multiple patterns.
+    required: true
+  retention-days:
+    description: Days to retain. Empty uses the repository default.
+    required: false
+    default: ''
+  if-no-files-found:
+    description: warn | error | ignore.
+    required: false
+    default: warn
+
+runs:
+  using: composite
+  steps:
+    - id: attempt-1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      continue-on-error: true
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: ${{ inputs.if-no-files-found }}
+
+    - id: attempt-2
+      if: steps.attempt-1.outcome == 'failure'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      continue-on-error: true
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: ${{ inputs.if-no-files-found }}
+
+    # The last attempt is NOT continue-on-error: a genuine failure must fail
+    # the job. Swallowing it would turn a loud failure into the silent skip
+    # this action exists to prevent.
+    - if: steps.attempt-1.outcome == 'failure' && steps.attempt-2.outcome == 'failure'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: ${{ inputs.if-no-files-found }}

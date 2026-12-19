@@ -50,32 +50,28 @@ namespace PdfOxide.Core
         public static string DocumentExtractText(IntPtr handle, int pageIndex)
         {
             var ptr = NativeMethods.pdf_document_extract_text(handle, pageIndex, out var ec);
-            ExceptionMapper.ThrowIfError(ec);
-            return StringMarshaler.PtrToStringAndFree(ptr);
+            return ExceptionMapper.TakeString(ptr, ec);
         }
 
         /// <summary>Converts a page to Markdown via <c>pdf_document_to_markdown</c>.</summary>
         public static string DocumentToMarkdown(IntPtr handle, int pageIndex)
         {
             var ptr = NativeMethods.pdf_document_to_markdown(handle, pageIndex, out var ec);
-            ExceptionMapper.ThrowIfError(ec);
-            return StringMarshaler.PtrToStringAndFree(ptr);
+            return ExceptionMapper.TakeString(ptr, ec);
         }
 
         /// <summary>Converts a page to HTML via <c>pdf_document_to_html</c>.</summary>
         public static string DocumentToHtml(IntPtr handle, int pageIndex)
         {
             var ptr = NativeMethods.pdf_document_to_html(handle, pageIndex, out var ec);
-            ExceptionMapper.ThrowIfError(ec);
-            return StringMarshaler.PtrToStringAndFree(ptr);
+            return ExceptionMapper.TakeString(ptr, ec);
         }
 
         /// <summary>Converts a page to plain text via <c>pdf_document_to_plain_text</c>.</summary>
         public static string DocumentToPlainText(IntPtr handle, int pageIndex)
         {
             var ptr = NativeMethods.pdf_document_to_plain_text(handle, pageIndex, out var ec);
-            ExceptionMapper.ThrowIfError(ec);
-            return StringMarshaler.PtrToStringAndFree(ptr);
+            return ExceptionMapper.TakeString(ptr, ec);
         }
 
         /// <summary>Copies the document's current source bytes via <c>pdf_document_get_source_bytes</c>.</summary>
@@ -87,7 +83,7 @@ namespace PdfOxide.Core
                 return Array.Empty<byte>();
             try
             {
-                var buffer = new byte[(int)len];
+                var buffer = new byte[NativeLength.ToInt32(len)];
                 Marshal.Copy(ptr, buffer, 0, buffer.Length);
                 return buffer;
             }
@@ -296,7 +292,7 @@ namespace PdfOxide.Core
                     return Array.Empty<byte>();
                 try
                 {
-                    var buffer = new byte[(int)outLen];
+                    var buffer = new byte[NativeLength.ToInt32(outLen)];
                     Marshal.Copy((IntPtr)result, buffer, 0, buffer.Length);
                     return buffer;
                 }

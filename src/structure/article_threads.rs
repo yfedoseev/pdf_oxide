@@ -166,7 +166,7 @@ fn parse_bead(
 /// Decode a PDF text string object into a Rust `String` (best-effort).
 fn string_value(obj: &Object) -> Option<String> {
     match obj {
-        Object::String(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        Object::String(bytes) => Some(crate::text_string::decode_text_string(bytes)),
         _ => None,
     }
 }

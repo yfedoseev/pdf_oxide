@@ -36,6 +36,14 @@ header = """
  *   - Strings returned as `char*` must be freed with `free_string()`.
  *   - Byte buffers returned as `uint8_t*` must be freed with `free_bytes()`.
  *   - Opaque handles must be freed with their corresponding `*_free()`.
+ *
+ * Threads:
+ *   A `PdfDocument` may be read from several threads at once. These calls
+ *   change or replace the document and need it to themselves (no other call
+ *   on the same document may run beside them): `pdf_document_sign`,
+ *   `pdf_convert_to_pdf_a`, `pdf_document_set_strict`, and
+ *   `pdf_document_free`. A pointer borrowed from the document (a
+ *   `*_borrowed` getter) is invalid after any of them.
  */
 """
 include_guard = "PDF_OXIDE_H"

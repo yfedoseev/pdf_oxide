@@ -78,14 +78,17 @@ test('renderPageWithOptions rejects invalid jpegQuality', { skip }, () => {
   );
 });
 
-test('estimateRenderTime returns a non-negative number', { skip }, () => {
+// pdf_estimate_render_time computes no estimate: it used to return a constant
+// 100 with success, and now reports unsupported (error code 8).
+test('estimateRenderTime reports that no estimate is computed', { skip }, () => {
   const doc = makeDoc();
-  const ms = doc.estimateRenderTime(0, 150);
-  assert.equal(typeof ms, 'number');
-  assert.ok(ms >= 0);
+  assert.throws(
+    () => doc.estimateRenderTime(0, 150),
+    (err) => /error code 8|Unsupported/i.test(String(err?.message ?? err))
+  );
 });
 
-// Raw RGBA pixel buffer tests (issue #446)
+// Raw RGBA pixel buffer tests
 
 test('renderToPixmap returns premultiplied RGBA buffer', { skip }, () => {
   const doc = makeDoc();
@@ -123,7 +126,7 @@ test('renderToPixmap rejects invalid dpi', { skip }, () => {
   assert.throws(() => doc.renderToPixmap(0, 0), /dpi/);
 });
 
-// Async render variants (issue #481)
+// Async render variants
 
 test('renderPageWithOptionsAsync returns PNG bytes', { skip }, async () => {
   const doc = makeDoc();

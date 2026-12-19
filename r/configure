@@ -1,0 +1,133 @@
+#!/bin/sh
+# Configure the pdfoxide package: find or build the pdf_oxide native library
+# and write src/Makevars.
+#
+# Two ways, in order:
+#   1. PDF_OXIDE_LIB_DIR and PDF_OXIDE_INCLUDE_DIR name a prebuilt library and
+#      its header (a development checkout).
+#   2. Otherwise the library is built from the pdf_oxide Rust sources with
+#      Cargo, offline, from a source bundle holding the crate and every crate
+#      it depends on (vendored). The bundle is src/rust/pdf_oxide-rsrc.tar.xz
+#      when present, else the file PDF_OXIDE_RSRC names, else it is
+#      downloaded from the release named in tools/rsrc.txt and its SHA-256
+#      checked. The bundle is made by tools/make-rust-source.sh.
+set -eu
+
+here=$(pwd)
+rsrc_info="$here/tools/rsrc.txt"
+rust_dir="$here/src/rust"
+
+write_makevars() {
+  sed -e "s|@PKG_CPPFLAGS@|$1|" -e "s|@PKG_LIBS@|$2|" src/Makevars.in > src/Makevars
+  echo "configure: wrote src/Makevars"
+}
+
+if [ -n "${PDF_OXIDE_LIB_DIR:-}" ]; then
+  inc="${PDF_OXIDE_INCLUDE_DIR:-}"
+  if [ -z "$inc" ] || [ ! -f "$inc/pdf_oxide_c/pdf_oxide.h" ]; then
+    echo "configure: PDF_OXIDE_LIB_DIR is set but PDF_OXIDE_INCLUDE_DIR does not hold pdf_oxide_c/pdf_oxide.h" >&2
+    exit 1
+  fi
+  echo "configure: using the prebuilt library in $PDF_OXIDE_LIB_DIR"
+  write_makevars "-I$inc" "-L$PDF_OXIDE_LIB_DIR -lpdf_oxide -Wl,-rpath,$PDF_OXIDE_LIB_DIR"
+  exit 0
+fi
+
+# Building from source needs Cargo and rustc.
+if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
+  cat >&2 <<MSG
+------------------------------------------------------------------------
+pdfoxide needs Cargo and rustc (the Rust toolchain) to build its native
+library. Install them from https://www.rust-lang.org/tools/install or with
+your system's package manager (e.g. 'apt install cargo', 'brew install rust',
+'dnf install cargo'), then install pdfoxide again.
+------------------------------------------------------------------------
+MSG
+  exit 1
+fi
+min_rust=$(sed -n 's/^rust-version: *//p' "$rsrc_info")
+echo "configure: using $(rustc --version) and $(cargo --version) (needs rustc >= $min_rust)"
+
+# The source bundle.
+bundle="$rust_dir/pdf_oxide-rsrc.tar.xz"
+if [ ! -f "$bundle" ]; then
+  mkdir -p "$rust_dir"
+  if [ -n "${PDF_OXIDE_RSRC:-}" ]; then
+    echo "configure: using the Rust source bundle $PDF_OXIDE_RSRC"
+    cp "$PDF_OXIDE_RSRC" "$bundle"
+  else
+    url=$(sed -n 's/^url: *//p' "$rsrc_info")
+    want=$(sed -n 's/^sha256: *//p' "$rsrc_info")
+    echo "configure: downloading the Rust source bundle from $url"
+    if ! "${R_HOME}/bin/Rscript" -e "utils::download.file('$url', '$bundle', mode = 'wb', quiet = TRUE)"; then
+      echo "configure: could not download $url; set PDF_OXIDE_RSRC to a local copy" >&2
+      exit 1
+    fi
+    got=$( (sha256sum "$bundle" 2>/dev/null || shasum -a 256 "$bundle") | cut -d' ' -f1)
+    if [ "$got" != "$want" ]; then
+      echo "configure: the bundle's SHA-256 is $got, not $want; refusing to build from it" >&2
+      rm -f "$bundle"
+      exit 1
+    fi
+  fi
+fi
+rm -rf "$rust_dir/src"
+mkdir -p "$rust_dir/src"
+if command -v xz >/dev/null 2>&1; then
+  (cd "$rust_dir/src" && xz -dc "$bundle" | tar -xf -)
+else
+  # libarchive's tar (macOS, Windows) reads xz itself.
+  (cd "$rust_dir/src" && tar -xf "$bundle")
+fi
+
+# Build: offline, from the vendored crates, two jobs, Cargo's home and target
+# inside the package so nothing is written to the user's home directory.
+export CARGO_HOME="$rust_dir/cargo-home"
+export CARGO_TARGET_DIR="$rust_dir/target"
+export CARGO_PROFILE_RELEASE_LTO=false
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+mkdir -p "$CARGO_HOME"
+# The vendored crates replace crates.io; the path is made absolute here, in
+# the form Cargo reads: on Windows, Rtools' sh says /d/a/..., which Windows
+# reads as D:\d\a\...; `pwd -W` says D:/a/... there and fails elsewhere.
+vendor_dir=$(cd "$rust_dir/src" && { pwd -W 2>/dev/null || pwd; })/vendor
+sed "s|^directory = .*|directory = \"$vendor_dir\"|" "$rust_dir/src/cargo-config.toml" \
+  > "$CARGO_HOME/config.toml"
+if ! grep -q "vendored-sources" "$CARGO_HOME/config.toml"; then
+  echo "configure: the source bundle carries no vendored-source configuration" >&2
+  exit 1
+fi
+# The feature set the other bindings ship, without OCR (whose runtime is
+# downloaded at build time): rendering, signatures, barcodes, timestamping
+# and system fonts. PDF_OXIDE_FEATURES overrides it.
+features="${PDF_OXIDE_FEATURES:-rendering,signatures,barcodes,tsa-client,system-fonts}"
+target_flag=""
+if [ -n "${PDF_OXIDE_CARGO_TARGET:-}" ]; then
+  target_flag="--target $PDF_OXIDE_CARGO_TARGET"
+fi
+echo "configure: building the pdf_oxide static library (this takes several minutes)"
+# shellcheck disable=SC2086
+(cd "$rust_dir/src/pdf_oxide" && CARGO_TERM_COLOR=never cargo rustc --release --offline --locked -j 2 --lib \
+  --features "$features" --crate-type staticlib $target_flag -- --print native-static-libs) 2> "$rust_dir/build.log" || {
+  tail -n 40 "$rust_dir/build.log" >&2
+  exit 1
+}
+# The note is read as linker flags: colour codes (a CARGO_TERM_COLOR the
+# environment sets) and a carriage return would be read as library names.
+esc=$(printf '\033')
+cr=$(printf '\r')
+native=$(sed -n 's/.*native-static-libs: *//p' "$rust_dir/build.log" | tail -1 |
+  sed -e "s/${esc}\[[0-9;]*m//g" -e "s/${cr}//g")
+lib=$(find "$CARGO_TARGET_DIR" -name libpdf_oxide.a -path '*release*' | head -1)
+if [ -z "$lib" ]; then
+  echo "configure: the build produced no libpdf_oxide.a" >&2
+  exit 1
+fi
+mkdir -p "$rust_dir/lib"
+cp "$lib" "$rust_dir/lib/libpdf_oxide.a"
+# The build tree is large; keep only the library and the header.
+mkdir -p "$rust_dir/include"
+cp -R "$rust_dir/src/pdf_oxide/include/pdf_oxide_c" "$rust_dir/include/"
+rm -rf "$CARGO_TARGET_DIR" "$CARGO_HOME" "$rust_dir/src"
+
+write_makevars "-I$rust_dir/include" "-L$rust_dir/lib -lpdf_oxide $native"

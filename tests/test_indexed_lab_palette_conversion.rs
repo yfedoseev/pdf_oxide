@@ -1,4 +1,4 @@
-//! #337 — Indexed color spaces with Lab base must convert palette bytes
+//! Indexed color spaces with Lab base must convert palette bytes
 //! colorimetrically to RGB, not interpret them as already-RGB.
 //!
 //! Per PDF 32000-1:2008 §8.6.6.3, the base of an Indexed color space can

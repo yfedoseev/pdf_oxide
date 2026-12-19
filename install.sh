@@ -6,6 +6,10 @@ set -eu
 REPO="yfedoseev/pdf_oxide"
 BINARY_NAME="pdf-oxide"
 INSTALL_DIR="${PDF_OXIDE_INSTALL_DIR:-$HOME/.local/bin}"
+# Where release archives are downloaded from, and which version; both for
+# mirrors and tests. The version defaults to the latest release.
+RELEASE_BASE="${PDF_OXIDE_RELEASE_BASE:-https://github.com/${REPO}/releases/download}"
+VERSION="${PDF_OXIDE_VERSION:-}"
 
 info() { printf '  \033[1;34m>\033[0m %s\n' "$*"; }
 error() { printf '  \033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -42,6 +46,7 @@ detect_platform() {
 }
 
 get_latest_version() {
+    [ -n "$VERSION" ] && return 0
     if command -v curl >/dev/null 2>&1; then
         VERSION=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
             | grep '"tag_name"' | head -1 | sed 's/.*"v\(.*\)".*/\1/')
@@ -57,18 +62,42 @@ get_latest_version() {
     fi
 }
 
+fetch() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$1" -o "$2"
+    else
+        wget -qO "$2" "$1"
+    fi
+}
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | cut -d' ' -f1
+    else
+        error "Neither sha256sum nor shasum found; cannot verify the download."
+    fi
+}
+
 download_and_install() {
-    URL="https://github.com/${REPO}/releases/download/v${VERSION}/${ARTIFACT}-${VERSION}.tar.gz"
+    URL="${RELEASE_BASE}/v${VERSION}/${ARTIFACT}-${VERSION}.tar.gz"
     TMPDIR=$(mktemp -d)
     trap 'rm -rf "$TMPDIR"' EXIT
 
     info "Downloading pdf-oxide v${VERSION} for ${PLATFORM} ${ARCH_NAME}${MUSL_SUFFIX}..."
 
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$URL" -o "$TMPDIR/archive.tar.gz"
-    else
-        wget -qO "$TMPDIR/archive.tar.gz" "$URL"
+    fetch "$URL" "$TMPDIR/archive.tar.gz" || error "Download failed: $URL"
+    fetch "$URL.sha256" "$TMPDIR/archive.tar.gz.sha256" \
+        || error "No published SHA-256 for this archive: $URL.sha256"
+
+    # The release publishes "<sha256>  <file>" next to each archive.
+    EXPECTED=$(cut -d' ' -f1 < "$TMPDIR/archive.tar.gz.sha256")
+    ACTUAL=$(sha256_of "$TMPDIR/archive.tar.gz")
+    if [ "$EXPECTED" != "$ACTUAL" ]; then
+        error "SHA-256 mismatch for $URL (expected $EXPECTED, got $ACTUAL)"
     fi
+    info "Verified SHA-256 ${ACTUAL}"
 
     info "Extracting..."
     tar xzf "$TMPDIR/archive.tar.gz" -C "$TMPDIR"

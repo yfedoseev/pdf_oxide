@@ -7,15 +7,18 @@ pub mod ccitt_bilevel;
 pub mod forms;
 pub mod gap_statistics;
 pub mod geometric_spacing;
+mod glyph_chains;
 pub mod hierarchical;
 pub mod images;
 pub mod page_labels;
 pub mod paths;
 pub mod pattern_detector;
+pub(crate) mod separate_accents;
 pub mod status;
 pub mod structured;
 pub mod synthetic_structure;
 pub mod text;
+pub(crate) mod text_color;
 pub mod warnings;
 pub mod xmp;
 
@@ -28,11 +31,12 @@ pub use auto::{
     ImageCodecClass, OcrLanguage, OcrModelSpec, PageClassification, PageExtraction, PageKind,
     PageSignals, ProducerPrior, Quad, ReasonCode, Region, RegionKind, TableData,
 };
-pub use forms::{FieldType, FieldValue, FormExtractor, FormField};
+pub use forms::{ChoiceOption, FieldType, FieldValue, FormExtractor, FormField};
 pub use gap_statistics::{
     analyze_document_gaps, calculate_statistics, determine_adaptive_threshold, extract_gaps,
     AdaptiveThresholdConfig, AdaptiveThresholdResult, GapStatistics,
 };
+#[allow(deprecated)]
 pub use geometric_spacing::{should_insert_space, SpaceInsertion, SpacingConfig};
 pub use hierarchical::HierarchicalExtractor;
 pub use images::{
@@ -41,6 +45,7 @@ pub use images::{
 };
 pub use page_labels::{PageLabelExtractor, PageLabelRange, PageLabelStyle};
 pub use paths::{FillRule, PathExtractor};
+#[allow(deprecated)] // re-exported for compatibility
 pub use pattern_detector::{PatternDetector, PatternPreservationConfig};
 pub use status::OcrUnavailableReason;
 pub use structured::{

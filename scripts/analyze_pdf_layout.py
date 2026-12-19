@@ -8,7 +8,7 @@ This helps us tune XY-Cut parameters for untagged PDFs.
 import sys
 
 
-sys.path.insert(0, "/home/yfedoseev/projects/pdf_oxide")
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent.parent))
 
 import pdf_oxide
 
@@ -180,7 +180,7 @@ def analyze_layout(pdf_path):
 
 
 def main():
-    pdf_path = "test_datasets/pdfs/academic/arxiv_2510.21165v1.pdf"
+    pdf_path = "test_datasets/pdfs/academic/paper_1.pdf"
     analyze_layout(pdf_path)
 
 

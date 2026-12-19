@@ -2,12 +2,12 @@
 //!
 //! Consumes the prelude `Vec<ComponentValue>` produced by [`super::parser`]
 //! and turns it into a structured [`SelectorList`] that the matcher
-//! (CSS-4) walks. Specificity is computed at parse time per CSS
+//! walks. Specificity is computed at parse time per CSS
 //! Selectors L3 §16 — three counts (id, class/attr/pseudo-class,
 //! type/pseudo-element) packed into a single `u32` for fast cascade
 //! sorting.
 //!
-//! v0.3.35 supported surface:
+//! supported surface:
 //!
 //! - Simple selectors: type, universal `*`, class `.x`, id `#x`,
 //!   attribute `[a]` `[a=v]` `[a~=v]` `[a|=v]` `[a^=v]` `[a$=v]`
@@ -22,7 +22,7 @@
 //! - Pseudo-elements: `::before`, `::after`, `::first-line`,
 //!   `::first-letter`
 //! - UA state pseudo-classes (`:hover`, `:focus`, `:visited`, …) parse
-//!   correctly so author CSS doesn't error, but the matcher in CSS-4
+//!   correctly so author CSS doesn't error, but the matcher
 //!   never matches them (no UA state in a paged-PDF pipeline)
 //!
 //! Out of scope (parses-and-ignores or rejects):

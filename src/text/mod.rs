@@ -11,8 +11,11 @@ pub mod hyphenation;
 pub mod justification;
 pub mod kangxi;
 pub mod ligature_processor;
+pub(crate) mod numerals;
 pub mod rtl_detector;
+pub(crate) mod script_class;
 pub mod script_detector;
+pub(crate) mod sentence;
 pub mod word_boundary;
 
 pub use complex_script_detector::{detect_complex_script, is_complex_script, ComplexScript};

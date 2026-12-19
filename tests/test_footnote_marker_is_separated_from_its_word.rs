@@ -22,12 +22,12 @@ use pdf_oxide::PdfDocument;
 /// A page with a body font and a smaller marker font, drawing
 /// `<base><marker>` at `x`/`y` with the marker at the base's advance edge.
 fn two_font_page(base: &str, base_w: f32, marker: &str) -> Vec<u8> {
-    // Body at 10pt, marker at 7pt starting 0.99pt past the base's advance —
-    // the measured geometry from a real paper.
+    // Body at 10pt, marker at 7pt starting 1pt past the base's advance —
+    // the usual shape of a footnote marker set after its word.
     let content = format!(
         "BT /F1 10 Tf 72 700 Td ({base}) Tj ET\n\
          BT /F2 7 Tf {} 700 Td ({marker}) Tj ET",
-        72.0 + base_w + 0.99
+        72.0 + base_w + 1.0
     )
     .into_bytes();
 

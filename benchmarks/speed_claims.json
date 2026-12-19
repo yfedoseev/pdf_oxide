@@ -1,0 +1,31 @@
+{
+  "about": "The speed ratios against PyMuPDF that README.md states, each with the method and the corpus it was measured on. scripts/check_speed_claim.py re-measures them and fails a release when one is not met; a README sentence quoting a ratio must match an entry here.",
+  "corpus": {
+    "name": "veraPDF-corpus",
+    "url": "https://github.com/veraPDF/veraPDF-corpus",
+    "commit": "49de56cd987929932c9e4fbbbe67d052bf44ef83"
+  },
+  "competitor": {
+    "package": "pymupdf",
+    "version": "1.27.1"
+  },
+  "tolerance": 0.15,
+  "claims": [
+    {
+      "id": "warm-parity",
+      "mode": "warm",
+      "statistic": "median",
+      "min_ratio": 1.0,
+      "readme": "parity: per-document median 1.0×",
+      "method": "One process, both libraries imported and warmed first; per document, alternating which library goes first, best of 3 whole-document text extractions each; ratio = PyMuPDF time / PDFOxide time; median over documents where both return text."
+    },
+    {
+      "id": "cold-5x",
+      "mode": "cold",
+      "statistic": "median",
+      "min_ratio": 5.0,
+      "readme": "5× faster than PyMuPDF there",
+      "method": "One document per run: a fresh interpreter per library per document, the library imported and the clock started before open, stopped after the whole-document text; ratio = PyMuPDF time / PDFOxide time; median over documents where both return text."
+    }
+  ]
+}

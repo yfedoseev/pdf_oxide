@@ -260,3 +260,77 @@ func TestPurego_OpenFromBytes(t *testing.T) {
 		t.Errorf("PageCount = %d, want >= 1", n)
 	}
 }
+
+func TestPurego_DocumentInfo(t *testing.T) {
+	requireLib(t)
+	doc, err := Open(makePDF(t))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	info, err := doc.DocumentInfo()
+	if err != nil {
+		t.Fatalf("DocumentInfo: %v", err)
+	}
+	if info == nil {
+		t.Fatal("DocumentInfo returned nil")
+	}
+	_ = doc.Close()
+	if _, err := doc.DocumentInfo(); !errors.Is(err, ErrDocumentClosed) {
+		t.Errorf("DocumentInfo after Close: got %v, want ErrDocumentClosed", err)
+	}
+}
+
+func pureViewerFixture(t *testing.T) string {
+	t.Helper()
+	return filepath.Join("..", "tests", "fixtures", "viewer_settings_open_action.pdf")
+}
+
+func TestPurego_ViewerSettingsAndOpenAction(t *testing.T) {
+	requireLib(t)
+	doc, err := Open(pureViewerFixture(t))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	settings, err := doc.ViewerSettings()
+	if err != nil {
+		t.Fatalf("ViewerSettings: %v", err)
+	}
+	if settings["page_mode"] != "UseOutlines" || settings["page_layout"] != "TwoColumnLeft" {
+		t.Errorf("ViewerSettings = %v", settings)
+	}
+	prefs, _ := settings["preferences"].(map[string]any)
+	if prefs["hide_toolbar"] != true || prefs["right_to_left"] != true {
+		t.Errorf("preferences = %v", prefs)
+	}
+	action, err := doc.OpenAction()
+	if err != nil {
+		t.Fatalf("OpenAction: %v", err)
+	}
+	dest, _ := action["destination"].(map[string]any)
+	if action["kind"] != "destination" || dest["type"] != "explicit" || dest["fit"] != "Fit" || dest["page"] != float64(0) {
+		t.Errorf("OpenAction = %v", action)
+	}
+	_ = doc.Close()
+	if _, err := doc.ViewerSettings(); !errors.Is(err, ErrDocumentClosed) {
+		t.Errorf("ViewerSettings after Close: got %v, want ErrDocumentClosed", err)
+	}
+	if _, err := doc.OpenAction(); !errors.Is(err, ErrDocumentClosed) {
+		t.Errorf("OpenAction after Close: got %v, want ErrDocumentClosed", err)
+	}
+}
+
+func TestPurego_OpenActionIsNilWithoutOne(t *testing.T) {
+	requireLib(t)
+	doc, err := Open(filepath.Join("..", "tests", "fixtures", "simple.pdf"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer doc.Close()
+	action, err := doc.OpenAction()
+	if err != nil {
+		t.Fatalf("OpenAction: %v", err)
+	}
+	if action != nil {
+		t.Errorf("OpenAction = %v, want nil", action)
+	}
+}

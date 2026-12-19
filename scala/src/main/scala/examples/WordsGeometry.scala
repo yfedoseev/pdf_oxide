@@ -19,5 +19,5 @@ import scala.util.Using
         first.text == "Hello",
         s"words_geometry: expected first word 'Hello', got '${first.text}'"
       )
-      assert(first.bbox.width >= 0.0, "words_geometry: expected first word to have a bbox")
+      assert(first.bbox.width > 0.0, "words_geometry: expected first word to have a bbox")
       println("WORDS OK")

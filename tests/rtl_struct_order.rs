@@ -119,11 +119,15 @@ fn rtl_inter_word_comma_attaches_to_preceding_word() {
 <2C> <002C>
 "
         .to_string(),
-        // Visual order: leftmost first. Each Td hop forces a separate span.
-        content_ops: "BT /F1 12 Tf\n\
-            100 700 Td (CD) Tj\n\
-            30 0 Td ( ,) Tj\n\
-            18 0 Td (AB) Tj\nET"
+        // Visual order: leftmost first. Each run is its own text object, so
+        // each is its own span, and each starts where the previous run's
+        // Helvetica advance at 12 pt ends (C, D 722/1000 em; space and comma
+        // 278/1000), so the runs abut as the page draws them. The runs used
+        // to sit 30 and 18 pt apart — gaps of a word or two — and the
+        // fixture passed only because the tagged path never measured them.
+        content_ops: "BT /F1 12 Tf 100 700 Td (CD) Tj ET\n\
+            BT /F1 12 Tf 117.33 700 Td ( ,) Tj ET\n\
+            BT /F1 12 Tf 124 700 Td (AB) Tj ET"
             .to_string(),
     };
     let doc = PdfDocument::from_bytes(pdf.build()).unwrap();
@@ -157,15 +161,19 @@ fn rtl_jittery_baseline_line_not_scattered() {
 <44> <0645>
 "
         .to_string(),
-        // Visual order left-to-right: م (x100,y700), ق (x120,y703 jitter),
-        // ل (x140,y700), ا (x160,y702 jitter). A fixed 3pt band rounds y703/702
-        // into a higher row than y700 and emits ق/ا first → "اقلم"; the
-        // font-relative tolerance (0.5*12 = 6pt) keeps all four on one line.
+        // Visual order left-to-right: م (x100,y700), ق (x108.7,y703 jitter),
+        // ل (x117.3,y700), ا (x125.3,y702 jitter), each hop the previous
+        // glyph's Helvetica advance so the four glyphs abut as one word. A
+        // fixed 3pt band rounds y703/702 into a higher row than y700 and
+        // emits ق/ا first → "اقلم"; the font-relative tolerance (0.5*12 =
+        // 6pt) keeps all four on one line. The hops used to be 20 pt — a
+        // word gap between every letter — and the word held together only
+        // because the tagged path never measured them.
         content_ops: "BT /F1 12 Tf\n\
             100 700 Td (D) Tj\n\
-            20 3 Td (C) Tj\n\
-            20 -3 Td (B) Tj\n\
-            20 2 Td (A) Tj\nET"
+            8.67 3 Td (C) Tj\n\
+            8.67 -3 Td (B) Tj\n\
+            8.0 2 Td (A) Tj\nET"
             .to_string(),
     };
     let doc = PdfDocument::from_bytes(pdf.build()).unwrap();
@@ -183,14 +191,38 @@ fn rtl_jittery_baseline_line_not_scattered() {
     );
 }
 
-/// ISO 32000-1 §14.8.2.3.3: a show string "shall not contain interior SPACEs".
-/// A producer that draws a single cursive Arabic word with a stray space inside
-/// it (here `ق ل` between the letters of a four-letter run) must not surface
-/// that space — it splits letters the script joins and is never a word break.
-/// A space at a string boundary (a separate Tj → separate span) is a real word
-/// break and must survive.
+/// An interior Arabic space that the page actually shows is a word break.
+///
+/// This test previously asserted the opposite, on the strength of
+/// ISO 32000-1:2008 §14.8.2.3.3 — *"the show strings may have a SPACE at the
+/// beginning or end … but shall not contain interior SPACEs"*. That sentence
+/// is at `docs/spec/pdf.md:37326`, **inside the `/ReversedChars` discussion**,
+/// and governs show strings within a reversed-chars marked-content sequence
+/// rather than Arabic show strings at large. It also says what a *conforming*
+/// producer does, so it cannot certify what a non-conforming one meant — and a
+/// document that puts a word space inside a show string is by that token not
+/// conforming. The inherited round recorded this citation as OVERSTATED, and
+/// reading the paragraph confirms it.
+///
+/// What settles it instead is geometry, which does not depend on the producer
+/// conforming to anything: this fixture's font is Helvetica with no `/Widths`,
+/// so its space carries the standard 278/1000 em advance and the reader sees a
+/// gap. A producer's join-breaking artefact draws nothing and moves nothing.
+/// The rule now strips only the second kind.
+///
+/// A space at a string boundary — a separate `Tj`, so a separate span — is a
+/// word break on any reading and still survives.
+///
+/// The letters are asserted in **logical** order. The fixture draws the run
+/// left to right — `A` at the smallest x, `D` at the largest — which the
+/// extractor's geometric detector reads as visual order and reverses, so the
+/// run reads م ق ␠ ل ا. Until an earlier report this test asserted the code order
+/// ا ل ␠ ق م, which the output carried only because the tagged path's
+/// code-point pass reversed the run a second time; that pass now leaves a
+/// run the geometry has settled alone, and the space is asserted where the
+/// logical text has it.
 #[test]
-fn rtl_interior_arabic_space_is_stripped_real_break_kept() {
+fn rtl_an_advancing_interior_arabic_space_is_a_word_break() {
     let pdf = TaggedRtlPdf {
         tounicode_bfchars: "\
 <41> <0627>
@@ -201,9 +233,8 @@ fn rtl_interior_arabic_space_is_stripped_real_break_kept() {
 "
         .to_string(),
         // One Tj draws the cursive run with an interior space ("AB CD" →
-        // ا ل <space> ق م); a second, separate Tj after a real gap draws
-        // another word. Visual order (leftmost first): the second word, then
-        // the interior-space run to its right.
+        // ا ل <space> ق م, left to right); a second, separate Tj after a real
+        // gap draws another word to its left.
         content_ops: "BT /F1 12 Tf\n\
             100 700 Td (AB) Tj\n\
             40 0 Td (AB CD) Tj\nET"
@@ -212,14 +243,35 @@ fn rtl_interior_arabic_space_is_stripped_real_break_kept() {
     let doc = PdfDocument::from_bytes(pdf.build()).unwrap();
     let text = doc.extract_text(0).unwrap();
 
-    // The interior space inside the cursive run is gone: ا ل ق م contiguous.
+    // The space the page draws survives, between the two words of the run
+    // in logical order: م ق <space> ل ا.
     assert!(
-        text.contains("\u{0627}\u{0644}\u{0642}\u{0645}"),
-        "interior cursive-join space not stripped: {text:?}"
+        text.contains("\u{0645}\u{0642} \u{0644}\u{0627}"),
+        "an advancing interior space was stripped: {text:?}"
     );
-    // The four letters of the run carry no internal space.
+    // And the letters are not run together.
     assert!(
-        !text.contains("\u{0627}\u{0644} \u{0642}\u{0645}"),
-        "interior Arabic space leaked into output: {text:?}"
+        !text.contains("\u{0645}\u{0642}\u{0644}\u{0627}"),
+        "the two words were fused: {text:?}"
+    );
+    // The separately-drawn word is still there. Two letters are too few for
+    // the geometric detector, so its order is the code-point pass's to
+    // decide; either reading is the same word.
+    let second_word =
+        text.matches("\u{0627}\u{0644}").count() + text.matches("\u{0644}\u{0627}").count();
+    assert!(second_word >= 2, "the second Tj's word went missing: {text:?}");
+    // And it is a word of its own: the 27 pt between the two show strings
+    // is a word break whichever way the line is read. The tagged
+    // path emits a pure-RTL line right to left, and measured the gap from
+    // the previous span's right edge to the next one's left — negative
+    // once the next span is to the LEFT — so no space was ever inserted
+    // and the words fused: `مق لاال`.
+    let after_run = text
+        .split("\u{0645}\u{0642} \u{0644}\u{0627}")
+        .nth(1)
+        .expect("the run is in the text");
+    assert!(
+        after_run.starts_with(char::is_whitespace),
+        "the separately drawn word was fused to the run: {text:?}"
     );
 }

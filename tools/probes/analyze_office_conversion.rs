@@ -8,7 +8,7 @@
 ///   cargo run --example analyze_office_conversion --features rendering 2>&1 | tee /tmp/office_regression.txt
 ///
 /// Override corpus paths:
-///   PDF_OXIDE_TESTS_DIR=...  OFFICE_OXIDE_TESTS_DIR=...  cargo run ...
+///   PDF_OXIDE_CORPUS=...  OFFICE_OXIDE_TESTS_DIR=...  cargo run ...
 
 use office_oxide::{Document, DocumentFormat};
 use pdf_oxide::{
@@ -31,19 +31,33 @@ const ERROR_RATE_WARN: f64 = 0.10;
 // ── paths ─────────────────────────────────────────────────────────────────────
 
 fn pdf_tests() -> PathBuf {
-    std::env::var("PDF_OXIDE_TESTS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| dirs_home().join("projects/pdf_oxide_tests"))
+    // The first root `PDF_OXIDE_CORPUS` names; the former name is read only
+    // when it is unset, with a warning.
+    let old = std::env::var_os("PDF_OXIDE_TESTS_DIR").filter(|v| !v.is_empty());
+    let roots = match (std::env::var_os("PDF_OXIDE_CORPUS").filter(|v| !v.is_empty()), old) {
+        (Some(new), Some(old)) if old != new => {
+            eprintln!(
+                "warning: PDF_OXIDE_TESTS_DIR differs from PDF_OXIDE_CORPUS; PDF_OXIDE_CORPUS wins"
+            );
+            Some(new)
+        },
+        (Some(new), _) => Some(new),
+        (None, Some(old)) => {
+            eprintln!("warning: PDF_OXIDE_TESTS_DIR is deprecated; set PDF_OXIDE_CORPUS instead");
+            Some(old)
+        },
+        (None, None) => None,
+    };
+    let roots = roots.expect("PDF_OXIDE_CORPUS must name the PDF corpus to analyse");
+    std::env::split_paths(&roots)
+        .next()
+        .expect("PDF_OXIDE_CORPUS names at least one root")
 }
 
 fn office_tests() -> PathBuf {
     std::env::var("OFFICE_OXIDE_TESTS_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| dirs_home().join("projects/office_oxide_tests"))
-}
-
-fn dirs_home() -> PathBuf {
-    std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("/root"))
+        .expect("OFFICE_OXIDE_TESTS_DIR must name the Office corpus to analyse")
 }
 
 // ── text helpers ──────────────────────────────────────────────────────────────
@@ -740,11 +754,11 @@ fn main() {
     println!("║  pdf_oxide v0.3.42 — Office Conversion Regression Analysis          ║");
     println!("╚══════════════════════════════════════════════════════════════════════╝");
     println!("  office_oxide_tests : {}", office_base.display());
-    println!("  pdf_oxide_tests    : {}", pdf_base.display());
+    println!("  PDF corpus         : {}", pdf_base.display());
     println!("  max per category   : {MAX_PER_CATEGORY}");
 
     if !office_base.exists() { println!("  ⚠  office_oxide_tests not found"); }
-    if !pdf_base.exists()    { println!("  ⚠  pdf_oxide_tests not found"); }
+    if !pdf_base.exists()    { println!("  ⚠  PDF corpus not found"); }
 
     let conv = OfficeConverter::new();
     let mut all_stats: Vec<(&str, Stats)> = Vec::new();

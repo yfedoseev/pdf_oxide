@@ -8,6 +8,18 @@ set -e
 
 echo "Running pre-commit checks..."
 
+# 0. Native libraries for the Go module are not committed: since v0.3.31 they are
+# downloaded from the GitHub release by go/cmd/install, so a .a/.so/.dylib/.dll
+# under go/lib/ is a stale local build.
+staged_go_libs=$(git diff --cached --name-only --diff-filter=ACMR \
+    | grep -E '^go/lib/.*\.(so|dylib|dll|a)$' || true)
+if [ -n "$staged_go_libs" ]; then
+    echo "❌ Blocking commit of Go native libraries (distributed as release assets):"
+    echo "$staged_go_libs" | sed 's/^/  /'
+    echo "   Unstage them: git restore --staged go/lib/"
+    exit 1
+fi
+
 # 1. Format check (Rust)
 echo "🔍 Checking Rust code formatting..."
 if ! cargo fmt --check; then

@@ -10,6 +10,7 @@ on:
       - 'src/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'scripts/stage_jvm_natives.py'
       - '.github/workflows/scala.yml'
   pull_request:
     branches: [ main, develop ]
@@ -20,6 +21,7 @@ on:
       - 'src/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'scripts/stage_jvm_natives.py'
       - '.github/workflows/scala.yml'
 
 concurrency:
@@ -35,6 +37,9 @@ env:
 jobs:
   test:
     name: Scala on ${{ matrix.os }}
+    # The release JNI build with every feature runs past 30 minutes on
+    # macOS runners, as the other bindings' release builds do.
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -44,18 +49,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Cache Cargo build
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: ${{ runner.os }}-cargo-build-release-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-build-release-scala-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-build-release-
+            ${{ runner.os }}-cargo-build-release-scala-
 
       # The Scala facade has no native code: it depends on the Java binding,
       # which owns the single JNI bridge (pdf_oxide_jni crate).
@@ -66,22 +79,33 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "macOS" ]; then
-            echo "PDF_OXIDE_JNI_LIB=${{ github.workspace }}/target/release/libpdf_oxide_jni.dylib" >> "$GITHUB_ENV"
+            echo "PDF_OXIDE_JNI_LIB=$GITHUB_WORKSPACE/target/release/libpdf_oxide_jni.dylib" >> "$GITHUB_ENV"
           else
-            echo "PDF_OXIDE_JNI_LIB=${{ github.workspace }}/target/release/libpdf_oxide_jni.so" >> "$GITHUB_ENV"
+            echo "PDF_OXIDE_JNI_LIB=$GITHUB_WORKSPACE/target/release/libpdf_oxide_jni.so" >> "$GITHUB_ENV"
           fi
 
       - name: Set up JDK 17
-        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up sbt
-        uses: sbt/setup-sbt@c7d2d6258b4bd0d3ec5129e6b3453199d3c79729 # v1.5.8
+        uses: sbt/setup-sbt@7e114eae4f32ec3f93c851c2793376a77f384409 # v1.5.15
 
       # Install the Java binding to the local Maven repo so the facade resolves
       # `fyi.oxide:pdf-oxide` (skip the dev profile's Rust rebuild + tests).
+      # The download path. The jar installed below carries the digest of the
+      # library built above, and no library. A later step runs an example
+      # with the path override pointing nowhere, so NativeLoader has to fetch
+      # the library from this file:// copy of a release and verify it.
+      - name: Stage a file:// release for the download path
+        shell: bash
+        run: |
+          python3 scripts/stage_jvm_natives.py --host "${PDF_OXIDE_JNI_LIB}" \
+            --digests java/src/main/resources/fyi/oxide/pdf/native/natives.sha256 \
+            --release-dir "$RUNNER_TEMP/jni-release"
+
       - name: Build & install Java binding to local Maven repo
         working-directory: java
         run: mvn -q -B -P'!dev' -DskipTests install
@@ -133,3 +157,19 @@ jobs:
           OUT="$(sbt -Dfyi.oxide.pdf.lib.path="${PDF_OXIDE_JNI_LIB}" --error 'runMain examples.tablesExtraction')"
           echo "$OUT"
           echo "$OUT" | grep -q "TABLES OK" || { echo "::error::tables_extraction example failed"; exit 1; }
+
+      - name: Run an example through the release download path
+        working-directory: scala
+        shell: bash
+        env:
+          PDF_OXIDE_JNI_LIB: /nonexistent/download-path
+          JAVA_TOOL_OPTIONS: >-
+            -Dfyi.oxide.pdf.download.url=file://${{ runner.temp }}/jni-release
+            -Dfyi.oxide.pdf.cache.dir=${{ runner.temp }}/jni-cache
+        run: |
+          set -uo pipefail
+          OUT="$(sbt -Dfyi.oxide.pdf.lib.path="${PDF_OXIDE_JNI_LIB}" --error 'runMain examples.basicExtraction')"
+          echo "$OUT"
+          echo "$OUT" | grep -q "Hello pdf_oxide" || { echo "::error::the example failed on the download path"; exit 1; }
+          find "$RUNNER_TEMP/jni-cache" -name 'libpdf_oxide_jni.*' | grep -q . \
+            || { echo "::error::the library was not downloaded into the cache"; exit 1; }

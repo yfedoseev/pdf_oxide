@@ -17,6 +17,7 @@
 // builder lands ahead of its consumer.
 #![allow(dead_code)]
 
+use pdf_oxide::color::cmyk_to_rgb;
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::rendering::{render_page, ImageFormat, RenderOptions};
 
@@ -2277,19 +2278,34 @@ fn qa_round3_unknown_intent_name_falls_back_to_relative_colorimetric() {
 /// adding either prerequisite has a ready-made integration test to
 /// turn on.
 #[test]
-#[ignore = "HONEST_GAP_INTENT_SENSITIVE_FIXTURE: needs (a) intent-sensitive \
-            CMYK profile + (b) qcms version that honours intent for CMYK"]
+#[cfg_attr(
+    not(feature = "icc-lcms2"),
+    ignore = "the default CMM (qcms 0.3) applies one table for every CMYK intent; \
+              build with icc-lcms2 for intent-aware CMYK conversion"
+)]
 fn output_intent_perceptual_vs_absolute_colorimetric_produces_different_rgb() {
-    panic!(
-        "HONEST_GAP_INTENT_SENSITIVE_FIXTURE: qcms 0.3.0 ignores intent for \
-         CMYK conversions (transform.rs:1288 `_intent: Intent`). To enable \
-         this probe a future engineer needs: (1) a CMYK ICC profile with \
-         genuine intent-dependent behaviour (synthetic constant-CLUT \
-         fixtures are intent-invariant by construction); (2) a qcms upgrade \
-         that honours intent for CMYK. The wiring chain is already in \
-         place — gs.rendering_intent → ctx.rendering_intent → \
-         Transform::new_srgb_target — so flipping qcms versions WILL surface \
-         the intent dispatch without further code changes."
+    use pdf_oxide::color::{IccProfile, RenderingIntent, Transform};
+    use std::sync::Arc;
+    // A profile whose darkest ink is L* 60 and whose paper is not pure white:
+    // a perceptual rendering maps the ink's range onto the display's (black
+    // to black, white to white), an absolute colorimetric one keeps both
+    // as measured, and a relative colorimetric one maps the paper to white.
+    let icc = build_minimal_cmyk_to_rgb_lut8_profile_with_shadow_ramp(60..=240);
+    let prof = Arc::new(IccProfile::parse(icc, 4).expect("ramp profile parses"));
+    let at = |intent| {
+        let t = Transform::new_srgb_target(Arc::clone(&prof), intent);
+        (t.convert_cmyk_pixel(0, 0, 0, 255), t.convert_cmyk_pixel(0, 0, 0, 0))
+    };
+    let (perc_black, _) = at(RenderingIntent::Perceptual);
+    let (abs_black, abs_white) = at(RenderingIntent::AbsoluteColorimetric);
+    let (_, rel_white) = at(RenderingIntent::RelativeColorimetric);
+    assert!(
+        perc_black[0] < abs_black[0],
+        "perceptual {perc_black:?} against absolute {abs_black:?}"
+    );
+    assert!(
+        rel_white[0] > abs_white[0],
+        "relative white {rel_white:?} against absolute {abs_white:?}"
     );
 }
 
@@ -3327,7 +3343,10 @@ const HONEST_GAP_QCMS_030_NO_BPC: &str =
 /// at the per-intent assertion — at which point the implementer
 /// re-derives the expected references and removes the ignore.
 #[test]
-#[ignore = "HONEST_GAP_QCMS_030_NO_BPC"]
+#[ignore = "HONEST_GAP_QCMS_030_NO_BPC: qcms 0.3 has no black-point compensation; \
+            lcms2 (icc-lcms2) is built with BPC on but detects no black point to \
+            compensate in this synthetic single-table profile, so a BPC assertion \
+            needs a press profile"]
 fn qa_round4_bpc_paper_white_preservation_under_relative_colorimetric() {
     use pdf_oxide::color::{IccProfile, RenderingIntent, Transform};
     use std::sync::Arc;
@@ -4121,7 +4140,7 @@ fn cmyk_overprint_with_coverage_hoists_icc_transform_cache_lookup() {
 // but the profile bytes don't parse, the fallback silently degrades
 // press output — the K plane goes empty. This probe pins a one-shot
 // `log::warn!` on that surface so the silent degradation is
-// observable until upstream yfedoseev/pdf_oxide#712 (swallowed
+// observable until an earlier report (swallowed
 // profile-parse diagnostic) lands.
 // ===========================================================================
 
@@ -4209,7 +4228,7 @@ fn build_pdf_rgb_with_unparseable_output_intent() -> Vec<u8> {
 }
 
 #[test]
-fn h3b_rgb_paint_under_unparseable_output_intent_logs_k_zero_warning() {
+fn h3b_rgb_paint_under_unparseable_output_intent_logs_the_fallback_warning() {
     use pdf_oxide::rendering::render_separations;
 
     let logger = install_warn_capture_logger();
@@ -4242,12 +4261,175 @@ fn h3b_rgb_paint_under_unparseable_output_intent_logs_k_zero_warning() {
     };
     let saw_warning = records
         .iter()
-        .any(|m| m.contains("K=0") && m.contains("/OutputIntents") && m.contains("712"));
+        .any(|m| m.contains("nominal §10.3.4 separation") && m.contains("/OutputIntents"));
     assert!(
         saw_warning,
         "H3b: an RGB paint under a malformed /OutputIntents declaration \
-         must emit a `log::warn!` naming the K=0 fallback and upstream \
-         issue #712. Captured records since start: {:?}",
+         must emit a `log::warn!` naming the nominal §10.3.4 fallback. \
+         Captured records since start: {:?}",
         records
     );
+}
+
+// ===========================================================================
+// Independent expectations for the process-ink model
+// ===========================================================================
+
+/// The `process_ink_rgb` helper above computes its expectation by calling
+/// `cmyk_to_rgb` — **the function under test** — so none of the nine
+/// assertions that use it can detect a change to that function. They pin the
+/// renderer against the colour library, which is worth having, but they are
+/// not pins on the colour itself.
+///
+/// These are. The model is tetralinear interpolation between 16 measured
+/// process-ink corners, so at a corner the result *is* that corner with no
+/// interpolation: the values below are the model's definition rather than a
+/// re-derivation of its code. A change to the corner table or to the
+/// interpolation fails here, which is what the release plan asks for when it
+/// says one of these tests "previously re-derived the clause independently, on
+/// purpose. Restore an independent expectation."
+#[test]
+fn test_process_ink_corners_are_pinned_independently() {
+    let approx = |got: (f32, f32, f32), want: (f32, f32, f32), what: &str| {
+        for (g, w, ch) in [
+            (got.0, want.0, 'r'),
+            (got.1, want.1, 'g'),
+            (got.2, want.2, 'b'),
+        ] {
+            assert!(
+                (g - w).abs() < 1e-4,
+                "{what}: {ch} channel is {g}, expected {w} (got {got:?}, want {want:?})"
+            );
+        }
+    };
+
+    // (c, m, y, k) -> the measured corner, straight from the ink model.
+    approx(cmyk_to_rgb(0.0, 0.0, 0.0, 0.0), (1.0, 1.0, 1.0), "0000 paper");
+    approx(cmyk_to_rgb(0.0, 0.0, 0.0, 1.0), (0.1373, 0.1216, 0.1255), "000K");
+    approx(cmyk_to_rgb(0.0, 0.0, 1.0, 0.0), (1.0, 0.9490, 0.0), "00Y0 yellow");
+    approx(cmyk_to_rgb(0.0, 1.0, 0.0, 0.0), (0.9255, 0.0, 0.5490), "0M00 magenta");
+    approx(cmyk_to_rgb(1.0, 0.0, 0.0, 0.0), (0.0, 0.6784, 0.9373), "C000 cyan");
+    approx(cmyk_to_rgb(0.0, 1.0, 1.0, 0.0), (0.9294, 0.1098, 0.1412), "0MY0 red");
+    approx(cmyk_to_rgb(1.0, 0.0, 1.0, 0.0), (0.0, 0.6510, 0.3137), "C0Y0 green");
+    approx(cmyk_to_rgb(1.0, 1.0, 0.0, 0.0), (0.1804, 0.1922, 0.5725), "CM00 blue");
+    approx(
+        cmyk_to_rgb(1.0, 1.0, 1.0, 0.0),
+        (0.2118, 0.2118, 0.2235),
+        "CMY0 composite black",
+    );
+    approx(cmyk_to_rgb(1.0, 1.0, 1.0, 1.0), (0.0, 0.0, 0.0), "CMYK registration");
+}
+
+/// **CMYK black is not RGB black**, and that is deliberate: the 000K corner is
+/// a measured dark grey, which is what a process-ink model gives and what
+/// poppler, pdfium and pdf.js all produce in their own way.
+///
+/// It is pinned here so the distinction cannot be "fixed" away by someone who
+/// reads `0 0 0 1 k` rendering as (35, 31, 32) as a bug. The converters'
+/// `is_document_black` exists precisely because of this value.
+#[test]
+fn k_only_black_is_the_measured_corner_not_zero() {
+    let (r, g, b) = cmyk_to_rgb(0.0, 0.0, 0.0, 1.0);
+    assert!(
+        r > 0.0 && g > 0.0 && b > 0.0,
+        "K-only black is a measured ink corner, not RGB zero: {:?}",
+        (r, g, b)
+    );
+    assert_eq!(
+        ((r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8),
+        (35, 31, 32),
+        "the 000K corner in 8-bit terms"
+    );
+}
+
+/// Interpolation midpoints, computed by hand from the corner table rather than
+/// by calling the function. Halfway along the K axis is the mean of the 0000
+/// and 000K corners, because tetralinear weights are products of per-axis
+/// linear weights and only one axis moves.
+#[test]
+fn test_single_axis_midpoint_is_the_mean_of_its_two_corners() {
+    let paper = (1.0f32, 1.0f32, 1.0f32);
+    let k_corner = (0.1373f32, 0.1216f32, 0.1255f32);
+    let want = (
+        (paper.0 + k_corner.0) / 2.0,
+        (paper.1 + k_corner.1) / 2.0,
+        (paper.2 + k_corner.2) / 2.0,
+    );
+    let got = cmyk_to_rgb(0.0, 0.0, 0.0, 0.5);
+    for (g, w, ch) in [
+        (got.0, want.0, 'r'),
+        (got.1, want.1, 'g'),
+        (got.2, want.2, 'b'),
+    ] {
+        assert!((g - w).abs() < 1e-4, "half K: {ch} is {g}, expected the corner mean {w}");
+    }
+}
+
+/// A page that sets a blend mode over bare page, under a CMYK output intent.
+/// The page group is isolated (§11.4.7), so the paint blends with nothing and
+/// shows as the colour it was painted in; `bm` `Normal` is the control.
+fn build_pdf_blend_over_bare_page_with_output_intent(
+    bm: &str,
+    content_ops: &str,
+    icc: &[u8],
+) -> Vec<u8> {
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /OutputIntents [<< /Type /OutputIntent /S /GTS_PDFX \
+          /OutputCondition (Synthetic CMYK) /DestOutputProfile 5 0 R >>] >>"
+            .to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+             /Resources << /ExtGState << /B << /BM /{bm} >> >> >> >>"
+        )
+        .into_bytes(),
+        format!("<< /Length {} >>\nstream\n{content_ops}\nendstream", content_ops.len())
+            .into_bytes(),
+        [
+            format!("<< /N 4 /Length {} >>\nstream\n", icc.len()).as_bytes(),
+            icc,
+            b"\nendstream",
+        ]
+        .concat(),
+    ];
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    let n = objects.len() + 1;
+    pdf.extend_from_slice(format!("xref\n0 {n}\n0000000000 65535 f \n").as_bytes());
+    for off in &offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
+
+#[test]
+fn test_a_blend_mode_over_bare_page_blends_with_nothing_under_an_output_intent() {
+    let icc = build_minimal_cmyk_to_rgb_lut8_profile(135);
+    // A DeviceCMYK fill and a DeviceRGB fill: the first goes through the
+    // output intent's profile, the second does not.
+    for fill in ["0 1 1 0 k 0 0 100 100 re f", "1 0 0 rg 0 0 100 100 re f"] {
+        let paint = |bm: &str| {
+            let pdf = build_pdf_blend_over_bare_page_with_output_intent(
+                bm,
+                &format!("/B gs {fill}"),
+                &icc,
+            );
+            let doc = PdfDocument::from_bytes(pdf).expect("parse");
+            pixel_at(&render_rgba(&doc), 50, 50)
+        };
+        let normal = paint("Normal");
+        assert_eq!(normal.3, 255);
+        assert_eq!(paint("Difference"), normal, "{fill}: not blended with the paper");
+        assert_eq!(paint("Screen"), normal, "{fill}: not screened with the paper");
+    }
 }

@@ -1,4 +1,4 @@
-//! Streaming table surface for `FluentPageBuilder` — see issue #393.
+//! Streaming table surface for `FluentPageBuilder`.
 //!
 //! Unlike `table_renderer::Table` (buffered: takes the whole row matrix,
 //! computes a single layout, emits all content in one go), `StreamingTable`
@@ -6,7 +6,7 @@
 //! is **O(columns + current page)** — the row itself is consumed and
 //! dropped per call.
 //!
-//! Column-width modes (v0.3.40 / #400):
+//! Column-width modes (v0.3.40 / an earlier report):
 //! - `TableMode::Fixed` (default) — widths are declared explicitly up front.
 //! - `TableMode::Sample { rows, min_col_width_pt, max_col_width_pt }` — buffer
 //!   the first `rows` rows, measure their content widths, freeze column widths
@@ -53,7 +53,7 @@ use crate::elements::{
 };
 use crate::error::{Error, Result};
 use crate::geometry::Rect;
-use crate::layout::Color;
+use crate::model::Color;
 
 /// Alignment mapping helper: the table vocabulary (`CellAlign`) doesn't
 /// share a type with `TextAlign` but maps trivially.
@@ -455,7 +455,8 @@ impl<'a> StreamingTable<'a> {
                     self.draw_header();
                     self.header_drawn = true;
                 }
-                return self.draw_rowspan_group(group);
+                self.draw_rowspan_group(group);
+                return Ok(());
             }
             return Ok(());
         }
@@ -481,7 +482,7 @@ impl<'a> StreamingTable<'a> {
         if should_flush {
             // The triggering row was already pushed into the buffer and flushed
             // inside freeze_and_flush — do not draw it again.
-            self.freeze_and_flush()?;
+            self.freeze_and_flush();
             return Ok(());
         }
 
@@ -491,7 +492,7 @@ impl<'a> StreamingTable<'a> {
             self.header_drawn = true;
         }
 
-        self.draw_row(&texts, false)?;
+        self.draw_row(&texts, false);
         Ok(())
     }
 
@@ -513,12 +514,12 @@ impl<'a> StreamingTable<'a> {
                     self.draw_header();
                     self.header_drawn = true;
                 }
-                self.draw_rowspan_group(group).ok();
+                self.draw_rowspan_group(group);
             }
         }
         // Flush any remaining sample buffer (fewer rows than target).
         if matches!(self.sample_state, SampleState::Collecting { .. }) {
-            self.freeze_and_flush().ok();
+            self.freeze_and_flush();
         }
         self.page
     }
@@ -527,7 +528,7 @@ impl<'a> StreamingTable<'a> {
 
     /// Freeze column widths from the sample buffer, then emit all buffered
     /// rows. Transitions `sample_state` from `Collecting` to `Frozen`.
-    fn freeze_and_flush(&mut self) -> Result<()> {
+    fn freeze_and_flush(&mut self) {
         // Extract buffer + constraints — replace state with Frozen now so
         // that draw_row calls inside the flush see the updated widths.
         let (buffered, min_w, max_w) =
@@ -538,7 +539,7 @@ impl<'a> StreamingTable<'a> {
                     max_w,
                     ..
                 } => (buffered, min_w, max_w),
-                _ => return Ok(()),
+                _ => return,
             };
 
         let h_pad = self.config.horizontal_padding;
@@ -573,9 +574,8 @@ impl<'a> StreamingTable<'a> {
 
         // Flush buffered rows in order.
         for row in buffered {
-            self.draw_row(&row, false)?;
+            self.draw_row(&row, false);
         }
-        Ok(())
     }
 
     fn draw_header(&mut self) {
@@ -585,10 +585,10 @@ impl<'a> StreamingTable<'a> {
             .iter()
             .map(|c| c.header.clone())
             .collect();
-        self.draw_row(&headers, true).ok();
+        self.draw_row(&headers, true);
     }
 
-    fn draw_row(&mut self, cells: &[String], is_header: bool) -> Result<()> {
+    fn draw_row(&mut self, cells: &[String], is_header: bool) {
         let font_size = self.page.text_config_font_size();
         let line_height = font_size * self.page.text_config_line_height();
         let h_pad = self.config.horizontal_padding;
@@ -610,7 +610,7 @@ impl<'a> StreamingTable<'a> {
     }
 
     /// Emit lines `[line_start, max_lines)` of `wrapped`, splitting across
-    /// pages as needed (cross-page cell splitting, issue #400 item 3).
+    /// pages as needed (cross-page cell splitting, an earlier report item 3).
     fn draw_row_from(
         &mut self,
         wrapped: &[Vec<(String, f32)>],
@@ -620,7 +620,7 @@ impl<'a> StreamingTable<'a> {
         top_pad: f32,
         bot_pad: f32,
         line_height: f32,
-    ) -> Result<()> {
+    ) {
         loop {
             let remaining_lines = max_lines - line_start;
             // For the very first segment use top_pad; subsequent continuation
@@ -650,7 +650,7 @@ impl<'a> StreamingTable<'a> {
 
             if lines_fit == 0 {
                 // Not even one line fits; page-break first then retry.
-                self.do_page_break_for_row(is_header)?;
+                self.do_page_break_for_row(is_header);
                 continue;
             }
 
@@ -664,18 +664,18 @@ impl<'a> StreamingTable<'a> {
                 avail,
                 top_pad,
                 line_height,
-            )?;
+            );
             line_start += lines_fit;
 
             // Page break and continue with the remaining lines.
-            self.do_page_break_for_row(is_header)?;
+            self.do_page_break_for_row(is_header);
         }
     }
 
     /// Break to a new page, rebind column geometry, and optionally redraw the
     /// header (when `repeat_header` is true and we're not drawing the header
     /// itself).
-    fn do_page_break_for_row(&mut self, is_header: bool) -> Result<()> {
+    fn do_page_break_for_row(&mut self, is_header: bool) {
         self.page.new_page_same_size_inplace();
         self.origin_x = self.page.cursor_x();
         let mut cursor = self.origin_x;
@@ -689,7 +689,6 @@ impl<'a> StreamingTable<'a> {
         if self.config.repeat_header && !is_header {
             self.draw_header();
         }
-        Ok(())
     }
 
     /// Emit one row segment (lines `[line_start, line_end)` of `wrapped`) with
@@ -703,7 +702,7 @@ impl<'a> StreamingTable<'a> {
         seg_height: f32,
         top_offset: f32,
         line_height: f32,
-    ) -> Result<()> {
+    ) {
         let font_size = self.page.text_config_font_size();
         let h_pad = self.config.horizontal_padding;
         let row_top = self.page.cursor_y();
@@ -775,12 +774,11 @@ impl<'a> StreamingTable<'a> {
 
         // Advance cursor past this segment.
         self.page.set_cursor_y(row_top - seg_height);
-        Ok(())
     }
 
     /// Draw a rowspan group: the first row's spanning cells are stretched to
-    /// cover the combined height of all rows in the group (issue #400 item 4).
-    fn draw_rowspan_group(&mut self, rows: Vec<Vec<RowCell>>) -> Result<()> {
+    /// cover the combined height of all rows in the group (item 4).
+    fn draw_rowspan_group(&mut self, rows: Vec<Vec<RowCell>>) {
         let font_size = self.page.text_config_font_size();
         let line_height = font_size * self.page.text_config_line_height();
         let h_pad = self.config.horizontal_padding;
@@ -851,7 +849,7 @@ impl<'a> StreamingTable<'a> {
         // For simplicity in this first implementation, if the group is too tall
         // for the current page we move it entirely to a new page.
         if self.page.remaining_space() < total_height {
-            self.do_page_break_for_row(false)?;
+            self.do_page_break_for_row(false);
             // If even a fresh page can't hold the group, draw it anyway
             // (it will overflow; cross-page rowspan splitting is future work).
         }
@@ -943,7 +941,6 @@ impl<'a> StreamingTable<'a> {
         // Advance cursor past the entire group.
         self.page.set_cursor_y(group_top - total_height);
         let _ = max_span_in_group;
-        Ok(())
     }
 
     fn push_path_fill(&mut self, x: f32, y: f32, w: f32, h: f32, color: (f32, f32, f32)) {
@@ -1119,10 +1116,10 @@ mod tests {
 
     #[test]
     fn test_streaming_table_thirty_thousand_rows_bounded_memory() {
-        // The motivating case. We don't time the benchmark here (that is
-        // in tools/benchmark-harness/) but we do verify the API sustains
-        // 30k push_row calls without panicking and keeps per-row memory
-        // bounded — i.e. the row is consumed and not retained.
+        // The motivating case. Nothing here times it, and nothing in CI
+        // does: `benches/streaming_table_scaling.rs` measures the scaling
+        // and is run by hand. This verifies only that the API sustains 30k
+        // push_row calls without panicking or erroring.
         let mut doc = DocumentBuilder::new();
         let page = doc.letter_page().font("Helvetica", 8.0).at(72.0, 720.0);
 
@@ -1312,7 +1309,7 @@ mod tests {
         assert!(matches!(cfg.mode, TableMode::Fixed), "default mode must be Fixed");
     }
 
-    // ── Cross-page cell splitting (issue #400 item 3) ──────────────────────
+    // ── Cross-page cell splitting (item 3) ──────────────────────
 
     #[test]
     fn test_cell_split_across_pages_emits_all_lines() {
@@ -1386,7 +1383,7 @@ mod tests {
         }
     }
 
-    // ── Bounded-lookahead rowspan (issue #400 item 4) ─────────────────────
+    // ── Bounded-lookahead rowspan (item 4) ─────────────────────
 
     #[test]
     fn test_rowspan_rejected_when_max_rowspan_not_set() {

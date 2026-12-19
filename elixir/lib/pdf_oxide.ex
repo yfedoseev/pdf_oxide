@@ -1,3 +1,5 @@
+# credo:disable-for-this-file Credo.Check.Refactor.FunctionArity
+# (each takes the arguments of the C ABI function it calls, up to 12, so the arity is fixed by the ABI)
 defmodule PdfOxide do
   @moduledoc """
   Idiomatic Elixir bindings for pdf_oxide — fast PDF text, Markdown and HTML
@@ -5,8 +7,34 @@ defmodule PdfOxide do
 
   Backed by a NIF over the pdf_oxide C ABI; CPU-bound extraction runs on dirty
   CPU schedulers so it never blocks the BEAM. Handles are NIF resources freed by
-  the GC. Functions return `{:ok, value}` / `{:error, code}`; the `!` variants
-  raise `PdfOxide.Error`. Page indices are 0-based.
+  the GC. Functions return `{:ok, value}` / `{:error, code}`; the `!` variants of the core functions
+  (`open!/1`, `extract_text!/2`, `to_markdown!/2`, `render_page!/2`, …) return the value
+  or raise `PdfOxide.Error`, which carries the code and the operation. Page indices are 0-based.
+
+  ## Processes and handles
+
+  A handle is plain data that any process may hold, but the library does no
+  locking of its own, so the rule is the one of the binding contract
+  (`docs/BINDING_API_CONTRACT.md`, "Async and concurrency"):
+
+    * **Reads on one `Document` may overlap.** Many processes can call
+      `extract_text/2`, `to_markdown/2`, `search/4`, rendering and the other
+      read functions on the same document; the first load of a page's objects
+      is serialised inside the library. A test reads every page of one document
+      from eight processes and checks it equals the serial read.
+    * **Calls that replace a document have it to themselves:** `sign/4` and
+      `convert_to_pdf_a/2` run only when no other call is using the document,
+      and return `{:error, :busy}` instead of waiting when one is; while either
+      runs, any other call on that document returns `{:error, :busy}`. Retry
+      it, or keep such calls in the process that owns the document.
+    * **Closing waits for calls in flight;** a closed document refuses calls.
+    * **A `DocumentEditor`, a `Pdf` and the builders belong to one process.**
+      Every call mutates the handle; do not share one between processes.
+    * **Distinct handles never interact.** For parallel work open one document
+      per process (`Task.async_stream/3` over paths or bytes), or put one handle
+      behind a `GenServer` that owns it.
+    * Every call is a dirty-scheduler NIF that runs to completion: a timeout or
+      a killed caller does not stop a call that has started.
   """
 
   alias PdfOxide.Native
@@ -14,6 +42,7 @@ defmodule PdfOxide do
   defmodule Document do
     @moduledoc "An opened PDF document handle (NIF resource)."
     defstruct [:ref]
+    @type t :: %__MODULE__{ref: reference() | nil}
   end
 
   defmodule Pdf do
@@ -54,8 +83,34 @@ defmodule PdfOxide do
   end
 
   defmodule Char do
-    @moduledoc "A single extracted character. `character` is a Unicode codepoint (integer)."
-    defstruct [:character, :bbox, :font_name, :font_size]
+    @moduledoc """
+    A single extracted character. `character` is a Unicode codepoint (integer).
+    `synthetic` is `true` for a character the library inserted (the space at a `TJ`
+    word gap) and `false` for every character the content stream shows.
+    """
+    defstruct [
+      :character,
+      :bbox,
+      :font_name,
+      :font_size,
+      :ascent,
+      :descent,
+      :rendered_advance,
+      :matrix,
+      :sequence,
+      :font_ascent,
+      :font_descent,
+      :color,
+      :stroke_color,
+      :render_mode,
+      synthetic: false
+    ]
+
+    @doc """
+    Whether the character paints: its `render_mode` (text rendering mode `Tr`,
+    0..7) is neither 3 (invisible) nor 7 (clip only).
+    """
+    def visible?(%__MODULE__{render_mode: mode}), do: mode not in [3, 7]
   end
 
   defmodule Word do
@@ -85,9 +140,47 @@ defmodule PdfOxide do
     defstruct [:name, :type, :encoding, :embedded, :subset]
   end
 
+  defmodule ImageHandle do
+    @moduledoc """
+    An image a page paints, read without decoding it (`page_image_handles/2`).
+
+    `bbox` is where the image is drawn on the page, as a `PdfOxide.Bbox` in PDF
+    user space, `rotation` its rotation in degrees (0 = upright), `matrix` the
+    transformation matrix `[a, b, c, d, e, f]` it is painted under and `inline`
+    whether it is an inline image.
+    """
+    defstruct [
+      :width,
+      :height,
+      :bits_per_component,
+      :colorspace,
+      :bbox,
+      :rotation,
+      :matrix,
+      :inline
+    ]
+  end
+
   defmodule Image do
-    @moduledoc "An embedded image. `data` holds its raw bytes."
-    defstruct [:width, :height, :bits_per_component, :format, :colorspace, :data]
+    @moduledoc """
+    An embedded image. `data` holds its raw bytes.
+
+    `bbox` is where the image is drawn on the page, as a `PdfOxide.Bbox` in PDF
+    user space, or `nil` when the image has no placement. `rotation` is the
+    placement's rotation in degrees (0 = upright) and `matrix` the transformation
+    matrix `[a, b, c, d, e, f]` in effect when the image is painted.
+    """
+    defstruct [
+      :width,
+      :height,
+      :bits_per_component,
+      :format,
+      :colorspace,
+      :data,
+      :bbox,
+      :rotation,
+      :matrix
+    ]
   end
 
   defmodule Annotation do
@@ -110,8 +203,13 @@ defmodule PdfOxide do
   end
 
   defmodule SearchResult do
-    @moduledoc "A single search hit: its `text`, 0-based `page` and `bbox`."
-    defstruct [:text, :page, :bbox]
+    @moduledoc """
+    A single search hit: its `text`, 0-based `page`, `bbox` (the union of
+    `span_boxes`), `span_boxes` (one box per text run the match touches, so
+    one per line) and `bbox_from_glyphs` (`false` when a run kept its whole
+    box because its glyph positions were not recorded).
+    """
+    defstruct [:text, :page, :bbox, span_boxes: [], bbox_from_glyphs: false]
   end
 
   defmodule RenderedImage do
@@ -330,21 +428,220 @@ defmodule PdfOxide do
     do: Native.doc_extract_structured_json(ref, page)
 
   @doc """
-  Extract the individual characters of a (0-based) page as a list of `Char`.
+  The names of the document's optional-content groups (layers, ISO
+  32000-1:2008 §8.11.2): `{:ok, [name]}`.
   """
-  def extract_chars(%Document{ref: ref}, page) do
-    with {:ok, list} <- Native.doc_extract_chars(ref, page) do
+  def layers(%Document{ref: ref}) do
+    with {:ok, json} <- Native.doc_layers_json(ref), do: Jason.decode(json)
+  end
+
+  @doc """
+  The Separation and DeviceN ink names page `page` (0-based) uses
+  (§8.6.6.4, §8.6.6.5): `{:ok, [name]}`.
+  """
+  def page_inks(%Document{ref: ref}, page) do
+    with {:ok, json} <- Native.doc_page_inks_json(ref, page), do: Jason.decode(json)
+  end
+
+  @doc """
+  The version of the native library the binding is linked against, as
+  `{:ok, "0.3.79"}`: compare it with the package's own version to notice a
+  package paired with the wrong library.
+  """
+  def library_version, do: Native.library_version()
+
+  @reading_orders %{top_to_bottom: 0, column_aware: 1, structure: 2, content_stream: 3}
+
+  @doc """
+  Extract the individual characters of a (0-based) page as a list of `Char`,
+  each with its box, font, `ascent`, `descent`, `rendered_advance`, `matrix`
+  (six floats or `nil`), `sequence`, `font_ascent` / `font_descent` (the
+  font's own metrics in em, `nil` when it declares none), `color` (the fill
+  colour `[r, g, b]` in 0..1), `stroke_color` (`[r, g, b]`, `nil` when the
+  character does not record one) and `render_mode` (text rendering mode `Tr`,
+  0..7; see `PdfOxide.Char.visible?/1`).
+
+  Options: `reading_order: :top_to_bottom` (default) or `:content_stream`
+  (sorted by `sequence`); another order is an `ArgumentError`.
+  """
+  def extract_chars(%Document{ref: ref}, page, opts \\ []) do
+    order = Keyword.get(opts, :reading_order, :top_to_bottom)
+
+    unless order in [:top_to_bottom, :content_stream],
+      do: raise(ArgumentError, "characters have no #{inspect(order)} order")
+
+    with {:ok, list} <- Native.doc_extract_chars_ordered(ref, page, @reading_orders[order]) do
       {:ok,
-       Enum.map(list, fn {cp, x, y, w, h, font, size} ->
+       Enum.map(list, fn char ->
+         {cp, x, y, w, h, font, size, synthetic, ascent, descent, advance, matrix, sequence,
+          font_ascent, font_descent, color, stroke_color, render_mode} = char
+
          %Char{
            character: cp,
            bbox: %Bbox{x: x, y: y, width: w, height: h},
            font_name: font,
-           font_size: size
+           font_size: size,
+           synthetic: synthetic,
+           ascent: ascent,
+           descent: descent,
+           rendered_advance: advance,
+           matrix: matrix,
+           sequence: sequence,
+           font_ascent: font_ascent,
+           font_descent: font_descent,
+           color: color,
+           stroke_color: stroke_color,
+           render_mode: render_mode
          }
        end)}
     end
   end
+
+  @doc """
+  The text spans of a (0-based) page as maps with string keys (`"text"`, its
+  boxes and `"sequence"`). Options: `reading_order:` `:top_to_bottom`
+  (default), `:column_aware`, `:structure` or `:content_stream` (one span per
+  text run, unmerged, in drawing order).
+  """
+  def page_spans(%Document{ref: ref}, page, opts \\ []) do
+    order = Keyword.get(opts, :reading_order, :top_to_bottom)
+
+    code =
+      Map.get(@reading_orders, order) ||
+        raise(ArgumentError, "unknown reading order #{inspect(order)}")
+
+    with {:ok, json} <- Native.doc_spans_json(ref, page, code), do: Jason.decode(json)
+  end
+
+  @conversions %{markdown: 0, html: 1, plain_text: 2}
+
+  @doc """
+  Convert a (0-based) page, or every page for `nil`, to `kind` (`:markdown`,
+  `:html` or `:plain_text`) with `options`, a map of `ConversionOptions`
+  fields by their Rust names (e.g. `%{include_artifacts: false}`); an unknown
+  key is an error.
+  """
+  def convert_with_options(%Document{ref: ref}, kind, page, options)
+      when is_map(options) and (is_nil(page) or (is_integer(page) and page >= 0)) do
+    code =
+      Map.get(@conversions, kind) || raise(ArgumentError, "unknown conversion #{inspect(kind)}")
+
+    Native.doc_convert_with_options(ref, code, page || 0, Jason.encode!(options), is_nil(page))
+  end
+
+  defp read_json(%Document{ref: ref}, name, page, arg) do
+    with {:ok, json} <- Native.doc_read_json(ref, name, page, arg), do: Jason.decode(json)
+  end
+
+  @doc "The document information with the XMP metadata's precedence applied."
+  def effective_metadata(%Document{} = doc), do: read_json(doc, "effective_metadata", -1, nil)
+
+  @doc "The trailer /ID pair as two base64 strings, or null."
+  def file_identifier(%Document{} = doc), do: read_json(doc, "file_identifier", -1, nil)
+
+  @doc "The optional content properties (/OCProperties), or null."
+  def optional_content(%Document{} = doc), do: read_json(doc, "optional_content", -1, nil)
+
+  @doc "The catalog's additional actions (/AA) as [{event, action}]."
+  def document_additional_actions(%Document{} = doc),
+    do: read_json(doc, "document_actions", -1, nil)
+
+  @doc "The /Lock and /SV entries of each signature field."
+  def signature_field_constraints(%Document{} = doc),
+    do: read_json(doc, "signature_field_constraints", -1, nil)
+
+  @doc "The developer extensions the catalog declares (/Extensions)."
+  def pdf_extensions(%Document{} = doc), do: read_json(doc, "extensions", -1, nil)
+
+  @doc "The items of a portable collection."
+  def collection_items(%Document{} = doc), do: read_json(doc, "collection_items", -1, nil)
+
+  @doc "The alternate presentations (slide shows)."
+  def alternate_presentations(%Document{} = doc),
+    do: read_json(doc, "alternate_presentations", -1, nil)
+
+  @doc "The related-files arrays (/RF) of the embedded files."
+  def related_files(%Document{} = doc), do: read_json(doc, "related_files", -1, nil)
+
+  @doc "The document-level JavaScript as [{name, script}]."
+  def document_javascript(%Document{} = doc), do: read_json(doc, "document_javascript", -1, nil)
+
+  @doc "The web capture information, or null."
+  def web_capture(%Document{} = doc), do: read_json(doc, "web_capture", -1, nil)
+
+  @doc "The entries of one name tree, by its key (Dests, AP, JavaScript, Pages, Templates, IDS, URLS, EmbeddedFiles, AlternatePresentations, Renditions)."
+  def name_tree(%Document{} = doc, tree) when is_binary(tree),
+    do: read_json(doc, "name_tree", -1, tree)
+
+  @doc "The structure element with this /ID, or null."
+  def structure_element_by_id(%Document{} = doc, id) when is_binary(id),
+    do: read_json(doc, "structure_element", -1, id)
+
+  @doc "The associated files (/AF) of a page, or of the document when no page is given."
+  def associated_files(%Document{} = doc, page \\ nil)
+      when is_nil(page) or (is_integer(page) and page >= 0),
+      do: read_json(doc, "associated_files", page || -1, nil)
+
+  @doc "The page-piece data (/PieceInfo) of a page, or of the document when no page is given."
+  def piece_info(%Document{} = doc, page \\ nil)
+      when is_nil(page) or (is_integer(page) and page >= 0),
+      do: read_json(doc, "piece_info", page || -1, nil)
+
+  @doc "The page's own XMP metadata, or null."
+  def page_xmp_metadata(%Document{} = doc, page) when is_integer(page) and page >= 0,
+    do: read_json(doc, "xmp_metadata", page, nil)
+
+  @doc "The page's thumbnail as {width, height, png}, or null."
+  def page_thumbnail(%Document{} = doc, page) when is_integer(page) and page >= 0,
+    do: read_json(doc, "thumbnail", page, nil)
+
+  @doc "The page's transition (/Trans), or null."
+  def page_transition(%Document{} = doc, page) when is_integer(page) and page >= 0,
+    do: read_json(doc, "transition", page, nil)
+
+  @doc "The page's user unit (/UserUnit, 1 when absent)."
+  def page_user_unit(%Document{} = doc, page) when is_integer(page) and page >= 0,
+    do: read_json(doc, "user_unit", page, nil)
+
+  @doc "The page's tab order (/Tabs), or null."
+  def page_tab_order(%Document{} = doc, page) when is_integer(page) and page >= 0,
+    do: read_json(doc, "tab_order", page, nil)
+
+  @doc "The page's display duration in seconds (/Dur), or null."
+  def page_display_duration(%Document{} = doc, page) when is_integer(page) and page >= 0,
+    do: read_json(doc, "display_duration", page, nil)
+
+  @doc "The page's modification date (/LastModified), or null."
+  def page_last_modified(%Document{} = doc, page) when is_integer(page) and page >= 0,
+    do: read_json(doc, "last_modified", page, nil)
+
+  @doc "The font descriptors of the page's fonts."
+  def page_font_descriptors(%Document{} = doc, page) when is_integer(page) and page >= 0,
+    do: read_json(doc, "font_descriptors", page, nil)
+
+  @doc "The page's viewports (/VP) and their measures."
+  def page_viewports(%Document{} = doc, page) when is_integer(page) and page >= 0,
+    do: read_json(doc, "viewports", page, nil)
+
+  @doc "The page's separation information, or null."
+  def separation_info(%Document{} = doc, page) when is_integer(page) and page >= 0,
+    do: read_json(doc, "separation_info", page, nil)
+
+  @doc "The page's box colour information, or null."
+  def page_box_color_info(%Document{} = doc, page) when is_integer(page) and page >= 0,
+    do: read_json(doc, "box_color_info", page, nil)
+
+  @doc "The page's additional actions (/AA) as [{event, action}]."
+  def page_additional_actions(%Document{} = doc, page) when is_integer(page) and page >= 0,
+    do: read_json(doc, "page_actions", page, nil)
+
+  @doc "The page's 3D annotations."
+  def three_d(%Document{} = doc, page) when is_integer(page) and page >= 0,
+    do: read_json(doc, "three_d", page, nil)
+
+  @doc "The page's rich media annotations."
+  def rich_media(%Document{} = doc, page) when is_integer(page) and page >= 0,
+    do: read_json(doc, "rich_media", page, nil)
 
   @doc """
   Extract the words of a (0-based) page as a list of `Word`.
@@ -428,18 +725,48 @@ defmodule PdfOxide do
   def embedded_images(%Document{ref: ref}, page) do
     with {:ok, list} <- Native.doc_embedded_images(ref, page) do
       {:ok,
-       Enum.map(list, fn {width, height, bpc, format, colorspace, data} ->
+       Enum.map(list, fn {width, height, bpc, format, colorspace, data, bbox, rotation, matrix} ->
          %Image{
            width: width,
            height: height,
            bits_per_component: bpc,
            format: format,
            colorspace: colorspace,
-           data: data
+           data: data,
+           bbox: image_bbox(bbox),
+           rotation: rotation,
+           matrix: matrix
          }
        end)}
     end
   end
+
+  @doc """
+  The images a (0-based) page paints, in paint order, as a list of
+  `ImageHandle`, read without decoding any of them: the size, colour space and
+  depth each image dictionary declares and where the page paints it. An
+  Indexed image reports the colour space `"Indexed"`.
+  """
+  def page_image_handles(%Document{ref: ref}, page) do
+    with {:ok, list} <- Native.doc_page_image_handles(ref, page) do
+      {:ok,
+       Enum.map(list, fn {width, height, bpc, colorspace, {x, y, w, h}, rotation, matrix, inline} ->
+         %ImageHandle{
+           width: width,
+           height: height,
+           bits_per_component: bpc,
+           colorspace: colorspace,
+           bbox: %Bbox{x: x, y: y, width: w, height: h},
+           rotation: rotation,
+           matrix: matrix,
+           inline: inline
+         }
+       end)}
+    end
+  end
+
+  defp image_bbox(nil), do: nil
+  defp image_bbox({x, y, w, h}), do: %Bbox{x: x, y: y, width: w, height: h}
 
   @doc """
   Extract the annotations of a (0-based) page as a list of `Annotation`.
@@ -498,8 +825,15 @@ defmodule PdfOxide do
     end
   end
 
-  defp to_search_result({text, page, x, y, w, h}),
-    do: %SearchResult{text: text, page: page, bbox: %Bbox{x: x, y: y, width: w, height: h}}
+  defp to_search_result({text, page, x, y, w, h, boxes, measured}),
+    do: %SearchResult{
+      text: text,
+      page: page,
+      bbox: %Bbox{x: x, y: y, width: w, height: h},
+      span_boxes:
+        Enum.map(boxes, fn {bx, by, bw, bh} -> %Bbox{x: bx, y: by, width: bw, height: bh} end),
+      bbox_from_glyphs: measured
+    }
 
   @doc """
   Builds the search index for every page up front, instead of the lazy
@@ -790,6 +1124,15 @@ defmodule PdfOxide do
   @doc "Add a role-map entry: custom structure type → standard PDF structure type."
   def builder_role_map(%DocumentBuilder{ref: ref}, custom, standard),
     do: Native.dbld_role_map(ref, custom, standard)
+
+  @doc """
+  Register a named destination: `name` goes to page `page_index` (0-based).
+  A `page_link_named/2` link must name a registered destination, or
+  `builder_build/1` fails rather than write a dead link.
+  """
+  def builder_named_destination(%DocumentBuilder{ref: ref}, name, page_index)
+      when is_integer(page_index) and page_index >= 0,
+      do: Native.dbld_named_destination(ref, name, page_index)
 
   @doc """
   Register a TTF/OTF `EmbeddedFont` under `name`. On success the builder
@@ -1235,6 +1578,25 @@ defmodule PdfOxide do
       do: Native.sign_bytes(bytes, cref, reason, location)
 
   @doc """
+  Sign raw PDF `bytes` into the document's existing, empty signature field
+  named `field_name` (its fully qualified name: its ancestors' names and its
+  own, joined by periods), returning `{:ok, signed}`. The field's seed values
+  (/SV) are checked and its lock (/Lock) recorded. A field the document does
+  not have, one that is not a signature field or one already signed is
+  `{:error, code}`; the signature never goes into a new field instead. An empty
+  `reason` or `location` is omitted.
+  """
+  def sign_bytes_into_field(
+        bytes,
+        %Certificate{ref: cref},
+        field_name,
+        reason \\ "",
+        location \\ ""
+      )
+      when is_binary(bytes) and is_binary(field_name),
+      do: Native.sign_bytes_into_field(bytes, cref, field_name, reason, location)
+
+  @doc """
   PAdES-sign raw PDF `bytes`. `level`: 0=B-B 1=B-T 2=B-LT. `tsa_url` may be an
   empty string for B-B. `certs`/`crls`/`ocsps` are lists of DER binaries
   carrying B-LT revocation material (empty lists for B-B/B-T).
@@ -1287,7 +1649,7 @@ defmodule PdfOxide do
   def signature_certificate(%SignatureInfo{ref: ref}),
     do: wrap_certificate(Native.sig_get_certificate(ref))
 
-  @doc "The signature's PAdES level as `{:ok, level}` (-1 if unknown)."
+  @doc "The signature's PAdES level as `{:ok, level}`, or `{:error, code}`."
   def signature_pades_level(%SignatureInfo{ref: ref}), do: Native.sig_get_pades_level(ref)
   @doc "Whether the signature carries an embedded timestamp."
   def signature_has_timestamp?(%SignatureInfo{ref: ref}), do: Native.sig_has_timestamp(ref)
@@ -1300,12 +1662,13 @@ defmodule PdfOxide do
   def signature_add_timestamp(%SignatureInfo{ref: ref}, %Timestamp{ref: tref}),
     do: Native.sig_add_timestamp(ref, tref)
 
-  @doc "Run the signer-attributes crypto check; returns `{:ok, code}` (1/0/-1)."
+  @doc "Run the signer-attributes crypto check: `{:ok, 1}` valid, `{:ok, 0}` invalid, `{:error, code}` when no verdict can be reached."
   def signature_verify(%SignatureInfo{ref: ref}), do: Native.sig_verify(ref)
 
   @doc """
   Verify the signature end-to-end against the full PDF `bytes`; returns
-  `{:ok, code}` (1/0/-1).
+  `{:ok, code}`: 1 valid, 2 valid for the signed revision but the file was
+  updated after it, 0 invalid; `{:error, code}` when no verdict can be reached.
   """
   def signature_verify_detached(%SignatureInfo{ref: ref}, bytes) when is_binary(bytes),
     do: Native.sig_verify_detached(ref, bytes)
@@ -1332,7 +1695,14 @@ defmodule PdfOxide do
   def timestamp_policy_oid(%Timestamp{ref: ref}), do: Native.ts_get_policy_oid(ref)
   @doc "The hash-algorithm code as `{:ok, code}`."
   def timestamp_hash_algorithm(%Timestamp{ref: ref}), do: Native.ts_get_hash_algorithm(ref)
-  @doc "Verify the timestamp token; returns `{:ok, bool}`."
+
+  @doc """
+  Verify the timestamp token: the TSA's signature and the token's
+  `messageDigest`. Returns `{:ok, true}`, or `{:ok, false}` when a check fails
+  (a tampered token or the wrong key), or `{:error, 8}` when no verdict can be
+  reached (a bare TSTInfo with no CMS wrapper, a token whose signed content is
+  not a TSTInfo, or a signer algorithm the library cannot judge).
+  """
   def timestamp_verify(%Timestamp{ref: ref}), do: Native.ts_verify(ref)
 
   @doc "Free a timestamp's native handle now (idempotent)."
@@ -1438,6 +1808,19 @@ defmodule PdfOxide do
   @doc "PDF/X validation errors as a list of strings."
   def pdf_x_errors(%PdfXResult{ref: ref}),
     do: result_strings(ref, &Native.pdf_x_error_count/1, &Native.pdf_x_get_error/2)
+
+  @doc "PDF/X validation warnings as a list of strings."
+  def pdf_x_warnings(%PdfXResult{ref: ref}),
+    do: result_strings(ref, &Native.pdf_x_warning_count/1, &Native.pdf_x_get_warning/2)
+
+  @doc "The PDF/X rules the validator did not check, as a list of strings."
+  def pdf_x_unchecked_rules(%PdfXResult{ref: ref}),
+    do:
+      result_strings(
+        ref,
+        &Native.pdf_x_unchecked_rule_count/1,
+        &Native.pdf_x_get_unchecked_rule/2
+      )
 
   @doc "Free a PDF/X result's native handle now (idempotent)."
   def pdf_x_close(%PdfXResult{ref: ref}), do: Native.pdf_x_close(ref)
@@ -1727,6 +2110,21 @@ defmodule PdfOxide do
   @doc "Rotation (degrees) of a (0-based) `page`."
   def page_rotation(%Document{ref: ref}, page), do: Native.page_get_rotation(ref, page)
 
+  @doc "The `/MediaBox` (ISO 32000-1 §14.11.2) of a (0-based) `page` as a `Bbox`."
+  def media_box(%Document{ref: ref}, page), do: wrap_box(Native.page_get_media_box(ref, page))
+
+  @doc "The `/CropBox` of a (0-based) `page` (default: the media box), clipped to the media box."
+  def crop_box(%Document{ref: ref}, page), do: wrap_box(Native.page_get_crop_box(ref, page))
+
+  @doc "The `/ArtBox` of a (0-based) `page` (default: the crop box), clipped to the media box."
+  def art_box(%Document{ref: ref}, page), do: wrap_box(Native.page_get_art_box(ref, page))
+
+  @doc "The `/BleedBox` of a (0-based) `page` (default: the crop box), clipped to the media box."
+  def bleed_box(%Document{ref: ref}, page), do: wrap_box(Native.page_get_bleed_box(ref, page))
+
+  @doc "The `/TrimBox` of a (0-based) `page` (default: the crop box), clipped to the media box."
+  def trim_box(%Document{ref: ref}, page), do: wrap_box(Native.page_get_trim_box(ref, page))
+
   @doc """
   Get the elements of a (0-based) `page` as an opaque `ElementList`. Read its
   length with `element_count/1`.
@@ -1771,11 +2169,12 @@ defmodule PdfOxide do
   # ── phase 8: in-rect extractors ───────────────────────────────────────────────
   @doc "Reading-order text inside the rect `(x, y, w, h)` on a (0-based) `page`."
   def extract_text_in_rect(%Document{ref: ref}, page, x, y, w, h),
-    do: Native.doc_extract_text_in_rect(ref, page, x / 1, y / 1, w / 1, h / 1)
+    do: Native.doc_extract_text_in_rect(ref, page, x * 1.0, y * 1.0, w * 1.0, h * 1.0)
 
   @doc "Words inside the rect `(x, y, w, h)` on a (0-based) `page` as `Word`s."
   def extract_words_in_rect(%Document{ref: ref}, page, x, y, w, h) do
-    with {:ok, list} <- Native.doc_extract_words_in_rect(ref, page, x / 1, y / 1, w / 1, h / 1) do
+    with {:ok, list} <-
+           Native.doc_extract_words_in_rect(ref, page, x * 1.0, y * 1.0, w * 1.0, h * 1.0) do
       {:ok,
        Enum.map(list, fn {text, bx, by, bw, bh, font, size, bold, sequence, rotation} ->
          %Word{
@@ -1793,7 +2192,8 @@ defmodule PdfOxide do
 
   @doc "Text lines inside the rect `(x, y, w, h)` on a (0-based) `page`."
   def extract_lines_in_rect(%Document{ref: ref}, page, x, y, w, h) do
-    with {:ok, list} <- Native.doc_extract_lines_in_rect(ref, page, x / 1, y / 1, w / 1, h / 1) do
+    with {:ok, list} <-
+           Native.doc_extract_lines_in_rect(ref, page, x * 1.0, y * 1.0, w * 1.0, h * 1.0) do
       {:ok,
        Enum.map(list, fn {text, bx, by, bw, bh, word_count} ->
          %TextLine{
@@ -1807,7 +2207,8 @@ defmodule PdfOxide do
 
   @doc "Tables inside the rect `(x, y, w, h)` on a (0-based) `page`."
   def extract_tables_in_rect(%Document{ref: ref}, page, x, y, w, h) do
-    with {:ok, list} <- Native.doc_extract_tables_in_rect(ref, page, x / 1, y / 1, w / 1, h / 1) do
+    with {:ok, list} <-
+           Native.doc_extract_tables_in_rect(ref, page, x * 1.0, y * 1.0, w * 1.0, h * 1.0) do
       {:ok,
        Enum.map(list, fn {row_count, col_count, has_header, cells} ->
          %Table{row_count: row_count, col_count: col_count, has_header: has_header, cells: cells}
@@ -1817,16 +2218,20 @@ defmodule PdfOxide do
 
   @doc "Images inside the rect `(x, y, w, h)` on a (0-based) `page`."
   def extract_images_in_rect(%Document{ref: ref}, page, x, y, w, h) do
-    with {:ok, list} <- Native.doc_extract_images_in_rect(ref, page, x / 1, y / 1, w / 1, h / 1) do
+    with {:ok, list} <-
+           Native.doc_extract_images_in_rect(ref, page, x * 1.0, y * 1.0, w * 1.0, h * 1.0) do
       {:ok,
-       Enum.map(list, fn {width, height, bpc, format, colorspace, data} ->
+       Enum.map(list, fn {width, height, bpc, format, colorspace, data, bbox, rotation, matrix} ->
          %Image{
            width: width,
            height: height,
            bits_per_component: bpc,
            format: format,
            colorspace: colorspace,
-           data: data
+           data: data,
+           bbox: image_bbox(bbox),
+           rotation: rotation,
+           matrix: matrix
          }
        end)}
     end
@@ -1851,15 +2256,35 @@ defmodule PdfOxide do
   def classify_document(%Document{ref: ref}), do: Native.doc_classify_document(ref)
 
   @doc """
-  The document's structured diagnostics as a raw JSON array string (`"[]"` when
-  there are none). Non-destructive: a later call returns the same entries plus
-  any raised since. Each entry's `category` is an open-ended snake_case token —
-  tolerate tokens you do not know.
+  The document's structured diagnostics as the raw NIF JSON array string (`"[]"`
+  when there are none). Prefer `structured_warnings/1`, which returns
+  `PdfOxide.Warning` structs; this is for callers forwarding the wire format
+  verbatim.
   """
-  def structured_warnings(%Document{ref: ref}), do: Native.doc_structured_warnings(ref)
-  @doc "As `structured_warnings/1`, but drains: the returned entries are removed."
-  def take_structured_warnings(%Document{ref: ref}),
+  def structured_warnings_json(%Document{ref: ref}), do: Native.doc_structured_warnings(ref)
+
+  @doc "As `structured_warnings_json/1`, but drains: the returned entries are removed."
+  def take_structured_warnings_json(%Document{ref: ref}),
     do: Native.doc_take_structured_warnings(ref)
+
+  @doc """
+  The document's structured diagnostics as `PdfOxide.Warning` structs.
+  Non-destructive: a later call returns the same entries plus any raised since.
+
+  Each `category` is an open string, never an atom: the underlying set gains
+  variants in minor releases, and an unrecognised token is returned verbatim.
+
+  Raises `ArgumentError` if the payload is malformed; use
+  `PdfOxide.Warning.parse/1` on `structured_warnings_json/1` for the tuple form.
+  """
+  @spec structured_warnings(Document.t()) :: [PdfOxide.Warning.t()]
+  def structured_warnings(%Document{} = doc),
+    do: PdfOxide.Warning.parse!(structured_warnings_json(doc))
+
+  @doc "As `structured_warnings/1`, but drains: the returned entries are removed."
+  @spec take_structured_warnings(Document.t()) :: [PdfOxide.Warning.t()]
+  def take_structured_warnings(%Document{} = doc),
+    do: PdfOxide.Warning.parse!(take_structured_warnings_json(doc))
 
   # ── phase 8: header / footer / artifact ───────────────────────────────────────
   @doc "Erase the detected header on a (0-based) `page`. Returns the erased count."
@@ -1871,15 +2296,15 @@ defmodule PdfOxide do
 
   @doc "Remove repeating headers across pages above `threshold`. Returns the count."
   def remove_headers(%Document{ref: ref}, threshold \\ 0.5),
-    do: Native.doc_remove_headers(ref, threshold / 1)
+    do: Native.doc_remove_headers(ref, threshold * 1.0)
 
   @doc "Remove repeating footers across pages above `threshold`. Returns the count."
   def remove_footers(%Document{ref: ref}, threshold \\ 0.5),
-    do: Native.doc_remove_footers(ref, threshold / 1)
+    do: Native.doc_remove_footers(ref, threshold * 1.0)
 
   @doc "Remove repeating artifacts across pages above `threshold`. Returns the count."
   def remove_artifacts(%Document{ref: ref}, threshold \\ 0.5),
-    do: Native.doc_remove_artifacts(ref, threshold / 1)
+    do: Native.doc_remove_artifacts(ref, threshold * 1.0)
 
   # ── phase 8: forms ────────────────────────────────────────────────────────────
   @doc """
@@ -1905,10 +2330,6 @@ defmodule PdfOxide do
   def export_form_data_to_bytes(%Document{ref: ref}, format_type \\ 0),
     do: Native.doc_export_form_data_to_bytes(ref, format_type)
 
-  @doc "Import form data from a file at `data_path` into the document."
-  def import_form_data(%Document{ref: ref}, data_path),
-    do: Native.doc_import_form_data(ref, data_path)
-
   @doc "Import FDF form data bytes into a `DocumentEditor`."
   def import_fdf_bytes(%DocumentEditor{ref: ref}, bytes) when is_binary(bytes),
     do: Native.editor_import_fdf_bytes(ref, bytes)
@@ -1917,10 +2338,6 @@ defmodule PdfOxide do
   def import_xfdf_bytes(%DocumentEditor{ref: ref}, bytes) when is_binary(bytes),
     do: Native.editor_import_xfdf_bytes(ref, bytes)
 
-  @doc "Import form data from a file at `filename` into the document."
-  def form_import_from_file(%Document{ref: ref}, filename),
-    do: Native.form_import_from_file(ref, filename)
-
   # ── phase 8: document structure / metadata ────────────────────────────────────
   @doc "The document outline (bookmarks) as a JSON string."
   def outline(%Document{ref: ref}), do: Native.doc_get_outline(ref)
@@ -1928,6 +2345,67 @@ defmodule PdfOxide do
   def page_labels(%Document{ref: ref}), do: Native.doc_get_page_labels(ref)
   @doc "The document XMP metadata as an XML/JSON string."
   def xmp_metadata(%Document{ref: ref}), do: Native.doc_get_xmp_metadata(ref)
+
+  @doc """
+  The document information dictionary (`/Info`) as a map with the keys
+  `:title`, `:author`, `:subject`, `:keywords`, `:creator`, `:producer`,
+  `:creation_date` and `:modification_date`. Every key is present; a value is
+  `nil` when the document does not carry that entry. Dates are raw PDF date
+  strings (e.g. `"D:20090401163925-07'00'"`).
+  """
+  @spec document_info(Document.t()) :: {:ok, %{atom() => String.t() | nil}} | {:error, term()}
+  def document_info(%Document{ref: ref}) do
+    with {:ok, json} <- Native.doc_get_info_json(ref),
+         {:ok, raw} <- Jason.decode(json) do
+      document_info_from_map(raw)
+    end
+  end
+
+  defp document_info_from_map(%{} = raw) do
+    {:ok,
+     %{
+       title: raw["title"],
+       author: raw["author"],
+       subject: raw["subject"],
+       keywords: raw["keywords"],
+       creator: raw["creator"],
+       producer: raw["producer"],
+       creation_date: raw["creation_date"],
+       modification_date: raw["mod_date"]
+     }}
+  end
+
+  defp document_info_from_map(_other), do: {:error, :expected_json_object}
+
+  @doc """
+  The catalog's viewer settings (ISO 32000-1 §7.7.2 Table 28, §12.2 Table 150)
+  as a map with string keys: `"page_mode"`, `"page_layout"`, `"preferences"`
+  (`"hide_toolbar"`, `"fit_window"`, `"right_to_left"`, ...), `"uri_base"`,
+  `"needs_rendering"`, `"requirements"`, `"permissions"`, `"legal"` and
+  `"collection"`. An entry the document leaves out reads as its default.
+  """
+  @spec viewer_settings(Document.t()) :: {:ok, map()} | {:error, term()}
+  def viewer_settings(%Document{ref: ref}) do
+    with {:ok, json} <- Native.doc_get_viewer_settings(ref) do
+      Jason.decode(json)
+    end
+  end
+
+  @doc """
+  What the document does when opened (the catalog's `/OpenAction`) as a map
+  with string keys, or `nil` when it has none: `"kind"` is `"destination"`
+  (with a `"destination"` whose `"type"` is `"explicit"`, with a 0-based
+  `"page"`, `"fit"` and `"params"`, or `"named"`, with a `"name"`) or
+  `"action"` (with an `"action"` whose `"type"` is the PDF action name, e.g.
+  `"URI"`).
+  """
+  @spec open_action(Document.t()) :: {:ok, map() | nil} | {:error, term()}
+  def open_action(%Document{ref: ref}) do
+    with {:ok, json} <- Native.doc_get_open_action(ref) do
+      Jason.decode(json)
+    end
+  end
+
   @doc "The document's original source bytes."
   def source_bytes(%Document{ref: ref}), do: Native.doc_get_source_bytes(ref)
   @doc "Whether the document carries an XFA form."
@@ -1955,7 +2433,8 @@ defmodule PdfOxide do
   def verify_all_signatures(%Document{ref: ref}), do: Native.doc_verify_all_signatures(ref)
   @doc "Whether the document carries a document-level timestamp."
   def document_has_timestamp?(%Document{ref: ref}), do: Native.doc_has_timestamp(ref)
-  @doc "Get the document's `Dss` (Document Security Store) handle."
+
+  @doc "Get the document's `Dss` (Document Security Store) handle: `{:ok, %Dss{}}`, or `{:ok, nil}` when the document has none."
   def document_dss(%Document{ref: ref}), do: wrap_dss(Native.doc_get_dss(ref))
 
   # ── phase 8: annotation extras ────────────────────────────────────────────────
@@ -2029,6 +2508,15 @@ defmodule PdfOxide do
   def element_page_rect(%ElementList{ref: ref}, index),
     do: wrap_box(Native.element_get_page_rect(ref, index))
 
+  @doc """
+  How the text of the element at `index` was mapped to Unicode (ISO 32000-1
+  §9.10.2): `"to_unicode"`, `"encoding"`, `"predefined_cmap"`,
+  `"embedded_cmap"`, `"actual_text"` or `"fallback"` (a glyph-index echo, not
+  read from the file); `{:ok, nil}` when the span's font could not be resolved.
+  """
+  def element_provenance(%ElementList{ref: ref}, index),
+    do: Native.element_get_provenance(ref, index)
+
   @doc "An `ElementList` serialized as a JSON string."
   def elements_to_json(%ElementList{ref: ref}), do: Native.elements_to_json(ref)
 
@@ -2100,6 +2588,7 @@ defmodule PdfOxide do
   defp wrap_certificate(other), do: other
   defp wrap_signature({:ok, ref}), do: {:ok, %SignatureInfo{ref: ref}}
   defp wrap_signature(other), do: other
+  defp wrap_dss({:ok, nil}), do: {:ok, nil}
   defp wrap_dss({:ok, ref}), do: {:ok, %Dss{ref: ref}}
   defp wrap_dss(other), do: other
   defp wrap_timestamp({:ok, ref}), do: {:ok, %Timestamp{ref: ref}}
@@ -2123,7 +2612,9 @@ defmodule PdfOxide do
   defp wrap_element_list(other), do: other
 
   # Collect `count`/`get(index)` validation strings into a plain list. `count`
-  # returns a bare int; each `get` returns {:ok, binary} | {:error, code}.
+  # returns a bare int; each `get` returns {:ok, binary} | {:error, code}. A
+  # failed read raises PdfOxide.Error: an empty message in its place would be
+  # read as the validator's own text.
   defp result_strings(ref, count_fun, get_fun) do
     n = count_fun.(ref)
     n = if is_integer(n) and n > 0, do: n, else: 0
@@ -2131,7 +2622,61 @@ defmodule PdfOxide do
     for i <- 0..(n - 1)//1 do
       case get_fun.(ref, i) do
         {:ok, s} -> s
-        _ -> ""
+        {:error, code} -> raise PdfOxide.Error, code: code, op: "validation_message"
+      end
+    end
+  end
+
+  # ── bang variants ────────────────────────────────────────────────────────────
+  # `name!` for the core functions: the value itself, or `PdfOxide.Error` (carrying
+  # the error code and the operation) where the plain function returns
+  # `{:error, code}`. A function that returns `:ok` gives `:ok`.
+  for {name, arity} <- [
+        from_markdown: 1,
+        from_html: 1,
+        from_text: 1,
+        to_bytes: 1,
+        save: 2,
+        open: 1,
+        open_with_password: 2,
+        open_from_bytes: 1,
+        open_editor: 1,
+        open_editor_from_bytes: 1,
+        page_count: 1,
+        extract_text: 2,
+        to_plain_text: 2,
+        to_markdown: 2,
+        to_html: 2,
+        to_markdown_all: 1,
+        to_html_all: 1,
+        to_plain_text_all: 1,
+        extract_chars: 2,
+        extract_words: 2,
+        extract_text_lines: 2,
+        extract_tables: 2,
+        embedded_fonts: 2,
+        embedded_images: 2,
+        page_image_handles: 2,
+        page_annotations: 2,
+        extract_paths: 2,
+        search: 4,
+        search_all: 3,
+        render_page: 2,
+        render_page: 3,
+        render_page_zoom: 3,
+        render_page_zoom: 4,
+        render_page_thumbnail: 3,
+        render_page_thumbnail: 4
+      ] do
+    bang = :"#{name}!"
+    args = Macro.generate_arguments(arity, __MODULE__)
+
+    @doc "Like `#{name}/#{arity}`, but returns the value or raises `PdfOxide.Error`."
+    def unquote(bang)(unquote_splicing(args)) do
+      case unquote(name)(unquote_splicing(args)) do
+        {:ok, value} -> value
+        :ok -> :ok
+        {:error, code} -> raise PdfOxide.Error, code: code, op: unquote(Atom.to_string(name))
       end
     end
   end

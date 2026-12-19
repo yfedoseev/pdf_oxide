@@ -379,7 +379,9 @@ pub enum Operator {
     },
     /// Set flatness tolerance (i)
     ///
-    /// PDF Spec: ISO 32000-1:2008, Section 6.5.1 - Flatness Tolerance
+    /// ISO 32000-1:2008 §10.6.2, "Flatness Tolerance", which is where both
+    /// Table 58's `flatness` parameter and Table 57's `i` operator point.
+    /// (This cited §6.5.1, which the standard does not have.)
     SetFlatness {
         /// Flatness tolerance (0-100, controlling curve approximation quality)
         tolerance: f32,
@@ -458,6 +460,25 @@ pub enum Operator {
     /// Ends the most recent marked content sequence.
     /// Must be balanced with BMC or BDC operators.
     EndMarkedContent,
+    /// Marked-content point (MP, §14.6): a tag on a single point.
+    MarkedContentPoint {
+        /// Tag name
+        tag: String,
+    },
+    /// Marked-content point with a property list (DP, §14.6).
+    MarkedContentPointDict {
+        /// Tag name
+        tag: String,
+        /// Properties (a dictionary, or a name in the /Properties resource).
+        properties: Box<Object>,
+    },
+
+    // Compatibility operators (§7.8.2, Table 32)
+    /// Begin a compatibility section (BX): unrecognised operators inside it
+    /// are ignored without error until the balancing EX.
+    BeginCompatibility,
+    /// End a compatibility section (EX).
+    EndCompatibility,
 
     // Unknown operator (for operators we don't handle yet)
     /// Other operator
@@ -481,7 +502,7 @@ pub enum TextElement {
 impl Operator {
     /// Returns `true` if this operator sets a colour or colour-space parameter.
     ///
-    /// Used by the Type 3 `d1` glyph path: per ISO 32000-1:2008 §9.6.5.2, the
+    /// Used by the Type 3 `d1` glyph path: per ISO 32000-1:2008 §9.6.5, the
     /// glyph description of a `d1` glyph is a stencil that is painted with the
     /// current fill colour, and any colour operators inside it shall be
     /// ignored. The renderer skips these operators while a `d1` colour lock is
@@ -502,6 +523,22 @@ impl Operator {
                 | Operator::SetFillColorN { .. }
                 | Operator::SetStrokeColorN { .. }
         )
+    }
+
+    /// An operand-count check for `validate_operands_for_raw_operator`.
+    fn expect_operand_count(
+        operator_name: &str,
+        operands: &[Object],
+        count: usize,
+    ) -> crate::error::Result<()> {
+        if operands.len() == count {
+            Ok(())
+        } else {
+            Err(crate::error::Error::InvalidPdf(format!(
+                "Operator '{operator_name}' requires {count} operands, got {}",
+                operands.len()
+            )))
+        }
     }
 
     /// Validate operand count and types according to PDF spec Table A.1.
@@ -843,13 +880,26 @@ impl Operator {
                 }
             },
 
-            // Other operators we don't validate yet
+            // Annex A, Table A.1: the operators with a fixed operand count
+            // not handled above.
+            "f" | "F" | "f*" | "S" | "s" | "B" | "B*" | "b" | "b*" | "n" | "W" | "W*" | "EMC"
+            | "BX" | "EX" | "BI" | "ID" | "EI" => {
+                Self::expect_operand_count(operator_name, operands, 0)?;
+            },
+            "w" | "J" | "j" | "M" | "i" | "ri" | "gs" | "sh" | "BMC" | "MP" | "CS" | "cs" => {
+                Self::expect_operand_count(operator_name, operands, 1)?;
+            },
+            "d" | "d0" | "BDC" | "DP" => {
+                Self::expect_operand_count(operator_name, operands, 2)?;
+            },
+            "d1" => {
+                Self::expect_operand_count(operator_name, operands, 6)?;
+            },
+
+            // The colour operators whose operand count is the current colour
+            // space's (SC, sc, SCN, scn) are checked where that space is known.
             _ => {
-                // No validation for unknown operators (lenient behavior)
-                log::debug!(
-                    "No operand validation for operator '{}' (not implemented yet)",
-                    operator_name
-                );
+                log::debug!("No operand validation for operator '{}'", operator_name);
             },
         }
 
@@ -1488,7 +1538,20 @@ mod tests {
     #[test]
     fn test_validate_unknown_operator_empty_operands() {
         let operands: Vec<Object> = vec![];
-        assert!(Operator::validate_operands_for_raw_operator("BMC", &operands).is_ok());
+        assert!(Operator::validate_operands_for_raw_operator("XYZ", &operands).is_ok());
+    }
+
+    /// Annex A: BMC takes its tag, f nothing, d an array and a phase.
+    #[test]
+    fn test_validate_fixed_operand_counts() {
+        let tag = vec![Object::Name("Span".into())];
+        assert!(Operator::validate_operands_for_raw_operator("BMC", &tag).is_ok());
+        assert!(Operator::validate_operands_for_raw_operator("BMC", &[]).is_err());
+        assert!(Operator::validate_operands_for_raw_operator("f", &[]).is_ok());
+        assert!(Operator::validate_operands_for_raw_operator("f", &tag).is_err());
+        let dash = vec![Object::Array(vec![]), Object::Integer(0)];
+        assert!(Operator::validate_operands_for_raw_operator("d", &dash).is_ok());
+        assert!(Operator::validate_operands_for_raw_operator("d", &dash[..1]).is_err());
     }
 
     // =========================================================================

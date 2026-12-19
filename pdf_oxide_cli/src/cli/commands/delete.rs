@@ -1,4 +1,4 @@
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+use pdf_oxide::editor::SaveOptions;
 use std::path::Path;
 
 pub fn run(
@@ -17,20 +17,20 @@ pub fn run(
     let page_count = doc.page_count()?;
     drop(doc);
 
-    let page_indices = super::resolve_pages(Some(pages), page_count)?;
+    // A page listed twice is deleted once, so it counts once.
+    let mut sorted = super::resolve_pages(Some(pages), page_count)?;
+    sorted.sort_unstable();
+    sorted.dedup();
 
-    if page_indices.len() >= page_count {
+    if sorted.len() >= page_count {
         return Err(pdf_oxide::Error::InvalidOperation(
             "Cannot delete all pages from a PDF".to_string(),
         ));
     }
 
-    let mut editor = DocumentEditor::open(file)?;
+    let mut editor = super::open_editor(file, password)?;
 
     // Remove pages from end to start to keep indices stable
-    let mut sorted = page_indices.clone();
-    sorted.sort_unstable();
-    sorted.dedup();
     for &idx in sorted.iter().rev() {
         editor.remove_page(idx)?;
     }
@@ -48,7 +48,7 @@ pub fn run(
         },
     )?;
 
-    eprintln!("Deleted {} page(s) → {}", sorted.len(), out_path.display());
+    status!("Deleted {} page(s) → {}", sorted.len(), out_path.display());
 
     Ok(())
 }

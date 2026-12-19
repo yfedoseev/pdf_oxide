@@ -6,52 +6,7 @@ use crate::object::{Object, ObjectRef};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Source of a Marked Content Identifier (MCID).
-///
-/// Per ISO 32000-1:2008 §14.7.4.3, MCIDs are NOT page-global. Each
-/// content stream that can carry `/StructParents` defines its own MCID
-/// namespace:
-///
-/// - A **page** content stream (`Page::StructParents`).
-/// - A **Form XObject** content stream (`/Subtype /Form`,
-///   `Form::StructParents`).
-/// - A **Tiling Pattern** content stream (`/PatternType 1`,
-///   `Pattern::StructParents`).
-///
-/// Two Form XObjects rendered on the same page may both emit MCID `0`
-/// inside their respective streams; they refer to different structure
-/// elements and must NOT collapse onto a single key. The same applies
-/// to two Tiling Patterns. This enum is the namespace-discriminator that
-/// keeps them apart.
-///
-/// `ActualTextIndex` and `TextSpan::mcid_scope` use this enum as the
-/// scope half of their `(scope, mcid)` lookup key.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
-pub enum McidScope {
-    /// MCID drawn directly by the page content stream. The `u32` is the
-    /// 0-based page index.
-    Page(u32),
-    /// MCID drawn by a Form XObject content stream. The `ObjectRef`
-    /// identifies the form (so two distinct forms on one page stay
-    /// distinct).
-    Form(ObjectRef),
-    /// MCID drawn by a Tiling Pattern content stream. The `ObjectRef`
-    /// identifies the pattern (so two distinct patterns on one page
-    /// stay distinct).
-    Pattern(ObjectRef),
-}
-
-impl McidScope {
-    /// Returns the page index when the scope is `Page(p)`, otherwise
-    /// `None`. Useful for assemblers that want a fast-path on the
-    /// common case.
-    pub fn page(&self) -> Option<u32> {
-        match self {
-            McidScope::Page(p) => Some(*p),
-            _ => None,
-        }
-    }
-}
+pub use crate::model::McidScope;
 
 /// Bare marked-content ids that exactly one content stream numbers.
 ///
@@ -126,6 +81,12 @@ pub struct StructTreeRoot {
 
     /// Role map for custom structure types (optional)
     pub role_map: HashMap<String, String>,
+
+    /// The owner of each content stream a marked-content reference names
+    /// with `/Stm` and `/StmOwn` (Table 324): stream to owning object, such
+    /// as a form XObject to the annotation whose appearance it is. An MCID
+    /// in [`McidScope::Form`] is attributed to its annotation through it.
+    pub stream_owners: HashMap<ObjectRef, ObjectRef>,
 }
 
 impl StructTreeRoot {
@@ -135,6 +96,7 @@ impl StructTreeRoot {
             root_elements: Vec::new(),
             parent_tree: None,
             role_map: HashMap::new(),
+            stream_owners: HashMap::new(),
         }
     }
 
@@ -171,6 +133,10 @@ pub struct StructElem {
     /// Page number this element appears on (if known)
     pub page: Option<u32>,
 
+    /// The natural language of the element's content (`/Lang`, Table 323),
+    /// its own or inherited from the nearest ancestor that sets one.
+    pub lang: Option<std::sync::Arc<str>>,
+
     /// Attributes (optional)
     pub attributes: HashMap<String, Object>,
 
@@ -194,6 +160,17 @@ pub struct StructElem {
     /// type (e.g., "H1") via the RoleMap, this field preserves the original name.
     /// None when the element's /S value is already a standard type.
     pub source_role: Option<String>,
+
+    /// The element's `/ID` (§14.7.2, Table 323): the byte string by which a
+    /// table cell's `/Headers` attribute and other references name it.
+    pub id: Option<Vec<u8>>,
+
+    /// The element's `/T` (Table 323): its title, a text string.
+    pub title: Option<String>,
+
+    /// The element's `/R` (Table 323): its revision number, 0 when absent;
+    /// incremented when the element's attributes are changed.
+    pub revision: u32,
 }
 
 impl StructElem {
@@ -203,11 +180,15 @@ impl StructElem {
             struct_type,
             children: Vec::new(),
             page: None,
+            lang: None,
             attributes: HashMap::new(),
             alt_text: None,
             expansion: None,
             actual_text: None,
             source_role: None,
+            id: None,
+            title: None,
+            revision: 0,
         }
     }
 
@@ -215,10 +196,18 @@ impl StructElem {
     pub fn add_child(&mut self, child: StructChild) {
         self.children.push(child);
     }
+
+    /// A text-string attribute, e.g. `Summary`; None when absent or empty.
+    pub fn attr_text(&self, name: &str) -> Option<String> {
+        let bytes = self.attributes.get(name)?.as_string()?;
+        let text = crate::text_string::decode_text_string(bytes);
+        (!text.is_empty()).then_some(text)
+    }
 }
 
 /// Child of a structure element (either another struct elem or marked content reference)
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum StructChild {
     /// Another structure element (recursive hierarchy)
     StructElem(Box<StructElem>),
@@ -239,6 +228,83 @@ pub enum StructChild {
 
     /// Object reference (indirect reference to another StructElem)
     ObjectRef(u32, u16), // (object_num, generation)
+
+    /// Whole PDF object as content (an object reference dictionary,
+    /// ISO 32000-1:2008 §14.7.4.3): an annotation or an XObject that the
+    /// element owns instead of marked content.
+    ObjectReference {
+        /// The referenced object (`/Obj`).
+        obj: ObjectRef,
+        /// Page the object appears on: the OBJR's `/Pg`, else the nearest
+        /// enclosing element's (None when neither names one).
+        page: Option<u32>,
+        /// What the object is.
+        kind: StructObjectKind,
+    },
+}
+
+/// Whether `tag` has the syntax of a language tag (RFC 5646 §2.1): a primary
+/// subtag of two to eight letters, then subtags of one to eight letters or
+/// digits, joined by hyphens, in at most 35 characters. A `/Lang` that does not
+/// is not used: it is a file's text, and it ends up in an attribute.
+pub fn is_valid_language_tag(tag: &str) -> bool {
+    if tag.is_empty() || tag.len() > 35 {
+        return false;
+    }
+    let mut subtags = tag.split('-');
+    let primary = subtags.next().unwrap_or("");
+    if !(2..=8).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    subtags.all(|s| (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// What an object reference points at (ISO 32000-1:2008 §14.7.4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StructObjectKind {
+    /// A widget annotation (form field).
+    Widget,
+    /// A link annotation.
+    Link,
+    /// Any other annotation.
+    Annotation,
+    /// A form XObject.
+    FormXObject,
+    /// An image XObject.
+    ImageXObject,
+    /// Anything else, or an object that could not be read.
+    Other,
+}
+
+impl StructObjectKind {
+    /// Whether the object is an annotation.
+    pub fn is_annotation(self) -> bool {
+        matches!(self, Self::Widget | Self::Link | Self::Annotation)
+    }
+
+    /// Whether the object is a form XObject, whose text the structure tree
+    /// places as a whole.
+    pub fn is_form(self) -> bool {
+        matches!(self, Self::FormXObject)
+    }
+}
+
+/// The marked-content id under which the text of an annotation that a
+/// structure element owns through an object reference travels.
+///
+/// An annotation has no MCID: its text does not come from a content stream.
+/// To order it by the structure tree like marked content, the traversal and
+/// the annotation's text spans both name it by an id derived from its object
+/// number, in the upper half of the id range where no content stream numbers
+/// its marked content.
+pub fn object_reference_mcid(obj: ObjectRef) -> u32 {
+    0x8000_0000 | (obj.id & 0x7FFF_FFFF)
+}
+
+/// Whether `mcid` is one [`object_reference_mcid`] gives an annotation rather
+/// than the id of a marked-content sequence in a content stream.
+pub fn is_object_reference_mcid(mcid: u32) -> bool {
+    mcid >= 0x8000_0000
 }
 
 /// Standard structure types from PDF spec Section 14.8.4.
@@ -246,6 +312,11 @@ pub enum StructChild {
 /// These are the standard structure types defined by the PDF specification.
 /// Custom types can be mapped to standard types via the RoleMap.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+#[expect(
+    clippy::upper_case_acronyms,
+    reason = "the variants spell the standard structure type names (TOC, TOCI)"
+)]
 pub enum StructType {
     // Document-level structure types
     /// Document root
@@ -334,6 +405,56 @@ pub enum StructType {
     /// Form (input field)
     Form,
 
+    // Further block-level types (Table 334)
+    /// Block quotation
+    BlockQuote,
+    /// Caption of a table or figure
+    Caption,
+    /// Table of contents
+    TOC,
+    /// Table of contents item
+    TOCI,
+    /// Index
+    Index,
+    /// Grouping that carries no structure of its own (§14.8.4.2): its
+    /// content belongs to its parent, as if it were not there.
+    NonStruct,
+    /// Producer-private grouping (§14.8.4.2); its content is read as its
+    /// parent's.
+    Private,
+
+    // Ruby and Warichu (Table 338)
+    /// Ruby: base text with an annotation
+    Ruby,
+    /// Ruby base text
+    RB,
+    /// Ruby annotation text
+    RT,
+    /// Ruby punctuation
+    RP,
+    /// Warichu: comment set in smaller text
+    Warichu,
+    /// Warichu text
+    WT,
+    /// Warichu punctuation
+    WP,
+
+    // ISO 32000-2 additions
+    /// Document fragment
+    DocumentFragment,
+    /// Content set apart from the main flow
+    Aside,
+    /// Title of a document or part
+    Title,
+    /// Footnote or endnote
+    FENote,
+    /// Sub-division of a block
+    Sub,
+    /// Emphasis
+    Em,
+    /// Strong importance
+    Strong,
+
     // Non-standard or custom type
     /// Custom structure type not defined in the PDF specification
     Custom(String),
@@ -379,8 +500,50 @@ impl StructType {
             "Figure" => Self::Figure,
             "Formula" => Self::Formula,
             "Form" => Self::Form,
+            "BlockQuote" => Self::BlockQuote,
+            "Caption" => Self::Caption,
+            "TOC" => Self::TOC,
+            "TOCI" => Self::TOCI,
+            "Index" => Self::Index,
+            "NonStruct" => Self::NonStruct,
+            "Private" => Self::Private,
+            "Ruby" => Self::Ruby,
+            "RB" => Self::RB,
+            "RT" => Self::RT,
+            "RP" => Self::RP,
+            "Warichu" => Self::Warichu,
+            "WT" => Self::WT,
+            "WP" => Self::WP,
+            "DocumentFragment" => Self::DocumentFragment,
+            "Aside" => Self::Aside,
+            "Title" => Self::Title,
+            "FENote" => Self::FENote,
+            "Sub" => Self::Sub,
+            "Em" => Self::Em,
+            "Strong" => Self::Strong,
             _ => Self::Custom(s.to_string()),
         }
+    }
+
+    /// Whether a role map is followed from this type wherever it stands in a
+    /// chain: a custom type always, and a type ISO 32000-2 added
+    /// (DocumentFragment, Aside, Title, FENote, Sub, Em, Strong). Those were
+    /// custom names before PDF 2.0, which a 1.x file maps to a standard type
+    /// (`Title` to `H1`); the mapping is the file's meaning. An element whose
+    /// own name is a PDF 1.7 standard type is mapped one step as well, in a
+    /// file of PDF 1.5 or later (§14.8.3 NOTE 1); that is the caller's rule.
+    pub(crate) fn follows_role_map(&self) -> bool {
+        matches!(
+            self,
+            Self::Custom(_)
+                | Self::DocumentFragment
+                | Self::Aside
+                | Self::Title
+                | Self::FENote
+                | Self::Sub
+                | Self::Em
+                | Self::Strong
+        )
     }
 
     /// Check if this is a heading type (H, H1-H6)
@@ -408,6 +571,15 @@ impl StructType {
                 | Self::Table
                 | Self::Figure
                 | Self::Formula
+                | Self::BlockQuote
+                | Self::Caption
+                | Self::TOC
+                | Self::TOCI
+                | Self::Index
+                | Self::DocumentFragment
+                | Self::Aside
+                | Self::Title
+                | Self::FENote
         )
     }
 
@@ -512,9 +684,10 @@ pub struct MarkInfo {
 
     /// Whether the document contains suspect content
     ///
-    /// Per PDF spec Section 14.9.2, when this is true, the structure tree
-    /// may contain errors or unreliable content. Reading order strategies
-    /// should consider falling back to geometric ordering.
+    /// Per ISO 32000-1:2008 §14.8.2.3.1, true when some content is in
+    /// `/TagSuspect /Ordering` sequences, whose page content order may not
+    /// meet the Tagged PDF rules. The structure tree still gives the logical
+    /// order of that content.
     pub suspects: bool,
 
     /// Whether the document uses user-defined properties
@@ -529,10 +702,13 @@ impl MarkInfo {
 
     /// Check if the structure tree should be considered reliable
     ///
-    /// Returns true if the document is marked as Tagged PDF AND
-    /// does not have suspected unreliable content.
+    /// Returns true if the document is marked as Tagged PDF. `/Suspects true`
+    /// does not make the tree unreliable: it states that some content is in
+    /// `/TagSuspect /Ordering` sequences, whose *page content order* may not
+    /// meet the Tagged PDF rules (ISO 32000-1:2008 §14.8.2.3.1); the tree's
+    /// order replaces it.
     pub fn is_structure_reliable(&self) -> bool {
-        self.marked && !self.suspects
+        self.marked
     }
 }
 
@@ -624,7 +800,64 @@ impl ActualTextIndex {
 
 #[cfg(test)]
 mod tests {
+
+    /// A marked document's tree is reliable under `/Suspects true`, which
+    /// doubts the page content order, not the tree; an unmarked one's is not.
+    #[test]
+    fn test_suspects_do_not_make_the_tree_unreliable() {
+        let marked = MarkInfo {
+            marked: true,
+            suspects: true,
+            ..MarkInfo::default()
+        };
+        assert!(marked.is_structure_reliable());
+        assert!(!MarkInfo::default().is_structure_reliable());
+    }
+
     use super::*;
+
+    #[test]
+    fn test_object_reference_mcid_is_in_the_upper_half_and_keyed_by_object() {
+        let a = object_reference_mcid(ObjectRef { id: 12, gen: 0 });
+        let b = object_reference_mcid(ObjectRef { id: 13, gen: 0 });
+        assert!(a >= 0x8000_0000 && b >= 0x8000_0000);
+        assert_ne!(a, b);
+        assert_eq!(a, object_reference_mcid(ObjectRef { id: 12, gen: 3 }));
+    }
+
+    #[test]
+    fn test_language_tag_syntax() {
+        for ok in ["en", "en-US", "zh-Hant-TW", "de-CH-1996", "sgn-BE-FR"] {
+            assert!(is_valid_language_tag(ok), "{ok}");
+        }
+        let long = "a".repeat(36);
+        for bad in [
+            "",
+            "e",
+            "x-private",
+            "en-",
+            "-en",
+            "en--US",
+            "en US",
+            "en|1",
+            "en\"><script>",
+            "en\n",
+            "de\u{E001}",
+            "e1",
+            "abcdefghi",
+            "en-abcdefghi",
+            &long,
+        ] {
+            assert!(!is_valid_language_tag(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_struct_object_kind_knows_annotations() {
+        assert!(StructObjectKind::Widget.is_annotation());
+        assert!(StructObjectKind::Link.is_annotation());
+        assert!(!StructObjectKind::ImageXObject.is_annotation());
+    }
 
     #[test]
     fn test_struct_type_parsing() {
@@ -646,6 +879,39 @@ mod tests {
         assert!(StructType::H.is_heading());
         assert!(!StructType::P.is_heading());
         assert!(!StructType::Document.is_heading());
+    }
+
+    #[test]
+    fn test_the_further_standard_types_are_known() {
+        // Table 334, Table 338 and ISO 32000-2: these were read as Custom, so
+        // a block quotation, caption or index entry was not a block.
+        for (name, block) in [
+            ("BlockQuote", true),
+            ("Caption", true),
+            ("TOC", true),
+            ("TOCI", true),
+            ("Index", true),
+            ("Aside", true),
+            ("Title", true),
+            ("FENote", true),
+            ("DocumentFragment", true),
+            ("NonStruct", false),
+            ("Private", false),
+            ("Ruby", false),
+            ("RB", false),
+            ("RT", false),
+            ("RP", false),
+            ("Warichu", false),
+            ("WT", false),
+            ("WP", false),
+            ("Sub", false),
+            ("Em", false),
+            ("Strong", false),
+        ] {
+            let t = StructType::from_str(name);
+            assert!(!matches!(t, StructType::Custom(_)), "{name} is standard");
+            assert_eq!(t.is_block(), block, "{name}");
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! parser in a single module avoids drift between the two renderers and
 //! removes the `pub(crate)` leak that previously crossed module boundaries.
 
+use crate::content::ext_gstate::ExtGStateParams;
 use crate::content::graphics_state::{GraphicsState, SoftMaskForm, SoftMaskSubtype};
 use crate::document::PdfDocument;
 use crate::error::Result;
@@ -22,15 +23,22 @@ pub(crate) enum SoftMaskValue {
     Form(SoftMaskForm),
 }
 
-/// Parsed effects of a PDF `ExtGState` dictionary. Only the fields actually
-/// applied during rendering are captured (fill/stroke alpha, blend mode,
+/// Parsed effects of a PDF `ExtGState` dictionary: the Table 58 parameters
+/// operators also set ([`ExtGStateParams`]), fill/stroke alpha, blend mode,
 /// the overprint parameters from ISO 32000-1 §11.7.4, and §11.4.7
-/// Form-XObject soft masks).
+/// Form-XObject soft masks.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ParsedExtGState {
+    /// Line width, cap, join, miter limit, dash, rendering intent, flatness
+    /// and font.
+    pub(crate) params: ExtGStateParams,
     pub(crate) fill_alpha: Option<f32>,
     pub(crate) stroke_alpha: Option<f32>,
     pub(crate) blend_mode: Option<String>,
+    /// The text knockout parameter (ExtGState `/TK`, §9.3.8).
+    pub(crate) text_knockout: Option<bool>,
+    /// The alpha source flag (ExtGState `/AIS`, Table 58).
+    pub(crate) alpha_is_shape: Option<bool>,
     /// Overprint for stroking operations (ExtGState `/OP`, §11.7.4).
     pub(crate) stroke_overprint: Option<bool>,
     /// Overprint for non-stroking operations (ExtGState `/op`, §11.7.4).
@@ -42,14 +50,34 @@ pub(crate) struct ParsedExtGState {
     /// spec `/None` value (clear). `Some(SoftMaskValue::Form(..))` is a
     /// Form-XObject mask.
     pub(crate) smask: Option<SoftMaskValue>,
+    /// The transfer function (`/TR2`, else `/TR`; §10.4). `None` when
+    /// neither entry is present; `Some(None)` for `/Identity` or
+    /// `/Default`, which restore the identity.
+    pub(crate) transfer:
+        Option<Option<std::sync::Arc<crate::content::graphics_state::TransferTables>>>,
+    /// Black generation (`/BG2`, else `/BG`; §10.3.4). `None` when neither
+    /// entry is present; `Some(None)` for `/BG2 /Default`.
+    pub(crate) black_generation:
+        Option<Option<std::sync::Arc<crate::content::graphics_state::ToneTable>>>,
+    /// Undercolour removal (`/UCR2`, else `/UCR`; §10.3.4), as
+    /// `black_generation`.
+    pub(crate) undercolor_removal:
+        Option<Option<std::sync::Arc<crate::content::graphics_state::ToneTable>>>,
 }
 
 impl ParsedExtGState {
     /// Apply this dictionary's fields to `gs`. Fields that were not present
     /// in the source dictionary are left untouched on `gs`.
     pub(crate) fn apply(&self, gs: &mut GraphicsState) {
+        self.params.apply(gs);
         if let Some(a) = self.fill_alpha {
             gs.fill_alpha = a;
+        }
+        if let Some(tk) = self.text_knockout {
+            gs.text_knockout = tk;
+        }
+        if let Some(ais) = self.alpha_is_shape {
+            gs.alpha_is_shape = ais;
         }
         if let Some(a) = self.stroke_alpha {
             gs.stroke_alpha = a;
@@ -66,16 +94,46 @@ impl ParsedExtGState {
         if let Some(v) = self.overprint_mode {
             gs.overprint_mode = v;
         }
+        if let Some(t) = &self.transfer {
+            gs.transfer = t.clone();
+        }
+        if let Some(t) = &self.black_generation {
+            gs.black_generation = t.clone();
+        }
+        if let Some(t) = &self.undercolor_removal {
+            gs.undercolor_removal = t.clone();
+        }
         if let Some(ref sm) = self.smask {
             match sm {
                 SoftMaskValue::None => {
                     gs.smask = None;
                 },
                 SoftMaskValue::Form(f) => {
-                    gs.smask = Some(f.clone());
+                    // §11.6.5.2 (`docs/spec/pdf.md`:23908) puts the CTM "at the
+                    // moment the soft mask is established" into the mask's
+                    // coordinate system. That moment is here, not at the paint
+                    // this mask later modulates, so it is captured rather than
+                    // read back later.
+                    let mut f = f.clone();
+                    f.ctm_at_gs = gs.ctm;
+                    gs.smask = Some(f);
                 },
             }
         }
+    }
+}
+
+/// Bring a constant-opacity value (`/ca`, `/CA`) into 0.0..=1.0.
+///
+/// ISO 32000-1 Table 58 defines these as values between 0.0 and 1.0 and says
+/// nothing about others, so the nearest valid value is used: a producer's
+/// float rounding (`1.0000001`) then renders as it intended. A NaN carries no
+/// opacity information and is treated as opaque, the graphics-state default.
+pub(crate) fn clamp_opacity(v: f32) -> f32 {
+    if v.is_nan() {
+        1.0
+    } else {
+        v.clamp(0.0, 1.0)
     }
 }
 
@@ -103,18 +161,37 @@ pub(crate) fn parse_ext_g_state_inner(
         let raw = state_dict.get(key)?;
         doc.resolve_object(raw).ok()
     };
+    out.params = ExtGStateParams::parse(state_dict, doc);
+    // Table 58: /TR2 takes precedence over /TR, and may be /Default.
+    if let Some(tr) = read("TR2").or_else(|| read("TR")) {
+        out.transfer = Some(crate::rendering::page_renderer::transfer_tables(doc, &tr));
+    }
+    // Table 58: /BG2 and /UCR2 take precedence, and may be /Default. Black
+    // generation maps to [0, 1], undercolour removal to [-1, 1].
+    if let Some(bg) = read("BG2").or_else(|| read("BG")) {
+        out.black_generation =
+            Some(crate::rendering::page_renderer::tone_table(doc, &bg, (0.0, 1.0)));
+    }
+    if let Some(ucr) = read("UCR2").or_else(|| read("UCR")) {
+        out.undercolor_removal =
+            Some(crate::rendering::page_renderer::tone_table(doc, &ucr, (-1.0, 1.0)));
+    }
 
+    out.text_knockout = read("TK").and_then(|v| v.as_bool());
+    out.alpha_is_shape = read("AIS").and_then(|v| v.as_bool());
     if let Some(ca) = read("ca") {
         out.fill_alpha = ca
             .as_real()
             .map(|v| v as f32)
-            .or_else(|| ca.as_integer().map(|v| v as f32));
+            .or_else(|| ca.as_integer().map(|v| v as f32))
+            .map(clamp_opacity);
     }
     if let Some(ca_upper) = read("CA") {
         out.stroke_alpha = ca_upper
             .as_real()
             .map(|v| v as f32)
-            .or_else(|| ca_upper.as_integer().map(|v| v as f32));
+            .or_else(|| ca_upper.as_integer().map(|v| v as f32))
+            .map(clamp_opacity);
     }
     if let Some(bm) = read("BM") {
         // ISO 32000-1 §11.3.5 + §11.6.3: `/BM` may be a name OR an array of
@@ -122,7 +199,7 @@ pub(crate) fn parse_ext_g_state_inner(
         // supported by the conforming reader shall be used". Unrecognised
         // names fall back to `/Normal` per §11.6.3. The classifier in
         // `crate::rendering::sidecar::is_recognised_mode` enumerates every
-        // standard mode from §11.3.5.2 + §11.3.5.3; we share that list so
+        // standard mode from §11.3.5 + §11.3.5; we share that list so
         // detection and dispatch stay in lockstep.
         //
         // Array elements may themselves be indirect refs (§7.3.10), so
@@ -137,7 +214,12 @@ pub(crate) fn parse_ext_g_state_inner(
                 .unwrap_or_else(|| "Normal".to_string()),
             _ => "Normal".to_string(),
         };
-        out.blend_mode = Some(mode);
+        // Table 136: `Compatible` is the same as Normal.
+        out.blend_mode = Some(if mode == "Compatible" {
+            "Normal".to_string()
+        } else {
+            mode
+        });
     }
 
     // ISO 32000-1 §11.7.4 / Table 128. `/OP` is the stroking overprint;
@@ -181,13 +263,31 @@ pub(crate) fn parse_ext_g_state_inner(
                     doc.resolve_object(raw).ok()
                 };
 
-                // Subtype: /S /Alpha or /S /Luminosity (default Alpha
-                // per spec). Anything else falls through to None — a
-                // malformed mask must not silently mis-render.
-                let subtype = match resolve_in_smask("S").as_ref().and_then(Object::as_name) {
+                // Subtype: /S /Alpha or /S /Luminosity. Table 144 makes /S
+                // required and gives it no default. A mask without it, or
+                // with another name, is composited as an alpha mask, as the
+                // reference viewers composite it, and reported: the choice
+                // is ours, not the file's.
+                let s = resolve_in_smask("S");
+                let subtype = match s.as_ref().and_then(Object::as_name) {
                     Some("Alpha") => SoftMaskSubtype::Alpha,
                     Some("Luminosity") => SoftMaskSubtype::Luminosity,
-                    _ => SoftMaskSubtype::Alpha,
+                    other => {
+                        let found = match other {
+                            Some(name) => format!("/S /{name}"),
+                            None => "no /S".to_string(),
+                        };
+                        doc.push_structured_warning(crate::extractors::warnings::Warning {
+                            category: crate::extractors::warnings::WarningCategory::SpecViolation,
+                            page: None,
+                            message: format!(
+                                "a soft mask has {found}, where Alpha or Luminosity is \
+                                 required; it is composited as an alpha mask"
+                            ),
+                            spec_section: Some("11.6.5.2"),
+                        });
+                        SoftMaskSubtype::Alpha
+                    },
                 };
 
                 // /G — required Form XObject reference. Stays as a raw
@@ -233,6 +333,11 @@ pub(crate) fn parse_ext_g_state_inner(
                         subtype,
                         backdrop,
                         transfer,
+                        // Filled in by `apply`, which is the only place that
+                        // knows the CTM: this parse is cached per ExtGState
+                        // object and the same object may be invoked under
+                        // different transforms.
+                        ctm_at_gs: crate::content::Matrix::identity(),
                     }));
                 }
             },
@@ -278,6 +383,50 @@ mod tests {
             m.insert((*k).to_string(), v.clone());
         }
         Object::Dictionary(m)
+    }
+
+    /// §11.3.5, Table 136: in a `/BM` array the first name the reader
+    /// recognises is used, and `Compatible` is one, the same as Normal.
+    #[test]
+    fn blend_mode_array_takes_its_first_recognised_name() {
+        let doc = fixture_doc();
+        let bm = |names: &[&str]| {
+            let obj = dict(&[(
+                "BM",
+                Object::Array(names.iter().map(|n| Object::Name(n.to_string())).collect()),
+            )]);
+            parse_ext_g_state_inner(&obj, &doc).unwrap().blend_mode
+        };
+        assert_eq!(bm(&["Compatible", "Multiply"]).as_deref(), Some("Normal"));
+        assert_eq!(bm(&["NotAMode", "Multiply"]).as_deref(), Some("Multiply"));
+        assert_eq!(bm(&["NotAMode"]).as_deref(), Some("Normal"));
+        let name = dict(&[("BM", Object::Name("Compatible".into()))]);
+        assert_eq!(
+            parse_ext_g_state_inner(&name, &doc)
+                .unwrap()
+                .blend_mode
+                .as_deref(),
+            Some("Normal")
+        );
+    }
+
+    #[test]
+    fn test_tk_is_read_and_applied_and_defaults_to_true() {
+        let doc = fixture_doc();
+        let mut gs = GraphicsState::new();
+        assert!(gs.text_knockout, "§9.3.8: the initial value is true");
+        assert!(!gs.alpha_is_shape, "Table 58: AIS is initially false");
+        let ais = parse_ext_g_state_inner(&dict(&[("AIS", Object::Boolean(true))]), &doc).unwrap();
+        assert_eq!(ais.alpha_is_shape, Some(true));
+        let off = parse_ext_g_state_inner(&dict(&[("TK", Object::Boolean(false))]), &doc).unwrap();
+        assert_eq!(off.text_knockout, Some(false));
+        off.apply(&mut gs);
+        assert!(!gs.text_knockout);
+        // A state without /TK leaves it as it was.
+        parse_ext_g_state_inner(&dict(&[("ca", Object::Real(0.5))]), &doc)
+            .unwrap()
+            .apply(&mut gs);
+        assert!(!gs.text_knockout);
     }
 
     #[test]
@@ -399,6 +548,17 @@ mod tests {
         let doc = fixture_doc_with_indirect_values();
         let parsed = parse_ext_g_state_inner(&obj, &doc).expect("parses");
         assert_eq!(parsed.fill_alpha, Some(0.5_f32));
+    }
+
+    #[test]
+    fn test_out_of_range_opacity_is_clamped_to_nearest_valid_value() {
+        let doc = fixture_doc_with_indirect_values();
+        let obj = dict(&[("ca", Object::Real(1.0000001)), ("CA", Object::Real(-0.5))]);
+        let parsed = parse_ext_g_state_inner(&obj, &doc).expect("parses");
+        assert_eq!(parsed.fill_alpha, Some(1.0));
+        assert_eq!(parsed.stroke_alpha, Some(0.0));
+        assert_eq!(clamp_opacity(f32::NAN), 1.0);
+        assert_eq!(clamp_opacity(0.25), 0.25);
     }
 
     #[test]

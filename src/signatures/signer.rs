@@ -3,7 +3,7 @@
 //! This module handles the creation of digital signatures for PDF documents.
 
 use super::byterange::ByteRangeCalculator;
-use super::types::{DigestAlgorithm, SignOptions, SigningCredentials};
+use super::types::{DigestAlgorithm, SignOptions, SignatureSubFilter, SigningCredentials};
 use crate::error::{Error, Result};
 
 #[cfg(feature = "signatures")]
@@ -44,7 +44,12 @@ impl PdfSigner {
     ///
     /// This returns the dictionary entries that should appear in the signature
     /// dictionary. The actual /Contents value should be set to the placeholder.
-    pub fn build_signature_dictionary(&self) -> String {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidPdf`] when `signing_time` is before 1970 or past the
+    /// year 9999.
+    pub fn build_signature_dictionary(&self) -> Result<String> {
         let mut dict = String::new();
 
         // Required fields
@@ -55,28 +60,33 @@ impl PdfSigner {
         // ByteRange placeholder - will be filled in after file is assembled
         dict.push_str("/ByteRange [0 0 0 0]\n");
 
+        // Table 252: `adbe.x509.rsa_sha1` carries the certificate in /Cert.
+        if self.options.sub_filter == SignatureSubFilter::X509RsaSha1 {
+            dict.push_str(&format!("/Cert <{}>\n", bytes_to_hex(&self.credentials.certificate)));
+        }
+
         // Optional fields
         if let Some(ref name) = self.options.name {
-            dict.push_str(&format!("/Name ({})\n", escape_pdf_string(name)));
+            dict.push_str(&format!("/Name {}\n", pdf_text_hex(name)));
         }
 
         if let Some(ref reason) = self.options.reason {
-            dict.push_str(&format!("/Reason ({})\n", escape_pdf_string(reason)));
+            dict.push_str(&format!("/Reason {}\n", pdf_text_hex(reason)));
         }
 
         if let Some(ref location) = self.options.location {
-            dict.push_str(&format!("/Location ({})\n", escape_pdf_string(location)));
+            dict.push_str(&format!("/Location {}\n", pdf_text_hex(location)));
         }
 
         if let Some(ref contact) = self.options.contact_info {
-            dict.push_str(&format!("/ContactInfo ({})\n", escape_pdf_string(contact)));
+            dict.push_str(&format!("/ContactInfo {}\n", pdf_text_hex(contact)));
         }
 
         // Signing time (M field)
-        let signing_time = format_pdf_date();
+        let signing_time = crate::pdf_date::format_pdf_date_at(self.options.signing_time)?;
         dict.push_str(&format!("/M ({})\n", signing_time));
 
-        dict
+        Ok(dict)
     }
 
     /// Compute the digest of the signed bytes.
@@ -112,22 +122,100 @@ impl PdfSigner {
     /// `/Contents` placeholder using [`PdfSigner::insert_signature`].
     #[cfg(feature = "signatures")]
     pub fn sign(&self, signed_bytes: &[u8]) -> Result<Vec<u8>> {
+        self.options.ensure_supported()?;
+        // Table 252: `adbe.x509.rsa_sha1` puts a PKCS#1 signature in
+        // /Contents, not CMS.
+        if self.options.sub_filter == SignatureSubFilter::X509RsaSha1 {
+            return self.sign_x509_rsa_sha1(signed_bytes);
+        }
         // Legacy / adbe.pkcs7.detached path — no ESS attr, byte-identical
-        // to prior releases (#235 plan Q3: ESS is PAdES-only in v0.3.50).
+        // to prior releases: the ESS attribute is PAdES-only.
         self.create_pkcs7_signature_inner(signed_bytes, None, None)
     }
 
+    /// An `adbe.x509.rsa_sha1` signature (ISO 32000-1:2008 Table 252): the
+    /// PKCS#1 v1.5 RSA signature of the SHA-1 digest of `signed_bytes`, as
+    /// a DER OCTET STRING. The certificate goes in the dictionary's /Cert.
+    #[cfg(feature = "signatures")]
+    fn sign_x509_rsa_sha1(&self, signed_bytes: &[u8]) -> Result<Vec<u8>> {
+        use der::oid::db::rfc5912::ID_SHA_1;
+        use rsa::Pkcs1v15Sign;
+        use sha1::{Digest, Sha1};
+        let key = self.rsa_signing_key()?;
+        let prefix = super::crypto::digest_info_prefix(ID_SHA_1)
+            .ok_or_else(|| Error::InvalidPdf("no DigestInfo prefix for SHA-1".into()))?;
+        let mut digest_info = prefix.to_vec();
+        digest_info.extend_from_slice(&Sha1::digest(signed_bytes));
+        let signature = key
+            .sign(Pkcs1v15Sign::new_unprefixed(), &digest_info)
+            .map_err(|e| Error::InvalidPdf(format!("RSA signing failed: {e}")))?;
+        Ok(der_octet_string(&signature))
+    }
+
+    /// The signer's RSA private key (PKCS#8, else PKCS#1), refused when the
+    /// active crypto policy forbids its modulus size.
+    #[cfg(feature = "signatures")]
+    fn rsa_signing_key(&self) -> Result<rsa::PrivateKey> {
+        use rsa::pkcs8::DecodePrivateKey;
+        use rsa::PrivateKey as RsaPrivateKey;
+        // A credential loaded from a bare certificate carries no key at all
+        // (`SigningCredentials::from_der`). That is the caller's mistake and
+        // is reported as one, not as a parse failure of zero bytes.
+        if self.credentials.private_key.is_empty() {
+            return Err(Error::InvalidOperation(
+                "signing credentials carry no private key; load a PKCS#12 container or a \
+                 PEM key to sign"
+                    .into(),
+            ));
+        }
+        let rsa_key = RsaPrivateKey::from_pkcs8_der(&self.credentials.private_key)
+            .or_else(|_| {
+                use pkcs1::DecodeRsaPrivateKey;
+                RsaPrivateKey::from_pkcs1_der(&self.credentials.private_key)
+            })
+            .map_err(|_| {
+                Error::InvalidPdf("private key is not valid PKCS#8 or PKCS#1 RSA DER".into())
+            })?;
+        // ── Phase D: governed RSA modulus-size floor ─────────────
+        // A `strict`/`fips-strict`/`cnsa2` policy refuses to *sign* with
+        // a weak RSA key (NIST SP 800-131A ≥2048; CNSA 2.0 ≥3072) — the
+        // strength gate that `min_security_bits` (algorithm-level)
+        // cannot see, since key size is a property of the key, not the
+        // algorithm id. Default `compat` keeps the floor at 0 (no
+        // behaviour change).
+        let modulus_bits = {
+            use rsa::traits::PublicKeyParts;
+            rsa_key.n().bit_width()
+        };
+        if crate::crypto::active_policy().rsa_modulus_allowed(modulus_bits)
+            == crate::crypto::Decision::Deny
+        {
+            return Err(Error::Unsupported(format!(
+                "RSA signing key modulus is {modulus_bits} bits; the active crypto \
+                 SecurityPolicy requires at least {} (Phase D)",
+                crate::crypto::active_policy().min_rsa_modulus_bits()
+            )));
+        }
+        Ok(rsa_key)
+    }
+
+    /// The signer's DER certificate, for a /Cert entry.
+    pub(crate) fn certificate_der(&self) -> &[u8] {
+        &self.credentials.certificate
+    }
+
     /// Sign producing a CAdES/PAdES-B-B-conformant CMS: adds the RFC 5035
-    /// ESS `signing-certificate-v2` signed attribute (#235 TODO #4).
+    /// ESS `signing-certificate-v2` signed attribute.
     ///
     /// The ESS attribute is *signed* (it changes the hashed
     /// `signedAttrs`), so it is built and inserted **before** the RSA
     /// sign step, in canonical SET-OF order. End-to-end CMS conformance
-    /// is gated by the EU-DSS validator (feature plan §5.5); this path
+    /// is gated by the EU-DSS validator; this path
     /// is self-checked by sign→`verify_signer_detached` round-trip and
     /// the attribute's presence in the parsed CMS.
     #[cfg(feature = "signatures")]
     pub fn sign_pades(&self, signed_bytes: &[u8]) -> Result<Vec<u8>> {
+        self.options.ensure_supported()?;
         let ess = crate::signatures::pades::build_signing_certificate_v2(
             &self.credentials.certificate,
             self.options.digest_algorithm,
@@ -137,7 +225,7 @@ impl PdfSigner {
 
     /// Sign producing PAdES-**B-T**: B-B (with ESS) + an RFC 3161
     /// `signature-time-stamp` *unsigned* attribute over the signature
-    /// value (#235 TODO #7). `timestamper` receives the raw signature
+    /// value. `timestamper` receives the raw signature
     /// value (`SignerInfo.signature` content) and returns the DER
     /// `TimeStampToken` — in production this calls a TSA over the
     /// imprint; offline callers pass a pre-fetched token. Because the
@@ -149,6 +237,7 @@ impl PdfSigner {
         signed_bytes: &[u8],
         timestamper: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
     ) -> Result<Vec<u8>> {
+        self.options.ensure_supported()?;
         let ess = crate::signatures::pades::build_signing_certificate_v2(
             &self.credentials.certificate,
             self.options.digest_algorithm,
@@ -172,8 +261,7 @@ impl PdfSigner {
         use cms::cert::x509::Certificate as X509Certificate;
         use der::oid::db::rfc5912::{ID_SHA_1, ID_SHA_256, ID_SHA_384, ID_SHA_512};
         use der::{Decode, Encode};
-        use rsa::pkcs8::DecodePrivateKey;
-        use rsa::{Pkcs1v15Sign, RsaPrivateKey};
+        use rsa::Pkcs1v15Sign;
         use sha1::Sha1;
         use sha2::{Digest, Sha256, Sha384, Sha512};
 
@@ -189,19 +277,23 @@ impl PdfSigner {
         const OID_MSG_DIGEST: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x04];
 
         // ── Pick digest algorithm ───────────────────────────────────────
-        let (digest_oid_bytes, digest_oid, message_digest): (&[u8], _, Vec<u8>) =
-            match self.options.digest_algorithm {
-                DigestAlgorithm::Sha1 => (OID_SHA1, ID_SHA_1, Sha1::digest(signed_bytes).to_vec()),
-                DigestAlgorithm::Sha256 => {
-                    (OID_SHA256, ID_SHA_256, Sha256::digest(signed_bytes).to_vec())
-                },
-                DigestAlgorithm::Sha384 => {
-                    (OID_SHA384, ID_SHA_384, Sha384::digest(signed_bytes).to_vec())
-                },
-                DigestAlgorithm::Sha512 => {
-                    (OID_SHA512, ID_SHA_512, Sha512::digest(signed_bytes).to_vec())
-                },
-            };
+        // §12.8.3.3.1: `adbe.pkcs7.sha1` signs with SHA-1 and encapsulates
+        // the SHA-1 digest of the signed bytes as the SignedData's content;
+        // the messageDigest attribute is then the digest of that content.
+        let encapsulated = (self.options.sub_filter == SignatureSubFilter::Pkcs7Sha1)
+            .then(|| Sha1::digest(signed_bytes).to_vec());
+        let algorithm = if encapsulated.is_some() {
+            DigestAlgorithm::Sha1
+        } else {
+            self.options.digest_algorithm
+        };
+        let content: &[u8] = encapsulated.as_deref().unwrap_or(signed_bytes);
+        let (digest_oid_bytes, digest_oid, message_digest): (&[u8], _, Vec<u8>) = match algorithm {
+            DigestAlgorithm::Sha1 => (OID_SHA1, ID_SHA_1, Sha1::digest(content).to_vec()),
+            DigestAlgorithm::Sha256 => (OID_SHA256, ID_SHA_256, Sha256::digest(content).to_vec()),
+            DigestAlgorithm::Sha384 => (OID_SHA384, ID_SHA_384, Sha384::digest(content).to_vec()),
+            DigestAlgorithm::Sha512 => (OID_SHA512, ID_SHA_512, Sha512::digest(content).to_vec()),
+        };
 
         // ── Parse signer certificate (need issuer + serial for SignerInfo) ──
         let cert = X509Certificate::from_der(&self.credentials.certificate)
@@ -217,36 +309,7 @@ impl PdfSigner {
             .to_der()
             .map_err(|e| Error::InvalidPdf(format!("cannot DER-encode serial: {e}")))?;
 
-        // ── Parse RSA private key (PKCS#8, fall back to PKCS#1) ────────
-        let rsa_key = RsaPrivateKey::from_pkcs8_der(&self.credentials.private_key)
-            .or_else(|_| {
-                use pkcs1::DecodeRsaPrivateKey;
-                RsaPrivateKey::from_pkcs1_der(&self.credentials.private_key)
-            })
-            .map_err(|_| {
-                Error::InvalidPdf("private key is not valid PKCS#8 or PKCS#1 RSA DER".into())
-            })?;
-
-        // ── #230 Phase D: governed RSA modulus-size floor ─────────────
-        // A `strict`/`fips-strict`/`cnsa2` policy refuses to *sign* with
-        // a weak RSA key (NIST SP 800-131A ≥2048; CNSA 2.0 ≥3072) — the
-        // strength gate that `min_security_bits` (algorithm-level)
-        // cannot see, since key size is a property of the key, not the
-        // algorithm id. Default `compat` keeps the floor at 0 (no
-        // behaviour change).
-        let modulus_bits = {
-            use rsa::traits::PublicKeyParts;
-            rsa_key.n().bits()
-        };
-        if crate::crypto::active_policy().rsa_modulus_allowed(modulus_bits)
-            == crate::crypto::Decision::Deny
-        {
-            return Err(Error::Unsupported(format!(
-                "RSA signing key modulus is {modulus_bits} bits; the active crypto \
-                 SecurityPolicy requires at least {} (#230 Phase D)",
-                crate::crypto::active_policy().min_rsa_modulus_bits()
-            )));
-        }
+        let rsa_key = self.rsa_signing_key()?;
 
         // ── Signed attributes ──────────────────────────────────────────
         // Attribute 1: id-contentType = id-data
@@ -270,7 +333,7 @@ impl PdfSigner {
         // signing-certificate-v2 OID is 11 bytes (`06 0B …`) and `0B`
         // > `09`, so ESS sorts strictly LAST. Appending it (only on the
         // PAdES path) therefore keeps the legacy ct‖md bytes
-        // byte-identical (#235 plan Q3) while being canonically correct.
+        // byte-identical while being canonically correct.
         let mut attrs_content = Vec::new();
         attrs_content.extend(&attr_ct);
         attrs_content.extend(&attr_md);
@@ -284,7 +347,7 @@ impl PdfSigner {
         let attrs_for_storage = der_tag(0xA0, &attrs_content);
 
         // ── Sign: hash(signed_attrs SET) → DigestInfo → RSA sign ───────
-        let attrs_hash: Vec<u8> = match self.options.digest_algorithm {
+        let attrs_hash: Vec<u8> = match algorithm {
             DigestAlgorithm::Sha1 => Sha1::digest(&attrs_for_hashing).to_vec(),
             DigestAlgorithm::Sha256 => Sha256::digest(&attrs_for_hashing).to_vec(),
             DigestAlgorithm::Sha384 => Sha384::digest(&attrs_for_hashing).to_vec(),
@@ -303,7 +366,7 @@ impl PdfSigner {
         // RFC 3161 token over the signature value (SignerInfo.signature
         // content). UNSIGNED — does not change the hashed signedAttrs,
         // so the signature stays valid and the signed bytes are
-        // byte-identical to the B-B form (#235 plan §4 / I7).
+        // byte-identical to the B-B form.
         // SignerInfo.unsignedAttrs ::= [1] IMPLICIT SET OF Attribute, so
         // the [1] (0xA1) tag wraps the (single) attribute directly.
         let unsigned_attrs: Option<Vec<u8>> = match timestamper {
@@ -352,8 +415,16 @@ impl PdfSigner {
             // digestAlgorithms SET { SHA-* }
             let digest_algs = der_set(&der_sequence(&der_oid(digest_oid_bytes)));
 
-            // encapContentInfo: id-data, no eContent (detached)
-            let encap_ci = der_sequence(&der_oid(OID_DATA));
+            // encapContentInfo: id-data, with the content for
+            // `adbe.pkcs7.sha1`, without it (detached) otherwise.
+            let encap_ci = match &encapsulated {
+                Some(digest) => {
+                    let mut c = der_oid(OID_DATA);
+                    c.extend(der_tag(0xA0, &der_octet_string(digest)));
+                    der_sequence(&c)
+                },
+                None => der_sequence(&der_oid(OID_DATA)),
+            };
 
             // certificates [0] IMPLICIT: the signer cert DER
             let certs = der_tag(0xA0, &self.credentials.certificate);
@@ -413,7 +484,7 @@ impl PdfSigner {
 }
 
 // Minimal DER/ASN.1 encoders for RFC 5652 SignedData construction now
-// live in `super::der_util` (#235 TODO #2 — single source of truth,
+// live in `super::der_util` (a single source of truth,
 // shared with the PAdES ESS/ts-attr/DSS writers).
 #[cfg(feature = "signatures")]
 use super::der_util::{der_integer, der_octet_string, der_oid, der_sequence, der_set, der_tag};
@@ -431,31 +502,13 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     hex
 }
 
-/// Escape special characters in a PDF string.
-fn escape_pdf_string(s: &str) -> String {
-    let mut result = String::with_capacity(s.len() + 10);
-    for c in s.chars() {
-        match c {
-            '\\' => result.push_str("\\\\"),
-            '(' => result.push_str("\\("),
-            ')' => result.push_str("\\)"),
-            '\n' => result.push_str("\\n"),
-            '\r' => result.push_str("\\r"),
-            '\t' => result.push_str("\\t"),
-            _ => result.push(c),
-        }
-    }
-    result
-}
-
-/// Current time as a PDF date string. Delegates to the single
-/// leap-year-correct implementation; the prior local copy hard-coded
-/// month/day to "0101" and approximated the year as 1970 + days/365,
-/// corrupting every signature /M date (README latent bug). WASM note:
-/// SystemTime::now() in the shared helper still needs cfg-gating if
-/// signatures are ever enabled for wasm32 (currently masked).
-fn format_pdf_date() -> String {
-    super::pdf_date::format_pdf_date_utc()
+/// Encode `s` as a PDF hex string `<AABB...>` holding a text string
+/// (ISO 32000-1 §7.9.2.2): PDFDocEncoding, or UTF-16BE behind the byte-order
+/// mark when the text needs it. Hex syntax needs no escaping. The signature
+/// dictionary's `/Name`, `/Reason`, `/Location` and `/ContactInfo` are text
+/// strings (Table 252), and every writer of them goes through here.
+pub(super) fn pdf_text_hex(s: &str) -> String {
+    format!("<{}>", bytes_to_hex(&crate::object::encode_pdf_text_string(s)))
 }
 
 // SignOptions is re-exported from super::types
@@ -465,16 +518,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_escape_pdf_string() {
-        assert_eq!(escape_pdf_string("Hello"), "Hello");
-        assert_eq!(escape_pdf_string("Hello (World)"), "Hello \\(World\\)");
-        assert_eq!(escape_pdf_string("Line1\nLine2"), "Line1\\nLine2");
-        assert_eq!(escape_pdf_string("Path\\to\\file"), "Path\\\\to\\\\file");
+    fn test_pdf_text_hex_is_a_text_string_not_raw_utf8() {
+        // PDFDocEncoding: 'ó' is the single byte F3.
+        assert_eq!(
+            pdf_text_hex("Aprovado Lógico"),
+            "<41 70 72 6F 76 61 64 6F 20 4C F3 67 69 63 6F>".replace(' ', "")
+        );
+        // UTF-16BE behind its byte-order mark.
+        assert_eq!(pdf_text_hex("東京"), "<FEFF67714EAC>");
+        assert_eq!(pdf_text_hex(""), "<>");
     }
 
     #[test]
     fn test_format_pdf_date() {
-        let date = format_pdf_date();
+        let date = crate::pdf_date::format_pdf_date_utc();
         assert!(date.starts_with("D:"));
         assert!(date.ends_with("Z"));
     }
@@ -496,6 +553,17 @@ mod tests {
     }
 
     #[test]
+    fn test_a_signing_time_without_a_pdf_date_is_an_error_not_1970() {
+        for t in [-1, 253_402_300_800] {
+            let signer = PdfSigner::new(
+                SigningCredentials::new(vec![], vec![]),
+                SignOptions::default().with_signing_time(t),
+            );
+            assert!(signer.build_signature_dictionary().is_err(), "time {t}");
+        }
+    }
+
+    #[test]
     fn test_build_signature_dictionary() {
         let creds = SigningCredentials::new(vec![], vec![]);
         let opts = SignOptions {
@@ -505,12 +573,12 @@ mod tests {
         };
         let signer = PdfSigner::new(creds, opts);
 
-        let dict = signer.build_signature_dictionary();
+        let dict = signer.build_signature_dictionary().unwrap();
         assert!(dict.contains("/Type /Sig"));
         assert!(dict.contains("/Filter /Adobe.PPKLite"));
         assert!(dict.contains("/SubFilter /adbe.pkcs7.detached"));
-        assert!(dict.contains("/Reason (Test signing)"));
-        assert!(dict.contains("/Location (Test City)"));
+        assert!(dict.contains(&format!("/Reason {}", pdf_text_hex("Test signing"))));
+        assert!(dict.contains(&format!("/Location {}", pdf_text_hex("Test City"))));
         assert!(dict.contains("/ByteRange"));
         assert!(dict.contains("/M (D:"));
     }
@@ -578,7 +646,7 @@ mod tests {
         ];
 
         // Legacy path: still Valid, and carries NO ESS attribute
-        // (byte-compat for existing adbe.pkcs7.detached users — plan Q3).
+        // (byte-compat for existing adbe.pkcs7.detached users).
         let legacy = signer.sign(content).unwrap();
         assert_eq!(verify_signer_detached(&legacy, content).unwrap(), SignerVerify::Valid);
         assert!(
@@ -589,7 +657,7 @@ mod tests {
         // PAdES path: the ESS signing-certificate-v2 attr is present AND
         // the signature still verifies (the signed-attrs hash + RSA sign
         // correctly account for the extra signed attribute — the core
-        // TODO #4 correctness check, short of the EU-DSS validator).
+        // correctness check, short of the EU-DSS validator).
         let pades = signer.sign_pades(content).unwrap();
         assert!(
             pades.windows(ESS_OID.len()).any(|w| w == ESS_OID),
@@ -623,7 +691,7 @@ mod tests {
 
         // Offline stub TSA: returns a minimal well-formed DER SEQUENCE
         // standing in for an RFC 3161 TimeStampToken (no network in unit
-        // tests — feature plan §5.1). It must receive the signature
+        // tests). It must receive the signature
         // value to timestamp.
         let seen = std::cell::RefCell::new(Vec::new());
         let token: &dyn Fn(&[u8]) -> Result<Vec<u8>> = &|sig: &[u8]| {
@@ -668,6 +736,7 @@ mod tests {
             valid_from: None,
             valid_to: None,
             contents: Some(b_t.clone()),
+            ..Default::default()
         };
         assert_eq!(classify_pades_level(&info, None), PadesLevel::BT);
         // The plain B-B blob (no ts attr) classifies as BB.
@@ -720,5 +789,62 @@ mod tests {
 
         let result = verify_signer_detached(&cms_blob, content).expect("verify must not error");
         assert_eq!(result, SignerVerify::Valid, "PKCS#12-signed blob must verify as Valid");
+    }
+
+    /// One signature per SubFilter of Table 252, each verified the way that
+    /// SubFilter defines, and each refused for other content.
+    #[test]
+    #[cfg(feature = "signatures")]
+    fn test_each_sub_filter_signs_and_verifies_its_own_form() {
+        use super::super::cms_verify::{
+            verify_signer_encapsulated_sha1, verify_x509_rsa_sha1, SignerVerify,
+        };
+        use super::super::types::SignOptions;
+        use super::super::SigningCredentials;
+
+        let p12_data =
+            std::fs::read("tests/fixtures/test_signing.p12").expect("test fixture must exist");
+        let creds =
+            SigningCredentials::from_pkcs12(&p12_data, "testpass").expect("PKCS#12 must load");
+        let content = b"signed bytes of a revision";
+        let tampered = b"signed bytes of a revisioN";
+        let signer = |sub_filter| {
+            PdfSigner::new(
+                creds.clone(),
+                SignOptions {
+                    sub_filter,
+                    ..Default::default()
+                },
+            )
+        };
+
+        // §12.8.3.3.1: the SHA-1 digest of the content, encapsulated.
+        let pkcs7_sha1 = signer(SignatureSubFilter::Pkcs7Sha1).sign(content).unwrap();
+        assert_eq!(
+            verify_signer_encapsulated_sha1(&pkcs7_sha1, content).unwrap(),
+            SignerVerify::Valid
+        );
+        assert_eq!(
+            verify_signer_encapsulated_sha1(&pkcs7_sha1, tampered).unwrap(),
+            SignerVerify::Invalid
+        );
+
+        // A PKCS#1 signature in an OCTET STRING, checked against /Cert.
+        let x509 = signer(SignatureSubFilter::X509RsaSha1)
+            .sign(content)
+            .unwrap();
+        assert_eq!(x509[0], 0x04, "an OCTET STRING");
+        assert_eq!(
+            verify_x509_rsa_sha1(&x509, &creds.certificate, content).unwrap(),
+            SignerVerify::Valid
+        );
+        assert_eq!(
+            verify_x509_rsa_sha1(&x509, &creds.certificate, tampered).unwrap(),
+            SignerVerify::Invalid
+        );
+        let dict = signer(SignatureSubFilter::X509RsaSha1)
+            .build_signature_dictionary()
+            .unwrap();
+        assert!(dict.contains("/Cert <"), "{dict}");
     }
 }

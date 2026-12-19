@@ -1,5 +1,5 @@
 //! Public configuration and reporting types for destructive redaction
-//! (#231, feature plan §5.1).
+//! (feature plan §5.1).
 //!
 //! These cross every binding surface, so they follow the workspace rule
 //! for public option/report types: `#[non_exhaustive]` + `Default` so a

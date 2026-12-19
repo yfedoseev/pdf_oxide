@@ -56,9 +56,16 @@ fn stream_obj(dict: &str, data: &[u8]) -> Vec<u8> {
 /// whose appearance fills a `/BBox` five times that size. Optionally rotate
 /// the appearance 90 degrees about its own origin, which the fit has to absorb.
 fn stamp_pdf(matrix: &str) -> Vec<u8> {
+    stamp_pdf_with_bbox("[0 0 100 100]", "0 0 0 rg 0 0 100 100 re f", matrix)
+}
+
+/// The same fixture with the appearance's `/BBox` and painted body spelled by
+/// the caller, so a box smaller than `/Rect` — the upscale direction — can be
+/// exercised as well as the shrink the reported case needs.
+fn stamp_pdf_with_bbox(bbox: &str, body: &str, matrix: &str) -> Vec<u8> {
     let ap = stream_obj(
-        &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] {matrix}"),
-        b"0 0 0 rg 0 0 100 100 re f",
+        &format!("/Type /XObject /Subtype /Form /BBox {bbox} {matrix}"),
+        body.as_bytes(),
     );
     let objects = vec![
         obj("<< /Type /Catalog /Pages 2 0 R >>"),
@@ -133,4 +140,99 @@ fn test_rotated_appearance_matrix_is_absorbed_by_the_fit() {
     );
     assert!(x1 < 0.22 && y0 > 0.78, "rotated ink escaped /Rect: x1={x1:.3} y0={y0:.3}");
     assert!(x0 < 0.02 && y1 > 0.98, "rotated ink misses the corner: ({x0:.3},{y1:.3})");
+}
+
+/// A `/Matrix` that only translates still has to be absorbed. §12.5.5 takes the
+/// smallest upright rectangle enclosing the *transformed* corners, so a box
+/// pushed far off the origin must come back onto `/Rect` rather than off the
+/// page — the failure mode the clause's wording exists to prevent.
+#[test]
+fn test_translating_appearance_matrix_is_absorbed_by_the_fit() {
+    let (frac, (x0, y0, x1, y1)) = ink(&stamp_pdf("/Matrix [1 0 0 1 500 500]"));
+
+    assert!(
+        (frac - 0.04).abs() < 0.01,
+        "a translated appearance box must be mapped back onto /Rect, not \
+         painted 500 units off the page; got {frac:.4}"
+    );
+    assert!(x1 < 0.22 && y0 > 0.78, "translated ink escaped /Rect: x1={x1:.3} y0={y0:.3}");
+    assert!(x0 < 0.02 && y1 > 0.98, "translated ink misses the corner: ({x0:.3},{y1:.3})");
+}
+
+/// The other direction. Every case above shrinks a large `/BBox` onto a small
+/// `/Rect`; a fit that only ever divides would pass all of them and still be
+/// wrong. Here the box is 10x10 and the rectangle 20x20, so the appearance must
+/// be scaled **up** to fill it.
+#[test]
+fn test_appearance_smaller_than_its_rect_is_scaled_up() {
+    let (frac, (x0, y0, x1, y1)) =
+        ink(&stamp_pdf_with_bbox("[0 0 10 10]", "0 0 0 rg 0 0 10 10 re f", ""));
+
+    assert!(
+        (frac - 0.04).abs() < 0.01,
+        "a /BBox smaller than /Rect must be scaled up to fill it (4% of the \
+         page), not left at its own 1%; got {frac:.4}"
+    );
+    assert!(x1 < 0.22 && y0 > 0.78, "upscaled ink escaped /Rect: x1={x1:.3} y0={y0:.3}");
+    assert!(x0 < 0.02 && y1 > 0.98, "upscaled ink misses the corner: ({x0:.3},{y1:.3})");
+}
+
+/// Fraction of the page carrying ink, tolerating none — the `ink` helper above
+/// asserts that something was drawn, which is the wrong expectation for an
+/// appearance that correctly shows nothing.
+fn ink_fraction_allowing_none(pdf: &[u8]) -> f64 {
+    let doc = PdfDocument::from_bytes(pdf.to_vec()).expect("synthetic PDF parses");
+    let img = render_page(&doc, 0, &RenderOptions::default()).expect("page renders");
+    let decoded = image::load_from_memory(&img.data)
+        .expect("PNG decodes")
+        .to_rgba8();
+    let (w, h) = decoded.dimensions();
+    let n = decoded
+        .pixels()
+        .filter(|p| p[3] > 0 && (p[0] as u32 + p[1] as u32 + p[2] as u32) / 3 < 250)
+        .count();
+    n as f64 / (w as f64 * h as f64)
+}
+
+/// A degenerate `/BBox` has no scale to compute — §12.5.5's matrix A would
+/// divide by zero — and Table 95 makes `/BBox` a clip, so a zero-area box shows
+/// nothing whichever way it is read.
+///
+/// What must **not** happen is falling through to the pre-§12.5.5 behaviour of
+/// translating to `/Rect`'s corner and painting at the appearance's own scale.
+/// For a full-page appearance that covers the entire page — the exact failure
+/// the fit exists to prevent, reached through the fallback instead of the fit.
+#[test]
+fn test_degenerate_appearance_box_does_not_flood_the_page() {
+    let frac = ink_fraction_allowing_none(&stamp_pdf_with_bbox(
+        "[0 0 0 0]",
+        "0 0 0 rg 0 0 100 100 re f",
+        "",
+    ));
+    assert!(
+        frac < 0.10,
+        "a zero-area /BBox must not paint the page at the appearance's own scale; got {frac:.4}"
+    );
+}
+
+/// A missing `/BBox` is a different case and must keep its recovery. Table 95
+/// requires the entry, so an appearance without one is malformed rather than
+/// empty, and dropping it silently would lose content a reader can still place.
+#[test]
+fn test_appearance_without_a_bbox_is_still_drawn() {
+    let ap = stream_obj("/Type /XObject /Subtype /Form", b"0 0 0 rg 0 0 20 20 re f");
+    let objects = vec![
+        obj("<< /Type /Catalog /Pages 2 0 R >>"),
+        obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+               /Contents 4 0 R /Annots [5 0 R] >>"),
+        stream_obj("", b""),
+        obj("<< /Type /Annot /Subtype /Stamp /Rect [0 0 20 20] /F 4 /AP << /N 6 0 R >> >>"),
+        ap,
+    ];
+    let frac = ink_fraction_allowing_none(&build_pdf(&objects));
+    assert!(
+        frac > 0.01,
+        "an appearance with no /BBox must still be placed at /Rect's corner rather than dropped; got {frac:.4}"
+    );
 }

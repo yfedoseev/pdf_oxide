@@ -11,6 +11,13 @@
 
 #include <pdf_oxide_c/pdf_oxide.h>
 
+/* Raise a classed pdfoxide_error; check a handle's kind; check an argument's
+ * count or length (defined below). */
+static void pdfox_raise_msg(int32_t code, const char *op, const char *msg);
+static void *handle_addr(SEXP ext, const char *kind);
+static uintptr_t count_arg(SEXP v, const char *what, int min, const char *op);
+static void require_length(SEXP v, uintptr_t want, const char *what, const char *op);
+
 /* ── external-pointer finalizers ─────────────────────────────────────────── */
 static void doc_finalizer(SEXP ext) {
     PdfDocument *h = (PdfDocument *)R_ExternalPtrAddr(ext);
@@ -28,26 +35,26 @@ static void pdf_finalizer(SEXP ext) {
 }
 
 static SEXP wrap_doc(PdfDocument *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide document"), R_NilValue));
     R_RegisterCFinalizerEx(ext, doc_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 static SEXP wrap_pdf(Pdf *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide pdf"), R_NilValue));
     R_RegisterCFinalizerEx(ext, pdf_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 
 static PdfDocument *doc_ptr(SEXP ext) {
-    PdfDocument *h = (PdfDocument *)R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: document handle is closed");
+    PdfDocument *h = (PdfDocument *)handle_addr(ext, "pdfoxide document");
+    if (!h) pdfox_raise_msg(1, "doc", "pdf_oxide: document handle is closed");
     return h;
 }
 static Pdf *pdf_ptr(SEXP ext) {
-    Pdf *h = (Pdf *)R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: pdf handle is closed");
+    Pdf *h = (Pdf *)handle_addr(ext, "pdfoxide pdf");
+    if (!h) pdfox_raise_msg(1, "pdf", "pdf_oxide: pdf handle is closed");
     return h;
 }
 
@@ -57,12 +64,16 @@ static Pdf *pdf_ptr(SEXP ext) {
 static void pdfox_raise(int32_t code, const char *op) {
     char msg[256];
     snprintf(msg, sizeof msg, "pdf_oxide: %s failed (error code %d)", op, code);
+    pdfox_raise_msg(code, op, msg);
+}
+/* As pdfox_raise, with the condition's message given. */
+static void pdfox_raise_msg(int32_t code, const char *op, const char *msg) {
     SEXP cond = PROTECT(Rf_allocVector(VECSXP, 4));
     SEXP nms = PROTECT(Rf_allocVector(STRSXP, 4));
-    SET_VECTOR_ELT(cond, 0, Rf_mkString(msg));       SET_STRING_ELT(nms, 0, Rf_mkChar("message"));
+    SET_VECTOR_ELT(cond, 0, Rf_ScalarString(Rf_mkCharCE(msg, CE_UTF8)));       SET_STRING_ELT(nms, 0, Rf_mkChar("message"));
     SET_VECTOR_ELT(cond, 1, R_NilValue);             SET_STRING_ELT(nms, 1, Rf_mkChar("call"));
     SET_VECTOR_ELT(cond, 2, Rf_ScalarInteger(code)); SET_STRING_ELT(nms, 2, Rf_mkChar("code"));
-    SET_VECTOR_ELT(cond, 3, Rf_mkString(op));        SET_STRING_ELT(nms, 3, Rf_mkChar("op"));
+    SET_VECTOR_ELT(cond, 3, Rf_ScalarString(Rf_mkCharCE(op, CE_UTF8)));        SET_STRING_ELT(nms, 3, Rf_mkChar("op"));
     Rf_setAttrib(cond, R_NamesSymbol, nms);
     SEXP cls = PROTECT(Rf_allocVector(STRSXP, 3));
     SET_STRING_ELT(cls, 0, Rf_mkChar("pdfoxide_error"));
@@ -74,12 +85,37 @@ static void pdfox_raise(int32_t code, const char *op) {
     UNPROTECT(4); /* not reached */
 }
 
+/* The address an external pointer of the given kind holds (NULL once it is
+ * closed). Every handle is tagged with its kind when it is made; a value that
+ * is not an external pointer, or is one made for another kind (an R object
+ * re-classed by hand, say), raises a pdfoxide_error with code 1 (invalid
+ * argument) instead of reaching the core as the wrong type. */
+static void *handle_addr(SEXP ext, const char *kind) {
+    if (TYPEOF(ext) != EXTPTRSXP || R_ExternalPtrTag(ext) != Rf_install(kind)) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "pdf_oxide: expected a %s handle", kind + strlen("pdfoxide "));
+        pdfox_raise_msg(1, "handle", msg);
+    }
+    return R_ExternalPtrAddr(ext);
+}
+
 static SEXP take_string(char *s, int32_t code, const char *op) {
     if (s == NULL) pdfox_raise(code, op);
-    SEXP out = PROTECT(Rf_mkString(s));
+    SEXP out = PROTECT(Rf_ScalarString(Rf_mkCharCE(s, CE_UTF8)));
     free_string(s);
     UNPROTECT(1);
     return out;
+}
+
+/* A C string return that may be absent: the C ABI signals "no value" with a
+ * null return and code 0, and a failure with a null return and a non-zero
+ * code. Absent gives NA_character_; a failure raises. */
+static SEXP take_optional_string(char *s, int32_t code, const char *op) {
+    if (s == NULL) {
+        if (code != 0) pdfox_raise(code, op);
+        return Rf_ScalarString(NA_STRING);
+    }
+    return take_string(s, code, op);
 }
 
 /* ── Pdf builder ─────────────────────────────────────────────────────────── */
@@ -235,115 +271,85 @@ static SEXP make_bbox(float x, float y, float w, float h) {
     return bb;
 }
 
-SEXP r_doc_extract_chars(SEXP ext, SEXP page) {
-    int32_t code = 0;
-    FfiCharList *list =
-        pdf_document_extract_chars(doc_ptr(ext), Rf_asInteger(page), &code);
-    if (!list) pdfox_raise(code, "extract_chars");
-    int32_t n = pdf_oxide_char_count(list);
-    if (n < 0) n = 0;
-    SEXP out = PROTECT(Rf_allocVector(VECSXP, n));
-    for (int32_t i = 0; i < n; i++) {
-        code = 0;
-        uint32_t cp = pdf_oxide_char_get_char(list, i, &code);
-        if (code != 0) { pdf_oxide_char_list_free(list); pdfox_raise(code, "extract_chars"); }
-        float x = 0, y = 0, w = 0, h = 0;
-        code = 0;
-        pdf_oxide_char_get_bbox(list, i, &x, &y, &w, &h, &code);
-        if (code != 0) { pdf_oxide_char_list_free(list); pdfox_raise(code, "extract_chars"); }
-        code = 0;
-        char *fn = pdf_oxide_char_get_font_name(list, i, &code);
-        if (!fn) { pdf_oxide_char_list_free(list); pdfox_raise(code, "extract_chars"); }
-        code = 0;
-        float fs = pdf_oxide_char_get_font_size(list, i, &code);
-        SEXP rec = PROTECT(Rf_allocVector(VECSXP, 4));
-        SEXP nms = PROTECT(Rf_allocVector(STRSXP, 4));
-        SET_VECTOR_ELT(rec, 0, Rf_ScalarInteger((int)cp));      SET_STRING_ELT(nms, 0, Rf_mkChar("character"));
-        SET_VECTOR_ELT(rec, 1, make_bbox(x, y, w, h));          SET_STRING_ELT(nms, 1, Rf_mkChar("bbox"));
-        SEXP fnstr = PROTECT(Rf_mkChar(fn)); free_string(fn);
-        SET_VECTOR_ELT(rec, 2, Rf_ScalarString(fnstr));         SET_STRING_ELT(nms, 2, Rf_mkChar("font_name"));
-        SET_VECTOR_ELT(rec, 3, Rf_ScalarReal(fs));              SET_STRING_ELT(nms, 3, Rf_mkChar("font_size"));
-        Rf_setAttrib(rec, R_NamesSymbol, nms);
-        SET_VECTOR_ELT(out, i, rec);
-        UNPROTECT(3);
+/* ── Whole-list records ──────────────────────────────────────────────────────
+ * pdf_oxide_*_list_records answer every word, character, line or table of a
+ * list in one call: an array of plain structs whose strings are borrowed from
+ * the list (pointer and length, no NUL) until it is freed, so nothing is freed
+ * per field. */
+
+/* A borrowed string as an R CHARSXP; an absent one (a table cell past the end
+ * of its row) reads as empty, in every binding. A string past R's length limit
+ * raises, after `free_list` frees `list`. */
+static SEXP borrowed_char(PdfOxideStr s, void (*free_list)(void *), void *list,
+                          const char *op) {
+    if (!s.ptr) return Rf_mkChar("");
+    if (s.len > INT32_MAX) {
+        free_list(list);
+        pdfox_raise(1, op);
     }
-    pdf_oxide_char_list_free(list);
-    UNPROTECT(1);
-    return out;
+    return Rf_mkCharLenCE(s.ptr, (int)s.len, CE_UTF8);
 }
 
-SEXP r_doc_extract_words(SEXP ext, SEXP page) {
-    int32_t code = 0;
-    FfiWordList *list =
-        pdf_document_extract_words(doc_ptr(ext), Rf_asInteger(page), &code);
-    if (!list) pdfox_raise(code, "extract_words");
-    int32_t n = pdf_oxide_word_count(list);
+static void free_word_list(void *l) { pdf_oxide_word_list_free((FfiWordList *)l); }
+static void free_line_list(void *l) { pdf_oxide_line_list_free((FfiTextLineList *)l); }
+static void free_char_list(void *l) { pdf_oxide_char_list_free((FfiCharList *)l); }
+static void free_table_list(void *l) { pdf_oxide_table_list_free((FfiTableList *)l); }
+
+/* A word list as R records: every field, or (`in_rect`) the text, box,
+ * sequence and rotation the region read gives. Frees the list. */
+static SEXP words_from_list(FfiWordList *list, bool in_rect, const char *op) {
+    int32_t n = 0, code = 0;
+    const PdfOxideWordRecord *recs = pdf_oxide_word_list_records(list, &n, &code);
+    if (code != 0) { pdf_oxide_word_list_free(list); pdfox_raise(code, op); }
     if (n < 0) n = 0;
     SEXP out = PROTECT(Rf_allocVector(VECSXP, n));
     for (int32_t i = 0; i < n; i++) {
-        code = 0;
-        char *txt = pdf_oxide_word_get_text(list, i, &code);
-        if (!txt) { pdf_oxide_word_list_free(list); pdfox_raise(code, "extract_words"); }
-        float x = 0, y = 0, w = 0, h = 0;
-        code = 0;
-        pdf_oxide_word_get_bbox(list, i, &x, &y, &w, &h, &code);
-        if (code != 0) { free_string(txt); pdf_oxide_word_list_free(list); pdfox_raise(code, "extract_words"); }
-        code = 0;
-        char *fn = pdf_oxide_word_get_font_name(list, i, &code);
-        if (!fn) { free_string(txt); pdf_oxide_word_list_free(list); pdfox_raise(code, "extract_words"); }
-        code = 0;
-        float fs = pdf_oxide_word_get_font_size(list, i, &code);
-        code = 0;
-        bool bold = pdf_oxide_word_is_bold(list, i, &code);
-        code = 0;
-        int64_t seq = pdf_oxide_word_get_sequence(list, i, &code);
-        code = 0;
-        float rot = pdf_oxide_word_get_rotation(list, i, &code);
-        SEXP rec = PROTECT(Rf_allocVector(VECSXP, 7));
-        SEXP nms = PROTECT(Rf_allocVector(STRSXP, 7));
-        SEXP txtstr = PROTECT(Rf_mkChar(txt)); free_string(txt);
+        const PdfOxideWordRecord *r = &recs[i];
+        int nf = in_rect ? 4 : 7;
+        SEXP rec = PROTECT(Rf_allocVector(VECSXP, nf));
+        SEXP nms = PROTECT(Rf_allocVector(STRSXP, nf));
+        SEXP txtstr = PROTECT(borrowed_char(r->text, free_word_list, list, op));
         SET_VECTOR_ELT(rec, 0, Rf_ScalarString(txtstr));        SET_STRING_ELT(nms, 0, Rf_mkChar("text"));
-        SET_VECTOR_ELT(rec, 1, make_bbox(x, y, w, h));          SET_STRING_ELT(nms, 1, Rf_mkChar("bbox"));
-        SEXP fnstr = PROTECT(Rf_mkChar(fn)); free_string(fn);
-        SET_VECTOR_ELT(rec, 2, Rf_ScalarString(fnstr));         SET_STRING_ELT(nms, 2, Rf_mkChar("font_name"));
-        SET_VECTOR_ELT(rec, 3, Rf_ScalarReal(fs));              SET_STRING_ELT(nms, 3, Rf_mkChar("font_size"));
-        SET_VECTOR_ELT(rec, 4, Rf_ScalarLogical(bold));         SET_STRING_ELT(nms, 4, Rf_mkChar("bold"));
-        SET_VECTOR_ELT(rec, 5, Rf_ScalarReal((double)seq));     SET_STRING_ELT(nms, 5, Rf_mkChar("sequence"));
-        SET_VECTOR_ELT(rec, 6, Rf_ScalarReal(rot));             SET_STRING_ELT(nms, 6, Rf_mkChar("rotation_degrees"));
+        SET_VECTOR_ELT(rec, 1, make_bbox(r->x, r->y, r->width, r->height));
+        SET_STRING_ELT(nms, 1, Rf_mkChar("bbox"));
+        if (in_rect) {
+            SET_VECTOR_ELT(rec, 2, Rf_ScalarReal((double)r->sequence)); SET_STRING_ELT(nms, 2, Rf_mkChar("sequence"));
+            SET_VECTOR_ELT(rec, 3, Rf_ScalarReal(r->rotation_degrees)); SET_STRING_ELT(nms, 3, Rf_mkChar("rotation_degrees"));
+            UNPROTECT(1);
+        } else {
+            SEXP fnstr = PROTECT(borrowed_char(r->font_name, free_word_list, list, op));
+            SET_VECTOR_ELT(rec, 2, Rf_ScalarString(fnstr));         SET_STRING_ELT(nms, 2, Rf_mkChar("font_name"));
+            SET_VECTOR_ELT(rec, 3, Rf_ScalarReal(r->font_size));    SET_STRING_ELT(nms, 3, Rf_mkChar("font_size"));
+            SET_VECTOR_ELT(rec, 4, Rf_ScalarLogical(r->is_bold != 0)); SET_STRING_ELT(nms, 4, Rf_mkChar("bold"));
+            SET_VECTOR_ELT(rec, 5, Rf_ScalarReal((double)r->sequence)); SET_STRING_ELT(nms, 5, Rf_mkChar("sequence"));
+            SET_VECTOR_ELT(rec, 6, Rf_ScalarReal(r->rotation_degrees)); SET_STRING_ELT(nms, 6, Rf_mkChar("rotation_degrees"));
+            UNPROTECT(2);
+        }
         Rf_setAttrib(rec, R_NamesSymbol, nms);
         SET_VECTOR_ELT(out, i, rec);
-        UNPROTECT(4);
+        UNPROTECT(2);
     }
     pdf_oxide_word_list_free(list);
     UNPROTECT(1);
     return out;
 }
 
-SEXP r_doc_extract_text_lines(SEXP ext, SEXP page) {
-    int32_t code = 0;
-    FfiTextLineList *list =
-        pdf_document_extract_text_lines(doc_ptr(ext), Rf_asInteger(page), &code);
-    if (!list) pdfox_raise(code, "extract_text_lines");
-    int32_t n = pdf_oxide_line_count(list);
+/* A text-line list as R records. Frees the list. */
+static SEXP lines_from_list(FfiTextLineList *list, const char *op) {
+    int32_t n = 0, code = 0;
+    const PdfOxideLineRecord *recs = pdf_oxide_line_list_records(list, &n, &code);
+    if (code != 0) { pdf_oxide_line_list_free(list); pdfox_raise(code, op); }
     if (n < 0) n = 0;
     SEXP out = PROTECT(Rf_allocVector(VECSXP, n));
     for (int32_t i = 0; i < n; i++) {
-        code = 0;
-        char *txt = pdf_oxide_line_get_text(list, i, &code);
-        if (!txt) { pdf_oxide_line_list_free(list); pdfox_raise(code, "extract_text_lines"); }
-        float x = 0, y = 0, w = 0, h = 0;
-        code = 0;
-        pdf_oxide_line_get_bbox(list, i, &x, &y, &w, &h, &code);
-        if (code != 0) { free_string(txt); pdf_oxide_line_list_free(list); pdfox_raise(code, "extract_text_lines"); }
-        code = 0;
-        int32_t wc = pdf_oxide_line_get_word_count(list, i, &code);
-        if (code != 0) { free_string(txt); pdf_oxide_line_list_free(list); pdfox_raise(code, "extract_text_lines"); }
+        const PdfOxideLineRecord *r = &recs[i];
         SEXP rec = PROTECT(Rf_allocVector(VECSXP, 3));
         SEXP nms = PROTECT(Rf_allocVector(STRSXP, 3));
-        SEXP txtstr = PROTECT(Rf_mkChar(txt)); free_string(txt);
+        SEXP txtstr = PROTECT(borrowed_char(r->text, free_line_list, list, op));
         SET_VECTOR_ELT(rec, 0, Rf_ScalarString(txtstr));        SET_STRING_ELT(nms, 0, Rf_mkChar("text"));
-        SET_VECTOR_ELT(rec, 1, make_bbox(x, y, w, h));          SET_STRING_ELT(nms, 1, Rf_mkChar("bbox"));
-        SET_VECTOR_ELT(rec, 2, Rf_ScalarInteger(wc));           SET_STRING_ELT(nms, 2, Rf_mkChar("word_count"));
+        SET_VECTOR_ELT(rec, 1, make_bbox(r->x, r->y, r->width, r->height));
+        SET_STRING_ELT(nms, 1, Rf_mkChar("bbox"));
+        SET_VECTOR_ELT(rec, 2, Rf_ScalarInteger(r->word_count)); SET_STRING_ELT(nms, 2, Rf_mkChar("word_count"));
         Rf_setAttrib(rec, R_NamesSymbol, nms);
         SET_VECTOR_ELT(out, i, rec);
         UNPROTECT(3);
@@ -353,42 +359,31 @@ SEXP r_doc_extract_text_lines(SEXP ext, SEXP page) {
     return out;
 }
 
-SEXP r_doc_extract_tables(SEXP ext, SEXP page) {
-    int32_t code = 0;
-    FfiTableList *list =
-        pdf_document_extract_tables(doc_ptr(ext), Rf_asInteger(page), &code);
-    if (!list) pdfox_raise(code, "extract_tables");
-    int32_t n = pdf_oxide_table_count(list);
+/* A table list as R records, cells as a rows×cols character matrix
+ * (column-major as R expects). Frees the list. */
+static SEXP tables_from_list(FfiTableList *list, const char *op) {
+    int32_t n = 0, code = 0;
+    const PdfOxideTableRecord *recs = pdf_oxide_table_list_records(list, &n, &code);
+    if (code != 0) { pdf_oxide_table_list_free(list); pdfox_raise(code, op); }
     if (n < 0) n = 0;
     SEXP out = PROTECT(Rf_allocVector(VECSXP, n));
     for (int32_t i = 0; i < n; i++) {
-        code = 0;
-        int32_t rows = pdf_oxide_table_get_row_count(list, i, &code);
-        if (code != 0) { pdf_oxide_table_list_free(list); pdfox_raise(code, "extract_tables"); }
-        code = 0;
-        int32_t cols = pdf_oxide_table_get_col_count(list, i, &code);
-        if (code != 0) { pdf_oxide_table_list_free(list); pdfox_raise(code, "extract_tables"); }
-        code = 0;
-        bool hdr = pdf_oxide_table_has_header(list, i, &code);
-        if (code != 0) { pdf_oxide_table_list_free(list); pdfox_raise(code, "extract_tables"); }
-        if (rows < 0) rows = 0;
-        if (cols < 0) cols = 0;
-        /* cells: a rows×cols character matrix (column-major as R expects). */
+        const PdfOxideTableRecord *t = &recs[i];
+        int32_t rows = t->row_count < 0 ? 0 : t->row_count;
+        int32_t cols = t->col_count < 0 ? 0 : t->col_count;
         SEXP cells = PROTECT(Rf_allocMatrix(STRSXP, rows, cols));
         for (int32_t r = 0; r < rows; r++) {
             for (int32_t c = 0; c < cols; c++) {
-                code = 0;
-                char *cell = pdf_oxide_table_get_cell_text(list, i, r, c, &code);
-                if (!cell) { pdf_oxide_table_list_free(list); pdfox_raise(code, "extract_tables"); }
-                SET_STRING_ELT(cells, r + c * rows, Rf_mkChar(cell));
-                free_string(cell);
+                SET_STRING_ELT(cells, r + c * rows,
+                               borrowed_char(t->cells[(size_t)r * cols + c],
+                                             free_table_list, list, op));
             }
         }
         SEXP rec = PROTECT(Rf_allocVector(VECSXP, 4));
         SEXP nms = PROTECT(Rf_allocVector(STRSXP, 4));
         SET_VECTOR_ELT(rec, 0, Rf_ScalarInteger(rows));         SET_STRING_ELT(nms, 0, Rf_mkChar("row_count"));
         SET_VECTOR_ELT(rec, 1, Rf_ScalarInteger(cols));         SET_STRING_ELT(nms, 1, Rf_mkChar("col_count"));
-        SET_VECTOR_ELT(rec, 2, Rf_ScalarLogical(hdr));          SET_STRING_ELT(nms, 2, Rf_mkChar("has_header"));
+        SET_VECTOR_ELT(rec, 2, Rf_ScalarLogical(t->has_header != 0)); SET_STRING_ELT(nms, 2, Rf_mkChar("has_header"));
         SET_VECTOR_ELT(rec, 3, cells);                          SET_STRING_ELT(nms, 3, Rf_mkChar("cells"));
         Rf_setAttrib(rec, R_NamesSymbol, nms);
         SET_VECTOR_ELT(out, i, rec);
@@ -397,6 +392,142 @@ SEXP r_doc_extract_tables(SEXP ext, SEXP page) {
     pdf_oxide_table_list_free(list);
     UNPROTECT(1);
     return out;
+}
+
+/* A numeric vector of `n` floats. */
+static SEXP float_vector(const float *v, int n) {
+    SEXP out = PROTECT(Rf_allocVector(REALSXP, n));
+    for (int k = 0; k < n; k++) REAL(out)[k] = v[k];
+    UNPROTECT(1);
+    return out;
+}
+
+/* A character list as R records: the five basic fields, or (`metrics`) all
+ * fifteen. Frees the list. */
+static SEXP chars_from_list(FfiCharList *list, bool metrics, const char *op) {
+    static const char *fields[] = {"character", "bbox", "font_name", "font_size", "synthetic",
+                                   "ascent", "descent", "rendered_advance", "matrix",
+                                   "sequence", "font_ascent", "font_descent", "color",
+                                   "stroke_color", "render_mode"};
+    int32_t n = 0, code = 0;
+    const PdfOxideCharRecord *recs = pdf_oxide_char_list_records(list, &n, &code);
+    if (code != 0) { pdf_oxide_char_list_free(list); pdfox_raise(code, op); }
+    if (n < 0) n = 0;
+    int nf = metrics ? 15 : 5;
+    SEXP out = PROTECT(Rf_allocVector(VECSXP, n));
+    for (int32_t i = 0; i < n; i++) {
+        const PdfOxideCharRecord *r = &recs[i];
+        SEXP rec = PROTECT(Rf_allocVector(VECSXP, nf));
+        SEXP nms = PROTECT(Rf_allocVector(STRSXP, nf));
+        for (int k = 0; k < nf; k++) SET_STRING_ELT(nms, k, Rf_mkChar(fields[k]));
+        SET_VECTOR_ELT(rec, 0, Rf_ScalarInteger((int)r->character));
+        SET_VECTOR_ELT(rec, 1, make_bbox(r->x, r->y, r->width, r->height));
+        SEXP fnstr = PROTECT(borrowed_char(r->font_name, free_char_list, list, op));
+        SET_VECTOR_ELT(rec, 2, Rf_ScalarString(fnstr));
+        SET_VECTOR_ELT(rec, 3, Rf_ScalarReal(r->font_size));
+        SET_VECTOR_ELT(rec, 4, Rf_ScalarLogical(r->synthetic != 0));
+        if (metrics) {
+            SET_VECTOR_ELT(rec, 5, Rf_ScalarReal(r->ascent));
+            SET_VECTOR_ELT(rec, 6, Rf_ScalarReal(r->descent));
+            SET_VECTOR_ELT(rec, 7, Rf_ScalarReal(r->rendered_advance));
+            SET_VECTOR_ELT(rec, 8, r->has_matrix ? float_vector(r->matrix, 6) : R_NilValue);
+            SET_VECTOR_ELT(rec, 9, Rf_ScalarReal((double)r->sequence));
+            SET_VECTOR_ELT(rec, 10, r->has_font_ascent ? Rf_ScalarReal(r->font_ascent) : R_NilValue);
+            SET_VECTOR_ELT(rec, 11, r->has_font_descent ? Rf_ScalarReal(r->font_descent) : R_NilValue);
+            SET_VECTOR_ELT(rec, 12, float_vector(r->color, 3));
+            SET_VECTOR_ELT(rec, 13, r->has_stroke_color ? float_vector(r->stroke_color, 3) : R_NilValue);
+            SET_VECTOR_ELT(rec, 14, Rf_ScalarInteger((int)r->render_mode));
+        }
+        Rf_setAttrib(rec, R_NamesSymbol, nms);
+        SET_VECTOR_ELT(out, i, rec);
+        UNPROTECT(3);
+    }
+    pdf_oxide_char_list_free(list);
+    UNPROTECT(1);
+    return out;
+}
+
+SEXP r_doc_extract_chars(SEXP ext, SEXP page) {
+    int32_t code = 0;
+    FfiCharList *list =
+        pdf_document_extract_chars(doc_ptr(ext), Rf_asInteger(page), &code);
+    if (!list) pdfox_raise(code, "extract_chars");
+    return chars_from_list(list, false, "extract_chars");
+}
+
+/* One read of pdf_document_read_json: `page` -1 for a document read, `arg`
+ * NULL or a string. */
+SEXP r_doc_read_json(SEXP ext, SEXP name, SEXP page, SEXP arg) {
+    int32_t code = 0;
+    const char *a = Rf_isNull(arg) ? NULL : CHAR(STRING_ELT(arg, 0));
+    return take_string(
+        pdf_document_read_json(doc_ptr(ext), CHAR(STRING_ELT(name, 0)), Rf_asInteger(page), a, &code),
+        code, CHAR(STRING_ELT(name, 0)));
+}
+
+/* One _with_options conversion: `kind` 0 Markdown, 1 HTML, 2 plain text;
+ * `page` -1 converts every page. */
+SEXP r_doc_convert_with_options(SEXP ext, SEXP kind, SEXP page, SEXP options) {
+    int32_t code = 0;
+    int k = Rf_asInteger(kind), pg = Rf_asInteger(page);
+    const char *o = CHAR(STRING_ELT(options, 0));
+    PdfDocument *d = doc_ptr(ext);
+    char *s = NULL;
+    if (pg >= 0) {
+        s = k == 0 ? pdf_document_to_markdown_with_options(d, pg, o, &code)
+          : k == 1 ? pdf_document_to_html_with_options(d, pg, o, &code)
+                   : pdf_document_to_plain_text_with_options(d, pg, o, &code);
+    } else {
+        s = k == 0 ? pdf_document_to_markdown_all_with_options(d, o, &code)
+          : k == 1 ? pdf_document_to_html_all_with_options(d, o, &code)
+                   : pdf_document_to_plain_text_all_with_options(d, o, &code);
+    }
+    return take_string(s, code, "convert_with_options");
+}
+
+/* The text spans of a page in a reading order, as the elements JSON. */
+SEXP r_doc_spans_json(SEXP ext, SEXP page, SEXP order) {
+    int32_t code = 0;
+    FfiElementList *list = pdf_page_get_elements_with_reading_order(
+        doc_ptr(ext), Rf_asInteger(page), Rf_asInteger(order), &code);
+    if (!list) pdfox_raise(code, "page_spans");
+    code = 0;
+    char *json = pdf_oxide_elements_to_json(list, &code);
+    pdf_oxide_elements_free(list);
+    return take_string(json, code, "page_spans");
+}
+
+/* The characters of a page in a reading order, with their metrics. */
+SEXP r_doc_extract_chars_ordered(SEXP ext, SEXP page, SEXP order) {
+    int32_t code = 0;
+    FfiCharList *list = pdf_document_extract_chars_with_reading_order(
+        doc_ptr(ext), Rf_asInteger(page), Rf_asInteger(order), &code);
+    if (!list) pdfox_raise(code, "extract_chars");
+    return chars_from_list(list, true, "extract_chars");
+}
+
+SEXP r_doc_extract_words(SEXP ext, SEXP page) {
+    int32_t code = 0;
+    FfiWordList *list =
+        pdf_document_extract_words(doc_ptr(ext), Rf_asInteger(page), &code);
+    if (!list) pdfox_raise(code, "extract_words");
+    return words_from_list(list, false, "extract_words");
+}
+
+SEXP r_doc_extract_text_lines(SEXP ext, SEXP page) {
+    int32_t code = 0;
+    FfiTextLineList *list =
+        pdf_document_extract_text_lines(doc_ptr(ext), Rf_asInteger(page), &code);
+    if (!list) pdfox_raise(code, "extract_text_lines");
+    return lines_from_list(list, "extract_text_lines");
+}
+
+SEXP r_doc_extract_tables(SEXP ext, SEXP page) {
+    int32_t code = 0;
+    FfiTableList *list =
+        pdf_document_extract_tables(doc_ptr(ext), Rf_asInteger(page), &code);
+    if (!list) pdfox_raise(code, "extract_tables");
+    return tables_from_list(list, "extract_tables");
 }
 
 /* ── Phase-2 element extraction ──────────────────────────────────────────────
@@ -428,11 +559,11 @@ SEXP r_doc_embedded_fonts(SEXP ext, SEXP page) {
         bool sub = pdf_oxide_font_is_subset(list, i, &code) != 0;
         SEXP rec = PROTECT(Rf_allocVector(VECSXP, 5));
         SEXP nms = PROTECT(Rf_allocVector(STRSXP, 5));
-        SEXP nstr = PROTECT(Rf_mkChar(name)); free_string(name);
+        SEXP nstr = PROTECT(Rf_mkCharCE(name, CE_UTF8)); free_string(name);
         SET_VECTOR_ELT(rec, 0, Rf_ScalarString(nstr));          SET_STRING_ELT(nms, 0, Rf_mkChar("name"));
-        SEXP tstr = PROTECT(Rf_mkChar(type)); free_string(type);
+        SEXP tstr = PROTECT(Rf_mkCharCE(type, CE_UTF8)); free_string(type);
         SET_VECTOR_ELT(rec, 1, Rf_ScalarString(tstr));          SET_STRING_ELT(nms, 1, Rf_mkChar("type"));
-        SEXP estr = PROTECT(Rf_mkChar(enc)); free_string(enc);
+        SEXP estr = PROTECT(Rf_mkCharCE(enc, CE_UTF8)); free_string(enc);
         SET_VECTOR_ELT(rec, 2, Rf_ScalarString(estr));          SET_STRING_ELT(nms, 2, Rf_mkChar("encoding"));
         SET_VECTOR_ELT(rec, 3, Rf_ScalarLogical(emb));          SET_STRING_ELT(nms, 3, Rf_mkChar("embedded"));
         SET_VECTOR_ELT(rec, 4, Rf_ScalarLogical(sub));          SET_STRING_ELT(nms, 4, Rf_mkChar("subset"));
@@ -443,6 +574,43 @@ SEXP r_doc_embedded_fonts(SEXP ext, SEXP page) {
     pdf_oxide_font_list_free(list);
     UNPROTECT(1);
     return out;
+}
+
+/* Where an image is drawn, read before any owned field so an accessor error
+ * leaves nothing else to free. */
+typedef struct {
+    bool has_bbox;
+    float bbox[4];   /* x, y, width, height */
+    int32_t rotation;
+    float matrix[6]; /* a b c d e f */
+} image_placement;
+
+/* Fill `pl` for image `i`; returns 0 or the failing accessor's error code. */
+static int32_t read_image_placement(const FfiImageList *list, int32_t i, image_placement *pl) {
+    int32_t code = 0;
+    pl->has_bbox = pdf_oxide_image_get_bbox(list, i, &pl->bbox[0], &pl->bbox[1],
+                                            &pl->bbox[2], &pl->bbox[3], &code);
+    if (code != 0) return code;
+    pl->rotation = pdf_oxide_image_get_rotation(list, i, &code);
+    if (code != 0) return code;
+    pdf_oxide_image_get_matrix(list, i, pl->matrix, &code);
+    return code;
+}
+
+/* Set the `bbox` (NULL when absent), `rotation` and `matrix` elements of an
+ * Image record at slots `at`, `at + 1`, `at + 2`. */
+static void set_image_placement(SEXP rec, SEXP nms, int at, const image_placement *pl) {
+    SET_VECTOR_ELT(rec, at, pl->has_bbox
+        ? make_bbox(pl->bbox[0], pl->bbox[1], pl->bbox[2], pl->bbox[3])
+        : R_NilValue);
+    SET_STRING_ELT(nms, at, Rf_mkChar("bbox"));
+    SET_VECTOR_ELT(rec, at + 1, Rf_ScalarInteger(pl->rotation));
+    SET_STRING_ELT(nms, at + 1, Rf_mkChar("rotation"));
+    SEXP m = PROTECT(Rf_allocVector(REALSXP, 6));
+    for (int k = 0; k < 6; k++) REAL(m)[k] = pl->matrix[k];
+    SET_VECTOR_ELT(rec, at + 2, m);
+    SET_STRING_ELT(nms, at + 2, Rf_mkChar("matrix"));
+    UNPROTECT(1);
 }
 
 SEXP r_doc_embedded_images(SEXP ext, SEXP page) {
@@ -463,6 +631,9 @@ SEXP r_doc_embedded_images(SEXP ext, SEXP page) {
         code = 0;
         int32_t bpc = pdf_oxide_image_get_bits_per_component(list, i, &code);
         if (code != 0) { pdf_oxide_image_list_free(list); pdfox_raise(code, "embedded_images"); }
+        image_placement pl;
+        code = read_image_placement(list, i, &pl);
+        if (code != 0) { pdf_oxide_image_list_free(list); pdfox_raise(code, "embedded_images"); }
         code = 0;
         char *fmt = pdf_oxide_image_get_format(list, i, &code);
         if (!fmt) { pdf_oxide_image_list_free(list); pdfox_raise(code, "embedded_images"); }
@@ -477,21 +648,68 @@ SEXP r_doc_embedded_images(SEXP ext, SEXP page) {
         SEXP raw = PROTECT(Rf_allocVector(RAWSXP, dn));
         if (dn) memcpy(RAW(raw), data, (size_t)dn);
         free_bytes(data);
-        SEXP rec = PROTECT(Rf_allocVector(VECSXP, 6));
-        SEXP nms = PROTECT(Rf_allocVector(STRSXP, 6));
+        SEXP rec = PROTECT(Rf_allocVector(VECSXP, 9));
+        SEXP nms = PROTECT(Rf_allocVector(STRSXP, 9));
         SET_VECTOR_ELT(rec, 0, Rf_ScalarInteger(w));            SET_STRING_ELT(nms, 0, Rf_mkChar("width"));
         SET_VECTOR_ELT(rec, 1, Rf_ScalarInteger(h));            SET_STRING_ELT(nms, 1, Rf_mkChar("height"));
         SET_VECTOR_ELT(rec, 2, Rf_ScalarInteger(bpc));          SET_STRING_ELT(nms, 2, Rf_mkChar("bits_per_component"));
-        SEXP fstr = PROTECT(Rf_mkChar(fmt)); free_string(fmt);
+        SEXP fstr = PROTECT(Rf_mkCharCE(fmt, CE_UTF8)); free_string(fmt);
         SET_VECTOR_ELT(rec, 3, Rf_ScalarString(fstr));          SET_STRING_ELT(nms, 3, Rf_mkChar("format"));
-        SEXP csstr = PROTECT(Rf_mkChar(cs)); free_string(cs);
+        SEXP csstr = PROTECT(Rf_mkCharCE(cs, CE_UTF8)); free_string(cs);
         SET_VECTOR_ELT(rec, 4, Rf_ScalarString(csstr));         SET_STRING_ELT(nms, 4, Rf_mkChar("colorspace"));
         SET_VECTOR_ELT(rec, 5, raw);                            SET_STRING_ELT(nms, 5, Rf_mkChar("data"));
+        set_image_placement(rec, nms, 6, &pl);
         Rf_setAttrib(rec, R_NamesSymbol, nms);
         SET_VECTOR_ELT(out, i, rec);
         UNPROTECT(5); /* raw, rec, nms, fstr, csstr */
     }
     pdf_oxide_image_list_free(list);
+    UNPROTECT(1);
+    return out;
+}
+
+/* The images a page paints, read without decoding any of them. */
+SEXP r_doc_page_image_handles(SEXP ext, SEXP page) {
+    int32_t code = 0;
+    FfiImageHandleList *list =
+        pdf_document_get_image_handles(doc_ptr(ext), Rf_asInteger(page), &code);
+    if (!list) pdfox_raise(code, "page_image_handles");
+    int32_t n = pdf_oxide_image_handle_count(list);
+    if (n < 0) n = 0;
+    SEXP out = PROTECT(Rf_allocVector(VECSXP, n));
+    for (int32_t i = 0; i < n; i++) {
+        int32_t w = 0, h = 0, bpc = 0, rot = 0;
+        float bx = 0, by = 0, bw = 0, bh = 0, m[6] = {0, 0, 0, 0, 0, 0};
+        bool inl = false;
+        code = 0;
+        w = pdf_oxide_image_handle_get_width(list, i, &code);
+        if (code == 0) h = pdf_oxide_image_handle_get_height(list, i, &code);
+        if (code == 0) bpc = pdf_oxide_image_handle_get_bits_per_component(list, i, &code);
+        if (code == 0) pdf_oxide_image_handle_get_bbox(list, i, &bx, &by, &bw, &bh, &code);
+        if (code == 0) rot = pdf_oxide_image_handle_get_rotation(list, i, &code);
+        if (code == 0) pdf_oxide_image_handle_get_matrix(list, i, m, &code);
+        if (code == 0) inl = pdf_oxide_image_handle_is_inline(list, i, &code);
+        if (code != 0) { pdf_oxide_image_handle_list_free(list); pdfox_raise(code, "page_image_handles"); }
+        char *cs = pdf_oxide_image_handle_get_colorspace(list, i, &code);
+        if (!cs) { pdf_oxide_image_handle_list_free(list); pdfox_raise(code, "page_image_handles"); }
+        SEXP rec = PROTECT(Rf_allocVector(VECSXP, 8));
+        SEXP nms = PROTECT(Rf_allocVector(STRSXP, 8));
+        SEXP csstr = PROTECT(Rf_mkCharCE(cs, CE_UTF8)); free_string(cs);
+        SEXP mat = PROTECT(Rf_allocVector(REALSXP, 6));
+        for (int k = 0; k < 6; k++) REAL(mat)[k] = m[k];
+        SET_VECTOR_ELT(rec, 0, Rf_ScalarInteger(w));            SET_STRING_ELT(nms, 0, Rf_mkChar("width"));
+        SET_VECTOR_ELT(rec, 1, Rf_ScalarInteger(h));            SET_STRING_ELT(nms, 1, Rf_mkChar("height"));
+        SET_VECTOR_ELT(rec, 2, Rf_ScalarInteger(bpc));          SET_STRING_ELT(nms, 2, Rf_mkChar("bits_per_component"));
+        SET_VECTOR_ELT(rec, 3, Rf_ScalarString(csstr));         SET_STRING_ELT(nms, 3, Rf_mkChar("colorspace"));
+        SET_VECTOR_ELT(rec, 4, make_bbox(bx, by, bw, bh));      SET_STRING_ELT(nms, 4, Rf_mkChar("bbox"));
+        SET_VECTOR_ELT(rec, 5, Rf_ScalarInteger(rot));          SET_STRING_ELT(nms, 5, Rf_mkChar("rotation"));
+        SET_VECTOR_ELT(rec, 6, mat);                            SET_STRING_ELT(nms, 6, Rf_mkChar("matrix"));
+        SET_VECTOR_ELT(rec, 7, Rf_ScalarLogical(inl));          SET_STRING_ELT(nms, 7, Rf_mkChar("inline"));
+        Rf_setAttrib(rec, R_NamesSymbol, nms);
+        SET_VECTOR_ELT(out, i, rec);
+        UNPROTECT(4); /* rec, nms, csstr, mat */
+    }
+    pdf_oxide_image_handle_list_free(list);
     UNPROTECT(1);
     return out;
 }
@@ -512,26 +730,27 @@ SEXP r_doc_page_annotations(SEXP ext, SEXP page) {
         char *subtype = pdf_oxide_annotation_get_subtype(list, i, &code);
         if (!subtype) { free_string(type); pdf_oxide_annotation_list_free(list); pdfox_raise(code, "page_annotations"); }
         code = 0;
+        /* /Contents and /T may be absent: null with code 0. */
         char *content = pdf_oxide_annotation_get_content(list, i, &code);
-        if (!content) { free_string(type); free_string(subtype); pdf_oxide_annotation_list_free(list); pdfox_raise(code, "page_annotations"); }
+        if (!content && code != 0) { free_string(type); free_string(subtype); pdf_oxide_annotation_list_free(list); pdfox_raise(code, "page_annotations"); }
         code = 0;
         char *author = pdf_oxide_annotation_get_author(list, i, &code);
-        if (!author) { free_string(type); free_string(subtype); free_string(content); pdf_oxide_annotation_list_free(list); pdfox_raise(code, "page_annotations"); }
+        if (!author && code != 0) { free_string(type); free_string(subtype); if (content) free_string(content); pdf_oxide_annotation_list_free(list); pdfox_raise(code, "page_annotations"); }
         float x = 0, y = 0, w = 0, h = 0;
         code = 0;
         pdf_oxide_annotation_get_rect(list, i, &x, &y, &w, &h, &code);
-        if (code != 0) { free_string(type); free_string(subtype); free_string(content); free_string(author); pdf_oxide_annotation_list_free(list); pdfox_raise(code, "page_annotations"); }
+        if (code != 0) { free_string(type); free_string(subtype); if (content) free_string(content); if (author) free_string(author); pdf_oxide_annotation_list_free(list); pdfox_raise(code, "page_annotations"); }
         code = 0;
         float bw = pdf_oxide_annotation_get_border_width(list, i, &code);
         SEXP rec = PROTECT(Rf_allocVector(VECSXP, 6));
         SEXP nms = PROTECT(Rf_allocVector(STRSXP, 6));
-        SEXP tstr = PROTECT(Rf_mkChar(type)); free_string(type);
+        SEXP tstr = PROTECT(Rf_mkCharCE(type, CE_UTF8)); free_string(type);
         SET_VECTOR_ELT(rec, 0, Rf_ScalarString(tstr));          SET_STRING_ELT(nms, 0, Rf_mkChar("type"));
-        SEXP ststr = PROTECT(Rf_mkChar(subtype)); free_string(subtype);
+        SEXP ststr = PROTECT(Rf_mkCharCE(subtype, CE_UTF8)); free_string(subtype);
         SET_VECTOR_ELT(rec, 1, Rf_ScalarString(ststr));         SET_STRING_ELT(nms, 1, Rf_mkChar("subtype"));
-        SEXP cstr = PROTECT(Rf_mkChar(content)); free_string(content);
+        SEXP cstr = PROTECT(content ? Rf_mkCharCE(content, CE_UTF8) : NA_STRING); if (content) free_string(content);
         SET_VECTOR_ELT(rec, 2, Rf_ScalarString(cstr));          SET_STRING_ELT(nms, 2, Rf_mkChar("content"));
-        SEXP astr = PROTECT(Rf_mkChar(author)); free_string(author);
+        SEXP astr = PROTECT(author ? Rf_mkCharCE(author, CE_UTF8) : NA_STRING); if (author) free_string(author);
         SET_VECTOR_ELT(rec, 3, Rf_ScalarString(astr));          SET_STRING_ELT(nms, 3, Rf_mkChar("author"));
         SET_VECTOR_ELT(rec, 4, make_bbox(x, y, w, h));          SET_STRING_ELT(nms, 4, Rf_mkChar("rect"));
         SET_VECTOR_ELT(rec, 5, Rf_ScalarReal(bw));              SET_STRING_ELT(nms, 5, Rf_mkChar("border_width"));
@@ -606,15 +825,33 @@ static SEXP search_results_to_list(FfiSearchResults *list, const char *op) {
         code = 0;
         pdf_oxide_search_result_get_bbox(list, i, &x, &y, &w, &h, &code);
         if (code != 0) { free_string(txt); pdf_oxide_search_result_free(list); pdfox_raise(code, op); }
-        SEXP rec = PROTECT(Rf_allocVector(VECSXP, 3));
-        SEXP nms = PROTECT(Rf_allocVector(STRSXP, 3));
-        SEXP tstr = PROTECT(Rf_mkChar(txt)); free_string(txt);
+        /* One box per text run the match touches (one per line). */
+        code = 0;
+        int32_t nb = pdf_oxide_search_result_get_span_box_count(list, i, &code);
+        if (code != 0) { free_string(txt); pdf_oxide_search_result_free(list); pdfox_raise(code, op); }
+        if (nb < 0) nb = 0;
+        SEXP boxes = PROTECT(Rf_allocVector(VECSXP, nb));
+        for (int32_t b = 0; b < nb; b++) {
+            float bx = 0, by = 0, bw = 0, bh = 0;
+            code = 0;
+            pdf_oxide_search_result_get_span_box(list, i, b, &bx, &by, &bw, &bh, &code);
+            if (code != 0) { free_string(txt); pdf_oxide_search_result_free(list); pdfox_raise(code, op); }
+            SET_VECTOR_ELT(boxes, b, make_bbox(bx, by, bw, bh));
+        }
+        code = 0;
+        bool measured = pdf_oxide_search_result_get_bbox_from_glyphs(list, i, &code);
+        if (code != 0) { free_string(txt); pdf_oxide_search_result_free(list); pdfox_raise(code, op); }
+        SEXP rec = PROTECT(Rf_allocVector(VECSXP, 5));
+        SEXP nms = PROTECT(Rf_allocVector(STRSXP, 5));
+        SEXP tstr = PROTECT(Rf_mkCharCE(txt, CE_UTF8)); free_string(txt);
         SET_VECTOR_ELT(rec, 0, Rf_ScalarString(tstr));          SET_STRING_ELT(nms, 0, Rf_mkChar("text"));
         SET_VECTOR_ELT(rec, 1, Rf_ScalarInteger(pg));           SET_STRING_ELT(nms, 1, Rf_mkChar("page"));
         SET_VECTOR_ELT(rec, 2, make_bbox(x, y, w, h));          SET_STRING_ELT(nms, 2, Rf_mkChar("bbox"));
+        SET_VECTOR_ELT(rec, 3, boxes);                          SET_STRING_ELT(nms, 3, Rf_mkChar("span_boxes"));
+        SET_VECTOR_ELT(rec, 4, Rf_ScalarLogical(measured));     SET_STRING_ELT(nms, 4, Rf_mkChar("bbox_from_glyphs"));
         Rf_setAttrib(rec, R_NamesSymbol, nms);
         SET_VECTOR_ELT(out, i, rec);
-        UNPROTECT(3);
+        UNPROTECT(4);
     }
     pdf_oxide_search_result_free(list);
     UNPROTECT(1);
@@ -670,14 +907,14 @@ static void rendered_image_finalizer(SEXP ext) {
     }
 }
 static SEXP wrap_rendered_image(FfiRenderedImage *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide rendered image"), R_NilValue));
     R_RegisterCFinalizerEx(ext, rendered_image_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 static FfiRenderedImage *rendered_image_ptr(SEXP ext) {
-    FfiRenderedImage *h = (FfiRenderedImage *)R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: rendered image handle is closed");
+    FfiRenderedImage *h = (FfiRenderedImage *)handle_addr(ext, "pdfoxide rendered image");
+    if (!h) pdfox_raise_msg(1, "rendered_image", "pdf_oxide: rendered image handle is closed");
     return h;
 }
 
@@ -736,7 +973,7 @@ SEXP r_rendered_image_save(SEXP ext, SEXP path) {
 }
 /* Explicit, idempotent free of a rendered-image handle. */
 SEXP r_rendered_image_close(SEXP ext) {
-    FfiRenderedImage *h = (FfiRenderedImage *)R_ExternalPtrAddr(ext);
+    FfiRenderedImage *h = (FfiRenderedImage *)handle_addr(ext, "pdfoxide rendered image");
     if (h) { pdf_rendered_image_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -744,12 +981,12 @@ SEXP r_rendered_image_close(SEXP ext) {
 /* Explicit, idempotent close: free the native handle now and clear the external
  * pointer so the GC finalizer is a no-op and later use raises "handle is closed". */
 SEXP r_doc_close(SEXP ext) {
-    PdfDocument *h = (PdfDocument *)R_ExternalPtrAddr(ext);
+    PdfDocument *h = (PdfDocument *)handle_addr(ext, "pdfoxide document");
     if (h) { pdf_document_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
 SEXP r_pdf_close(SEXP ext) {
-    Pdf *h = (Pdf *)R_ExternalPtrAddr(ext);
+    Pdf *h = (Pdf *)handle_addr(ext, "pdfoxide pdf");
     if (h) { pdf_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -769,14 +1006,14 @@ static void editor_finalizer(SEXP ext) {
     }
 }
 static SEXP wrap_editor(DocumentEditor *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide editor"), R_NilValue));
     R_RegisterCFinalizerEx(ext, editor_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 static DocumentEditor *editor_ptr(SEXP ext) {
-    DocumentEditor *h = (DocumentEditor *)R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: editor handle is closed");
+    DocumentEditor *h = (DocumentEditor *)handle_addr(ext, "pdfoxide editor");
+    if (!h) pdfox_raise_msg(1, "editor", "pdf_oxide: editor handle is closed");
     return h;
 }
 
@@ -823,7 +1060,7 @@ SEXP r_editor_page_count(SEXP ext) {
 /* Metadata */
 SEXP r_editor_get_producer(SEXP ext) {
     int32_t code = 0;
-    return take_string(document_editor_get_producer(editor_ptr(ext), &code),
+    return take_optional_string(document_editor_get_producer(editor_ptr(ext), &code),
                        code, "editor_get_producer");
 }
 SEXP r_editor_set_producer(SEXP ext, SEXP value) {
@@ -835,7 +1072,7 @@ SEXP r_editor_set_producer(SEXP ext, SEXP value) {
 }
 SEXP r_editor_get_creation_date(SEXP ext) {
     int32_t code = 0;
-    return take_string(document_editor_get_creation_date(editor_ptr(ext), &code),
+    return take_optional_string(document_editor_get_creation_date(editor_ptr(ext), &code),
                        code, "editor_get_creation_date");
 }
 SEXP r_editor_set_creation_date(SEXP ext, SEXP date_str) {
@@ -992,6 +1229,9 @@ SEXP r_editor_erase_region(SEXP ext, SEXP page, SEXP x, SEXP y, SEXP w, SEXP h) 
 SEXP r_editor_erase_regions(SEXP ext, SEXP page, SEXP rects) {
     int32_t code = 0;
     R_xlen_t total = XLENGTH(rects);
+    if (total % 4 != 0)
+        pdfox_raise_msg(1, "editor_erase_regions",
+                        "pdf_oxide: editor_erase_regions: rects must hold 4 numbers per rectangle");
     uintptr_t count = (uintptr_t)(total / 4);
     SEXP r = PROTECT(Rf_coerceVector(rects, REALSXP));
     int32_t rc = document_editor_erase_regions(editor_ptr(ext),
@@ -1179,7 +1419,7 @@ SEXP r_editor_save_encrypted_to_bytes(SEXP ext, SEXP user_pw, SEXP owner_pw) {
 
 /* Explicit, idempotent close. */
 SEXP r_editor_close(SEXP ext) {
-    DocumentEditor *h = (DocumentEditor *)R_ExternalPtrAddr(ext);
+    DocumentEditor *h = (DocumentEditor *)handle_addr(ext, "pdfoxide editor");
     if (h) { document_editor_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -1211,14 +1451,14 @@ static void doc_builder_finalizer(SEXP ext) {
     }
 }
 static SEXP wrap_doc_builder(FfiDocumentBuilder *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide document builder"), R_NilValue));
     R_RegisterCFinalizerEx(ext, doc_builder_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 static FfiDocumentBuilder *doc_builder_ptr(SEXP ext) {
-    FfiDocumentBuilder *h = (FfiDocumentBuilder *)R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: document-builder handle is closed");
+    FfiDocumentBuilder *h = (FfiDocumentBuilder *)handle_addr(ext, "pdfoxide document builder");
+    if (!h) pdfox_raise_msg(1, "doc_builder", "pdf_oxide: document builder handle is closed");
     return h;
 }
 
@@ -1230,14 +1470,14 @@ static void page_builder_finalizer(SEXP ext) {
     }
 }
 static SEXP wrap_page_builder(FfiPageBuilder *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide page builder"), R_NilValue));
     R_RegisterCFinalizerEx(ext, page_builder_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 static FfiPageBuilder *page_builder_ptr(SEXP ext) {
-    FfiPageBuilder *h = (FfiPageBuilder *)R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: page-builder handle is closed");
+    FfiPageBuilder *h = (FfiPageBuilder *)handle_addr(ext, "pdfoxide page builder");
+    if (!h) pdfox_raise_msg(1, "page_builder", "pdf_oxide: page builder handle is closed");
     return h;
 }
 
@@ -1249,14 +1489,14 @@ static void embedded_font_finalizer(SEXP ext) {
     }
 }
 static SEXP wrap_embedded_font(EmbeddedFont *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide embedded font"), R_NilValue));
     R_RegisterCFinalizerEx(ext, embedded_font_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 static EmbeddedFont *embedded_font_ptr(SEXP ext) {
-    EmbeddedFont *h = (EmbeddedFont *)R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: embedded-font handle is closed");
+    EmbeddedFont *h = (EmbeddedFont *)handle_addr(ext, "pdfoxide embedded font");
+    if (!h) pdfox_raise_msg(1, "embedded_font", "pdf_oxide: embedded font handle is closed");
     return h;
 }
 
@@ -1288,7 +1528,7 @@ SEXP r_embedded_font_from_bytes(SEXP raw, SEXP name) {
     return wrap_embedded_font(h);
 }
 SEXP r_embedded_font_close(SEXP ext) {
-    EmbeddedFont *h = (EmbeddedFont *)R_ExternalPtrAddr(ext);
+    EmbeddedFont *h = (EmbeddedFont *)handle_addr(ext, "pdfoxide embedded font");
     if (h) { pdf_embedded_font_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -1301,7 +1541,7 @@ SEXP r_builder_create(void) {
     return wrap_doc_builder(h);
 }
 SEXP r_builder_close(SEXP ext) {
-    FfiDocumentBuilder *h = (FfiDocumentBuilder *)R_ExternalPtrAddr(ext);
+    FfiDocumentBuilder *h = (FfiDocumentBuilder *)handle_addr(ext, "pdfoxide document builder");
     if (h) { pdf_document_builder_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -1321,6 +1561,14 @@ BUILDER_STR_SETTER(r_builder_set_keywords, pdf_document_builder_set_keywords, "b
 BUILDER_STR_SETTER(r_builder_set_creator,  pdf_document_builder_set_creator,  "builder_set_creator")
 BUILDER_STR_SETTER(r_builder_on_open,      pdf_document_builder_on_open,      "builder_on_open")
 BUILDER_STR_SETTER(r_builder_language,     pdf_document_builder_language,     "builder_language")
+
+SEXP r_builder_named_destination(SEXP ext, SEXP name, SEXP page) {
+    int32_t code = 0;
+    if (pdf_document_builder_named_destination(doc_builder_ptr(ext), CHAR(STRING_ELT(name, 0)),
+                                               (uintptr_t)Rf_asInteger(page), &code) != 0)
+        pdfox_raise(code, "builder_named_destination");
+    return R_NilValue;
+}
 
 SEXP r_builder_tagged_pdf_ua1(SEXP ext) {
     int32_t code = 0;
@@ -1592,6 +1840,10 @@ SEXP r_page_radio_group(SEXP ext, SEXP name, SEXP values, SEXP xs, SEXP ys,
     int32_t code = 0;
     uintptr_t n = 0;
     const char **vals = strvec_to_c(values, &n);
+    require_length(xs, n, "xs", "page_radio_group");
+    require_length(ys, n, "ys", "page_radio_group");
+    require_length(ws, n, "ws", "page_radio_group");
+    require_length(hs, n, "hs", "page_radio_group");
     SEXP xr = PROTECT(Rf_coerceVector(xs, REALSXP));
     SEXP yr = PROTECT(Rf_coerceVector(ys, REALSXP));
     SEXP wr = PROTECT(Rf_coerceVector(ws, REALSXP));
@@ -1739,6 +1991,30 @@ SEXP r_page_stroke_line(SEXP ext, SEXP x1, SEXP y1, SEXP x2, SEXP y2, SEXP width
     return R_NilValue;
 }
 /* Narrow an R numeric `dash` vector into a heap float array (NULL when empty). */
+/* A count argument: a single integer at least `min`. NA, a negative value
+ * or anything else raises a pdfoxide_error (code 1) naming it, instead of
+ * reaching the core as a huge unsigned size. */
+static uintptr_t count_arg(SEXP v, const char *what, int min, const char *op) {
+    int n = Rf_asInteger(v);
+    if (n == NA_INTEGER || n < min) {
+        char msg[200];
+        snprintf(msg, sizeof msg, "pdf_oxide: %s: %s must be an integer of at least %d", op, what, min);
+        pdfox_raise_msg(1, op, msg);
+    }
+    return (uintptr_t)n;
+}
+/* Raise a pdfoxide_error (code 1) unless the vector `v` holds `want`
+ * elements: the core reads exactly that many from each array. */
+static void require_length(SEXP v, uintptr_t want, const char *what, const char *op) {
+    uintptr_t have = (v == R_NilValue) ? 0 : (uintptr_t)XLENGTH(v);
+    if (have != want) {
+        char msg[200];
+        snprintf(msg, sizeof msg, "pdf_oxide: %s: %s has %lu elements, expected %lu", op, what,
+                 (unsigned long)have, (unsigned long)want);
+        pdfox_raise_msg(1, op, msg);
+    }
+}
+
 static const float *dash_to_c(SEXP dash, uintptr_t *out_n) {
     R_xlen_t n = (dash == R_NilValue) ? 0 : XLENGTH(dash);
     *out_n = (uintptr_t)n;
@@ -1794,8 +2070,12 @@ SEXP r_page_text_in_rect(SEXP ext, SEXP x, SEXP y, SEXP w, SEXP h, SEXP text,
 SEXP r_page_table(SEXP ext, SEXP n_columns, SEXP widths, SEXP aligns,
                   SEXP n_rows, SEXP cells, SEXP has_header) {
     int32_t code = 0;
-    uintptr_t ncol = (uintptr_t)Rf_asInteger(n_columns);
-    uintptr_t nrow = (uintptr_t)Rf_asInteger(n_rows);
+    uintptr_t ncol = count_arg(n_columns, "n_columns", 1, "page_table");
+    uintptr_t nrow = count_arg(n_rows, "n_rows", 0, "page_table");
+    require_length(widths, ncol, "widths", "page_table");
+    require_length(aligns, ncol, "aligns", "page_table");
+    if (nrow > (uintptr_t)R_XLEN_T_MAX / ncol) pdfox_raise_msg(1, "page_table", "pdf_oxide: page_table: too many cells");
+    require_length(cells, nrow * ncol, "cells (n_rows * n_columns)", "page_table");
     uintptr_t ncells = 0;
     const char **cellp = strvec_to_c(cells, &ncells);
     uintptr_t wn = 0;
@@ -1814,7 +2094,10 @@ SEXP r_page_table(SEXP ext, SEXP n_columns, SEXP widths, SEXP aligns,
 SEXP r_page_streaming_table_begin(SEXP ext, SEXP n_columns, SEXP headers,
                                   SEXP widths, SEXP aligns, SEXP repeat_header) {
     int32_t code = 0;
-    uintptr_t ncol = (uintptr_t)Rf_asInteger(n_columns);
+    uintptr_t ncol = count_arg(n_columns, "n_columns", 1, "page_streaming_table_begin");
+    require_length(headers, ncol, "headers", "page_streaming_table_begin");
+    require_length(widths, ncol, "widths", "page_streaming_table_begin");
+    require_length(aligns, ncol, "aligns", "page_streaming_table_begin");
     uintptr_t hn = 0;
     const char **hp = strvec_to_c(headers, &hn);
     uintptr_t wn = 0;
@@ -1833,7 +2116,10 @@ SEXP r_page_streaming_table_begin_v2(SEXP ext, SEXP n_columns, SEXP headers,
                                      SEXP min_col_width_pt, SEXP max_col_width_pt,
                                      SEXP max_rowspan) {
     int32_t code = 0;
-    uintptr_t ncol = (uintptr_t)Rf_asInteger(n_columns);
+    uintptr_t ncol = count_arg(n_columns, "n_columns", 1, "page_streaming_table_begin_v2");
+    require_length(headers, ncol, "headers", "page_streaming_table_begin_v2");
+    require_length(widths, ncol, "widths", "page_streaming_table_begin_v2");
+    require_length(aligns, ncol, "aligns", "page_streaming_table_begin_v2");
     uintptr_t hn = 0;
     const char **hp = strvec_to_c(headers, &hn);
     uintptr_t wn = 0;
@@ -1842,8 +2128,9 @@ SEXP r_page_streaming_table_begin_v2(SEXP ext, SEXP n_columns, SEXP headers,
     int32_t rc = pdf_page_builder_streaming_table_begin_v2(
         page_builder_ptr(ext), ncol, hp, wp, INTEGER(ai),
         Rf_asLogical(repeat_header) == TRUE ? 1 : 0, Rf_asInteger(mode),
-        (uintptr_t)Rf_asInteger(sample_rows), (float)Rf_asReal(min_col_width_pt),
-        (float)Rf_asReal(max_col_width_pt), (uintptr_t)Rf_asInteger(max_rowspan),
+        count_arg(sample_rows, "sample_rows", 0, "page_streaming_table_begin_v2"),
+        (float)Rf_asReal(min_col_width_pt), (float)Rf_asReal(max_col_width_pt),
+        count_arg(max_rowspan, "max_rowspan", 0, "page_streaming_table_begin_v2"),
         &code);
     UNPROTECT(1);
     if (rc != 0) pdfox_raise(code, "page_streaming_table_begin_v2");
@@ -1885,10 +2172,19 @@ SEXP r_page_streaming_table_push_row_v2(SEXP ext, SEXP cells, SEXP rowspans) {
     const char **cp = strvec_to_c(cells, &n);
     const uintptr_t *rsp = NULL;
     if (rowspans != R_NilValue && XLENGTH(rowspans) > 0) {
+        require_length(rowspans, n, "rowspans", "page_streaming_table_push_row_v2");
         SEXP ri = PROTECT(Rf_coerceVector(rowspans, INTSXP));
         R_xlen_t rn = XLENGTH(ri);
         uintptr_t *rs = (uintptr_t *)R_alloc((size_t)rn, sizeof(uintptr_t));
-        for (R_xlen_t i = 0; i < rn; i++) rs[i] = (uintptr_t)INTEGER(ri)[i];
+        for (R_xlen_t i = 0; i < rn; i++) {
+            int span = INTEGER(ri)[i];
+            if (span == NA_INTEGER || span < 1) {
+                UNPROTECT(1);
+                pdfox_raise_msg(1, "page_streaming_table_push_row_v2",
+                                "pdf_oxide: page_streaming_table_push_row_v2: each rowspan must be at least 1");
+            }
+            rs[i] = (uintptr_t)span;
+        }
         rsp = rs;
         UNPROTECT(1);
     }
@@ -1915,7 +2211,7 @@ SEXP r_page_done(SEXP ext) {
 }
 /* Explicit, idempotent free of an uncommitted page handle. */
 SEXP r_page_close(SEXP ext) {
-    FfiPageBuilder *h = (FfiPageBuilder *)R_ExternalPtrAddr(ext);
+    FfiPageBuilder *h = (FfiPageBuilder *)handle_addr(ext, "pdfoxide page builder");
     if (h) { pdf_page_builder_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -1943,14 +2239,14 @@ static void certificate_finalizer(SEXP ext) {
     if (h) { pdf_certificate_free(h); R_ClearExternalPtr(ext); }
 }
 static SEXP wrap_certificate(void *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide certificate"), R_NilValue));
     R_RegisterCFinalizerEx(ext, certificate_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 static void *certificate_ptr(SEXP ext) {
-    void *h = R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: certificate handle is closed");
+    void *h = handle_addr(ext, "pdfoxide certificate");
+    if (!h) pdfox_raise_msg(1, "certificate", "pdf_oxide: certificate handle is closed");
     return h;
 }
 
@@ -1960,14 +2256,14 @@ static void signature_finalizer(SEXP ext) {
     if (h) { pdf_signature_free(h); R_ClearExternalPtr(ext); }
 }
 static SEXP wrap_signature(FfiSignatureInfo *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide signature"), R_NilValue));
     R_RegisterCFinalizerEx(ext, signature_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 static FfiSignatureInfo *signature_ptr(SEXP ext) {
-    FfiSignatureInfo *h = (FfiSignatureInfo *)R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: signature handle is closed");
+    FfiSignatureInfo *h = (FfiSignatureInfo *)handle_addr(ext, "pdfoxide signature");
+    if (!h) pdfox_raise_msg(1, "signature", "pdf_oxide: signature handle is closed");
     return h;
 }
 
@@ -1977,14 +2273,14 @@ static void timestamp_finalizer(SEXP ext) {
     if (h) { pdf_timestamp_free(h); R_ClearExternalPtr(ext); }
 }
 static SEXP wrap_timestamp(void *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide timestamp"), R_NilValue));
     R_RegisterCFinalizerEx(ext, timestamp_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 static void *timestamp_ptr(SEXP ext) {
-    void *h = R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: timestamp handle is closed");
+    void *h = handle_addr(ext, "pdfoxide timestamp");
+    if (!h) pdfox_raise_msg(1, "timestamp", "pdf_oxide: timestamp handle is closed");
     return h;
 }
 
@@ -1994,14 +2290,14 @@ static void tsa_client_finalizer(SEXP ext) {
     if (h) { pdf_tsa_client_free(h); R_ClearExternalPtr(ext); }
 }
 static SEXP wrap_tsa_client(void *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide TSA client"), R_NilValue));
     R_RegisterCFinalizerEx(ext, tsa_client_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 static void *tsa_client_ptr(SEXP ext) {
-    void *h = R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: TSA client handle is closed");
+    void *h = handle_addr(ext, "pdfoxide TSA client");
+    if (!h) pdfox_raise_msg(1, "tsa_client", "pdf_oxide: TSA client handle is closed");
     return h;
 }
 
@@ -2011,14 +2307,14 @@ static void dss_finalizer(SEXP ext) {
     if (h) { pdf_dss_free(h); R_ClearExternalPtr(ext); }
 }
 static SEXP wrap_dss(void *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide DSS"), R_NilValue));
     R_RegisterCFinalizerEx(ext, dss_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 static void *dss_ptr(SEXP ext) {
-    void *h = R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: DSS handle is closed");
+    void *h = handle_addr(ext, "pdfoxide DSS");
+    if (!h) pdfox_raise_msg(1, "dss", "pdf_oxide: DSS handle is closed");
     return h;
 }
 
@@ -2028,14 +2324,14 @@ static void pdf_a_results_finalizer(SEXP ext) {
     if (h) { pdf_pdf_a_results_free(h); R_ClearExternalPtr(ext); }
 }
 static SEXP wrap_pdf_a_results(FfiPdfAResults *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide PDF/A results"), R_NilValue));
     R_RegisterCFinalizerEx(ext, pdf_a_results_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 static FfiPdfAResults *pdf_a_results_ptr(SEXP ext) {
-    FfiPdfAResults *h = (FfiPdfAResults *)R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: PDF/A results handle is closed");
+    FfiPdfAResults *h = (FfiPdfAResults *)handle_addr(ext, "pdfoxide PDF/A results");
+    if (!h) pdfox_raise_msg(1, "pdf_a_results", "pdf_oxide: PDF/A results handle is closed");
     return h;
 }
 static void ua_results_finalizer(SEXP ext) {
@@ -2043,14 +2339,14 @@ static void ua_results_finalizer(SEXP ext) {
     if (h) { pdf_pdf_ua_results_free(h); R_ClearExternalPtr(ext); }
 }
 static SEXP wrap_ua_results(FfiUaResults *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide PDF/UA results"), R_NilValue));
     R_RegisterCFinalizerEx(ext, ua_results_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 static FfiUaResults *ua_results_ptr(SEXP ext) {
-    FfiUaResults *h = (FfiUaResults *)R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: PDF/UA results handle is closed");
+    FfiUaResults *h = (FfiUaResults *)handle_addr(ext, "pdfoxide PDF/UA results");
+    if (!h) pdfox_raise_msg(1, "ua_results", "pdf_oxide: PDF/UA results handle is closed");
     return h;
 }
 static void pdf_x_results_finalizer(SEXP ext) {
@@ -2058,14 +2354,14 @@ static void pdf_x_results_finalizer(SEXP ext) {
     if (h) { pdf_pdf_x_results_free(h); R_ClearExternalPtr(ext); }
 }
 static SEXP wrap_pdf_x_results(FfiPdfXResults *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide PDF/X results"), R_NilValue));
     R_RegisterCFinalizerEx(ext, pdf_x_results_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 static FfiPdfXResults *pdf_x_results_ptr(SEXP ext) {
-    FfiPdfXResults *h = (FfiPdfXResults *)R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: PDF/X results handle is closed");
+    FfiPdfXResults *h = (FfiPdfXResults *)handle_addr(ext, "pdfoxide PDF/X results");
+    if (!h) pdfox_raise_msg(1, "pdf_x_results", "pdf_oxide: PDF/X results handle is closed");
     return h;
 }
 
@@ -2093,6 +2389,8 @@ SEXP r_oxide_get_log_level(void) {
 SEXP r_certificate_load_from_bytes(SEXP raw, SEXP password) {
     int32_t code = 0;
     const char *pw = (password == R_NilValue) ? NULL : CHAR(STRING_ELT(password, 0));
+    /* The C interface takes a 32-bit length: a longer input is refused. */
+    if (XLENGTH(raw) > INT32_MAX) pdfox_raise(1, "certificate_load_from_bytes");
     void *h = pdf_certificate_load_from_bytes(RAW(raw), (int32_t)XLENGTH(raw),
                                               pw, &code);
     if (!h) pdfox_raise(code, "certificate_load_from_bytes");
@@ -2134,11 +2432,11 @@ SEXP r_certificate_get_validity(SEXP ext) {
 SEXP r_certificate_is_valid(SEXP ext) {
     int32_t code = 0;
     int32_t r = pdf_certificate_is_valid(certificate_ptr(ext), &code);
-    if (r < 0) pdfox_raise(code, "certificate_is_valid");
+    if (code != 0) pdfox_raise(code, "certificate_is_valid");
     return Rf_ScalarLogical(r == 1);
 }
 SEXP r_certificate_close(SEXP ext) {
-    void *h = R_ExternalPtrAddr(ext);
+    void *h = handle_addr(ext, "pdfoxide certificate");
     if (h) { pdf_certificate_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -2153,6 +2451,19 @@ SEXP r_sign_bytes(SEXP pdf, SEXP cert_ext, SEXP reason, SEXP location) {
                                   certificate_ptr(cert_ext), rs, loc, &out_len,
                                   &code);
     return take_bytes(buf, out_len, code, "sign_bytes");
+}
+
+SEXP r_sign_bytes_into_field(SEXP pdf, SEXP cert_ext, SEXP field, SEXP reason,
+                             SEXP location) {
+    int32_t code = 0;
+    uintptr_t out_len = 0;
+    const char *name = CHAR(STRING_ELT(field, 0));
+    const char *rs = (reason == R_NilValue) ? NULL : CHAR(STRING_ELT(reason, 0));
+    const char *loc = (location == R_NilValue) ? NULL : CHAR(STRING_ELT(location, 0));
+    uint8_t *buf = pdf_sign_bytes_into_field(RAW(pdf), (uintptr_t)XLENGTH(pdf),
+                                             certificate_ptr(cert_ext), name, rs, loc,
+                                             &out_len, &code);
+    return take_bytes(buf, out_len, code, "sign_bytes_into_field");
 }
 
 /* Marshal an R list of raw vectors into a parallel (const uint8* const*, lens[])
@@ -2234,17 +2545,17 @@ SEXP r_doc_get_signature(SEXP ext, SEXP index) {
 }
 SEXP r_signature_get_signer_name(SEXP ext) {
     int32_t code = 0;
-    return take_string(pdf_signature_get_signer_name(signature_ptr(ext), &code),
+    return take_optional_string(pdf_signature_get_signer_name(signature_ptr(ext), &code),
                        code, "signature_get_signer_name");
 }
 SEXP r_signature_get_signing_reason(SEXP ext) {
     int32_t code = 0;
-    return take_string(pdf_signature_get_signing_reason(signature_ptr(ext), &code),
+    return take_optional_string(pdf_signature_get_signing_reason(signature_ptr(ext), &code),
                        code, "signature_get_signing_reason");
 }
 SEXP r_signature_get_signing_location(SEXP ext) {
     int32_t code = 0;
-    return take_string(pdf_signature_get_signing_location(signature_ptr(ext), &code),
+    return take_optional_string(pdf_signature_get_signing_location(signature_ptr(ext), &code),
                        code, "signature_get_signing_location");
 }
 SEXP r_signature_get_signing_time(SEXP ext) {
@@ -2287,16 +2598,20 @@ SEXP r_signature_add_timestamp(SEXP ext, SEXP ts_ext) {
 SEXP r_signature_verify(SEXP ext) {
     int32_t code = 0;
     int32_t r = pdf_signature_verify(signature_ptr(ext), &code);
+    /* A verdict is an answer only with a success code. */
+    if (code != 0) pdfox_raise(code, "signature_verify");
     return Rf_ScalarInteger(r);
 }
 SEXP r_signature_verify_detached(SEXP ext, SEXP pdf) {
     int32_t code = 0;
     int32_t r = pdf_signature_verify_detached(signature_ptr(ext), RAW(pdf),
                                               (uintptr_t)XLENGTH(pdf), &code);
+    /* A verdict is an answer only with a success code. */
+    if (code != 0) pdfox_raise(code, "signature_verify_detached");
     return Rf_ScalarInteger(r);
 }
 SEXP r_signature_close(SEXP ext) {
-    FfiSignatureInfo *h = (FfiSignatureInfo *)R_ExternalPtrAddr(ext);
+    FfiSignatureInfo *h = (FfiSignatureInfo *)handle_addr(ext, "pdfoxide signature");
     if (h) { pdf_signature_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -2366,7 +2681,7 @@ SEXP r_timestamp_verify(SEXP ext) {
     return Rf_ScalarLogical(r);
 }
 SEXP r_timestamp_close(SEXP ext) {
-    void *h = R_ExternalPtrAddr(ext);
+    void *h = handle_addr(ext, "pdfoxide timestamp");
     if (h) { pdf_timestamp_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -2400,7 +2715,7 @@ SEXP r_tsa_request_timestamp_hash(SEXP ext, SEXP hash, SEXP hash_algo) {
     return wrap_timestamp(h);
 }
 SEXP r_tsa_client_close(SEXP ext) {
-    void *h = R_ExternalPtrAddr(ext);
+    void *h = handle_addr(ext, "pdfoxide TSA client");
     if (h) { pdf_tsa_client_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -2447,7 +2762,7 @@ SEXP r_dss_get_ocsp(SEXP ext, SEXP index) {
     return take_bytes(buf, out_len, code, "dss_get_ocsp");
 }
 SEXP r_dss_close(SEXP ext) {
-    void *h = R_ExternalPtrAddr(ext);
+    void *h = handle_addr(ext, "pdfoxide DSS");
     if (h) { pdf_dss_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -2493,7 +2808,7 @@ SEXP r_pdf_a_get_error(SEXP ext, SEXP index) {
                        code, "pdf_a_get_error");
 }
 SEXP r_pdf_a_results_close(SEXP ext) {
-    FfiPdfAResults *h = (FfiPdfAResults *)R_ExternalPtrAddr(ext);
+    FfiPdfAResults *h = (FfiPdfAResults *)handle_addr(ext, "pdfoxide PDF/A results");
     if (h) { pdf_pdf_a_results_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -2535,7 +2850,7 @@ SEXP r_pdf_ua_get_stats(SEXP ext) {
     return out;
 }
 SEXP r_pdf_ua_results_close(SEXP ext) {
-    FfiUaResults *h = (FfiUaResults *)R_ExternalPtrAddr(ext);
+    FfiUaResults *h = (FfiUaResults *)handle_addr(ext, "pdfoxide PDF/UA results");
     if (h) { pdf_pdf_ua_results_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -2555,8 +2870,26 @@ SEXP r_pdf_x_get_error(SEXP ext, SEXP index) {
                                            Rf_asInteger(index), &code),
                        code, "pdf_x_get_error");
 }
+SEXP r_pdf_x_warning_count(SEXP ext) {
+    return Rf_ScalarInteger(pdf_pdf_x_warning_count(pdf_x_results_ptr(ext)));
+}
+SEXP r_pdf_x_get_warning(SEXP ext, SEXP index) {
+    int32_t code = 0;
+    return take_string(pdf_pdf_x_get_warning(pdf_x_results_ptr(ext),
+                                             Rf_asInteger(index), &code),
+                       code, "pdf_x_get_warning");
+}
+SEXP r_pdf_x_unchecked_rule_count(SEXP ext) {
+    return Rf_ScalarInteger(pdf_pdf_x_unchecked_rule_count(pdf_x_results_ptr(ext)));
+}
+SEXP r_pdf_x_get_unchecked_rule(SEXP ext, SEXP index) {
+    int32_t code = 0;
+    return take_string(pdf_pdf_x_get_unchecked_rule(pdf_x_results_ptr(ext),
+                                                    Rf_asInteger(index), &code),
+                       code, "pdf_x_get_unchecked_rule");
+}
 SEXP r_pdf_x_results_close(SEXP ext) {
-    FfiPdfXResults *h = (FfiPdfXResults *)R_ExternalPtrAddr(ext);
+    FfiPdfXResults *h = (FfiPdfXResults *)handle_addr(ext, "pdfoxide PDF/X results");
     if (h) { pdf_pdf_x_results_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -2578,14 +2911,14 @@ static void barcode_finalizer(SEXP ext) {
     if (h) { pdf_barcode_free(h); R_ClearExternalPtr(ext); }
 }
 static SEXP wrap_barcode(FfiBarcodeImage *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide barcode"), R_NilValue));
     R_RegisterCFinalizerEx(ext, barcode_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 static FfiBarcodeImage *barcode_ptr(SEXP ext) {
-    FfiBarcodeImage *h = (FfiBarcodeImage *)R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: barcode handle is closed");
+    FfiBarcodeImage *h = (FfiBarcodeImage *)handle_addr(ext, "pdfoxide barcode");
+    if (!h) pdfox_raise_msg(1, "barcode", "pdf_oxide: barcode handle is closed");
     return h;
 }
 
@@ -2640,7 +2973,7 @@ SEXP r_barcode_get_svg(SEXP ext, SEXP size_px) {
                                            &code), code, "barcode_get_svg");
 }
 SEXP r_barcode_close(SEXP ext) {
-    FfiBarcodeImage *h = (FfiBarcodeImage *)R_ExternalPtrAddr(ext);
+    FfiBarcodeImage *h = (FfiBarcodeImage *)handle_addr(ext, "pdfoxide barcode");
     if (h) { pdf_barcode_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -2661,14 +2994,14 @@ static void ocr_engine_finalizer(SEXP ext) {
     if (h) { pdf_ocr_engine_free(h); R_ClearExternalPtr(ext); }
 }
 static SEXP wrap_ocr_engine(void *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide OCR engine"), R_NilValue));
     R_RegisterCFinalizerEx(ext, ocr_engine_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
 }
 static void *ocr_engine_ptr(SEXP ext) {
-    void *h = R_ExternalPtrAddr(ext);
-    if (!h) Rf_error("pdf_oxide: OCR engine handle is closed");
+    void *h = handle_addr(ext, "pdfoxide OCR engine");
+    if (!h) pdfox_raise_msg(1, "ocr_engine", "pdf_oxide: OCR engine handle is closed");
     return h;
 }
 SEXP r_ocr_engine_create(SEXP det_path, SEXP rec_path, SEXP dict_path) {
@@ -2680,7 +3013,7 @@ SEXP r_ocr_engine_create(SEXP det_path, SEXP rec_path, SEXP dict_path) {
     return wrap_ocr_engine(h);
 }
 SEXP r_ocr_engine_close(SEXP ext) {
-    void *h = R_ExternalPtrAddr(ext);
+    void *h = handle_addr(ext, "pdfoxide OCR engine");
     if (h) { pdf_ocr_engine_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -2761,7 +3094,7 @@ static void renderer_finalizer(SEXP ext) {
     if (h) { pdf_renderer_free(h); R_ClearExternalPtr(ext); }
 }
 static SEXP wrap_renderer(void *h) {
-    SEXP ext = PROTECT(R_MakeExternalPtr(h, R_NilValue, R_NilValue));
+    SEXP ext = PROTECT(R_MakeExternalPtr(h, Rf_install("pdfoxide renderer"), R_NilValue));
     R_RegisterCFinalizerEx(ext, renderer_finalizer, TRUE);
     UNPROTECT(1);
     return ext;
@@ -2775,7 +3108,7 @@ SEXP r_create_renderer(SEXP dpi, SEXP format, SEXP quality, SEXP anti_alias) {
     return wrap_renderer(h);
 }
 SEXP r_renderer_close(SEXP ext) {
-    void *h = R_ExternalPtrAddr(ext);
+    void *h = handle_addr(ext, "pdfoxide renderer");
     if (h) { pdf_renderer_free(h); R_ClearExternalPtr(ext); }
     return R_NilValue;
 }
@@ -2829,6 +3162,8 @@ SEXP r_pdf_from_image(SEXP path) {
 }
 SEXP r_pdf_from_image_bytes(SEXP raw) {
     int32_t code = 0;
+    /* The C interface takes a 32-bit length: a longer input is refused. */
+    if (XLENGTH(raw) > INT32_MAX) pdfox_raise(1, "from_image_bytes");
     Pdf *h = pdf_from_image_bytes(RAW(raw), (int32_t)XLENGTH(raw), &code);
     if (!h) pdfox_raise(code, "from_image_bytes");
     return wrap_pdf(h);
@@ -2850,7 +3185,10 @@ SEXP r_pdf_from_html_css_with_fonts(SEXP html, SEXP css, SEXP families,
     const uintptr_t *font_lens;
     uintptr_t n_fonts = 0;
     const uint8_t *const *fonts = rawlist_to_c(font_bytes, &font_lens, &n_fonts);
-    uintptr_t count = (n_fam < n_fonts) ? n_fam : n_fonts;
+    if (n_fam != n_fonts)
+        pdfox_raise_msg(1, "from_html_css_with_fonts",
+                        "pdf_oxide: from_html_css_with_fonts: families and fonts must have the same length");
+    uintptr_t count = n_fam;
     Pdf *h = pdf_from_html_css_with_fonts(
         CHAR(STRING_ELT(html, 0)), CHAR(STRING_ELT(css, 0)),
         (const char *const *)fams, fonts, font_lens, count, &code);
@@ -2891,6 +3229,43 @@ SEXP r_page_get_rotation(SEXP ext, SEXP page) {
     return Rf_ScalarInteger(r);
 }
 
+/* Page boundary boxes (ISO 32000-1 §14.11.2), each clipped to the media box. */
+SEXP r_page_get_media_box(SEXP ext, SEXP page) {
+    int32_t code = 0;
+    float x = 0, y = 0, w = 0, h = 0;
+    pdf_page_get_media_box(doc_ptr(ext), Rf_asInteger(page), &x, &y, &w, &h, &code);
+    if (code != 0) pdfox_raise(code, "page_get_media_box");
+    return make_bbox(x, y, w, h);
+}
+SEXP r_page_get_crop_box(SEXP ext, SEXP page) {
+    int32_t code = 0;
+    float x = 0, y = 0, w = 0, h = 0;
+    pdf_page_get_crop_box(doc_ptr(ext), Rf_asInteger(page), &x, &y, &w, &h, &code);
+    if (code != 0) pdfox_raise(code, "page_get_crop_box");
+    return make_bbox(x, y, w, h);
+}
+SEXP r_page_get_art_box(SEXP ext, SEXP page) {
+    int32_t code = 0;
+    float x = 0, y = 0, w = 0, h = 0;
+    pdf_page_get_art_box(doc_ptr(ext), Rf_asInteger(page), &x, &y, &w, &h, &code);
+    if (code != 0) pdfox_raise(code, "page_get_art_box");
+    return make_bbox(x, y, w, h);
+}
+SEXP r_page_get_bleed_box(SEXP ext, SEXP page) {
+    int32_t code = 0;
+    float x = 0, y = 0, w = 0, h = 0;
+    pdf_page_get_bleed_box(doc_ptr(ext), Rf_asInteger(page), &x, &y, &w, &h, &code);
+    if (code != 0) pdfox_raise(code, "page_get_bleed_box");
+    return make_bbox(x, y, w, h);
+}
+SEXP r_page_get_trim_box(SEXP ext, SEXP page) {
+    int32_t code = 0;
+    float x = 0, y = 0, w = 0, h = 0;
+    pdf_page_get_trim_box(doc_ptr(ext), Rf_asInteger(page), &x, &y, &w, &h, &code);
+    if (code != 0) pdfox_raise(code, "page_get_trim_box");
+    return make_bbox(x, y, w, h);
+}
+
 /* ── ElementList (FfiElementList opaque handle, full per-element accessors) ── */
 SEXP r_page_get_elements(SEXP ext, SEXP page) {
     int32_t code = 0;
@@ -2915,17 +3290,24 @@ SEXP r_page_get_elements(SEXP ext, SEXP page) {
         code = 0;
         pdf_oxide_element_get_page_rect(list, i, &px, &py, &pw, &ph, &code);
         if (code != 0) { free_string(type); free_string(txt); pdf_oxide_elements_free(list); pdfox_raise(code, "page_get_elements"); }
-        SEXP rec = PROTECT(Rf_allocVector(VECSXP, 4));
-        SEXP nms = PROTECT(Rf_allocVector(STRSXP, 4));
-        SEXP tstr = PROTECT(Rf_mkChar(type)); free_string(type);
+        /* NULL with success: the span's font could not be resolved (NA). */
+        code = 0;
+        char *prov = pdf_oxide_element_get_provenance(list, i, &code);
+        if (!prov && code != 0) { free_string(type); free_string(txt); pdf_oxide_elements_free(list); pdfox_raise(code, "page_get_elements"); }
+        SEXP rec = PROTECT(Rf_allocVector(VECSXP, 5));
+        SEXP nms = PROTECT(Rf_allocVector(STRSXP, 5));
+        SEXP tstr = PROTECT(Rf_mkCharCE(type, CE_UTF8)); free_string(type);
         SET_VECTOR_ELT(rec, 0, Rf_ScalarString(tstr));          SET_STRING_ELT(nms, 0, Rf_mkChar("type"));
-        SEXP txstr = PROTECT(Rf_mkChar(txt)); free_string(txt);
+        SEXP txstr = PROTECT(Rf_mkCharCE(txt, CE_UTF8)); free_string(txt);
         SET_VECTOR_ELT(rec, 1, Rf_ScalarString(txstr));         SET_STRING_ELT(nms, 1, Rf_mkChar("text"));
         SET_VECTOR_ELT(rec, 2, make_bbox(x, y, w, h));          SET_STRING_ELT(nms, 2, Rf_mkChar("rect"));
         SET_VECTOR_ELT(rec, 3, make_bbox(px, py, pw, ph));      SET_STRING_ELT(nms, 3, Rf_mkChar("page_rect"));
+        SEXP pstr = PROTECT(prov ? Rf_mkCharCE(prov, CE_UTF8) : NA_STRING);
+        if (prov) free_string(prov);
+        SET_VECTOR_ELT(rec, 4, Rf_ScalarString(pstr));          SET_STRING_ELT(nms, 4, Rf_mkChar("provenance"));
         Rf_setAttrib(rec, R_NamesSymbol, nms);
         SET_VECTOR_ELT(out, i, rec);
-        UNPROTECT(4);
+        UNPROTECT(5);
     }
     pdf_oxide_elements_free(list);
     UNPROTECT(1);
@@ -3002,35 +3384,7 @@ SEXP r_doc_extract_words_in_rect(SEXP ext, SEXP page, SEXP x, SEXP y, SEXP w, SE
         Rf_asInteger(page), (float)Rf_asReal(x), (float)Rf_asReal(y),
         (float)Rf_asReal(w), (float)Rf_asReal(h), &code);
     if (!list) pdfox_raise(code, "extract_words_in_rect");
-    int32_t n = pdf_oxide_word_count(list);
-    if (n < 0) n = 0;
-    SEXP out = PROTECT(Rf_allocVector(VECSXP, n));
-    for (int32_t i = 0; i < n; i++) {
-        code = 0;
-        char *txt = pdf_oxide_word_get_text(list, i, &code);
-        if (!txt) { pdf_oxide_word_list_free(list); pdfox_raise(code, "extract_words_in_rect"); }
-        float bx = 0, by = 0, bw = 0, bh = 0;
-        code = 0;
-        pdf_oxide_word_get_bbox(list, i, &bx, &by, &bw, &bh, &code);
-        if (code != 0) { free_string(txt); pdf_oxide_word_list_free(list); pdfox_raise(code, "extract_words_in_rect"); }
-        code = 0;
-        int64_t seq = pdf_oxide_word_get_sequence(list, i, &code);
-        code = 0;
-        float rot = pdf_oxide_word_get_rotation(list, i, &code);
-        SEXP rec = PROTECT(Rf_allocVector(VECSXP, 4));
-        SEXP nms = PROTECT(Rf_allocVector(STRSXP, 4));
-        SEXP txtstr = PROTECT(Rf_mkChar(txt)); free_string(txt);
-        SET_VECTOR_ELT(rec, 0, Rf_ScalarString(txtstr));  SET_STRING_ELT(nms, 0, Rf_mkChar("text"));
-        SET_VECTOR_ELT(rec, 1, make_bbox(bx, by, bw, bh)); SET_STRING_ELT(nms, 1, Rf_mkChar("bbox"));
-        SET_VECTOR_ELT(rec, 2, Rf_ScalarReal((double)seq)); SET_STRING_ELT(nms, 2, Rf_mkChar("sequence"));
-        SET_VECTOR_ELT(rec, 3, Rf_ScalarReal(rot));         SET_STRING_ELT(nms, 3, Rf_mkChar("rotation_degrees"));
-        Rf_setAttrib(rec, R_NamesSymbol, nms);
-        SET_VECTOR_ELT(out, i, rec);
-        UNPROTECT(3);
-    }
-    pdf_oxide_word_list_free(list);
-    UNPROTECT(1);
-    return out;
+    return words_from_list(list, true, "extract_words_in_rect");
 }
 SEXP r_doc_extract_lines_in_rect(SEXP ext, SEXP page, SEXP x, SEXP y, SEXP w, SEXP h) {
     int32_t code = 0;
@@ -3038,32 +3392,7 @@ SEXP r_doc_extract_lines_in_rect(SEXP ext, SEXP page, SEXP x, SEXP y, SEXP w, SE
         Rf_asInteger(page), (float)Rf_asReal(x), (float)Rf_asReal(y),
         (float)Rf_asReal(w), (float)Rf_asReal(h), &code);
     if (!list) pdfox_raise(code, "extract_lines_in_rect");
-    int32_t n = pdf_oxide_line_count(list);
-    if (n < 0) n = 0;
-    SEXP out = PROTECT(Rf_allocVector(VECSXP, n));
-    for (int32_t i = 0; i < n; i++) {
-        code = 0;
-        char *txt = pdf_oxide_line_get_text(list, i, &code);
-        if (!txt) { pdf_oxide_line_list_free(list); pdfox_raise(code, "extract_lines_in_rect"); }
-        float bx = 0, by = 0, bw = 0, bh = 0;
-        code = 0;
-        pdf_oxide_line_get_bbox(list, i, &bx, &by, &bw, &bh, &code);
-        if (code != 0) { free_string(txt); pdf_oxide_line_list_free(list); pdfox_raise(code, "extract_lines_in_rect"); }
-        code = 0;
-        int32_t wc = pdf_oxide_line_get_word_count(list, i, &code);
-        SEXP rec = PROTECT(Rf_allocVector(VECSXP, 3));
-        SEXP nms = PROTECT(Rf_allocVector(STRSXP, 3));
-        SEXP txtstr = PROTECT(Rf_mkChar(txt)); free_string(txt);
-        SET_VECTOR_ELT(rec, 0, Rf_ScalarString(txtstr));  SET_STRING_ELT(nms, 0, Rf_mkChar("text"));
-        SET_VECTOR_ELT(rec, 1, make_bbox(bx, by, bw, bh)); SET_STRING_ELT(nms, 1, Rf_mkChar("bbox"));
-        SET_VECTOR_ELT(rec, 2, Rf_ScalarInteger(wc));      SET_STRING_ELT(nms, 2, Rf_mkChar("word_count"));
-        Rf_setAttrib(rec, R_NamesSymbol, nms);
-        SET_VECTOR_ELT(out, i, rec);
-        UNPROTECT(3);
-    }
-    pdf_oxide_line_list_free(list);
-    UNPROTECT(1);
-    return out;
+    return lines_from_list(list, "extract_lines_in_rect");
 }
 SEXP r_doc_extract_tables_in_rect(SEXP ext, SEXP page, SEXP x, SEXP y, SEXP w, SEXP h) {
     int32_t code = 0;
@@ -3071,43 +3400,7 @@ SEXP r_doc_extract_tables_in_rect(SEXP ext, SEXP page, SEXP x, SEXP y, SEXP w, S
         Rf_asInteger(page), (float)Rf_asReal(x), (float)Rf_asReal(y),
         (float)Rf_asReal(w), (float)Rf_asReal(h), &code);
     if (!list) pdfox_raise(code, "extract_tables_in_rect");
-    int32_t n = pdf_oxide_table_count(list);
-    if (n < 0) n = 0;
-    SEXP out = PROTECT(Rf_allocVector(VECSXP, n));
-    for (int32_t i = 0; i < n; i++) {
-        code = 0;
-        int32_t rows = pdf_oxide_table_get_row_count(list, i, &code);
-        if (code != 0) { pdf_oxide_table_list_free(list); pdfox_raise(code, "extract_tables_in_rect"); }
-        code = 0;
-        int32_t cols = pdf_oxide_table_get_col_count(list, i, &code);
-        if (code != 0) { pdf_oxide_table_list_free(list); pdfox_raise(code, "extract_tables_in_rect"); }
-        code = 0;
-        bool hdr = pdf_oxide_table_has_header(list, i, &code);
-        if (rows < 0) rows = 0;
-        if (cols < 0) cols = 0;
-        SEXP cells = PROTECT(Rf_allocMatrix(STRSXP, rows, cols));
-        for (int32_t r = 0; r < rows; r++) {
-            for (int32_t c = 0; c < cols; c++) {
-                code = 0;
-                char *cell = pdf_oxide_table_get_cell_text(list, i, r, c, &code);
-                if (!cell) { pdf_oxide_table_list_free(list); pdfox_raise(code, "extract_tables_in_rect"); }
-                SET_STRING_ELT(cells, r + c * rows, Rf_mkChar(cell));
-                free_string(cell);
-            }
-        }
-        SEXP rec = PROTECT(Rf_allocVector(VECSXP, 4));
-        SEXP nms = PROTECT(Rf_allocVector(STRSXP, 4));
-        SET_VECTOR_ELT(rec, 0, Rf_ScalarInteger(rows)); SET_STRING_ELT(nms, 0, Rf_mkChar("row_count"));
-        SET_VECTOR_ELT(rec, 1, Rf_ScalarInteger(cols)); SET_STRING_ELT(nms, 1, Rf_mkChar("col_count"));
-        SET_VECTOR_ELT(rec, 2, Rf_ScalarLogical(hdr));  SET_STRING_ELT(nms, 2, Rf_mkChar("has_header"));
-        SET_VECTOR_ELT(rec, 3, cells);                  SET_STRING_ELT(nms, 3, Rf_mkChar("cells"));
-        Rf_setAttrib(rec, R_NamesSymbol, nms);
-        SET_VECTOR_ELT(out, i, rec);
-        UNPROTECT(3);
-    }
-    pdf_oxide_table_list_free(list);
-    UNPROTECT(1);
-    return out;
+    return tables_from_list(list, "extract_tables_in_rect");
 }
 SEXP r_doc_extract_images_in_rect(SEXP ext, SEXP page, SEXP x, SEXP y, SEXP w, SEXP h) {
     int32_t code = 0;
@@ -3127,6 +3420,9 @@ SEXP r_doc_extract_images_in_rect(SEXP ext, SEXP page, SEXP x, SEXP y, SEXP w, S
         if (code != 0) { pdf_oxide_image_list_free(list); pdfox_raise(code, "extract_images_in_rect"); }
         code = 0;
         int32_t bpc = pdf_oxide_image_get_bits_per_component(list, i, &code);
+        image_placement pl;
+        code = read_image_placement(list, i, &pl);
+        if (code != 0) { pdf_oxide_image_list_free(list); pdfox_raise(code, "extract_images_in_rect"); }
         code = 0;
         char *fmt = pdf_oxide_image_get_format(list, i, &code);
         if (!fmt) { pdf_oxide_image_list_free(list); pdfox_raise(code, "extract_images_in_rect"); }
@@ -3141,16 +3437,17 @@ SEXP r_doc_extract_images_in_rect(SEXP ext, SEXP page, SEXP x, SEXP y, SEXP w, S
         SEXP rawd = PROTECT(Rf_allocVector(RAWSXP, dn));
         if (dn) memcpy(RAW(rawd), data, (size_t)dn);
         free_bytes(data);
-        SEXP rec = PROTECT(Rf_allocVector(VECSXP, 6));
-        SEXP nms = PROTECT(Rf_allocVector(STRSXP, 6));
+        SEXP rec = PROTECT(Rf_allocVector(VECSXP, 9));
+        SEXP nms = PROTECT(Rf_allocVector(STRSXP, 9));
         SET_VECTOR_ELT(rec, 0, Rf_ScalarInteger(iw));   SET_STRING_ELT(nms, 0, Rf_mkChar("width"));
         SET_VECTOR_ELT(rec, 1, Rf_ScalarInteger(ih));   SET_STRING_ELT(nms, 1, Rf_mkChar("height"));
         SET_VECTOR_ELT(rec, 2, Rf_ScalarInteger(bpc));  SET_STRING_ELT(nms, 2, Rf_mkChar("bits_per_component"));
-        SEXP fstr = PROTECT(Rf_mkChar(fmt)); free_string(fmt);
+        SEXP fstr = PROTECT(Rf_mkCharCE(fmt, CE_UTF8)); free_string(fmt);
         SET_VECTOR_ELT(rec, 3, Rf_ScalarString(fstr));  SET_STRING_ELT(nms, 3, Rf_mkChar("format"));
-        SEXP csstr = PROTECT(Rf_mkChar(cs)); free_string(cs);
+        SEXP csstr = PROTECT(Rf_mkCharCE(cs, CE_UTF8)); free_string(cs);
         SET_VECTOR_ELT(rec, 4, Rf_ScalarString(csstr)); SET_STRING_ELT(nms, 4, Rf_mkChar("colorspace"));
         SET_VECTOR_ELT(rec, 5, rawd);                   SET_STRING_ELT(nms, 5, Rf_mkChar("data"));
+        set_image_placement(rec, nms, 6, &pl);
         Rf_setAttrib(rec, R_NamesSymbol, nms);
         SET_VECTOR_ELT(out, i, rec);
         UNPROTECT(5); /* rawd, rec, nms, fstr, csstr */
@@ -3263,11 +3560,11 @@ SEXP r_doc_get_form_fields(SEXP ext) {
         bool req = pdf_oxide_form_field_is_required(list, i, &code);
         SEXP rec = PROTECT(Rf_allocVector(VECSXP, 5));
         SEXP nms = PROTECT(Rf_allocVector(STRSXP, 5));
-        SEXP nstr = PROTECT(Rf_mkChar(name)); free_string(name);
+        SEXP nstr = PROTECT(Rf_mkCharCE(name, CE_UTF8)); free_string(name);
         SET_VECTOR_ELT(rec, 0, Rf_ScalarString(nstr));  SET_STRING_ELT(nms, 0, Rf_mkChar("name"));
-        SEXP tstr = PROTECT(Rf_mkChar(type)); free_string(type);
+        SEXP tstr = PROTECT(Rf_mkCharCE(type, CE_UTF8)); free_string(type);
         SET_VECTOR_ELT(rec, 1, Rf_ScalarString(tstr));  SET_STRING_ELT(nms, 1, Rf_mkChar("type"));
-        SEXP vstr = PROTECT(Rf_mkChar(value)); free_string(value);
+        SEXP vstr = PROTECT(Rf_mkCharCE(value, CE_UTF8)); free_string(value);
         SET_VECTOR_ELT(rec, 2, Rf_ScalarString(vstr));  SET_STRING_ELT(nms, 2, Rf_mkChar("value"));
         SET_VECTOR_ELT(rec, 3, Rf_ScalarLogical(ro));   SET_STRING_ELT(nms, 3, Rf_mkChar("readonly"));
         SET_VECTOR_ELT(rec, 4, Rf_ScalarLogical(req));  SET_STRING_ELT(nms, 4, Rf_mkChar("required"));
@@ -3284,18 +3581,6 @@ SEXP r_doc_export_form_data_to_bytes(SEXP ext, SEXP format_type) {
     uint8_t *p = pdf_document_export_form_data_to_bytes(doc_ptr(ext),
         Rf_asInteger(format_type), &out_len, &code);
     return take_bytes(p, out_len, code, "export_form_data_to_bytes");
-}
-SEXP r_doc_import_form_data(SEXP ext, SEXP data_path) {
-    int32_t code = 0;
-    if (pdf_document_import_form_data(doc_ptr(ext), CHAR(STRING_ELT(data_path, 0)), &code) != 0)
-        pdfox_raise(code, "import_form_data");
-    return R_NilValue;
-}
-SEXP r_form_import_from_file(SEXP ext, SEXP filename) {
-    int32_t code = 0;
-    bool ok = pdf_form_import_from_file(doc_ptr(ext), CHAR(STRING_ELT(filename, 0)), &code);
-    if (code != 0) pdfox_raise(code, "form_import_from_file");
-    return Rf_ScalarLogical(ok);
 }
 SEXP r_editor_import_fdf_bytes(SEXP ext, SEXP raw) {
     int32_t code = 0;
@@ -3324,6 +3609,18 @@ SEXP r_doc_get_page_labels(SEXP ext) {
 SEXP r_doc_get_xmp_metadata(SEXP ext) {
     int32_t code = 0;
     return take_string(pdf_document_get_xmp_metadata(doc_ptr(ext), &code), code, "get_xmp_metadata");
+}
+SEXP r_doc_get_info_json(SEXP ext) {
+    int32_t code = 0;
+    return take_string(pdf_document_get_info_json(doc_ptr(ext), &code), code, "get_info_json");
+}
+SEXP r_doc_get_viewer_settings(SEXP ext) {
+    int32_t code = 0;
+    return take_string(pdf_document_get_viewer_settings(doc_ptr(ext), &code), code, "get_viewer_settings");
+}
+SEXP r_doc_get_open_action(SEXP ext) {
+    int32_t code = 0;
+    return take_string(pdf_document_get_open_action(doc_ptr(ext), &code), code, "get_open_action");
 }
 SEXP r_doc_get_source_bytes(SEXP ext) {
     int32_t code = 0; uintptr_t out_len = 0;
@@ -3360,6 +3657,8 @@ SEXP r_doc_sign(SEXP ext, SEXP cert_ext, SEXP reason, SEXP location) {
 SEXP r_doc_verify_all_signatures(SEXP ext) {
     int32_t code = 0;
     int32_t r = pdf_document_verify_all_signatures(doc_ptr(ext), &code);
+    /* A verdict is an answer only with a success code. */
+    if (code != 0) pdfox_raise(code, "document_verify_all_signatures");
     return Rf_ScalarInteger(r);
 }
 SEXP r_doc_has_timestamp(SEXP ext) {
@@ -3446,9 +3745,10 @@ SEXP r_link_annotation_get_uri(SEXP ext, SEXP page, SEXP index) {
     if (!list) pdfox_raise(code, "link_annotation_get_uri");
     code = 0;
     char *uri = pdf_oxide_link_annotation_get_uri(list, Rf_asInteger(index), &code);
-    if (!uri) { pdf_oxide_annotation_list_free(list); pdfox_raise(code, "link_annotation_get_uri"); }
-    SEXP out = PROTECT(Rf_mkString(uri));
-    free_string(uri);
+    if (!uri && code != 0) { pdf_oxide_annotation_list_free(list); pdfox_raise(code, "link_annotation_get_uri"); }
+    /* Absent (null with code 0) reads as NA. */
+    SEXP out = PROTECT(Rf_ScalarString(uri ? Rf_mkCharCE(uri, CE_UTF8) : NA_STRING));
+    if (uri) free_string(uri);
     pdf_oxide_annotation_list_free(list);
     UNPROTECT(1);
     return out;
@@ -3459,9 +3759,10 @@ SEXP r_text_annotation_get_icon_name(SEXP ext, SEXP page, SEXP index) {
     if (!list) pdfox_raise(code, "text_annotation_get_icon_name");
     code = 0;
     char *icon = pdf_oxide_text_annotation_get_icon_name(list, Rf_asInteger(index), &code);
-    if (!icon) { pdf_oxide_annotation_list_free(list); pdfox_raise(code, "text_annotation_get_icon_name"); }
-    SEXP out = PROTECT(Rf_mkString(icon));
-    free_string(icon);
+    if (!icon && code != 0) { pdf_oxide_annotation_list_free(list); pdfox_raise(code, "text_annotation_get_icon_name"); }
+    /* Absent (null with code 0) reads as NA. */
+    SEXP out = PROTECT(Rf_ScalarString(icon ? Rf_mkCharCE(icon, CE_UTF8) : NA_STRING));
+    if (icon) free_string(icon);
     pdf_oxide_annotation_list_free(list);
     UNPROTECT(1);
     return out;
@@ -3629,11 +3930,16 @@ static const R_CallMethodDef CallEntries[] = {
     CDEF(r_doc_authenticate, 2),
     CDEF(r_doc_extract_structured_json, 2),
     CDEF(r_doc_extract_chars, 2),
+    CDEF(r_doc_extract_chars_ordered, 3),
+    CDEF(r_doc_read_json, 4),
+    CDEF(r_doc_convert_with_options, 4),
+    CDEF(r_doc_spans_json, 3),
     CDEF(r_doc_extract_words, 2),
     CDEF(r_doc_extract_text_lines, 2),
     CDEF(r_doc_extract_tables, 2),
     CDEF(r_doc_embedded_fonts, 2),
     CDEF(r_doc_embedded_images, 2),
+    CDEF(r_doc_page_image_handles, 2),
     CDEF(r_doc_page_annotations, 2),
     CDEF(r_doc_extract_paths, 2),
     CDEF(r_doc_search, 4),
@@ -3711,6 +4017,7 @@ static const R_CallMethodDef CallEntries[] = {
     CDEF(r_builder_set_creator, 2),
     CDEF(r_builder_on_open, 2),
     CDEF(r_builder_language, 2),
+    CDEF(r_builder_named_destination, 3),
     CDEF(r_builder_tagged_pdf_ua1, 1),
     CDEF(r_builder_role_map, 3),
     CDEF(r_builder_register_embedded_font, 3),
@@ -3800,6 +4107,7 @@ static const R_CallMethodDef CallEntries[] = {
     CDEF(r_certificate_is_valid, 1),
     CDEF(r_certificate_close, 1),
     CDEF(r_sign_bytes, 4),
+    CDEF(r_sign_bytes_into_field, 5),
     CDEF(r_sign_bytes_pades, 9),
     CDEF(r_sign_bytes_pades_opts, 9),
     CDEF(r_doc_signature_count, 1),
@@ -3857,6 +4165,10 @@ static const R_CallMethodDef CallEntries[] = {
     CDEF(r_pdf_x_is_compliant, 1),
     CDEF(r_pdf_x_error_count, 1),
     CDEF(r_pdf_x_get_error, 2),
+    CDEF(r_pdf_x_warning_count, 1),
+    CDEF(r_pdf_x_get_warning, 2),
+    CDEF(r_pdf_x_unchecked_rule_count, 1),
+    CDEF(r_pdf_x_get_unchecked_rule, 2),
     CDEF(r_pdf_x_results_close, 1),
     /* PHASE-7 barcodes / OCR / render variants / redaction / constructors /
      * page getters / elements / timestamp */
@@ -3893,6 +4205,11 @@ static const R_CallMethodDef CallEntries[] = {
     CDEF(r_page_get_width, 2),
     CDEF(r_page_get_height, 2),
     CDEF(r_page_get_rotation, 2),
+    CDEF(r_page_get_media_box, 2),
+    CDEF(r_page_get_crop_box, 2),
+    CDEF(r_page_get_art_box, 2),
+    CDEF(r_page_get_bleed_box, 2),
+    CDEF(r_page_get_trim_box, 2),
     CDEF(r_page_get_elements, 2),
     CDEF(r_add_timestamp, 3),
     /* PHASE-8: 100%-coverage closeout */
@@ -3922,13 +4239,14 @@ static const R_CallMethodDef CallEntries[] = {
     CDEF(r_doc_erase_artifacts, 2),
     CDEF(r_doc_get_form_fields, 1),
     CDEF(r_doc_export_form_data_to_bytes, 2),
-    CDEF(r_doc_import_form_data, 2),
-    CDEF(r_form_import_from_file, 2),
     CDEF(r_editor_import_fdf_bytes, 2),
     CDEF(r_editor_import_xfdf_bytes, 2),
     CDEF(r_doc_get_outline, 1),
     CDEF(r_doc_get_page_labels, 1),
     CDEF(r_doc_get_xmp_metadata, 1),
+    CDEF(r_doc_get_info_json, 1),
+    CDEF(r_doc_get_viewer_settings, 1),
+    CDEF(r_doc_get_open_action, 1),
     CDEF(r_doc_get_source_bytes, 1),
     CDEF(r_doc_has_xfa, 1),
     CDEF(r_doc_plan_split_by_bookmarks, 2),

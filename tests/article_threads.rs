@@ -1,4 +1,4 @@
-//! #458: article-thread (`/Threads`) parsing — ISO 32000-1:2008 §12.4.3.
+//! Article-thread (`/Threads`) parsing — ISO 32000-1:2008 §12.4.3.
 //!
 //! Hand-builds a minimal PDF with one thread of three beads (a circular
 //! doubly-linked list) spanning two pages, and asserts the parser walks the

@@ -34,31 +34,32 @@ module PdfOxide
     end
 
     # @return [Hash] { x:, y:, width:, height: } in PDF user-space.
-    #   v0.3.55 limitation: pdf_oxide doesn't yet expose a public
-    #   per-page media-box accessor through the C ABI; the canonical
-    #   route is `pdf_render_page_fit`'s implicit dimensions.  Returns
-    #   a zero-rect placeholder for now — mirrors PdfPage::cropBox()
-    #   in Java which also currently defers crop-box access.
     def media_box
-      { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+      @parent.page_box(@index, :media)
     end
 
     # @return [Hash] { x:, y:, width:, height: } — crop box, falling
     #   back to {#media_box} when /CropBox is absent (Java parity).
     def crop_box
-      media_box
+      @parent.page_box(@index, :crop)
     end
 
-    # @return [Integer] page rotation in degrees.  v0.3.55: the C ABI
-    #   doesn't yet expose a per-page rotation accessor — returns 0.
+    # @return [Integer] page rotation in degrees.
     def rotation
-      0
+      @parent.page_rotation(@index)
     end
 
     # Extract this page's text.  Equivalent to `parent.extract_text(index)`.
     # @return [String]
     def text
       @parent.extract_text(@index)
+    end
+
+    # Extract this page's characters.  Equivalent to
+    # `parent.extract_chars(index)`.
+    # @return [Array<Hash>] see {PdfDocument#extract_chars}.
+    def chars
+      @parent.extract_chars(@index)
     end
 
     # @return [String] short inspection-style label (`#<PdfOxide::PdfPage index=N>`).

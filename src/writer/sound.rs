@@ -297,8 +297,8 @@ impl SoundAnnotation {
             dict.insert("M".to_string(), Object::text_string(date));
         }
 
-        // Note: The Sound entry (stream reference) must be added by the caller
-        // after the sound stream is written to the PDF
+        // The /Sound stream is written and referenced by the writer
+        // (`Annotation::referenced_objects`)
 
         dict
     }

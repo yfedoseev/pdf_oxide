@@ -1,4 +1,4 @@
-//! Example: render HTML + CSS to a paginated PDF (v0.3.35, issue #248).
+//! Example: render HTML + CSS to a paginated PDF (v0.3.35).
 //!
 //! Walks the full v0.3.35 HTML→PDF pipeline:
 //!
@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         <li>Page fragmentation</li>
         <li>PDF emission with subsetted CIDFontType2 + ToUnicode</li>
     </ul>
-    <p>Issue #248 — closed.</p>
+    <p>End of sample.</p>
 </body>
 </html>"#;
 

@@ -1,0 +1,30 @@
+{
+  "go": {
+    "extractCharsNs": 2.365,
+    "extractLinesNs": 1.39,
+    "extractTablesNs": 1.119,
+    "extractWordsNs": 1.418,
+    "renderPage0Ns": 1.346
+  },
+  "java": {
+    "extractCharsNs": 3.664,
+    "extractLinesNs": 1.526,
+    "extractTablesNs": 0.928,
+    "extractWordsNs": 2.015,
+    "renderPage0Ns": 1.573
+  },
+  "js": {
+    "extractCharsNs": 7.238,
+    "extractLinesNs": 1.567,
+    "extractTablesNs": 1.472,
+    "extractWordsNs": 3.248,
+    "renderPage0Ns": 1.692
+  },
+  "python": {
+    "extractCharsNs": 1.767,
+    "extractLinesNs": 1.231,
+    "extractTablesNs": 1.009,
+    "extractWordsNs": 1.03,
+    "renderPage0Ns": 1.474
+  }
+}

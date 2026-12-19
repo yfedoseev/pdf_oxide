@@ -205,10 +205,9 @@ pub(crate) enum BlendPlan {
     /// per-plate). The marker carries the mode name verbatim so the
     /// backend can dispatch without re-parsing.
     ///
-    /// This branch is never emitted by the in-tree pipeline today — all PDF
-    /// blend modes the composite backend handles map to a `tiny_skia::BlendMode`.
-    /// The variant exists so future backends can opt into simulation
-    /// without changing the resolver surface.
+    /// The resolver emits it for the non-separable modes (Hue, Saturation,
+    /// Color, Luminosity, §11.3.5.3), which tiny-skia lacks and the composite
+    /// renderer composites itself.
     Simulated(&'static str),
 }
 

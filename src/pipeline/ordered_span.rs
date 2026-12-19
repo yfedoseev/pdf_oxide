@@ -176,13 +176,43 @@ pub struct OrderedTextSpan {
     /// or the MCID has no recognised role.
     pub struct_role: Option<StructRole>,
 
+    /// The `/ListNumbering` of the list this span's item belongs to, when
+    /// the structure tree declares one (ISO 32000-1:2008 §14.8.5.5). None
+    /// when untagged or undeclared: the item's own label text decides.
+    pub list_numbering: Option<crate::structure::ListNumbering>,
+
+    /// The block-level container (block quotation, caption, table of
+    /// contents) the structure tree sets this span in, with the id of the
+    /// outermost such element. None outside any, and for untagged documents.
+    pub container: Option<(crate::structure::StructContainer, u32)>,
+    /// The layout attributes of the span's tagged content (ISO 32000-1:2008
+    /// §14.8.5.4): text decoration, baseline shift, alignment, placement.
+    /// The default for untagged content.
+    pub layout: crate::structure::InlineLayout,
+
+    /// The language of this span's content when its structure element states
+    /// one that differs from the document's (`/Lang`, ISO 32000-1:2008
+    /// §14.9.2). None for untagged documents and for the document's own
+    /// language.
+    pub lang: Option<Arc<str>>,
+
+    /// True when the structure tree gives this span's content a right-to-left
+    /// writing mode (`/WritingMode /RlTb`, §14.8.5.4).
+    pub rtl: bool,
+
     /// Block-id of this span's nearest paragraph-level structure
     /// ancestor (P, H*, LI, Sect, …). Two spans sharing this id belong
     /// to the same logical paragraph; a change between adjacent spans
     /// is a paragraph boundary even when the geometric gap is small
-    /// (issue #377 D5 — pdfa_049-style tight inter-paragraph layout).
+    /// (D5 — pdfa_049-style tight inter-paragraph layout).
     /// None for untagged documents.
     pub block_id: Option<u32>,
+
+    /// Identifier of the nearest table row or list item (`TR`, `LI`) of the
+    /// structure tree that holds this span. Paragraphs of one item's body
+    /// share it, where each has a `block_id` of its own (ISO 32000-1:2008
+    /// Table 336). None for untagged documents and outside any row or item.
+    pub row_id: Option<u32>,
 
     /// Struct-tree-scope `/ActualText` replacement (ISO 32000-1:2008
     /// §14.9.4).
@@ -210,6 +240,37 @@ pub struct OrderedTextSpan {
     /// the structure tree). Converters must preserve its line breaks and never
     /// reflow it into a paragraph.
     pub preformatted: bool,
+
+    /// For a check box or radio button widget, whether it is on
+    /// (ISO 32000-1 §12.7.4.2.3). HTML writes the span as a check box.
+    pub check_box: Option<bool>,
+
+    /// True for a piece after the first of a run cut at a link region: the
+    /// run is counted once wherever runs are counted.
+    pub link_cut_piece: bool,
+
+    /// For a piece of a run cut at a link region, whether that run read left
+    /// to right, which the piece's own text may not show.
+    pub run_reads_ltr: bool,
+
+    /// For a form field's value, the field's accessible name (§12.7.3.1,
+    /// Table 220: /TU, else /T), which HTML gives the value.
+    pub field_name: Option<Arc<str>>,
+
+    /// A text markup annotation over this span (§12.5.6.10, Table 179):
+    /// underline, strikeout or highlight, which the converters show.
+    pub decoration: Option<TextDecoration>,
+}
+
+/// The mark a text markup annotation puts on the text it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextDecoration {
+    /// `Underline` (and `Squiggly`, a wavy underline).
+    Underline,
+    /// `StrikeOut`.
+    StrikeOut,
+    /// `Highlight`.
+    Highlight,
 }
 
 impl OrderedTextSpan {
@@ -222,25 +283,47 @@ impl OrderedTextSpan {
             group_id: None,
             order_info: ReadingOrderInfo::default(),
             struct_role: None,
+            list_numbering: None,
+            container: None,
+            layout: Default::default(),
+            lang: None,
+            rtl: false,
             block_id: None,
+            row_id: None,
             actualtext_replacement: None,
             link_uri: None,
             preformatted: false,
+            check_box: None,
+            link_cut_piece: false,
+            run_reads_ltr: false,
+            field_name: None,
+            decoration: None,
         }
     }
 
     /// Create with explicit source info.
     pub fn with_info(span: TextSpan, reading_order: usize, order_info: ReadingOrderInfo) -> Self {
         Self {
+            layout: Default::default(),
             span,
             reading_order,
             group_id: None,
             order_info,
             struct_role: None,
+            list_numbering: None,
+            container: None,
+            lang: None,
+            rtl: false,
             block_id: None,
+            row_id: None,
             actualtext_replacement: None,
             link_uri: None,
             preformatted: false,
+            check_box: None,
+            link_cut_piece: false,
+            run_reads_ltr: false,
+            field_name: None,
+            decoration: None,
         }
     }
 
@@ -380,6 +463,8 @@ mod tests {
     fn make_span(text: &str, x: f32, y: f32, w: f32, h: f32) -> TextSpan {
         TextSpan {
             provenance: None,
+            snap_shift: 0.0,
+            drawn_parts: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: text.to_string(),
@@ -393,6 +478,7 @@ mod tests {
             mcid: None,
             mcid_scope: None,
             sequence: 0,
+            bdc_seq: 0,
             split_boundary_before: false,
             offset_semantic: false,
             char_spacing: 0.0,
@@ -403,10 +489,17 @@ mod tests {
             char_x_offsets: Vec::new(),
             heading_level: None,
             rotation_degrees: 0.0,
+            bidi_settled: false,
             wmode: 0,
             rtl_draw_logical: false,
+            visual_order: false,
             mirrored: false,
             page_rotation_applied: 0,
+            render_mode: 0,
+            replacement_text: false,
+            caps: Default::default(),
+            clipped: false,
+            font_key: 0,
         }
     }
 

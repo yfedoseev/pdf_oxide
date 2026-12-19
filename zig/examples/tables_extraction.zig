@@ -6,7 +6,7 @@
 const std = @import("std");
 const pdf_oxide = @import("pdf_oxide");
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     const a = std.heap.page_allocator;
 
     var pdf = try pdf_oxide.Pdf.fromMarkdown(
@@ -24,7 +24,7 @@ pub fn main() !void {
     defer pdf_oxide.Document.freeTables(a, tables);
 
     var buf: [4096]u8 = undefined;
-    var fw = std.fs.File.stdout().writer(&buf);
+    var fw = std.Io.File.stdout().writer(init.io, &buf);
     const stdout = &fw.interface;
 
     try stdout.print("table count: {d}\n", .{tables.len});

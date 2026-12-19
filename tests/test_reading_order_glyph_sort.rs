@@ -1,6 +1,6 @@
-//! #319 — glyph-order transposition fragments on multi-column textbooks.
+//! Glyph-order transposition fragments on multi-column textbooks.
 //!
-//! v0.3.25's #316 rowspan fix dramatically reduced the count of garbled
+//! v0.3.25's an earlier report rowspan fix dramatically reduced the count of garbled
 //! fragments (`aaxons`, `acclipmoshed`, `accpamonies`, `achrmaotic`) on
 //! dense textbooks, but residual transpositions remain. The issue
 //! hypothesises that a sort comparator in the reading-order pipeline is
@@ -28,7 +28,7 @@
 //!      same baseline must be sorted into visual order.
 //!
 //! Both pass today. The column-interleaving residual on dense
-//! textbooks is tracked on #319 and needs deeper column-detection
+//! textbooks is tracked on an earlier report and needs deeper column-detection
 //! work.
 //!
 //! Quantified impact (v0.3.33): the Hartwell Genetics textbook

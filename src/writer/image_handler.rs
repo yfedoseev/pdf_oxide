@@ -263,7 +263,7 @@ impl ImageData {
             // prepends a PNG None-filter byte (0x00) to every scanline.
             // Without DecodeParms/Predictor=15 the viewer would interpret
             // those filter bytes as pixel data, shifting every row by one
-            // byte and producing a diagonal-line artifact (#450).
+            // byte and producing a diagonal-line artifact.
             let mut decode_parms = HashMap::new();
             decode_parms.insert("Predictor".to_string(), Object::Integer(15));
             decode_parms.insert("Colors".to_string(), Object::Integer(1));
@@ -638,7 +638,7 @@ mod tests {
         assert!(matches!(result, Err(ImageError::InvalidData(_))));
     }
 
-    // ── issue #425 regression tests ────────────────────────────────────────
+    // ── an earlier report regression tests ────────────────────────────────────────
 
     /// Build a minimal PNG in memory using the `image` crate so we can round-
     /// trip through `from_png()` without touching the filesystem.

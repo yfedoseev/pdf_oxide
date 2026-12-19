@@ -54,9 +54,18 @@ pub fn detect_rtl_script(code: u32) -> Option<RTLScript> {
         0x0750..=0x077F => Some(RTLScript::ArabicSupplement),
         0x08A0..=0x08FF => Some(RTLScript::ArabicExtendedA),
         0xFB50..=0xFDFF => Some(RTLScript::PresentationFormsA),
-        0xFE70..=0xFEFF => Some(RTLScript::PresentationFormsB),
+        0xFE70..=0xFEFC => Some(RTLScript::PresentationFormsB),
         _ => None,
     }
+}
+
+/// Whether `code` is an Arabic presentation form: Presentation Forms-A
+/// (U+FB50–U+FDFF) or the letters of Presentation Forms-B (U+FE70–U+FEFC).
+/// The last code point of the Forms-B block, U+FEFF ZERO WIDTH NO-BREAK
+/// SPACE, has bidirectional class BN (UAX #9, Table 4) and no direction.
+#[inline]
+pub fn is_arabic_presentation_form(code: u32) -> bool {
+    matches!(code, 0xFB50..=0xFDFF | 0xFE70..=0xFEFC)
 }
 
 /// Check if a character code is any RTL text
@@ -66,6 +75,60 @@ pub fn detect_rtl_script(code: u32) -> Option<RTLScript> {
 #[inline]
 pub fn is_rtl_text(code: u32) -> bool {
     detect_rtl_script(code).is_some()
+}
+
+/// The order in which the runs of one marked-content sequence are read,
+/// decided from their text alone.
+///
+/// Shared by every assembler that joins one sequence's runs (the tagged
+/// text path and the tagged table cell), so a document reads the same on
+/// every surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunOrder {
+    /// No right-to-left letters: each line left to right.
+    LeftToRight,
+    /// Right-to-left letters and no Latin ones: each line right to left.
+    /// Digits and punctuation take the direction of the text around them
+    /// (UAX #9 rules W and N), so a number in a Hebrew cell is placed by
+    /// the Hebrew; the glyph order inside a run is the bidi pass's concern.
+    RightToLeft,
+    /// Right-to-left and Latin letters together: the runs stay in content
+    /// order, since placing them needs the full bidi algorithm.
+    AsDrawn,
+}
+
+/// [`RunOrder`] for runs with these texts.
+pub(crate) fn run_order<'a>(texts: impl IntoIterator<Item = &'a str>) -> RunOrder {
+    let (mut rtl, mut latin) = (false, false);
+    for text in texts {
+        for c in text.chars() {
+            rtl |= is_rtl_text(c as u32);
+            latin |= crate::text::bidi::is_strong_ltr(c);
+        }
+    }
+    match (rtl, latin) {
+        (false, _) => RunOrder::LeftToRight,
+        (true, false) => RunOrder::RightToLeft,
+        (true, true) => RunOrder::AsDrawn,
+    }
+}
+
+/// Whether the letters of `texts` are mostly right-to-left script: the
+/// direction of a page, which decides which of its columns is read first.
+/// Counted over letters only — digits, punctuation and spaces have no
+/// direction of their own.
+pub(crate) fn is_rtl_dominant<'a>(texts: impl IntoIterator<Item = &'a str>) -> bool {
+    let (mut rtl, mut ltr) = (0usize, 0usize);
+    for text in texts {
+        for c in text.chars() {
+            if is_rtl_text(c as u32) {
+                rtl += 1;
+            } else if c.is_alphabetic() {
+                ltr += 1;
+            }
+        }
+    }
+    rtl > ltr
 }
 
 // ============================================================================
@@ -92,13 +155,29 @@ pub fn is_arabic_diacritic(code: u32) -> bool {
 /// Check if a code is an Arabic letter (not diacritic or punctuation)
 ///
 /// Includes letters from:
-/// - Arabic main block (U+0621-U+063A, U+0641-U+064A)
+/// - Arabic main block (U+0621-U+063A, U+0641-U+064A), and the letters of
+///   its upper half (U+066E-U+066F, U+0671-U+06D3, U+06D5, U+06E5-U+06E6,
+///   U+06EE-U+06EF, U+06FA-U+06FC, U+06FF) — the Persian, Urdu, Kurdish
+///   and Uyghur letters `پ چ ژ گ ک ی` among them. Until an earlier report the upper
+///   half was left out, so a Persian word had most of its letters
+///   discounted by the direction detector and the joining rules.
 /// - Arabic Supplement (U+0750-U+076D)
 /// - Arabic Extended-A (U+08A0-U+08B4, U+08B6-U+08BD)
+///
+/// The marks (U+064B-U+065F, U+0670, U+06D6-U+06DC, U+06DF-U+06E4,
+/// U+06E7-U+06E8, U+06EA-U+06ED), digits (U+0660-U+0669, U+06F0-U+06F9)
+/// and punctuation (U+066A-U+066D, U+06D4) of the block are not letters.
 pub fn is_arabic_letter(code: u32) -> bool {
     matches!(code,
         0x0621..=0x063A |  // Arabic letters (excluding TATWEEL at 0x0640)
         0x0641..=0x064A |  // More Arabic letters
+        0x066E..=0x066F |  // dotless beh, dotless qaf
+        0x0671..=0x06D3 |  // extended letters: Persian, Urdu, Kurdish, Uyghur …
+        0x06D5 |           // ae
+        0x06E5..=0x06E6 |  // small waw, small yeh
+        0x06EE..=0x06EF |  // dal with inverted v, reh with inverted v
+        0x06FA..=0x06FC |  // sheen, dad, ghain with dot below
+        0x06FF |           // heh with inverted v
         0x0750..=0x076D |  // Arabic Supplement letters
         0x08A0..=0x08B4 |  // Arabic Extended-A letters
         0x08B6..=0x08BD    // More Extended-A letters
@@ -212,7 +291,7 @@ pub fn normalize_arabic_contextual_form(code: u32) -> u32 {
 
         // For full implementation, would need all ~600 mappings
         // For now, if in presentation form range but not mapped, return as-is
-        0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
+        0xFB50..=0xFDFF | 0xFE70..=0xFEFC => {
             // Generic approximation: many presentation forms follow patterns
             // In production, use a complete lookup table
             code
@@ -404,6 +483,17 @@ fn is_arabic_punctuation(code: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn test_run_order_follows_the_letters_of_the_runs() {
+        assert_eq!(run_order(["hello", "world"]), RunOrder::LeftToRight);
+        assert_eq!(run_order(["(2024)", "12"]), RunOrder::LeftToRight);
+        assert_eq!(run_order(["שלום", "עולם"]), RunOrder::RightToLeft);
+        // A number takes the direction of the Hebrew around it.
+        assert_eq!(run_order(["שלום", "(2024)"]), RunOrder::RightToLeft);
+        assert_eq!(run_order(["مرحبا"]), RunOrder::RightToLeft);
+        assert_eq!(run_order(["שלום", "PDF"]), RunOrder::AsDrawn);
+    }
     use super::*;
 
     #[test]
@@ -441,6 +531,11 @@ mod tests {
     #[test]
     fn test_basic_letter_detection() {
         assert!(is_arabic_letter(0x0628)); // BEH
+        assert!(is_arabic_letter(0x067E)); // PEH (Persian)
+        assert!(is_arabic_letter(0x06A9)); // KEHEH (Persian)
+        assert!(is_arabic_letter(0x06CC)); // FARSI YEH
+        assert!(!is_arabic_letter(0x06F1)); // EXTENDED ARABIC-INDIC DIGIT ONE
+        assert!(!is_arabic_letter(0x06D4)); // ARABIC FULL STOP
         assert!(is_hebrew_letter(0x05D1)); // BET
         assert!(!is_arabic_letter(0x064B)); // FATHATAN (diacritic)
     }

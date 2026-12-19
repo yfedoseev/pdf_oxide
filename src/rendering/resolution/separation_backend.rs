@@ -143,19 +143,30 @@ impl PaintBackend for SeparationBackend {
                 &cmd.overprint
             };
 
-        // Per-plate routing decision and rasterisation.
+        // Per-plate routing decision and rasterisation. The router needs a
+        // `&GraphicsState` for its API contract, but doesn't actually read any
+        // of its fields — `ResolvedColor` and `OverprintPlan` carry all the
+        // info it needs — so one default state serves every plate.
+        let gs = crate::content::graphics_state::GraphicsState::new();
+        let bbox = match &cmd.kind {
+            // A stroke here is drawn with the default stroke (`paint_one_plate`).
+            PaintKind::Path { path, .. } => crate::rendering::separation_renderer::paint_box(
+                path,
+                combine_transforms(surface.base_transform, &cmd.ctm),
+                matches!(cmd.side, PaintSide::Stroke).then_some((1.0, 4.0)),
+            ),
+            _ => None,
+        };
+        crate::rendering::separation_renderer::plate_paint_begins();
         for (plate_idx, ink) in surface.inks.iter().enumerate() {
-            // The router needs a `&GraphicsState` for its API contract, but
-            // doesn't actually read any of its fields — `ResolvedColor` and
-            // `OverprintPlan` carry all the info it needs. We use a default
-            // GraphicsState so the call compiles without changing the
-            // router's surface in this wave.
-            let gs = crate::content::graphics_state::GraphicsState::new();
             let action = self.router.route(&gs, ink, &cmd.color, effective_plan);
             let tint = match action {
                 InkAction::Skip => continue,
                 InkAction::Paint(t) => t,
             };
+            if !crate::rendering::separation_renderer::plate_visit(ink.as_str(), tint, bbox) {
+                continue;
+            }
             let pixmap = &mut surface.pixmaps[plate_idx];
             paint_one_plate(pixmap, cmd, surface.base_transform, tint, shared_clip);
         }
@@ -226,6 +237,15 @@ fn fill_plate(
     paint.set_color(color);
     paint.anti_alias = true;
     paint.blend_mode = tiny_skia::BlendMode::SourceOver;
+    // A tint-0 paint over a bare part of the plate changes no tint (see
+    // `plate_has_no_ink_under`).
+    if gray == 0
+        && crate::rendering::separation_renderer::plate_has_no_ink_under(
+            pixmap, path, transform, 0.0,
+        )
+    {
+        return;
+    }
     guarded_fill_path(pixmap, path, &paint, fill_rule, transform, clip);
 }
 
@@ -247,7 +267,17 @@ fn stroke_plate(
     let mut paint = tiny_skia::Paint::default();
     paint.set_color(color);
     paint.anti_alias = true;
-    guarded_stroke_path(pixmap, path, &paint, stroke, transform, clip);
+    let reach = stroke.width.abs().max(1.0)
+        * stroke.miter_limit.max(1.0)
+        * crate::rendering::device_stretch(transform);
+    if gray == 0
+        && crate::rendering::separation_renderer::plate_has_no_ink_under(
+            pixmap, path, transform, reach,
+        )
+    {
+        return;
+    }
+    guarded_stroke_path(pixmap, path, &paint, stroke, transform, clip, false);
 }
 
 /// Compose a base device transform with a PDF CTM. Matches the

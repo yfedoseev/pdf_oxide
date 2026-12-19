@@ -105,7 +105,7 @@ class DocumentEditorTest {
     void applyRedactionsDestructiveRemovesContent() {
         // hello_structure.pdf contains "Hello World". We queue a
         // big redaction covering most of the page, apply, save, and
-        // verify extracted text shrinks (the v0.3.50 #231 contract).
+        // verify extracted text shrinks (the v0.3.50 an earlier report contract).
         Path hello = fixturesDir.resolve("hello_structure.pdf");
         org.junit.jupiter.api.Assumptions.assumeTrue(Files.exists(hello), "hello_structure.pdf not present");
         String original;
@@ -119,6 +119,9 @@ class DocumentEditorTest {
             editor.addRedaction(0, new fyi.oxide.pdf.geometry.BBox(0, 600, 500, 792));
             fyi.oxide.pdf.redaction.RedactResult result = editor.applyRedactionsDestructive();
             assertThat(result.regionsApplied()).isGreaterThanOrEqualTo(1);
+            // The binding runs no check that the content is gone, so it
+            // does not claim one.
+            assertThat(result.oracleVerified()).isFalse();
             redacted = editor.save();
         }
         assertThat(redacted).isNotEmpty();

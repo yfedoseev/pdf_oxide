@@ -19,6 +19,8 @@ fn create_char_with_transform(
 ) -> TextChar {
     let bbox = Rect::new(x, y, 10.0, 12.0);
     TextChar {
+        synthetic: false,
+        sequence: 0,
         char: c,
         bbox,
         font_name: "Helvetica".to_string(),
@@ -27,6 +29,8 @@ fn create_char_with_transform(
         is_italic: false,
         is_monospace: false,
         color: Color::black(),
+        stroke_color: None,
+        render_mode: 0,
         mcid: None,
         origin_x: x,
         origin_y: y,
@@ -34,8 +38,11 @@ fn create_char_with_transform(
         advance_width: 10.0,
         rendered_advance: 10.0,
         ascent: 0.95,
+        font_ascent: None,
+        font_descent: None,
         descent: -0.35,
         matrix,
+        clipped: false,
     }
 }
 
@@ -124,6 +131,8 @@ fn test_textchar_origin_coordinates() {
 fn test_textchar_advance_width() {
     let bbox = Rect::new(100.0, 200.0, 15.0, 12.0);
     let char = TextChar {
+        synthetic: false,
+        sequence: 0,
         char: 'W',
         bbox,
         font_name: "Helvetica".to_string(),
@@ -132,6 +141,8 @@ fn test_textchar_advance_width() {
         is_italic: false,
         is_monospace: false,
         color: Color::black(),
+        stroke_color: None,
+        render_mode: 0,
         mcid: None,
         origin_x: 100.0,
         origin_y: 200.0,
@@ -139,8 +150,11 @@ fn test_textchar_advance_width() {
         advance_width: 15.5, // Wide character
         rendered_advance: 15.5,
         ascent: 0.95,
+        font_ascent: None,
+        font_descent: None,
         descent: -0.35,
         matrix: None,
+        clipped: false,
     };
 
     assert_eq!(char.advance_width, 15.5);
@@ -175,6 +189,8 @@ fn test_textchar_reconstructed_matrix() {
 fn test_textchar_with_matrix_builder() {
     let bbox = Rect::new(100.0, 200.0, 10.0, 12.0);
     let char = TextChar {
+        synthetic: false,
+        sequence: 0,
         char: 'A',
         bbox,
         font_name: "Helvetica".to_string(),
@@ -183,6 +199,8 @@ fn test_textchar_with_matrix_builder() {
         is_italic: false,
         is_monospace: false,
         color: Color::black(),
+        stroke_color: None,
+        render_mode: 0,
         mcid: None,
         origin_x: 100.0,
         origin_y: 200.0,
@@ -190,8 +208,11 @@ fn test_textchar_with_matrix_builder() {
         advance_width: 10.0,
         rendered_advance: 10.0,
         ascent: 0.95,
+        font_ascent: None,
+        font_descent: None,
         descent: -0.35,
         matrix: None,
+        clipped: false,
     };
 
     let matrix = [1.0, 0.0, 0.0, 1.0, 50.0, 50.0];

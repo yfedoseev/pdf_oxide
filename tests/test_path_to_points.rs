@@ -1,4 +1,4 @@
-//! Integration coverage for `PathContent::to_points` (issue #147) against the
+//! Integration coverage for `PathContent::to_points` against the
 //! committed curve-heavy fixtures. The unit tests in `src/elements/path.rs`
 //! prove correctness on synthetic shapes; these assert that flattening real,
 //! extracted paths upholds global invariants:

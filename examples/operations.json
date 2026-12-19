@@ -1,0 +1,1666 @@
+{
+ "about": "The canonical operation set every binding's examples cover, and per binding the examples that show each operation (run, with an output assertion, by the named CI step) or why it has none. Checked by scripts/check_example_matrix.py; `missing` only shrinks.",
+ "version": 1,
+ "operations": {
+  "open": "Open a document from a path, from bytes, and with a password.",
+  "extract-text": "Extract a page's text.",
+  "extract-words": "Extract words, characters or spans with their positions.",
+  "convert": "Convert pages to Markdown, HTML and plain text.",
+  "render": "Render a page to an image.",
+  "search": "Search the text of a document.",
+  "metadata": "Read or write the document information (title, author, ...).",
+  "forms": "Read form fields.",
+  "annotations": "Read annotations.",
+  "edit-redact": "Edit a document (delete or move pages, erase or redact content) and save it.",
+  "sign-verify": "Sign a document and read or verify its signatures.",
+  "validate": "Validate against PDF/A or PDF/UA.",
+  "ocr": "Recognise the text of a scanned page.",
+  "create": "Create a PDF (from Markdown, HTML or text, or with the page builder).",
+  "merge-split": "Merge documents or extract pages into a new document.",
+  "layers": "Read optional content groups (layers).",
+  "structured": "Structured output: tables or the structured JSON of a page."
+ },
+ "bindings": {
+  "clojure": {
+   "workflow": "clojure.yml",
+   "examples": [
+    {
+     "path": "clojure/src/pdf_oxide/example.clj",
+     "step": "Run example (with assertion)",
+     "ops": [
+      "create",
+      "open",
+      "extract-text",
+      "convert"
+     ],
+     "marker": "-M:example",
+     "expect": [
+      "Hello pdf_oxide"
+     ]
+    },
+    {
+     "path": "clojure/src/pdf_oxide/example_html.clj",
+     "step": "Run example (html_extraction, with assertion)",
+     "ops": [
+      "convert"
+     ],
+     "marker": "-M:example-html",
+     "expect": [
+      "HTML OK"
+     ]
+    },
+    {
+     "path": "clojure/src/pdf_oxide/example_words.clj",
+     "step": "Run example (words_geometry, with assertion)",
+     "ops": [
+      "extract-words"
+     ],
+     "marker": "-M:example-words",
+     "expect": [
+      "WORDS OK"
+     ]
+    },
+    {
+     "path": "clojure/src/pdf_oxide/example_tables.clj",
+     "step": "Run example (tables_extraction, with assertion)",
+     "ops": [
+      "structured"
+     ],
+     "marker": "-M:example-tables",
+     "expect": [
+      "TABLES OK"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "search": "No example yet.",
+    "metadata": "No example yet.",
+    "forms": "No example yet.",
+    "annotations": "No example yet.",
+    "edit-redact": "No example yet.",
+    "sign-verify": "No example yet.",
+    "validate": "No example yet.",
+    "ocr": "No example yet.",
+    "merge-split": "No example yet.",
+    "layers": "No example yet."
+   }
+  },
+  "cpp": {
+   "workflow": "cpp.yml",
+   "examples": [
+    {
+     "path": "cpp/examples/01_basic_extraction.cpp",
+     "step": "Run example (01_basic_extraction, with assertion)",
+     "ops": [
+      "create",
+      "open",
+      "extract-text",
+      "convert"
+     ],
+     "marker": "example_01_basic_extraction",
+     "expect": [
+      "Hello pdf_oxide"
+     ]
+    },
+    {
+     "path": "cpp/examples/02_html_extraction.cpp",
+     "step": "Run example (02_html_extraction, with assertion)",
+     "ops": [
+      "convert"
+     ],
+     "marker": "example_02_html_extraction",
+     "expect": [
+      "HTML OK"
+     ]
+    },
+    {
+     "path": "cpp/examples/03_words_geometry.cpp",
+     "step": "Run example (03_words_geometry, with assertion)",
+     "ops": [
+      "extract-words"
+     ],
+     "marker": "example_03_words_geometry",
+     "expect": [
+      "WORDS OK"
+     ]
+    },
+    {
+     "path": "cpp/examples/04_tables_extraction.cpp",
+     "step": "Run example (04_tables_extraction, with assertion)",
+     "ops": [
+      "structured"
+     ],
+     "marker": "example_04_tables_extraction",
+     "expect": [
+      "TABLES OK"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "search": "No example yet.",
+    "metadata": "No example yet.",
+    "forms": "No example yet.",
+    "annotations": "No example yet.",
+    "edit-redact": "No example yet.",
+    "sign-verify": "No example yet.",
+    "validate": "No example yet.",
+    "ocr": "No example yet.",
+    "merge-split": "No example yet.",
+    "layers": "No example yet."
+   }
+  },
+  "csharp": {
+   "workflow": "ci.yml",
+   "examples": [
+    {
+     "path": "examples/csharp/01-extract-text",
+     "step": "Run C# examples (core, cross-OS, with assertions)",
+     "ops": [
+      "open",
+      "extract-text"
+     ],
+     "expect": [
+      "Hello World"
+     ]
+    },
+    {
+     "path": "examples/csharp/02-convert-formats",
+     "step": "Run C# examples (core, cross-OS, with assertions)",
+     "ops": [
+      "convert"
+     ],
+     "expect": [
+      "Saved: output/page_1.md"
+     ]
+    },
+    {
+     "path": "examples/csharp/03-create-pdf",
+     "step": "Run C# examples (core, cross-OS, with assertions)",
+     "ops": [
+      "create"
+     ],
+     "expect": [
+      "from_markdown.pdf"
+     ]
+    },
+    {
+     "path": "examples/csharp/04-search-text",
+     "step": "Run C# examples (core, cross-OS, with assertions)",
+     "ops": [
+      "search"
+     ],
+     "expect": [
+      "Found 2 total matches"
+     ]
+    },
+    {
+     "path": "examples/csharp/05-extract-structured",
+     "step": "Run C# examples (core, cross-OS, with assertions)",
+     "ops": [
+      "extract-words",
+      "structured"
+     ],
+     "expect": [
+      "World"
+     ]
+    },
+    {
+     "path": "examples/csharp/06-edit-document",
+     "step": "Run C# examples (core, cross-OS, with assertions)",
+     "ops": [
+      "edit-redact",
+      "metadata"
+     ],
+     "expect": [
+      "Set title:"
+     ]
+    },
+    {
+     "path": "examples/csharp/07-forms-annotations",
+     "step": "Run C# examples (core, cross-OS, with assertions)",
+     "ops": [
+      "forms"
+     ],
+     "expect": [
+      "Ada"
+     ]
+    },
+    {
+     "path": "examples/csharp/09-new-features/EncryptedBytes",
+     "step": "Run C# showcase examples (Linux only)",
+     "ops": [
+      "open"
+     ],
+     "expect": [
+      "Encrypted:"
+     ]
+    },
+    {
+     "path": "examples/csharp/09-new-features/Pkcs12Signing",
+     "step": "Run C# showcase examples (Linux only)",
+     "ops": [
+      "sign-verify"
+     ],
+     "expect": [
+      "Signature verified: /ByteRange present."
+     ]
+    },
+    {
+     "path": "examples/csharp/09-new-features/ComplianceValidation",
+     "step": "Run C# showcase examples (Linux only)",
+     "ops": [
+      "validate"
+     ],
+     "expect": [
+      "is_compliant:"
+     ]
+    },
+    {
+     "path": "examples/csharp/09-new-features/PageExtraction",
+     "step": "Run C# showcase examples (Linux only)",
+     "ops": [
+      "merge-split"
+     ],
+     "expect": [
+      "Extracted page 0:"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "annotations": "The C# binding binds no annotation read (PdfDocument has GetFormFields, no annotation list).",
+    "ocr": "No example yet.",
+    "layers": "No example yet."
+   },
+   "retracted": {
+    "annotations": "examples/csharp/07-forms-annotations listed no annotations: the C# binding has no annotation read."
+   }
+  },
+  "dart": {
+   "workflow": "dart.yml",
+   "examples": [
+    {
+     "path": "dart/example/basic_extraction.dart",
+     "step": "Run example (basic_extraction, with assertion)",
+     "ops": [
+      "create",
+      "open",
+      "extract-text",
+      "convert"
+     ],
+     "marker": "example/basic_extraction.dart",
+     "expect": [
+      "Hello pdf_oxide"
+     ]
+    },
+    {
+     "path": "dart/example/html_extraction.dart",
+     "step": "Run example (html_extraction, with assertion)",
+     "ops": [
+      "convert"
+     ],
+     "marker": "example/html_extraction.dart",
+     "expect": [
+      "HTML OK"
+     ]
+    },
+    {
+     "path": "dart/example/words_geometry.dart",
+     "step": "Run example (words_geometry, with assertion)",
+     "ops": [
+      "extract-words"
+     ],
+     "marker": "example/words_geometry.dart",
+     "expect": [
+      "WORDS OK"
+     ]
+    },
+    {
+     "path": "dart/example/tables_extraction.dart",
+     "step": "Run example (tables_extraction, with assertion)",
+     "ops": [
+      "structured"
+     ],
+     "marker": "example/tables_extraction.dart",
+     "expect": [
+      "TABLES OK"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "search": "No example yet.",
+    "metadata": "No example yet.",
+    "forms": "No example yet.",
+    "annotations": "No example yet.",
+    "edit-redact": "No example yet.",
+    "sign-verify": "No example yet.",
+    "validate": "No example yet.",
+    "ocr": "No example yet.",
+    "merge-split": "No example yet.",
+    "layers": "No example yet."
+   }
+  },
+  "elixir": {
+   "workflow": "elixir.yml",
+   "examples": [
+    {
+     "path": "elixir/examples/basic_extraction.exs",
+     "step": "Run example (basic_extraction, with assertion)",
+     "ops": [
+      "create",
+      "open",
+      "extract-text",
+      "convert"
+     ],
+     "marker": "examples/basic_extraction.exs",
+     "expect": [
+      "Hello pdf_oxide"
+     ]
+    },
+    {
+     "path": "elixir/examples/html_extraction.exs",
+     "step": "Run example (html_extraction, with assertion)",
+     "ops": [
+      "convert"
+     ],
+     "marker": "examples/html_extraction.exs",
+     "expect": [
+      "HTML OK"
+     ]
+    },
+    {
+     "path": "elixir/examples/words_geometry.exs",
+     "step": "Run example (words_geometry, with assertion)",
+     "ops": [
+      "extract-words"
+     ],
+     "marker": "examples/words_geometry.exs",
+     "expect": [
+      "WORDS OK"
+     ]
+    },
+    {
+     "path": "elixir/examples/tables_extraction.exs",
+     "step": "Run example (tables_extraction, with assertion)",
+     "ops": [
+      "structured"
+     ],
+     "marker": "examples/tables_extraction.exs",
+     "expect": [
+      "TABLES OK"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "search": "No example yet.",
+    "metadata": "No example yet.",
+    "forms": "No example yet.",
+    "annotations": "No example yet.",
+    "edit-redact": "No example yet.",
+    "sign-verify": "No example yet.",
+    "validate": "No example yet.",
+    "ocr": "No example yet.",
+    "merge-split": "No example yet.",
+    "layers": "No example yet."
+   }
+  },
+  "go": {
+   "workflow": "ci.yml",
+   "examples": [
+    {
+     "path": "examples/go/01-extract-text",
+     "step": "Run Go examples (core, cross-OS, with assertions)",
+     "ops": [
+      "open",
+      "extract-text"
+     ],
+     "expect": [
+      "Hello World"
+     ]
+    },
+    {
+     "path": "examples/go/02-convert-formats",
+     "step": "Run Go examples (core, cross-OS, with assertions)",
+     "ops": [
+      "convert"
+     ],
+     "expect": [
+      "Saved: output/page_1.md"
+     ]
+    },
+    {
+     "path": "examples/go/03-create-pdf",
+     "step": "Run Go examples (core, cross-OS, with assertions)",
+     "ops": [
+      "create"
+     ],
+     "expect": [
+      "from_markdown.pdf"
+     ]
+    },
+    {
+     "path": "examples/go/04-search-text",
+     "step": "Run Go examples (core, cross-OS, with assertions)",
+     "ops": [
+      "search"
+     ],
+     "expect": [
+      "Found 2 total matches"
+     ]
+    },
+    {
+     "path": "examples/go/05-extract-structured",
+     "step": "Run Go examples (core, cross-OS, with assertions)",
+     "ops": [
+      "extract-words",
+      "structured"
+     ],
+     "expect": [
+      "World"
+     ]
+    },
+    {
+     "path": "examples/go/06-edit-document",
+     "step": "Run Go examples (core, cross-OS, with assertions)",
+     "ops": [
+      "edit-redact",
+      "metadata"
+     ],
+     "expect": [
+      "Set title:"
+     ]
+    },
+    {
+     "path": "examples/go/07-forms-annotations",
+     "step": "Run Go examples (core, cross-OS, with assertions)",
+     "ops": [
+      "forms",
+      "annotations"
+     ],
+     "expect": [
+      "Ada",
+      "Reviewed"
+     ]
+    },
+    {
+     "path": "examples/go/09-new-features/encrypted_bytes",
+     "step": "Run Go showcase examples (Linux only)",
+     "ops": [
+      "open"
+     ],
+     "expect": [
+      "Encrypted PDF size:"
+     ]
+    },
+    {
+     "path": "examples/go/09-new-features/pkcs12_signing",
+     "step": "Run Go showcase examples (Linux only)",
+     "ops": [
+      "sign-verify"
+     ],
+     "expect": [
+      "Signature verified: /ByteRange present."
+     ]
+    },
+    {
+     "path": "examples/go/09-new-features/compliance_validation",
+     "step": "Run Go showcase examples (Linux only)",
+     "ops": [
+      "validate"
+     ],
+     "expect": [
+      "compliant:"
+     ]
+    },
+    {
+     "path": "examples/go/09-new-features/page_extraction",
+     "step": "Run Go showcase examples (Linux only)",
+     "ops": [
+      "merge-split"
+     ],
+     "expect": [
+      "Extracted PDF size:"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "ocr": "No example yet.",
+    "layers": "No example yet."
+   }
+  },
+  "java": {
+   "workflow": "ci.yml",
+   "examples": [
+    {
+     "path": "examples/java/01-extract-text",
+     "step": "Run Java examples (01-07, with assertions)",
+     "ops": [
+      "open",
+      "extract-text"
+     ],
+     "marker": "ExtractText",
+     "expect": [
+      "Hello World"
+     ]
+    },
+    {
+     "path": "examples/java/02-convert-formats",
+     "step": "Run Java examples (01-07, with assertions)",
+     "ops": [
+      "convert"
+     ],
+     "marker": "ConvertFormats",
+     "expect": [
+      "Hello World"
+     ]
+    },
+    {
+     "path": "examples/java/03-create-pdf",
+     "step": "Run Java examples (01-07, with assertions)",
+     "ops": [
+      "create"
+     ],
+     "marker": "CreatePdf",
+     "expect": [
+      "Text: Hello from pdf_oxide"
+     ]
+    },
+    {
+     "path": "examples/java/04-search-text",
+     "step": "Run Java examples (01-07, with assertions)",
+     "ops": [
+      "search"
+     ],
+     "marker": "SearchText",
+     "expect": [
+      "page 2: \"World\""
+     ]
+    },
+    {
+     "path": "examples/java/05-extract-structured",
+     "step": "Run Java examples (01-07, with assertions)",
+     "ops": [
+      "extract-words",
+      "structured"
+     ],
+     "marker": "ExtractStructured",
+     "expect": [
+      "\"Hello\" at"
+     ]
+    },
+    {
+     "path": "examples/java/06-edit-document",
+     "step": "Run Java examples (01-07, with assertions)",
+     "ops": [
+      "edit-redact",
+      "metadata"
+     ],
+     "marker": "EditDocument",
+     "expect": [
+      "Redacted regions: 1",
+      "Saved"
+     ]
+    },
+    {
+     "path": "examples/java/07-forms-annotations",
+     "step": "Run Java examples (01-07, with assertions)",
+     "ops": [
+      "forms",
+      "annotations"
+     ],
+     "marker": "FormsAnnotations",
+     "expect": [
+      "= Ada",
+      "Reviewed"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "sign-verify": "No example yet.",
+    "validate": "No example yet.",
+    "ocr": "No example yet.",
+    "merge-split": "No example yet.",
+    "layers": "No example yet."
+   }
+  },
+  "julia": {
+   "workflow": "julia.yml",
+   "examples": [
+    {
+     "path": "julia/examples/basic_extraction.jl",
+     "step": "Run example (basic_extraction, with assertion)",
+     "ops": [
+      "create",
+      "open",
+      "extract-text",
+      "convert"
+     ],
+     "marker": "examples/basic_extraction.jl",
+     "expect": [
+      "Hello pdf_oxide"
+     ]
+    },
+    {
+     "path": "julia/examples/html_extraction.jl",
+     "step": "Run example (html_extraction, with assertion)",
+     "ops": [
+      "convert"
+     ],
+     "marker": "examples/html_extraction.jl",
+     "expect": [
+      "HTML OK"
+     ]
+    },
+    {
+     "path": "julia/examples/words_geometry.jl",
+     "step": "Run example (words_geometry, with assertion)",
+     "ops": [
+      "extract-words"
+     ],
+     "marker": "examples/words_geometry.jl",
+     "expect": [
+      "WORDS OK"
+     ]
+    },
+    {
+     "path": "julia/examples/tables_extraction.jl",
+     "step": "Run example (tables_extraction, with assertion)",
+     "ops": [
+      "structured"
+     ],
+     "marker": "examples/tables_extraction.jl",
+     "expect": [
+      "TABLES OK"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "search": "No example yet.",
+    "metadata": "No example yet.",
+    "forms": "No example yet.",
+    "annotations": "No example yet.",
+    "edit-redact": "No example yet.",
+    "sign-verify": "No example yet.",
+    "validate": "No example yet.",
+    "ocr": "No example yet.",
+    "merge-split": "No example yet.",
+    "layers": "No example yet."
+   }
+  },
+  "kotlin": {
+   "workflow": "kotlin.yml",
+   "examples": [
+    {
+     "path": "kotlin/src/main/kotlin/examples/BasicExtraction.kt",
+     "step": "Run example (BasicExtraction, with assertion)",
+     "ops": [
+      "create",
+      "open",
+      "extract-text",
+      "convert"
+     ],
+     "marker": "runExample",
+     "expect": [
+      "Hello pdf_oxide"
+     ]
+    },
+    {
+     "path": "kotlin/src/main/kotlin/examples/HtmlExtraction.kt",
+     "step": "Run example (html_extraction, with assertion)",
+     "ops": [
+      "convert"
+     ],
+     "marker": "runHtmlExample",
+     "expect": [
+      "HTML OK"
+     ]
+    },
+    {
+     "path": "kotlin/src/main/kotlin/examples/WordsGeometry.kt",
+     "step": "Run example (words_geometry, with assertion)",
+     "ops": [
+      "extract-words"
+     ],
+     "marker": "runWordsExample",
+     "expect": [
+      "WORDS OK"
+     ]
+    },
+    {
+     "path": "kotlin/src/main/kotlin/examples/TablesExtraction.kt",
+     "step": "Run example (tables_extraction, with assertion)",
+     "ops": [
+      "structured"
+     ],
+     "marker": "runTablesExample",
+     "expect": [
+      "TABLES OK"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "search": "No example yet.",
+    "metadata": "No example yet.",
+    "forms": "No example yet.",
+    "annotations": "No example yet.",
+    "edit-redact": "No example yet.",
+    "sign-verify": "No example yet.",
+    "validate": "No example yet.",
+    "ocr": "No example yet.",
+    "merge-split": "No example yet.",
+    "layers": "No example yet."
+   }
+  },
+  "node": {
+   "workflow": "ci.yml",
+   "examples": [
+    {
+     "path": "examples/javascript/01-extract-text",
+     "step": "Run JavaScript examples (core, cross-OS, with assertions)",
+     "ops": [
+      "open",
+      "extract-text"
+     ],
+     "expect": [
+      "Hello World"
+     ]
+    },
+    {
+     "path": "examples/javascript/02-convert-formats",
+     "step": "Run JavaScript examples (core, cross-OS, with assertions)",
+     "ops": [
+      "convert"
+     ],
+     "expect": [
+      "Saved: output/page_1.md"
+     ]
+    },
+    {
+     "path": "examples/javascript/03-create-pdf",
+     "step": "Run JavaScript examples (core, cross-OS, with assertions)",
+     "ops": [
+      "create"
+     ],
+     "expect": [
+      "from_markdown.pdf"
+     ]
+    },
+    {
+     "path": "examples/javascript/04-search-text",
+     "step": "Run JavaScript examples (core, cross-OS, with assertions)",
+     "ops": [
+      "search"
+     ],
+     "expect": [
+      "Found 2 total matches"
+     ]
+    },
+    {
+     "path": "examples/javascript/05-extract-structured",
+     "step": "Run JavaScript examples (core, cross-OS, with assertions)",
+     "ops": [
+      "extract-words",
+      "structured"
+     ],
+     "expect": [
+      "World"
+     ]
+    },
+    {
+     "path": "examples/javascript/06-edit-document",
+     "step": "Run JavaScript examples (core, cross-OS, with assertions)",
+     "ops": [
+      "edit-redact",
+      "metadata"
+     ],
+     "expect": [
+      "Set title:"
+     ]
+    },
+    {
+     "path": "examples/javascript/07-forms-annotations",
+     "step": "Run JavaScript examples (core, cross-OS, with assertions)",
+     "ops": [
+      "forms",
+      "annotations"
+     ],
+     "expect": [
+      "Ada",
+      "Reviewed"
+     ]
+    },
+    {
+     "path": "examples/javascript/09-new-features/encrypted_bytes",
+     "step": "Run JavaScript showcase examples (Linux only)",
+     "ops": [
+      "open"
+     ],
+     "expect": [
+      "Encrypted PDF size:"
+     ]
+    },
+    {
+     "path": "examples/javascript/09-new-features/pkcs12_signing",
+     "step": "Run JavaScript showcase examples (Linux only)",
+     "ops": [
+      "sign-verify"
+     ],
+     "expect": [
+      "Signature verified: /ByteRange present."
+     ]
+    },
+    {
+     "path": "examples/javascript/09-new-features/compliance_validation",
+     "step": "Run JavaScript showcase examples (Linux only)",
+     "ops": [
+      "validate"
+     ],
+     "expect": [
+      "compliant:"
+     ]
+    },
+    {
+     "path": "examples/javascript/09-new-features/page_extraction",
+     "step": "Run JavaScript showcase examples (Linux only)",
+     "ops": [
+      "merge-split"
+     ],
+     "expect": [
+      "Produced"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "ocr": "No example yet.",
+    "layers": "No example yet."
+   }
+  },
+  "objc": {
+   "workflow": "objc.yml",
+   "examples": [
+    {
+     "path": "objc/examples/basic_extraction.m",
+     "step": "Run example (basic_extraction, with assertion)",
+     "ops": [
+      "create",
+      "open",
+      "extract-text",
+      "convert"
+     ],
+     "marker": "./basic_extraction",
+     "expect": [
+      "Hello pdf_oxide"
+     ]
+    },
+    {
+     "path": "objc/examples/html_extraction.m",
+     "step": "Run example (html_extraction, with assertion)",
+     "ops": [
+      "convert"
+     ],
+     "marker": "./html_extraction",
+     "expect": [
+      "HTML OK"
+     ]
+    },
+    {
+     "path": "objc/examples/words_geometry.m",
+     "step": "Run example (words_geometry, with assertion)",
+     "ops": [
+      "extract-words"
+     ],
+     "marker": "./words_geometry",
+     "expect": [
+      "WORDS OK"
+     ]
+    },
+    {
+     "path": "objc/examples/tables_extraction.m",
+     "step": "Run example (tables_extraction, with assertion)",
+     "ops": [
+      "structured"
+     ],
+     "marker": "./tables_extraction",
+     "expect": [
+      "TABLES OK"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "search": "No example yet.",
+    "metadata": "No example yet.",
+    "forms": "No example yet.",
+    "annotations": "No example yet.",
+    "edit-redact": "No example yet.",
+    "sign-verify": "No example yet.",
+    "validate": "No example yet.",
+    "ocr": "No example yet.",
+    "merge-split": "No example yet.",
+    "layers": "No example yet."
+   }
+  },
+  "php": {
+   "workflow": "php.yml",
+   "examples": [
+    {
+     "path": "examples/php/01-extract-text",
+     "step": "Run PHP examples (01-06, with assertions)",
+     "ops": [
+      "open",
+      "extract-text"
+     ],
+     "expect": [
+      "Hello World"
+     ]
+    },
+    {
+     "path": "examples/php/02-convert-formats",
+     "step": "Run PHP examples (01-06, with assertions)",
+     "ops": [
+      "convert"
+     ],
+     "expect": [
+      "Hello World"
+     ]
+    },
+    {
+     "path": "examples/php/03-create-pdf",
+     "step": "Run PHP examples (01-06, with assertions)",
+     "ops": [
+      "create"
+     ],
+     "expect": [
+      "Text: Hello from pdf_oxide"
+     ]
+    },
+    {
+     "path": "examples/php/04-search-text",
+     "step": "Run PHP examples (01-06, with assertions)",
+     "ops": [
+      "search"
+     ],
+     "expect": [
+      "page 2: \"World\""
+     ]
+    },
+    {
+     "path": "examples/php/05-extract-structured",
+     "step": "Run PHP examples (01-06, with assertions)",
+     "ops": [
+      "extract-words"
+     ],
+     "expect": [
+      "\"Hello\" at"
+     ]
+    },
+    {
+     "path": "examples/php/06-edit-document",
+     "step": "Run PHP examples (01-06, with assertions)",
+     "ops": [
+      "edit-redact",
+      "metadata"
+     ],
+     "expect": [
+      "Glyphs removed: 11",
+      "Saved"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "forms": "The PHP binding reports only whether a form exists (hasFormFields); it binds no field read (partial tier).",
+    "annotations": "The PHP binding reads the 3D and rich-media annotation data (threeD, richMedia) but no general annotation list (type, rectangle, contents).",
+    "sign-verify": "No example yet.",
+    "validate": "No example yet.",
+    "ocr": "No example yet.",
+    "merge-split": "No example yet.",
+    "layers": "No example yet.",
+    "structured": "The PHP binding binds no table or structured-JSON read (partial tier, binding-api-manifest.json)."
+   }
+  },
+  "python": {
+   "workflow": "ci.yml",
+   "examples": [
+    {
+     "path": "examples/python/01-extract-text",
+     "step": "Run Python examples (core, cross-OS, with assertions)",
+     "ops": [
+      "open",
+      "extract-text"
+     ],
+     "expect": [
+      "Hello World"
+     ]
+    },
+    {
+     "path": "examples/python/02-convert-formats",
+     "step": "Run Python examples (core, cross-OS, with assertions)",
+     "ops": [
+      "convert"
+     ],
+     "expect": [
+      "Saved: output/page_1.md"
+     ]
+    },
+    {
+     "path": "examples/python/03-create-pdf",
+     "step": "Run Python examples (core, cross-OS, with assertions)",
+     "ops": [
+      "create"
+     ],
+     "expect": [
+      "from_markdown.pdf"
+     ]
+    },
+    {
+     "path": "examples/python/04-search-text",
+     "step": "Run Python examples (core, cross-OS, with assertions)",
+     "ops": [
+      "search"
+     ],
+     "expect": [
+      "Found 2 total matches"
+     ]
+    },
+    {
+     "path": "examples/python/05-extract-structured",
+     "step": "Run Python examples (core, cross-OS, with assertions)",
+     "ops": [
+      "extract-words",
+      "structured"
+     ],
+     "expect": [
+      "World"
+     ]
+    },
+    {
+     "path": "examples/python/06-edit-document",
+     "step": "Run Python examples (core, cross-OS, with assertions)",
+     "ops": [
+      "edit-redact",
+      "metadata"
+     ],
+     "expect": [
+      "Set title:"
+     ]
+    },
+    {
+     "path": "examples/python/07-forms-annotations",
+     "step": "Run Python examples (core, cross-OS, with assertions)",
+     "ops": [
+      "forms",
+      "annotations"
+     ],
+     "expect": [
+      "Ada",
+      "Reviewed"
+     ]
+    },
+    {
+     "path": "examples/python/09-new-features/encrypted_bytes",
+     "step": "Run Python examples",
+     "ops": [
+      "open"
+     ],
+     "expect": [
+      "Encrypted PDF size:"
+     ]
+    },
+    {
+     "path": "examples/python/09-new-features/pkcs12_signing",
+     "step": "Run Python examples",
+     "ops": [
+      "sign-verify"
+     ],
+     "expect": [
+      "Signature verified: /ByteRange present."
+     ]
+    },
+    {
+     "path": "examples/python/09-new-features/compliance_validation",
+     "step": "Run Python examples",
+     "ops": [
+      "validate"
+     ],
+     "expect": [
+      "is_compliant:"
+     ]
+    },
+    {
+     "path": "examples/python/09-new-features/page_extraction",
+     "step": "Run Python examples",
+     "ops": [
+      "merge-split"
+     ],
+     "expect": [
+      "Single-page file written:"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "ocr": "examples/python/09-new-features/ocr_scanned_pdf recognises text only with a scanned document and the OCR models; CI runs it without them, where it only reports that OCR is built in.",
+    "layers": "No example yet."
+   },
+   "retracted": {
+    "ocr": "The example run in CI has no scanned document or OCR models; it only reports that OCR is built in, which recognises no text."
+   }
+  },
+  "r": {
+   "workflow": "r.yml",
+   "examples": [
+    {
+     "path": "r/inst/examples/basic_extraction.R",
+     "step": "Run example (basic_extraction, with assertion)",
+     "ops": [
+      "create",
+      "open",
+      "extract-text",
+      "convert"
+     ],
+     "marker": "r/inst/examples/basic_extraction.R",
+     "expect": [
+      "Hello pdf_oxide"
+     ]
+    },
+    {
+     "path": "r/inst/examples/html_extraction.R",
+     "step": "Run example (html_extraction, with assertion)",
+     "ops": [
+      "convert"
+     ],
+     "marker": "r/inst/examples/html_extraction.R",
+     "expect": [
+      "HTML OK"
+     ]
+    },
+    {
+     "path": "r/inst/examples/words_geometry.R",
+     "step": "Run example (words_geometry, with assertion)",
+     "ops": [
+      "extract-words"
+     ],
+     "marker": "r/inst/examples/words_geometry.R",
+     "expect": [
+      "WORDS OK"
+     ]
+    },
+    {
+     "path": "r/inst/examples/tables_extraction.R",
+     "step": "Run example (tables_extraction, with assertion)",
+     "ops": [
+      "structured"
+     ],
+     "marker": "r/inst/examples/tables_extraction.R",
+     "expect": [
+      "TABLES OK"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "search": "No example yet.",
+    "metadata": "No example yet.",
+    "forms": "No example yet.",
+    "annotations": "No example yet.",
+    "edit-redact": "No example yet.",
+    "sign-verify": "No example yet.",
+    "validate": "No example yet.",
+    "ocr": "No example yet.",
+    "merge-split": "No example yet.",
+    "layers": "No example yet."
+   }
+  },
+  "ruby": {
+   "workflow": "ruby.yml",
+   "examples": [
+    {
+     "path": "examples/ruby/01-extract-text",
+     "step": "Run Ruby examples (01-07, with assertions)",
+     "ops": [
+      "open",
+      "extract-text"
+     ],
+     "expect": [
+      "Hello World"
+     ]
+    },
+    {
+     "path": "examples/ruby/02-convert-formats",
+     "step": "Run Ruby examples (01-07, with assertions)",
+     "ops": [
+      "convert"
+     ],
+     "expect": [
+      "Hello World"
+     ]
+    },
+    {
+     "path": "examples/ruby/03-create-pdf",
+     "step": "Run Ruby examples (01-07, with assertions)",
+     "ops": [
+      "create"
+     ],
+     "expect": [
+      "Text: Hello from pdf_oxide"
+     ]
+    },
+    {
+     "path": "examples/ruby/04-search-text",
+     "step": "Run Ruby examples (01-07, with assertions)",
+     "ops": [
+      "search"
+     ],
+     "expect": [
+      "page 2: \"World\""
+     ]
+    },
+    {
+     "path": "examples/ruby/05-extract-structured",
+     "step": "Run Ruby examples (01-07, with assertions)",
+     "ops": [
+      "extract-words"
+     ],
+     "expect": [
+      "\"Hello World\" at"
+     ]
+    },
+    {
+     "path": "examples/ruby/06-edit-document",
+     "step": "Run Ruby examples (01-07, with assertions)",
+     "ops": [
+      "edit-redact",
+      "metadata"
+     ],
+     "expect": [
+      "Queued redactions on page 1: 1",
+      "Saved"
+     ]
+    },
+    {
+     "path": "examples/ruby/07-forms-annotations",
+     "step": "Run Ruby examples (01-07, with assertions)",
+     "ops": [
+      "forms"
+     ],
+     "expect": [
+      "= Ada"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "annotations": "The Ruby binding reads the 3D and rich-media annotation data (three_d, rich_media) but no general annotation list (type, rectangle, contents).",
+    "sign-verify": "No example yet.",
+    "validate": "No example yet.",
+    "ocr": "No example yet.",
+    "merge-split": "No example yet.",
+    "layers": "No example yet.",
+    "structured": "The Ruby binding binds no table or structured-JSON read (partial tier, binding-api-manifest.json)."
+   }
+  },
+  "rust": {
+   "workflow": "ci.yml",
+   "examples": [
+    {
+     "path": "examples/rust/01-extract-text",
+     "step": "Run core Rust examples (cross-OS, with assertions)",
+     "ops": [
+      "open",
+      "extract-text"
+     ],
+     "expect": [
+      "Hello World"
+     ]
+    },
+    {
+     "path": "examples/rust/02-convert-formats",
+     "step": "Run core Rust examples (cross-OS, with assertions)",
+     "ops": [
+      "convert"
+     ],
+     "expect": [
+      "Saved: output/page_1.md"
+     ]
+    },
+    {
+     "path": "examples/rust/03-create-pdf",
+     "step": "Run core Rust examples (cross-OS, with assertions)",
+     "ops": [
+      "create"
+     ],
+     "expect": [
+      "from_markdown.pdf"
+     ]
+    },
+    {
+     "path": "examples/rust/04-search-text",
+     "step": "Run core Rust examples (cross-OS, with assertions)",
+     "ops": [
+      "search"
+     ],
+     "expect": [
+      "Found 2 total matches"
+     ]
+    },
+    {
+     "path": "examples/rust/05-extract-structured",
+     "step": "Run core Rust examples (cross-OS, with assertions)",
+     "ops": [
+      "extract-words",
+      "structured"
+     ],
+     "expect": [
+      "World"
+     ]
+    },
+    {
+     "path": "examples/rust/06-edit-document",
+     "step": "Run core Rust examples (cross-OS, with assertions)",
+     "ops": [
+      "edit-redact",
+      "metadata"
+     ],
+     "expect": [
+      "Set title:"
+     ]
+    },
+    {
+     "path": "examples/rust/07-forms-annotations",
+     "step": "Run core Rust examples (cross-OS, with assertions)",
+     "ops": [
+      "forms",
+      "annotations"
+     ],
+     "expect": [
+      "Ada",
+      "Reviewed"
+     ]
+    },
+    {
+     "path": "examples/rust/09-new-features/encrypted_bytes",
+     "step": "Run showcase Rust examples (Linux only)",
+     "ops": [
+      "open"
+     ],
+     "expect": [
+      "encrypted)"
+     ]
+    },
+    {
+     "path": "examples/rust/09-new-features/pkcs12_signing",
+     "step": "Run showcase Rust examples (Linux only)",
+     "ops": [
+      "sign-verify"
+     ],
+     "expect": [
+      "Signature verified: /ByteRange present."
+     ]
+    },
+    {
+     "path": "examples/rust/09-new-features/compliance_validation",
+     "step": "Run showcase Rust examples (Linux only)",
+     "ops": [
+      "validate"
+     ],
+     "expect": [
+      "is_compliant:"
+     ]
+    },
+    {
+     "path": "examples/rust/09-new-features/page_extraction",
+     "step": "Run showcase Rust examples (Linux only)",
+     "ops": [
+      "merge-split"
+     ],
+     "expect": [
+      "Wrote"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "ocr": "No example yet.",
+    "layers": "No example yet."
+   }
+  },
+  "scala": {
+   "workflow": "scala.yml",
+   "examples": [
+    {
+     "path": "scala/src/main/scala/examples/BasicExtraction.scala",
+     "step": "Run example (BasicExtraction, with assertion)",
+     "ops": [
+      "create",
+      "open",
+      "extract-text",
+      "convert"
+     ],
+     "marker": "examples.basicExtraction",
+     "expect": [
+      "Hello pdf_oxide"
+     ]
+    },
+    {
+     "path": "scala/src/main/scala/examples/HtmlExtraction.scala",
+     "step": "Run example (html_extraction, with assertion)",
+     "ops": [
+      "convert"
+     ],
+     "marker": "examples.htmlExtraction",
+     "expect": [
+      "HTML OK"
+     ]
+    },
+    {
+     "path": "scala/src/main/scala/examples/WordsGeometry.scala",
+     "step": "Run example (words_geometry, with assertion)",
+     "ops": [
+      "extract-words"
+     ],
+     "marker": "examples.wordsGeometry",
+     "expect": [
+      "WORDS OK"
+     ]
+    },
+    {
+     "path": "scala/src/main/scala/examples/TablesExtraction.scala",
+     "step": "Run example (tables_extraction, with assertion)",
+     "ops": [
+      "structured"
+     ],
+     "marker": "examples.tablesExtraction",
+     "expect": [
+      "TABLES OK"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "search": "No example yet.",
+    "metadata": "No example yet.",
+    "forms": "No example yet.",
+    "annotations": "No example yet.",
+    "edit-redact": "No example yet.",
+    "sign-verify": "No example yet.",
+    "validate": "No example yet.",
+    "ocr": "No example yet.",
+    "merge-split": "No example yet.",
+    "layers": "No example yet."
+   }
+  },
+  "swift": {
+   "workflow": "swift.yml",
+   "examples": [
+    {
+     "path": "swift/Sources/Example",
+     "step": "Run example (basic_extraction, with assertion)",
+     "ops": [
+      "create",
+      "open",
+      "extract-text",
+      "convert"
+     ],
+     "marker": "swift run basic_extraction",
+     "expect": [
+      "Hello pdf_oxide"
+     ]
+    },
+    {
+     "path": "swift/Sources/HtmlExtraction",
+     "step": "Run example (html_extraction, with assertion)",
+     "ops": [
+      "convert"
+     ],
+     "marker": "swift run html_extraction",
+     "expect": [
+      "HTML OK"
+     ]
+    },
+    {
+     "path": "swift/Sources/WordsGeometry",
+     "step": "Run example (words_geometry, with assertion)",
+     "ops": [
+      "extract-words"
+     ],
+     "marker": "swift run words_geometry",
+     "expect": [
+      "WORDS OK"
+     ]
+    },
+    {
+     "path": "swift/Sources/TablesExtraction",
+     "step": "Run example (tables_extraction, with assertion)",
+     "ops": [
+      "structured"
+     ],
+     "marker": "swift run tables_extraction",
+     "expect": [
+      "TABLES OK"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "search": "No example yet.",
+    "metadata": "No example yet.",
+    "forms": "No example yet.",
+    "annotations": "No example yet.",
+    "edit-redact": "No example yet.",
+    "sign-verify": "No example yet.",
+    "validate": "No example yet.",
+    "ocr": "No example yet.",
+    "merge-split": "No example yet.",
+    "layers": "No example yet."
+   }
+  },
+  "wasm": {
+   "workflow": "ci.yml",
+   "examples": [
+    {
+     "path": "examples/wasm_node/extract_text.mjs",
+     "step": "WASM example + core-parity suite (Node consumer, shipped module)",
+     "ops": [
+      "create",
+      "open",
+      "extract-text",
+      "convert"
+     ],
+     "expect": [
+      "PDF version:"
+     ]
+    }
+   ],
+   "missing": {
+    "extract-words": "No example yet.",
+    "render": "No example yet.",
+    "search": "No example yet.",
+    "metadata": "No example yet.",
+    "forms": "No example yet.",
+    "annotations": "No example yet.",
+    "edit-redact": "No example yet.",
+    "sign-verify": "No example yet.",
+    "validate": "No example yet.",
+    "ocr": "No example yet.",
+    "merge-split": "No example yet.",
+    "layers": "No example yet.",
+    "structured": "No example yet."
+   }
+  },
+  "zig": {
+   "workflow": "zig.yml",
+   "examples": [
+    {
+     "path": "zig/examples/basic_extraction.zig",
+     "step": "Run example (basic_extraction, with assertion)",
+     "ops": [
+      "create",
+      "open",
+      "extract-text",
+      "convert"
+     ],
+     "marker": "example",
+     "expect": [
+      "Hello pdf_oxide"
+     ]
+    },
+    {
+     "path": "zig/examples/html_extraction.zig",
+     "step": "Run example (html_extraction, with assertion)",
+     "ops": [
+      "convert"
+     ],
+     "marker": "example-html",
+     "expect": [
+      "HTML OK"
+     ]
+    },
+    {
+     "path": "zig/examples/words_geometry.zig",
+     "step": "Run example (words_geometry, with assertion)",
+     "ops": [
+      "extract-words"
+     ],
+     "marker": "example-words",
+     "expect": [
+      "WORDS OK"
+     ]
+    },
+    {
+     "path": "zig/examples/tables_extraction.zig",
+     "step": "Run example (tables_extraction, with assertion)",
+     "ops": [
+      "structured"
+     ],
+     "marker": "example-tables",
+     "expect": [
+      "TABLES OK"
+     ]
+    }
+   ],
+   "missing": {
+    "render": "No example yet.",
+    "search": "No example yet.",
+    "metadata": "No example yet.",
+    "forms": "No example yet.",
+    "annotations": "No example yet.",
+    "edit-redact": "No example yet.",
+    "sign-verify": "No example yet.",
+    "validate": "No example yet.",
+    "ocr": "No example yet.",
+    "merge-split": "No example yet.",
+    "layers": "No example yet."
+   }
+  }
+ }
+}

@@ -1,6 +1,6 @@
 # OCR Guide — Extracting Text from Scanned PDFs
 
-PDFOxide can extract text from scanned PDFs using [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) models via ONNX Runtime. This guide covers model selection, configuration, and best practices.
+PDFOxide can extract text from scanned PDFs using [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) models, run by a built-in pure-Rust inference engine (`tract`). Nothing native needs installing. This guide covers model selection, configuration, and best practices.
 
 ## How It Works
 
@@ -28,8 +28,12 @@ cargo run --features ocr --example ocr_scanned_pdf -- \
 
 ## OCR Support by Binding
 
-OCR *recognition* needs the native `ocr` feature compiled in **plus** an
-ONNX Runtime shared library and provisioned models at runtime.
+OCR *recognition* needs OCR compiled in **plus** provisioned models at
+runtime. Inference runs on a built-in pure-Rust engine, so nothing native
+needs installing. The published binding packages are built with `ocr-ort`:
+when an ONNX Runtime library is installed they use it instead, which is
+several times faster on full-page scans (see *Native ONNX Runtime backend*
+below).
 **Auto mode works in every binding regardless**: when OCR is unavailable
 it degrades gracefully to native text with a typed
 `ocr_requested_but_unavailable` reason — never a crash or silent empty.
@@ -37,10 +41,10 @@ it degrades gracefully to native text with a typed
 | Binding | OCR recognition | How |
 |---|---|---|
 | Rust | yes | build with `--features ocr` |
-| Python | yes | the published wheel ships `ocr`; supply ONNX Runtime + models |
-| Node.js / TypeScript | yes (v0.3.52+) | the published prebuilt ships `ocr`; `npm i onnxruntime-node` + models |
-| Go (cgo + purego) | yes (v0.3.52+) | the published native lib ships `ocr`; supply ONNX Runtime + models |
-| C# / .NET | yes (v0.3.52+) | the published native lib ships `ocr`; supply ONNX Runtime + models |
+| Python | yes | the published wheel ships OCR; supply models (`pip install pdf_oxide[ocr]` adds ONNX Runtime for speed) |
+| Node.js / TypeScript | yes (v0.3.52+) | the published prebuilt ships OCR; supply models (`npm i onnxruntime-node` for speed) |
+| Go (cgo + purego) | yes (v0.3.52+) | the published native lib ships OCR; supply models (ONNX Runtime optional, for speed) |
+| C# / .NET | yes (v0.3.52+) | the published native lib ships OCR; supply models (ONNX Runtime optional, for speed) |
 | WASM (browser/Deno/edge) — default `pdf-oxide-wasm` | no | ships without the OCR backend |
 | WASM — `wasm-ocr` build | yes (experimental, #524) | pure-Rust `tract` backend, no native lib / no JS bridge; host supplies model bytes (see *WebAssembly* below). **Output-equivalent to the native `ort` path** — verified both at the inference-engine level (max abs diff ≤ 3e-6 on the real det/rec graphs) and end-to-end (byte-identical recognized text on a shared fixture). "Experimental" refers to cross-target (browser/Deno/edge) hardening, not OCR quality |
 
@@ -108,7 +112,9 @@ Original: 30×20 (tiny image)
 After MinSide(64, 4000): 96×64 (scaled up)
 ```
 
-**Important:** Using MaxSide with V5 detection models (or MinSide with V3/V4 models) will produce poor results. Always match the strategy to the model version.
+**Important:** Using MaxSide with V5 detection models will produce poor results: it shrinks a page scan below the resolution they need.
+
+Automatic OCR (`AutoExtractor`, `extract_text_auto`) uses `OcrConfig::document_scan()`, which is MinSide(64, 4000) with the V4 detector: an image is read at its own pixel size, so a 300 DPI page keeps its fine print (MaxSide(960) would shrink it to a quarter of its resolution) and an image of one line at least 64 px tall is not enlarged. An image with a side under 64 px is scaled up until that side is 64 px, unless that would take its other side past 4000 px; an image with a side over 4000 px is scaled down to 4000.
 
 ## Configuration Reference
 
@@ -152,7 +158,7 @@ let config = OcrConfig::builder()
     .det_threshold(0.3)       // Detection confidence (0.0-1.0, default: 0.3)
     .box_threshold(0.6)       // Box filter threshold (0.0-1.0, default: 0.6)
     .rec_threshold(0.5)       // Recognition confidence (0.0-1.0, default: 0.5)
-    .num_threads(4)           // ONNX Runtime threads (default: 4)
+    .num_threads(4)           // Inference threads, native backend only (default: 4)
     .max_candidates(1000)     // Max text box candidates (default: 1000)
     .unclip_ratio(1.5)        // Box expansion ratio (default: 1.5)
     .rec_target_height(48)    // Recognition input height (default: 48)
@@ -211,21 +217,14 @@ engine = OcrEngine(
 
 ### Node.js / TypeScript
 
-The published `pdf-oxide` prebuilt ships with OCR as of v0.3.52. Supply
-ONNX Runtime via npm and provision models from JS — no Python, no shell
-scripts:
+The published `pdf-oxide` prebuilt ships with OCR as of v0.3.52. Provision
+models from JS — no Python, no shell scripts, no native runtime:
 
 ```bash
-npm install pdf-oxide onnxruntime-node
+npm install pdf-oxide
 ```
 
 ```js
-import { createRequire } from 'node:module';
-const require = createRequire(import.meta.url);
-// ONNX Runtime shared lib, straight from the npm package
-// (adjust the path per OS/arch):
-process.env.ORT_DYLIB_PATH = require.resolve(
-  'onnxruntime-node/bin/napi-v6/linux/x64/libonnxruntime.so.1');
 process.env.PDF_OXIDE_MODEL_DIR = '/path/to/models';
 
 const px = await import('pdf-oxide');
@@ -241,12 +240,10 @@ yourself.
 ### Go
 
 The published Go native library ships with `ocr` as of v0.3.52. Supply
-ONNX Runtime + models via environment variables; everything else is
-identical to the Node/Python path.
+models via an environment variable; everything else is identical to the
+Node/Python path.
 
 ```bash
-# install onnxruntime however you prefer (apt / brew / tarball / etc.)
-export ORT_DYLIB_PATH=/usr/lib/libonnxruntime.so
 export PDF_OXIDE_MODEL_DIR=/path/to/models
 ```
 
@@ -284,12 +281,9 @@ downloads the manifest entries into `PDF_OXIDE_MODEL_DIR`.
 ### C# / .NET
 
 The published `PdfOxide` NuGet package ships with `ocr` as of v0.3.52.
-Same shape as Go: supply an ONNX Runtime shared library and models.
+Same shape as Go: supply models.
 
 ```bash
-# Linux / macOS:  /usr/lib/libonnxruntime.so  /  /usr/local/lib/libonnxruntime.dylib
-# Windows:        onnxruntime.dll on PATH
-export ORT_DYLIB_PATH=/usr/lib/libonnxruntime.so
 export PDF_OXIDE_MODEL_DIR=/path/to/models
 ```
 
@@ -342,21 +336,24 @@ match detect_page_type(&mut doc, 0)? {
 
 PaddleOCR dictionaries are text files with one character per line. The model's output classes map to dictionary entries by index.
 
-**Critical:** The dictionary must include a space character as the last line. PaddleOCR models output space as the final class (e.g., index 96 for V3/V4 with 97 classes, index 437 for V5 with 438 classes). If space is missing, words will run together.
+PaddleOCR models output space as the final class (e.g., index 96 for V3/V4 with 97 classes, index 437 for V5 with 438 classes). The recognizer appends that space class when the dictionary does not end with one, so a dictionary is used exactly as downloaded — which also keeps it matching its published SHA-256.
 
 ```bash
 # Download dictionary
-curl -L https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/dict.txt -o dict.txt
-
-# Add space as last line (required!)
-echo " " >> dict.txt
+curl -L https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/english/dict.txt -o dict.txt
+echo "e025a66d31f327ba0c232e03f407ae8d105e1e709e7ccb3f408aa778c24e70d6  dict.txt" | sha256sum -c
 ```
 
-The `setup_ocr_models.sh` script handles this automatically.
+The `setup_ocr_models.sh` script downloads from pinned revisions and verifies every file's SHA-256.
 
-## ONNX Runtime Setup
+## Native ONNX Runtime backend (`ocr-ort`)
 
-The OCR feature requires ONNX Runtime v1.23+ at runtime.
+The `ocr` feature needs no native library. A build with `ocr-ort` also carries
+the native ONNX Runtime engine: when ONNX Runtime v1.23+ can be loaded at
+runtime it is used (several times faster on a full-page scan, and it honours
+`num_threads`); when it cannot, OCR runs on the pure-Rust engine and a warning
+says so. The native engine loads a C++ library that parses the model files, so
+it is opt-in for Rust builds. The published binding packages enable it.
 
 ### Option 1: System Install
 
@@ -383,7 +380,7 @@ export ORT_DYLIB_PATH=/path/to/onnxruntime/lib/libonnxruntime.so   # .dylib (mac
 # …or add its directory to the OS loader search path:
 export LD_LIBRARY_PATH=/path/to/onnxruntime/lib:$LD_LIBRARY_PATH    # DYLD_LIBRARY_PATH on macOS
 
-cargo run --features ocr --example ocr_scanned_pdf -- ...
+cargo run --features ocr-ort --example ocr_scanned_pdf -- ...
 ```
 
 ### macOS
@@ -510,7 +507,7 @@ Make sure you're using `OcrConfig::v5()` (Rust) or `OcrConfig(use_v5=True)` (Pyt
 
 ### Build error: `no method named tls_config`
 
-This is a known bug in `ort-sys` 2.0.0-rc.11 when using the `download-binaries` feature. This crate uses the `load-dynamic` feature instead, so install ONNX Runtime manually and point to it at runtime — `ORT_DYLIB_PATH=/path/to/libonnxruntime.<so|dylib|dll>`, or add its directory to `LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH` on macOS). See "Point to an installed ONNX Runtime" above.
+With `ocr-ort`: this is a known bug in `ort-sys` 2.0.0-rc.11 when using the `download-binaries` feature. This crate uses the `load-dynamic` feature instead, so install ONNX Runtime manually and point to it at runtime — `ORT_DYLIB_PATH=/path/to/libonnxruntime.<so|dylib|dll>`, or add its directory to `LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH` on macOS). See "Point to an installed ONNX Runtime" above.
 
 ### Python segfault (exit code 139)
 

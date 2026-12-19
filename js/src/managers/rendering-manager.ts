@@ -1,3 +1,6 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { documentFunction, unavailable } from './unavailable.js';
 /**
  * Options for rendering pages to images
  *
@@ -214,6 +217,31 @@ export class RenderingManager {
     this._resourceCache = new Map();
     this._statisticsCache = null;
   }
+  /** The document's page count, whether it exposes a method or a property. */
+  private pageCount(): number {
+    const count = this._document.pageCount;
+    return typeof count === 'function' ? this._document.pageCount() : count;
+  }
+
+  /**
+   * The page rendered by the document's own renderer. A document without one
+   * throws `UnsupportedFeatureException` instead of answering with an empty
+   * image.
+   */
+  private renderBytes(pageIndex: number, opts: RenderOptions, op: string): Buffer {
+    // A size bound is not applied by the renderer: refused rather than
+    // ignored, so a caller never gets an image larger than it asked for.
+    if (opts.maxWidth !== null || opts.maxHeight !== null) {
+      unavailable(op, 'maxWidth and maxHeight are not applied; render at a dpi instead');
+    }
+    const render = documentFunction(this._document, 'renderPageWithOptions', op);
+    const bytes: Uint8Array = render(pageIndex, {
+      dpi: opts.dpi,
+      format: opts.format,
+      jpegQuality: opts.quality,
+    });
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
 
   /**
    * Clears the rendering cache
@@ -264,7 +292,7 @@ export class RenderingManager {
       throw new Error('Page index must be a non-negative number');
     }
 
-    if (pageIndex >= this._document.pageCount) {
+    if (pageIndex >= this.pageCount()) {
       throw new Error(`Page index ${pageIndex} out of range`);
     }
 
@@ -334,7 +362,7 @@ export class RenderingManager {
       throw new Error('Page index must be a non-negative number');
     }
 
-    if (pageIndex >= this._document.pageCount) {
+    if (pageIndex >= this.pageCount()) {
       throw new Error(`Page index ${pageIndex} out of range`);
     }
 
@@ -407,7 +435,7 @@ export class RenderingManager {
       throw new Error('Page index must be a non-negative number');
     }
 
-    if (pageIndex >= this._document.pageCount) {
+    if (pageIndex >= this.pageCount()) {
       throw new Error(`Page index ${pageIndex} out of range`);
     }
 
@@ -502,7 +530,7 @@ export class RenderingManager {
       throw new Error('Page index must be a non-negative number');
     }
 
-    if (pageIndex >= this._document.pageCount) {
+    if (pageIndex >= this.pageCount()) {
       throw new Error(`Page index ${pageIndex} out of range`);
     }
 
@@ -531,7 +559,7 @@ export class RenderingManager {
       throw new Error('Page index must be a non-negative number');
     }
 
-    if (pageIndex >= this._document.pageCount) {
+    if (pageIndex >= this.pageCount()) {
       throw new Error(`Page index ${pageIndex} out of range`);
     }
 
@@ -560,7 +588,7 @@ export class RenderingManager {
       throw new Error('Page index must be a non-negative number');
     }
 
-    if (pageIndex >= this._document.pageCount) {
+    if (pageIndex >= this.pageCount()) {
       throw new Error(`Page index ${pageIndex} out of range`);
     }
 
@@ -618,7 +646,7 @@ export class RenderingManager {
     let totalImages = 0;
     let totalPageSize = 0;
 
-    for (let i = 0; i < this._document.pageCount; i++) {
+    for (let i = 0; i < this.pageCount(); i++) {
       const fonts = this.getEmbeddedFonts(i);
       const images = this.getEmbeddedImages(i);
       const dimensions = this.getPageDimensions(i);
@@ -631,9 +659,9 @@ export class RenderingManager {
     const stats: RenderingStatistics = {
       totalFonts,
       totalImages,
-      avgPageSize: this._document.pageCount > 0 ? totalPageSize / this._document.pageCount : 0,
+      avgPageSize: this.pageCount() > 0 ? totalPageSize / this.pageCount() : 0,
       colorSpaceCount: this.getSupportedColorSpaces().length,
-      pageCount: this._document.pageCount,
+      pageCount: this.pageCount(),
       maxResolution: this.getMaxResolution(),
     };
 
@@ -651,7 +679,7 @@ export class RenderingManager {
       return false;
     }
 
-    if (pageIndex >= this._document.pageCount) {
+    if (pageIndex >= this.pageCount()) {
       return false;
     }
 
@@ -671,7 +699,7 @@ export class RenderingManager {
     const issues: string[] = [];
 
     // Check if all pages are renderable
-    for (let i = 0; i < this._document.pageCount; i++) {
+    for (let i = 0; i < this.pageCount(); i++) {
       if (!this.canRenderPage(i)) {
         issues.push(`Page ${i + 1} cannot be rendered`);
       }
@@ -679,7 +707,7 @@ export class RenderingManager {
 
     // Check for resource issues
     const stats = this.getRenderingStatistics();
-    if (stats.totalFonts === 0 && this._document.pageCount > 0) {
+    if (stats.totalFonts === 0 && this.pageCount() > 0) {
       issues.push('No embedded fonts found (may impact rendering)');
     }
 
@@ -715,7 +743,7 @@ export class RenderingManager {
       throw new Error('Page index must be a non-negative number');
     }
 
-    if (pageIndex >= this._document.pageCount) {
+    if (pageIndex >= this.pageCount()) {
       throw new Error(`Page index ${pageIndex} out of range`);
     }
 
@@ -726,23 +754,12 @@ export class RenderingManager {
       throw new Error('Output path must be a non-empty string');
     }
 
-    try {
-      // Try native rendering method
-      if (typeof this._document.renderPageToFile === 'function') {
-        return this._document.renderPageToFile(
-          pageIndex,
-          outputPath,
-          opts.dpi,
-          opts.format,
-          opts.quality
-        );
-      }
-    } catch (error) {
-      throw new Error(`Failed to render page: ${(error as Error).message}`);
-    }
-
-    // Fallback: return path without rendering
-    return Promise.resolve(outputPath);
+    // The page is rendered and written; the call resolves to the file's
+    // absolute path only once the file is there.
+    const bytes = this.renderBytes(pageIndex, opts, 'RenderingManager.renderPageToFile');
+    const path = resolve(outputPath);
+    await writeFile(path, bytes);
+    return path;
   }
 
   /**
@@ -770,24 +787,13 @@ export class RenderingManager {
       throw new Error('Page index must be a non-negative number');
     }
 
-    if (pageIndex >= this._document.pageCount) {
+    if (pageIndex >= this.pageCount()) {
       throw new Error(`Page index ${pageIndex} out of range`);
     }
 
     const opts = RenderOptions.merge(options);
 
-    try {
-      // Try native rendering method
-      if (typeof this._document.renderPage === 'function') {
-        const buffer = this._document.renderPage(pageIndex, opts.dpi, opts.format, opts.quality);
-        return Promise.resolve(buffer);
-      }
-    } catch (error) {
-      throw new Error(`Failed to render page: ${(error as Error).message}`);
-    }
-
-    // Fallback: return empty buffer
-    return Promise.resolve(Buffer.alloc(0));
+    return this.renderBytes(pageIndex, opts, 'RenderingManager.renderPageToBytes');
   }
 
   /**
@@ -824,7 +830,7 @@ export class RenderingManager {
       throw new Error('End page must be >= start page');
     }
 
-    if (endPage >= this._document.pageCount) {
+    if (endPage >= this.pageCount()) {
       throw new Error(`End page ${endPage} out of range`);
     }
 
@@ -835,26 +841,14 @@ export class RenderingManager {
     const opts = RenderOptions.merge(options);
     const results: string[] = [];
 
-    // Render each page using native methods if available
-    if (typeof this._document.renderPageToFile === 'function') {
-      for (let pageIdx = startPage; pageIdx <= endPage; pageIdx++) {
-        // Format filename using pattern
-        const paddedNum = String(pageIdx).padStart(4, '0');
-        const filename = namePattern.replace('{:04d}', paddedNum).replace('{:d}', String(pageIdx));
-        const outputPath = `${outputDir}/${filename}`;
-
-        try {
-          const result = await this.renderPageToFile(pageIdx, outputPath, opts);
-          results.push(result);
-        } catch (error) {
-          // Continue with remaining pages
-          console.error(`Failed to render page ${pageIdx}: ${(error as Error).message}`);
-        }
-      }
-      return results;
+    // Every page is rendered and written, or the call fails: a page that
+    // cannot be rendered rejects the whole range instead of being left out.
+    await mkdir(resolve(outputDir), { recursive: true });
+    for (let pageIdx = startPage; pageIdx <= endPage; pageIdx++) {
+      const paddedNum = String(pageIdx).padStart(4, '0');
+      const filename = namePattern.replace('{:04d}', paddedNum).replace('{:d}', String(pageIdx));
+      results.push(await this.renderPageToFile(pageIdx, join(outputDir, filename), opts));
     }
-
-    // Fallback: return empty array
-    return Promise.resolve([]);
+    return results;
   }
 }

@@ -6,12 +6,16 @@ package fyi.oxide.pdf;
 
 import fyi.oxide.pdf.exception.PdfInvalidStateException;
 import fyi.oxide.pdf.internal.NativeLoader;
-import fyi.oxide.pdf.split.BookmarkSegment;
 import fyi.oxide.pdf.split.SplitByBookmarksOptions;
+import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongConsumer;
+import java.util.function.LongFunction;
 
 /**
  * Create / edit / save PDFs. Read-side concerns live on
@@ -19,10 +23,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * creation + transformation (markdown→PDF, html→PDF, split) live
  * here.
  *
- * <p>{@code AutoCloseable} + idempotent close. Not thread-safe.
+ * <p>{@code AutoCloseable} + idempotent close. Calls on one {@code Pdf}
+ * from several threads run one at a time, and {@link #close()} waits for a
+ * call that is running; a {@code Pdf} that is never closed is freed once it
+ * is unreachable.
  *
- * <p><b>Status (v0.3.53)</b>: API surface complete; native bindings
- * stub until Phase 3 T12/T13.
  */
 public final class Pdf implements AutoCloseable {
 
@@ -30,10 +35,32 @@ public final class Pdf implements AutoCloseable {
         NativeLoader.ensureLoaded();
     }
 
+    /** Frees a handle that was never closed once its owner is unreachable. */
+    private static final Cleaner CLEANER = Cleaner.create();
+
+    /** Handles not yet freed, across the JVM (tests read it). */
+    private static final AtomicLong LIVE_HANDLES = new AtomicLong(0);
+
+    /**
+     * The native handle, shared with the {@link HandleCleaner}: whichever
+     * of {@link #close()} and the cleaner zeroes it first frees it.
+     */
     private final AtomicLong handleState;
+
+    /**
+     * Orders native calls against {@link #close()}: every call takes it
+     * alone (the native side changes the object), so the handle is never
+     * freed under a running call and two calls never overlap.
+     */
+    private final ReentrantLock callLock = new ReentrantLock();
+
+    /** Cleaner registration for a handle that is never closed. */
+    private final Cleaner.Cleanable cleanable;
 
     private Pdf(long handle) {
         this.handleState = new AtomicLong(handle);
+        LIVE_HANDLES.incrementAndGet();
+        this.cleanable = CLEANER.register(this, new HandleCleaner(this.handleState));
     }
 
     // ────────────────────── factories ──────────────────────
@@ -43,11 +70,18 @@ public final class Pdf implements AutoCloseable {
      * pdf_oxide's default page size and margins; heading levels,
      * bold/italic, monospace code, lists, links, and inline images
      * (data: URIs supported) are rendered per pdf_oxide's markdown
-     * pipeline (v0.3.52 markdown→PDF styling restored, #525).
+     * pipeline (v0.3.52 markdown→PDF styling restored, an earlier report).
      */
     public static Pdf fromMarkdown(String markdown) {
         Objects.requireNonNull(markdown, "markdown");
         long h = nativeFromMarkdown(markdown);
+        return new Pdf(h);
+    }
+
+    /** Create a PDF from plain text, laid out in pdf_oxide's default page size and margins. */
+    public static Pdf fromText(String text) {
+        Objects.requireNonNull(text, "text");
+        long h = nativeFromText(text);
         return new Pdf(h);
     }
 
@@ -81,25 +115,12 @@ public final class Pdf implements AutoCloseable {
     // ────────────────────── transforms ─────────────────────
 
     /**
-     * Compute the split plan (page ranges) without producing the
-     * output bytes. Useful for previewing the split decisions.
-     *
-     * <p><b>v0.3.53 limitation</b>: returns an empty
-     * {@link BookmarkSegment} list because the full segment-with-
-     * metadata marshaller lands in a follow-up; for now use
-     * {@link #planSplitByBookmarksCount(byte[], int)} for the count.
+     * Split this PDF at bookmark boundaries and return one byte array per
+     * output document, in document order. This PDF is not modified.
      */
-    public List<BookmarkSegment> planSplitByBookmarks(SplitByBookmarksOptions opts) {
-        Objects.requireNonNull(opts, "opts");
-        throw new UnsupportedOperationException(
-                "Pdf.planSplitByBookmarks(SplitByBookmarksOptions): Phase 3 T12 — segment marshaller TBD; use planSplitByBookmarksCount for the count");
-    }
-
-    /** Execute the split, returning one byte[] per output document. */
     public List<byte[]> splitByBookmarks(SplitByBookmarksOptions opts) {
         Objects.requireNonNull(opts, "opts");
-        throw new UnsupportedOperationException(
-                "Pdf.splitByBookmarks(SplitByBookmarksOptions): Phase 3 T12 — instance API needs source-PDF retention; use static splitByBookmarksFromBytes for now");
+        return java.util.Arrays.asList(splitByBookmarksFromBytes(save(), opts.level()));
     }
 
     /**
@@ -133,7 +154,7 @@ public final class Pdf implements AutoCloseable {
 
     /** @return a fresh {@code byte[]} containing the generated PDF. */
     public byte[] save() {
-        return nativeSaveBytes(checkHandle());
+        return withHandle(h -> nativeSaveBytes(h));
     }
 
     /** Write the generated PDF bytes to the given path. */
@@ -152,11 +173,76 @@ public final class Pdf implements AutoCloseable {
         return handleState.get() != 0L;
     }
 
+    /**
+     * Free the native handle. Idempotent. Waits for a native call already
+     * running on this object, so the handle is never freed under it.
+     */
     @Override
     public void close() {
-        final long h = handleState.getAndSet(0L);
-        if (h != 0L) {
+        callLock.lock();
+        try {
+            final long h = handleState.getAndSet(0L);
+            if (h == 0L) {
+                return;
+            }
             nativeClose(h);
+        } finally {
+            callLock.unlock();
+        }
+        LIVE_HANDLES.decrementAndGet();
+        cleanable.clean();
+    }
+
+    /** Runs {@code body} with the live handle while no other native call runs. */
+    <T> T withHandle(LongFunction<T> body) {
+        callLock.lock();
+        try {
+            return body.apply(checkHandle());
+        } finally {
+            // The cleaner must not free the handle while this call runs.
+            callLock.unlock();
+            // Unlocked first: the fence only keeps this object reachable past the
+            // call above, and the lock is then released on every path.
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    /** {@link #withHandle} for calls with no result. */
+    void runWithHandle(LongConsumer body) {
+        callLock.lock();
+        try {
+            body.accept(checkHandle());
+        } finally {
+            callLock.unlock();
+            // Unlocked first: the fence only keeps this object reachable past the
+            // call above, and the lock is then released on every path.
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    /** Test-only: how many handles of this class are not yet freed. */
+    static long liveHandleCount() {
+        return LIVE_HANDLES.get();
+    }
+
+    /**
+     * Cleaner action: holds the same {@link AtomicLong} as the object (not
+     * the object), so a handle {@link #close()} already freed is skipped.
+     */
+    private static final class HandleCleaner implements Runnable {
+        private final AtomicLong state;
+
+        HandleCleaner(AtomicLong state) {
+            this.state = state;
+        }
+
+        @Override
+        public void run() {
+            final long h = state.getAndSet(0L);
+            if (h != 0L) {
+                LIVE_HANDLES.decrementAndGet();
+                nativeClose(h);
+            }
         }
     }
 
@@ -169,6 +255,8 @@ public final class Pdf implements AutoCloseable {
     }
 
     private static native long nativeFromMarkdown(String markdown);
+
+    private static native long nativeFromText(String text);
 
     private static native long nativeFromHtml(String html);
 

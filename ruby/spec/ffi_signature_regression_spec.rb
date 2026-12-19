@@ -2,7 +2,7 @@
 
 require 'spec_helper'
 
-# Regression coverage for the audit-driven FFI fixes in v0.3.55 #547.
+# Regression coverage for the audit-driven FFI fixes in v0.3.55.
 #
 # Each example here corresponds to a binding whose `attach_function`
 # signature was wrong against `include/pdf_oxide_c/pdf_oxide.h`. The
@@ -208,6 +208,35 @@ RSpec.describe 'FFI signature regressions' do
       end
     end
 
+    it 'carries the native code and the failed operation as attributes' do
+      instance = doc_class.new
+      expect { instance.call_raise_for_code(3, 'pdf_document_open') }
+        .to raise_error(PdfOxide::ParseError) { |e|
+          expect(e.code).to eq(3)
+          expect(e.op).to eq('pdf_document_open')
+        }
+    end
+
+    it 'carries code and op on a failure raised outside the document class too' do
+      expect { PdfOxide::Pdf.from_images(['not an image']) }
+        .to raise_error(PdfOxide::Error) { |e|
+          expect(e.code).to be_a(Integer).and(be_positive)
+          expect(e.op).to eq('pdf_from_images_bytes')
+        }
+    end
+
+    it 'still defines PermissionError so an existing rescue clause resolves' do
+      expect(PdfOxide::PermissionError.ancestors).to include(PdfOxide::Error)
+    end
+
+    it 'leaves code and op nil on an error raised before any native call' do
+      expect { raise PdfOxide::ArgumentError, 'bad' }
+        .to raise_error(PdfOxide::ArgumentError) { |e|
+          expect(e.code).to be_nil
+          expect(e.op).to be_nil
+        }
+    end
+
     it 'returns silently for code 0 (SUCCESS)' do
       instance = doc_class.new
       expect { instance.call_raise_for_code(0, 'noop') }.not_to raise_error
@@ -227,6 +256,22 @@ RSpec.describe 'FFI signature regressions' do
     # same 14 * 8 == 112 byte size from the C side.
     it 'is 14 fields × 8 bytes (112 B) on a 64-bit target' do
       expect(PdfOxide::PdfSigner::PadesSignOptions.size).to eq(14 * 8)
+    end
+  end
+end
+
+RSpec.describe 'FFI input lengths match the C interface' do
+  # An input length the C interface declares as int32_t, declared size_t
+  # here, is passed with the wrong width; a longer input then reaches the
+  # library as a different length.
+  header = File.read(File.expand_path('../../include/pdf_oxide_c/pdf_oxide.h', __dir__))
+  bindings = File.read(File.expand_path('../lib/pdf_oxide/ffi/bindings.rb', __dir__))
+
+  %w[pdf_certificate_load_from_bytes pdf_from_image_bytes].each do |name|
+    it "#{name} declares its length with the header's width" do
+      expect(header).to match(/\b#{name}\(const uint8_t \*\w+,\s*int32_t \w+/)
+      declared = bindings[/attach_function :#{name}, %i\[([^\]]*)\]/, 1]
+      expect(declared.split[1]).to eq('int32')
     end
   end
 end

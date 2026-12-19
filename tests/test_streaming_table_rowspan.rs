@@ -1,4 +1,4 @@
-//! StreamingTable rowspan test (#400).
+//! StreamingTable rowspan test.
 //!
 //! Verifies that `begin_v2` with `max_rowspan=2` and `push_row_v2` with
 //! non-unit rowspan values produce a valid PDF and that the table content

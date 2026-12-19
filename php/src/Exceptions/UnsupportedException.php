@@ -18,7 +18,7 @@ use Exception;
  * / `ocr` / `barcodes` / `rendering`. The composer-installed
  * libpdf_oxide-vX.Y.Z-* releases ship with all features enabled;
  * users hitting this in production typically have a hand-built
- * cdylib path forced via {@code PDF_OXIDE_CDYLIB_PATH}.
+ * cdylib path forced via {@code PDF_OXIDE_LIB_PATH}.
  */
 class UnsupportedException extends PdfException
 {

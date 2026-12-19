@@ -1,8 +1,8 @@
-//! CSS Selectors L3/L4-subset matcher (CSS-4).
+//! CSS Selectors L3/L4-subset matcher.
 //!
-//! Walks a [`SelectorList`] / [`ComplexSelector`] (CSS-3) against a
+//! Walks a [`SelectorList`] / [`ComplexSelector`] against a
 //! DOM element implementing the [`Element`] trait. The matcher is
-//! intentionally generic — HTML-1 supplies the trait implementation
+//! intentionally generic — the DOM supplies the trait implementation
 //! over its concrete arena DOM, and downstream tests can implement
 //! the trait on whatever mock graph they want (this module's own
 //! tests use a tiny `Vec<Node>`-backed mock).
@@ -25,7 +25,7 @@ use super::selectors::{
 };
 
 // ─────────────────────────────────────────────────────────────────────
-// Element trait — the contract HTML-1 will implement
+// Element trait — the contract the DOM implements
 // ─────────────────────────────────────────────────────────────────────
 
 /// Read-only DOM element view consumed by the matcher.
@@ -181,69 +181,73 @@ pub fn match_selector_list<E: Element>(list: &SelectorList, element: E) -> bool 
 
 /// True if `selector` matches `element`.
 pub fn match_complex_selector<E: Element>(selector: &ComplexSelector, element: E) -> bool {
-    if !match_compound(&selector.compounds[0], element) {
-        return false;
-    }
-    walk_combinators(selector, 0, element)
+    matches!(match_from(selector, 0, element), Outcome::Matched)
 }
 
-fn walk_combinators<E: Element>(
-    selector: &ComplexSelector,
-    matched_idx: usize,
-    matched: E,
-) -> bool {
-    if matched_idx + 1 >= selector.compounds.len() {
-        // Hit the leftmost compound — full match.
-        return true;
-    }
-    let combinator = selector.combinators[matched_idx];
-    let next_compound = &selector.compounds[matched_idx + 1];
+/// How a match attempt failed, and so where trying again can still help.
+///
+/// Without this, every failure retried every other candidate: a selector
+/// of `k` descendant combinators against an element `d` levels deep tried
+/// every combination of ancestors, `O(d^k)`. Telling the caller how far a
+/// failure reaches is how browser engines keep matching linear (the
+/// `SelectorMatchingResult` of the `selectors` crate used by Servo and
+/// Firefox).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Matched,
+    /// The compound did not match this element: a sibling further back may.
+    RestartFromClosestLaterSibling,
+    /// A sibling step ran out of candidates: only another ancestor, tried
+    /// by an enclosing descendant combinator, may help.
+    RestartFromClosestDescendant,
+    /// An ancestor step ran out of ancestors: no higher ancestor can match
+    /// either, so every enclosing combinator fails too.
+    NotMatchedGlobally,
+}
 
-    match combinator {
-        Combinator::Descendant => {
-            // Try every ancestor.
-            let mut cur = matched.parent();
-            while let Some(anc) = cur {
-                if match_compound(next_compound, anc)
-                    && walk_combinators(selector, matched_idx + 1, anc)
-                {
-                    return true;
-                }
-                cur = anc.parent();
-            }
-            false
+/// Match `selector.compounds[idx..]`, with `compounds[idx]` against `element`.
+fn match_from<E: Element>(selector: &ComplexSelector, idx: usize, element: E) -> Outcome {
+    if !match_compound(&selector.compounds[idx], element) {
+        return Outcome::RestartFromClosestLaterSibling;
+    }
+    if idx + 1 >= selector.compounds.len() {
+        // Hit the leftmost compound — full match.
+        return Outcome::Matched;
+    }
+    let combinator = selector.combinators[idx];
+    let candidate_not_found = match combinator {
+        Combinator::NextSibling | Combinator::SubsequentSibling => {
+            Outcome::RestartFromClosestDescendant
         },
-        Combinator::Child => {
-            // Single step: parent.
-            if let Some(parent) = matched.parent() {
-                if match_compound(next_compound, parent) {
-                    return walk_combinators(selector, matched_idx + 1, parent);
-                }
-            }
-            false
-        },
-        Combinator::NextSibling => {
-            // Single step: prev sibling.
-            if let Some(sib) = matched.prev_element_sibling() {
-                if match_compound(next_compound, sib) {
-                    return walk_combinators(selector, matched_idx + 1, sib);
-                }
-            }
-            false
-        },
-        Combinator::SubsequentSibling => {
-            // Try every preceding sibling.
-            let mut cur = matched.prev_element_sibling();
-            while let Some(sib) = cur {
-                if match_compound(next_compound, sib)
-                    && walk_combinators(selector, matched_idx + 1, sib)
-                {
-                    return true;
-                }
-                cur = sib.prev_element_sibling();
-            }
-            false
-        },
+        Combinator::Child | Combinator::Descendant => Outcome::NotMatchedGlobally,
+    };
+    let step = |e: E| match combinator {
+        Combinator::Child | Combinator::Descendant => e.parent(),
+        Combinator::NextSibling | Combinator::SubsequentSibling => e.prev_element_sibling(),
+    };
+    let mut next = step(element);
+    loop {
+        let Some(candidate) = next else {
+            return candidate_not_found;
+        };
+        let outcome = match_from(selector, idx + 1, candidate);
+        match (outcome, combinator) {
+            // Settled, or a single-step combinator with nothing else to try.
+            (Outcome::Matched, _)
+            | (Outcome::NotMatchedGlobally, _)
+            | (_, Combinator::NextSibling) => return outcome,
+            // A parent step failed: only an enclosing descendant combinator,
+            // trying a higher ancestor, may still succeed.
+            (_, Combinator::Child) => return Outcome::RestartFromClosestDescendant,
+            // A sibling run that needs another ancestor gives up here.
+            (Outcome::RestartFromClosestDescendant, Combinator::SubsequentSibling) => {
+                return outcome
+            },
+            // Otherwise the next candidate — the next ancestor or earlier
+            // sibling — may match.
+            _ => {},
+        }
+        next = step(candidate);
     }
 }
 
@@ -280,9 +284,9 @@ fn match_subclass<E: Element>(sub: &SubclassSelector, element: E) -> bool {
         // ::first-letter rules separately. From the matcher's POV we
         // just say "yes the host element matches" — the selector with
         // ::after applies to the element, and the cascade plumbing
-        // routes the resulting style to the generated box. v0.3.35 ships
+        // routes the resulting style to the generated box. The current implementation ships
         // ::before/::after content; ::first-line/::first-letter wire in
-        // during inline formatting (LAYOUT-3).
+        // during inline formatting.
         SubclassSelector::PseudoElement(_) => true,
     }
 }
@@ -303,7 +307,7 @@ fn match_attribute<E: Element>(a: &AttributeSelector, element: E) -> bool {
         AttributeCase::Insensitive => true,
         // CSS Selectors L4 §6.3.6: HTML attributes are case-insensitive
         // by default for a known list (type, lang, dir, …) but case-
-        // sensitive otherwise. v0.3.35 takes the simple-and-correct path
+        // sensitive otherwise. The current implementation takes the simple-and-correct path
         // of case-sensitive default; the `i` flag overrides to insensitive.
         AttributeCase::Default => false,
     };
@@ -429,11 +433,16 @@ mod tests {
 
     struct MockDom {
         nodes: Vec<MockNode>,
+        /// Elements the matcher looked at: one `local_name` call each.
+        visits: std::cell::Cell<usize>,
     }
 
     impl MockDom {
         fn new() -> Self {
-            Self { nodes: Vec::new() }
+            Self {
+                nodes: Vec::new(),
+                visits: std::cell::Cell::new(0),
+            }
         }
         fn add(
             &mut self,
@@ -471,6 +480,7 @@ mod tests {
 
     impl<'a> Element for MockEl<'a> {
         fn local_name(&self) -> &str {
+            self.dom.visits.set(self.dom.visits.get() + 1);
             &self.dom.nodes[self.idx].tag
         }
         fn id(&self) -> Option<&str> {
@@ -541,6 +551,23 @@ mod tests {
     fn matches(src: &str, dom: &MockDom, idx: usize) -> bool {
         let list = parse_one_selector(&format!("{src} {{}}"));
         match_selector_list(&list, MockEl { dom, idx })
+    }
+
+    /// Descendant combinators do not re-walk ancestors already tried. A
+    /// selector of `k` descendant steps against a chain of depth `d` that
+    /// cannot match visited every combination of ancestors, `O(d^k)`; a
+    /// failure that ran out of ancestors cannot be helped by trying a
+    /// higher one, so matching stays linear in the depth.
+    #[test]
+    fn test_descendant_combinators_match_in_linear_time() {
+        let mut dom = MockDom::new();
+        let mut parent = None;
+        for _ in 0..24 {
+            parent = Some(dom.add(parent, "div", None, &[], &[]));
+        }
+        let leaf = dom.add(parent, "p", None, &[], &[]);
+        assert!(!matches("span div div div div div div p", &dom, leaf));
+        assert!(dom.visits.get() < 1_000, "{} element visits", dom.visits.get());
     }
 
     fn build_basic_dom() -> (MockDom, Vec<usize>) {

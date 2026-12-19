@@ -42,7 +42,7 @@ pub fn run(
     match output {
         Some(path) => {
             std::fs::write(path, body.as_bytes())?;
-            eprintln!("Wrote {}", path.display());
+            status!("Wrote {}", path.display());
         },
         None => println!("{body}"),
     }

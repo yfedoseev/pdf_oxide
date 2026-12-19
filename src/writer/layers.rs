@@ -138,15 +138,10 @@ impl Layer {
     pub fn build_ocg_dict(&self) -> HashMap<String, Object> {
         let mut dict = HashMap::new();
         dict.insert("Type".to_string(), Object::Name("OCG".to_string()));
+        // Table 98: a text string (§7.9.2.2), not the name's UTF-8 bytes.
         dict.insert(
             "Name".to_string(),
-            Object::String(
-                self.display_name
-                    .as_ref()
-                    .unwrap_or(&self.name)
-                    .as_bytes()
-                    .to_vec(),
-            ),
+            Object::text_string(self.display_name.as_ref().unwrap_or(&self.name)),
         );
 
         // Intent
@@ -166,6 +161,12 @@ impl Layer {
                     ]),
                 );
             },
+        }
+
+        // §8.11.4.4 Table 98: how the group behaves when printed, viewed and
+        // exported; the configuration's /AS entries make a viewer apply it.
+        if let Some(usage) = self.build_usage_dict() {
+            dict.insert("Usage".to_string(), Object::Dictionary(usage));
         }
 
         dict
@@ -232,7 +233,7 @@ pub enum LayerVisibility {
 }
 
 /// Builder for creating PDF layer configurations.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct LayerBuilder {
     layers: Vec<Layer>,
     base_state: LayerVisibility,
@@ -348,6 +349,38 @@ impl LayerBuilder {
 
         // Order array - defines display order in viewer UI
         d_dict.insert("Order".to_string(), Object::Array(ocgs_array));
+
+        // AS (Table 101): a group's /Usage takes effect only through an
+        // auto-state entry naming the event, the usage category it consults,
+        // and the groups. One per event some layer sets.
+        let events: [(&str, fn(&Layer) -> bool); 3] = [
+            ("View", |l| !l.visible_on_screen),
+            ("Print", |l| !l.visible_on_print),
+            ("Export", |l| !l.exportable),
+        ];
+        let mut auto_states = Vec::new();
+        for (event, sets) in events {
+            let groups: Vec<Object> = self
+                .layers
+                .iter()
+                .zip(ocg_refs)
+                .filter(|(layer, _)| sets(layer))
+                .map(|(_, r)| Object::Reference(*r))
+                .collect();
+            if !groups.is_empty() {
+                let mut entry = HashMap::new();
+                entry.insert("Event".to_string(), Object::Name(event.to_string()));
+                entry.insert(
+                    "Category".to_string(),
+                    Object::Array(vec![Object::Name(event.to_string())]),
+                );
+                entry.insert("OCGs".to_string(), Object::Array(groups));
+                auto_states.push(Object::Dictionary(entry));
+            }
+        }
+        if !auto_states.is_empty() {
+            d_dict.insert("AS".to_string(), Object::Array(auto_states));
+        }
 
         props.insert("D".to_string(), Object::Dictionary(d_dict));
 

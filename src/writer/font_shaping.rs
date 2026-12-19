@@ -21,7 +21,9 @@
 //! always travel together: discover a font with fontdb, shape with
 //! harfrust against the same face bytes.
 
-use harfrust::{FontRef, ShapeOptions, ShaperData, UnicodeBuffer};
+use std::sync::Arc;
+
+use harfrust::{Buffer, Font, ShapeOptions, ShaperFont};
 
 /// One positioned glyph from text shaping. Coordinates are in font
 /// design units (typically 1/units_per_em); convert to PDF points by
@@ -80,6 +82,20 @@ impl From<Direction> for harfrust::Direction {
     }
 }
 
+/// The shaping font for `data` at `index`, for an sfnt only: a TrueType or
+/// OpenType font or a collection of them, the formats the shaper took before
+/// it read more. A bare CFF program is declined, so the renderer draws it
+/// with a substitute font and its warning, and the writer, which embeds sfnt
+/// fonts only, gives no run, rather than a shaper that could not draw it.
+pub(crate) fn sfnt_font(data: &Arc<Vec<u8>>, index: u32) -> Option<Font> {
+    let signature = data.get(..4)?;
+    if !matches!(signature, [0, 1, 0, 0] | b"OTTO" | b"true" | b"ttcf") {
+        return None;
+    }
+    let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::clone(data) as _;
+    Font::new(bytes, index)
+}
+
 /// Shape a UTF-8 string into a positioned glyph run.
 ///
 /// `face_bytes` is the raw TrueType/OpenType bytes — typically what
@@ -93,11 +109,20 @@ impl From<Direction> for harfrust::Direction {
 ///
 /// Returns `None` if the face bytes can't be parsed.
 pub fn shape(text: &str, face_bytes: &[u8], direction: Direction) -> Option<ShapedRun> {
-    let font = FontRef::from_index(face_bytes, 0).ok()?;
-    let shaper_data = ShaperData::new(&font);
-    let shaper = shaper_data.shaper(&font).instance(None).build();
+    shape_shared(text, Arc::new(face_bytes.to_vec()), direction)
+}
 
-    let mut buffer = UnicodeBuffer::new();
+/// [`shape`] with face bytes the caller already shares: the shaper reads
+/// them where they are, with no copy of the font program.
+pub(crate) fn shape_shared(
+    text: &str,
+    face_bytes: Arc<Vec<u8>>,
+    direction: Direction,
+) -> Option<ShapedRun> {
+    let font = sfnt_font(&face_bytes, 0)?;
+    let shaper = ShaperFont::new(&font);
+
+    let mut buffer = Buffer::new();
     buffer.push_str(text);
     buffer.set_direction(direction.into());
     // Fill in script + language from the text. `guess_segment_properties`
@@ -105,10 +130,12 @@ pub fn shape(text: &str, face_bytes: &[u8], direction: Direction) -> Option<Shap
     // preserved. Complex scripts (Arabic, Indic) need the script set for
     // the shaper to select the right GSUB/GPOS rules.
     buffer.guess_segment_properties();
-    let glyphs_buffer = shaper.shape(buffer, ShapeOptions::new());
+    // The buffer's direction is set above, the one input shaping refuses
+    // to run without; a font it cannot shape gives no run.
+    harfrust::shape(&shaper, &mut buffer, ShapeOptions::new()).ok()?;
 
-    let infos = glyphs_buffer.glyph_infos();
-    let positions = glyphs_buffer.glyph_positions();
+    let infos = buffer.glyph_infos();
+    let positions = buffer.glyph_positions();
     debug_assert_eq!(
         infos.len(),
         positions.len(),
@@ -139,6 +166,44 @@ pub fn shape(text: &str, face_bytes: &[u8], direction: Direction) -> Option<Shap
 
 #[cfg(test)]
 mod tests {
+
+    /// A bare CFF font set holding one font: the `CFF ` table of an OpenType
+    /// CFF font, cut out of the font by its table directory (ISO/IEC 14496-22
+    /// §4.5: numTables at offset 4, 16-byte records from offset 12).
+    fn bare_cff() -> Vec<u8> {
+        let otf: &[u8] = include_bytes!("../../tests/fixtures/fonts/StandardSymbolsPS.otf");
+        assert_eq!(&otf[..4], b"OTTO", "an OpenType font with CFF outlines");
+        let be32 = |at: usize| u32::from_be_bytes(otf[at..at + 4].try_into().unwrap()) as usize;
+        let tables = u16::from_be_bytes([otf[4], otf[5]]) as usize;
+        let record = (0..tables)
+            .map(|i| 12 + 16 * i)
+            .find(|&at| &otf[at..at + 4] == b"CFF ")
+            .expect("the font has a CFF table");
+        let (offset, length) = (be32(record + 8), be32(record + 12));
+        otf[offset..offset + length].to_vec()
+    }
+
+    /// The shaper is given an sfnt only, as before the shaper read more
+    /// formats: a bare CFF program that the font reader itself takes is
+    /// declined, by the renderer's shaping and by `shape`, and a TrueType
+    /// font is taken.
+    #[test]
+    fn test_a_bare_cff_program_is_not_shaped_though_the_font_reader_takes_it() {
+        let cff = Arc::new(bare_cff());
+        let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::clone(&cff) as _;
+        assert!(
+            Font::new(bytes, 0).is_some(),
+            "the premise: the font reader takes the bare CFF font set"
+        );
+        assert!(sfnt_font(&cff, 0).is_none(), "the shaper declines it");
+        assert!(shape("A", &cff, Direction::Ltr).is_none(), "shape gives no run for it");
+
+        let ttf = Arc::new(include_bytes!("../../tests/fixtures/fonts/DejaVuSans.ttf").to_vec());
+        assert!(sfnt_font(&ttf, 0).is_some(), "a TrueType font is shaped");
+        assert!(shape("A", &ttf, Direction::Ltr).is_some());
+        assert!(sfnt_font(&Arc::new(b"OT".to_vec()), 0).is_none(), "too short to name a format");
+    }
+
     use super::*;
 
     const DEJAVU: &[u8] = include_bytes!("../../tests/fixtures/fonts/DejaVuSans.ttf");

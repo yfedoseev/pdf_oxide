@@ -4,8 +4,10 @@ package pdfoxide
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -114,5 +116,58 @@ func TestParity_OpenFromFile(t *testing.T) {
 func TestParity_OpenError(t *testing.T) {
 	if _, err := Open("/no/such/file/does/not/exist.pdf"); err == nil {
 		t.Error("expected error opening a missing file, got nil")
+	}
+}
+
+func TestFailureNamesTheOperationThatFailed(t *testing.T) {
+	_, err := Open("/no/such/file/does/not/exist.pdf")
+	var pe *Error
+	if !errors.As(err, &pe) {
+		t.Fatalf("expected a *Error, got %T: %v", err, err)
+	}
+	if pe.Op != "Open" {
+		t.Errorf("Op = %q, want %q", pe.Op, "Open")
+	}
+	if !strings.Contains(pe.Error(), "Open") {
+		t.Errorf("message %q does not name the operation", pe.Error())
+	}
+}
+
+func TestSentinelsAreNamedForWhatTheCodesMean(t *testing.T) {
+	cases := []struct {
+		code   int
+		target error
+	}{
+		{1, ErrInvalidArgument},
+		{2, ErrIO},
+		{8, ErrUnsupported},
+	}
+	for _, c := range cases {
+		if err := ffiErrorFromInt(c.code); !errors.Is(err, c.target) {
+			t.Errorf("code %d: errors.Is(%v, %v) = false", c.code, err, c.target)
+		}
+	}
+	// The historical names keep matching the same codes.
+	if !errors.Is(ffiErrorFromInt(1), ErrInvalidPath) || !errors.Is(ffiErrorFromInt(2), ErrDocumentNotFound) {
+		t.Error("the historical sentinel names no longer match their codes")
+	}
+	if errors.Is(ffiErrorFromInt(8), ErrInternal) {
+		t.Error("an unsupported operation must not read as an internal error")
+	}
+}
+
+func readThroughAnUnexportedHelper() error { return ffiErrorFromInt(2) }
+
+// ReadThroughAnExportedFunction stands for an API function that fails inside a
+// helper of its own.
+func ReadThroughAnExportedFunction() error { return readThroughAnUnexportedHelper() }
+
+func TestTheOperationIsTheExportedFunctionNotItsHelper(t *testing.T) {
+	var pe *Error
+	if !errors.As(ReadThroughAnExportedFunction(), &pe) {
+		t.Fatal("expected a *Error")
+	}
+	if pe.Op != "ReadThroughAnExportedFunction" {
+		t.Errorf("Op = %q, want the exported function", pe.Op)
 	}
 }

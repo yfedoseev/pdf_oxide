@@ -1,0 +1,48 @@
+%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
+endobj
+4 0 obj
+<<  /Length 508 >>
+stream
+0.5 w
+40 170 300 80 re S
+40 230 m 340 230 l S
+40 210 m 340 210 l S
+40 190 m 340 190 l S
+140 170 m 140 230 l S
+240 170 m 240 230 l S
+BT /F1 9 Tf 45 236 Td (Merged heading over three) Tj ET
+BT /F1 9 Tf 45 216 Td (r1c0) Tj ET
+BT /F1 9 Tf 145 216 Td (r1c1) Tj ET
+BT /F1 9 Tf 245 216 Td (r1c2) Tj ET
+BT /F1 9 Tf 45 196 Td (r2c0) Tj ET
+BT /F1 9 Tf 145 196 Td (r2c1) Tj ET
+BT /F1 9 Tf 245 196 Td (r2c2) Tj ET
+BT /F1 9 Tf 45 176 Td (r3c0) Tj ET
+BT /F1 9 Tf 145 176 Td (r3c1) Tj ET
+BT /F1 9 Tf 245 176 Td (r3c2) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000000801 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+871
+%%EOF

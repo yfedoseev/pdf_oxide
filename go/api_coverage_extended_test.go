@@ -43,9 +43,9 @@ func TestSearchResultAccessors_RealSearch(t *testing.T) {
 	doc, cleanup := openCovDoc(t, "# Title\n\nThe quick brown fox jumps.")
 	defer cleanup()
 
-	results, err := doc.SearchAllVerbose("fox", false)
+	results, err := doc.searchAllViaAccessors("fox", false)
 	if err != nil {
-		t.Fatalf("SearchAllVerbose: %v", err)
+		t.Fatalf("searchAllViaAccessors: %v", err)
 	}
 	if len(results) == 0 {
 		t.Skip("term not found in this build's extraction; accessors still invoked")

@@ -27,9 +27,17 @@ fn main() {
                 continue;
             }
         }
+        let p = s.page_bbox();
+        print!("page_bbox[x={:7.2} y={:7.2} w={:7.2} h={:6.2}] ", p.x, p.y, p.width, p.height);
         println!(
-            "x={:7.2} y={:7.2} w={:7.2} h={:6.2} fs={:6.2}  {:?}",
-            s.bbox.x, s.bbox.y, s.bbox.width, s.bbox.height, s.font_size, s.text
+            "x={:7.2} y={:7.2} w={:7.2} h={:6.2} fs={:6.2} rot={:6.1}  {:?}",
+            s.bbox.x,
+            s.bbox.y,
+            s.bbox.width,
+            s.bbox.height,
+            s.font_size,
+            s.rotation_degrees,
+            s.text
         );
     }
 }

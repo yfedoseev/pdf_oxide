@@ -1,73 +1,15 @@
-# PDF Oxide for WASM — The Fastest PDF Toolkit for Browsers, Deno, Bun & Edge
+# pdf_oxide for WebAssembly
 
-The fastest WebAssembly PDF library for text extraction, image extraction, and markdown conversion. Powered by a pure-Rust core compiled to WebAssembly. Runs in Node.js, browsers, Deno, Bun, and serverless edge runtimes — no native binaries, no `node-gyp`, no `postinstall`. 0.8ms mean per document, 5× faster than PyMuPDF, 15× faster than pypdf. 100% pass rate on 3,830 real-world PDFs. MIT / Apache-2.0 licensed.
+The pdf_oxide Rust core compiled to WebAssembly: text, Markdown, HTML and image extraction, search, forms, PDF creation and editing in Node.js, browsers, Deno, Bun and edge runtimes, with no native binaries. MIT / Apache-2.0 licensed.
+
+Need native speed in Node.js? [pdf-oxide](https://www.npmjs.com/package/pdf-oxide) is a native N-API addon over the same core, with a similar but not identical API: it exports `PdfDocument` and opens with static factories such as `PdfDocument.open(path)`, where this package exports `WasmPdfDocument` and opens bytes with `new WasmPdfDocument(bytes)`. Code written for one does not run against the other by changing the import; see [its README](https://github.com/yfedoseev/pdf_oxide/blob/main/js/README.md).
 
 [![npm](https://img.shields.io/npm/v/pdf-oxide-wasm)](https://www.npmjs.com/package/pdf-oxide-wasm)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://opensource.org/licenses)
 
-> **Part of the [PDF Oxide](https://github.com/yfedoseev/pdf_oxide) toolkit.** Same Rust core, same speed, same 100% pass rate as the [Rust](https://docs.rs/pdf_oxide), [Python](https://github.com/yfedoseev/pdf_oxide/blob/main/python/README.md), [Go](https://github.com/yfedoseev/pdf_oxide/blob/main/go/README.md), [JavaScript / TypeScript (Node.js native)](https://github.com/yfedoseev/pdf_oxide/blob/main/js/README.md), and [C# / .NET](https://github.com/yfedoseev/pdf_oxide/blob/main/csharp/README.md) bindings.
->
-> Need a faster Node.js binding with native code? Use [pdf-oxide](https://www.npmjs.com/package/pdf-oxide) instead — same API, native N-API addon.
+Part of [pdf_oxide](https://github.com/yfedoseev/pdf_oxide#readme), a PDF toolkit with one Rust core and bindings for 20 languages. Performance, supported platforms, features and the licence are described there.
 
-## Quick Start
-
-```bash
-npm install pdf-oxide-wasm
-```
-
-```javascript
-const { WasmPdfDocument } = require("pdf-oxide-wasm");
-const fs = require("fs");
-
-const bytes = new Uint8Array(fs.readFileSync("paper.pdf"));
-const doc = new WasmPdfDocument(bytes);
-
-console.log(doc.extractText(0));
-console.log(doc.toMarkdown(0));
-
-doc.free();
-```
-
-## Why pdf-oxide-wasm?
-
-| Feature | pdf-oxide-wasm | pdf-parse | pdf-lib | pdfjs-dist |
-|---|---|---|---|---|
-| Text extraction | Yes | Yes | No | Yes |
-| Markdown / HTML output | Yes | No | No | No |
-| PDF creation | Yes | No | Yes | No |
-| Form field read/write | Yes | No | Partial | No |
-| Full-text search (regex) | Yes | No | No | No |
-| Image extraction | Yes | No | No | No |
-| Merge, encrypt, edit | Yes | No | Yes | No |
-| Serverless / edge runtimes | Yes | No | No | No |
-| Zero native dependencies | Yes | Yes | Yes | No |
-| WebAssembly-based | Yes | No | No | No |
-| TypeScript types included | Yes | No | Yes | Yes |
-| License | MIT / Apache-2.0 | MIT | MIT | Apache-2.0 |
-
-- **Fast** — 0.8ms mean per document, 5× faster than PyMuPDF, 15× faster than pypdf
-- **Reliable** — 100% pass rate on 3,830 test PDFs, zero panics, zero timeouts
-- **Universal** — Runs in Node.js, browsers, Deno, Bun, and Cloudflare Workers without modification
-- **Zero install friction** — No native binaries, no `node-gyp`, no `postinstall` scripts
-- **Pure Rust core** — Memory-safe, panic-free, compiled straight to WebAssembly
-- **Full TypeScript support** — Type definitions ship in the package
-
-## Performance
-
-Benchmarked on 3,830 PDFs from three independent public test suites (veraPDF, Mozilla pdf.js, DARPA SafeDocs). Text extraction libraries only. Single-thread, 60s timeout, no warm-up.
-
-| Library | Mean | p99 | Pass Rate | License |
-|---------|------|-----|-----------|---------|
-| **PDF Oxide** | **0.8ms** | **9ms** | **100%** | **MIT / Apache-2.0** |
-| PyMuPDF | 4.6ms | 28ms | 99.3% | AGPL-3.0 |
-| pypdfium2 | 4.1ms | 42ms | 99.2% | Apache-2.0 |
-| pdftext | 7.3ms | 82ms | 99.0% | GPL-3.0 |
-| pdfminer | 16.8ms | 124ms | 98.8% | MIT |
-| pypdf | 12.1ms | 97ms | 98.4% | BSD-3 |
-
-99.5% text parity vs PyMuPDF and pypdfium2 across the full corpus. The WASM compilation preserves near-native performance — no garbage collection overhead, no child process spawning, no temp files.
-
-## Installation
+## Install
 
 ```bash
 npm install pdf-oxide-wasm
@@ -83,7 +25,33 @@ Works without modification in:
 
 No native binaries, no system dependencies, no build step.
 
-## API Tour
+## Quick start
+
+With `import { WasmPdf, WasmPdfDocument } from "pdf-oxide-wasm";` (or `require`), create a PDF and read it back:
+
+<!-- quickstart: examples/wasm_node/extract_text.mjs -->
+```javascript
+const pdf = WasmPdf.fromText(
+  "Hello from PDF Oxide WASM!\nThis PDF was created entirely in WebAssembly.",
+  "WASM Demo",
+  "pdf_oxide"
+);
+console.log(`Created PDF: ${pdf.size} bytes`);
+
+const roundtripDoc = new WasmPdfDocument(pdf.toBytes());
+const rtVersion = roundtripDoc.version();
+console.log(`PDF version: ${rtVersion.major}.${rtVersion.minor}`);
+console.log(`Pages: ${roundtripDoc.pageCount()}`);
+console.log(`Extracted text: "${roundtripDoc.extractText(0).trim()}"`);
+console.log(`Markdown:\n${roundtripDoc.toMarkdown(0)}`);
+roundtripDoc.free();
+```
+
+## API map
+
+Names and shapes follow [`docs/BINDING_API_CONTRACT.md`](../docs/BINDING_API_CONTRACT.md), with JavaScript casing; the TypeScript declarations shipped in the package list every call. The tour below shows the main ones.
+
+## API tour
 
 ### Open and extract text
 
@@ -121,7 +89,7 @@ doc.free();
 
 ```javascript
 const results = doc.search("quarterly revenue", true); // case-insensitive
-// Returns: [{ page, text, bbox, start_index, end_index, span_boxes }]
+// Returns: [{ page, text, bbox, start_index, end_index, span_boxes, bbox_from_glyphs }]
 ```
 
 ### Form fields
@@ -170,47 +138,37 @@ doc.setTitle("Quarterly Report");
 doc.setAuthor("Example Author");
 doc.setPageRotation(0, 90);
 doc.cropMargins(36, 36, 36, 36);
-doc.eraseRegion(0, 50, 50, 200, 100);
+doc.eraseRegion(0, 50, 50, 200, 100); // a white cover: the text under it stays in the file
 doc.flattenAllAnnotations();
 
 const editedBytes = doc.saveToBytes();
 ```
 
-## Other languages
+`eraseRegion` is a whiteout, not redaction: the covered text stays in the saved
+file and saving warns that it does. To remove content, queue redactions and
+call `applyRedactionsDestructive`.
 
-PDF Oxide ships the same Rust core through six bindings:
+## Concurrency and async
 
-- **Rust** — `cargo add pdf_oxide` — see [docs.rs/pdf_oxide](https://docs.rs/pdf_oxide)
-- **Python** — `pip install pdf_oxide` — see [python/README.md](https://github.com/yfedoseev/pdf_oxide/blob/main/python/README.md)
-- **Go** — `go get github.com/yfedoseev/pdf_oxide/go` — see [go/README.md](https://github.com/yfedoseev/pdf_oxide/blob/main/go/README.md)
-- **JavaScript / TypeScript (Node.js native)** — `npm install pdf-oxide` — see [js/README.md](https://github.com/yfedoseev/pdf_oxide/blob/main/js/README.md)
-- **C# / .NET** — `dotnet add package PdfOxide` — see [csharp/README.md](https://github.com/yfedoseev/pdf_oxide/blob/main/csharp/README.md)
+The WebAssembly module runs on the thread that calls it, and every call is synchronous: it blocks that thread (in a browser, the main thread and so the page; in Node.js, the event loop) until it returns. There is no async API and nothing to cancel. A module instance has its own memory, so a document lives in the instance that opened it and cannot be handed to another thread.
 
-A bug fix in the Rust core lands in every binding on the next release.
+To keep the main thread or event loop free, load the module in a Web Worker (browsers) or a `worker_threads` worker (Node.js), pass the PDF bytes to it, and open and read the document there; several workers read several documents in parallel. Call `free()` on a document when you are done with it. See [`docs/BINDING_API_CONTRACT.md`](../docs/BINDING_API_CONTRACT.md#async-and-concurrency).
 
-## Documentation
+## Examples
+
+<!-- examples:begin -->
+- [`examples/wasm_node/extract_text.mjs`](../examples/wasm_node/extract_text.mjs) — create, open, extract-text, convert
+<!-- examples:end -->
+
+## Platform notes
+
+### Documentation
 
 - **[Full Documentation](https://pdf.oxide.fyi)** — Complete documentation site
 - **[WASM Getting Started](https://github.com/yfedoseev/pdf_oxide/blob/main/docs/getting-started-wasm.md)** — Step-by-step WASM guide
 - **[Main Repository](https://github.com/yfedoseev/pdf_oxide)** — Rust core, CLI, MCP server, all bindings
 - **[Performance Benchmarks](https://pdf.oxide.fyi/docs/performance)** — Full benchmark methodology and results
 - **[GitHub Issues](https://github.com/yfedoseev/pdf_oxide/issues)** — Bug reports and feature requests
-
-## Use Cases
-
-- **Browser PDF tooling** — Extract, search, and convert PDFs entirely client-side, no server upload
-- **Edge / serverless workers** — Process PDFs in Cloudflare Workers, Vercel Edge, Deno Deploy
-- **RAG / LLM pipelines** — Convert PDFs to clean Markdown for retrieval-augmented generation
-- **PDF generation** — Create invoices, reports, certificates programmatically without a backend
-- **Universal Node.js packages** — Same code runs in Node.js, the browser, and edge runtimes
-
-## Why I built this
-
-I needed PyMuPDF's speed without its AGPL license, and I needed it in more than one language. Nothing existed that ticked all three boxes — fast, MIT, multi-language — so I wrote it. The Rust core is what does the real work; the bindings for Python, Go, JS/TS, C#, and WASM are thin shells around the same code, so a bug fix in one lands in all of them. It now passes 100% of the veraPDF + Mozilla pdf.js + DARPA SafeDocs test corpora (3,830 PDFs) on every platform I've tested.
-
-If it's useful to you, a star on GitHub genuinely helps. If something's broken or missing, [open an issue](https://github.com/yfedoseev/pdf_oxide/issues) — I read all of them.
-
-— Yury
 
 ## License
 
@@ -226,7 +184,3 @@ Dual-licensed under [MIT](https://github.com/yfedoseev/pdf_oxide/blob/main/LICEN
   url = {https://github.com/yfedoseev/pdf_oxide}
 }
 ```
-
----
-
-**WASM** + **Rust core** | MIT / Apache-2.0 | 100% pass rate on 3,830 PDFs | 0.8ms mean | 5× faster than the industry leaders

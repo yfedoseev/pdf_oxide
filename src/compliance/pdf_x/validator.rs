@@ -5,7 +5,7 @@
 use super::types::{PdfXLevel, XComplianceError, XErrorCode, XValidationResult};
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
-use crate::object::{Object, ObjectRef};
+use crate::object::Object;
 use std::collections::HashMap;
 
 /// Type alias for PDF dictionary.
@@ -24,7 +24,7 @@ type Dictionary = HashMap<String, Object>;
 ///
 /// let pdf = Pdf::open("document.pdf")?;
 /// let validator = PdfXValidator::new(PdfXLevel::X1a2003);
-/// let result = validator.validate(&mut pdf.document())?;
+/// let result = validator.validate(&pdf.document())?;
 ///
 /// if result.is_compliant {
 ///     println!("Document is PDF/X-1a:2003 compliant");
@@ -67,8 +67,9 @@ impl PdfXValidator {
     }
 
     /// Validate a PDF document against the configured PDF/X level.
-    pub fn validate(&self, document: &mut PdfDocument) -> Result<XValidationResult> {
+    pub fn validate(&self, document: &PdfDocument) -> Result<XValidationResult> {
         let mut result = XValidationResult::new(self.level);
+        result.unchecked_rules = Self::unchecked_rules(self.level);
 
         // Run all validation checks
         self.validate_output_intent(document, &mut result)?;
@@ -117,6 +118,11 @@ impl PdfXValidator {
         }
 
         self.validate_actions(document, &mut result)?;
+        if self.should_stop(&result) {
+            return Ok(self.finalize_result(result));
+        }
+
+        super::objects::validate_objects(self.level, document, &mut result)?;
 
         Ok(self.finalize_result(result))
     }
@@ -124,7 +130,7 @@ impl PdfXValidator {
     /// Validate output intent requirements.
     fn validate_output_intent(
         &self,
-        document: &mut PdfDocument,
+        document: &PdfDocument,
         result: &mut XValidationResult,
     ) -> Result<()> {
         let catalog = match self.get_catalog_dict(document)? {
@@ -213,6 +219,63 @@ impl PdfXValidator {
                         result.stats.output_intent = Some(String::from_utf8_lossy(oci).to_string());
                     }
 
+                    // The characterisation the intent gives the output
+                    // condition. X-4, X-5g/n and X-6 embed it as
+                    // /DestOutputProfile (ISO 15930-7 §6.2.3); X-4p and X-5pg
+                    // name an external one with /DestOutputProfileRef and
+                    // embed none; X-1a and X-3 embed it when the condition is
+                    // not a registered one, which "Custom" says.
+                    let embedded = intent.contains_key("DestOutputProfile");
+                    let external = intent.contains_key("DestOutputProfileRef");
+                    let custom = matches!(
+                        intent.get("OutputConditionIdentifier"),
+                        Some(Object::String(oci)) if oci.as_slice() == b"Custom"
+                    );
+                    match self.level {
+                        PdfXLevel::X4p | PdfXLevel::X5pg => {
+                            if embedded || !external {
+                                result.add_error(
+                                    XComplianceError::new(
+                                        XErrorCode::OutputIntentInvalid,
+                                        format!(
+                                            "a {} output intent names its profile with \
+                                             /DestOutputProfileRef and embeds none",
+                                            self.level
+                                        ),
+                                    )
+                                    .with_clause("6.2.3"),
+                                );
+                            }
+                        },
+                        PdfXLevel::X4 | PdfXLevel::X5g | PdfXLevel::X5n | PdfXLevel::X6 => {
+                            if !embedded {
+                                result.add_error(
+                                    XComplianceError::new(
+                                        XErrorCode::IccProfileMissing,
+                                        format!(
+                                            "a {} output intent embeds its ICC profile as \
+                                             /DestOutputProfile",
+                                            self.level
+                                        ),
+                                    )
+                                    .with_clause("6.2.3"),
+                                );
+                            }
+                        },
+                        _ => {
+                            if custom && !embedded {
+                                result.add_error(
+                                    XComplianceError::new(
+                                        XErrorCode::IccProfileMissing,
+                                        "an output intent for an unregistered (Custom) output \
+                                         condition embeds its ICC profile as /DestOutputProfile",
+                                    )
+                                    .with_clause("6.2.2"),
+                                );
+                            }
+                        },
+                    }
+
                     break;
                 }
             }
@@ -234,7 +297,7 @@ impl PdfXValidator {
     /// Validate XMP metadata requirements.
     fn validate_metadata(
         &self,
-        document: &mut PdfDocument,
+        document: &PdfDocument,
         result: &mut XValidationResult,
     ) -> Result<()> {
         let catalog = match self.get_catalog_dict(document)? {
@@ -258,27 +321,47 @@ impl PdfXValidator {
             Ok(Some(xmp)) => {
                 let pdfx_version = xmp.custom.get("pdfxid:GTS_PDFXVersion");
 
+                // From PDF/X-4 the XMP identification is the one that
+                // counts (ISO 15930-7 §6.7.2); earlier levels are identified
+                // in the Info dictionary, and a missing XMP one is a warning.
+                let xmp_identified = matches!(
+                    self.level,
+                    PdfXLevel::X4
+                        | PdfXLevel::X4p
+                        | PdfXLevel::X5g
+                        | PdfXLevel::X5n
+                        | PdfXLevel::X5pg
+                        | PdfXLevel::X6
+                );
+                let report = |result: &mut XValidationResult, message: String| {
+                    let clause = "6.7.2";
+                    if xmp_identified {
+                        result.add_error(
+                            XComplianceError::new(XErrorCode::XmpMetadataInvalid, message)
+                                .with_clause(clause),
+                        );
+                    } else {
+                        result.add_warning(
+                            XComplianceError::warning(XErrorCode::XmpMetadataInvalid, message)
+                                .with_clause(clause),
+                        );
+                    }
+                };
                 if pdfx_version.is_none() {
-                    result.add_warning(
-                        XComplianceError::warning(
-                            XErrorCode::XmpMetadataInvalid,
-                            "XMP metadata missing pdfxid:GTS_PDFXVersion identification",
-                        )
-                        .with_clause("6.7.2"),
+                    report(
+                        result,
+                        "XMP metadata missing pdfxid:GTS_PDFXVersion identification".to_string(),
                     );
                 } else if let Some(version_str) = pdfx_version {
                     // Validate version matches declared level
                     let expected = self.level.xmp_version();
                     if version_str != expected {
-                        result.add_warning(
-                            XComplianceError::warning(
-                                XErrorCode::XmpMetadataInvalid,
-                                format!(
-                                    "XMP pdfxid:GTS_PDFXVersion is '{}' but validating against {} (expected '{}')",
-                                    version_str, self.level, expected
-                                ),
-                            )
-                            .with_clause("6.7.2"),
+                        report(
+                            result,
+                            format!(
+                                "XMP pdfxid:GTS_PDFXVersion is '{}' but validating against {} (expected '{}')",
+                                version_str, self.level, expected
+                            ),
                         );
                     }
 
@@ -316,7 +399,7 @@ impl PdfXValidator {
     /// Validate Info dictionary requirements.
     fn validate_info_dict(
         &self,
-        document: &mut PdfDocument,
+        document: &PdfDocument,
         result: &mut XValidationResult,
     ) -> Result<()> {
         let info = match self.get_info_dict(document)? {
@@ -365,12 +448,17 @@ impl PdfXValidator {
             );
         }
 
-        // Check Trapped key (required for PDF/X)
-        if !info.contains_key("Trapped") {
-            result.add_warning(
-                XComplianceError::warning(
+        // ISO 15930 §6.7.5: /Trapped is required, and is /True or /False —
+        // a file whose trapping state is /Unknown is not ready for print.
+        let trapped = info.get("Trapped").and_then(|t| t.as_name());
+        if !matches!(trapped, Some("True" | "False")) {
+            result.add_error(
+                XComplianceError::new(
                     XErrorCode::TrappedKeyMissing,
-                    "Trapped key should be present in Info dictionary",
+                    match trapped {
+                        Some(other) => format!("Info /Trapped is /{other}; it is /True or /False"),
+                        None => "Info /Trapped is required, /True or /False".to_string(),
+                    },
                 )
                 .with_clause("6.7.5"),
             );
@@ -382,7 +470,7 @@ impl PdfXValidator {
     /// Validate encryption (not allowed in PDF/X).
     fn validate_encryption(
         &self,
-        document: &mut PdfDocument,
+        document: &PdfDocument,
         result: &mut XValidationResult,
     ) -> Result<()> {
         // Check the trailer for /Encrypt entry
@@ -408,7 +496,7 @@ impl PdfXValidator {
     /// Validate page box requirements.
     fn validate_page_boxes(
         &self,
-        document: &mut PdfDocument,
+        document: &PdfDocument,
         result: &mut XValidationResult,
     ) -> Result<()> {
         let page_count = document.page_count()?;
@@ -511,7 +599,7 @@ impl PdfXValidator {
     /// Validate transparency requirements.
     fn validate_transparency(
         &self,
-        document: &mut PdfDocument,
+        document: &PdfDocument,
         result: &mut XValidationResult,
     ) -> Result<()> {
         // Only check if transparency is not allowed for this level
@@ -519,161 +607,34 @@ impl PdfXValidator {
             return Ok(());
         }
 
-        // Check catalog for OutputIntents with transparency group
-        let _catalog = match self.get_catalog_dict(document)? {
-            Some(d) => d,
-            None => return Ok(()),
-        };
-
-        // Check for transparency-related entries
-        // Pages with Group entry having S=Transparency
-        let page_count = document.page_count()?;
-        for page_num in 0..page_count {
-            if let Ok(page_dict) = self.get_page_dict(document, page_num) {
-                if let Some(Object::Dictionary(group)) = page_dict.get("Group") {
-                    if let Some(Object::Name(s)) = group.get("S") {
-                        if s == "Transparency" {
-                            result.add_error(
-                                XComplianceError::new(
-                                    XErrorCode::TransparencyNotAllowed,
-                                    "Transparency groups are not allowed in this PDF/X level",
-                                )
-                                .with_page(page_num)
-                                .with_clause("6.3"),
-                            );
-                            result.stats.has_transparency = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Check ExtGState for transparency-related entries (SMask, CA, ca, BM)
-        let page_count2 = document.page_count()?;
-        for page_num in 0..page_count2 {
-            if let Ok(page_dict) = self.get_page_dict(document, page_num) {
-                let resources = match page_dict.get("Resources") {
-                    Some(Object::Dictionary(d)) => d.clone(),
-                    Some(Object::Reference(r)) => match document.load_object(*r)? {
-                        Object::Dictionary(d) => d,
-                        _ => continue,
-                    },
-                    _ => continue,
+        // Every way a page uses transparency — the page's /Group (direct or
+        // indirect), and the ExtGState, form-group and image soft-mask entries
+        // of its resources and of every form XObject reachable from them. The
+        // page's own ExtGState dictionary alone missed all of it one form
+        // deep, and a /Group given by reference.
+        use crate::compliance::transparency::{page_transparency, TransparencyUse};
+        for page_num in 0..document.page_count()? {
+            for found in page_transparency(document, page_num)? {
+                let code = match found {
+                    TransparencyUse::SoftMask(_) => XErrorCode::SMaskNotAllowed,
+                    TransparencyUse::ImageSoftMask(_) => XErrorCode::SoftMaskNotAllowed,
+                    TransparencyUse::BlendMode { .. } => XErrorCode::BlendModeNotAllowed,
+                    TransparencyUse::PageGroup
+                    | TransparencyUse::FormGroup(_)
+                    | TransparencyUse::Alpha { .. } => XErrorCode::TransparencyNotAllowed,
                 };
-
-                let ext_gstate = match resources.get("ExtGState") {
-                    Some(Object::Dictionary(d)) => d.clone(),
-                    Some(Object::Reference(r)) => match document.load_object(*r)? {
-                        Object::Dictionary(d) => d,
-                        _ => continue,
-                    },
-                    _ => continue,
-                };
-
-                // Sorted by ExtGState name so the emitted error order is
-                // stable; see the ColorSpace sweep in validate_colors.
-                let mut gs_names: Vec<&String> = ext_gstate.keys().collect();
-                gs_names.sort();
-                for gs_name in gs_names {
-                    let Some(gs_obj) = ext_gstate.get(gs_name) else {
-                        continue;
-                    };
-                    let gs_dict = match gs_obj {
-                        Object::Dictionary(d) => d.clone(),
-                        Object::Reference(r) => match document.load_object(*r)? {
-                            Object::Dictionary(d) => d,
-                            _ => continue,
-                        },
-                        _ => continue,
-                    };
-
-                    // Check SMask (not /None means transparency)
-                    if let Some(smask) = gs_dict.get("SMask") {
-                        let is_none = matches!(smask, Object::Name(n) if n == "None");
-                        if !is_none {
-                            result.add_error(
-                                XComplianceError::new(
-                                    XErrorCode::SMaskNotAllowed,
-                                    format!(
-                                        "ExtGState '{}' has SMask (transparency not allowed)",
-                                        gs_name
-                                    ),
-                                )
-                                .with_page(page_num)
-                                .with_clause("6.3"),
-                            );
-                            result.stats.has_transparency = true;
-                        }
-                    }
-
-                    // Check CA (fill opacity) < 1.0
-                    if let Some(ca_val) = gs_dict.get("CA") {
-                        let opacity = match ca_val {
-                            Object::Real(v) => Some(*v),
-                            Object::Integer(v) => Some(*v as f64),
-                            _ => None,
-                        };
-                        if let Some(op) = opacity {
-                            if op < 1.0 {
-                                result.add_error(
-                                    XComplianceError::new(
-                                        XErrorCode::TransparencyNotAllowed,
-                                        format!(
-                                            "ExtGState '{}' has non-opaque CA={} (transparency not allowed)",
-                                            gs_name, op
-                                        ),
-                                    )
-                                    .with_page(page_num)
-                                    .with_clause("6.3"),
-                                );
-                                result.stats.has_transparency = true;
-                            }
-                        }
-                    }
-
-                    // Check ca (stroke opacity) < 1.0
-                    if let Some(ca_val) = gs_dict.get("ca") {
-                        let opacity = match ca_val {
-                            Object::Real(v) => Some(*v),
-                            Object::Integer(v) => Some(*v as f64),
-                            _ => None,
-                        };
-                        if let Some(op) = opacity {
-                            if op < 1.0 {
-                                result.add_error(
-                                    XComplianceError::new(
-                                        XErrorCode::TransparencyNotAllowed,
-                                        format!(
-                                            "ExtGState '{}' has non-opaque ca={} (transparency not allowed)",
-                                            gs_name, op
-                                        ),
-                                    )
-                                    .with_page(page_num)
-                                    .with_clause("6.3"),
-                                );
-                                result.stats.has_transparency = true;
-                            }
-                        }
-                    }
-
-                    // Check BM (blend mode) not Normal/Compatible
-                    if let Some(Object::Name(bm)) = gs_dict.get("BM") {
-                        if bm != "Normal" && bm != "Compatible" {
-                            result.add_error(
-                                XComplianceError::new(
-                                    XErrorCode::BlendModeNotAllowed,
-                                    format!(
-                                        "ExtGState '{}' has blend mode '{}' (only Normal/Compatible allowed)",
-                                        gs_name, bm
-                                    ),
-                                )
-                                .with_page(page_num)
-                                .with_clause("6.3"),
-                            );
-                            result.stats.has_transparency = true;
-                        }
-                    }
-                }
+                result.add_error(
+                    XComplianceError::new(
+                        code,
+                        format!(
+                            "{} (transparency is not allowed in this PDF/X level)",
+                            found.describe()
+                        ),
+                    )
+                    .with_page(page_num)
+                    .with_clause("6.3"),
+                );
+                result.stats.has_transparency = true;
             }
         }
 
@@ -683,47 +644,38 @@ impl PdfXValidator {
     /// Validate color space requirements.
     fn validate_colors(
         &self,
-        document: &mut PdfDocument,
+        document: &PdfDocument,
         result: &mut XValidationResult,
     ) -> Result<()> {
-        // For PDF/X-1a, only CMYK and spot colors are allowed
+        // PDF/X-1a allows only CMYK, grey and spot colours (ISO 15930-4
+        // §6.2.3): every use of an RGB space — an `rg`/`RG` operator, a named
+        // space, an image, an inline image or a shading, on a page or inside
+        // any form, appearance, pattern or Type 3 glyph — is an error.
         if !self.level.allows_rgb() {
-            // Check page resources for RGB color spaces
-            let page_count = document.page_count()?;
-            for page_num in 0..page_count {
-                if let Ok(page_dict) = self.get_page_dict(document, page_num) {
-                    if let Some(Object::Dictionary(resources)) = page_dict.get("Resources") {
-                        if let Some(Object::Dictionary(colorspaces)) = resources.get("ColorSpace") {
-                            // Sorted by resource name: a PDF dictionary is a
-                            // `HashMap`, and this loop both pushes into the
-                            // emitted `color_spaces_found` list and reports
-                            // errors, so unsorted iteration randomizes a
-                            // compliance report's contents between runs.
-                            let mut cs_names: Vec<&String> = colorspaces.keys().collect();
-                            cs_names.sort();
-                            for name in cs_names {
-                                let Some(cs) = colorspaces.get(name) else {
-                                    continue;
-                                };
-                                let cs_name = self.get_colorspace_name(cs, document)?;
-                                result.stats.color_spaces_found.push(cs_name.clone());
-
-                                if cs_name == "DeviceRGB" || cs_name == "CalRGB" {
-                                    result.add_error(
-                                        XComplianceError::new(
-                                            XErrorCode::RgbColorNotAllowed,
-                                            format!(
-                                                "RGB color space '{}' not allowed in PDF/X-1a",
-                                                name
-                                            ),
-                                        )
-                                        .with_page(page_num)
-                                        .with_clause("6.2.3"),
-                                    );
-                                }
-                            }
-                        }
-                    }
+            let (uses, unreadable) = crate::compliance::colour_use::colour_uses(document);
+            for place in unreadable {
+                result.add_error(XComplianceError::new(
+                    XErrorCode::UnreadableContent,
+                    format!("{place} could not be read; its colours were not checked"),
+                ));
+            }
+            let mut reported = std::collections::HashSet::new();
+            for u in uses {
+                let space = format!("{:?}", u.family);
+                if !result.stats.color_spaces_found.contains(&space) {
+                    result.stats.color_spaces_found.push(space);
+                }
+                if u.family.is_rgb() && reported.insert((u.location.clone(), u.how.clone())) {
+                    result.add_error(
+                        XComplianceError::new(
+                            XErrorCode::RgbColorNotAllowed,
+                            format!(
+                                "RGB colour ({}, {}) not allowed in PDF/X-1a",
+                                u.how, u.location
+                            ),
+                        )
+                        .with_clause("6.2.3"),
+                    );
                 }
             }
         }
@@ -794,106 +746,95 @@ impl PdfXValidator {
         Ok(())
     }
 
-    /// Validate font requirements.
-    fn validate_fonts(
-        &self,
-        document: &mut PdfDocument,
-        result: &mut XValidationResult,
-    ) -> Result<()> {
-        // Check page resources for fonts
-        let page_count = document.page_count()?;
-        for page_num in 0..page_count {
-            if let Ok(page_dict) = self.get_page_dict(document, page_num) {
-                if let Some(Object::Dictionary(resources)) = page_dict.get("Resources") {
-                    if let Some(Object::Dictionary(fonts)) = resources.get("Font") {
-                        // Sorted by resource name so the emitted error order is
-                        // stable; see the ColorSpace sweep above.
-                        let mut font_names: Vec<&String> = fonts.keys().collect();
-                        font_names.sort();
-                        for name in font_names {
-                            let Some(font_ref) = fonts.get(name) else {
-                                continue;
-                            };
-                            result.stats.fonts_checked += 1;
-
-                            let font_dict = match font_ref {
-                                Object::Dictionary(d) => d.clone(),
-                                Object::Reference(r) => match document.load_object(*r)? {
-                                    Object::Dictionary(d) => d,
-                                    _ => continue,
-                                },
-                                _ => continue,
-                            };
-
-                            // Check font type
-                            if let Some(Object::Name(subtype)) = font_dict.get("Subtype") {
-                                if subtype == "Type3" {
-                                    result.add_error(
-                                        XComplianceError::new(
-                                            XErrorCode::Type3FontNotAllowed,
-                                            format!("Type 3 font '{}' not allowed in PDF/X", name),
-                                        )
-                                        .with_page(page_num)
-                                        .with_clause("6.3.5"),
-                                    );
-                                }
-                            }
-
-                            // Check if font is embedded
-                            let is_embedded = font_dict.contains_key("FontFile")
-                                || font_dict.contains_key("FontFile2")
-                                || font_dict.contains_key("FontFile3");
-
-                            // Also check FontDescriptor
-                            let descriptor_embedded = if let Some(Object::Dictionary(fd)) =
-                                font_dict.get("FontDescriptor")
-                            {
-                                fd.contains_key("FontFile")
-                                    || fd.contains_key("FontFile2")
-                                    || fd.contains_key("FontFile3")
-                            } else if let Some(Object::Reference(r)) =
-                                font_dict.get("FontDescriptor")
-                            {
-                                if let Object::Dictionary(fd) = document.load_object(*r)? {
-                                    fd.contains_key("FontFile")
-                                        || fd.contains_key("FontFile2")
-                                        || fd.contains_key("FontFile3")
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            };
-
-                            if is_embedded || descriptor_embedded {
-                                result.stats.fonts_embedded += 1;
-                            } else {
-                                // Standard 14 fonts might not be embedded but should have widths
-                                let is_standard14 = self.is_standard14_font(&font_dict);
-                                if !is_standard14 {
-                                    result.add_error(
-                                        XComplianceError::new(
-                                            XErrorCode::FontNotEmbedded,
-                                            format!("Font '{}' must be embedded", name),
-                                        )
-                                        .with_page(page_num)
-                                        .with_clause("6.3.5"),
-                                    );
-                                }
-                            }
+    /// Every font any resource dictionary the pages use holds — the page's
+    /// own or inherited ones, and those of forms, Type 3 fonts, patterns and
+    /// annotation appearances — must be embedded, the Standard 14 included
+    /// (ISO 15930-7 §6.3.5); a Type 0 font's program is its descendant's.
+    /// What cannot be read is reported, not passed.
+    fn validate_fonts(&self, document: &PdfDocument, result: &mut XValidationResult) -> Result<()> {
+        let walk = crate::compliance::resources::walk_resources(document);
+        for place in &walk.unreadable {
+            result.add_error(XComplianceError::new(
+                XErrorCode::UnreadableContent,
+                format!("{place} could not be read; its fonts were not checked"),
+            ));
+        }
+        let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for scope in &walk.scopes {
+            let fonts = match scope.resources.get("Font") {
+                Some(Object::Reference(r)) => document.load_object(*r).ok(),
+                Some(other) => Some(other.clone()),
+                None => None,
+            };
+            let Some(Object::Dictionary(fonts)) = fonts else {
+                continue;
+            };
+            // Sorted by resource name so the emitted error order is stable.
+            let mut names: Vec<&String> = fonts.keys().collect();
+            names.sort();
+            for name in names {
+                let font = match &fonts[name] {
+                    Object::Reference(r) => {
+                        if !seen.insert(r.id) {
+                            continue;
                         }
-                    }
+                        match document.load_object(*r) {
+                            Ok(o) => o,
+                            Err(e) => {
+                                result.add_error(XComplianceError::new(
+                                    XErrorCode::UnreadableContent,
+                                    format!(
+                                        "font {name} ({} 0 R, {}) could not be read ({e})",
+                                        r.id, scope.location
+                                    ),
+                                ));
+                                continue;
+                            },
+                        }
+                    },
+                    other => other.clone(),
+                };
+                result.stats.fonts_checked += 1;
+                if font
+                    .as_dict()
+                    .and_then(|d| d.get("Subtype"))
+                    .and_then(Object::as_name)
+                    == Some("Type3")
+                {
+                    result.add_error(
+                        XComplianceError::new(
+                            XErrorCode::Type3FontNotAllowed,
+                            format!(
+                                "Type 3 font '{name}' ({}) not allowed in PDF/X",
+                                scope.location
+                            ),
+                        )
+                        .with_clause("6.3.5"),
+                    );
+                    continue;
+                }
+                match crate::compliance::validators::unembedded_font(&font, document, &mut seen)? {
+                    None => result.stats.fonts_embedded += 1,
+                    Some((base_font, subtype)) => result.add_error(
+                        XComplianceError::new(
+                            XErrorCode::FontNotEmbedded,
+                            format!(
+                                "Font '{name}' ({base_font}, {subtype}, {}) must be embedded",
+                                scope.location
+                            ),
+                        )
+                        .with_clause("6.3.5"),
+                    ),
                 }
             }
         }
-
         Ok(())
     }
 
     /// Validate annotation requirements.
     fn validate_annotations(
         &self,
-        document: &mut PdfDocument,
+        document: &PdfDocument,
         result: &mut XValidationResult,
     ) -> Result<()> {
         let page_count = document.page_count()?;
@@ -969,7 +910,7 @@ impl PdfXValidator {
     /// Validate action requirements.
     fn validate_actions(
         &self,
-        document: &mut PdfDocument,
+        document: &PdfDocument,
         result: &mut XValidationResult,
     ) -> Result<()> {
         let catalog = match self.get_catalog_dict(document)? {
@@ -998,9 +939,33 @@ impl PdfXValidator {
             }
         }
 
-        // Check OpenAction
-        if let Some(action) = catalog.get("OpenAction") {
-            self.check_action(action, document, result)?;
+        // Every action wherever it is attached, with its /Next chain (§12.6).
+        let page_refs = document.all_page_refs().unwrap_or_default();
+        let load = |r| document.load_object(r).ok();
+        for owner in crate::actions::action_owners(&catalog, &page_refs, &load) {
+            for (trigger, action) in crate::actions::triggers(&owner.dict, &load) {
+                for action_type in crate::actions::action_types(&action, &load) {
+                    let at = format!("under {trigger} of {}", owner.kind.describe());
+                    match action_type.as_str() {
+                        "JavaScript" => result.add_error(
+                            XComplianceError::new(
+                                XErrorCode::JavaScriptNotAllowed,
+                                format!("JavaScript action {at} is not allowed in PDF/X"),
+                            )
+                            .with_clause("6.6.1"),
+                        ),
+                        "Launch" | "Sound" | "Movie" | "ImportData" | "ResetForm"
+                        | "SubmitForm" => result.add_error(
+                            XComplianceError::new(
+                                XErrorCode::ActionNotAllowed,
+                                format!("Action type '{action_type}' {at} is not allowed in PDF/X"),
+                            )
+                            .with_clause("6.6.1"),
+                        ),
+                        _ => {},
+                    }
+                }
+            }
         }
 
         // Check AA (Additional Actions)
@@ -1016,7 +981,7 @@ impl PdfXValidator {
 
     // Helper methods
 
-    fn get_catalog_dict(&self, document: &mut PdfDocument) -> Result<Option<Dictionary>> {
+    fn get_catalog_dict(&self, document: &PdfDocument) -> Result<Option<Dictionary>> {
         let catalog = document.catalog()?;
         match catalog {
             Object::Dictionary(d) => Ok(Some(d)),
@@ -1025,7 +990,7 @@ impl PdfXValidator {
     }
 
     /// Get the Info dictionary from the trailer.
-    fn get_info_dict(&self, document: &mut PdfDocument) -> Result<Option<Dictionary>> {
+    fn get_info_dict(&self, document: &PdfDocument) -> Result<Option<Dictionary>> {
         let trailer = document.trailer();
         let trailer_dict = match trailer {
             Object::Dictionary(d) => d,
@@ -1047,105 +1012,23 @@ impl PdfXValidator {
         }
     }
 
-    /// Get a page dictionary by index by walking the page tree.
-    fn get_page_dict(&self, document: &mut PdfDocument, page_num: usize) -> Result<Dictionary> {
-        // Get catalog and pages tree
-        let catalog = match self.get_catalog_dict(document)? {
-            Some(d) => d,
-            None => {
-                return Err(Error::InvalidPdf("Invalid catalog".to_string()));
-            },
-        };
-
-        // Get /Pages reference
-        let pages_ref = match catalog.get("Pages") {
-            Some(Object::Reference(r)) => *r,
-            _ => {
-                return Err(Error::InvalidPdf("Pages entry missing or invalid".to_string()));
-            },
-        };
-
-        // Walk the page tree to find the specific page
-        self.get_page_from_tree(document, pages_ref, page_num, &mut 0)
-    }
-
-    /// Recursively find a page in the page tree.
-    #[allow(clippy::only_used_in_recursion)]
-    fn get_page_from_tree(
-        &self,
-        document: &mut PdfDocument,
-        node_ref: ObjectRef,
-        target_index: usize,
-        current_index: &mut usize,
-    ) -> Result<Dictionary> {
-        let node = document.load_object(node_ref)?;
-        let node_dict = match node {
-            Object::Dictionary(d) => d,
-            _ => return Err(Error::InvalidPdf("Invalid page tree node".to_string())),
-        };
-
-        // Check node type
-        let node_type = node_dict
-            .get("Type")
-            .and_then(|o| {
-                if let Object::Name(n) = o {
-                    Some(n.as_str())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or("");
-
-        if node_type == "Page" {
-            // This is a page node
-            if *current_index == target_index {
-                return Ok(node_dict);
-            }
-            *current_index += 1;
-            return Err(Error::InvalidPdf("Page not found".to_string()));
+    /// The dictionary of page `page_num`, found by the document's own
+    /// page-tree walk. That walk refuses a non-positive `/Count` as a subtree
+    /// size and a node that is its own descendant (ISO 32000-1:2008
+    /// §7.7.3.2), and applies the inherited attributes of §7.7.3.4; the
+    /// validator's previous hand-rolled descent did none of the three.
+    fn get_page_dict(&self, document: &PdfDocument, page_num: usize) -> Result<Dictionary> {
+        match document.get_page(page_num)? {
+            Object::Dictionary(d) => Ok(d),
+            other => Err(Error::InvalidPdf(format!(
+                "page {page_num} is a {}, not a dictionary",
+                other.type_name()
+            ))),
         }
-
-        // This is a Pages node - iterate through Kids
-        let kids = match node_dict.get("Kids") {
-            Some(Object::Array(arr)) => arr.clone(),
-            Some(Object::Reference(r)) => match document.load_object(*r)? {
-                Object::Array(arr) => arr,
-                _ => return Err(Error::InvalidPdf("Invalid Kids array".to_string())),
-            },
-            _ => return Err(Error::InvalidPdf("Missing Kids array".to_string())),
-        };
-
-        for kid in kids {
-            let kid_ref = match kid {
-                Object::Reference(r) => r,
-                _ => continue,
-            };
-
-            // Try to get the page count for this subtree (optimization)
-            let kid_obj = document.load_object(kid_ref)?;
-            if let Object::Dictionary(kid_dict) = &kid_obj {
-                if let Some(Object::Integer(count)) = kid_dict.get("Count") {
-                    let count = *count as usize;
-                    if *current_index + count <= target_index {
-                        // The target page is not in this subtree
-                        *current_index += count;
-                        continue;
-                    }
-                }
-            }
-
-            // Recursively search this subtree
-            match self.get_page_from_tree(document, kid_ref, target_index, current_index) {
-                Ok(page) => return Ok(page),
-                Err(_) => continue,
-            }
-        }
-
-        Err(Error::InvalidPdf(format!("Page {} not found", target_index)))
     }
 
     #[allow(clippy::only_used_in_recursion)]
-    fn get_colorspace_name(&self, cs: &Object, document: &mut PdfDocument) -> Result<String> {
+    fn get_colorspace_name(&self, cs: &Object, document: &PdfDocument) -> Result<String> {
         match cs {
             Object::Name(n) => Ok(n.clone()),
             Object::Array(arr) => {
@@ -1161,71 +1044,6 @@ impl PdfXValidator {
             },
             _ => Ok("Unknown".to_string()),
         }
-    }
-
-    fn is_standard14_font(&self, font_dict: &Dictionary) -> bool {
-        if let Some(Object::Name(base_font)) = font_dict.get("BaseFont") {
-            let standard14 = [
-                "Courier",
-                "Courier-Bold",
-                "Courier-Oblique",
-                "Courier-BoldOblique",
-                "Helvetica",
-                "Helvetica-Bold",
-                "Helvetica-Oblique",
-                "Helvetica-BoldOblique",
-                "Times-Roman",
-                "Times-Bold",
-                "Times-Italic",
-                "Times-BoldItalic",
-                "Symbol",
-                "ZapfDingbats",
-            ];
-            return standard14.contains(&base_font.as_str());
-        }
-        false
-    }
-
-    fn check_action(
-        &self,
-        action: &Object,
-        document: &mut PdfDocument,
-        result: &mut XValidationResult,
-    ) -> Result<()> {
-        let action_dict = match action {
-            Object::Dictionary(d) => d.clone(),
-            Object::Reference(r) => match document.load_object(*r)? {
-                Object::Dictionary(d) => d,
-                _ => return Ok(()),
-            },
-            _ => return Ok(()),
-        };
-
-        if let Some(Object::Name(action_type)) = action_dict.get("S") {
-            match action_type.as_str() {
-                "JavaScript" => {
-                    result.add_error(
-                        XComplianceError::new(
-                            XErrorCode::JavaScriptNotAllowed,
-                            "JavaScript actions are not allowed in PDF/X",
-                        )
-                        .with_clause("6.6.1"),
-                    );
-                },
-                "Launch" | "Sound" | "Movie" | "ImportData" | "ResetForm" | "SubmitForm" => {
-                    result.add_error(
-                        XComplianceError::new(
-                            XErrorCode::ActionNotAllowed,
-                            format!("Action type '{}' is not allowed in PDF/X", action_type),
-                        )
-                        .with_clause("6.6.1"),
-                    );
-                },
-                _ => {},
-            }
-        }
-
-        Ok(())
     }
 
     /// Parse a PDF rectangle array [llx, lly, urx, ury] into [f64; 4].
@@ -1244,12 +1062,17 @@ impl PdfXValidator {
                 _ => None,
             }
         };
-        Some([
+        // `box_contains` compares corner by corner, so the corners must be in
+        // the order it assumes. §7.9.5 lets a file give either diagonal, and a
+        // reversed /TrimBox then fails containment against a /BleedBox that
+        // does contain it — a compliance error raised against a conforming
+        // file, which sends someone to repair what is already correct.
+        Some(crate::geometry::normalized_corners(
             to_f64(&arr[0])?,
             to_f64(&arr[1])?,
             to_f64(&arr[2])?,
             to_f64(&arr[3])?,
-        ])
+        ))
     }
 
     /// Check if outer box fully contains inner box (with 0.01pt tolerance).
@@ -1271,7 +1094,7 @@ impl PdfXValidator {
         cs_obj: &Object,
         cs_name: &str,
         page_num: usize,
-        document: &mut PdfDocument,
+        document: &PdfDocument,
         result: &mut XValidationResult,
     ) -> Result<()> {
         // ICCBased is [/ICCBased, stream_ref]
@@ -1336,13 +1159,47 @@ impl PdfXValidator {
     }
 
     fn finalize_result(&self, mut result: XValidationResult) -> XValidationResult {
-        result.is_compliant = !result.has_errors();
+        result.status =
+            crate::compliance::ComplianceStatus::of(result.has_errors(), &result.unchecked_rules);
+        result.is_compliant = result.status == crate::compliance::ComplianceStatus::Compliant;
 
         if !self.include_warnings {
             result.warnings.clear();
         }
 
         result
+    }
+}
+
+/// The PDF/X rules [`PdfXValidator`] does not check at any level: none,
+/// now that every declared rule has a check. A level may still leave one
+/// unchecked; see [`PdfXValidator::unchecked_rules`].
+pub const PDFX_UNCHECKED_RULES: &[&str] = &[];
+
+/// How [`PdfXValidator::unchecked_rules`] names the clauses of ISO 15930 no
+/// declared rule covers.
+pub const PDFX_UNAUDITED_CLAUSES: &str = "ISO 15930 clauses beyond the declared rules";
+
+impl PdfXValidator {
+    /// The rules of `level` this validator does not check. The embedded-file
+    /// ban is checked for PDF/X-1a and PDF/X-3, whose parts state it; whether
+    /// PDF/X-4, -5 and -6 admit embedded files is not established here, so
+    /// for them the rule is reported unchecked rather than passed. A rule a
+    /// document's content kept from being evaluated (a subset font whose
+    /// glyphs could not be resolved) is added during validation.
+    pub fn unchecked_rules(level: PdfXLevel) -> Vec<String> {
+        let mut rules: Vec<String> = PDFX_UNCHECKED_RULES.iter().map(|r| r.to_string()).collect();
+        // The declared rules are checked; the parts of ISO 15930 have not
+        // been audited clause by clause against them, so the verdict stays
+        // open rather than claim conformance to clauses no check covers.
+        rules.push(PDFX_UNAUDITED_CLAUSES.to_string());
+        if !matches!(
+            level,
+            PdfXLevel::X1a2001 | PdfXLevel::X1a2003 | PdfXLevel::X32002 | PdfXLevel::X32003
+        ) {
+            rules.push("EmbeddedFileNotAllowed".to_string());
+        }
+        rules
     }
 }
 
@@ -1353,10 +1210,10 @@ impl PdfXValidator {
 /// ```ignore
 /// use pdf_oxide::compliance::{validate_pdf_x, PdfXLevel};
 ///
-/// let result = validate_pdf_x(&mut document, PdfXLevel::X1a2003)?;
+/// let result = validate_pdf_x(&document, PdfXLevel::X1a2003)?;
 /// println!("Compliant: {}", result.is_compliant);
 /// ```
-pub fn validate_pdf_x(document: &mut PdfDocument, level: PdfXLevel) -> Result<XValidationResult> {
+pub fn validate_pdf_x(document: &PdfDocument, level: PdfXLevel) -> Result<XValidationResult> {
     PdfXValidator::new(level).validate(document)
 }
 
@@ -1441,14 +1298,14 @@ mod tests {
 
     #[test]
     fn iccbased_stream_profile_not_flagged_xcolor005() {
-        // Regression for #797: a conforming ICCBased colour space embeds its ICC
+        // Regression for an earlier report: a conforming ICCBased colour space embeds its ICC
         // profile as a STREAM (ISO 32000-1 §8.6.5.5, `[ /ICCBased stream ]`),
         // which resolves to `Object::Stream`, not `Object::Dictionary`. The
         // validator must accept it and read /N from the stream dict rather than
         // emit a false "not a valid stream" XCOLOR-005 (which broke every
         // conforming ICCBased profile, e.g. the Ghent Workgroup PDF/X-4 suite).
         use crate::object::ObjectRef;
-        let mut doc =
+        let doc =
             crate::document::PdfDocument::from_bytes(build_pdf_with_iccbased_colorspace(true))
                 .expect("parse test pdf");
         let validator = PdfXValidator::new(PdfXLevel::X4);
@@ -1458,7 +1315,7 @@ mod tests {
             Object::Reference(ObjectRef { id: 5, gen: 0 }),
         ]);
         validator
-            .validate_icc_profile(&cs_obj, "CS0", 1, &mut doc, &mut result)
+            .validate_icc_profile(&cs_obj, "CS0", 1, &doc, &mut result)
             .expect("validate_icc_profile");
         assert!(
             !result
@@ -1475,7 +1332,7 @@ mod tests {
         // The /N check must still fire through the stream path: an ICC profile
         // stream without the required /N entry is genuinely non-conformant.
         use crate::object::ObjectRef;
-        let mut doc =
+        let doc =
             crate::document::PdfDocument::from_bytes(build_pdf_with_iccbased_colorspace(false))
                 .expect("parse test pdf");
         let validator = PdfXValidator::new(PdfXLevel::X4);
@@ -1485,7 +1342,7 @@ mod tests {
             Object::Reference(ObjectRef { id: 5, gen: 0 }),
         ]);
         validator
-            .validate_icc_profile(&cs_obj, "CS0", 1, &mut doc, &mut result)
+            .validate_icc_profile(&cs_obj, "CS0", 1, &doc, &mut result)
             .expect("validate_icc_profile");
         assert!(
             result
@@ -1495,18 +1352,6 @@ mod tests {
             "ICC stream missing /N must be flagged: {:?}",
             result.errors
         );
-    }
-
-    #[test]
-    fn test_standard14_fonts() {
-        let validator = PdfXValidator::new(PdfXLevel::X1a2003);
-
-        let mut font_dict = HashMap::new();
-        font_dict.insert("BaseFont".to_string(), Object::Name("Helvetica".to_string()));
-        assert!(validator.is_standard14_font(&font_dict));
-
-        font_dict.insert("BaseFont".to_string(), Object::Name("CustomFont".to_string()));
-        assert!(!validator.is_standard14_font(&font_dict));
     }
 
     #[test]
@@ -1685,61 +1530,6 @@ mod tests {
     }
 
     // ==========================================
-    // is_standard14_font tests
-    // ==========================================
-
-    #[test]
-    fn test_standard14_all_fonts() {
-        let validator = PdfXValidator::new(PdfXLevel::X1a2003);
-        let standard14 = [
-            "Courier",
-            "Courier-Bold",
-            "Courier-Oblique",
-            "Courier-BoldOblique",
-            "Helvetica",
-            "Helvetica-Bold",
-            "Helvetica-Oblique",
-            "Helvetica-BoldOblique",
-            "Times-Roman",
-            "Times-Bold",
-            "Times-Italic",
-            "Times-BoldItalic",
-            "Symbol",
-            "ZapfDingbats",
-        ];
-        for name in &standard14 {
-            let mut font_dict = HashMap::new();
-            font_dict.insert("BaseFont".to_string(), Object::Name(name.to_string()));
-            assert!(validator.is_standard14_font(&font_dict), "{} should be standard14", name);
-        }
-    }
-
-    #[test]
-    fn test_standard14_non_standard_fonts() {
-        let validator = PdfXValidator::new(PdfXLevel::X1a2003);
-        for name in &["Arial", "TimesNewRoman", "Verdana", "Georgia", "Calibri"] {
-            let mut font_dict = HashMap::new();
-            font_dict.insert("BaseFont".to_string(), Object::Name(name.to_string()));
-            assert!(!validator.is_standard14_font(&font_dict), "{} should NOT be standard14", name);
-        }
-    }
-
-    #[test]
-    fn test_standard14_no_basefont() {
-        let validator = PdfXValidator::new(PdfXLevel::X1a2003);
-        let font_dict = HashMap::new();
-        assert!(!validator.is_standard14_font(&font_dict));
-    }
-
-    #[test]
-    fn test_standard14_wrong_basefont_type() {
-        let validator = PdfXValidator::new(PdfXLevel::X1a2003);
-        let mut font_dict = HashMap::new();
-        font_dict.insert("BaseFont".to_string(), Object::String(b"Helvetica".to_vec()));
-        assert!(!validator.is_standard14_font(&font_dict));
-    }
-
-    // ==========================================
     // get_colorspace_name tests
     // ==========================================
 
@@ -1769,7 +1559,7 @@ mod tests {
     fn test_colorspace_name_from_array() {
         let cs = Object::Array(vec![
             Object::Name("ICCBased".to_string()),
-            Object::Reference(ObjectRef::new(10, 0)),
+            Object::Reference(crate::object::ObjectRef::new(10, 0)),
         ]);
         assert_eq!(colorspace_name_for_test(&cs), "ICCBased");
     }
@@ -1835,7 +1625,7 @@ mod tests {
         // check_action requires a document for Reference resolution, but for Dictionary
         // it works directly. We can't easily test without a document, but we can verify
         // the action dict matching logic by examining the result directly.
-        // Since we can't call check_action without &mut PdfDocument, let's test
+        // Since we can't call check_action without &PdfDocument, let's test
         // the Dictionary construction path logic indirectly.
 
         // Test via finalize approach: manually simulate what check_action does

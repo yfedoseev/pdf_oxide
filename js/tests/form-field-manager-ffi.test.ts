@@ -29,12 +29,6 @@ describe('FormFieldManager FFI-based Methods', () => {
       expect(bytes instanceof Uint8Array).toBe(true);
     });
 
-    test('should import form data from file', async () => {
-      const result = await manager.importFormData('test.fdf');
-      expect(typeof result).toBe('number');
-      expect(result).toBeGreaterThanOrEqual(0);
-    });
-
     test('should support different export formats', async () => {
       // FDF format (0)
       const fdf = await manager.exportFormDataBytes(0);
@@ -271,17 +265,6 @@ describe('FormFieldManager FFI-based Methods', () => {
       });
     });
 
-    test('should emit formDataImported event', (done) => {
-      manager.on('formDataImported', (filename) => {
-        expect(filename).toBe('test.fdf');
-        done();
-      });
-
-      manager.importFormData('test.fdf').catch(() => {
-        // Expected in test environment
-      });
-    });
-
     test('should emit allFieldsReset event', (done) => {
       manager.on('allFieldsReset', () => {
         done();
@@ -389,9 +372,6 @@ describe('FormFieldManager FFI-based Methods', () => {
     test('should have async methods for FFI operations', async () => {
       const exportResult = manager.exportFormData('test.fdf', 0);
       expect(exportResult instanceof Promise).toBe(true);
-
-      const importResult = manager.importFormData('test.fdf');
-      expect(importResult instanceof Promise).toBe(true);
     });
   });
 });

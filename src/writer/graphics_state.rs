@@ -74,13 +74,16 @@ pub enum SoftMask {
     None,
     /// Soft mask from transparency group
     Group {
-        /// Transparency group XObject reference
+        /// Transparency group XObject reference, written `"N G R"` (or `"N"`
+        /// for generation 0). A value that is not a reference leaves the
+        /// soft mask out of the built dictionary, with a warning.
         group_ref: String,
         /// Subtype (Alpha or Luminosity)
         subtype: SoftMaskSubtype,
         /// Backdrop color (optional)
         backdrop: Option<Vec<f32>>,
-        /// Transfer function (optional)
+        /// Transfer function (optional): the name `Identity`, or a function
+        /// object reference written `"N G R"`.
         transfer: Option<String>,
     },
 }
@@ -238,11 +241,22 @@ impl ExtGStateBuilder {
                     dict.insert(key("SMask"), Object::Name("None".to_string()));
                 },
                 SoftMask::Group {
-                    group_ref: _,
+                    group_ref,
                     subtype,
                     backdrop,
-                    transfer: _,
-                } => {
+                    transfer,
+                } => 'group: {
+                    // Table 144: /G, the transparency group the mask is made
+                    // from, is required. Without it the dictionary is not a
+                    // soft mask at all, and a reader that follows it finds no
+                    // group; leave /SMask out rather than write one.
+                    let Some(group) = parse_object_ref(group_ref) else {
+                        log::warn!(
+                            "soft mask not written: its group {group_ref:?} is not an object \
+                             reference (\"N G R\"), and ISO 32000-1 Table 144 requires /G"
+                        );
+                        break 'group;
+                    };
                     let mut smask_dict: HashMap<String, Object> = HashMap::new();
                     smask_dict.insert(key("Type"), Object::Name("Mask".to_string()));
                     smask_dict.insert(
@@ -252,13 +266,28 @@ impl ExtGStateBuilder {
                             SoftMaskSubtype::Luminosity => "Luminosity".to_string(),
                         }),
                     );
-                    // G (group reference) would need to be an indirect reference
-                    // For now, we'll use a placeholder - the caller should set this up
+                    smask_dict.insert(key("G"), Object::Reference(group));
                     if let Some(ref bc) = backdrop {
                         smask_dict.insert(
                             key("BC"),
                             Object::Array(bc.iter().map(|&v| Object::Real(v as f64)).collect()),
                         );
+                    }
+                    // Table 144: /TR is a function or the name /Identity.
+                    if let Some(tr) = transfer {
+                        match parse_object_ref(tr) {
+                            Some(function) => {
+                                smask_dict.insert(key("TR"), Object::Reference(function));
+                            },
+                            None if tr.trim_start_matches('/') == "Identity" => {
+                                smask_dict.insert(key("TR"), Object::Name("Identity".to_string()));
+                            },
+                            None => log::warn!(
+                                "soft mask transfer {tr:?} not written: it is neither /Identity \
+                                 nor a function reference (\"N G R\"); the mask has the identity \
+                                 transfer"
+                            ),
+                        }
                     }
                     dict.insert(key("SMask"), Object::Dictionary(smask_dict));
                 },
@@ -267,6 +296,23 @@ impl ExtGStateBuilder {
 
         Object::Dictionary(dict)
     }
+}
+
+/// An object reference written `"N G R"`, or `"N"` for generation 0. Object
+/// number 0 is the head of the free list, never an object (§7.5.4), so it is
+/// not a reference.
+fn parse_object_ref(text: &str) -> Option<crate::object::ObjectRef> {
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    let (id, gen) = match parts[..] {
+        [id] => (id, "0"),
+        [id, gen, "R"] => (id, gen),
+        _ => return None,
+    };
+    let id: u32 = id.parse().ok()?;
+    if id == 0 {
+        return None;
+    }
+    Some(crate::object::ObjectRef::new(id, gen.parse().ok()?))
 }
 
 /// Predefined transparency effects.
@@ -464,7 +510,7 @@ mod tests {
     fn test_soft_mask_group_alpha() {
         let gs = ExtGStateBuilder::new()
             .soft_mask(SoftMask::Group {
-                group_ref: "G1".to_string(),
+                group_ref: "11 0 R".to_string(),
                 subtype: SoftMaskSubtype::Alpha,
                 backdrop: None,
                 transfer: None,
@@ -474,6 +520,10 @@ mod tests {
             if let Some(Object::Dictionary(smask_dict)) = dict.get("SMask") {
                 assert_eq!(smask_dict.get("S"), Some(&Object::Name("Alpha".to_string())));
                 assert_eq!(smask_dict.get("Type"), Some(&Object::Name("Mask".to_string())));
+                assert_eq!(
+                    smask_dict.get("G"),
+                    Some(&Object::Reference(crate::object::ObjectRef::new(11, 0)))
+                );
                 assert!(!smask_dict.contains_key("BC"));
             } else {
                 panic!("Expected Dictionary for SMask");
@@ -485,7 +535,7 @@ mod tests {
     fn test_soft_mask_group_luminosity_with_backdrop() {
         let gs = ExtGStateBuilder::new()
             .soft_mask(SoftMask::Group {
-                group_ref: "G2".to_string(),
+                group_ref: "12 0 R".to_string(),
                 subtype: SoftMaskSubtype::Luminosity,
                 backdrop: Some(vec![1.0, 0.5, 0.0]),
                 transfer: None,
@@ -501,6 +551,120 @@ mod tests {
             } else {
                 panic!("Expected Dictionary for SMask");
             }
+        }
+    }
+
+    /// Table 144: a soft mask dictionary carries its group as /G and its
+    /// transfer as /TR, and reads back as a form soft mask.
+    #[test]
+    fn test_soft_mask_group_writes_its_group_and_transfer() {
+        let gs = ExtGStateBuilder::new()
+            .soft_mask(SoftMask::Group {
+                group_ref: "12 0 R".to_string(),
+                subtype: SoftMaskSubtype::Luminosity,
+                backdrop: None,
+                transfer: Some("Identity".to_string()),
+            })
+            .build();
+        let Object::Dictionary(dict) = &gs else {
+            panic!("Expected dictionary");
+        };
+        let Some(Object::Dictionary(smask)) = dict.get("SMask") else {
+            panic!("Expected Dictionary for SMask");
+        };
+        assert_eq!(smask.get("G"), Some(&Object::Reference(crate::object::ObjectRef::new(12, 0))));
+        assert_eq!(smask.get("TR"), Some(&Object::Name("Identity".to_string())));
+
+        // A function reference as the transfer, and a bare object number.
+        let gs = ExtGStateBuilder::new()
+            .soft_mask(SoftMask::Group {
+                group_ref: "7".to_string(),
+                subtype: SoftMaskSubtype::Alpha,
+                backdrop: None,
+                transfer: Some("9 0 R".to_string()),
+            })
+            .build();
+        let Object::Dictionary(dict) = gs else {
+            panic!("Expected dictionary");
+        };
+        let Some(Object::Dictionary(smask)) = dict.get("SMask") else {
+            panic!("Expected Dictionary for SMask");
+        };
+        assert_eq!(smask.get("G"), Some(&Object::Reference(crate::object::ObjectRef::new(7, 0))));
+        assert_eq!(smask.get("TR"), Some(&Object::Reference(crate::object::ObjectRef::new(9, 0))));
+    }
+
+    /// A group that is not an object reference leaves /SMask out instead of
+    /// writing a soft mask with no /G.
+    #[test]
+    fn test_soft_mask_with_an_unusable_group_is_not_written() {
+        let gs = ExtGStateBuilder::new()
+            .fill_alpha(0.5)
+            .soft_mask(SoftMask::Group {
+                group_ref: "nonsense".to_string(),
+                subtype: SoftMaskSubtype::Luminosity,
+                backdrop: None,
+                transfer: None,
+            })
+            .build();
+        let Object::Dictionary(dict) = gs else {
+            panic!("Expected dictionary");
+        };
+        assert!(!dict.contains_key("SMask"), "{dict:?}");
+        assert!(dict.contains_key("ca"), "the rest of the state is still written");
+    }
+
+    /// Object number 0 is no object (§7.5.4): a group written `0 0 R` is
+    /// not a reference, and the soft mask is left out.
+    #[test]
+    fn test_soft_mask_naming_object_zero_is_not_written() {
+        for group_ref in ["0 0 R", "0"] {
+            let gs = ExtGStateBuilder::new()
+                .soft_mask(SoftMask::Group {
+                    group_ref: group_ref.to_string(),
+                    subtype: SoftMaskSubtype::Alpha,
+                    backdrop: None,
+                    transfer: None,
+                })
+                .build();
+            let Object::Dictionary(dict) = gs else {
+                panic!("Expected dictionary");
+            };
+            assert!(!dict.contains_key("SMask"), "{group_ref}: {dict:?}");
+        }
+    }
+
+    /// The written soft mask is one the renderer's ExtGState parser reads
+    /// as a form soft mask naming the group.
+    #[cfg(feature = "rendering")]
+    #[test]
+    fn test_written_soft_mask_reads_back_as_a_form_soft_mask() {
+        let gs = ExtGStateBuilder::new()
+            .soft_mask(SoftMask::Group {
+                group_ref: "12 0 R".to_string(),
+                subtype: SoftMaskSubtype::Luminosity,
+                backdrop: None,
+                transfer: Some("Identity".to_string()),
+            })
+            .build();
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let catalog = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let pages = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 3\n0000000000 65535 f \n");
+        pdf.extend_from_slice(format!("{catalog:010} 00000 n \n{pages:010} 00000 n \n").as_bytes());
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        let doc = crate::document::PdfDocument::from_bytes(pdf).unwrap();
+        let parsed = crate::rendering::ext_gstate::parse_ext_g_state_inner(&gs, &doc).unwrap();
+        match parsed.smask {
+            Some(crate::rendering::ext_gstate::SoftMaskValue::Form(form)) => {
+                assert_eq!(form.form_ref, crate::object::ObjectRef::new(12, 0));
+            },
+            other => panic!("expected a form soft mask, got {other:?}"),
         }
     }
 

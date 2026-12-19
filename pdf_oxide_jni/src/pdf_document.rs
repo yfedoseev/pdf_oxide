@@ -45,10 +45,14 @@ use crate::error::throw_pdf;
 /// yet freed. The Java side's `volatile long handle` + idempotent
 /// `close()` enforces this; null handles are caught here as a defense.
 #[inline]
-unsafe fn doc_ref<'h>(handle: jlong) -> &'h PdfDocument {
-    debug_assert!(handle != 0, "JNI: PdfDocument handle was 0");
+unsafe fn doc_ref<'h>(handle: jlong) -> Result<&'h PdfDocument, JniError> {
+    // Checked in every build: a `debug_assert!` compiled out of the shipped
+    // release library, which then dereferenced a zero handle.
+    if handle == 0 {
+        return Err(JniError::NullPtr("PdfDocument handle"));
+    }
     // SAFETY: caller guarantees `handle` points to a leaked Box<PdfDocument>.
-    unsafe { &*(handle as *const PdfDocument) }
+    Ok(unsafe { &*(handle as *const PdfDocument) })
 }
 
 // ──────────────────────────── open(path) ───────────────────────────────────
@@ -169,7 +173,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeAuthenticate<'local>
 ) -> jni::sys::jboolean {
     env.with_env(|env| -> Result<jni::sys::jboolean, JniError> {
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         let pw: Vec<u8> = env.convert_byte_array(&password)?;
         match doc.authenticate(&pw) {
             Ok(true) => Ok(jni::sys::JNI_TRUE),
@@ -198,7 +202,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativePageCount<'local>(
 ) -> jint {
     env.with_env(|env| -> Result<jint, JniError> {
         // SAFETY: Java side asserted handle != 0 before calling.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         match doc.page_count() {
             Ok(n) => Ok(n as jint),
             Err(e) => {
@@ -224,7 +228,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeExtractTextAuto<'loc
 ) -> jni::objects::JString<'local> {
     env.with_env(|env| -> Result<jni::objects::JString<'local>, JniError> {
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         if page_index < 0 {
             let class = jni::strings::JNIString::from("java/lang/IndexOutOfBoundsException");
             let msg = jni::strings::JNIString::from(format!("page index {} < 0", page_index));
@@ -232,7 +236,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeExtractTextAuto<'loc
             return Err(JniError::JavaException);
         }
         match doc.extract_text_auto(page_index as usize) {
-            Ok(s) => Ok(env.new_string(s)?),
+            Ok(s) => Ok(crate::java_string(env, s)?),
             Err(e) => {
                 throw_pdf(env, &e)?;
                 Ok(jni::objects::JString::default())
@@ -253,9 +257,9 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeProducer<'local>(
 ) -> jni::objects::JString<'local> {
     env.with_env(|env| -> Result<jni::objects::JString<'local>, JniError> {
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         match doc.document_producer() {
-            Some(s) => Ok(env.new_string(s)?),
+            Some(s) => Ok(crate::java_string(env, s)?),
             None => Ok(jni::objects::JString::default()),
         }
     })
@@ -271,11 +275,165 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeCreator<'local>(
 ) -> jni::objects::JString<'local> {
     env.with_env(|env| -> Result<jni::objects::JString<'local>, JniError> {
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         match doc.document_creator() {
-            Some(s) => Ok(env.new_string(s)?),
+            Some(s) => Ok(crate::java_string(env, s)?),
             None => Ok(jni::objects::JString::default()),
         }
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+// ─────────────── document info / viewer settings / open action ─────────────
+
+/// A JSON string for `json`, or a thrown `PdfException` for `err`.
+fn json_or_throw<'local>(
+    env: &mut jni::Env<'local>,
+    json: Result<String, pdf_oxide::Error>,
+) -> Result<JString<'local>, JniError> {
+    match json {
+        Ok(json) => Ok(crate::java_string(env, json)?),
+        Err(e) => {
+            throw_pdf(env, &e)?;
+            Ok(JString::default())
+        },
+    }
+}
+
+fn encoding_error(e: serde_json::Error) -> pdf_oxide::Error {
+    pdf_oxide::Error::InvalidOperation(format!("JSON encoding failed: {e}"))
+}
+
+/// `nativeDocumentInfo` — the document information dictionary (§14.3.3) as
+/// a JSON object: `title`, `author`, `subject`, `keywords`, `creator`,
+/// `producer`, `creation_date`, `mod_date`, each a string or `null`.
+#[no_mangle]
+pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeDocumentInfo<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JString<'local> {
+    env.with_env(|env| -> Result<JString<'local>, JniError> {
+        // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
+        let doc = unsafe { doc_ref(handle) }?;
+        let json = doc
+            .document_info()
+            .and_then(|info| serde_json::to_string(&info).map_err(encoding_error));
+        json_or_throw(env, json)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `nativeViewerSettings` — the catalog's viewer settings as JSON, the
+/// shape of the C ABI's `pdf_document_get_viewer_settings`.
+#[no_mangle]
+pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeViewerSettings<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JString<'local> {
+    env.with_env(|env| -> Result<JString<'local>, JniError> {
+        // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
+        let doc = unsafe { doc_ref(handle) }?;
+        let json = doc
+            .viewer_settings()
+            .and_then(|s| serde_json::to_string(&s).map_err(encoding_error));
+        json_or_throw(env, json)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `nativeOpenAction` — the catalog's `/OpenAction` as JSON (the shape
+/// `pdf_oxide::action_json` documents), or Java `null` when it has none.
+#[no_mangle]
+pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeOpenAction<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JString<'local> {
+    env.with_env(|env| -> Result<JString<'local>, JniError> {
+        // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
+        let doc = unsafe { doc_ref(handle) }?;
+        match doc.open_action() {
+            Ok(None) => Ok(JString::default()),
+            Ok(Some(open)) => {
+                let json = pdf_oxide::action_json::open_action_value(&open).to_string();
+                Ok(crate::java_string(env, json)?)
+            },
+            Err(e) => {
+                throw_pdf(env, &e)?;
+                Ok(JString::default())
+            },
+        }
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `nativeReadJson` — one read of `pdf_oxide::read_json` by `name`, as
+/// JSON: `page` is a page index, or -1 for a document read; `arg` the tree
+/// key or element `/ID`, or Java `null`.
+#[no_mangle]
+pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeReadJson<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    name: JString<'local>,
+    page: jint,
+    arg: JString<'local>,
+) -> JString<'local> {
+    env.with_env(|env| -> Result<JString<'local>, JniError> {
+        // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
+        let doc = unsafe { doc_ref(handle) }?;
+        let name: String = name.try_to_string(env)?;
+        let arg: Option<String> = if arg.is_null() {
+            None
+        } else {
+            Some(arg.try_to_string(env)?)
+        };
+        let json = if page < -1 {
+            Err(pdf_oxide::Error::InvalidOperation(format!("page index {page} is negative")))
+        } else {
+            pdf_oxide::read_json::read_json(doc, &name, usize::try_from(page).ok(), arg.as_deref())
+                .map(|v| v.to_string())
+        };
+        json_or_throw(env, json)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `nativeConvertWithOptions` — Markdown (`kind` 0), HTML (1) or plain text
+/// (2) of page `page`, or of every page when `all` is set, with the
+/// conversion options `options` names as JSON
+/// (`ConversionOptions::from_json`). A negative page is an error.
+#[no_mangle]
+pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeConvertWithOptions<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    kind: jint,
+    page: jint,
+    options: JString<'local>,
+    all: jni::sys::jboolean,
+) -> JString<'local> {
+    env.with_env(|env| -> Result<JString<'local>, JniError> {
+        // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
+        let doc = unsafe { doc_ref(handle) }?;
+        let options: String = options.try_to_string(env)?;
+        let text =
+            pdf_oxide::converters::ConversionOptions::from_json(&options).and_then(|o| {
+                match (kind, all, usize::try_from(page).ok()) {
+                    (0, true, _) => doc.to_markdown_all(&o),
+                    (1, true, _) => doc.to_html_all(&o),
+                    (2, true, _) => doc.to_plain_text_all(&o),
+                    (0, false, Some(p)) => doc.to_markdown(p, &o),
+                    (1, false, Some(p)) => doc.to_html(p, &o),
+                    (2, false, Some(p)) => doc.to_plain_text(p, &o),
+                    _ => Err(pdf_oxide::Error::InvalidOperation(format!(
+                        "no conversion {kind} of page {page}"
+                    ))),
+                }
+            });
+        json_or_throw(env, text)
     })
     .resolve::<ThrowRuntimeExAndDefault>()
 }
@@ -298,7 +456,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeExtractText<'local>(
 ) -> jni::objects::JString<'local> {
     env.with_env(|env| -> Result<jni::objects::JString<'local>, JniError> {
         // SAFETY: Java side asserted handle != 0 before calling.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         if page_index < 0 {
             // Match Java's IndexOutOfBoundsException convention for
             // negative page indices. The Rust core would also error,
@@ -309,7 +467,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeExtractText<'local>(
             return Err(JniError::JavaException);
         }
         match doc.extract_text(page_index as usize) {
-            Ok(text) => Ok(env.new_string(text)?),
+            Ok(text) => Ok(crate::java_string(env, text)?),
             Err(e) => {
                 throw_pdf(env, &e)?;
                 // Unreachable but type-required:
@@ -339,7 +497,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeExtractStructured<'l
 ) -> jni::objects::JString<'local> {
     env.with_env(|env| -> Result<jni::objects::JString<'local>, JniError> {
         // SAFETY: Java side asserted handle != 0 before calling.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         if page_index < 0 {
             let class = jni::strings::JNIString::from("java/lang/IndexOutOfBoundsException");
             let msg = jni::strings::JNIString::from(format!("page index {} < 0", page_index));
@@ -348,7 +506,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeExtractStructured<'l
         }
         match doc.extract_structured(page_index as usize) {
             Ok(structured) => match serde_json::to_string(&structured) {
-                Ok(json) => Ok(env.new_string(json)?),
+                Ok(json) => Ok(crate::java_string(env, json)?),
                 Err(e) => {
                     let class = jni::strings::JNIString::from("java/lang/RuntimeException");
                     let msg = jni::strings::JNIString::from(format!(
@@ -389,9 +547,9 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeStructuredWarnings<'
 ) -> jni::objects::JString<'local> {
     env.with_env(|env| -> Result<jni::objects::JString<'local>, JniError> {
         // SAFETY: Java side asserted handle != 0 before calling.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         match serde_json::to_string(&doc.structured_warnings()) {
-            Ok(json) => Ok(env.new_string(json)?),
+            Ok(json) => Ok(crate::java_string(env, json)?),
             Err(e) => {
                 let class = jni::strings::JNIString::from("java/lang/RuntimeException");
                 let msg = jni::strings::JNIString::from(format!(
@@ -420,9 +578,9 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeTakeStructuredWarnin
 ) -> jni::objects::JString<'local> {
     env.with_env(|env| -> Result<jni::objects::JString<'local>, JniError> {
         // SAFETY: Java side asserted handle != 0 before calling.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         match serde_json::to_string(&doc.take_structured_warnings()) {
-            Ok(json) => Ok(env.new_string(json)?),
+            Ok(json) => Ok(crate::java_string(env, json)?),
             Err(e) => {
                 let class = jni::strings::JNIString::from("java/lang/RuntimeException");
                 let msg = jni::strings::JNIString::from(format!(
@@ -434,4 +592,101 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeTakeStructuredWarnin
         }
     })
     .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+// ─────────────────────── version, encryption, structure ───────────────────────
+
+/// `Java_fyi_oxide_pdf_PdfDocument_nativeVersion` — the header version packed
+/// as `major << 8 | minor`.
+#[no_mangle]
+pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeVersion<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jint {
+    env.with_env(|_env| -> Result<jint, JniError> {
+        // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
+        let doc = unsafe { doc_ref(handle) }?;
+        let (major, minor) = doc.version();
+        Ok((jint::from(major) << 8) | jint::from(minor))
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `Java_fyi_oxide_pdf_PdfDocument_nativeIsEncrypted` — whether the document
+/// has an encryption dictionary.
+#[no_mangle]
+pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeIsEncrypted<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jni::sys::jboolean {
+    env.with_env(|_env| -> Result<jni::sys::jboolean, JniError> {
+        // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
+        let doc = unsafe { doc_ref(handle) }?;
+        Ok(if doc.is_encrypted() {
+            jni::sys::JNI_TRUE
+        } else {
+            jni::sys::JNI_FALSE
+        })
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `Java_fyi_oxide_pdf_PdfDocument_nativeHasStructureTree` — whether the
+/// document carries a logical structure tree.
+#[no_mangle]
+pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeHasStructureTree<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jni::sys::jboolean {
+    env.with_env(|_env| -> Result<jni::sys::jboolean, JniError> {
+        // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
+        let doc = unsafe { doc_ref(handle) }?;
+        // Whether the document is tagged needs no key: a locked document
+        // answers it too.
+        Ok(if doc.has_structure_tree() {
+            jni::sys::JNI_TRUE
+        } else {
+            jni::sys::JNI_FALSE
+        })
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `Java_fyi_oxide_pdf_PdfDocument_nativeToPlainText` — the plain text of the
+/// whole document.
+#[no_mangle]
+pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeToPlainText<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jni::objects::JString<'local> {
+    env.with_env(|env| -> Result<jni::objects::JString<'local>, JniError> {
+        // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
+        let doc = unsafe { doc_ref(handle) }?;
+        let opts = pdf_oxide::converters::ConversionOptions::default();
+        match doc.to_plain_text_all(&opts) {
+            Ok(s) => Ok(crate::java_string(env, s)?),
+            Err(e) => {
+                throw_pdf(env, &e)?;
+                Ok(jni::objects::JString::default())
+            },
+        }
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A zero handle is refused in every build. A `debug_assert!` guarded it
+    /// only in debug builds; the shipped release library dereferenced null.
+    #[test]
+    fn test_a_zero_handle_is_refused() {
+        // SAFETY: a zero handle is the case under test; it is never read.
+        assert!(matches!(unsafe { doc_ref(0) }, Err(JniError::NullPtr(_))));
+    }
 }

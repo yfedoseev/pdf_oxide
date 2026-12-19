@@ -48,7 +48,8 @@ final class AutoExtractorTest extends IntegrationTestCase
             $ex = AutoExtractor::of($doc);
             $r = $ex->extractAutoPage(0);
             $this->assertInstanceOf(AutoExtractResult::class, $r);
-            $this->assertSame(AutoExtractResult::REASON_OK, $r->reason);
+            $this->assertSame(AutoExtractResult::REASON_EMPTY, $r->reason);
+            $this->assertSame('', $r->text);
         } finally {
             $doc->close();
         }
@@ -104,6 +105,50 @@ final class AutoExtractorTest extends IntegrationTestCase
             $this->assertSame(AutoExtractor::MODE_TEXT_ONLY, AutoExtractor::fast($doc)->mode());
             $this->assertSame(AutoExtractor::MODE_AUTO, AutoExtractor::balanced($doc)->mode());
             $this->assertSame(AutoExtractor::MODE_FORCE_OCR, AutoExtractor::highFidelity($doc)->mode());
+        } finally {
+            $doc->close();
+        }
+    }
+
+    public function testTheTypedPageResultReportsWhatTheLibraryMeasured(): void
+    {
+        $doc = PdfDocument::open($this->fixture('hello_structure.pdf'));
+        try {
+            $extractor = AutoExtractor::of($doc);
+            $envelope = json_decode($extractor->extractPageJson(0), true, 512, \JSON_THROW_ON_ERROR);
+            $result = $extractor->extractAutoPage(0);
+            $this->assertSame($envelope['confidence'], $result->confidence);
+            $this->assertSame($envelope['reason'], $result->reason);
+            $this->assertSame($envelope['ocr_used'], $result->ocrUsed);
+            $this->assertCount(count($envelope['regions']), $result->regions);
+            $this->assertNotEmpty($result->regions);
+        } finally {
+            $doc->close();
+        }
+    }
+
+    public function testTheTypedDocumentResultTakesTheWeakestPageConfidence(): void
+    {
+        $doc = PdfDocument::open($this->fixture('hello_structure.pdf'));
+        try {
+            $extractor = AutoExtractor::of($doc);
+            $weakest = 1.0;
+            for ($page = 0; $page < $doc->pageCount(); $page++) {
+                $weakest = min($weakest, $extractor->extractAutoPage($page)->confidence);
+            }
+            $this->assertSame($weakest, $extractor->extractAutoDocument()->confidence);
+        } finally {
+            $doc->close();
+        }
+    }
+
+    public function testTheDocumentJsonHoldsOneEnvelopePerPage(): void
+    {
+        $doc = PdfDocument::open($this->fixture('hello_structure.pdf'));
+        try {
+            $decoded = json_decode(AutoExtractor::of($doc)->extractDocumentJson(), true, 512, \JSON_THROW_ON_ERROR);
+            $this->assertCount($doc->pageCount(), $decoded['pages']);
+            $this->assertArrayHasKey('regions', $decoded['pages'][0]);
         } finally {
             $doc->close();
         }

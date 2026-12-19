@@ -454,8 +454,7 @@ fn build_pdf_with_clip_inside_excluded_bdc() -> Vec<u8> {
 
     // Inside excluded layer: build a path covering only the top-left 100x100,
     // then `W n` to set it as a clip. No q/Q, no fill. Outside: paint a
-    // green rect 200x200 at (200,200) — it must be visible if the clip was
-    // properly gated.
+    // green rect 200x200 at (200,200), which lies outside that clip.
     //
     // Note: the path uses moveto/lineto and clip with the non-zero rule.
     let content: &[u8] = b"/OC /MC0 BDC \
@@ -475,21 +474,26 @@ fn build_pdf_with_clip_inside_excluded_bdc() -> Vec<u8> {
     pdf
 }
 
+/// ISO 32000-1:2008 §8.11.3.2 (`docs/spec/pdf.md` 15700): hidden content
+/// "shall not be drawn", but graphics state operations, "clipping" among
+/// them, "shall still be applied". A `W n` inside an excluded layer therefore
+/// bounds what follows it, as in pdf.js; only painting is suppressed.
 #[test]
-fn test_clip_does_not_leak_from_excluded_layer() {
+fn test_clip_set_inside_excluded_layer_still_applies() {
     let pdf_bytes = build_pdf_with_clip_inside_excluded_bdc();
     let doc = PdfDocument::from_bytes(pdf_bytes).expect("parse PDF");
 
     // With "ClipLeak" excluded, the green rect (PDF coords 200..400 x 200..400,
-    // pixel y = 792-400..792-200 = 392..592 at 72 DPI) must paint freely.
+    // pixel y = 792-400..792-200 = 392..592 at 72 DPI) lies outside the
+    // hidden section's clip and stays unpainted.
     let excluded = HashSet::from(["ClipLeak".to_string()]);
     let (data, w, h) = render_raw(&doc, excluded);
 
     // Sample near the centre of the green rect: pixel x ~ 300, pixel y ~ 492.
     let (r, g, b, _) = sample_region(&data, w, h, 290, 480, 20, 20);
     assert!(
-        g > 240.0 && r < 30.0 && b < 30.0,
-        "Green rect should paint unclipped after excluded BDC closes; got ({r}, {g}, {b})"
+        r > 240.0 && g > 240.0 && b > 240.0,
+        "the hidden section's clip must bound the green rect; got ({r}, {g}, {b})"
     );
 }
 

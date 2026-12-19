@@ -1,7 +1,7 @@
 // PDF/A, PDF/X, PDF/UA compliance validation
 // Run: node index.js
 
-import { DocumentBuilder, PdfDocument } from "pdf-oxide";
+import { ComplianceManager, DocumentBuilder, PdfDocument, PdfUALevel, PdfXLevel } from "pdf-oxide";
 
 const builder = DocumentBuilder.create().title("Compliance Validation Demo");
 builder.letterPage()
@@ -13,34 +13,23 @@ builder.letterPage()
 const pdfBytes = builder.build();
 const doc = PdfDocument.openFromBuffer(pdfBytes);
 
-console.log("Validating PDF/A-2b compliance...");
-try {
-  const result = doc.validatePdfA("2b");
+function report(name, result) {
+  console.log(`Validating ${name} compliance...`);
   console.log(`  compliant: ${result.compliant}`);
-  console.log(`  errors:   ${JSON.stringify(result.errors)}`);
-  console.log(`  warnings: ${JSON.stringify(result.warnings)}`);
-} catch (err) {
-  console.log(`  validatePdfA skipped or errored: ${err}`);
+  console.log(`  errors:   ${result.errors.length}`);
+  for (const e of result.errors.slice(0, 5)) console.log(`    ${e}`);
+  console.log(`  warnings: ${result.warnings.length}`);
 }
 
-console.log("Validating PDF/X-4 compliance...");
-try {
-  const result = doc.validatePdfX("4");
-  console.log(`  compliant: ${result.compliant}`);
-  console.log(`  errors:   ${JSON.stringify(result.errors)}`);
-  console.log(`  warnings: ${JSON.stringify(result.warnings)}`);
-} catch (err) {
-  console.log(`  validatePdfX skipped or errored: ${err}`);
-}
+report("PDF/A-2b", doc.validatePdfA("2b"));
+report("PDF/X-4", doc.validatePdfX("4"));
+const ua = doc.validatePdfUA("ua1");
+report("PDF/UA-1", ua);
+console.log(`  structure elements checked: ${ua.stats.structureElements}`);
 
-console.log("Validating PDF/UA-1 compliance...");
-try {
-  const result = doc.validatePdfUA("ua1");
-  console.log(`  accessible: ${result.accessible}`);
-  console.log(`  errors:   ${JSON.stringify(result.errors)}`);
-  console.log(`  warnings: ${JSON.stringify(result.warnings)}`);
-} catch (err) {
-  console.log(`  validatePdfUA skipped or errored: ${err}`);
-}
-
-process.exit(0);
+// The compliance manager reaches the same validators through the document.
+const manager = new ComplianceManager(doc);
+const x = await manager.validatePdfX(PdfXLevel.X4);
+const accessible = await manager.validatePdfUA(PdfUALevel.UA1);
+console.log(`ComplianceManager: PDF/X-4 compliant: ${x.isCompliant}, PDF/UA-1 compliant: ${accessible.isCompliant}`);
+doc.close();

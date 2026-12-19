@@ -136,14 +136,14 @@ fn test_config_adapter_image_output_dir() {
     use pdf_oxide::pipeline::config::TextPipelineConfig;
 
     let options = ConversionOptions {
-        image_output_dir: Some("/tmp/images".to_string()),
+        image_output_dir: Some("target/test-images".to_string()),
         ..Default::default()
     };
 
     let config = TextPipelineConfig::from_conversion_options(&options);
 
     // Verify image_output_dir is transferred
-    assert_eq!(config.output.image_output_dir, Some("/tmp/images".to_string()));
+    assert_eq!(config.output.image_output_dir, Some("target/test-images".to_string()));
 }
 
 #[test]

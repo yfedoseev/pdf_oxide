@@ -30,9 +30,10 @@
 #![cfg(feature = "rendering")]
 #![allow(dead_code)] // probes accrete across commits; not every helper is wired up yet.
 
+mod common;
+
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::rendering::{render_page, ImageFormat, RenderOptions};
-use std::time::Instant;
 
 // ===========================================================================
 // PDF construction helpers — self-contained so a fix-pass to the
@@ -1822,9 +1823,9 @@ fn qa_image_mask_perf_thousand_paints_completes_within_budget() {
     }
     let bytes = build_pdf_image_mask(&content, "", 2, 2, &mask);
     let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let t = Instant::now();
+    let t = common::cost::thread_cpu();
     let _ = render_with_pipeline(&doc, true);
-    let dt = t.elapsed();
+    let dt = common::cost::thread_cpu().saturating_sub(t);
     assert!(
         dt.as_secs_f64() < 30.0,
         "1000-ImageMask pipeline render must complete within 30s, took {:.3}s",

@@ -542,7 +542,7 @@ fn ffi_pdf_from_html_css_with_fonts_rejects_empty_count() {
 }
 
 // ---------------------------------------------------------------------------
-// #393 v0.3.39 — new primitives + buffered Table
+// V0.3.39 — new primitives + buffered Table
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -661,7 +661,7 @@ fn ffi_page_builder_stroke_and_text_in_rect_and_table() {
 fn ffi_streaming_table_end_to_end_thousand_rows() {
     // Exercise the streaming FFI surface: begin → push_row × N → finish.
     // The Rust core is O(cols) memory — the FFI buffers rows until done()
-    // replays them (per v0.3.39 scope, see #400 for true row-by-row).
+    // replays them (per v0.3.39 scope, for true row-by-row).
     let mut ec: i32 = -1;
     let builder = unsafe { pdf_document_builder_create(&mut ec) };
     assert_eq!(ec, 0);

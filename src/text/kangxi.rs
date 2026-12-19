@@ -351,7 +351,7 @@ mod tests {
 
     #[test]
     fn test_kangxi_radicals() {
-        // Examples from issue #123
+        // Examples from an earlier report
         assert_eq!(kangxi_to_unified('⾮'), Some('非')); // U+2FAE → U+975E
         assert_eq!(kangxi_to_unified('⽴'), Some('立')); // U+2F74 → U+7ACB
         assert_eq!(kangxi_to_unified('⼀'), Some('一')); // U+2F00 → U+4E00

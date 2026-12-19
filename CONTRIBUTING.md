@@ -328,9 +328,9 @@ enthusiastic, and not for disagreeing with the maintainer.
 
 ### Prerequisites
 - **Rust**: the pinned MSRV is in `Cargo.toml` (`rust-version`, currently
-  **1.88**). CI builds the library at exactly this floor — don't use newer
+  **1.92**). CI builds the library at exactly this floor — don't use newer
   language features without raising it deliberately. ([Install Rust](https://rustup.rs/))
-- **Python**: **3.9+** for the Python bindings (3.8 is EOL).
+- **Python**: **3.11+** for the Python bindings (3.9 and 3.10 are end of life).
 - **C compiler**: gcc or clang, for native dependencies.
 
 ### Build and test
@@ -341,19 +341,37 @@ cargo build
 cargo test            # default features (icc, legacy-crypto)
 ```
 
-Install the git hooks so formatting/lint/tests run on commit:
+Install the git hooks so formatting/lint/tests run on commit. They live in
+`hooks/` (the only hooks directory); the script copies `hooks/pre-commit` into
+`.git/hooks/`, or point git at the directory with
+`git config core.hooksPath hooks`. (If you installed the old `.githooks`
+directory with `core.hooksPath .githooks`, run
+`git config --unset core.hooksPath` or repoint it: that directory is gone, and
+git runs no hooks from a path that does not exist.)
 ```bash
 ./scripts/setup-hooks.sh
 ```
 
-> **Never use `cargo test --all-features`** — the `fips` feature and the
-> default-on `legacy-crypto` feature are mutually exclusive (FIPS 140-3 forbids
-> the MD5 `legacy-crypto` pulls in) and enforced with `compile_error!`. This
-> applies to any command that compiles the crate. Verify FIPS-gated code
-> separately:
+> **Never use `cargo test --all-features`** — it turns on `fips`, and with
+> `fips` on the legacy algorithms are refused at run time even though the
+> default-on `legacy-crypto` is enabled too (FIPS 140-3 forbids MD5 and RC4),
+> so the R≤4 encryption tests are skipped. The two features build together:
+> Cargo unifies features across a dependency graph, so they must. Verify
+> FIPS-gated code separately:
 > ```bash
 > cargo test --no-default-features --features fips,icc
 > ```
+
+> **A binding test runs whatever native library the binding loads — make
+> sure it is the one you just built.** Two ways it silently is not:
+>
+> - The Node loader prefers `js/prebuilds/<platform>-<arch>/pdf_oxide.node`
+>   over `js/build/Release`. A stale local prebuild there means `npm test`
+>   exercises old native code. Delete it, or rebuild it, before trusting a run.
+> - A native library built without the `rendering` feature answers every
+>   render call with error code 8 (unsupported operation), in every binding.
+>   Build it with the features the binding's tests use, e.g.
+>   `cargo build --release --features rendering,signatures,barcodes,tsa-client`.
 
 ## Testing and regression requirements
 
@@ -421,8 +439,9 @@ git worktree add /tmp/base-main main && \
   ( cd /tmp/base-main && cargo build --release --bin corpus_sig && \
     ./target/release/corpus_sig <your-corpus-dir> ) > base-main.txt
 
-# Baseline B: the latest released version
-git worktree add /tmp/base-rel v0.3.74 && \
+# Baseline B: the latest released version (the newest release tag)
+git fetch --tags && \
+git worktree add /tmp/base-rel "$(git describe --tags --abbrev=0 origin/main)" && \
   ( cd /tmp/base-rel && cargo build --release --bin corpus_sig && \
     ./target/release/corpus_sig <your-corpus-dir> ) > base-release.txt
 
@@ -431,9 +450,41 @@ diff base-release.txt head.txt     # expect: only your intended changes
 ```
 
 For text-quality comparison use `scripts/regression_harness.py` (compares
-extraction against a baseline and external references). **Judge regressions with
+extraction against a baseline and external references; build the examples in
+both trees with `cargo build --release --examples` and point
+`PDF_OXIDE_BASELINE_EXAMPLES` at `/tmp/base-rel/target/release/examples`). **Judge regressions with
 a structural metric — word-Jaccard plus a space/spacing-outlier check — not raw
 character-Levenshtein, which is blind to word-gluing.**
+
+#### The public corpus job
+
+Your own corpus stays private, and so does the project's. Public CI also reads
+real documents. `.github/workflows/public-corpus.yml` runs weekly and on pull
+requests that touch `src/`. It fetches the openly licensed PDFs listed in
+`tests/public_corpus/manifest.json`, each from a URL pinned to a commit, and
+refuses any file whose SHA-256 differs. It also derives damaged-xref variants
+of some of them. It then runs `corpus_sig --sketch` over the result and
+compares the output with `tests/public_corpus/baseline.tsv`. The comparison
+fails if a document stops opening, if a word-Jaccard estimate drops below 0.9,
+if words are glued together (the longest word grows), or if pages or rotations
+change. A changed text hash on its own is only reported. No PDF from this
+corpus is ever committed, and neither is its text: the baseline holds hashes
+and word sketches only.
+
+If your change is meant to alter extraction, refresh the baseline in the same
+pull request, and say in the PR which documents changed and why:
+
+```bash
+python3 scripts/public_corpus.py fetch --dest /tmp/public-corpus
+cargo build --release --bin corpus_sig
+./target/release/corpus_sig --sketch /tmp/public-corpus > /tmp/head.tsv
+python3 scripts/public_corpus.py compare --head /tmp/head.tsv                    # what changed
+python3 scripts/public_corpus.py compare --head /tmp/head.tsv --write-baseline   # accept it
+```
+
+The public corpus adds to the private-corpus check above; it does not replace
+it. Forty-odd documents cannot cover what your change could affect, so the
+two-baseline diff on your own corpus is still required.
 
 In the PR you must **describe the corpus you used** (how many PDFs, what kinds,
 where they came from) and **summarize the diff against both `main` and the
@@ -505,6 +556,12 @@ rather than against the source — one inverted image mask survived review here 
 exactly that reason: the comment cited the clause, the code matched the comment,
 and both were wrong. A quoted sentence cannot agree with code that contradicts
 it.
+
+`docs/spec/pdf.md` is ISO 32000-1:2008 (PDF 1.7), the only specification in the
+repository. For behaviour that exists only in PDF 2.0, cite the clause as
+`ISO 32000-2:2020 §N`, quote the sentence in the PR description, and prefer the
+ISO 32000-1 clause wherever PDF 1.7 already says the same thing — see
+[`docs/spec/README.md`](docs/spec/README.md).
 
 ## How review works, and when a PR is closed
 
@@ -644,7 +701,33 @@ steps that come before it.
 
 ### Python
 - `ruff` for formatting and linting (`ruff format` / `ruff check`); type hints on
-  public functions; Google-style docstrings. Target **py39**.
+  public functions; Google-style docstrings. Target **py311**.
+
+### Language bindings
+- **A wrapper propagates the C ABI's error code.** Read the `error_code`
+  out-parameter after every native call and raise the language's typed error
+  when it is not success. A failure must not come back as `0`, `false`, `-1`,
+  an empty string or list, a made-up confidence or a "valid"/"compliant"
+  verdict: `?? default`, `|| 0`, a discarded error code, and a
+  catch-and-return-a-default are all the same defect.
+- **A verdict is read only on success.** For tri-state calls (verify,
+  validity, compliance, PAdES level) the error code decides first; the value is
+  an answer only when the code is success.
+- **No implementation, no answer.** A method with no native function or
+  document method behind it raises the binding's unsupported-feature error
+  naming what is missing; it never returns a placeholder.
+- **Closed handles fail loudly.** A call on a closed or freed wrapper raises
+  (or reports the closed handle through the language's error channel); it
+  never answers with a default.
+- Returning a default on failure needs a comment that says why the default is
+  the correct answer, not merely a safe-looking one.
+- **A binding README follows [`docs/BINDING_README_TEMPLATE.md`](docs/BINDING_README_TEMPLATE.md)**:
+  its quick start is the text of an example CI runs, and its example list is
+  rendered from `examples/operations.json` (`scripts/check_binding_readmes.py`).
+- **An environment variable the code reads is registered** in
+  `docs/environment-variables.json` (`scripts/check_env_registry.py --write`
+  renders [`docs/ENVIRONMENT_VARIABLES.md`](docs/ENVIRONMENT_VARIABLES.md)); a
+  native-library loader reads `PDF_OXIDE_LIB_PATH`, then `PDF_OXIDE_LIB_DIR`.
 
 ## Continuous integration gates
 
@@ -655,13 +738,25 @@ mandatory floor mirrors what you should run locally:
 - `cargo clippy -- -D warnings`
 - `cargo test` (default) **and** the affected feature tiers (`rendering`,
   `fips,icc`, `ml`, bindings)
-- `features-powerset` (`cargo hack`), `msrv` build at the pinned floor,
-  `semver-checks` on the public API
-- `audit` / `deny` / `geiger` (advisories, licenses, `unsafe` surface)
+- the `test` job runs the default suite with `cargo nextest run --profile ci`
+  (each test in its own process; `.config/nextest.toml` reports a test past
+  60 s as slow and kills one past 5 minutes) plus `cargo test --doc`. A pull
+  request runs it on stable on Linux, macOS and Windows; a push to `main`
+  adds beta on each OS and nightly on Linux. Locally, `cargo test` runs the
+  same tests.
+- feature coverage: the job named `features-powerset` runs
+  `cargo hack check --each-feature` (each feature on its own, plus the default
+  and no-default sets, `fips` excluded), not a full powerset
+- `msrv`: builds the library with the `rust-version` pinned in `Cargo.toml`
+- `audit` / `deny` / `osv-scanner` (advisories, licenses, sources)
 - `fixture-hygiene` (no third-party fixtures), `taplo`/`shear` (TOML/unused deps)
 - `dco` (sign-off), plus the per-binding jobs (python, wasm, go, csharp, java, …)
 
-Two of these are **intake gates**, run by `PR quality gates` on every pull
+Two jobs in the workflow are **not** gates: `geiger` reports the `unsafe`
+surface for information and cannot fail, and `semver-checks` is disabled before
+1.0 — until then `CHANGELOG.md` is the record of breaking changes.
+
+Two more are **intake gates**, run by `PR quality gates` on every pull
 request from a non-maintainer:
 
 - **One open PR per contributor** — a second concurrently-open PR is closed
@@ -696,6 +791,26 @@ A third gate applies to everyone, maintainers included:
 
 Drafts are exempt from all three. The two intake gates additionally exempt
 `docs:`, `ci:`, `chore:` and `revert:` titles, and anyone with write access.
+
+### Dependency updates
+
+- Dependabot opens weekly update pull requests for every ecosystem it
+  supports (`.github/dependabot.yml`). `.github/workflows/outdated.yml` runs a
+  monthly report for the rest: cargo-outdated, sbt and Julia.
+- Security fixes do not wait for that schedule: every pull request runs the
+  OSV-Scanner gate over every committed lockfile and a dependency review of
+  the dependencies it changes.
+- `scripts/check_dependency_automation.py` fails CI when a tracked manifest
+  is neither covered nor excluded with its reason, so a new binding's
+  manifest needs a Dependabot block, a report job or an exclusion.
+- Deliberate pins: the cms / rsa / pkcs1 pre-release chain updates as one
+  group; ttf-parser takes patch updates only until the font stack moves to
+  one parser; the image decoders (`hayro-jbig2`, `hayro-jpeg2000`) are pinned
+  exactly, and a pull request that moves them needs a render sweep.
+- The vendored nlohmann/json single header
+  (`cpp/include/pdf_oxide/vendor/nlohmann/`) is updated by hand: replace the
+  file from the upstream release and record its version and SHA-256 in that
+  folder's README.
 
 ## Commits, DCO, and review
 

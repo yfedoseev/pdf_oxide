@@ -53,6 +53,9 @@ pub enum SignatureSubFilter {
     CadesDetached,
     /// ETSI.RFC3161 - Timestamp token
     Rfc3161,
+    /// adbe.x509.rsa_sha1 - a raw RSA signature of a SHA-1 digest, its
+    /// certificate chain in `/Cert` (Table 252)
+    X509RsaSha1,
 }
 
 impl SignatureSubFilter {
@@ -63,6 +66,7 @@ impl SignatureSubFilter {
             SignatureSubFilter::Pkcs7Sha1 => "adbe.pkcs7.sha1",
             SignatureSubFilter::CadesDetached => "ETSI.CAdES.detached",
             SignatureSubFilter::Rfc3161 => "ETSI.RFC3161",
+            SignatureSubFilter::X509RsaSha1 => "adbe.x509.rsa_sha1",
         }
     }
 
@@ -73,6 +77,7 @@ impl SignatureSubFilter {
             "adbe.pkcs7.sha1" => Some(SignatureSubFilter::Pkcs7Sha1),
             "ETSI.CAdES.detached" => Some(SignatureSubFilter::CadesDetached),
             "ETSI.RFC3161" => Some(SignatureSubFilter::Rfc3161),
+            "adbe.x509.rsa_sha1" => Some(SignatureSubFilter::X509RsaSha1),
             _ => None,
         }
     }
@@ -121,7 +126,17 @@ impl SigningCredentials {
             password,
             p12_keystore::Pkcs12ImportPolicy::Strict,
         )
-        .map_err(|e| Error::InvalidPdf(format!("PKCS#12 parse error: {e}")))?;
+        .map_err(|e| match e {
+            // The MAC over the container is keyed by the password, and the
+            // shrouded key decrypts to garbage under a wrong one (PKCS#12
+            // §5.1, PKCS#5 padding): either is the password, not the data.
+            p12_keystore::error::Error::MacError(_)
+            | p12_keystore::error::Error::UnpadError
+            | p12_keystore::error::Error::Pkcs5Error(_) => Error::InvalidOperation(format!(
+                "the password does not open the PKCS#12 container: {e}"
+            )),
+            e => Error::InvalidPdf(format!("PKCS#12 parse error: {e}")),
+        })?;
 
         let (_, pkc) = ks
             .private_key_chain()
@@ -244,16 +259,18 @@ impl SigningCredentials {
         use x509_parser::prelude::*;
         let (_, cert) = X509Certificate::from_der(&self.certificate)
             .map_err(|e| Error::InvalidPdf(format!("invalid X.509 DER: {e}")))?;
-        // WASM note: if signatures are ever enabled for wasm32, SystemTime::now()
-        // here will also need cfg-gating (currently masked because the `signatures`
-        // feature is not enabled in the wasm build).
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
         let nb = cert.validity().not_before.timestamp();
         let na = cert.validity().not_after.timestamp();
+        let now = crate::pdf_date::now_unix_secs();
         Ok(now >= nb && now <= na)
+    }
+
+    /// Whether the certificate is within its validity window at `at`, Unix
+    /// seconds. Takes the time from the caller, so it needs no clock.
+    #[cfg(feature = "signatures")]
+    pub fn is_valid_at(&self, at: i64) -> Result<bool> {
+        let (nb, na) = self.validity()?;
+        Ok(at >= nb && at <= na)
     }
 }
 
@@ -282,14 +299,28 @@ pub struct SignOptions {
     pub contact_info: Option<String>,
     /// Name of the signer (if different from certificate CN)
     pub name: Option<String>,
-    /// Signature appearance (for visible signatures)
+    /// Signature appearance (for visible signatures).
+    ///
+    /// **Not yet functional.** Signing with this set fails with
+    /// [`Error::Unsupported`] rather than producing an invisible signature.
     pub appearance: Option<SignatureAppearance>,
-    /// Whether to embed a timestamp
+    /// Whether to embed a timestamp.
+    ///
+    /// **Not yet functional.** Signing with this set fails with
+    /// [`Error::Unsupported`]. For a timestamped signature call
+    /// [`crate::signatures::sign_pdf_bytes_pades`] with a `timestamper`.
     pub embed_timestamp: bool,
-    /// Timestamp server URL (for embedded timestamps)
+    /// Timestamp server URL (for embedded timestamps).
+    ///
+    /// **Not yet functional**; see [`SignOptions::embed_timestamp`].
     pub timestamp_url: Option<String>,
     /// Estimated signature size in bytes (for ByteRange calculation)
     pub estimated_size: usize,
+    /// The signing time written to the signature's `/M` entry (ISO 32000-1:2008
+    /// Table 252), in Unix seconds. `None` reads the clock at signing, which
+    /// is what native callers want; a host with no clock of its own supplies
+    /// the time here.
+    pub signing_time: Option<i64>,
 }
 
 impl Default for SignOptions {
@@ -305,12 +336,48 @@ impl Default for SignOptions {
             embed_timestamp: false,
             timestamp_url: None,
             estimated_size: 8192, // Conservative default for signature size
+            signing_time: None,
         }
     }
 }
 
 impl SignOptions {
+    /// Fail loudly for options the signer accepts but does not honour: a
+    /// visible appearance (ISO 32000-1:2008 §12.5.5) and an embedded
+    /// timestamp (§12.8.3.3). A successful signing must mean the request was
+    /// carried out.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] when `appearance`, `embed_timestamp` or
+    /// `timestamp_url` is set.
+    pub fn ensure_supported(&self) -> Result<()> {
+        if let Some(t) = self.signing_time {
+            if !(0..=crate::pdf_date::MAX_PDF_DATE_UNIX_SECS).contains(&t) {
+                return Err(Error::InvalidPdf(
+                    "SignOptions.signing_time has no PDF date (years 1970 to 9999 only)".into(),
+                ));
+            }
+        }
+        if self.appearance.is_some() {
+            return Err(Error::Unsupported(
+                "SignOptions.appearance: visible signatures are not implemented".into(),
+            ));
+        }
+        if self.embed_timestamp || self.timestamp_url.is_some() {
+            return Err(Error::Unsupported(
+                "SignOptions.embed_timestamp/timestamp_url: embedded timestamps are not \
+                 implemented through SignOptions; use sign_pdf_bytes_pades with a timestamper"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Create sign options with a visible signature appearance.
+    ///
+    /// **Not yet functional**: signing with these options returns
+    /// [`Error::Unsupported`].
     pub fn with_appearance(mut self, appearance: SignatureAppearance) -> Self {
         self.appearance = Some(appearance);
         self
@@ -322,6 +389,19 @@ impl SignOptions {
         self
     }
 
+    /// Fix the signing time written to `/M`, in Unix seconds, instead of
+    /// reading the clock. Signing fails for a time before 1970 or past the
+    /// year 9999, which have no PDF date.
+    ///
+    /// Only the signature dictionary's `/M` takes this time. A document
+    /// timestamp (`/DocTimeStamp`, as the B-LTA level adds) is dated by the
+    /// clock, and a time-stamp token carries the time-stamping authority's
+    /// own time.
+    pub fn with_signing_time(mut self, unix_secs: i64) -> Self {
+        self.signing_time = Some(unix_secs);
+        self
+    }
+
     /// Set the signing location.
     pub fn with_location(mut self, location: impl Into<String>) -> Self {
         self.location = Some(location.into());
@@ -329,6 +409,9 @@ impl SignOptions {
     }
 
     /// Enable timestamping with the specified TSA URL.
+    ///
+    /// **Not yet functional**: signing with these options returns
+    /// [`Error::Unsupported`]; use `sign_pdf_bytes_pades` with a timestamper.
     pub fn with_timestamp(mut self, tsa_url: impl Into<String>) -> Self {
         self.embed_timestamp = true;
         self.timestamp_url = Some(tsa_url.into());
@@ -408,6 +491,36 @@ pub struct SignatureInfo {
     /// this field directly — the field layout is not a stable part of
     /// the public API.
     pub contents: Option<Vec<u8>>,
+    /// `/Cert`: the DER X.509 certificates, the signer's first (Table 252;
+    /// required for `adbe.x509.rsa_sha1`). Empty when absent.
+    pub certificates: Vec<Vec<u8>>,
+    /// `/Changes`: the pages altered, fields altered and fields filled in
+    /// since the previous signature.
+    pub changes: Option<[i64; 3]>,
+    /// `/Prop_Build`: the software that built the signature, one entry per
+    /// component dictionary (`Filter`, `SubFilter`, `PubSec`, `App`).
+    pub build: Vec<SignatureBuildComponent>,
+    /// `/Prop_AuthTime`: seconds since the signer was last authenticated.
+    pub auth_time: Option<i64>,
+    /// `/Prop_AuthType`: how the signer was authenticated (`PIN`,
+    /// `Password` or `Fingerprint`).
+    pub auth_type: Option<String>,
+}
+
+/// One component of a signature's build properties (`/Prop_Build`): the
+/// software that handled that part of the signature.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SignatureBuildComponent {
+    /// The component: `Filter`, `SubFilter`, `PubSec` or `App`.
+    pub component: String,
+    /// `/Name`: the handler or application name.
+    pub name: Option<String>,
+    /// `/Date`: the software's build date.
+    pub date: Option<String>,
+    /// `/R`: the software's revision number.
+    pub revision: Option<i64>,
+    /// `/REx`: the revision as text.
+    pub revision_text: Option<String>,
 }
 
 impl SignatureInfo {
@@ -442,11 +555,15 @@ pub struct VerificationResult {
     pub document_modified: bool,
     /// Whether the certificate is trusted
     pub certificate_trusted: bool,
-    /// Whether the certificate chain is valid
-    pub chain_valid: bool,
+    /// Whether the certificate chain is valid. `None` means the chain was not
+    /// evaluated, which is always the case at present: only a match of the
+    /// signer certificate against the configured trusted roots is made (see
+    /// [`VerificationResult::certificate_trusted`]). `messages` says so.
+    pub chain_valid: Option<bool>,
     /// Whether the certificate has expired
     pub certificate_expired: bool,
-    /// Whether the signature timestamp is valid (if present)
+    /// Whether the signature timestamp is valid. `None` means not evaluated
+    /// (no timestamp was checked), not that none is present.
     pub timestamp_valid: Option<bool>,
 }
 
@@ -458,7 +575,7 @@ impl Default for VerificationResult {
             messages: Vec::new(),
             document_modified: false,
             certificate_trusted: false,
-            chain_valid: false,
+            chain_valid: None,
             certificate_expired: false,
             timestamp_valid: None,
         }
@@ -507,6 +624,36 @@ mod tests {
             SignatureSubFilter::from_pdf_name("adbe.pkcs7.detached"),
             Some(SignatureSubFilter::Pkcs7Detached)
         );
+    }
+
+    #[test]
+    fn test_options_that_would_be_dropped_are_refused() {
+        assert!(SignOptions::default().ensure_supported().is_ok());
+        let timestamped = SignOptions::default().with_timestamp("http://tsa.invalid");
+        assert!(matches!(timestamped.ensure_supported(), Err(Error::Unsupported(_))));
+        let url_only = SignOptions {
+            timestamp_url: Some("http://tsa.invalid".into()),
+            ..Default::default()
+        };
+        assert!(matches!(url_only.ensure_supported(), Err(Error::Unsupported(_))));
+        let visible = SignOptions::default().with_appearance(SignatureAppearance {
+            page: 0,
+            rect: Rect::new(0.0, 0.0, 100.0, 50.0),
+            show_name: true,
+            show_date: true,
+            show_reason: false,
+            show_location: false,
+            background_image: None,
+            font_size: 10.0,
+        });
+        assert!(matches!(visible.ensure_supported(), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn test_a_default_result_does_not_claim_the_chain_was_checked() {
+        let r = VerificationResult::default();
+        assert_eq!(r.chain_valid, None);
+        assert_eq!(r.timestamp_valid, None);
     }
 
     #[test]

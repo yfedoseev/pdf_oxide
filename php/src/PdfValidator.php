@@ -9,6 +9,8 @@ declare(strict_types=1);
 
 namespace PdfOxide;
 
+use PdfOxide\Exceptions\InternalError;
+use PdfOxide\FFI\ErrorHandler;
 use PdfOxide\FFI\NativeLibrary;
 
 /**
@@ -67,12 +69,14 @@ final class PdfValidator
         $ffi = NativeLibrary::getInstance();
         $errorCode = $ffi->new('int32_t');
         $results = $ffi->pdf_validate_pdf_a_level($doc->getHandle(), $level, \FFI::addr($errorCode));
-        if ((int) $errorCode->cdata !== 0 || $results === null) {
-            return false;
+        ErrorHandler::check((int) $errorCode->cdata, 'pdf_validate_pdf_a_level');
+        if ($results === null) {
+            throw new InternalError('pdf_validate_pdf_a_level returned no results');
         }
         try {
             $compliant = (bool) $ffi->pdf_pdf_a_is_compliant($results, \FFI::addr($errorCode));
-            return (int) $errorCode->cdata === 0 ? $compliant : false;
+            ErrorHandler::check((int) $errorCode->cdata, 'pdf_pdf_a_is_compliant');
+            return $compliant;
         } finally {
             $ffi->pdf_pdf_a_results_free($results);
         }
@@ -84,12 +88,14 @@ final class PdfValidator
         $ffi = NativeLibrary::getInstance();
         $errorCode = $ffi->new('int32_t');
         $results = $ffi->pdf_validate_pdf_ua($doc->getHandle(), $level, \FFI::addr($errorCode));
-        if ((int) $errorCode->cdata !== 0 || $results === null) {
-            return false;
+        ErrorHandler::check((int) $errorCode->cdata, 'pdf_validate_pdf_ua');
+        if ($results === null) {
+            throw new InternalError('pdf_validate_pdf_ua returned no results');
         }
         try {
             $accessible = (bool) $ffi->pdf_pdf_ua_is_accessible($results, \FFI::addr($errorCode));
-            return (int) $errorCode->cdata === 0 ? $accessible : false;
+            ErrorHandler::check((int) $errorCode->cdata, 'pdf_pdf_ua_is_accessible');
+            return $accessible;
         } finally {
             $ffi->pdf_pdf_ua_results_free($results);
         }
@@ -115,11 +121,13 @@ final class PdfValidator
         $ffi = NativeLibrary::getInstance();
         $errorCode = $ffi->new('int32_t');
         $results = $ffi->pdf_validate_pdf_a_level($doc->getHandle(), $level, \FFI::addr($errorCode));
-        if ((int) $errorCode->cdata !== 0 || $results === null) {
-            return ['compliant' => false, 'errorCount' => 0, 'warningCount' => 0];
+        ErrorHandler::check((int) $errorCode->cdata, 'pdf_validate_pdf_a_level');
+        if ($results === null) {
+            throw new InternalError('pdf_validate_pdf_a_level returned no results');
         }
         try {
             $compliant = (bool) $ffi->pdf_pdf_a_is_compliant($results, \FFI::addr($errorCode));
+            ErrorHandler::check((int) $errorCode->cdata, 'pdf_pdf_a_is_compliant');
             $errors = (int) $ffi->pdf_pdf_a_error_count($results);
             $warnings = (int) $ffi->pdf_pdf_a_warning_count($results);
             return [

@@ -21,13 +21,46 @@ pub enum Fallback {
 /// font suffices, otherwise the bundled fallback that should render it.
 pub fn classify(c: char) -> Option<Fallback> {
     let cp = c as u32;
-    if cp <= 0x00FF {
-        return None; // Latin-1 — representable by the field's /DA font.
+    // Latin-1 and the rest of WinAnsi (the euro sign, curly quotes, dashes,
+    // `Š`, `Ž`, `Œ`, ...) — representable by the field's /DA font.
+    if cp <= 0x00FF || crate::fonts::encoding::unicode_to_winansi(cp).is_some() {
+        return None;
     }
     if is_emoji(cp) {
         return Some(Fallback::Emoji);
     }
     Some(Fallback::Cjk)
+}
+
+/// The bundled face that has a glyph for `c`, or `None` when no bundled face
+/// covers it, or when flattening cannot embed one: that takes the
+/// `cjk-form-fonts` feature, whatever other features bundle the same font for
+/// the renderer. [`classify`] names the
+/// kind a character would need; this says whether that kind can show it, so a
+/// script the faces lack (Arabic, Hebrew, Thai, ...) is told apart from one
+/// they have.
+pub fn face_for(c: char) -> Option<Fallback> {
+    let kind = classify(c)?;
+    covers(kind, c).then_some(kind)
+}
+
+#[cfg(feature = "cjk-form-fonts")]
+fn covers(kind: Fallback, c: char) -> bool {
+    use std::sync::OnceLock;
+    static CJK: OnceLock<Option<ttf_parser::Face<'static>>> = OnceLock::new();
+    static EMOJI: OnceLock<Option<ttf_parser::Face<'static>>> = OnceLock::new();
+    let cell = match kind {
+        Fallback::Cjk => &CJK,
+        Fallback::Emoji => &EMOJI,
+    };
+    cell.get_or_init(|| ttf_parser::Face::parse(font_bytes(kind), 0).ok())
+        .as_ref()
+        .is_some_and(|face| face.glyph_index(c).is_some())
+}
+
+#[cfg(not(feature = "cjk-form-fonts"))]
+fn covers(_kind: Fallback, _c: char) -> bool {
+    false
 }
 
 fn is_emoji(cp: u32) -> bool {
@@ -103,6 +136,28 @@ mod tests {
     fn latin_needs_no_fallback() {
         assert_eq!(classify('A'), None);
         assert_eq!(classify('ñ'), None); // U+00F1, within Latin-1
+    }
+
+    #[cfg(feature = "cjk-form-fonts")]
+    #[test]
+    fn a_script_the_bundled_faces_lack_has_no_face() {
+        assert_eq!(classify('\u{0628}'), Some(Fallback::Cjk));
+        assert_eq!(face_for('\u{0628}'), None);
+        assert_eq!(face_for('\u{6771}'), Some(Fallback::Cjk));
+    }
+
+    #[cfg(not(feature = "cjk-form-fonts"))]
+    #[test]
+    fn without_a_face_the_flatten_path_can_embed_no_character_has_one() {
+        assert_eq!(face_for('\u{6771}'), None);
+    }
+
+    #[test]
+    fn a_winansi_character_beyond_latin_one_needs_no_fallback() {
+        for c in ['\u{20ac}', '\u{201c}', '\u{2014}', '\u{160}', '\u{153}'] {
+            assert_eq!(classify(c), None, "{c:?}");
+        }
+        assert_eq!(classify('\u{3a9}'), Some(Fallback::Cjk));
     }
 
     #[test]

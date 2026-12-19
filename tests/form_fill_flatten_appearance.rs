@@ -253,12 +253,19 @@ fn flatten_renders_cjk_value() {
     // empty appearance.
     let out = fill_and_flatten("city", "とうきょう");
 
-    let has_text_op = contains_ascii(&out, b"Tj") || contains_ascii(&out, b"TJ");
-    assert!(has_text_op, "flattened CJK appearance must contain a text-show operator");
-    assert!(
-        !contains_ascii(&out, b"BMC\nEMC"),
-        "the empty BMC..EMC placeholder must not be the baked appearance"
-    );
+    // With a bundled face to embed the value is shown; without one it is left
+    // as it was (and reported), not baked as question marks.
+    #[cfg(feature = "cjk-form-fonts")]
+    {
+        let has_text_op = contains_ascii(&out, b"Tj") || contains_ascii(&out, b"TJ");
+        assert!(has_text_op, "flattened CJK appearance must contain a text-show operator");
+        assert!(
+            !contains_ascii(&out, b"BMC\nEMC"),
+            "the empty BMC..EMC placeholder must not be the baked appearance"
+        );
+    }
+    #[cfg(not(feature = "cjk-form-fonts"))]
+    assert!(!contains_ascii(&out, b"(?"), "the value must not be baked as question marks");
 }
 
 /// Emoji needs a colour/emoji-capable embedded font; tracked as a separate
@@ -303,7 +310,9 @@ fn fixture_fill_and_flatten_renders_and_cleans_up() {
     let out = ed.save_to_bytes().unwrap();
 
     // Flatten must regenerate appearances (text-show ops present) rather than
-    // bake the empty placeholders.
+    // bake the empty placeholders, where a bundled face can be embedded; with
+    // none the fields keep their appearance.
+    #[cfg(feature = "cjk-form-fonts")]
     assert!(
         contains_ascii(&out, b"Tj") || contains_ascii(&out, b"TJ"),
         "flattened fixture must contain text-show operators for the filled values"

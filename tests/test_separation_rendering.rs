@@ -522,8 +522,9 @@ mod tests {
         assert!(has_partial, "Expected at least one anti-aliased pixel value between 10 and 245");
     }
 
-    /// DeviceRGB content must NOT be converted into CMYK plates —
-    /// the renderer intentionally skips RGB/Gray paths.
+    /// DeviceRGB content is converted to process colorants on a CMYK
+    /// device (§10.3.4–§10.3.5), as the composite path converts it: a 50%
+    /// grey square lays process ink inside the square and none outside.
     fn build_rgb_only_pdf() -> Vec<u8> {
         let content = "0.5 0.5 0.5 rg\n25 25 50 50 re f\n";
         let content_obj =
@@ -537,16 +538,23 @@ mod tests {
     }
 
     #[test]
-    fn devicergb_content_does_not_contribute_to_plates() {
+    fn devicergb_content_separates_into_process_ink_under_its_area() {
         let pdf_bytes = build_rgb_only_pdf();
         let doc = PdfDocument::from_bytes(pdf_bytes).expect("parse PDF");
         let plates = render_separations(&doc, 0, 72).expect("render separations");
+        let at = |plate: &pdf_oxide::rendering::SeparationPlate, x: usize, y: usize| {
+            plate.data[(plate.height as usize - 1 - y) * plate.width as usize + x]
+        };
+        assert!(
+            plates.iter().any(|p| at(p, 50, 50) > 0),
+            "the grey square lays process ink at its centre"
+        );
         for plate in &plates {
-            let nonzero = plate.data.iter().filter(|&&v| v > 0).count();
             assert_eq!(
-                nonzero, 0,
-                "Plate {} should be empty for RGB-only artwork, got {} non-zero pixels",
-                plate.ink_name, nonzero
+                at(plate, 10, 10),
+                0,
+                "plate {} has no ink outside the square",
+                plate.ink_name
             );
         }
     }

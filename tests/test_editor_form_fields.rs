@@ -3,7 +3,7 @@
 //! Tests the ability to add, modify, query, and remove form fields
 //! from existing PDF documents.
 
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, FormFieldValue};
+use pdf_oxide::editor::{DocumentEditor, FormFieldValue};
 use pdf_oxide::geometry::Rect;
 use pdf_oxide::writer::form_fields::{CheckboxWidget, ComboBoxWidget, TextFieldWidget};
 use std::fs;

@@ -15,6 +15,9 @@
 //! Assertions verify only that bytes are produced — fidelity testing
 //! lives in the bulk_round_trip corpus harness.
 
+// Office conversion needs the `office` feature (on by default).
+#![cfg(feature = "office")]
+
 use pdf_oxide::api::Pdf;
 use pdf_oxide::converters::{Margins, OfficeConfig, OfficeConverter};
 use pdf_oxide::document::PdfDocument;

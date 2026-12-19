@@ -1,6 +1,6 @@
 //! Regression test for encrypted PDF with CID TrueType Identity-H fonts.
 //!
-//! Issue #202: `extract_text()` returns empty string for an RC4-encrypted PDF
+//! `extract_text()` returns empty string for an RC4-encrypted PDF
 //! (V=4 with CFM=V2) containing CID TrueType fonts and Identity-H encoding.
 //!
 //! Root causes:
@@ -9,7 +9,7 @@
 //! 2. `CIDToGIDMap` stream was decoded but never decrypted, producing garbage
 //!    GID mappings even when decryption is otherwise correct.
 
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 use pdf_oxide::document::PdfDocument;
 
 /// Verify text extraction works for an encrypted PDF with V=4/CFM=V2 (RC4-128)
@@ -19,14 +19,10 @@ use pdf_oxide::document::PdfDocument;
 /// (PDF Standard Security R=4), which relies on MD5 key derivation. Under the FIPS
 /// build (`--no-default-features --features fips,icc`) that algorithm is deliberately
 /// disabled, so the test is excluded from compilation in that configuration.
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 #[test]
 fn test_encrypted_cid_truetype_extract_text_non_empty() {
     let pdf_path = "tests/fixtures/encrypted_cid_truetype.pdf";
-    if !std::path::Path::new(pdf_path).exists() {
-        eprintln!("Skipping test: fixture not found at {}", pdf_path);
-        return;
-    }
 
     let doc = PdfDocument::open(pdf_path).expect("Failed to open encrypted PDF");
 
@@ -44,7 +40,7 @@ fn test_encrypted_cid_truetype_extract_text_non_empty() {
     // The PDF is an invoice — it must contain extractable text
     assert!(
         !total_text.trim().is_empty(),
-        "extract_text() returned empty for encrypted CID TrueType PDF (issue #202)"
+        "extract_text() returned empty for encrypted CID TrueType PDF"
     );
 
     // Verify we got a reasonable amount of text (not just a few stray characters)

@@ -1,8 +1,19 @@
+// `Pdf` is used only inside methods, at call time, so the import cycle with the
+// package index is harmless in an ES module.
+
+import { writeFileSync } from 'node:fs';
+import { DocumentEditor } from '../document-editor.js';
+import { UnsupportedFeatureException } from '../errors.js';
+import { Pdf, PdfDocument } from '../index.js';
+
 /**
- * Fluent builder for creating PDF documents with configuration
+ * Fluent builder for creating PDF documents from Markdown, HTML or text.
  *
- * Provides a fluent API for configuring PDF document metadata and options
- * before document creation.
+ * A title, author, subject or keywords set on the builder are written into
+ * the document's information dictionary after the factory runs. The factories
+ * take no page size or margins, so a builder with either set refuses to build
+ * with UnsupportedFeatureException instead of dropping them; use
+ * DocumentBuilder for page geometry.
  *
  * @example
  * ```typescript
@@ -10,9 +21,7 @@
  *
  * const pdf = PdfBuilder.create()
  *   .title('My Document')
- *   .author('John Doe')
- *   .subject('PDF Creation')
- *   .keywords(['pdf', 'document', 'example'])
+ *   .author('Jane Doe')
  *   .fromMarkdown('# Content\n\nMarkdown text here');
  *
  * pdf.save('output.pdf');
@@ -33,6 +42,9 @@ interface PdfBuilderConfig {
   };
 }
 
+/** The margin, in points, a builder starts with. */
+const DEFAULT_MARGIN = 36;
+
 export class PdfBuilder {
   private _title?: string;
   private _author?: string;
@@ -40,10 +52,10 @@ export class PdfBuilder {
   private _keywords: string[] = [];
   private _pageSize?: string;
   private _margins: { top: number; right: number; bottom: number; left: number } = {
-    top: 36,
-    bottom: 36,
-    left: 36,
-    right: 36,
+    top: DEFAULT_MARGIN,
+    bottom: DEFAULT_MARGIN,
+    left: DEFAULT_MARGIN,
+    right: DEFAULT_MARGIN,
   };
 
   /**
@@ -66,7 +78,8 @@ export class PdfBuilder {
   }
 
   /**
-   * Sets the document title
+   * Sets the document title, written into the document information
+   * dictionary after the factory builds the document
    * @param title - The document title
    * @returns This builder for chaining
    *
@@ -84,7 +97,8 @@ export class PdfBuilder {
   }
 
   /**
-   * Sets the document author
+   * Sets the document author, written into the document information
+   * dictionary after the factory builds the document
    * @param author - The author name
    * @returns This builder for chaining
    *
@@ -102,7 +116,8 @@ export class PdfBuilder {
   }
 
   /**
-   * Sets the document subject
+   * Sets the document subject, written into the document information
+   * dictionary after the factory builds the document
    * @param subject - The document subject
    * @returns This builder for chaining
    *
@@ -120,7 +135,8 @@ export class PdfBuilder {
   }
 
   /**
-   * Sets the document keywords
+   * Sets the document keywords, written into the document information
+   * dictionary after the factory builds the document
    * @param keywords - Array of keywords
    * @returns This builder for chaining
    *
@@ -159,7 +175,9 @@ export class PdfBuilder {
   }
 
   /**
-   * Sets the default page size
+   * Sets the default page size. The Markdown, HTML and text factories cannot
+   * apply a page size, so a factory call on a builder with one set throws
+   * UnsupportedFeatureException
    * @param pageSize - Page size name (e.g., 'Letter', 'A4', 'Legal')
    * @returns This builder for chaining
    *
@@ -178,7 +196,9 @@ export class PdfBuilder {
   }
 
   /**
-   * Sets page margins
+   * Sets page margins. The Markdown, HTML and text factories cannot apply
+   * margins, so a factory call on a builder with non-default margins throws
+   * UnsupportedFeatureException
    * @param top - Top margin in points
    * @param right - Right margin in points
    * @param bottom - Bottom margin in points
@@ -210,16 +230,12 @@ export class PdfBuilder {
    * ```
    */
   fromMarkdown(markdown: string): any {
-    // Note: Using any for Pdf type to avoid circular dependency
-    const { Pdf } = require('../index.js');
-
     if (typeof markdown !== 'string') {
       throw new Error('Markdown must be a string');
     }
 
-    const pdf = Pdf.fromMarkdown(markdown);
-    this._applyConfiguration(pdf);
-    return pdf;
+    this._refuseUnappliedSettings('fromMarkdown');
+    return this._withMetadata(Pdf.fromMarkdown(markdown));
   }
 
   /**
@@ -234,15 +250,12 @@ export class PdfBuilder {
    * ```
    */
   fromHtml(html: string): any {
-    const { Pdf } = require('../index.js');
-
     if (typeof html !== 'string') {
       throw new Error('HTML must be a string');
     }
 
-    const pdf = Pdf.fromHtml(html);
-    this._applyConfiguration(pdf);
-    return pdf;
+    this._refuseUnappliedSettings('fromHtml');
+    return this._withMetadata(Pdf.fromHtml(html));
   }
 
   /**
@@ -257,22 +270,17 @@ export class PdfBuilder {
    * ```
    */
   fromText(text: string): any {
-    const { Pdf } = require('../index.js');
-
     if (typeof text !== 'string') {
       throw new Error('Text must be a string');
     }
 
-    const pdf = Pdf.fromText(text);
-    this._applyConfiguration(pdf);
-    return pdf;
+    this._refuseUnappliedSettings('fromText');
+    return this._withMetadata(Pdf.fromText(text));
   }
 
   fromHtmlCss(html: string, css: string, fontBytes: Buffer | Uint8Array): any {
-    const { Pdf } = require('../index.js');
-    const pdf = Pdf.fromHtmlCss(html, css, fontBytes);
-    this._applyConfiguration(pdf);
-    return pdf;
+    this._refuseUnappliedSettings('fromHtmlCss');
+    return this._withMetadata(Pdf.fromHtmlCss(html, css, fontBytes));
   }
 
   fromHtmlCssWithFonts(
@@ -281,10 +289,8 @@ export class PdfBuilder {
     families: string[],
     fonts: (Buffer | Uint8Array)[]
   ): any {
-    const { Pdf } = require('../index.js');
-    const pdf = Pdf.fromHtmlCssWithFonts(html, css, families, fonts);
-    this._applyConfiguration(pdf);
-    return pdf;
+    this._refuseUnappliedSettings('fromHtmlCssWithFonts');
+    return this._withMetadata(Pdf.fromHtmlCssWithFonts(html, css, families, fonts));
   }
 
   /**
@@ -299,15 +305,8 @@ export class PdfBuilder {
    * ```
    */
   async fromMarkdownAsync(markdown: string): Promise<any> {
-    const { Pdf } = require('../index.js');
-
-    if (typeof markdown !== 'string') {
-      throw new Error('Markdown must be a string');
-    }
-
-    const pdf = await Pdf.fromMarkdownAsync(markdown);
-    this._applyConfiguration(pdf);
-    return pdf;
+    // The native factory is synchronous; this runs it on the calling thread.
+    return this.fromMarkdown(markdown);
   }
 
   /**
@@ -322,15 +321,8 @@ export class PdfBuilder {
    * ```
    */
   async fromHtmlAsync(html: string): Promise<any> {
-    const { Pdf } = require('../index.js');
-
-    if (typeof html !== 'string') {
-      throw new Error('HTML must be a string');
-    }
-
-    const pdf = await Pdf.fromHtmlAsync(html);
-    this._applyConfiguration(pdf);
-    return pdf;
+    // The native factory is synchronous; this runs it on the calling thread.
+    return this.fromHtml(html);
   }
 
   /**
@@ -345,15 +337,8 @@ export class PdfBuilder {
    * ```
    */
   async fromTextAsync(text: string): Promise<any> {
-    const { Pdf } = require('../index.js');
-
-    if (typeof text !== 'string') {
-      throw new Error('Text must be a string');
-    }
-
-    const pdf = await Pdf.fromTextAsync(text);
-    this._applyConfiguration(pdf);
-    return pdf;
+    // The native factory is synchronous; this runs it on the calling thread.
+    return this.fromText(text);
   }
 
   /**
@@ -374,25 +359,89 @@ export class PdfBuilder {
   }
 
   /**
-   * Applies builder configuration to a PDF document
-   * @param pdf - The PDF document to configure
+   * Throws when a page size or margins are set: the factories take only the
+   * content, so either would otherwise be dropped while the build reports
+   * success.
    * @private
    */
-  private _applyConfiguration(pdf: any): void {
-    // Apply metadata properties if set
-    if (this._title !== undefined) {
-      pdf.title = this._title;
-    }
-    if (this._author !== undefined) {
-      pdf.author = this._author;
-    }
-    if (this._subject !== undefined) {
-      pdf.subject = this._subject;
-    }
-    if (this._keywords.length > 0) {
-      pdf.keywords = [...this._keywords];
+  private _refuseUnappliedSettings(factory: string): void {
+    const set: string[] = [];
+    if (this._pageSize !== undefined) set.push('pageSize');
+    if (Object.values(this._margins).some((v) => v !== DEFAULT_MARGIN)) set.push('margins');
+    if (set.length > 0) {
+      throw new UnsupportedFeatureException(
+        `PdfBuilder.${factory} cannot apply ${set.join(', ')}: the factory takes only the ` +
+          'content. Use DocumentBuilder for page geometry.'
+      );
     }
   }
+
+  /**
+   * Writes the builder's title, author, subject and keywords into `pdf`
+   * through the document editor. With none set, `pdf` is returned as built;
+   * otherwise a {@link BuiltPdf} over the edited bytes.
+   * @private
+   */
+  private _withMetadata(pdf: any): any {
+    if (
+      this._title === undefined &&
+      this._author === undefined &&
+      this._subject === undefined &&
+      this._keywords.length === 0
+    ) {
+      return pdf;
+    }
+    let bytes: Buffer;
+    try {
+      bytes = pdf.saveToBytes();
+    } finally {
+      pdf.close();
+    }
+    const editor = DocumentEditor.openFromBytes(bytes);
+    try {
+      if (this._title !== undefined) editor.setTitle(this._title);
+      if (this._author !== undefined) editor.setAuthor(this._author);
+      if (this._subject !== undefined) editor.setSubject(this._subject);
+      if (this._keywords.length > 0) editor.setKeywords(this._keywords.join(', '));
+      return new BuiltPdf(editor.saveToBytes());
+    } finally {
+      editor.close();
+    }
+  }
+}
+
+/**
+ * A document a {@link PdfBuilder} built and then wrote metadata into. It has
+ * the save methods of the factory result, over the edited bytes.
+ */
+export class BuiltPdf {
+  private readonly _bytes: Buffer;
+
+  constructor(bytes: Buffer) {
+    this._bytes = bytes;
+  }
+
+  saveToBytes(): Buffer {
+    return Buffer.from(this._bytes);
+  }
+
+  save(path: string): void {
+    writeFileSync(path, this._bytes);
+  }
+
+  pageCount(): number {
+    const doc = PdfDocument.openFromBuffer(this._bytes);
+    try {
+      return doc.pageCount();
+    } finally {
+      doc.close();
+    }
+  }
+
+  /** Nothing native is held; present so the result closes like the factory's. */
+  close(): void {}
+
+  [Symbol.dispose](): void {}
 }
 
 /**

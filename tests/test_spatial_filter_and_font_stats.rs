@@ -8,6 +8,9 @@
 //! `dominant_em` and related metrics so callers can compute font-size ratios
 //! for heading detection and layout analysis.
 
+#[path = "common/corpus.rs"]
+mod corpus;
+
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::geometry::Rect;
 use pdf_oxide::layout::{PageFontStats, RectFilterMode};
@@ -269,15 +272,23 @@ fn page_font_stats_empty_page_returns_default() {
 /// After the fix, extract_spans_excluding_rects with a figure bbox must
 /// return fewer spans than extract_spans (the baseline).
 #[test]
-#[ignore = "requires /tmp/docling.pdf"]
-fn docling_figure_exclusion_reduces_span_count() {
-    let bytes = match std::fs::read("/tmp/docling.pdf") {
-        Ok(b) => b,
-        Err(_) => {
-            eprintln!("SKIP: /tmp/docling.pdf not found");
-            return;
-        },
-    };
+#[cfg_attr(not(feature = "corpus-tests"), ignore = "set PDF_OXIDE_CORPUS")]
+fn test_figure_rect_exclusion_reduces_span_count() {
+    // Ignored by default, so its absence is a deliberate choice rather than an
+    // accident — and when it IS run, a missing file fails rather than
+    // returning quietly. A test that cannot find its fixture must not report
+    // success.
+    let (path, warning) = corpus_document_path(
+        std::env::var("PDF_OXIDE_CORPUS").ok().as_deref(),
+        std::env::var("PDF_OXIDE_CORPUS_FILE").ok().as_deref(),
+        || corpus::document("docling.pdf"),
+    );
+    if let Some(warning) = warning {
+        eprintln!("warning: {warning}");
+    }
+    let path = path.display().to_string();
+    let bytes =
+        std::fs::read(&path).unwrap_or_else(|e| panic!("fixture {path} could not be read: {e}"));
     let doc = PdfDocument::from_bytes(bytes).expect("open docling.pdf");
     let page_count = doc.page_count().unwrap_or(0);
 
@@ -285,10 +296,7 @@ fn docling_figure_exclusion_reduces_span_count() {
     // We use a large exclusion zone covering the bottom half of the first page.
     // Exact coordinates don't matter — the important thing is that the API
     // does not panic and returns fewer spans than the unfiltered call.
-    if page_count == 0 {
-        eprintln!("SKIP: docling.pdf has 0 pages");
-        return;
-    }
+    assert!(page_count > 0, "the named PDF has pages");
     let (llx, lly, urx, ury) = doc
         .get_page_media_box(0)
         .unwrap_or((0.0, 0.0, 595.0, 842.0));
@@ -319,4 +327,60 @@ fn docling_figure_exclusion_reduces_span_count() {
         all_spans.len(),
         filtered_spans.len()
     );
+}
+
+/// The document this test reads: found under `PDF_OXIDE_CORPUS` when that is
+/// set, else the file the former `PDF_OXIDE_CORPUS_FILE` names (deprecated).
+/// When both are set and the file is not the one found, the corpus wins and
+/// the warning names both variables.
+fn corpus_document_path(
+    corpus: Option<&str>,
+    former_file: Option<&str>,
+    find: impl FnOnce() -> std::path::PathBuf,
+) -> (std::path::PathBuf, Option<String>) {
+    let former_file = former_file.filter(|f| !f.is_empty());
+    match (corpus.filter(|c| !c.is_empty()), former_file) {
+        (Some(_), former) => {
+            let found = find();
+            let warning = former
+                .filter(|f| std::path::Path::new(f) != found)
+                .map(|f| {
+                    format!(
+                        "PDF_OXIDE_CORPUS_FILE ({f}) differs from the document found under \
+                     PDF_OXIDE_CORPUS ({}); PDF_OXIDE_CORPUS wins. Unset PDF_OXIDE_CORPUS_FILE.",
+                        found.display()
+                    )
+                });
+            (found, warning)
+        },
+        (None, Some(f)) => (
+            std::path::PathBuf::from(f),
+            Some(
+                "PDF_OXIDE_CORPUS_FILE is deprecated; put the document under PDF_OXIDE_CORPUS"
+                    .to_string(),
+            ),
+        ),
+        (None, None) => (find(), None),
+    }
+}
+
+#[test]
+fn test_the_corpus_root_wins_over_the_former_file_variable() {
+    let found = std::path::PathBuf::from("/corpus/doc.pdf");
+    // Only the new name: the document under it, quietly.
+    let (path, warning) = corpus_document_path(Some("/corpus"), None, || found.clone());
+    assert_eq!(path, found);
+    assert_eq!(warning, None);
+    // Both, disagreeing: the new name wins and the warning names both.
+    let (path, warning) =
+        corpus_document_path(Some("/corpus"), Some("/elsewhere/doc.pdf"), || found.clone());
+    assert_eq!(path, found);
+    let warning = warning.expect("a warning naming both variables");
+    assert!(warning.contains("PDF_OXIDE_CORPUS_FILE") && warning.contains("PDF_OXIDE_CORPUS"));
+    // Only the former name: it is read, with a deprecation warning.
+    let (path, warning) = corpus_document_path(None, Some("/elsewhere/doc.pdf"), || found.clone());
+    assert_eq!(path, std::path::PathBuf::from("/elsewhere/doc.pdf"));
+    assert!(warning
+        .expect("a deprecation warning")
+        .contains("deprecated"));
 }

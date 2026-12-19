@@ -1,4 +1,4 @@
-//! Structured per-page extraction (`extract_structured`) — issue #536.
+//! Structured per-page extraction (`extract_structured`) — an earlier report.
 //!
 //! `PdfDocument::extract_structured(page)` returns a [`StructuredPage`]: the
 //! page's text grouped into typed [`StructuredRegion`]s (body blocks, headings,
@@ -61,7 +61,7 @@ pub struct StructuredRegion {
     /// Logical section index from the nearest `Sect`/`Art`/`Part` structure
     /// ancestor (ISO 32000-1:2008 §14.8.4.2) — the spec-authoritative,
     /// page-independent grouping, so a chapter that continues across pages
-    /// keeps one `section_id` (#734 §5/§6). `None` for untagged PDFs or content
+    /// keeps one `section_id` (§5/§6). `None` for untagged PDFs or content
     /// outside any section.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub section_id: Option<usize>,
@@ -131,20 +131,14 @@ fn is_marginal_label(text: &str) -> bool {
     if t.is_empty() || t.chars().count() > 4 {
         return false;
     }
-    let is_arabic = t.chars().all(|c| c.is_ascii_digit());
+    // A numeral in any script's digits: verse numbers are set in the text's own.
+    let is_arabic = t
+        .chars()
+        .all(|c| crate::text::numerals::digit_value(c).is_some());
     let is_roman = !t.is_empty()
         && t.chars()
             .all(|c| matches!(c, 'i' | 'v' | 'x' | 'l' | 'c' | 'd' | 'm'));
     is_arabic || is_roman
-}
-
-/// Union of two rectangles (corner-based).
-fn rect_union(a: &Rect, b: &Rect) -> Rect {
-    let x0 = a.x.min(b.x);
-    let y0 = a.y.min(b.y);
-    let x1 = (a.x + a.width).max(b.x + b.width);
-    let y1 = (a.y + a.height).max(b.y + b.height);
-    Rect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
 /// A column-body line spans at most ≈ half the content width (one column minus
@@ -176,15 +170,13 @@ const COLUMN_BRIDGE_FRACTION: f32 = 0.6;
 /// dropped before the sweep: a full-width book title, running head, or
 /// horizontal rule literally spans both columns and the gutter, so its extent
 /// bridges the corridor in the 1-D projection and hides an otherwise obvious
-/// split (issue #734 — KJF reference Bible, where the merged book-title line
+/// split (— KJF reference Bible, where the merged book-title line
 /// `"Le Troisième Livre de Moïse Appelé GENÈSE"` collapsed the gutter to
 /// nothing). A column-body line never exceeds roughly half the content width;
 /// only cross-column chrome does, so excluding it is safe and is what lets the
 /// edge corridor survive for short, ragged verse columns.
 fn detect_gutter_x(body: &[&TextSpan], page_width: f32) -> Option<f32> {
-    /// A column gutter is a true empty channel; ordinary inter-word/-glyph gaps
-    /// are both narrower and crossed by other lines, so they never survive.
-    const MIN_GUTTER_PT: f32 = 8.0;
+    use crate::layout::column_thresholds::PROJECTED_CORRIDOR_MIN_PT;
     /// Each side must hold at least a small line or two — a single off-margin
     /// token is not a column. The empty-corridor + near-middle gates do the real
     /// false-positive rejection.
@@ -254,7 +246,7 @@ fn detect_gutter_x(body: &[&TextSpan], page_width: f32) -> Option<f32> {
 
     let rel = best_mid / page_width;
     let right_count = boxes.len() - left_count;
-    if best_gap >= MIN_GUTTER_PT
+    if best_gap >= PROJECTED_CORRIDOR_MIN_PT
         && (0.3..=0.7).contains(&rel)
         && left_count >= MIN_SIDE_SPANS
         && right_count >= MIN_SIDE_SPANS
@@ -266,7 +258,7 @@ fn detect_gutter_x(body: &[&TextSpan], page_width: f32) -> Option<f32> {
 }
 
 /// Build a [`StructuredPage`] from reading-order spans + page dimensions.
-/// Column-detection mode for `build_structured_page_with_mode` (issue #734
+/// Column-detection mode for `build_structured_page_with_mode` (an earlier report
 /// Fix 3). The geometric column split is heuristic — ISO 32000-1:2008 defines
 /// no reading order for untagged content (§14.8.2.3) — so a consumer who knows
 /// their layout may override the heuristic. This override applies only to the
@@ -310,7 +302,7 @@ pub(crate) fn build_structured_page(
 }
 
 /// Build a [`StructuredPage`] with an explicit column-detection [`ColumnMode`]
-/// (issue #734 Fix 3). `Auto` runs the gutter heuristic; `Two` forces a split
+/// (Fix 3). `Auto` runs the gutter heuristic; `Two` forces a split
 /// (detected gutter, else page midpoint); `Single` suppresses columns.
 ///
 /// Test-only convenience over [`build_structured_page_full`].
@@ -335,7 +327,7 @@ pub(crate) fn build_structured_page_with_mode(
 /// Build a [`StructuredPage`] with both a column [`ColumnMode`] and tagged
 /// structure facts ([`McidStructInfo`]): `Lbl` MCIDs become `MarginalLabel`
 /// regions and each region carries its `Sect`/`Art`/`Part` section index
-/// (ISO 32000-1:2008 §14.8.4 — issue #734 §4/§5/§6). For untagged PDFs the
+/// (ISO 32000-1:2008 §14.8.4 — an earlier report §4/§5/§6). For untagged PDFs the
 /// info is empty and this behaves exactly like the geometric path.
 pub(crate) fn build_structured_page_full(
     page_index: usize,
@@ -361,7 +353,7 @@ pub(crate) fn build_structured_page_full(
 
     // Body content width over the same finite, non-empty spans the detector
     // uses, so a full-width title/rule (a gutter-bridging span) is assigned no
-    // column rather than being forced to one side by its centre (#734).
+    // column rather than being forced to one side by its centre.
     let (content_min, content_max) = body_refs
         .iter()
         .filter(|s| {
@@ -385,13 +377,38 @@ pub(crate) fn build_structured_page_full(
     };
 
     let mut regions: Vec<StructuredRegion> = Vec::new();
+    // The region the previous span went into, for the continuation test below.
+    let mut last_region: Option<usize> = None;
     for span in spans {
         if span.text.trim().is_empty() {
             continue;
         }
+        // A span that abuts the previous one on its line — no horizontal gap
+        // beyond kerning, no space glyph at the seam — continues the previous
+        // span's word: a producer drew one word as several runs (§9.4.3 leaves
+        // the grouping of strings to it). It joins that span's region with no
+        // space, whatever its own text would have been classified as; judged
+        // alone, the last digit of `811` drawn as `(1)` was a marginal label.
+        if let Some(i) = last_region {
+            let region = &mut regions[i];
+            let prev = region.spans.last().expect("a region holds its spans");
+            let same_line = crate::pipeline::converters::line_separation_y(prev, &span)
+                < prev.font_size.max(span.font_size) * 0.5;
+            let seam_has_space = prev.text.ends_with(char::is_whitespace)
+                || span.text.starts_with(char::is_whitespace);
+            if same_line
+                && !seam_has_space
+                && !crate::pipeline::converters::has_horizontal_gap(prev, &span)
+            {
+                region.text.push_str(span.text.trim_end());
+                region.bbox = region.bbox.union(&span.bbox);
+                region.spans.push(span);
+                continue;
+            }
+        }
         // Tagged-structure roles (ISO 32000-1:2008 §14.8.4) take precedence over
         // the geometric/textual heuristics: an `Lbl` marked-content sequence is
-        // authoritatively a label/numeral (§14.8.4.3.3 — #734 §4).
+        // authoritatively a label/numeral (§14.8.4.3.3 — an earlier report §4).
         let mcid = span.mcid;
         let is_lbl = mcid.is_some_and(|m| struct_info.lbl.contains(&m));
         let kind = if is_lbl {
@@ -403,14 +420,14 @@ pub(crate) fn build_structured_page_full(
             RegionRole::BodyBlock | RegionRole::MarginalLabel => column_of(&span),
             _ => None,
         };
-        // Nearest Sect/Art/Part section (§14.8.4.2 — #734 §5/§6).
+        // Nearest Sect/Art/Part section (§14.8.4.2 — an earlier report §5/§6).
         let section = mcid.and_then(|m| struct_info.section.get(&m).copied());
 
         // Region grouping:
         //  * A column-tagged body span (`col` is `Some`) merges into the FIRST
         //    region of the same role + column (+ section) so a two-column page
         //    yields one region per column — left column whole, then right —
-        //    instead of interleaved per-line regions (#734 Fix 1). The per-column
+        //    instead of interleaved per-line regions (Fix 1). The per-column
         //    spans arrive in reading (y) order, so each region's text is the
         //    column read top-to-bottom. A section change forces a new region so
         //    chapters stay separate.
@@ -432,10 +449,12 @@ pub(crate) fn build_structured_page_full(
             let r = &mut regions[i];
             r.text.push(' ');
             r.text.push_str(span.text.trim());
-            r.bbox = rect_union(&r.bbox, &span.bbox);
+            r.bbox = r.bbox.union(&span.bbox);
             r.spans.push(span);
+            last_region = Some(i);
             continue;
         }
+        last_region = Some(regions.len());
         regions.push(StructuredRegion {
             kind,
             text: span.text.trim().to_string(),
@@ -474,7 +493,7 @@ mod tests {
         }
     }
 
-    /// Faithful reproduction of issue #734 — KJF reference-Bible page 11
+    /// Faithful reproduction of KJF reference-Bible page 11
     /// (Genesis 1), 432 pt wide. Left column = verses 1–13 at x≈57.6, right
     /// column = verses 14–25 at x≈230.5, with a ≈30 pt gutter. Distinguishing
     /// features that the existing word-level synthetic test does NOT have, taken
@@ -558,6 +577,10 @@ mod tests {
         assert!(is_marginal_label("iv"));
         assert!(!is_marginal_label("Genesis"));
         assert!(!is_marginal_label("12345")); // too long
+                                              // In a text's own digits.
+        assert!(is_marginal_label("١٢"));
+        assert!(is_marginal_label("१२"));
+        assert!(!is_marginal_label("河水"));
     }
 
     #[test]
@@ -618,7 +641,7 @@ mod tests {
 
     /// `ColumnMode::Two` forces a two-column split even on a layout the
     /// conservative `Auto` heuristic rejects (here: too few spans to detect a
-    /// gutter). The split falls back to the page midpoint (#734 Fix 3).
+    /// gutter). The split falls back to the page midpoint (Fix 3).
     #[test]
     fn column_mode_two_forces_split_when_auto_rejects() {
         let pw = 432.0;
@@ -646,7 +669,7 @@ mod tests {
     }
 
     /// `ColumnMode::Single` suppresses column detection on a layout `Auto` would
-    /// split — every region gets `column_index == None` (#734 Fix 3).
+    /// split — every region gets `column_index == None` (Fix 3).
     #[test]
     fn column_mode_single_suppresses_clear_columns() {
         let pw = 612.0;

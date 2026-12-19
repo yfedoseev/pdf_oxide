@@ -920,9 +920,9 @@ impl Table {
     /// Render the table to a list of high-level `ContentElement`s.
     ///
     /// This is the blessed path for the fluent `FluentPageBuilder::table`
-    /// surface (#393). Emitting `ContentElement::Text` + `ContentElement::
+    /// surface. Emitting `ContentElement::Text` + `ContentElement::
     /// Path` rather than writing raw content-stream ops lets the writer's
-    /// subsetter (v0.3.38 #385) re-key glyph IDs for dynamically-added
+    /// subsetter (v0.3.38 an earlier report) re-key glyph IDs for dynamically-added
     /// CJK cell text — raw `ContentStreamBuilder.text()` bypasses that
     /// dispatch and would corrupt subset embedding.
     ///
@@ -939,7 +939,7 @@ impl Table {
             ContentElement, FontSpec, PathContent, PathOperation, TextContent, TextStyle,
         };
         use crate::geometry::Rect;
-        use crate::layout::Color;
+        use crate::model::Color;
 
         // y is top of table (paragraph/text convention — y decreases
         // going down a page).
@@ -1110,7 +1110,7 @@ impl Table {
     ) {
         use crate::elements::{ContentElement, PathContent, PathOperation};
         use crate::geometry::Rect;
-        use crate::layout::Color;
+        use crate::model::Color;
 
         let mut push_line = |x1: f32, y1: f32, x2: f32, y2: f32, style: &TableBorderStyle| {
             if style.width <= 0.0 {

@@ -1,5 +1,4 @@
-//! Split a PDF into multiple PDFs at outline (bookmark) boundaries
-//! (issue #482).
+//! Split a PDF into multiple PDFs at outline (bookmark) boundaries.
 //!
 //! This module is pure orchestration: it turns a parsed outline +
 //! page count into a deterministic set of half-open page-range
@@ -288,7 +287,7 @@ pub fn split_by_bookmarks_to_bytes(
 /// returning the written paths in document order. Creates `dir` if
 /// missing. The CLI uses this.
 ///
-/// NOTE (deviation from #482 plan §4): the planned `password` parameter
+/// NOTE (deviation from an earlier report plan §4): the planned `password` parameter
 /// is omitted in v0.3.50. This helper `std::fs::read`s `src_path` and
 /// operates on **raw bytes** — it does NOT decrypt, so encrypted inputs
 /// are unsupported here. The CLI does not silently ignore a password:
@@ -323,11 +322,7 @@ mod tests {
     use super::*;
 
     fn item(title: &str, page: Option<usize>, children: Vec<OutlineItem>) -> OutlineItem {
-        OutlineItem {
-            title: title.to_string(),
-            dest: page.map(Destination::PageIndex),
-            children,
-        }
+        OutlineItem::new(title.to_string(), page.map(Destination::PageIndex), children)
     }
 
     #[test]
@@ -467,7 +462,7 @@ mod tests {
         assert!(matches!(err2, Error::InvalidOperation(_)));
     }
 
-    /// Cross-binding wire-shape golden. Every #482 surface (C-ABI →
+    /// Cross-binding wire-shape golden. Every an earlier report surface (C-ABI →
     /// Go/C#/Node, WASM, Python) marshals `BookmarkSegment` through
     /// this exact JSON shape; a field rename/reorder would silently
     /// break all of them at once. This is the single source of truth

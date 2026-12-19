@@ -57,7 +57,7 @@ fn render_page_fit_rejects_zero_box() {
     assert!(render_page_fit(&doc, 0, 100, 0, &RenderOptions::with_dpi(72)).is_err());
 }
 
-// ── Issue #480 regressions ──────────────────────────────────────────────────
+// ── an earlier report regressions ──────────────────────────────────────────────────
 //
 // setup() produces a Letter page (612×792 pt).
 //

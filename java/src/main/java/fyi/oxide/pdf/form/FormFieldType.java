@@ -6,7 +6,7 @@ package fyi.oxide.pdf.form;
 
 /**
  * The five PDF AcroForm field types per PDF 32000-1 §12.7. XFA-only
- * fields are not exposed in v0.3.53 — they collapse to {@link #TEXT}
+ * fields are not exposed — they collapse to {@link #TEXT}
  * for read purposes and refuse writes (the Rust core's
  * `set_form_field_value` returns an unsupported error).
  */

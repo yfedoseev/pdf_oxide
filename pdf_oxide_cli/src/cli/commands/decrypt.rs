@@ -1,8 +1,8 @@
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+use pdf_oxide::editor::SaveOptions;
 use std::path::Path;
 
-pub fn run(file: &Path, _password: &str, output: Option<&Path>) -> pdf_oxide::Result<()> {
-    let mut editor = DocumentEditor::open(file)?;
+pub fn run(file: &Path, password: &str, output: Option<&Path>) -> pdf_oxide::Result<()> {
+    let mut editor = super::open_editor(file, Some(password))?;
 
     let out_path = output
         .map(|p| p.to_path_buf())
@@ -17,7 +17,7 @@ pub fn run(file: &Path, _password: &str, output: Option<&Path>) -> pdf_oxide::Re
         },
     )?;
 
-    eprintln!("Decrypted {} -> {}", file.display(), out_path.display());
+    status!("Decrypted {} -> {}", file.display(), out_path.display());
 
     Ok(())
 }

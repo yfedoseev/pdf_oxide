@@ -15,12 +15,13 @@ mod ccitt_params {
     }
 
     #[test]
+    #[ignore] // the scanned_samples corpus is not distributed
     fn inspect_pride_prejudice_ccitt_parameters() {
         let pdf_path = "scanned_samples/pride_prejudice.pdf";
-        if !std::path::Path::new(pdf_path).exists() {
-            println!("PDF not found: {}", pdf_path);
-            return;
-        }
+        assert!(
+            std::path::Path::new(pdf_path).exists(),
+            "the scanned_samples corpus is not distributed; run with --ignored where it is present"
+        );
 
         println!("\n╔═══════════════════════════════════════════════════════════════╗");
         println!("║  CCITT PARAMETER ANALYSIS - Pride & Prejudice PDF             ║");

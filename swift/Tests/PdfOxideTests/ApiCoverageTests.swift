@@ -93,6 +93,29 @@ final class ApiCoverageTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(tables.count, 0)
     }
 
+    // A project-generated fixture whose page draws one image.
+    func testEmbeddedImagesReportBboxRotationAndMatrix() throws {
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()  // PdfOxideTests
+            .deletingLastPathComponent()  // Tests
+            .deletingLastPathComponent()  // swift
+            .deletingLastPathComponent()  // repo root
+            .appendingPathComponent("tests/fixtures/ocr/auto_image_text_en.pdf").path
+        let doc = try Document.open(fixture)
+        let images = try doc.embeddedImages(0)
+        XCTAssertFalse(images.isEmpty)
+        for image in images {
+            let bbox: Bbox? = image.bbox
+            if let bbox {
+                _ = [bbox.x, bbox.y, bbox.width, bbox.height]
+            }
+            let rotation: Int = image.rotation
+            _ = rotation
+            let matrix: [Double] = image.matrix
+            XCTAssertEqual(matrix.count, 6)
+        }
+    }
+
     // ── Phase-2 element extraction ───────────────────────────────────────────
     func testPhase2Extraction() throws {
         let doc = try Document.openFromBytes(try samplePdf())
@@ -643,6 +666,12 @@ final class ApiCoverageTests: XCTestCase {
         }
         expectReturnOrPdfError("classifyPage") { _ = try doc.classifyPage(0) }
         expectReturnOrPdfError("classifyDocument") { _ = try doc.classifyDocument() }
+        expectReturnOrPdfError("structuredWarningsJson") { _ = try doc.structuredWarningsJson() }
+        expectReturnOrPdfError("takeStructuredWarningsJson") {
+            _ = try doc.takeStructuredWarningsJson()
+        }
+        expectReturnOrPdfError("structuredWarnings") { _ = try doc.structuredWarnings() }
+        expectReturnOrPdfError("takeStructuredWarnings") { _ = try doc.takeStructuredWarnings() }
     }
 
     // ── Final phase: header / footer / artifact removal ──────────────────────
@@ -656,6 +685,33 @@ final class ApiCoverageTests: XCTestCase {
         expectReturnOrPdfError("removeArtifacts") { _ = try doc.removeArtifacts(threshold: 0.5) }
     }
 
+    // ── Viewer settings and the open action ─────────────────────────────────
+    private func fixturePath(_ name: String) -> String {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("tests/fixtures/\(name)").path
+    }
+
+    func testViewerSettingsAndOpenAction() throws {
+        let doc = try Document.open(fixturePath("viewer_settings_open_action.pdf"))
+        let settings = try doc.viewerSettings()
+        XCTAssertEqual(settings["page_mode"] as? String, "UseOutlines")
+        XCTAssertEqual(settings["page_layout"] as? String, "TwoColumnLeft")
+        let prefs = settings["preferences"] as? [String: Any]
+        XCTAssertEqual(prefs?["hide_toolbar"] as? Bool, true)
+        XCTAssertEqual(prefs?["right_to_left"] as? Bool, true)
+        let action = try XCTUnwrap(try doc.openAction())
+        XCTAssertEqual(action["kind"] as? String, "destination")
+        let dest = action["destination"] as? [String: Any]
+        XCTAssertEqual(dest?["type"] as? String, "explicit")
+        XCTAssertEqual(dest?["page"] as? Int, 0)
+        XCTAssertEqual(dest?["fit"] as? String, "Fit")
+
+        let plain = try Document.open(fixturePath("simple.pdf"))
+        XCTAssertNil(try plain.openAction())
+    }
+
     // ── Final phase: forms ───────────────────────────────────────────────────
     func testFormsCoverage() throws {
         let doc = try Document.openFromBytes(try samplePdf())
@@ -665,17 +721,20 @@ final class ApiCoverageTests: XCTestCase {
             for f in fields { _ = f.name; _ = f.value; _ = f.type; _ = f.readonly; _ = f.required }
         }
         expectReturnOrPdfError("exportFormData") { _ = try doc.exportFormData(formatType: 0) }
-        expectReturnOrPdfError("importFormData") { _ = try doc.importFormData("/nonexistent.fdf") }
-        expectReturnOrPdfError("importFormFromFile") {
-            _ = try doc.importFormFromFile("/nonexistent.fdf")
-        }
 
         let editor = try DocumentEditor.openFromBytes(try samplePdf())
-        let fdf: [UInt8] = Array("%FDF-1.2\n".utf8)
-        expectReturnOrPdfError("importFdfBytes") { _ = try editor.importFdfBytes(fdf) }
-        expectReturnOrPdfError("importXfdfBytes") {
-            _ = try editor.importXfdfBytes(Array("<xfdf/>".utf8))
-        }
+        // Form data the form has no field for is accepted (a name it lacks is skipped)...
+        let fdf: [UInt8] = Array(
+            "%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [ << /T (unknown) /V (x) >> ] >> >>\nendobj\n"
+                .utf8)
+        let xfdf: [UInt8] = Array(
+            "<xfdf xmlns=\"http://ns.adobe.com/xfdf/\"><fields><field name=\"unknown\"><value>x</value></field></fields></xfdf>"
+                .utf8)
+        XCTAssertNoThrow(try editor.importFdfBytes(fdf))
+        XCTAssertNoThrow(try editor.importXfdfBytes(xfdf))
+        // ...and bytes that are not form data are an error.
+        XCTAssertThrowsError(try editor.importFdfBytes(Array("not an fdf".utf8)))
+        XCTAssertThrowsError(try editor.importXfdfBytes(Array("not xml".utf8)))
     }
 
     // ── Final phase: structure & metadata ────────────────────────────────────
@@ -684,6 +743,12 @@ final class ApiCoverageTests: XCTestCase {
         expectReturnOrPdfError("outline") { _ = try doc.outline() }
         expectReturnOrPdfError("pageLabels") { _ = try doc.pageLabels() }
         expectReturnOrPdfError("xmpMetadata") { _ = try doc.xmpMetadata() }
+        let info = try doc.documentInfo()
+        let fields = [
+            info.title, info.author, info.subject, info.keywords,
+            info.creator, info.producer, info.creationDate, info.modificationDate,
+        ]
+        XCTAssertEqual(fields.count, 8)
         expectReturnOrPdfError("sourceBytes") {
             XCTAssertGreaterThanOrEqual(try doc.sourceBytes().count, 0)
         }

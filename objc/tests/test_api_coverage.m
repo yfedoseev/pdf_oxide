@@ -4,8 +4,10 @@
 #import "POXPdfOxide.h"
 #import <Foundation/Foundation.h>
 #include <execinfo.h>
+#include <math.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 // Print a symbolicated backtrace if a coverage call crashes, so CI shows which
@@ -19,6 +21,12 @@ static void crash_handler(int sig) {
     backtrace_symbols_fd(frames, n, STDERR_FILENO);
     _exit(139);
 }
+
+// The shared document's worker counters, for the bounded-width check.
+@interface POXSharedDocument (POXTesting)
+- (NSInteger)POX_peakWorkers;
+- (NSInteger)POX_submittedCalls;
+@end
 
 static int g_failures = 0;
 #define CHECK(cond)                                                                    \
@@ -35,6 +43,47 @@ static NSData* samplePdf(void) {
         fromMarkdown:@"# Coverage Doc\n\nAlpha bravo charlie. Some **bold** text.\n"
                error:&err];
     return [p toBytesWithError:&err];
+}
+
+// YES when `block` raises NSInternalInconsistencyException.
+static BOOL raisesInconsistency(void (^block)(void)) {
+    @try {
+        block();
+    } @catch (NSException* ex) {
+        return [ex.name isEqualToString:NSInternalInconsistencyException];
+    }
+    return NO;
+}
+
+// A one-page PDF whose only signature field holds `contentsHex` as /Contents.
+static NSData* syntheticSignedPdf(NSString* contentsHex) {
+    NSArray<NSString*>* objects = @[
+        @"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /SigFlags 3 >> >>",
+        @"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        @"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+        (@"<< /Type /Annot /Subtype /Widget /FT /Sig /T (Sig1) /Rect [0 0 0 0] "
+         @"/P 3 0 R /V 5 0 R >>"),
+        [NSString stringWithFormat:@"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter "
+                                   @"/adbe.pkcs7.detached /ByteRange [0 10 20 10] "
+                                   @"/Contents <%@> >>",
+                                   contentsHex],
+    ];
+    NSMutableString* out = [NSMutableString stringWithString:@"%PDF-1.7\n"];
+    NSMutableArray<NSNumber*>* offsets = [NSMutableArray array];
+    for (NSUInteger i = 0; i < objects.count; ++i) {
+        [offsets addObject:@(out.length)];
+        [out appendFormat:@"%lu 0 obj\n%@\nendobj\n", (unsigned long)(i + 1),
+                          objects[i]];
+    }
+    NSUInteger xref = out.length;
+    [out appendFormat:@"xref\n0 %lu\n0000000000 65535 f \n",
+                      (unsigned long)(objects.count + 1)];
+    for (NSNumber* o in offsets)
+        [out appendFormat:@"%010lu 00000 n \n", (unsigned long)o.unsignedLongValue];
+    [out
+        appendFormat:@"trailer\n<< /Size %lu /Root 1 0 R >>\nstartxref\n%lu\n%%%%EOF\n",
+                     (unsigned long)(objects.count + 1), (unsigned long)xref];
+    return [out dataUsingEncoding:NSASCIIStringEncoding];
 }
 
 int main(void) {
@@ -76,6 +125,19 @@ int main(void) {
             [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
         }
 
+        // ── A failure names its operation and carries the core's reason ──────
+        g_phase = "Failure reason";
+        {
+            NSError* failure = nil;
+            NSData* notPdf =
+                [@"not a pdf at all" dataUsingEncoding:NSASCIIStringEncoding];
+            CHECK([POXDocument openFromBytes:notPdf error:&failure] == nil);
+            CHECK([failure.domain isEqualToString:POXErrorDomain]);
+            CHECK([failure.userInfo[POXErrorOperationKey]
+                isEqualToString:@"openFromBytes"]);
+            CHECK([failure.userInfo[NSLocalizedFailureReasonErrorKey] length] > 0);
+        }
+
         // ── Document inspection + extraction ─────────────────────────────────
         g_phase = "Document inspection + extraction";
         POXVersion ver = [doc version]; // version
@@ -110,6 +172,7 @@ int main(void) {
             }
             NSArray<POXChar*>* chars = [doc extractChars:0 error:&err]; // extractChars
             CHECK(chars != nil && chars.count > 0);
+            CHECK(chars[0].synthetic == NO || chars[0].synthetic == YES); // synthetic
             NSArray<POXTextLine*>* lines =
                 [doc extractTextLines:0 error:&err]; // extractTextLines
             CHECK(lines != nil && lines.count > 0);
@@ -130,6 +193,52 @@ int main(void) {
             NSArray<POXImage*>* images =
                 [doc embeddedImages:0 error:&ie]; // embeddedImages (may be empty)
             CHECK(images != nil && ie == nil);
+            {
+                // embeddedImages report bbox, rotation and matrix — on a
+                // project-generated fixture whose page draws one image.
+                NSError* pe2 = nil;
+                POXDocument* imgDoc = [POXDocument
+                    openPath:@"../tests/fixtures/ocr/auto_image_text_en.pdf"
+                       error:&pe2];
+                CHECK(imgDoc != nil && pe2 == nil);
+                NSArray<POXImage*>* placed = [imgDoc embeddedImages:0 error:&pe2];
+                CHECK(placed.count > 0 && pe2 == nil);
+                for (POXImage* img in placed) {
+                    if (img.bbox != nil) {
+                        CHECK(strcmp(img.bbox.objCType, @encode(POXBbox)) == 0);
+                        POXBbox b = {0, 0, 0, 0};
+                        [img.bbox getValue:&b];
+                        (void)b;
+                    }
+                    NSInteger rotation = img.rotation; // rotation (integer degrees)
+                    (void)rotation;
+                    CHECK(img.matrix.count == 6);
+                    for (NSNumber* v in img.matrix)
+                        CHECK([v isKindOfClass:[NSNumber class]]);
+                }
+            }
+            {
+                // pageImageHandles list the painted images without decoding
+                // them, on the shared image-placement fixture.
+                NSError* he = nil;
+                POXDocument* placedDoc =
+                    [POXDocument openPath:@"../tests/fixtures/image_placements.pdf"
+                                    error:&he];
+                CHECK(placedDoc != nil && he == nil);
+                NSArray<POXImageHandle*>* handles = [placedDoc pageImageHandles:0
+                                                                          error:&he];
+                CHECK(handles.count == 3 && he == nil);
+                POXImageHandle* first = handles.firstObject;
+                CHECK(first.width == 16 && first.height == 16 &&
+                      first.bitsPerComponent == 8);
+                CHECK([first.colorspace isEqualToString:@"DeviceGray"]);
+                CHECK(first.bbox.x == 50 && first.bbox.y == 60 &&
+                      first.bbox.width == 200 && first.bbox.height == 100);
+                CHECK(first.matrix.count == 6 && [first.matrix[0] floatValue] == 200);
+                CHECK(handles[1].rotation == 90 && !first.isInline &&
+                      handles[2].isInline);
+                CHECK([placedDoc pageImageHandles:9 error:&he] == nil && he != nil);
+            }
             NSError* ane = nil;
             NSArray<POXAnnotation*>* annots =
                 [doc pageAnnotations:0 error:&ane]; // pageAnnotations (may be empty)
@@ -160,6 +269,16 @@ int main(void) {
             if (allHits.count > 0) {
                 CHECK([allHits[0].text containsString:@"Alpha"]);
                 CHECK(allHits[0].page >= 0);
+                // One box per run the match touches, inside the union box.
+                CHECK(allHits[0].spanBoxes.count > 0);
+                for (NSValue* v in allHits[0].spanBoxes) {
+                    POXBbox sb;
+                    [v getValue:&sb];
+                    CHECK(sb.width > 0);
+                    CHECK(sb.x >= allHits[0].bbox.x - 0.01f);
+                }
+                CHECK(allHits[0].bboxFromGlyphs == YES ||
+                      allHits[0].bboxFromGlyphs == NO);
             }
 
             NSError* pse = nil;
@@ -251,9 +370,35 @@ int main(void) {
             CHECK(edBytes != nil && edBytes.length > 0);
             [ed close]; // close
             [ed close]; // idempotent
+            // A scalar getter on a closed editor raises instead of answering NO.
+            CHECK(raisesInconsistency(^{
+              (void)[ed isModified];
+            }));
+            NSError* closedErr = nil;
+            CHECK([ed producerError:&closedErr] == nil && closedErr != nil);
         }
 
         // ── PDF creation builder API ─────────────────────────────────────────
+        g_phase = "page done after its builder closed";
+        {
+            // A page whose builder is gone cannot be committed: done reports the
+            // failure, frees the page, and the page is closed afterwards.
+            NSError* be = nil;
+            POXDocumentBuilder* db = [POXDocumentBuilder createWithError:&be];
+            POXPageBuilder* pg = [db pageWithWidth:200 height:200 error:&be];
+            CHECK(pg != nil);
+            [db close];
+            be = nil;
+            CHECK(![pg done:&be] && be != nil);
+            NSError* after = nil;
+            CHECK(![pg paragraph:@"late" error:&after] && after != nil);
+            CHECK(raisesInconsistency(^{
+              (void)[pg streamingTablePendingRowCount];
+            }));
+            NSError* built = nil;
+            CHECK([db buildWithError:&built] == nil && built != nil && built.code != 0);
+        }
+
         g_phase = "PDF creation builder API";
         {
             NSError* be = nil;
@@ -283,6 +428,38 @@ int main(void) {
             }
             [db close]; // close
             [db close]; // idempotent
+        }
+
+        g_phase = "named destination";
+        {
+            // A named link needs its destination registered; the build fails
+            // without it and writes the /Dests name tree with it.
+            for (int registered = 0; registered < 2; ++registered) {
+                NSError* be = nil;
+                POXDocumentBuilder* db = [POXDocumentBuilder createWithError:&be];
+                POXPageBuilder* pg = [db a4PageWithError:&be];
+                CHECK([pg font:@"Helvetica" size:12 error:&be]);
+                CHECK([pg at:72 y:720 error:&be]);
+                CHECK([pg text:@"Go to the start" error:&be]);
+                CHECK([pg linkNamed:@"start" error:&be]);
+                CHECK([pg done:&be]);
+                if (registered)
+                    CHECK([db namedDestination:@"start"
+                                          page:0
+                                         error:&be]); // namedDestination
+                NSError* buildErr = nil;
+                NSData* built = [db buildWithError:&buildErr];
+                if (registered) {
+                    CHECK(built != nil && buildErr == nil);
+                    NSString* raw =
+                        [[NSString alloc] initWithData:built
+                                              encoding:NSISOLatin1StringEncoding];
+                    CHECK([raw containsString:@"/Dests"]);
+                } else {
+                    CHECK(built == nil && buildErr != nil);
+                }
+                [db close];
+            }
         }
 
         // ── Phase-6: conformance validation (fully testable on the sample) ───
@@ -338,6 +515,10 @@ int main(void) {
                 CHECK([x errorCount] >= 0);             // PdfX errorCount
                 NSArray<NSString*>* xerrs = [x errors]; // PdfX errors
                 CHECK(xerrs != nil);
+                // PdfX warnings and the rules it did not check
+                CHECK([x warnings] != nil);
+                CHECK([x uncheckedRules].count > 0);
+
                 [x close]; // PdfX close
                 [x close]; // idempotent
             }
@@ -428,6 +609,72 @@ int main(void) {
                                          error:&se3]; // signBytesPadesOpts
             CHECK(signed3 == nil ? (se3 != nil) : signed3.length > 0);
 #endif // __clang_analyzer__
+
+            // Signing into a document's existing, empty signature field by
+            // name round-trips; a field the document lacks is an error.
+            {
+                NSString* here = [@__FILE__ stringByDeletingLastPathComponent];
+                NSString* fixtures =
+                    [here stringByAppendingPathComponent:@"../../tests/fixtures"];
+                NSData* prepared = [NSData
+                    dataWithContentsOfFile:[fixtures stringByAppendingPathComponent:
+                                                         @"empty_signature_field.pdf"]];
+                NSData* p12 = [NSData
+                    dataWithContentsOfFile:
+                        [fixtures stringByAppendingPathComponent:@"test_signing.p12"]];
+                CHECK(prepared != nil && p12 != nil);
+                NSError* le = nil;
+                POXCertificate* signer = p12 == nil
+                                             ? nil
+                                             : [POXCertificate loadFromBytes:p12
+                                                                    password:@"testpass"
+                                                                       error:&le];
+                CHECK(signer != nil);
+                if (signer != nil && prepared != nil) {
+                    NSError* fe = nil;
+                    NSData* intoField =
+                        [POXSigning signBytesIntoField:prepared
+                                           certificate:signer
+                                             fieldName:@"Approval"
+                                                reason:@"Approved"
+                                              location:nil
+                                                 error:&fe]; // signBytesIntoField
+                    CHECK(intoField != nil);
+                    if (intoField != nil) {
+                        NSError* oe = nil;
+                        POXDocument* signedDoc = [POXDocument openFromBytes:intoField
+                                                                      error:&oe];
+                        CHECK([signedDoc signatureCountWithError:&oe] == 1);
+                    }
+                    NSError* me = nil;
+                    CHECK([POXSigning signBytesIntoField:prepared
+                                             certificate:signer
+                                               fieldName:@"Missing"
+                                                  reason:nil
+                                                location:nil
+                                                   error:&me] == nil);
+                    CHECK([me.domain isEqualToString:POXErrorDomain]);
+                    [signer close];
+                }
+            }
+
+            // A wrong password is refused with code 1, never a locked document.
+            {
+                NSString* here = [@__FILE__ stringByDeletingLastPathComponent];
+                NSString* locked =
+                    [here stringByAppendingPathComponent:
+                              @"../../tests/fixtures/password_locked.pdf"];
+                NSError* pe = nil;
+                CHECK([POXDocument openWithPassword:locked
+                                           password:@"wrong"
+                                              error:&pe] == nil);
+                CHECK(pe.code == 1);
+                NSError* oe = nil;
+                POXDocument* opened = [POXDocument openWithPassword:locked
+                                                           password:@"user-secret"
+                                                              error:&oe];
+                CHECK(opened != nil);
+            }
 
             // Timestamp parse (bogus DER → error).
             NSError* tse = nil;
@@ -625,6 +872,18 @@ int main(void) {
             CHECK([doc pageWidth:0 error:&e] > 0);     // pageWidth
             CHECK([doc pageHeight:0 error:&e] > 0);    // pageHeight
             CHECK([doc pageRotation:0 error:&e] >= 0); // pageRotation
+            POXBbox media = [doc mediaBox:0 error:&e]; // mediaBox
+            CHECK(e == nil && media.width > 0 && media.height > 0);
+            POXBbox others[4] = {[doc cropBox:0 error:&e], [doc artBox:0 error:&e],
+                                 [doc bleedBox:0 error:&e], [doc trimBox:0 error:&e]};
+            CHECK(e == nil);
+            for (int i = 0; i < 4; ++i)
+                CHECK(others[i].x == media.x && others[i].y == media.y &&
+                      others[i].width == media.width &&
+                      others[i].height == media.height);
+            NSError* be = nil;
+            (void)[doc mediaBox:99 error:&be];
+            CHECK(be != nil);
             NSError* ele = nil;
             POXElementList* els = [doc pageElements:0 error:&ele]; // pageElements
             CHECK(els != nil && ele == nil);
@@ -848,6 +1107,22 @@ int main(void) {
             ae = nil;
             NSString* cd = [doc classifyDocumentWithError:&ae]; // classifyDocument
             CHECK(cd != nil ? (cd.length >= 0) : (ae != nil));
+            ae = nil;
+            NSString* wj =
+                [doc structuredWarningsJsonWithError:&ae]; // structuredWarningsJson
+            CHECK(wj != nil ? (wj.length >= 0) : (ae != nil));
+            ae = nil;
+            NSString* twj = [doc
+                takeStructuredWarningsJsonWithError:&ae]; // takeStructuredWarningsJson
+            CHECK(twj != nil ? (twj.length >= 0) : (ae != nil));
+            ae = nil;
+            NSArray<POXWarning*>* ws =
+                [doc structuredWarningsWithError:&ae]; // structuredWarnings
+            CHECK(ws != nil ? (ws.count >= 0) : (ae != nil));
+            ae = nil;
+            NSArray<POXWarning*>* tws =
+                [doc takeStructuredWarningsWithError:&ae]; // takeStructuredWarnings
+            CHECK(tws != nil ? (tws.count >= 0) : (ae != nil));
         }
 
         // ── Final phase: header / footer / artifact removal ─────────────────
@@ -886,14 +1161,6 @@ int main(void) {
             NSData* fd = [doc exportFormDataToBytes:0
                                               error:&fe]; // exportFormDataToBytes
             CHECK(fd != nil ? (fd.length >= 0) : (fe != nil));
-            fe = nil;
-            BOOL imp = [doc importFormDataFromPath:@"/nonexistent/data.fdf"
-                                             error:&fe]; // importFormData
-            CHECK(imp == NO ? (fe != nil) : YES);
-            fe = nil;
-            BOOL impf = [doc importFormFromFile:@"/nonexistent/data.fdf"
-                                          error:&fe]; // importFormFromFile
-            CHECK(impf == NO ? (fe != nil) : YES);
         }
 
         // ── Final phase: document structure / metadata ───────────────────────
@@ -908,6 +1175,25 @@ int main(void) {
             se = nil;
             NSString* xmp = [doc xmpMetadataWithError:&se]; // xmpMetadata
             CHECK(xmp != nil ? (xmp.length >= 0) : (se != nil));
+            se = nil;
+            POXDocumentInfo* info = [doc documentInfoWithError:&se]; // documentInfo
+            CHECK(info != nil);
+            NSArray* infoFields = @[
+                info.title ?: [NSNull null], info.author ?: [NSNull null],
+                info.subject ?: [NSNull null], info.keywords ?: [NSNull null],
+                info.creator ?: [NSNull null], info.producer ?: [NSNull null],
+                info.creationDate ?: [NSNull null],
+                info.modificationDate ?: [NSNull null]
+            ];
+            CHECK(infoFields.count == 8);
+            se = nil;
+            NSDictionary* viewer = [doc viewerSettingsWithError:&se]; // viewerSettings
+            CHECK(viewer != nil);
+            CHECK([viewer[@"page_mode"] isEqual:@"UseNone"]);
+            CHECK([viewer[@"preferences"] isKindOfClass:[NSDictionary class]]);
+            se = nil;
+            NSDictionary* openAction = [doc openActionWithError:&se]; // openAction
+            CHECK(openAction == nil && se == nil); // a sample with no /OpenAction
             se = nil;
             NSData* sb = [doc sourceBytesWithError:&se]; // sourceBytes
             CHECK(sb != nil ? (sb.length >= 0) : (se != nil));
@@ -989,7 +1275,8 @@ int main(void) {
             CHECK(ht >= -1 || sigErr != nil);
             sigErr = nil;
             POXDss* dss = [doc dssWithError:&sigErr]; // dss
-            CHECK(dss != nil ? YES : (sigErr != nil));
+            // A document without a DSS gives nil with no error.
+            CHECK(dss != nil || sigErr == nil);
             if (dss)
                 [dss close];
             // sign requires a real certificate handle: invoke + assert raises.
@@ -1056,16 +1343,32 @@ int main(void) {
             NSError* ee = nil;
             POXDocumentEditor* ed = [POXDocumentEditor openEditor:path error:&ee];
             if (ed) {
+                // Form data the form has no field for is accepted (a name it lacks is
+                // skipped); bytes that are not form data are an error.
+                NSData* fdfData =
+                    [@"%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [ << /T (unknown) /V (x) "
+                     @">> ] >> >>\nendobj\n" dataUsingEncoding:NSUTF8StringEncoding];
+                NSData* xfdfData =
+                    [@"<xfdf xmlns=\"http://ns.adobe.com/xfdf/\"><fields><field "
+                     @"name=\"unknown\"><value>x</value></field></fields></xfdf>"
+                        dataUsingEncoding:NSUTF8StringEncoding];
                 NSData* junk = [@"junk" dataUsingEncoding:NSUTF8StringEncoding];
                 NSError* ie = nil;
-                BOOL f = [ed importFdfBytes:junk error:&ie]; // importFdfBytes
-                CHECK(f == YES || ie != nil);
+                CHECK([ed importFdfBytes:fdfData error:&ie] == YES); // importFdfBytes
                 ie = nil;
-                BOOL xf = [ed importXfdfBytes:junk error:&ie]; // importXfdfBytes
-                CHECK(xf == YES || ie != nil);
+                CHECK([ed importXfdfBytes:xfdfData
+                                    error:&ie] == YES); // importXfdfBytes
+                ie = nil;
+                CHECK([ed importFdfBytes:junk error:&ie] == NO);
+                CHECK(ie != nil);
+                ie = nil;
+                CHECK([ed importXfdfBytes:junk error:&ie] == NO);
+                CHECK(ie != nil);
                 [ed close];
             } else {
-                CHECK(ee != nil);
+                // The import checks above need an editor: an editor that does not open
+                // fails the test.
+                CHECK(ed != nil);
             }
             [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
         }
@@ -1093,7 +1396,8 @@ int main(void) {
             ce = nil;
             NSString* pol = [POXCrypto policyWithError:&ce]; // policy
             CHECK(pol != nil ? (pol.length >= 0) : (ce != nil));
-            CHECK([POXCrypto fipsAvailable] >= -1);        // fipsAvailable
+            int32_t fips = [POXCrypto fipsAvailable];      // fipsAvailable
+            CHECK(fips == 0 || fips == 1);                 // -1 is the error
             CHECK([POXCrypto useFips] >= -1);              // useFips
             CHECK([POXCrypto setPolicy:@"default"] >= -1); // setPolicy
 
@@ -1105,18 +1409,16 @@ int main(void) {
             NSString* pf = [POXModels prefetchModels:@"en" error:&ce]; // prefetchModels
             CHECK(pf != nil ? (pf.length >= 0) : (ce != nil));
 
-            // setMaxOpsPerStream returns the PRIOR value and has no error
-            // channel; only assert the call is invokable (yields an int), not a
-            // specific round-tripped value.
+            // setMaxOpsPerStream returns the PRIOR value: the second call
+            // reports the limit the first one set.
             int64_t prev = [POXConfig setMaxOpsPerStream:1000000]; // setMaxOpsPerStream
-            CHECK(prev == prev);                 // invokable: returns an int64_t
-            [POXConfig setMaxOpsPerStream:prev]; // restore
-            // setPreserveUnmappedGlyphs likewise returns the prior value with no
-            // error channel; just confirm it is invokable.
+            int64_t was = [POXConfig setMaxOpsPerStream:prev];     // restore
+            CHECK(was == 1000000);
+            // setPreserveUnmappedGlyphs likewise returns the prior value.
             int32_t pg =
                 [POXConfig setPreserveUnmappedGlyphs:0]; // setPreserveUnmappedGlyphs
-            CHECK(pg == pg);                          // invokable: returns an int32_t
-            [POXConfig setPreserveUnmappedGlyphs:pg]; // restore
+            int32_t pgWas = [POXConfig setPreserveUnmappedGlyphs:pg]; // restore
+            CHECK(pgWas == 0);
 
             ce = nil;
             POXRenderer* rend = [POXRenderer createWithDpi:150
@@ -1146,6 +1448,613 @@ int main(void) {
         g_phase = "close (idempotent)";
         [doc close];
         [doc close]; // idempotent — safe to call twice
+
+        // ── Use after close ──────────────────────────────────────────────────
+        g_phase = "use after close";
+        {
+            // Scalar getters raise instead of answering {0, 0} or NO.
+            CHECK(raisesInconsistency(^{
+              (void)[doc version];
+            }));
+            CHECK(raisesInconsistency(^{
+              (void)[doc isEncrypted];
+            }));
+            CHECK(raisesInconsistency(^{
+              (void)[doc hasStructureTree];
+            }));
+            // A call with an error channel reports the closed handle there.
+            NSError* closedErr = nil;
+            CHECK([doc extractText:0 error:&closedErr] == nil && closedErr != nil &&
+                  [closedErr.localizedDescription containsString:@"after close"]);
+            closedErr = nil;
+            CHECK([doc pageCountError:&closedErr] == -1 && closedErr != nil);
+        }
+
+        // ── Signature verdicts ───────────────────────────────────────────────
+        g_phase = "signature verdicts";
+        {
+            // No signature: -1 with no error.
+            POXDocument* plain = [POXDocument openFromBytes:samplePdf() error:&err];
+            NSError* ve = nil;
+            CHECK([plain verifyAllSignaturesWithError:&ve] == -1 && ve == nil);
+            [plain close];
+            // A signature whose CMS does not parse: -1 with the error set.
+            POXDocument* sd = [POXDocument openFromBytes:syntheticSignedPdf(@"3082")
+                                                   error:&err];
+            POXSignatureInfo* si = [sd signatureAtIndex:0 error:&err];
+            ve = nil;
+            CHECK(si != nil && [si verifyError:&ve] == -1 && ve != nil && ve.code != 0);
+            [si close];
+            [sd close];
+        }
+
+        // ── Document and page reads, options, text order ─────────────────────
+        g_phase = "reads, conversion options and text order";
+        {
+            NSString* here = [NSString stringWithUTF8String:__FILE__];
+            NSString* root = [[[here stringByDeletingLastPathComponent]
+                stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+            NSString* fixture = [root
+                stringByAppendingPathComponent:@"tests/fixtures/read_surface.pdf"];
+            // Built from objc/ with a relative source path, __FILE__ has no root.
+            if (![[NSFileManager defaultManager] fileExistsAtPath:fixture])
+                fixture = @"../tests/fixtures/read_surface.pdf";
+            NSError* re = nil;
+            POXDocument* rd = [POXDocument openPath:fixture error:&re];
+            CHECK(rd != nil);
+            NSDictionary* meta = [rd effectiveMetadataWithError:&re];
+            CHECK([meta[@"title"] isEqual:@"Read surface"]);
+            CHECK([[rd fileIdentifierWithError:&re] isKindOfClass:[NSArray class]]);
+            re = nil;
+            CHECK([rd optionalContentWithError:&re] == nil && re == nil);
+            for (id v in @[
+                     [rd documentAdditionalActionsWithError:&re],
+                     [rd signatureFieldConstraintsWithError:&re],
+                     [rd pdfExtensionsWithError:&re], [rd collectionItemsWithError:&re],
+                     [rd alternatePresentationsWithError:&re],
+                     [rd relatedFilesWithError:&re],
+                     [rd documentJavascriptWithError:&re],
+                     [rd associatedFiles:-1 error:&re], [rd pieceInfo:-1 error:&re],
+                     [rd pageFontDescriptors:0 error:&re],
+                     [rd pageViewports:0 error:&re],
+                     [rd pageAdditionalActions:0 error:&re], [rd threeD:0 error:&re],
+                     [rd richMedia:0 error:&re], [rd associatedFiles:0 error:&re],
+                     [rd pieceInfo:0 error:&re]
+                 ])
+                CHECK([v isKindOfClass:[NSArray class]]);
+            re = nil;
+            CHECK([rd webCaptureWithError:&re] == nil && re == nil);
+            CHECK([rd pageXmpMetadata:0 error:&re] == nil && re == nil);
+            CHECK([rd pageThumbnail:0 error:&re] == nil && re == nil);
+            CHECK([rd separationInfo:0 error:&re] == nil && re == nil);
+            CHECK([rd pageBoxColorInfo:0 error:&re] == nil && re == nil);
+            CHECK([[rd pageTransition:0 error:&re] isKindOfClass:[NSDictionary class]]);
+            CHECK([[rd pageLastModified:0
+                                  error:&re] isKindOfClass:[NSDictionary class]]);
+            CHECK([[rd pageUserUnit:0 error:&re] doubleValue] == 2.0);
+            CHECK([[rd pageDisplayDuration:0 error:&re] doubleValue] == 5.0);
+            CHECK([[rd pageTabOrder:0 error:&re] isEqual:@"Structure"]);
+            CHECK([[rd nameTree:@"Dests" error:&re][0][@"name"] isEqual:@"Intro"]);
+            CHECK([rd structureElementById:@"no-such-id" error:&re] == nil &&
+                  re == nil);
+            CHECK([rd nameTree:@"NoSuchTree" error:&re] == nil && re != nil);
+
+            NSDictionary* off = @{@"include_artifacts" : @NO};
+            re = nil;
+            CHECK([[rd toPlainText:0 options:@{}
+                             error:&re] containsString:@"Running header"]);
+            for (NSString* out in @[
+                     [rd toMarkdown:0 options:off error:&re],
+                     [rd toHtml:0 options:off error:&re],
+                     [rd toPlainText:0 options:off error:&re],
+                     [rd toMarkdownAllWithOptions:off error:&re],
+                     [rd toHtmlAllWithOptions:off error:&re],
+                     [rd toPlainTextAllWithOptions:off error:&re]
+                 ]) {
+                CHECK(![out containsString:@"Running header"] &&
+                      [out containsString:@"Ledger"]);
+            }
+            re = nil;
+            CHECK([rd toHtml:0 options:@{
+                      @"include_artefacts" : @NO
+                  }
+                        error:&re] == nil &&
+                  re != nil);
+
+            re = nil;
+            POXElementList* spans = [rd pageElements:0
+                                        readingOrder:POXReadingOrderContentStream
+                                               error:&re];
+            NSMutableArray* drawn = [NSMutableArray array];
+            int64_t last = -1;
+            for (int32_t i = 0; i < [spans count]; ++i) {
+                NSString* text = [spans textAtIndex:i error:&re];
+                if ([@[ @"tail", @"Title", @"Bo", @"dy" ] containsObject:text])
+                    [drawn addObject:text];
+                int64_t s = [spans sequenceAtIndex:i error:&re];
+                CHECK(s > last);
+                last = s;
+            }
+            CHECK([drawn isEqualToArray:(@[ @"tail", @"Title", @"Bo", @"dy" ])]);
+            NSArray<POXChar*>* ordered = [rd extractChars:0
+                                             readingOrder:POXReadingOrderContentStream
+                                                    error:&re];
+            for (NSUInteger i = 1; i < ordered.count; ++i)
+                CHECK(ordered[i - 1].sequence <= ordered[i].sequence);
+            re = nil;
+            CHECK([rd extractChars:0
+                      readingOrder:POXReadingOrderColumnAware
+                             error:&re] == nil &&
+                  re != nil);
+            BOOL found = NO;
+            for (POXChar* c in [rd extractChars:0 error:&re]) {
+                if (c.character != 'L')
+                    continue;
+                found = YES;
+                CHECK(fabs(c.fontAscent.doubleValue - 0.8) < 1e-4);
+                CHECK(fabs(c.fontDescent.doubleValue + 0.2) < 1e-4);
+                CHECK(c.renderedAdvance > 0 && c.matrix.count == 6);
+                CHECK(c.color.count == 3);
+                for (NSNumber* v in c.color)
+                    CHECK(v.doubleValue >= 0 && v.doubleValue <= 1);
+                CHECK(c.strokeColor == nil || c.strokeColor.count == 3);
+                CHECK(c.renderMode <= 7);
+                CHECK(c.isVisible == (c.renderMode != 3 && c.renderMode != 7));
+            }
+            CHECK(found);
+        }
+
+        // ── Shared document: calls on its own queue, close waits, cancellation ──
+        g_phase = "shared document";
+        {
+            NSData* bytes = samplePdf();
+            NSError* se = nil;
+            POXDocument* plain = [POXDocument openFromBytes:bytes error:&se];
+            POXSharedDocument* shared = [POXSharedDocument openFromBytes:bytes
+                                                                   error:&se];
+            CHECK(shared != nil && se == nil);
+            dispatch_queue_t callbacks =
+                dispatch_queue_create("pox.test.callbacks", DISPATCH_QUEUE_SERIAL);
+            dispatch_time_t (^deadline)(void) = ^dispatch_time_t(void) {
+              return dispatch_time(DISPATCH_TIME_NOW, 60 * (int64_t)NSEC_PER_SEC);
+            };
+
+            // A synchronous read and an exclusive call, from any thread.
+            NSNumber* count = [shared
+                 read:^id _Nullable(POXDocument* d, NSError** e) {
+                   NSInteger n = [d pageCountError:e];
+                   return n < 0 ? nil : @(n);
+                 }
+                error:&se];
+            CHECK(count.integerValue == [plain pageCountError:NULL]);
+            NSNumber* exclusiveCount = [shared
+                exclusive:^id _Nullable(POXDocument* d, NSError** e) {
+                  NSInteger n = [d pageCountError:e];
+                  return n < 0 ? nil : @(n);
+                }
+                    error:&se];
+            CHECK(exclusiveCount.integerValue == count.integerValue);
+
+            // The body runs on the document's queue, the completion on the given one.
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block BOOL onDocumentQueue = NO;
+            __block BOOL onCallbackQueue = NO;
+            [shared
+                read:^id _Nullable(POXDocument* d, NSError** e) {
+                  (void)d;
+                  (void)e;
+                  onDocumentQueue =
+                      strcmp(dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL),
+                             POXSharedDocumentQueueLabel.UTF8String) == 0;
+                  return @1;
+                }
+                completionQueue:callbacks
+                completion:^(id _Nullable result, NSError* _Nullable e) {
+                  (void)e;
+                  onCallbackQueue =
+                      result != nil &&
+                      strcmp(dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL),
+                             "pox.test.callbacks") == 0;
+                  dispatch_semaphore_signal(sem);
+                }];
+            CHECK(dispatch_semaphore_wait(sem, deadline()) == 0);
+            CHECK(onDocumentQueue);
+            CHECK(onCallbackQueue);
+
+            // The async forms return what the synchronous calls return.
+            __block NSString* asyncText = nil;
+            __block NSString* asyncMarkdown = nil;
+            __block NSString* asyncHtml = nil;
+            __block NSString* asyncPlain = nil;
+            __block NSData* asyncPng = nil;
+            __block NSError* asyncRenderError = nil;
+            NSProgress* progress =
+                [shared extractText:0
+                    completionQueue:callbacks
+                         completion:^(NSString* _Nullable t, NSError* _Nullable e) {
+                           (void)e;
+                           asyncText = t;
+                           dispatch_semaphore_signal(sem);
+                         }];
+            CHECK(progress != nil);
+            [shared toMarkdownAllWithCompletionQueue:callbacks
+                                          completion:^(NSString* _Nullable t,
+                                                       NSError* _Nullable e) {
+                                            (void)e;
+                                            asyncMarkdown = t;
+                                            dispatch_semaphore_signal(sem);
+                                          }];
+            [shared toHtmlAllWithCompletionQueue:callbacks
+                                      completion:^(NSString* _Nullable t,
+                                                   NSError* _Nullable e) {
+                                        (void)e;
+                                        asyncHtml = t;
+                                        dispatch_semaphore_signal(sem);
+                                      }];
+            [shared toPlainTextAllWithCompletionQueue:callbacks
+                                           completion:^(NSString* _Nullable t,
+                                                        NSError* _Nullable e) {
+                                             (void)e;
+                                             asyncPlain = t;
+                                             dispatch_semaphore_signal(sem);
+                                           }];
+            [shared renderPage:0
+                         format:0
+                completionQueue:callbacks
+                     completion:^(NSData* _Nullable png, NSError* _Nullable e) {
+                       asyncPng = png;
+                       asyncRenderError = e;
+                       dispatch_semaphore_signal(sem);
+                     }];
+            for (int i = 0; i < 5; ++i)
+                CHECK(dispatch_semaphore_wait(sem, deadline()) == 0);
+            CHECK([asyncText isEqualToString:[plain extractText:0 error:NULL]]);
+            CHECK([asyncMarkdown isEqualToString:[plain toMarkdownAllWithError:NULL]]);
+            CHECK([asyncHtml isEqualToString:[plain toHtmlAllWithError:NULL]]);
+            CHECK([asyncPlain isEqualToString:[plain toPlainTextAllWithError:NULL]]);
+            CHECK(
+                (asyncPng.length > 8 && ((const uint8_t*)asyncPng.bytes)[0] == 0x89) ||
+                asyncRenderError != nil);
+
+            // A call cancelled while it waits behind an exclusive call never starts.
+            dispatch_semaphore_t holding = dispatch_semaphore_create(0);
+            dispatch_semaphore_t release = dispatch_semaphore_create(0);
+            [shared
+                exclusive:^id _Nullable(POXDocument* d, NSError** e) {
+                  (void)d;
+                  (void)e;
+                  dispatch_semaphore_signal(holding);
+                  dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER);
+                  return @1;
+                }
+                completionQueue:callbacks
+                completion:^(id _Nullable r, NSError* _Nullable e) {
+                  (void)r;
+                  (void)e;
+                  dispatch_semaphore_signal(sem);
+                }];
+            CHECK(dispatch_semaphore_wait(holding, deadline()) == 0);
+            __block NSError* cancelledError = nil;
+            __block NSString* cancelledText = nil;
+            NSProgress* waiting =
+                [shared extractText:0
+                    completionQueue:callbacks
+                         completion:^(NSString* _Nullable t, NSError* _Nullable e) {
+                           cancelledText = t;
+                           cancelledError = e;
+                           dispatch_semaphore_signal(sem);
+                         }];
+            [waiting cancel];
+            dispatch_semaphore_signal(release);
+            CHECK(dispatch_semaphore_wait(sem, deadline()) == 0);
+            CHECK(dispatch_semaphore_wait(sem, deadline()) == 0);
+            CHECK(cancelledText == nil);
+            CHECK([cancelledError.domain isEqualToString:NSCocoaErrorDomain] &&
+                  cancelledError.code == NSUserCancelledError);
+            CHECK([cancelledError.userInfo[POXErrorOperationKey]
+                isEqualToString:@"extractText"]);
+
+            // Page by page: cancelling after the first page stops before the next.
+            NSMutableString* md = [NSMutableString stringWithString:@"# Pages\n\n"];
+            for (int i = 0; i < 200; ++i)
+                [md appendFormat:@"Paragraph %d alpha beta gamma.\n\n", i];
+            POXPdf* longPdf = [POXPdf fromMarkdown:md error:&se];
+            POXSharedDocument* many =
+                [POXSharedDocument openFromBytes:[longPdf toBytesWithError:&se]
+                                           error:&se];
+            CHECK([[many
+                       read:^id _Nullable(POXDocument* d, NSError** e) {
+                         return @([d pageCountError:e]);
+                       }
+                      error:&se] integerValue] >= 3);
+            __block NSInteger pagesSeen = 0;
+            __block NSError* pagesError = nil;
+            __block NSProgress* pagesProgress = nil;
+            // Hold the document until the progress is stored, so the first page
+            // cannot finish before the handler can cancel it.
+            dispatch_semaphore_t pagesHeld = dispatch_semaphore_create(0);
+            dispatch_semaphore_t pagesGo = dispatch_semaphore_create(0);
+            [many
+                exclusive:^id _Nullable(POXDocument* d, NSError** e) {
+                  (void)d;
+                  (void)e;
+                  dispatch_semaphore_signal(pagesHeld);
+                  dispatch_semaphore_wait(pagesGo, DISPATCH_TIME_FOREVER);
+                  return @1;
+                }
+                completionQueue:callbacks
+                completion:^(id _Nullable r, NSError* _Nullable e) {
+                  (void)r;
+                  (void)e;
+                  dispatch_semaphore_signal(sem);
+                }];
+            CHECK(dispatch_semaphore_wait(pagesHeld, deadline()) == 0);
+            pagesProgress = [many extractTextPagesWithCompletionQueue:callbacks
+                onPage:^(NSInteger page, NSString* text) {
+                  (void)page;
+                  (void)text;
+                  pagesSeen += 1;
+                  [pagesProgress cancel];
+                }
+                completion:^(NSArray<NSString*>* _Nullable pages,
+                             NSError* _Nullable e) {
+                  CHECK(pages == nil);
+                  pagesError = e;
+                  dispatch_semaphore_signal(sem);
+                }];
+            dispatch_semaphore_signal(pagesGo);
+            CHECK(dispatch_semaphore_wait(sem, deadline()) == 0);
+            CHECK(dispatch_semaphore_wait(sem, deadline()) == 0);
+            CHECK(pagesSeen == 1);
+            CHECK(pagesError.code == NSUserCancelledError);
+            __block NSArray<NSString*>* allPages = nil;
+            [many extractTextPagesWithCompletionQueue:callbacks
+                                               onPage:nil
+                                           completion:^(
+                                               NSArray<NSString*>* _Nullable pages,
+                                               NSError* _Nullable e) {
+                                             (void)e;
+                                             allPages = pages;
+                                             dispatch_semaphore_signal(sem);
+                                           }];
+            CHECK(dispatch_semaphore_wait(sem, deadline()) == 0);
+            CHECK((NSInteger)allPages.count ==
+                  [[many
+                       read:^id _Nullable(POXDocument* d, NSError** e) {
+                         return @([d pageCountError:e]);
+                       }
+                      error:&se] integerValue]);
+
+            // Dropping the last reference during a call does not free the handle under
+            // it.
+            __block NSString* orphanText = nil;
+            @autoreleasepool {
+                POXSharedDocument* orphan = [POXSharedDocument openFromBytes:bytes
+                                                                       error:&se];
+                [orphan toMarkdownAllWithCompletionQueue:callbacks
+                                              completion:^(NSString* _Nullable t,
+                                                           NSError* _Nullable e) {
+                                                (void)e;
+                                                orphanText = t;
+                                                dispatch_semaphore_signal(sem);
+                                              }];
+                orphan = nil;
+            }
+            CHECK(dispatch_semaphore_wait(sem, deadline()) == 0);
+            CHECK(orphanText.length > 0);
+
+            // close waits for running calls; later calls fail with code 1 and their op.
+            [shared close];
+            [shared close];
+            NSError* closedError = nil;
+            CHECK([shared
+                       read:^id _Nullable(POXDocument* d, NSError** e) {
+                         return [d extractText:0 error:e];
+                       }
+                      error:&closedError] == nil);
+            CHECK(closedError.code == POXErrorInvalidArgument);
+            __block NSError* asyncClosed = nil;
+            [shared extractText:0
+                completionQueue:callbacks
+                     completion:^(NSString* _Nullable t, NSError* _Nullable e) {
+                       (void)t;
+                       asyncClosed = e;
+                       dispatch_semaphore_signal(sem);
+                     }];
+            CHECK(dispatch_semaphore_wait(sem, deadline()) == 0);
+            CHECK(asyncClosed.code == POXErrorInvalidArgument);
+            CHECK([asyncClosed.userInfo[POXErrorOperationKey]
+                isEqualToString:@"extractText"]);
+            [many closeWithCompletionQueue:callbacks
+                                completion:^{
+                                  dispatch_semaphore_signal(sem);
+                                }];
+            CHECK(dispatch_semaphore_wait(sem, deadline()) == 0);
+
+            // The error code is typed: a missing file is an I/O error.
+            NSError* ioError = nil;
+            CHECK([POXSharedDocument openPath:@"/nonexistent/nope.pdf"
+                                        error:&ioError] == nil);
+            CHECK([ioError.domain isEqualToString:POXErrorDomain]);
+            CHECK((POXErrorCode)ioError.code == POXErrorIo);
+            CHECK([ioError.userInfo[POXErrorOperationKey] isEqualToString:@"open"]);
+        }
+
+        // ── Shared document: re-entry, nil results, bounded width, close mid-stream ──
+        g_phase = "shared document re-entry and width";
+        {
+            NSError* se = nil;
+            NSData* bytes = samplePdf();
+            POXSharedDocument* shared = [POXSharedDocument openFromBytes:bytes
+                                                                   error:&se];
+            CHECK(shared != nil);
+            dispatch_queue_t callbacks =
+                dispatch_queue_create("pox.test.reentry", DISPATCH_QUEUE_SERIAL);
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            dispatch_time_t (^deadline)(void) = ^dispatch_time_t(void) {
+              return dispatch_time(DISPATCH_TIME_NOW, 60 * (int64_t)NSEC_PER_SEC);
+            };
+
+            // A call from inside one of the document's own calls fails loudly instead
+            // of deadlocking or releasing the outer call's lock.
+            __block NSError* nestedRead = nil;
+            __block NSError* nestedExclusive = nil;
+            __block BOOL closeRaised = NO;
+            id outer = [shared
+                 read:^id _Nullable(POXDocument* d, NSError** e) {
+                   (void)d;
+                   (void)e;
+                   NSError* inner = nil;
+                   id r = [shared
+                       exclusive:^id _Nullable(POXDocument* d2, NSError** e2) {
+                         (void)d2;
+                         (void)e2;
+                         return @1;
+                       }
+                           error:&inner];
+                   nestedExclusive = r == nil ? inner : nil;
+                   inner = nil;
+                   r = [shared
+                        read:^id _Nullable(POXDocument* d2, NSError** e2) {
+                          (void)d2;
+                          (void)e2;
+                          return @1;
+                        }
+                       error:&inner];
+                   nestedRead = r == nil ? inner : nil;
+                   closeRaised = raisesInconsistency(^{
+                     [shared close];
+                   });
+                   return @1;
+                 }
+                error:&se];
+            CHECK(outer != nil);
+            CHECK(nestedExclusive.code == POXErrorInvalidArgument);
+            CHECK([nestedExclusive.userInfo[POXErrorOperationKey]
+                isEqualToString:@"exclusive"]);
+            CHECK(nestedRead.code == POXErrorInvalidArgument);
+            CHECK(closeRaised);
+            __block NSError* nestedInExclusive = nil;
+            [shared
+                exclusive:^id _Nullable(POXDocument* d, NSError** e) {
+                  (void)d;
+                  (void)e;
+                  NSError* inner = nil;
+                  if ([shared
+                          exclusive:^id _Nullable(POXDocument* d2, NSError** e2) {
+                            (void)d2;
+                            (void)e2;
+                            return @1;
+                          }
+                              error:&inner] == nil)
+                      nestedInExclusive = inner;
+                  return @1;
+                }
+                    error:&se];
+            CHECK(nestedInExclusive.code == POXErrorInvalidArgument);
+            // The document still works after the refused re-entry.
+            CHECK([shared
+                       read:^id _Nullable(POXDocument* d, NSError** e) {
+                         return [d extractText:0 error:e];
+                       }
+                      error:&se] != nil);
+
+            // A call that returns nil without an error reports an error, never (nil,
+            // nil).
+            NSError* nilError = nil;
+            CHECK([shared
+                       read:^id _Nullable(POXDocument* d, NSError** e) {
+                         (void)d;
+                         (void)e;
+                         return nil;
+                       }
+                      error:&nilError] == nil);
+            CHECK(nilError.code == POXErrorInternal);
+            __block NSError* asyncNilError = nil;
+            __block id asyncNilResult = @1;
+            [shared
+                read:^id _Nullable(POXDocument* d, NSError** e) {
+                  (void)d;
+                  (void)e;
+                  return nil;
+                }
+                completionQueue:callbacks
+                completion:^(id _Nullable r, NSError* _Nullable e) {
+                  asyncNilResult = r;
+                  asyncNilError = e;
+                  dispatch_semaphore_signal(sem);
+                }];
+            CHECK(dispatch_semaphore_wait(sem, deadline()) == 0);
+            CHECK(asyncNilResult == nil && asyncNilError.code == POXErrorInternal);
+
+            // Calls waiting behind an exclusive call do not each hold a thread.
+            dispatch_semaphore_t held = dispatch_semaphore_create(0);
+            dispatch_semaphore_t go = dispatch_semaphore_create(0);
+            NSInteger before = [shared POX_submittedCalls];
+            [shared
+                exclusive:^id _Nullable(POXDocument* d, NSError** e) {
+                  (void)d;
+                  (void)e;
+                  dispatch_semaphore_signal(held);
+                  dispatch_semaphore_wait(go, DISPATCH_TIME_FOREVER);
+                  return @1;
+                }
+                completionQueue:callbacks
+                completion:^(id _Nullable r, NSError* _Nullable e) {
+                  (void)r;
+                  (void)e;
+                  dispatch_semaphore_signal(sem);
+                }];
+            CHECK(dispatch_semaphore_wait(held, deadline()) == 0);
+            __block NSInteger readsDone = 0;
+            for (int i = 0; i < 200; ++i)
+                [shared extractText:0
+                    completionQueue:callbacks
+                         completion:^(NSString* _Nullable t, NSError* _Nullable e) {
+                           (void)e;
+                           if (t)
+                               readsDone += 1;
+                           dispatch_semaphore_signal(sem);
+                         }];
+            CHECK([shared POX_submittedCalls] == before + 201);
+            CHECK([shared POX_peakWorkers] <= [POXSharedDocument maxWorkers]);
+            dispatch_semaphore_signal(go);
+            for (int i = 0; i < 201; ++i)
+                CHECK(dispatch_semaphore_wait(sem, deadline()) == 0);
+            CHECK(readsDone == 200);
+            CHECK([shared POX_peakWorkers] <= [POXSharedDocument maxWorkers]);
+
+            // Closing between two pages ends the page stream with the closed-handle
+            // code.
+            NSMutableString* md = [NSMutableString stringWithString:@"# Pages\n\n"];
+            for (int i = 0; i < 200; ++i)
+                [md appendFormat:@"Paragraph %d alpha beta gamma.\n\n", i];
+            POXPdf* longPdf = [POXPdf fromMarkdown:md error:&se];
+            POXSharedDocument* many =
+                [POXSharedDocument openFromBytes:[longPdf toBytesWithError:&se]
+                                           error:&se];
+            __block NSInteger pagesSeen = 0;
+            __block NSError* streamError = nil;
+            [many extractTextPagesWithCompletionQueue:callbacks
+                onPage:^(NSInteger page, NSString* text) {
+                  (void)page;
+                  (void)text;
+                  pagesSeen += 1;
+                  [many close];
+                }
+                completion:^(NSArray<NSString*>* _Nullable pages,
+                             NSError* _Nullable e) {
+                  CHECK(pages == nil);
+                  streamError = e;
+                  dispatch_semaphore_signal(sem);
+                }];
+            CHECK(dispatch_semaphore_wait(sem, deadline()) == 0);
+            CHECK(pagesSeen == 1);
+            CHECK(streamError.code == POXErrorInvalidArgument);
+            CHECK([streamError.userInfo[POXErrorOperationKey]
+                isEqualToString:@"extractText"]);
+            [shared close];
+        }
 
         // ── Error path ───────────────────────────────────────────────────────
         g_phase = "Error path";

@@ -54,6 +54,11 @@ export class ExtractionManager {
     }
     this._document = document;
   }
+  /** The document's page count, whether it exposes a method or a property. */
+  private pageCount(): number {
+    const count = this._document.pageCount;
+    return typeof count === 'function' ? this._document.pageCount() : count;
+  }
 
   /**
    * Extracts text from a single page.
@@ -84,7 +89,7 @@ export class ExtractionManager {
       throw new Error('Page index must be a non-negative number');
     }
 
-    if (pageIndex >= this._document.pageCount) {
+    if (pageIndex >= this.pageCount()) {
       throw new Error(`Page index ${pageIndex} out of range`);
     }
 
@@ -109,7 +114,7 @@ export class ExtractionManager {
   extractAllText(options?: Record<string, any>): string {
     try {
       const parts: string[] = [];
-      for (let i = 0; i < this._document.pageCount; i++) {
+      for (let i = 0; i < this.pageCount(); i++) {
         parts.push(this.extractText(i, options));
       }
       return parts.join('\n');
@@ -144,7 +149,7 @@ export class ExtractionManager {
       throw new Error('End page index must be >= start page index');
     }
 
-    if (endPageIndex >= this._document.pageCount) {
+    if (endPageIndex >= this.pageCount()) {
       throw new Error(`End page index ${endPageIndex} out of range`);
     }
 
@@ -184,11 +189,7 @@ export class ExtractionManager {
     try {
       const parts: string[] = [];
       for (const pageIndex of pageIndices) {
-        if (
-          typeof pageIndex !== 'number' ||
-          pageIndex < 0 ||
-          pageIndex >= this._document.pageCount
-        ) {
+        if (typeof pageIndex !== 'number' || pageIndex < 0 || pageIndex >= this.pageCount()) {
           throw new Error(`Invalid page index: ${pageIndex}`);
         }
         parts.push(this.extractText(pageIndex, options));
@@ -225,7 +226,7 @@ export class ExtractionManager {
       throw new Error('End page index must be >= start page index');
     }
 
-    if (endPageIndex >= this._document.pageCount) {
+    if (endPageIndex >= this.pageCount()) {
       throw new Error(`End page index ${endPageIndex} out of range`);
     }
 
@@ -259,7 +260,7 @@ export class ExtractionManager {
       throw new Error('Page index must be a non-negative number');
     }
 
-    if (pageIndex >= this._document.pageCount) {
+    if (pageIndex >= this.pageCount()) {
       throw new Error(`Page index ${pageIndex} out of range`);
     }
 
@@ -287,7 +288,7 @@ export class ExtractionManager {
   extractAllMarkdown(options?: Record<string, any>): string {
     try {
       const parts: string[] = [];
-      for (let i = 0; i < this._document.pageCount; i++) {
+      for (let i = 0; i < this.pageCount(); i++) {
         const heading = `\n## Page ${i + 1}\n`;
         const content = this.extractMarkdown(i, options);
         parts.push(heading + content);
@@ -318,7 +319,7 @@ export class ExtractionManager {
       throw new Error('End page index must be >= start page index');
     }
 
-    if (endPageIndex >= this._document.pageCount) {
+    if (endPageIndex >= this.pageCount()) {
       throw new Error(`End page index ${endPageIndex} out of range`);
     }
 
@@ -373,7 +374,7 @@ export class ExtractionManager {
    */
   getTotalCharacterCount(): number {
     let total = 0;
-    for (let i = 0; i < this._document.pageCount; i++) {
+    for (let i = 0; i < this.pageCount(); i++) {
       total += this.getPageCharacterCount(i);
     }
     return total;
@@ -403,7 +404,7 @@ export class ExtractionManager {
    */
   getContentStatistics(): ContentStatistics {
     try {
-      const pageCount = this._document.pageCount;
+      const pageCount = this.pageCount();
       const totalWords = this.getTotalWordCount();
       const totalCharacters = this.getTotalCharacterCount();
 
@@ -439,31 +440,34 @@ export class ExtractionManager {
     }
 
     const results: SearchMatch[] = [];
-    const searchRegex = new RegExp(searchText, 'gi');
+    // The text is searched as written, not as a pattern: `a*` or `(net)`
+    // match those characters. A pattern that can match nothing never
+    // advanced the search, which then looped forever on the first page.
+    const escaped = searchText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const searchRegex = new RegExp(escaped, 'gi');
 
-    for (let i = 0; i < this._document.pageCount; i++) {
-      try {
-        const text = this.extractText(i);
-        let match;
-
-        while ((match = searchRegex.exec(text)) !== null) {
-          const start = Math.max(0, match.index - contextLength);
-          const end = Math.min(text.length, match.index + searchText.length + contextLength);
-          const snippet = text.substring(start, end);
-
-          results.push({
-            pageIndex: i,
-            pageNumber: i + 1,
-            matchIndex: match.index,
-            snippet: snippet.replace(/\n/g, ' '),
-            matchText: match[0],
-          });
+    const pages = this.pageCount();
+    for (let i = 0; i < pages; i++) {
+      // A page whose text cannot be read fails the search, not left out.
+      const text = this.extractText(i);
+      searchRegex.lastIndex = 0;
+      let match;
+      while ((match = searchRegex.exec(text)) !== null) {
+        if (match[0].length === 0) {
+          searchRegex.lastIndex++;
+          continue;
         }
+        const start = Math.max(0, match.index - contextLength);
+        const end = Math.min(text.length, match.index + match[0].length + contextLength);
+        const snippet = text.substring(start, end);
 
-        // Reset regex for next iteration
-        searchRegex.lastIndex = 0;
-      } catch (e) {
-        // Skip pages that fail extraction
+        results.push({
+          pageIndex: i,
+          pageNumber: i + 1,
+          matchIndex: match.index,
+          snippet: snippet.replace(/\n/g, ' '),
+          matchText: match[0],
+        });
       }
     }
 
@@ -472,24 +476,24 @@ export class ExtractionManager {
 
   /**
    * Extract text from a page in a worker thread (non-blocking)
-   * @param documentPath - Path to the PDF document
+   * @param source - Path to the PDF, or its bytes (for a document opened from a buffer)
    * @param pageIndex - Page index to extract from
    * @param options - Optional extraction options
    * @param timeout - Optional timeout in milliseconds
    * @returns Promise resolving to extracted text
    */
   async extractTextInWorker(
-    documentPath: string,
+    source: string | Uint8Array,
     pageIndex: number,
     options?: Record<string, any>,
     timeout?: number
   ): Promise<string> {
-    const { workerPool } = await import('../workers/index.js');
+    const { documentSource, workerFailure, workerPool } = await import('../workers/index.js');
 
     const result = await workerPool.runTask(
       {
         operation: 'extract',
-        documentPath,
+        ...documentSource(source),
         params: {
           type: 'text',
           pageIndex,
@@ -500,11 +504,7 @@ export class ExtractionManager {
     );
 
     if (!result.success) {
-      throw new Error(
-        `Worker extraction failed: ${
-          result.error instanceof Error ? result.error.message : String(result.error)
-        }`
-      );
+      throw workerFailure(result.error, 'Worker extraction failed');
     }
 
     return result.data as string;
@@ -512,24 +512,24 @@ export class ExtractionManager {
 
   /**
    * Extract markdown from a page in a worker thread (non-blocking)
-   * @param documentPath - Path to the PDF document
+   * @param source - Path to the PDF, or its bytes (for a document opened from a buffer)
    * @param pageIndex - Page index to extract from
    * @param options - Optional extraction options
    * @param timeout - Optional timeout in milliseconds
    * @returns Promise resolving to extracted markdown
    */
   async extractMarkdownInWorker(
-    documentPath: string,
+    source: string | Uint8Array,
     pageIndex: number,
     options?: Record<string, any>,
     timeout?: number
   ): Promise<string> {
-    const { workerPool } = await import('../workers/index.js');
+    const { documentSource, workerFailure, workerPool } = await import('../workers/index.js');
 
     const result = await workerPool.runTask(
       {
         operation: 'extract',
-        documentPath,
+        ...documentSource(source),
         params: {
           type: 'markdown',
           pageIndex,
@@ -540,11 +540,7 @@ export class ExtractionManager {
     );
 
     if (!result.success) {
-      throw new Error(
-        `Worker extraction failed: ${
-          result.error instanceof Error ? result.error.message : String(result.error)
-        }`
-      );
+      throw workerFailure(result.error, 'Worker extraction failed');
     }
 
     return result.data as string;
@@ -552,24 +548,24 @@ export class ExtractionManager {
 
   /**
    * Extract HTML from a page in a worker thread (non-blocking)
-   * @param documentPath - Path to the PDF document
+   * @param source - Path to the PDF, or its bytes (for a document opened from a buffer)
    * @param pageIndex - Page index to extract from
    * @param options - Optional extraction options
    * @param timeout - Optional timeout in milliseconds
    * @returns Promise resolving to extracted HTML
    */
   async extractHtmlInWorker(
-    documentPath: string,
+    source: string | Uint8Array,
     pageIndex: number,
     options?: Record<string, any>,
     timeout?: number
   ): Promise<string> {
-    const { workerPool } = await import('../workers/index.js');
+    const { documentSource, workerFailure, workerPool } = await import('../workers/index.js');
 
     const result = await workerPool.runTask(
       {
         operation: 'extract',
-        documentPath,
+        ...documentSource(source),
         params: {
           type: 'html',
           pageIndex,
@@ -580,11 +576,7 @@ export class ExtractionManager {
     );
 
     if (!result.success) {
-      throw new Error(
-        `Worker extraction failed: ${
-          result.error instanceof Error ? result.error.message : String(result.error)
-        }`
-      );
+      throw workerFailure(result.error, 'Worker extraction failed');
     }
 
     return result.data as string;

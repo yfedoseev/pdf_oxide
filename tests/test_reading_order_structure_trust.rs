@@ -1,10 +1,10 @@
-//! Trustworthy-structure-tree reading-order gate (issue #608, fix-issues item 6).
+//! Trustworthy-structure-tree reading-order gate (fix-issues item 6).
 //!
 //! A `/StructTreeRoot` encodes the producer's *logical structure order* — a
 //! depth-first traversal of the tag hierarchy — which ISO 32000-1:2008
-//! §14.8.2.3.1 makes authoritative for reading order, *unless* the document
-//! advertises `/MarkInfo /Suspects true` (the `/TagSuspect /Ordering` signal),
-//! in which case the page content (geometric) order must be used instead.
+//! §14.8.2.3.1 makes authoritative for reading order. `/MarkInfo /Suspects
+//! true` (the `/TagSuspect /Ordering` signal) doubts the page *content* order
+//! of the suspect sequences, not the tree's, so the tree still orders them.
 //!
 //! These fixtures build a one-page PDF in which the structure tree's DFS order
 //! (`Bravo`, `Alpha`) deliberately **differs** from the on-page geometric order
@@ -171,36 +171,33 @@ fn f1_trustworthy_marked_uses_structure_order() {
     }
 }
 
-// ── F2: suspect (Marked true, Suspects true) → geometric order ──
+// ── F2: suspect (Marked true, Suspects true) → structure order still ──
+//
+// `/Suspects true` says some `/TagSuspect /Ordering` sequence's page content
+// order may not meet the Tagged PDF rules (§14.8.2.3.1); the tree's order is
+// what replaces content order, so the tree is still preferred.
 #[test]
-fn f2_suspect_falls_back_to_geometric_order() {
+fn f2_suspect_keeps_structure_order() {
     let pdf = build_pdf(true, Some("<< /Marked true /Suspects true >>"));
     let doc = PdfDocument::from_bytes(pdf).unwrap();
     let opts = ConversionOptions::default();
 
     assert!(
-        !doc.prefers_structure_reading_order(),
-        "a /Suspects true tree must NOT be preferred (§14.8.2.3.1)"
+        doc.prefers_structure_reading_order(),
+        "a /Suspects true tree is still preferred (§14.8.2.3.1)"
     );
 
-    let et = doc.extract_text(0).unwrap();
-    assert_both_present(&et);
-    assert!(
-        precedes(&et, "Alpha", "Bravo"),
-        "suspect doc: extract_text must use geometric order (Alpha before Bravo); got: {et:?}"
-    );
-
-    let pt = doc.to_plain_text(0, &opts).unwrap();
-    assert!(
-        precedes(&pt, "Alpha", "Bravo"),
-        "suspect doc: to_plain_text must be geometric (Alpha before Bravo); got: {pt:?}"
-    );
-
-    let md = doc.to_markdown(0, &opts).unwrap();
-    assert!(
-        precedes(&md, "Alpha", "Bravo"),
-        "suspect doc: to_markdown must be geometric (Alpha before Bravo); got: {md:?}"
-    );
+    for (name, out) in [
+        ("extract_text", doc.extract_text(0).unwrap()),
+        ("to_plain_text", doc.to_plain_text(0, &opts).unwrap()),
+        ("to_markdown", doc.to_markdown(0, &opts).unwrap()),
+    ] {
+        assert_both_present(&out);
+        assert!(
+            precedes(&out, "Bravo", "Alpha"),
+            "suspect doc: {name} keeps structure order (Bravo before Alpha); got: {out:?}"
+        );
+    }
 }
 
 // ── F3: PDF-1.4-style, /StructTreeRoot present but NO /MarkInfo → trustworthy ──
@@ -226,8 +223,8 @@ fn f3_catalog_struct_tree_without_mark_info_is_trustworthy() {
 //
 // The legacy inline gate loaded the tree whenever `marked || catalog-has-root`,
 // so a `/Marked false` document with a `/StructTreeRoot` was already struct-
-// ordered. The predicate preserves that exactly (only `/Suspects true` changes
-// behaviour), guaranteeing byte-identity for existing corpora.
+// ordered. The predicate preserves that exactly, guaranteeing byte-identity
+// for existing corpora.
 #[test]
 fn f4_marked_false_with_tree_preserves_legacy_structure_order() {
     let pdf = build_pdf(true, Some("<< /Marked false >>"));

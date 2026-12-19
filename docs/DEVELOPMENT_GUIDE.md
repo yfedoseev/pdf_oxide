@@ -7,20 +7,19 @@ This comprehensive guide documents the development workflow, tools, and best pra
 1. [Quick Start](#quick-start)
 2. [Project Structure](#project-structure)
 3. [Development Tools](#development-tools)
-4. [Claude Code Integration](#claude-code-integration)
-5. [Development Workflow](#development-workflow)
-6. [Testing Strategy](#testing-strategy)
-7. [Code Quality](#code-quality)
-8. [Performance Guidelines](#performance-guidelines)
-9. [Documentation Standards](#documentation-standards)
-10. [Git Workflow](#git-workflow)
+4. [Development Workflow](#development-workflow)
+5. [Testing Strategy](#testing-strategy)
+6. [Code Quality](#code-quality)
+7. [Performance Guidelines](#performance-guidelines)
+8. [Documentation Standards](#documentation-standards)
+9. [Git Workflow](#git-workflow)
 
 ## Quick Start
 
 ### Prerequisites
 
 ```bash
-# Install Rust (stable 1.70+)
+# Install Rust (1.92 or newer; see rust-version in Cargo.toml)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 # Install development tools
@@ -45,10 +44,10 @@ cargo clippy --all-targets
 ```
 
 > **Never use `--all-features`** on a command that compiles the crate
-> (`build`/`check`/`test`/`doc`) — `fips` and the default-on
-> `legacy-crypto` are mutually exclusive by design (`compile_error!`;
-> FIPS 140-3 forbids the MD5 `legacy-crypto` pulls in) and `--all-features`
-> enables both at once. Test FIPS-gated code separately:
+> (`build`/`check`/`test`/`doc`) — it enables `fips`, and `fips` wins over
+> the default-on `legacy-crypto`: the legacy algorithms (MD5, RC4, which
+> FIPS 140-3 forbids) are refused at run time, so the R≤4 encryption tests
+> are skipped. Test FIPS-gated code separately:
 > `cargo test --no-default-features --features fips,icc`. See
 > [CONTRIBUTING.md](../CONTRIBUTING.md#4-test-your-changes) for details.
 > (`cargo-deny` is the one exception — it only reads `Cargo.toml`
@@ -67,15 +66,6 @@ cargo test
 
 ```
 pdf_oxide/
-├── .claude/                    # Claude Code configuration
-│   ├── hooks.json             # Automated validation hooks
-│   ├── scripts/               # Hook scripts
-│   ├── commands/              # Custom slash commands
-│   ├── skills/                # Claude Code skills
-│   ├── guides/                # Development guides
-│   ├── checklists/            # Quality checklists
-│   └── templates/             # Code templates
-│
 ├── .github/
 │   └── workflows/             # CI/CD pipelines
 │       ├── ci.yml            # Continuous integration
@@ -87,8 +77,7 @@ pdf_oxide/
 │   ├── ARCHITECTURE.md       # System design
 │   ├── DEVELOPMENT_GUIDE.md  # This file
 │   ├── MARKDOWN_CONVERTER_USAGE.md # Markdown export guide
-│   ├── OCR_GUIDE.md          # OCR model selection and configuration
-│   └── ML_INTEGRATION.md     # OCR and ML features (planned)
+│   └── OCR_GUIDE.md          # OCR model selection and configuration
 │
 ├── src/
 │   ├── lib.rs                # Library entry point
@@ -96,7 +85,7 @@ pdf_oxide/
 │   ├── parser.rs             # PDF parser
 │   ├── layout/               # Layout analysis
 │   ├── converters/           # Export formats
-│   └── ...
+│   └── ...                   # See ARCHITECTURE.md for the full module list
 │
 ├── tests/
 │   ├── fixtures/             # Test PDF files
@@ -113,28 +102,6 @@ pdf_oxide/
 ```
 
 ## Development Tools
-
-### Automated Validation (Hooks)
-
-The project uses Claude Code hooks for automatic validation:
-
-**PostToolUse Hook** (after editing files):
-- Auto-formats Rust code
-- Quick syntax check
-- Runs in 2-5 seconds
-
-**SubagentStop Hook** (when subagent finishes):
-- Format verification
-- Clippy lints
-- Compilation check
-- Runs in 5-10 seconds
-
-**Stop Hook** (when main agent finishes):
-- Comprehensive checks
-- Full test suite
-- Runs in 10-40 seconds
-
-See `.claude/hooks.json` for hook configuration.
 
 ### Code Quality Tools
 
@@ -187,71 +154,7 @@ Optional config is in `rylai.toml` at the crate root (e.g. `python_version`, `[f
 
 ### Editor Setup
 
-**VS Code** (recommended):
-- Settings in `.vscode/settings.json`
-- Launch configurations in `.vscode/launch.json`
-- Extensions in `.vscode/extensions.json`
-
-**rust-analyzer** settings:
-- Format on save enabled
-- Clippy lints enabled
-- Inlay hints configured
-
-## Claude Code Integration
-
-### Project Context
-
-**AGENTS.md**: Main project configuration
-- Coding standards
-- Architecture guidelines
-- Testing requirements
-- Performance targets
-- Security guidelines
-
-Read by Agents automatically to understand project context.
-
-### Custom Slash Commands
-
-Quick access to common tasks:
-
-```bash
-/review              # Run code review checklist
-/test <module>       # Test specific module
-/bench <name>        # Run benchmarks
-/lint                # Run all linters
-/doc [module]        # Generate/check docs
-/check-features      # Test feature combinations
-```
-
-See individual command files in `.claude/commands/` for details.
-
-### Skills (Autonomous Assistance)
-
-Claude Code automatically activates these skills when appropriate:
-
-- **rust-best-practices**: Ensures code quality
-- **pdf-spec-expert**: PDF specification knowledge
-- **algorithm-implementer**: Complex algorithm implementation
-- **test-writer**: Test generation and coverage
-- **performance-optimizer**: Performance optimization
-
-Skills are invoked automatically based on context, not manually called.
-
-### Workflow Guides
-
-Detailed guides in `.claude/guides/`:
-- `implementation_workflow.md` - Step-by-step implementation guide
-
-### Checklists
-
-Quality assurance checklists in `.claude/checklists/`:
-- `code_review.md` - Comprehensive review checklist
-
-### Templates
-
-Code templates in `.claude/templates/`:
-- `task_breakdown.md` - Break down large tasks
-- `test_template.md` - Test code templates
+Any editor with [rust-analyzer](https://rust-analyzer.github.io/) works. Enable format-on-save and Clippy as the check command to match the commands above.
 
 ## Development Workflow
 
@@ -325,7 +228,6 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Or use: `/review`
 
 ### Committing Changes
 
@@ -418,7 +320,7 @@ mod tests {
 ### Running Tests
 
 ```bash
-# All tests (default features — `--all-features` fails, see note above)
+# All tests (default features — not `--all-features`, see note above)
 cargo test
 
 # Specific module
@@ -533,7 +435,6 @@ Before submitting PR, check:
    - All public items documented
    - Examples compile
 
-Use checklist: `.claude/checklists/code_review.md`
 
 ## Performance Guidelines
 
@@ -741,14 +642,6 @@ Brief description of the feature or fix being implemented.
 
 ## Getting Help
 
-### Within Claude Code
-
-```bash
-/help              # Claude Code help
-/review            # Code review checklist
-/test <module>     # Run tests for module
-```
-
 ### Before Starting
 
 1. Read ARCHITECTURE.md for module structure
@@ -772,11 +665,6 @@ Brief description of the feature or fix being implemented.
 - Profile first
 - Check algorithm complexity
 - Review optimization guide
-
-**Hooks blocking**:
-- Read hook output
-- Fix the specific issue
-- Check `.claude/hooks.json` for hook configuration
 
 ## Best Practices Summary
 
@@ -823,5 +711,4 @@ Brief description of the feature or fix being implemented.
 ---
 
 **Last Updated**: 2026-03-06
-**Claude Code Version**: Latest
 **Document Version**: 1.0

@@ -167,12 +167,6 @@ describe('XFA & Form Fields Implementation', () => {
       expect(bytes instanceof Uint8Array).toBe(true);
     });
 
-    it('should import form data (importFormData)', async () => {
-      if (!doc) return;
-      const result = await manager.importFormData('test.fdf');
-      expect(typeof result).toBe('number');
-    });
-
     it('should reset all form fields (resetAllFields)', async () => {
       if (!doc) return;
       const result = await manager.resetAllFields();

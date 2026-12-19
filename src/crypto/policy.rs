@@ -1,6 +1,6 @@
-//! Runtime cryptographic algorithm-governance policy (issue #230).
+//! Runtime cryptographic algorithm-governance policy.
 //!
-//! PR #465 / v0.3.44 (issue #236) shipped *algorithm isolation*: every
+//! An earlier report / v0.3.44 shipped *algorithm isolation*: every
 //! PDF crypto operation routes through [`crate::crypto::active`]. v0.3.45
 //! added the `legacy-crypto` *compile-time* gate. This module adds the
 //! missing piece: a **runtime, configurable security policy** — the
@@ -35,7 +35,7 @@ use super::error::AlgorithmKind;
 ///
 /// `#[non_exhaustive]` so post-quantum ids (`MlKem*`, `MlDsa*`,
 /// `SlhDsa*`) are an additive, non-breaking future change (CNSA 2.0
-/// roadmap — see the #230 plan).
+/// roadmap).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AlgorithmId {
@@ -73,7 +73,7 @@ pub enum AlgorithmId {
     SigEcdsaP256Sha256,
     /// ECDSA P-384 signature over SHA-384.
     SigEcdsaP384Sha384,
-    // ── Post-quantum (FIPS 203/204, 2024) — #230 Phase E governance
+    // ── Post-quantum (FIPS 203/204, 2024) — Phase E governance
     // vocabulary. The policy *recognises and governs* these ids;
     // actual ML-DSA/ML-KEM primitives are a separate provider concern
     // (a sign attempt fails closed at the provider until they land).
@@ -114,7 +114,7 @@ impl AlgorithmId {
         AlgorithmId::SigRsaPssSha512,
         AlgorithmId::SigEcdsaP256Sha256,
         AlgorithmId::SigEcdsaP384Sha384,
-        // #230 Phase E — appended; never reordered.
+        // Phase E — appended; never reordered.
         AlgorithmId::SigMlDsa44,
         AlgorithmId::SigMlDsa65,
         AlgorithmId::SigMlDsa87,
@@ -201,7 +201,7 @@ impl AlgorithmId {
             // ML-KEM is key *encapsulation*; classified under the
             // existing `KeyDerivation` family (it establishes a shared
             // key) so no new `AlgorithmKind` variant / match ripple —
-            // #230 Phase E governance vocab.
+            // Phase E governance vocab.
             AlgorithmId::KemMlKem512 | AlgorithmId::KemMlKem768 | AlgorithmId::KemMlKem1024 => {
                 AlgorithmKind::KeyDerivation
             },
@@ -329,14 +329,14 @@ pub enum PolicyMode {
     /// Pairs with `--features fips`. SHA-1 *verify* of historical
     /// signatures still allowed (SP 800-131A).
     FipsStrict,
-    /// CNSA 2.0 posture (#230 Phase E): like `FipsStrict` for read,
+    /// CNSA 2.0 posture (Phase E): like `FipsStrict` for read,
     /// but new (`Write`) crypto must be quantum-resistant /
     /// high-strength — only FIPS-approved primitives at the **192-bit
     /// class or above** (ML-DSA-65/87, ML-KEM-768/1024, SHA-384/512,
     /// AES-256, RSA/ECDSA-384+). 128-bit-class classical is denied for
     /// write.
     Cnsa2,
-    /// PQC migration posture (#230 Phase E): `Strict` semantics (read
+    /// PQC migration posture (Phase E): `Strict` semantics (read
     /// legacy OK; write must be FIPS-approved, 128-bit floor) that
     /// *additionally* recognises and permits the ML-DSA / ML-KEM ids,
     /// so deployments can dual-stack classical + post-quantum during
@@ -367,7 +367,7 @@ impl PolicyMode {
     }
 
     /// Default minimum RSA *modulus* size (bits) this mode permits for
-    /// signing (#230 Phase D). `0` = no floor (Compat). NIST SP
+    /// signing (Phase D). `0` = no floor (Compat). NIST SP
     /// 800-131A sets the floor at 2048; CNSA 2.0 mandates RSA-3072 as
     /// the transitional classical minimum.
     const fn default_min_rsa_bits(self) -> u16 {
@@ -410,7 +410,7 @@ impl PolicyMode {
                     }
                 }
             },
-            // #230 Phase E. `PqcReady` == `Strict`'s matrix (read
+            // Phase E. `PqcReady` == `Strict`'s matrix (read
             // legacy OK; write must be FIPS-approved — which now
             // includes ML-DSA/ML-KEM, enabling classical+PQC
             // dual-stacking during migration). Strength tightening to
@@ -489,7 +489,7 @@ pub struct SecurityPolicy {
     /// API can relax it deliberately later.
     unknown_algorithm: Decision,
     min_security_bits: u16,
-    /// #230 Phase D: minimum RSA modulus (bits) permitted for signing.
+    /// Phase D: minimum RSA modulus (bits) permitted for signing.
     /// `0` = no floor.
     min_rsa_modulus_bits: u16,
 }
@@ -536,13 +536,13 @@ impl SecurityPolicy {
     }
 
     /// The minimum RSA modulus size (bits) permitted for signing
-    /// (#230 Phase D). `0` = no floor.
+    /// (Phase D). `0` = no floor.
     pub fn min_rsa_modulus_bits(&self) -> u16 {
         self.min_rsa_modulus_bits
     }
 
     /// Whether an RSA signing key with a `modulus_bits`-bit modulus is
-    /// permitted (#230 Phase D). `Allow` when there is no floor
+    /// permitted (Phase D). `Allow` when there is no floor
     /// (`min_rsa_modulus_bits == 0`) or the modulus meets it; else
     /// `Deny` (fail-closed — a weak key must not sign under a
     /// hardened policy).
@@ -652,7 +652,7 @@ impl SecurityPolicyBuilder {
     }
 
     /// Set the minimum RSA modulus size (bits) permitted for signing
-    /// (#230 Phase D; e.g. `3072` for CNSA-2.0-class). `0` disables
+    /// (Phase D; e.g. `3072` for CNSA-2.0-class). `0` disables
     /// the floor.
     pub fn min_rsa_modulus_bits(mut self, bits: u16) -> Self {
         self.min_rsa_modulus_bits = bits;
@@ -755,7 +755,7 @@ impl std::fmt::Display for SecurityPolicy {
 }
 
 /// One policy evaluation, for the audit seam (governance /
-/// CBOM-adjacent observability — see the #230 plan §3.7).
+/// CBOM-adjacent observability).
 #[derive(Debug, Clone, Copy)]
 pub struct AuditEvent {
     /// The primitive evaluated.
@@ -1055,7 +1055,7 @@ mod tests {
         assert_eq!(p.evaluate_token("future-pqc", AlgorithmUse::Read), Decision::Allow);
     }
 
-    // ── #230 Phase E: PQC governance vocabulary ──────────────────────
+    // ── Phase E: PQC governance vocabulary ──────────────────────
 
     #[test]
     fn pqc_algorithm_ids_round_trip_and_are_fips_classified() {
@@ -1118,7 +1118,7 @@ mod tests {
         assert_eq!(pqc.evaluate_token("rc4", AlgorithmUse::Write), Decision::Deny);
     }
 
-    // ── #230 Phase D: RSA modulus-size governance ────────────────────
+    // ── Phase D: RSA modulus-size governance ────────────────────
 
     #[test]
     fn rsa_modulus_floor_defaults_and_enforcement() {

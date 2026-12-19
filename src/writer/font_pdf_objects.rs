@@ -91,9 +91,10 @@ pub fn build_embedded_font_objects(
     let mut out: Vec<(u32, Object)> = Vec::with_capacity(5);
 
     // Subset name like "ABCDEF+DejaVuSans". The 6-letter tag is generated
-    // deterministically from the used-glyph set so the same content always
-    // produces the same subset name (helps reproducible builds).
-    let base_font = font.subset_name().to_string();
+    // from SHA-256 of the font program and the used-glyph set, so the same
+    // content always produces the same subset name on every toolchain
+    // (reproducible builds) and different fonts never share one (§9.6.4).
+    let subset_name = font.subset_name().to_string();
 
     // ── 1. Font file stream — subset TrueType or CFF bytes ───────────────
     // Run the Typst `subsetter` over the original face, keeping only the
@@ -103,10 +104,12 @@ pub fn build_embedded_font_objects(
     // to the caller so the content stream, `/W`, and `ToUnicode` all see
     // the same subset GIDs.
     //
-    // CFF/OTF fonts (magic `OTTO`) must be embedded as FontFile3 with
-    // subtype CIDFontType0C; TrueType fonts use FontFile2 with Length1.
-    // Using the wrong key causes PDF readers to misparse the font data
-    // (bug #449).
+    // CFF-flavoured OpenType fonts (magic `OTTO`) are embedded as FontFile3.
+    // The stream holds the whole sfnt file, so its /Subtype is /OpenType
+    // (Table 126, PDF 1.6 or later); /CIDFontType0C names a bare CFF
+    // program, which is not what is embedded here. TrueType fonts use
+    // FontFile2 with Length1. Using the wrong key or label causes PDF
+    // readers to misparse the font data.
     //
     // Subsetting can legitimately fail on synthesised fonts — notably
     // CFF subsets patched with a Unicode cmap by fonts::cmap_injector.
@@ -115,35 +118,50 @@ pub fn build_embedded_font_objects(
     // subset because the CFF charset wasn't refreshed to match the new
     // cmap. Fall back to emitting the unsubset font bytes — slightly
     // larger PDFs but the source typeface program reaches the viewer.
-    let (font_bytes, remapper) =
-        match crate::fonts::subset_font_bytes(font.font_data(), 0, font.used_glyphs()) {
-            Ok(pair) => pair,
-            Err(e) => {
-                eprintln!(
-                    "  [font] subsetting failed for {} ({} bytes); embedding full font: {e}",
-                    font.name,
-                    font.font_data().len()
-                );
-                let bytes = font.font_data().to_vec();
-                // Empty GlyphRemapper: `remapper.get(orig)` returns None
-                // for every GID, so the content-stream emitter's
-                // `.unwrap_or(orig)` path emits the original GID
-                // unchanged — exactly what we need when the font bytes
-                // are the full unsubset face. NEW_FROM_GLYPHS sequence
-                // would compact to 0,1,2... which would mismatch the
-                // CFF charset positions.
-                let remapper = subsetter::GlyphRemapper::new();
-                (bytes, remapper)
-            },
-        };
+    let subset = if font.subsetting_allowed() {
+        crate::fonts::subset_font_bytes(font.font_data(), 0, font.used_glyphs()).map_err(|e| {
+            eprintln!(
+                "  [font] subsetting failed for {} ({} bytes); embedding full font: {e}",
+                font.name,
+                font.font_data().len()
+            );
+        })
+    } else {
+        // OS/2 fsType 0x0100: the licence allows embedding only the whole
+        // font (§9.9).
+        Err(())
+    };
+    let subsetted = subset.is_ok();
+    let (font_bytes, remapper) = match subset {
+        Ok(pair) => pair,
+        Err(()) => {
+            let bytes = font.font_data().to_vec();
+            // Empty GlyphRemapper: `remapper.get(orig)` returns None
+            // for every GID, so the content-stream emitter's
+            // `.unwrap_or(orig)` path emits the original GID
+            // unchanged — exactly what we need when the font bytes
+            // are the full unsubset face. NEW_FROM_GLYPHS sequence
+            // would compact to 0,1,2... which would mismatch the
+            // CFF charset positions.
+            let remapper = subsetter::GlyphRemapper::new();
+            (bytes, remapper)
+        },
+    };
+    // §9.9.2: the six-letter tag names a subset; a whole font keeps its name.
+    let base_font = if subsetted {
+        subset_name
+    } else {
+        font.name.clone()
+    };
     let is_cff = font_bytes.starts_with(b"OTTO");
     let byte_len = font_bytes.len() as i64;
     let mut ff_dict: HashMap<String, Object> = HashMap::new();
     ff_dict.insert("Length".to_string(), ObjectSerializer::integer(byte_len));
     if is_cff {
-        // PDF spec §9.9 Table 126: FontFile3 streams carry /Subtype.
-        // CIDFontType0C signals CFF-based CID font data.
-        ff_dict.insert("Subtype".to_string(), ObjectSerializer::name("CIDFontType0C"));
+        // ISO 32000-1 §9.9, Table 126: FontFile3 streams carry /Subtype, and
+        // "OpenType for OpenType fonts" -- the bytes are the whole sfnt file
+        // (it starts with `OTTO`), not a bare Compact Font Format program.
+        ff_dict.insert("Subtype".to_string(), ObjectSerializer::name("OpenType"));
     } else {
         // Length1 is required for FontFile2 (TrueType) per PDF spec §9.9.
         ff_dict.insert("Length1".to_string(), ObjectSerializer::integer(byte_len));
@@ -164,9 +182,16 @@ pub fn build_embedded_font_objects(
         ("Type", ObjectSerializer::name("FontDescriptor")),
         ("FontName", ObjectSerializer::name(&base_font)),
         ("Flags", ObjectSerializer::integer(font.flags as i64)),
+        // Table 122: [llx lly urx ury], the font's own corners — not the
+        // (x, y, width, height) that `ObjectSerializer::rect` adds up.
         (
             "FontBBox",
-            ObjectSerializer::rect(llx as f64, lly as f64, urx as f64, ury as f64),
+            Object::Array(vec![
+                ObjectSerializer::integer(i64::from(llx)),
+                ObjectSerializer::integer(i64::from(lly)),
+                ObjectSerializer::integer(i64::from(urx)),
+                ObjectSerializer::integer(i64::from(ury)),
+            ]),
         ),
         ("ItalicAngle", Object::Real(font.italic_angle as f64)),
         ("Ascent", ObjectSerializer::integer(font.ascender as i64)),
@@ -183,7 +208,7 @@ pub fn build_embedded_font_objects(
     // The subsetter always creates an identity GID→CID mapping so the
     // content stream GIDs are also the CIDs for both font kinds.
     // CIDToGIDMap is specific to CIDFontType2 (ISO 32000-1 §9.7.4.2) and
-    // must not appear for CIDFontType0 (bug #449).
+    // must not appear for CIDFontType0 (bug an earlier report).
     let widths_str = font.generate_widths_array(&remapper);
     let cid_system_info = ObjectSerializer::dict(vec![
         ("Registry", ObjectSerializer::string("Adobe")),
@@ -303,6 +328,35 @@ pub type FontResourceName = String;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn font_file_dict(path: &str) -> HashMap<String, Object> {
+        let mut font = EmbeddedFont::from_file(path).expect("fixture font");
+        font.encode_string("ab");
+        let mut next = 0;
+        let (ids, objects, _) = build_embedded_font_objects(&mut font, || {
+            next += 1;
+            next
+        })
+        .expect("build");
+        match objects.into_iter().find(|(id, _)| *id == ids.font_file) {
+            Some((_, Object::Stream { dict, .. })) => dict,
+            other => panic!("font file stream missing: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cff_opentype_program_is_labelled_opentype() {
+        let dict = font_file_dict("tests/fixtures/fonts/StandardSymbolsPS.otf");
+        assert_eq!(dict.get("Subtype"), Some(&ObjectSerializer::name("OpenType")));
+        assert!(!dict.contains_key("Length1"));
+    }
+
+    #[test]
+    fn truetype_program_keeps_length1_and_no_subtype() {
+        let dict = font_file_dict("tests/fixtures/fonts/DejaVuSans.ttf");
+        assert!(dict.contains_key("Length1"));
+        assert!(!dict.contains_key("Subtype"));
+    }
 
     #[test]
     fn parse_widths_simple() {

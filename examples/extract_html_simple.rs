@@ -2,7 +2,7 @@
 //!
 //! Mirrors `extract_markdown_simple.rs` so the regression harness can
 //! compare pdf_oxide's HTML extraction path against baseline and across
-//! releases. Pairs with #326 / #327 quality audit — the HTML pipeline
+//! releases. The HTML pipeline
 //! is a separate algorithm from the plain-text pipeline and needs its
 //! own regression coverage.
 //!

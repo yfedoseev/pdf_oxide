@@ -7,5 +7,6 @@
 pub mod citations;
 pub mod whitespace;
 
+#[allow(deprecated)]
 pub use citations::{Citation, CitationDetector, CitationType};
 pub use whitespace::WhitespaceNormalizer;

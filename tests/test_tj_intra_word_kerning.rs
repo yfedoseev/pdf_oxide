@@ -1,4 +1,4 @@
-//! B8b / #365 — synthetic minimal reproducer for in-TJ-array kerning.
+//! B8b / an earlier report — synthetic minimal reproducer for in-TJ-array kerning.
 //!
 //! Status: **ignored** — the synthetic single-TJ-array case
 //! `[(diffe) -150 (rent)] TJ` cannot be reliably distinguished from a
@@ -10,7 +10,7 @@
 //! `Bayesianhierarchicalmodels`, `JournalofEconometrics`,
 //! `ABayesianCoursewithExamplesinR`). It was reverted.
 //!
-//! The real-world manifestation of #365 (split-words like "diffe rent",
+//! The real-world manifestation of an earlier report (split-words like "diffe rent",
 //! "cha nge", "operation al" on the Kreuzberg corpus) IS handled by the
 //! span-merge-time intra-word kerning guard in `should_insert_space`,
 //! which has access to full bbox and `WordBoundaryDetector` context.
@@ -87,7 +87,7 @@ BT /F0 12 Tf 1 0 0 1 100 760 Tm [(equivalen) -150 (t)] TJ ET\n";
 }
 
 #[test]
-#[ignore = "synthetic single-TJ-array case — see module docs; real Kreuzberg #365 \
+#[ignore = "synthetic single-TJ-array case — see module docs; real-document \
             cases are covered by should_insert_space guard"]
 fn tj_kerning_within_word_does_not_insert_space() {
     let pdf = kerning_pdf();

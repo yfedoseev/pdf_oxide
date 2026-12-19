@@ -34,29 +34,45 @@
 //! # }
 //! ```
 
+#[cfg(feature = "office")]
 pub mod docx_layout;
 pub mod form_xobject_finder;
 pub mod formula_renderer;
 pub mod html;
+#[cfg(feature = "office")]
 pub(crate) mod layout_lines;
+// The deprecated converter reads deprecated helpers (kept until 0.4.0).
+#[allow(deprecated)]
 pub mod markdown;
+#[cfg(feature = "office")]
 pub mod music_region_finder;
+#[cfg(feature = "office")]
 pub mod office;
+pub mod options_json;
+#[cfg(feature = "office")]
 pub mod pdf_to_ir;
+#[cfg(feature = "office")]
 pub mod pptx_layout;
+// Defines a deprecated type (kept until 0.4.0); its own uses are allowed.
+#[allow(deprecated)]
 pub mod table_formatter;
 pub mod text_post_processor;
 pub mod whitespace;
+#[cfg(feature = "office")]
 pub mod xlsx_layout;
 
 // Re-export main types
+#[allow(deprecated)]
 pub use formula_renderer::{FormulaRenderer, RenderedFormula};
 #[allow(deprecated)]
 pub use html::HtmlConverter;
 #[allow(deprecated)]
 pub use markdown::MarkdownConverter;
+#[cfg(feature = "office")]
 pub use office::{Margins, OfficeConfig, OfficeConverter};
+#[cfg(feature = "office")]
 pub use pdf_to_ir::PdfToIrOptions;
+#[allow(deprecated)]
 pub use table_formatter::MarkdownTableFormatter;
 pub use text_post_processor::TextPostProcessor;
 pub use whitespace::{cleanup_markdown, normalize_whitespace, remove_page_artifacts};
@@ -150,6 +166,62 @@ impl Default for TableFormatConfig {
     }
 }
 
+/// Which tables the Markdown and HTML converters look for on a page.
+///
+/// A table is found from a tagged PDF's structure tree (ISO 32000-1:2008
+/// §14.8.4.3), from the rules drawn around and between its cells (§8.5), or
+/// from the alignment of its words alone. The last is the costly search: it
+/// assembles the page's words a second time and clusters them into rows and
+/// columns. A page whose words cannot form a grid — no two lines with words
+/// set apart from their neighbours and aligned with each other — is not
+/// searched in any mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TableMode {
+    /// No tables: every run is read as flow text.
+    Off,
+    /// Tagged tables and tables bounded by drawn rules only. A page whose
+    /// rules cannot bound a table assembles no words for table detection,
+    /// as [`crate::document::PdfDocument::extract_text`] does.
+    RuledOnly,
+    /// Tagged and ruled tables, and grids of aligned text drawn without
+    /// rules. The default for Markdown and HTML.
+    #[default]
+    Full,
+}
+
+impl TableMode {
+    /// The mode's name as the bindings spell it: `off`, `ruled-only` or `full`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TableMode::Off => "off",
+            TableMode::RuledOnly => "ruled-only",
+            TableMode::Full => "full",
+        }
+    }
+}
+
+impl std::fmt::Display for TableMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TableMode {
+    type Err = crate::error::Error;
+
+    /// Exactly `off`, `ruled-only` or `full`; any other text is an error.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "off" => Ok(TableMode::Off),
+            "ruled-only" => Ok(TableMode::RuledOnly),
+            "full" => Ok(TableMode::Full),
+            other => Err(crate::error::Error::InvalidOperation(format!(
+                "unknown table mode {other:?}: expected \"off\", \"ruled-only\" or \"full\""
+            ))),
+        }
+    }
+}
+
 /// Options for converting PDF pages to different formats.
 ///
 /// These options control how the conversion is performed, including
@@ -192,8 +264,14 @@ pub struct ConversionOptions {
 
     /// Extract tables from the document.
     ///
-    /// Note: Table extraction is currently not fully implemented.
+    /// `false` is [`TableMode::Off`] whatever [`Self::table_mode`] says.
     pub extract_tables: bool,
+
+    /// Which tables Markdown and HTML look for when [`Self::extract_tables`]
+    /// is on. Default [`TableMode::Full`]; [`TableMode::RuledOnly`] skips the
+    /// word-level search for tables drawn without rules, and is how plain
+    /// text reads tables in every mode but [`TableMode::Off`].
+    pub table_mode: TableMode,
 
     /// Include images in the output.
     ///
@@ -247,24 +325,25 @@ pub struct ConversionOptions {
     /// Only applies when extract_tables = true.
     pub table_detection_config: Option<crate::structure::TableDetectionConfig>,
 
-    /// Render formulas as embedded base64 images.
-    ///
-    /// When true and page_images are provided, formulas from the structure tree
-    /// are cropped from rendered page images and embedded as base64 data URIs.
-    /// Requires a Tagged PDF with Formula structure elements.
+    /// Never read: no converter renders formulas as images. Deprecated.
+    #[deprecated(
+        since = "0.3.79",
+        note = "never read by any converter. Removed in 0.4.0"
+    )]
     pub render_formulas: bool,
 
-    /// Paths to pre-rendered page images for formula extraction.
-    ///
-    /// Each path should point to a PNG image of the corresponding page.
-    /// Index 0 = page 0, index 1 = page 1, etc.
-    /// Required when render_formulas = true.
+    /// Never read. Deprecated with `render_formulas`.
+    #[deprecated(
+        since = "0.3.79",
+        note = "never read by any converter. Removed in 0.4.0"
+    )]
     pub page_images: Option<Vec<std::path::PathBuf>>,
 
-    /// Page dimensions in PDF points (width, height).
-    ///
-    /// Required for coordinate conversion when render_formulas = true.
-    /// Defaults to A4 (595.276 x 841.89) if not specified.
+    /// Never read. Deprecated with `render_formulas`.
+    #[deprecated(
+        since = "0.3.79",
+        note = "never read by any converter. Removed in 0.4.0"
+    )]
     pub page_dimensions: Option<(f32, f32)>,
 
     /// Include form field values inline in output.
@@ -387,22 +466,23 @@ impl Default for ConversionOptions {
     /// - preserve_layout: false (semantic mode)
     /// - detect_headings: true (enabled for proper markdown output)
     /// - extract_tables: true
+    /// - table_mode: Full
     /// - include_images: false (opt-in to avoid output bloat from base64 images)
     /// - image_output_dir: None
     /// - embed_images: true (base64 for HTML, when include_images is enabled)
     /// - reading_order_mode: StructureTreeFirst (PDF-spec-compliant for Tagged PDFs, falls back to XY-Cut for untagged)
     /// - bold_marker_behavior: Conservative (no bold markers for whitespace-only content)
     /// - table_detection_config: None (uses defaults when table detection is enabled)
-    /// - render_formulas: false
-    /// - page_images: None
-    /// - page_dimensions: None (defaults to A4 when needed)
+    /// - render_formulas, page_images, page_dimensions: deprecated, never read
     /// - include_form_fields: true
     /// - max_image_pixels: None (uses default 16 MP)
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             preserve_layout: false,
             detect_headings: true,
             extract_tables: true,
+            table_mode: TableMode::Full,
             include_images: false,
             image_output_dir: None,
             embed_images: true,
@@ -427,6 +507,29 @@ impl Default for ConversionOptions {
 }
 
 impl ConversionOptions {
+    /// The table mode in force: [`TableMode::Off`] when
+    /// [`Self::extract_tables`] is off, otherwise [`Self::table_mode`].
+    pub fn effective_table_mode(&self) -> TableMode {
+        if self.extract_tables {
+            self.table_mode
+        } else {
+            TableMode::Off
+        }
+    }
+
+    /// The options with [`Self::table_mode`] set to `mode`.
+    ///
+    /// ```
+    /// use pdf_oxide::converters::{ConversionOptions, TableMode};
+    ///
+    /// let opts = ConversionOptions::default().with_table_mode(TableMode::RuledOnly);
+    /// assert_eq!(opts.effective_table_mode(), TableMode::RuledOnly);
+    /// ```
+    pub fn with_table_mode(mut self, mode: TableMode) -> Self {
+        self.table_mode = mode;
+        self
+    }
+
     /// Enable table detection with custom configuration.
     ///
     /// Sets extract_tables = true and uses the provided configuration.
@@ -504,9 +607,80 @@ pub enum ReadingOrderMode {
     },
 }
 
+/// Merge consecutive spans that are the two halves of a word hyphenated at a line
+/// end (`["captur-", "ing"]` becomes `"capturing"`), for the Office layout writers.
+///
+/// A span is joined to the next only when all of these hold, so a hyphen that is
+/// content (`1-`, `--`, `α-`) or two cells that merely sit side by side are left
+/// alone:
+/// - the span ends in a hyphen set after a letter, and the next begins with a
+///   character that continues a wrapped word, both of one script
+///   ([`crate::pipeline::converters::wraps_one_word`]);
+/// - the next sits on a different baseline (a wrap goes to the line below);
+/// - the two are set at about the same size (within 15 %).
+///
+/// The text is joined without the hyphen and the box is the union of the two. A
+/// merged span stays the accumulator, so a word wrapped across three lines is
+/// one span. Each span is visited once.
+#[cfg(feature = "office")]
+pub(crate) fn merge_hyphenated_spans(spans: &mut Vec<crate::layout::text_block::TextSpan>) {
+    use crate::layout::text_block::TextSpan;
+    if spans.len() < 2 {
+        return;
+    }
+    let mut out: Vec<TextSpan> = Vec::with_capacity(spans.len());
+    let mut iter = std::mem::take(spans).into_iter();
+    let mut cur = iter.next().expect("len >= 2 checked above");
+    for next in iter {
+        let merge = {
+            let head = cur.text.trim_end();
+            let before = head.strip_suffix('-').and_then(|h| h.chars().next_back());
+            let after = next.text.trim_start().chars().next();
+            let joins_a_word = matches!(
+                (before, after),
+                (Some(b), Some(a)) if crate::pipeline::converters::wraps_one_word(b, a)
+            );
+            let cur_cy = cur.bbox.y + cur.bbox.height * 0.5;
+            let next_cy = next.bbox.y + next.bbox.height * 0.5;
+            let line_h = cur.font_size.max(next.font_size).max(1.0);
+            let new_line = (cur_cy - next_cy).abs() > line_h * 0.5;
+            let similar_size = (cur.font_size - next.font_size).abs() <= 0.15 * line_h;
+            joins_a_word && new_line && similar_size
+        };
+        if merge {
+            let mut text = cur.text.trim_end().to_string();
+            text.pop(); // the hyphen
+            text.push_str(next.text.trim_start());
+            cur.text = text;
+            let min_x = cur.bbox.x.min(next.bbox.x);
+            let min_y = cur.bbox.y.min(next.bbox.y);
+            let max_x = (cur.bbox.x + cur.bbox.width).max(next.bbox.x + next.bbox.width);
+            let max_y = (cur.bbox.y + cur.bbox.height).max(next.bbox.y + next.bbox.height);
+            cur.bbox = crate::geometry::Rect::new(min_x, min_y, max_x - min_x, max_y - min_y);
+        } else {
+            out.push(cur);
+            cur = next;
+        }
+    }
+    out.push(cur);
+    *spans = out;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table mode is named exactly: `off`, `ruled-only` or `full`. Any
+    /// other spelling is an error, as the bindings document.
+    #[test]
+    fn test_a_table_mode_is_named_exactly() {
+        assert_eq!("off".parse::<TableMode>().unwrap(), TableMode::Off);
+        assert_eq!("ruled-only".parse::<TableMode>().unwrap(), TableMode::RuledOnly);
+        assert_eq!("full".parse::<TableMode>().unwrap(), TableMode::Full);
+        for other in ["Full", " full", "ruled_only", "RULED-ONLY", ""] {
+            assert!(other.parse::<TableMode>().is_err(), "{other:?} is no table mode");
+        }
+    }
 
     #[test]
     fn test_conversion_options_default() {
@@ -642,6 +816,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "office")]
     #[test]
     fn test_include_images_opt_in() {
         // When explicitly enabled, include_images should be true.
@@ -652,5 +827,106 @@ mod tests {
         assert!(opts.include_images);
         // embed_images should still default to true (base64 when images are included)
         assert!(opts.embed_images);
+    }
+
+    fn span(text: &str, x: f32, y: f32, w: f32, size: f32) -> crate::layout::text_block::TextSpan {
+        crate::layout::text_block::TextSpan {
+            text: text.to_string(),
+            bbox: crate::geometry::Rect::new(x, y, w, size),
+            font_size: size,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(feature = "office")]
+    fn merged(mut spans: Vec<crate::layout::text_block::TextSpan>) -> Vec<String> {
+        merge_hyphenated_spans(&mut spans);
+        spans.into_iter().map(|s| s.text).collect()
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn test_a_word_wrapped_over_two_lines_is_one_span_with_the_union_box() {
+        let mut spans = vec![
+            span("a word captur-", 72.0, 700.0, 100.0, 10.0),
+            span("ing the idea", 72.0, 688.0, 60.0, 10.0),
+        ];
+        merge_hyphenated_spans(&mut spans);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].text, "a word capturing the idea");
+        let b = spans[0].bbox;
+        assert_eq!((b.x, b.y, b.width, b.height), (72.0, 688.0, 100.0, 22.0));
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn test_a_word_wrapped_over_three_lines_is_one_span() {
+        let spans = vec![
+            span("inter-", 72.0, 700.0, 30.0, 10.0),
+            span("nation-", 72.0, 688.0, 36.0, 10.0),
+            span("alise", 72.0, 676.0, 28.0, 10.0),
+        ];
+        assert_eq!(merged(spans), vec!["internationalise".to_string()]);
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn test_two_spans_on_one_line_are_not_a_wrapped_word() {
+        // Two cells side by side: the second does not wrap from the first.
+        let spans = vec![
+            span("x-", 72.0, 700.0, 10.0, 10.0),
+            span("y", 90.0, 700.0, 6.0, 10.0),
+        ];
+        assert_eq!(merged(spans), vec!["x-".to_string(), "y".to_string()]);
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn test_a_hyphen_that_is_content_is_kept() {
+        // After a digit or a hyphen, and a lone hyphen: nothing was hyphenated.
+        for first in ["1-", "--", "-"] {
+            let spans = vec![
+                span(first, 72.0, 700.0, 20.0, 10.0),
+                span("ing", 72.0, 688.0, 20.0, 10.0),
+            ];
+            assert_eq!(merged(spans).len(), 2, "{first:?} is not a word division");
+        }
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn test_a_capital_after_the_hyphen_keeps_the_break() {
+        let spans = vec![
+            span("Jean-", 72.0, 700.0, 30.0, 10.0),
+            span("Pierre", 72.0, 688.0, 30.0, 10.0),
+        ];
+        assert_eq!(merged(spans), vec!["Jean-".to_string(), "Pierre".to_string()]);
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn test_a_different_size_keeps_the_break() {
+        let spans = vec![
+            span("Heading-", 72.0, 700.0, 60.0, 24.0),
+            span("body text follows", 72.0, 680.0, 90.0, 10.0),
+        ];
+        assert_eq!(merged(spans).len(), 2);
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn test_a_prefix_in_another_script_keeps_its_hyphen() {
+        let spans = vec![
+            span("\u{3b1}-", 72.0, 700.0, 12.0, 10.0),
+            span("synuclein", 72.0, 688.0, 40.0, 10.0),
+        ];
+        assert_eq!(merged(spans).len(), 2);
+    }
+
+    #[cfg(feature = "office")]
+    #[test]
+    fn test_one_or_no_span_is_returned_unchanged() {
+        assert_eq!(merged(vec![]).len(), 0);
+        assert_eq!(merged(vec![span("only-", 0.0, 0.0, 10.0, 10.0)]), vec!["only-".to_string()]);
     }
 }

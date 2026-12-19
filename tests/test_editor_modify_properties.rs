@@ -3,7 +3,7 @@
 //! Tests the ability to modify field properties (flags, tooltip, rect, etc.)
 //! on existing PDF form fields.
 
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, FormFieldValue};
+use pdf_oxide::editor::{DocumentEditor, FormFieldValue};
 use pdf_oxide::geometry::Rect;
 use pdf_oxide::writer::form_fields::TextFieldWidget;
 use tempfile::tempdir;

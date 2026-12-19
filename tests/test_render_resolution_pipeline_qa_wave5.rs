@@ -15,9 +15,9 @@
 //!    `scn` / `SC` / `SCN`, Type 4 shading endpoints) must still be pinned
 //!    end-to-end through the full operator dispatcher (not just the
 //!    helper).
-//! 3. The new shading `None`-endpoint fallback (black-to-white default)
-//!    replaces the old `evaluate_shading_function` recovery — pin the
-//!    behaviour so a follow-up cannot silently regress it.
+//! 3. A shading with no usable endpoints paints nothing (it used to paint
+//!    an invented black-to-white ramp) — pin the behaviour so a follow-up
+//!    cannot silently regress it.
 //! 4. SeparationBackend byte-for-byte equivalence with the inline
 //!    `fill_separation` helper, with additional path / transform / tint
 //!    combinations beyond the one the in-source unit test covers.
@@ -31,6 +31,8 @@
 
 #![cfg(feature = "rendering")]
 #![allow(dead_code)] // probes accrete across commits; not every helper is wired up yet.
+
+mod common;
 
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::rendering::{render_page, ImageFormat, RenderOptions};
@@ -542,11 +544,10 @@ fn qa_wave5_env_var_arbitrary_values_inert() {
 // PROBE 13-14: Shading-dispatcher fallback behaviour
 //
 // Wave-5 deleted `evaluate_shading_function` and `parse_color_array`.
-// The fallback for unresolvable shadings (missing /Function,
-// unsupported sub-function type, malformed /ColorSpace) is now the
-// black-to-white default folded into the axial and radial render
-// paths. Pin the new behaviour so a follow-up cannot silently regress
-// it.
+// An unresolvable shading (missing /Function, unsupported sub-function
+// type, malformed /ColorSpace) paints nothing in the axial and radial
+// render paths. Pin the behaviour so a follow-up cannot silently
+// regress it.
 // ===========================================================================
 
 /// Helper: build a one-page PDF with a shading resource at /Sh1 and a
@@ -639,15 +640,12 @@ fn qa_wave5_shading_missing_shading_type_defaults_to_zero_and_falls_through() {
     assert!(out.is_some(), "missing /ShadingType must not panic");
 }
 
-/// Probe 13c — Type 2 (axial) shading with the resolver unable to
-/// resolve endpoints (missing `/Function`). Post-wave-5 the fallback
-/// is a black-to-white gradient (the safety-net default folded into
-/// `render_axial_shading` after the inline `evaluate_shading_function`
-/// helper was deleted). The pre-wave-5 behaviour was the same default
-/// produced by a different code path (the inline fallback's `Color::BLACK`
-/// for unparseable arrays).
+/// Probe 13c — Type 2 (axial) shading with no `/Function`. A shading's colours
+/// come from its function (ISO 32000-1 §8.7.4.5.3), so one without a usable
+/// function has no colours to paint: it paints nothing, not an invented grey
+/// ramp that would look like a real gradient.
 #[test]
-fn qa_wave5_shading_axial_missing_function_falls_to_black_white_default() {
+fn test_an_axial_shading_without_a_function_paints_nothing() {
     let body = "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 50 100 50] \
                 /Domain [0 1] >>";
     let bytes = build_pdf_shading_raw(body);
@@ -655,16 +653,13 @@ fn qa_wave5_shading_axial_missing_function_falls_to_black_white_default() {
     let out = render_allow_fail(&doc);
     assert!(out.is_some(), "missing /Function must not panic");
     let pixmap = out.unwrap();
-    // Near x=0: black-ish (C0 default = 0,0,0).
-    // Near x=99: white-ish (C1 default = 1,1,1).
-    // Spread is `Pad` so we can sample exactly.
-    let (r_left, _, _, _) = pixel_at(&pixmap, 1, 50);
-    let (r_right, g_right, b_right, _) = pixel_at(&pixmap, 98, 50);
-    assert!(r_left < 50, "axial-shading C0-default end should be ~black; got R={r_left}");
-    assert!(
-        r_right > 200 && g_right > 200 && b_right > 200,
-        "axial-shading C1-default end should be ~white; got ({r_right}, {g_right}, {b_right})"
-    );
+    for x in [1, 50, 98] {
+        let (r, g, b, _) = pixel_at(&pixmap, x, 50);
+        assert!(
+            r > 250 && g > 250 && b > 250,
+            "no function, no paint: the page stays white at x={x}; got ({r}, {g}, {b})"
+        );
+    }
 }
 
 // ===========================================================================
@@ -831,9 +826,9 @@ fn qa_wave5_perf_thousand_device_rgb_fills_within_bound() {
     }
     let bytes = build_pdf(&content, "");
     let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let start = std::time::Instant::now();
+    let start = common::cost::thread_cpu();
     let _ = render(&doc);
-    let elapsed = start.elapsed();
+    let elapsed = common::cost::thread_cpu().saturating_sub(start);
     // Generous 5s budget — fine on developer hardware under load; well
     // above release-build single-page numbers.
     assert!(
@@ -862,7 +857,7 @@ fn qa_wave5_empty_content_stream_no_panic() {
 /// Probe 24 - DeviceCMYK full black via `0 0 0 1 k`. On an RGB composite
 /// target the resolver folds CMYK -> RGB via the process-ink converter.
 /// CMYK(0,0,0,1) is the measured K-ink corner #231F20 = (35, 31, 32),
-/// NOT pure black (0, 0, 0) - the exact defect #861 fixes. Pin.
+/// NOT pure black (0, 0, 0) - the exact defect an earlier report fixes. Pin.
 #[test]
 fn qa_wave5_device_cmyk_full_black_renders_k_ink_on_rgb_target() {
     let content = "0 0 0 1 k\n10 10 80 80 re\nf\n";

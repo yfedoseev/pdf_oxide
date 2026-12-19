@@ -49,7 +49,10 @@ impl Timestamp {
     /// what callers get from either `pdf_signature_get_timestamp`
     /// (CMS-wrapped) or a hand-constructed fixture (bare).
     pub fn from_der(token: &[u8]) -> Result<Self> {
-        let token_bytes = token.to_vec();
+        // A DocTimeStamp's `/Contents` slot is zero-filled after the token
+        // and TSAs emit BER; keep the token as one DER value.
+        let token_bytes = super::ber::normalize_contents(token)?.into_owned();
+        let token = token_bytes.as_slice();
 
         if let Some(tst) = decode_cms_wrapped(token) {
             return Ok(Self { token_bytes, tst });
@@ -61,7 +64,8 @@ impl Timestamp {
         Ok(Self { token_bytes, tst })
     }
 
-    /// Raw DER bytes of the original TimeStampToken / TSTInfo.
+    /// DER bytes of the TimeStampToken / TSTInfo: the parsed value alone,
+    /// re-encoded in DER when the input was BER or followed by slot padding.
     pub fn token_bytes(&self) -> &[u8] {
         &self.token_bytes
     }
@@ -112,6 +116,28 @@ impl Timestamp {
         self.tst.message_imprint.hashed_message.as_bytes()
     }
 
+    /// Whether the message imprint is the hash of `data` in the imprint's own
+    /// hash algorithm (RFC 3161 §2.4.2: the imprint "shall be a hash of the
+    /// data being time-stamped"). For a document timestamp that data is the
+    /// bytes the signature's `/ByteRange` names (ISO 32000-2 §12.8.5).
+    /// `None` when the imprint uses a hash this reader does not compute, or
+    /// one it does not trust to bind data (SHA-1, whose collisions are
+    /// practical): the question is then unanswered, not answered yes or no.
+    pub(crate) fn imprint_matches(&self, data: &[u8]) -> Option<bool> {
+        let oid = self.tst.message_imprint.hash_algorithm.oid;
+        if oid == der::oid::db::rfc5912::ID_SHA_1 {
+            return None;
+        }
+        let digest = super::crypto::hash_with_oid(oid, data)?;
+        Some(digest == self.message_imprint_ref())
+    }
+
+    /// The nonce the TSA echoed from the request, if any.
+    #[cfg(feature = "tsa-client")]
+    pub(crate) fn nonce(&self) -> Option<&der::asn1::Int> {
+        self.tst.nonce.as_ref()
+    }
+
     /// Cryptographically verify this TimeStampToken.
     ///
     /// Parses the outer CMS SignedData, extracts the encapsulated TSTInfo
@@ -138,6 +164,15 @@ impl Timestamp {
         let sd = SignedData::from_der(&sd_bytes).map_err(|e| {
             Error::InvalidPdf(format!("timestamp token is not valid SignedData: {e}"))
         })?;
+        // RFC 3161 §2.4.2: the signed content of a time-stamp token is a
+        // TSTInfo, typed id-ct-TSTInfo; a signature over anything else is not
+        // a time stamp.
+        const ID_CT_TSTINFO: &str = "1.2.840.113549.1.9.16.1.4";
+        if sd.encap_content_info.econtent_type.to_string() != ID_CT_TSTINFO {
+            return Err(Error::InvalidPdf(
+                "timestamp token's signed content is not a TSTInfo".into(),
+            ));
+        }
         let econtent = sd.encap_content_info.econtent.as_ref().ok_or_else(|| {
             Error::InvalidPdf("timestamp SignedData has no encapsulated TSTInfo content".into())
         })?;
@@ -175,15 +210,78 @@ fn hex_upper(bytes: &[u8]) -> String {
     out
 }
 
+/// A throwaway TSA for the tests below (shared with the integration tests).
 #[cfg(test)]
-mod tests {
+#[path = "../../tests/common/time_stamp_token.rs"]
+mod token_builder;
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::token_builder::{signed_token, tst_info, ImprintHash, OID_CT_TSTINFO, OID_DATA};
     use super::*;
     use hex_literal::hex;
+
+    fn token(hash: ImprintHash, econtent_type: &[u8], stamped: &[u8]) -> Vec<u8> {
+        let p12 = std::fs::read("tests/fixtures/test_signing.p12").expect("test certificate");
+        let creds = crate::signatures::SigningCredentials::from_pkcs12(&p12, "testpass")
+            .expect("credentials");
+        signed_token(
+            &creds.certificate,
+            &creds.private_key,
+            econtent_type,
+            &tst_info(hash, stamped),
+        )
+    }
+
+    #[test]
+    fn test_a_signed_tstinfo_token_verifies_and_its_imprint_binds_the_stamped_bytes() {
+        let ts = Timestamp::from_der(&token(ImprintHash::Sha256, OID_CT_TSTINFO, b"abc"))
+            .expect("parses");
+        assert!(ts.verify().expect("checkable"));
+        assert_eq!(ts.imprint_matches(b"abc"), Some(true));
+        assert_eq!(ts.imprint_matches(b"abd"), Some(false));
+    }
+
+    #[test]
+    fn test_a_sha1_imprint_binds_nothing() {
+        let ts =
+            Timestamp::from_der(&token(ImprintHash::Sha1, OID_CT_TSTINFO, b"abc")).expect("parses");
+        assert_eq!(ts.imprint_matches(b"abc"), None);
+        assert_eq!(ts.imprint_matches(b"abd"), None);
+    }
+
+    #[test]
+    fn test_a_token_whose_content_is_not_typed_as_a_tstinfo_cannot_be_verified() {
+        let ts =
+            Timestamp::from_der(&token(ImprintHash::Sha256, OID_DATA, b"abc")).expect("parses");
+        assert!(matches!(ts.verify(), Err(Error::InvalidPdf(_))));
+    }
+
+    #[test]
+    fn test_a_token_whose_tstinfo_was_altered_fails_the_tsa_signature() {
+        let mut bytes = token(ImprintHash::Sha256, OID_CT_TSTINFO, b"abc");
+        let imprint = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(b"abc").to_vec()
+        };
+        let at = bytes
+            .windows(imprint.len())
+            .position(|w| w == imprint.as_slice())
+            .expect("imprint present");
+        bytes[at] ^= 0xFF;
+        let ts = Timestamp::from_der(&bytes).expect("still parses");
+        assert!(!ts.verify().expect("checkable"));
+    }
 
     /// The reference TimeStampResp from the x509-tsp crate's own
     /// tests — openssl-generated, 2023-06-07 gen_time.
     const TSP_RESPONSE: &[u8] = &hex!(
         "3082028403030201003082027B06092A864886F70D010702A082026C30820268020103310F300D06096086480165030402010500"
+    );
+
+    /// A bare TSTInfo: SHA-256 imprint of "abc", nonce 0x314CFCE4E0651827.
+    pub(crate) const BARE_TST_INFO: &[u8] = &hex!(
+        "3081B302010106042A0304013031300D060960864801650304020105000420BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD020104180F32303233303630373131323632365A300A020101800201F48101640101FF0208314CFCE4E0651827A048A4463044310B30090603550406130255533113301106035504080C0A536F6D652D5374617465310D300B060355040A0C04546573743111300F06035504030C085465737420545341"
     );
 
     #[test]
@@ -224,6 +322,15 @@ mod tests {
         let ts = Timestamp::from_der(bare_tstinfo).expect("parse bare TSTInfo");
         let err = ts.verify().unwrap_err();
         assert!(matches!(err, Error::InvalidPdf(_)), "expected InvalidPdf, got {err:?}");
+    }
+
+    #[test]
+    fn test_imprint_matches_the_hash_of_the_data_it_stamps() {
+        // The fixture's imprint is the SHA-256 of "abc".
+        let ts = Timestamp::from_der(BARE_TST_INFO).expect("parse bare TSTInfo");
+        assert_eq!(ts.imprint_matches(b"abc"), Some(true));
+        assert_eq!(ts.imprint_matches(b"abd"), Some(false));
+        assert_eq!(ts.imprint_matches(b""), Some(false));
     }
 
     #[test]

@@ -19,7 +19,7 @@ use PdfOxide\FFI\NativeLibrary;
 
 /**
  * PAdES B-B / B-T / B-LT / B-LTA digital-signature signer + verifier
- * (v0.3.50 #235 + v0.3.51 5-arg shim, full sign wiring in v0.3.55 #546).
+ * (v0.3.50 + v0.3.51 5-arg shim, full sign wiring in v0.3.55).
  *
  * Mirrors `fyi.oxide.pdf.PdfSigner` from the Java binding and the
  * Ruby `PdfOxide::PdfSigner`. Signing routes through pdf_oxide's
@@ -180,6 +180,42 @@ final class PdfSigner
     }
 
     /**
+     * Sign PDF bytes into the document's existing, empty signature field
+     * named `$fieldName` (its fully qualified name: its ancestors' names and
+     * its own, joined by periods). The field's seed values (/SV) are checked
+     * and its lock (/Lock) recorded. A field the document does not have, one
+     * that is not a signature field or one already signed throws; the
+     * signature never goes into a new field instead.
+     *
+     * @return string the signed PDF bytes
+     * @throws ValidationException for an empty PDF or field name
+     * @throws \PdfOxide\Exceptions\PdfException when the native call fails
+     */
+    public function signIntoField(
+        string $pdfBytes,
+        string $fieldName,
+        ?string $reason = null,
+        ?string $location = null,
+    ): string {
+        if ($pdfBytes === '') {
+            throw new ValidationException('pdf cannot be empty');
+        }
+        if ($fieldName === '') {
+            throw new ValidationException('fieldName cannot be empty');
+        }
+        if ($this->credentials === null) {
+            throw new SignatureException('PdfSigner credentials have been freed');
+        }
+        return $this->bindings->pdfSignBytesIntoField(
+            $pdfBytes,
+            $this->credentials,
+            $fieldName,
+            $reason,
+            $location
+        );
+    }
+
+    /**
      * Static convenience — sign without first constructing a signer
      * instance. Mirrors Ruby's `PdfOxide::PdfSigner.sign`.
      *
@@ -270,23 +306,33 @@ final class PdfSigner
     }
 
     /**
-     * @return bool true if the PDF carries at least one parseable
-     *              signature (best-effort — full chain validation
-     *              ships in a follow-up signature-verifier).
+     * Whether every signature of the PDF holds over its bytes and the latest
+     * covers the whole file. False for a file with no signature, one changed
+     * after its latest signature, and one with a signature that does not hold.
+     * No certificate chain is validated; see {@see verifyAll()}.
      *
-     * <p>Uses the same marker-based check as
-     * {@code tests/test_pkcs12_signing.rs} (a freshly signed PDF
-     * MUST contain `/Sig` and `/ByteRange`). The cdylib's
-     * {@code pdf_document_get_signature_count} doesn't yet pick up
-     * signatures created by the same-process incremental-update
-     * signing path; that's a tracked follow-up.
+     * @throws \PdfOxide\Exceptions\PdfException when the library cannot give a verdict
      */
     public static function verify(string $pdfBytes): bool
     {
-        if ($pdfBytes === '') {
-            return false;
+        return self::verifyAll($pdfBytes) === SignatureVerdict::INTACT;
+    }
+
+    /**
+     * What the checks that need no trust store say of every signature in the
+     * PDF taken together; one of the {@see SignatureVerdict} constants.
+     *
+     * @throws \PdfOxide\Exceptions\PdfException on bytes that are not a PDF, or when
+     *         the library cannot give a verdict
+     */
+    public static function verifyAll(string $pdfBytes): string
+    {
+        $doc = PdfDocument::openBytes($pdfBytes);
+        try {
+            return $doc->verifyAllSignatures();
+        } finally {
+            $doc->close();
         }
-        return str_contains($pdfBytes, '/Sig') && str_contains($pdfBytes, '/ByteRange');
     }
 
     public function isOpen(): bool

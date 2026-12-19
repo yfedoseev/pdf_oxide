@@ -5,7 +5,7 @@
 //! only serialized Font resources, skipping XObject and ExtGState entries.
 
 use pdf_oxide::document::PdfDocument;
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+use pdf_oxide::editor::{DocumentEditor, SaveOptions};
 use tempfile::tempdir;
 
 /// Create a minimal valid PDF containing an image XObject.

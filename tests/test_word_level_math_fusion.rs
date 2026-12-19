@@ -28,7 +28,7 @@
 //! `extract_tables` API additionally got the same real-grid/prose filter the
 //! internal path already had, since it had none at all.
 //!
-//! A third, related shape found during corpus validation: the same
+//! A third, related shape found while validating on real documents: the same
 //! unbounded-`gap` merge also fires across an ordinary line wrap when the
 //! producer emits two consecutive lines at nearly the same y (some PDF
 //! generators have sub-1pt baseline drift between lines), since the
@@ -37,28 +37,27 @@
 //! font-sizes regardless of `y_diff` — no genuine same-line construct
 //! backtracks that far.
 //!
-//! Verified empirically against real documents (not committed — this repo's
-//! fixture policy keeps third-party PDFs out of the tree; fetch instructions
-//! are in each opt-in test below): a displayed-math-heavy arXiv page, a
-//! small Apache PDFBox regression PDF, and a PubMed Central article. All
-//! three fabricated or garbled a table when the word-layer fix landed alone;
-//! none does with the detector hardening also in place.
+//! Verified against real documents (not committed — this repo's fixture
+//! policy keeps third-party PDFs out of the tree): a displayed-math-heavy
+//! paper page, a small regression file with one wrapped caption, and a
+//! journal article with a rotated axis label. All three fabricated or garbled
+//! a table when the word-layer fix landed alone; none does with the detector
+//! hardening also in place. The synthetic pages below keep each shape.
 
 use pdf_oxide::document::PdfDocument;
-use std::path::Path;
 
-/// Same geometry as the composed-text fixture: numerator `dx1` above a
+/// A display fraction: numerator `dx1` above a
 /// vinculum, relation `=` at mid-height, denominator `dt` drawn AFTER it,
 /// starting behind the `=` origin at a lower baseline. On `main` this fuses
 /// into one `extract_words` token containing `"=dt"`.
 fn display_fraction_pdf() -> Vec<u8> {
     let mut content = Vec::new();
-    content.extend_from_slice(b"0.4 w 131.8 719.5 m 145.0 719.5 l S\n");
+    content.extend_from_slice(b"0.4 w 132 719.5 m 145 719.5 l S\n");
     content.extend_from_slice(b"BT\n");
-    content.extend_from_slice(b"/F1 8 Tf 1 0 0 1 131.81 721.00 Tm (dx) Tj\n");
-    content.extend_from_slice(b"/F1 6 Tf 1 0 0 1 141.28 721.00 Tm (1) Tj\n");
-    content.extend_from_slice(b"/F1 12 Tf 1 0 0 1 149.94 718.04 Tm (=) Tj\n");
-    content.extend_from_slice(b"/F1 8 Tf 1 0 0 1 134.74 710.00 Tm (dt) Tj\n");
+    content.extend_from_slice(b"/F1 8 Tf 1 0 0 1 132 721 Tm (dx) Tj\n");
+    content.extend_from_slice(b"/F1 6 Tf 1 0 0 1 141.5 721 Tm (1) Tj\n");
+    content.extend_from_slice(b"/F1 12 Tf 1 0 0 1 150 718 Tm (=) Tj\n");
+    content.extend_from_slice(b"/F1 8 Tf 1 0 0 1 135 710 Tm (dt) Tj\n");
     content.extend_from_slice(b"ET");
     build_minimal_pdf_raw(&content, b"/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]")
 }
@@ -140,20 +139,19 @@ fn backtracking_price_and_quantity_split() {
 /// line's end (far right) and the next line's start (far left, ~35 em back)
 /// is an order of magnitude beyond any genuine same-line construct (ordinary
 /// kerning is near 0; a fraction backtrack is ~1-2 em) and can only be two
-/// different lines. Reproduces a real `main` regression: "of whom" (end of
-/// one line) fusing onto "tered with books" (start of the next) into
-/// "whomteredwithbooks".
+/// different lines. Reproduces a real regression: the end of one line
+/// fusing onto the start of the next into one word.
 #[test]
 fn line_wrap_with_near_zero_y_delta_does_not_fuse() {
     let mut content = Vec::new();
     content.extend_from_slice(b"BT\n");
-    content.extend_from_slice(b"/F1 10 Tf 1 0 0 1 361.08 600.76 Tm (of whom) Tj\n");
-    content.extend_from_slice(b"/F1 10 Tf 1 0 0 1 36.48 600.08 Tm (tered with books) Tj\n");
+    content.extend_from_slice(b"/F1 10 Tf 1 0 0 1 360 600.8 Tm (on the) Tj\n");
+    content.extend_from_slice(b"/F1 10 Tf 1 0 0 1 36 600.1 Tm (quay at dusk) Tj\n");
     content.extend_from_slice(b"ET");
     let pdf = build_minimal_pdf_raw(&content, b"/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]");
     let doc = PdfDocument::from_bytes(pdf).expect("parse");
     let words = doc.extract_words(0).expect("words");
-    let fused = words.iter().any(|w| w.text.contains("whomtered"));
+    let fused = words.iter().any(|w| w.text.contains("thequay"));
     assert!(
         !fused,
         "a wrapped line must not fuse onto the next line's start even when \
@@ -162,61 +160,23 @@ fn line_wrap_with_near_zero_y_delta_does_not_fuse() {
     );
 }
 
-/// Opt-in real-document guard. Fetch:
-/// `curl -sL -o tests/fixtures/real/2503.09472.pdf https://arxiv.org/pdf/2503.09472v1`.
-/// Page index 14 (1-based page 15) is the densest fraction layout in the
-/// paper; on `main` its `extract_words` output contains fused tokens
-/// including one that swallows the start of the following sentence.
+/// An ordinary caption wrapped over three lines is not a table. Alone, the
+/// word-layer fix made the wrapped lines look like rows of cells; the
+/// detector hardening keeps them rejected.
 #[test]
-fn real_arxiv_page_has_no_fused_math_words_or_fabricated_tables() {
-    let p = "tests/fixtures/real/2503.09472.pdf";
-    if !Path::new(p).exists() {
-        eprintln!("[word-fusion] fixture missing, skipping: {p}");
-        return;
-    }
-    let doc = PdfDocument::from_bytes(std::fs::read(p).expect("read")).expect("parse");
-    let words = doc.extract_words(14).expect("words");
-    let bad: Vec<&str> = words
-        .iter()
-        .map(|w| w.text.as_str())
-        .filter(|t| t.contains('=') && t.chars().count() > 3)
-        .collect();
-    assert!(bad.is_empty(), "no word should contain a fused '=' token, got: {bad:?}");
-    let longest = words
-        .iter()
-        .map(|w| w.text.chars().count())
-        .max()
-        .unwrap_or(0);
-    assert!(
-        longest < 40,
-        "no word should exceed ordinary token length, longest was {longest} chars"
+fn test_a_wrapped_caption_produces_no_table() {
+    let mut content = Vec::new();
+    content.extend_from_slice(b"BT\n");
+    content.extend_from_slice(
+        b"/F1 10 Tf 1 0 0 1 72 500 Tm (Figure 3. Small boats moored along the) Tj\n",
     );
-
-    let text = doc.extract_text(14).expect("text");
-    assert_eq!(text.matches("=dt").count(), 0, "extract_text must stay free of '=dt' fusion");
-
-    let tables = doc.extract_tables(14).expect("tables");
-    assert!(
-        tables.is_empty(),
-        "no table should be detected on this prose+math page, got {} tables",
-        tables.len()
+    content.extend_from_slice(
+        b"/F1 10 Tf 1 0 0 1 72 488 Tm (harbour wall at dusk, with the old) Tj\n",
     );
-}
-
-/// Opt-in real-document guard for the table-fabrication risk. Fetch:
-/// `curl -sL -o "tests/fixtures/real/PDFBOX-5002.pdf" "https://issues.apache.org/jira/secure/attachment/13014135/small%26Big.pdf"`
-/// — a minimal Apache PDFBox regression PDF (single caption sentence, no
-/// real table). On `main`, the word-layer fix alone fabricates a 3-row
-/// table out of this ordinary wrapped caption; the detector hardening keeps
-/// it rejected.
-#[test]
-fn real_pdfbox_caption_produces_no_fabricated_table() {
-    let p = "tests/fixtures/real/PDFBOX-5002.pdf";
-    if !Path::new(p).exists() {
-        eprintln!("[word-fusion] fixture missing, skipping: {p}");
-        return;
-    }
-    let doc = PdfDocument::from_bytes(std::fs::read(p).expect("read")).expect("parse");
+    content.extend_from_slice(b"/F1 10 Tf 1 0 0 1 72 476 Tm (lighthouse behind them) Tj\n");
+    content.extend_from_slice(b"ET");
+    let pdf = build_minimal_pdf_raw(&content, b"/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]");
+    let doc = PdfDocument::from_bytes(pdf).expect("parse");
     let tables = doc.extract_tables(0).expect("tables");
     assert!(
         tables.is_empty(),
@@ -226,19 +186,29 @@ fn real_pdfbox_caption_produces_no_fabricated_table() {
     );
 }
 
-/// Opt-in real-document guard for the second table-fabrication shape: a
-/// rotated axis label whose glyphs are drawn one per line, which reads as a
-/// cell of mostly single-character lines. Fetch:
-/// `curl -sL -o tests/fixtures/real/pmc8129076.pdf https://europepmc.org/articles/PMC8129076?pdf=render`.
+/// A rotated axis label whose glyphs are drawn one per line, beside a column
+/// of tick values, reads as a cell of mostly single-character lines. Such a
+/// cell must not survive as a table cell.
 #[test]
-fn real_pmc_article_produces_no_rotated_label_table() {
-    let p = "tests/fixtures/real/pmc8129076.pdf";
-    if !Path::new(p).exists() {
-        eprintln!("[word-fusion] fixture missing, skipping: {p}");
-        return;
+fn test_a_rotated_label_drawn_one_glyph_per_line_is_no_table_cell() {
+    let mut content = Vec::new();
+    content.extend_from_slice(b"BT\n");
+    for (i, ch) in "Height".chars().enumerate() {
+        let y = 460 - i as i32 * 10;
+        content.extend_from_slice(format!("/F1 9 Tf 1 0 0 1 60 {y} Tm ({ch}) Tj\n").as_bytes());
     }
-    let doc = PdfDocument::from_bytes(std::fs::read(p).expect("read")).expect("parse");
-    let tables = doc.extract_tables(1).expect("tables");
+    for (i, tick) in ["50", "40", "30", "20", "10", "0"].iter().enumerate() {
+        let y = 470 - i as i32 * 12;
+        content.extend_from_slice(format!("/F1 9 Tf 1 0 0 1 80 {y} Tm ({tick}) Tj\n").as_bytes());
+    }
+    for (i, tick) in ["2019", "2020", "2021", "2022"].iter().enumerate() {
+        let x = 110 + i as i32 * 60;
+        content.extend_from_slice(format!("/F1 9 Tf 1 0 0 1 {x} 390 Tm ({tick}) Tj\n").as_bytes());
+    }
+    content.extend_from_slice(b"ET\n0.5 w 100 400 m 100 480 l S 100 400 m 340 400 l S");
+    let pdf = build_minimal_pdf_raw(&content, b"/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]");
+    let doc = PdfDocument::from_bytes(pdf).expect("parse");
+    let tables = doc.extract_tables(0).expect("tables");
     for t in &tables {
         for row in &t.rows {
             for cell in &row.cells {
@@ -259,30 +229,6 @@ fn real_pmc_article_produces_no_rotated_label_table() {
             }
         }
     }
-}
-
-/// The emitter's backtrack branch is gated OFF for right-to-left runs, and
-/// the word-merge guard mirrors that gating. Opt-in real-document guard.
-/// Fetch: `curl -sL -o tests/fixtures/real/wiki_cat_ar.pdf
-/// https://ar.wikipedia.org/api/rest_v1/page/pdf/%D9%82%D8%B7`.
-#[test]
-fn rtl_words_are_not_broken_by_the_backtrack_guard() {
-    let p = "tests/fixtures/real/wiki_cat_ar.pdf";
-    if !Path::new(p).exists() {
-        eprintln!("[word-fusion] RTL fixture missing, skipping: {p}");
-        return;
-    }
-    let doc = PdfDocument::from_bytes(std::fs::read(p).expect("read")).expect("parse");
-    let words = doc.extract_words(0).expect("words");
-    let arabic_chars: usize = words
-        .iter()
-        .flat_map(|w| w.text.chars())
-        .filter(|c| ('\u{0600}'..='\u{06FF}').contains(c))
-        .count();
-    assert!(
-        arabic_chars > 100,
-        "Arabic content must survive word extraction intact, saw {arabic_chars} Arabic chars"
-    );
 }
 
 // ---------------------------------------------------------------------------

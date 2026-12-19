@@ -102,9 +102,12 @@ export class Timestamp {
   }
 
   /**
-   * Cryptographic verify. Today this surfaces whatever the Rust core
-   * returns — real TSA-signer verification lands when the CMS signer
-   * path is wired through `pdf_timestamp_verify`.
+   * Cryptographically verify the timestamp token: the TSA's signature (RSA
+   * PKCS#1 v1.5, RSA-PSS or ECDSA) and the token's `messageDigest`. Returns
+   * `false` when a check fails (a tampered token or the wrong key) and throws
+   * when no verdict can be reached: a bare TSTInfo with no CMS wrapper, a token
+   * whose signed content is not a TSTInfo, or a signer algorithm the library
+   * cannot judge.
    */
   verify(): boolean {
     this.assertOpen();

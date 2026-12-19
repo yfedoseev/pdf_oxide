@@ -8,37 +8,7 @@ unmaintained = "none"
 # Threshold for crates that have been yanked from their source registry
 yanked = "deny"
 # Ignore certain advisories (use sparingly).
-ignore = [
-
-    # RUSTSEC-2023-0071 — the RSA "Marvin Attack" timing sidechannel.
-    # Still unpatched upstream: rsa 0.10.0-rc.18 is affected exactly as 0.9
-    # was, and the advisory records "No safe upgrade is available!". Reached
-    # only under `signatures`, so it is absent from a default build — which
-    # is why a default-feature `cargo deny` run reports clean and CI's
-    # `--all-features` run does not. Verify with
-    # `cargo deny --all-features check advisories`, never the default.
-    # Drop this the moment a constant-time rsa release ships.
-    "RUSTSEC-2023-0071",
-
-    # arrayref 0.3.9 — yanked from crates.io 2026-08-20. Reached only
-    # transitively, through tiny-skia 0.12.0 / tiny-skia-path, which pin
-    # it; nothing in pdf_oxide depends on it directly. No advisory is
-    # filed against the code — 0.3.10 is the same crate published
-    # unyanked — so this is a registry-state failure, not a security one.
-    #
-    # Moving to 0.3.10 is not free: cargo resolves the bump by pulling the
-    # idna/url v1 tree (icu_collections, icu_locale_core, zerovec,
-    # form_urlencoded) into the lockfile — 282 added lines of
-    # internationalisation machinery a PDF library has no use for.
-    # `--precise` does not contain it. Growing the dependency surface to
-    # silence a yank with no security content is the worse trade.
-    #
-    # Drop this the moment tiny-skia ships a release built on an unyanked
-    # arrayref, or immediately if any real advisory is filed against
-    # 0.3.9. Scoped to the exact version, so every other arrayref
-    # release stays fully checked.
-    "arrayref@0.3.9",
-]
+ignore = []
 
 [licenses]
 version = 2
@@ -92,8 +62,25 @@ allow = [
 ]
 
 [bans]
-# Deny multiple versions of the same crate
-multiple-versions = "warn"
+# A second version of a crate fails the check, so a new duplicate is seen
+# when it comes in. Each duplicate below is required by a dependency's own
+# pins, named with the reason; drop its entry when that dependency moves on.
+multiple-versions = "deny"
+skip = [
+    { crate = "nom@7.1.3", reason = "x509-parser 0.18 -> der-parser 10 -> asn1-rs 0.7 (signatures)" },
+    { crate = "syn@2.0.119", reason = "asn1-rs-derive 0.6, on the x509-parser chain (build time only)" },
+    { crate = "synstructure@0.13.2", reason = "asn1-rs-derive 0.6, on the x509-parser chain (build time only); yoke-derive takes 0.14" },
+    { crate = "miniz_oxide@0.8.9", reason = "png 0.18.1 (its latest release); flate2 takes 0.9" },
+    { crate = "libloading@0.8.9", reason = "clang-sys, under bindgen 0.72 (fips build)" },
+    { crate = "read-fonts@0.39.2", reason = "skrifa 0.42, under subsetter 0.2 (font subsetting)" },
+    { crate = "font-types@0.11.3", reason = "read-fonts 0.39, under subsetter 0.2" },
+    { crate = "hashbrown@0.16.1", reason = "string-interner 0.20, under tract-data (ocr)" },
+    { crate = "untrusted@0.7.1", reason = "aws-lc-rs 1.18" },
+    { crate = "windows-sys@0.52.0", reason = "ring 0.17, under rustls / ureq" },
+    { crate = "getrandom@0.2.17", reason = "deliberate: each getrandom line is pinned for its target (see Cargo.toml)" },
+    { crate = "getrandom@0.3.4", reason = "deliberate: each getrandom line is pinned for its target (see Cargo.toml)" },
+    { crate = "r-efi@5.3.0", reason = "getrandom 0.3 (deliberate, as above)" },
+]
 # Deny wildcard dependencies
 wildcards = "warn"
 # Specific crates to deny

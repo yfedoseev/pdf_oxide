@@ -1,4 +1,4 @@
-//! True / destructive redaction and document sanitization (#231).
+//! True / destructive redaction and document sanitization.
 //!
 //! Replaces the prior *cosmetic* redaction (a filled rectangle drawn over
 //! content whose underlying bytes survived) with physical content removal
@@ -6,8 +6,7 @@
 //! *"shall remove all traces of the specified content … clipping or image
 //! masks shall not be used to hide that data."*
 //!
-//! The capability is built incrementally per the feature plan tracked in
-//! <https://github.com/yfedoseev/pdf_oxide/issues/231>. One responsibility
+//! The capability is built incrementally. One responsibility
 //! per submodule (SRP); the geometric region model lands first and is the
 //! shared input to every pruner. The
 //! pruners (text/image/path/xobject), the font scrubber, the sanitizer and
@@ -29,7 +28,9 @@ pub mod text_engine;
 pub mod text_prune;
 
 pub use classify::Classification;
-pub use engine::{redact_content_stream, FontInfoMetrics};
+pub use engine::{redact_content_stream, FontInfoMetrics, PaintResources};
+pub(crate) use engine::{redact_content_stream_with_marks, TouchedMarks};
 pub use options::{OcgPolicy, RedactionOptions, RedactionReport};
 pub use region::{RedactionRegion, RegionSet, DEFAULT_EDGE_PADDING};
-pub use sanitize::{sanitize_catalog, CatalogScrub, SanitizeCounts};
+pub use sanitize::{sanitize_catalog, sanitize_page, CatalogScrub, PageScrub, SanitizeCounts};
+pub use text_engine::XObjectPlacement;

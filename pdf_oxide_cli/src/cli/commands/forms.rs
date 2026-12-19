@@ -1,6 +1,7 @@
 use pdf_oxide::editor::form_fields::FormFieldValue;
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+use pdf_oxide::editor::SaveOptions;
 use pdf_oxide::geometry::Rect;
+use std::fmt::Write as _;
 use std::path::Path;
 
 #[allow(clippy::too_many_arguments)] // CLI command signature mirrors clap arg parser
@@ -14,8 +15,7 @@ pub fn run(
     password: Option<&str>,
     json: bool,
 ) -> pdf_oxide::Result<()> {
-    let _ = password;
-    let mut editor = DocumentEditor::open(file)?;
+    let mut editor = super::open_editor(file, password)?;
 
     let region = if let Some(area_str) = area {
         Some(parse_area(area_str)?)
@@ -28,13 +28,9 @@ pub fn run(
 
     // Export mode
     if let Some(format) = export {
-        let export_path = output.map(|p| p.to_path_buf()).unwrap_or_else(|| {
-            let stem = file
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("output");
-            Path::new(&format!("{stem}.{format}")).to_path_buf()
-        });
+        let export_path = output
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| super::output_beside(file, &format!(".{format}")));
 
         match format {
             "fdf" => editor.export_form_data_fdf(&export_path)?,
@@ -42,7 +38,7 @@ pub fn run(
             _ => unreachable!(), // clap validates this
         }
 
-        eprintln!("Exported form data to {}", export_path.display());
+        status!("Exported form data to {}", export_path.display());
         return Ok(());
     }
 
@@ -54,13 +50,9 @@ pub fn run(
             editor.set_form_field_value(name, FormFieldValue::Text(value.clone()))?;
         }
 
-        let out_path = output.map(|p| p.to_path_buf()).unwrap_or_else(|| {
-            let stem = file
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("output");
-            Path::new(&format!("{stem}_filled.pdf")).to_path_buf()
-        });
+        let out_path = output
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| super::output_beside(file, "_filled.pdf"));
 
         editor.save_with_options(
             &out_path,
@@ -71,7 +63,7 @@ pub fn run(
             },
         )?;
 
-        eprintln!("Filled {} field(s) → {}", pairs.len(), out_path.display());
+        status!("Filled {} field(s) → {}", pairs.len(), out_path.display());
         return Ok(());
     }
 
@@ -94,9 +86,12 @@ pub fn run(
 
     if fields.is_empty() {
         if json {
-            super::write_output("[]", None)?;
+            super::write_output("[]", output)?;
         } else {
             eprintln!("No matching form fields found in {}", file.display());
+            if let Some(path) = output {
+                super::write_output("", Some(path))?;
+            }
         }
         return Ok(());
     }
@@ -114,17 +109,19 @@ pub fn run(
             })
             .collect();
         let out = serde_json::to_string_pretty(&json_fields).unwrap();
-        super::write_output(&out, None)?;
+        super::write_output(&out, output)?;
     } else {
-        eprintln!("Found {} matching form field(s):", fields.len());
+        status!("Found {} matching form field(s):", fields.len());
+        let mut out = String::new();
         for f in &fields {
             let ftype = f
                 .field_type()
                 .map(|t| format!("{t:?}"))
                 .unwrap_or_else(|| "Unknown".to_string());
             let val = format_value(&f.value());
-            println!("  {} [{}] = {}", f.name(), ftype, val);
+            let _ = writeln!(out, "  {} [{}] = {}", f.name(), ftype, val);
         }
+        super::write_output(&out, output)?;
     }
 
     Ok(())

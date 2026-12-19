@@ -1,0 +1,127 @@
+//! A table painted cell by cell, as a page converted from a web page paints
+//! it: every row a band of filled boxes, light and white by turns, the wide
+//! cells set apart by narrow padding boxes under five points wide, and a thin
+//! dark bar under each heading. The padding boxes are filled boxes like the
+//! cells (ISO 32000-1:2008 §8.5.3: a fill paints its area), so the rows run
+//! on unbroken from the first column to the last, and the grid is a table
+//! (§14.8.4.3.4: a table is rows of cells).
+
+use pdf_oxide::document::PdfDocument;
+
+/// The boxes of a row, left to right: (left, right).
+const ROW_BOXES: [(f32, f32); 10] = [
+    (59.1, 393.3),
+    (393.3, 398.1),
+    (398.1, 434.7),
+    (434.7, 439.5),
+    (439.5, 444.3),
+    (444.3, 492.3),
+    (492.3, 497.1),
+    (497.1, 501.9),
+    (501.9, 542.1),
+    (542.1, 546.9),
+];
+
+/// The wide cells: (left, right).
+const CELLS: [(f32, f32); 4] = [
+    (59.1, 393.3),
+    (398.1, 434.7),
+    (444.3, 492.3),
+    (501.9, 542.1),
+];
+
+const ROWS: [[&str; 4]; 6] = [
+    ["Arlen Voss", "-", "-", "-"],
+    ["Bree Talmin", "-", "-", "Member"],
+    ["Corin Ashby", "Member", "Chair", "-"],
+    ["Dace Holloway", "Chair", "Member", "-"],
+    ["Elsin Marrow", "-", "-", "Chair"],
+    ["Fenna Quill", "Member", "-", "-"],
+];
+
+fn page() -> Vec<u8> {
+    let top = 842.0f32;
+    let mut c = String::new();
+    // Head bars, dark, over the wide cells only.
+    c.push_str("0 0 0 rg\n");
+    for (x0, x1) in CELLS {
+        c.push_str(&format!("{x0} {} {} 0.6 re f\n", top - 146.1, x1 - x0));
+    }
+    for k in 0..ROWS.len() {
+        let y = 146.1 + 9.0 * k as f32;
+        if k % 2 == 0 {
+            c.push_str("0.8 0.933 1 rg\n");
+        } else {
+            c.push_str("1 1 1 rg\n");
+        }
+        for (x0, x1) in ROW_BOXES {
+            c.push_str(&format!("{x0} {} {} 9 re f\n", top - y - 9.0, x1 - x0));
+        }
+    }
+    c.push_str("0 g BT /F1 7.5 Tf\n");
+    for (x, t) in [
+        (59.1, "Name"),
+        (398.1, "First"),
+        (444.3, "Second"),
+        (501.9, "Third"),
+    ] {
+        c.push_str(&format!("1 0 0 1 {x} {} Tm ({t}) Tj\n", top - 143.0));
+    }
+    for (k, row) in ROWS.iter().enumerate() {
+        let y = top - (146.1 + 9.0 * k as f32) - 7.0;
+        for ((x0, _), t) in CELLS.iter().zip(row) {
+            c.push_str(&format!("1 0 0 1 {} {y} Tm ({t}) Tj\n", x0 + 1.0));
+        }
+    }
+    c.push_str("ET");
+    pdf(c.as_bytes())
+}
+
+fn pdf(content: &[u8]) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0usize];
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
+        [format!("<< /Length {} >>\nstream\n", content.len()).as_bytes(), content, b"\nendstream"].concat(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+    ];
+    for (n, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", n + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f\r\n", offsets.len()).as_bytes());
+    for off in &offsets[1..] {
+        out.extend_from_slice(format!("{off:010} 00000 n\r\n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len())
+            .as_bytes(),
+    );
+    out
+}
+
+#[test]
+fn test_a_table_painted_cell_by_cell_with_narrow_padding_boxes_is_a_table() {
+    let doc = PdfDocument::from_bytes(page()).expect("parse");
+    let tables = doc.extract_tables(0).unwrap();
+    let rows: Vec<Vec<String>> = tables
+        .iter()
+        .flat_map(|t| t.rows.iter())
+        .map(|r| {
+            r.cells
+                .iter()
+                .map(|c| c.text.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
+        .collect();
+    for row in &ROWS {
+        let want: Vec<String> = row.iter().map(|s| s.to_string()).collect();
+        assert!(rows.contains(&want), "a row reads {want:?}: {rows:?}");
+    }
+}

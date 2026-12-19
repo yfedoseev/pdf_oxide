@@ -1,13 +1,15 @@
-// pdf_oxide — Kotlin/JVM (+ Android-ready) bindings.
+// pdf_oxide — Kotlin/JVM bindings (desktop JVM; Android is not supported yet).
 //
 // Thin idiomatic facade over the mature `fyi.oxide:pdf-oxide` Java binding
 // (which owns the single JNI native bridge via the `pdf_oxide_jni` crate). This
 // module adds ZERO native code: it depends on the Java artifact and layers
 // Kotlin sugar (Optional -> nullable, AutoCloseable `use`, fluent helpers).
-// The JNI library is loaded by the Java NativeLoader via System.loadLibrary or
-// the `-Dfyi.oxide.pdf.lib.path=<libpdf_oxide_jni.so>` override.
+// The JNI library is loaded by the Java NativeLoader: downloaded from the
+// release of its version and checked against the digest in the Java jar, or
+// taken from a classifier jar, or the `-Dfyi.oxide.pdf.lib.path=<file>` /
+// `-Dfyi.oxide.pdf.use.systemlib=true` overrides.
 plugins {
-    kotlin("jvm") version "2.4.10"
+    kotlin("jvm") version "2.4.21"
     `java-library`
     id("io.gitlab.arturbosch.detekt") version "1.23.8"
     // Publishing to Maven Central via the post-OSSRH Sonatype Central Portal
@@ -16,7 +18,7 @@ plugins {
 }
 
 group = "fyi.oxide"
-version = "0.3.78"
+version = "0.3.79"
 
 repositories {
     // mavenLocal first so a freshly `mvn install`-ed Java artifact (dev/CI)
@@ -27,7 +29,7 @@ repositories {
 }
 
 // Static analysis. detekt 1.23.x runs on its own bundled Kotlin analyzer
-// (independent of the project's Kotlin 2.2.20), so K2 compatibility is a
+// (independent of the project's Kotlin), so K2 compatibility is a
 // non-issue here. Type-resolution rules are off (no classpath wiring needed);
 // the default rule set covers complexity/style/potential-bugs.
 detekt {
@@ -40,7 +42,7 @@ detekt {
 dependencies {
     // The Java binding owns the JNI bridge; we re-export its types (api scope)
     // so Kotlin callers `import fyi.oxide.pdf.*` and get them transitively.
-    api("fyi.oxide:pdf-oxide:0.3.78")
+    api("fyi.oxide:pdf-oxide:0.3.79")
     testImplementation(kotlin("test"))
 }
 
@@ -53,6 +55,15 @@ fun jniLibPath(): String =
         ?: System.getenv("PDF_OXIDE_JNI_LIB")
         ?: "${rootDir}/../target/release/libpdf_oxide_jni.so"
 
+// Both license texts travel inside the jar: MIT and Apache-2.0 require the
+// notice to accompany every copy.
+tasks.jar {
+    from(rootDir.parentFile) {
+        include("LICENSE-MIT", "LICENSE-APACHE")
+        into("META-INF")
+    }
+}
+
 tasks.test {
     useJUnitPlatform()
     systemProperty("fyi.oxide.pdf.lib.path", jniLibPath())
@@ -62,28 +73,31 @@ tasks.test {
 // Maven Central publishing (Sonatype Central Portal). Credentials + signing key
 // come from CI env (ORG_GRADLE_PROJECT_mavenCentralUsername / *Password /
 // signingInMemoryKey / *Password), same secrets family as the Java binding.
-// GPG-signs all publications. The host argument is gone from the plugin:
-// post-OSSRH there is only the Central Portal, so `publishToMavenCentral()`
-// targets it unconditionally.
+// GPG-signs all publications. The plugin has no host argument any more: after
+// OSSRH there is only the Central Portal, which `publishToMavenCentral()`
+// targets.
 //
-// `automaticRelease = true` matches the Java binding's `<autoPublish>true` and
-// every other registry this project publishes to. With `false`, the tag job
-// succeeded while leaving the deployment VALIDATED in the Portal for a human
-// to release by hand — and since v0.3.69 nobody ever did, so
-// `fyi.oxide:pdf-oxide-kotlin` has never existed on Central. The release gate
-// is the tag, not a second click.
+// `automaticRelease = true` publishes the way the Java binding does
+// (`<autoPublish>true</autoPublish>` in java/pom.xml) and every other registry
+// this project publishes to: the release gate is the tag. With `false` the tag
+// job left the deployment VALIDATED in the Portal for a manual Publish click,
+// and the Kotlin artifact never reached Central.
 mavenPublishing {
     publishToMavenCentral(automaticRelease = true)
     signAllPublications()
     coordinates("fyi.oxide", "pdf-oxide-kotlin", version.toString())
     pom {
         name.set("pdf_oxide Kotlin bindings")
-        description.set("The fastest Kotlin/JVM PDF library — 0.8ms mean, 5× faster than the industry leaders, 100% pass rate on 3,830 real-world PDFs. Text extraction, Markdown/HTML conversion, and PDF creation over the pdf_oxide Rust core via JNI.")
+        description.set("The fastest Kotlin/JVM PDF library — median 0.8 ms per document and 5× faster than the industry leaders on 3,830 conformance and regression PDFs, all of which pass. Text extraction, Markdown/HTML conversion, and PDF creation over the pdf_oxide Rust core via JNI.")
         url.set("https://github.com/yfedoseev/pdf_oxide")
         licenses {
             license {
                 name.set("MIT")
                 url.set("https://opensource.org/licenses/MIT")
+            }
+            license {
+                name.set("Apache-2.0")
+                url.set("https://www.apache.org/licenses/LICENSE-2.0")
             }
         }
         developers {

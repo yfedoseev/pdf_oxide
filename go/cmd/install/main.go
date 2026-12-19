@@ -16,10 +16,6 @@
 //	               (default: empty — just print env vars)
 //	-env-only      Skip download; only print env vars for an existing install
 //
-// Design mirrors Kreuzberg's installer:
-//
-//	https://github.com/kreuzberg-dev/kreuzberg/blob/main/packages/go/v4/cmd/install/main.go
-//
 // Security posture: validates version format, constructs URL from a hard-coded
 // base, enforces max-size on download + extraction, rejects path traversal.
 package main
@@ -52,7 +48,7 @@ const (
 	// taken from the build info and THIS constant is irrelevant. That's what
 	// lets `@latest` just work — each tagged release resolves to its own
 	// version automatically, without a sed step in release automation.
-	fallbackVersion = "0.3.78"
+	fallbackVersion = "0.3.79"
 	BaseURL         = "https://github.com/yfedoseev/pdf_oxide/releases/download"
 	// cacheSubdir lives under os.UserCacheDir() — XDG_CACHE_HOME on Linux,
 	// ~/Library/Caches on macOS (Time-Machine-excluded), %LocalAppData% on

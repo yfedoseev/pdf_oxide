@@ -24,8 +24,29 @@ use std::collections::HashMap;
 /// definitions and extracts `dup CODE /GLYPHNAME put` entries.
 ///
 /// Returns a HashMap mapping character codes (u8) to Unicode characters,
-/// or None if no custom encoding is found.
+/// or None if no custom encoding is found. A code whose glyph name stands for
+/// several characters (`f_f_i`) has no single character and is left out;
+/// `parse_type1_encoding_text` keeps it.
 pub fn parse_type1_encoding(font_data: &[u8]) -> Option<HashMap<u8, char>> {
+    let map = super::font_dict::single_char_entries(&parse_type1_encoding_text(font_data)?);
+    (!map.is_empty()).then_some(map)
+}
+
+/// [`parse_type1_encoding`] as code → text, the text of a compound glyph
+/// name being every component's character (Adobe Glyph List specification
+/// section 2: `f_f_i` → "ffi").
+pub(crate) fn parse_type1_encoding_text(font_data: &[u8]) -> Option<HashMap<u8, String>> {
+    parse_type1_encoding_text_with(font_data, |_| None)
+}
+
+/// [`parse_type1_encoding_text`], with `font_names` consulted for a glyph
+/// name the Adobe Glyph List does not know: a font's own glyph set, such as
+/// ZapfDingbats' `a1`…`a191` (ISO 32000-1:2008 Annex D.6), which a subset's
+/// built-in encoding names (`dup 51 /a19 put`).
+pub(crate) fn parse_type1_encoding_text_with(
+    font_data: &[u8],
+    font_names: impl Fn(&str) -> Option<char>,
+) -> Option<HashMap<u8, String>> {
     // Find the /Encoding keyword in the clear text section.
     // The clear text section ends at "currentfile eexec" or at binary data.
     // We search within the first portion of the file (clear text is typically <10KB).
@@ -65,8 +86,10 @@ pub fn parse_type1_encoding(font_data: &[u8]) -> Option<HashMap<u8, char>> {
         // Parse: whitespace CODE whitespace /GLYPHNAME whitespace put
         let remaining = &search_data[pos..search_limit.min(search_data.len())];
         if let Some((code, glyph_name, consumed)) = parse_dup_entry(remaining) {
-            if let Some(unicode_char) = super::font_dict::glyph_name_to_unicode(&glyph_name) {
-                encoding_map.insert(code, unicode_char);
+            let text = super::font_dict::glyph_name_to_unicode_string(&glyph_name)
+                .or_else(|| font_names(&glyph_name).map(String::from));
+            if let Some(text) = text {
+                encoding_map.insert(code, text);
             }
             pos += consumed;
         }
@@ -169,6 +192,43 @@ fn is_glyph_name_char(b: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A built-in encoding that names only a font's own glyphs (`a19`, `a23`
+    /// of ZapfDingbats) reads through the names the caller supplies, and is
+    /// nothing without them.
+    #[test]
+    fn test_a_built_in_encoding_of_font_glyph_names_reads_through_the_fonts_names() {
+        let program = b"%!PS-AdobeFont-1.0: XXXXXX+Dingbats\n/Encoding 256 array\n\
+            0 1 255 {1 index exch /.notdef put} for\ndup 51 /a19 put\ndup 55 /a23 put\n\
+            readonly def\ncurrentdict end\ncurrentfile eexec\n";
+        let names = |n: &str| match n {
+            "a19" => Some('\u{2713}'),
+            "a23" => Some('\u{2717}'),
+            _ => None,
+        };
+        let map = parse_type1_encoding_text_with(program, names).expect("an encoding");
+        assert_eq!(map.get(&51).map(String::as_str), Some("\u{2713}"));
+        assert_eq!(map.get(&55).map(String::as_str), Some("\u{2717}"));
+        assert!(parse_type1_encoding_text(program).is_none());
+    }
+
+    /// A compound glyph name in the built-in encoding reads as all its
+    /// components; the single-character map, which cannot hold it, leaves
+    /// the code out rather than keeping its first component.
+    #[test]
+    fn test_a_compound_glyph_name_in_a_builtin_encoding_reads_as_all_its_components() {
+        let font_data = b"/Encoding 256 array\n\
+            0 1 255 {1 index exch /.notdef put} for\n\
+            dup 1 /f_f_i put\n\
+            dup 97 /a put\n\
+            readonly def\n";
+        let text = parse_type1_encoding_text(font_data).unwrap();
+        assert_eq!(text.get(&1).map(String::as_str), Some("ffi"));
+        assert_eq!(text.get(&97).map(String::as_str), Some("a"));
+        let chars = parse_type1_encoding(font_data).unwrap();
+        assert_eq!(chars.get(&1), None);
+        assert_eq!(chars.get(&97), Some(&'a'));
+    }
 
     #[test]
     fn test_parse_type1_encoding_basic() {

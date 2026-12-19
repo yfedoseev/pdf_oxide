@@ -45,11 +45,13 @@ namespace PdfOxide.Core
     public sealed class Pdf : IDisposable
     {
         private NativeHandle _handle;
-        private bool _disposed;
+        private volatile bool _disposed;
 
         private Pdf(NativeHandle handle)
         {
-            _handle = handle ?? throw new ArgumentNullException(nameof(handle));
+            // The handle an import returned frees nothing on its own: it is given the
+            // free function, so Dispose (or the finalizer) frees the native object.
+            _handle = (handle ?? throw new ArgumentNullException(nameof(handle))).Owning(NativeMethods.PdfFree);
         }
 
         /// <summary>
@@ -301,7 +303,7 @@ namespace PdfOxide.Core
             get
             {
                 ThrowIfDisposed();
-                var count = NativeMethods.PdfGetPageCount(_handle.DangerousGetHandle(), out var errorCode);
+                var count = NativeMethods.PdfGetPageCount(_handle, out var errorCode);
                 ExceptionMapper.ThrowIfError(errorCode);
                 return count;
             }
@@ -350,35 +352,36 @@ namespace PdfOxide.Core
         /// }
         /// </code>
         /// </example>
-        public byte[] SaveToBytes()
+        public byte[] SaveToBytes() => WithSavedBytes(bytes => bytes.ToArray());
+
+        /// <summary>
+        /// Writes the saved PDF into <paramref name="writer"/>.
+        /// </summary>
+        /// <remarks>
+        /// The bytes are copied once, from the library's buffer straight into the
+        /// writer's memory, with no intermediate managed array.
+        /// </remarks>
+        /// <param name="writer">The destination, e.g. an <see cref="System.Buffers.ArrayBufferWriter{T}"/> or a pipe writer.</param>
+        /// <returns>The number of bytes written.</returns>
+        /// <exception cref="ArgumentNullException">Thrown if <paramref name="writer"/> is null.</exception>
+        /// <exception cref="ObjectDisposedException">Thrown if the document has been disposed.</exception>
+        /// <exception cref="PdfException">Thrown if the PDF cannot be generated.</exception>
+        public int SaveTo(System.Buffers.IBufferWriter<byte> writer)
         {
-            ThrowIfDisposed();
-
-            var outputPtr = NativeMethods.PdfSaveToBytes(_handle, out var outputLen, out var errorCode);
-            if (errorCode != 0)
+            ArgumentNullException.ThrowIfNull(writer);
+            return WithSavedBytes(bytes =>
             {
-                ExceptionMapper.ThrowIfError(errorCode);
-            }
-            if (outputPtr == IntPtr.Zero || outputLen <= 0)
-            {
-                return System.Array.Empty<byte>();
-            }
-
-            try
-            {
-                var bytes = new byte[outputLen];
-                System.Runtime.InteropServices.Marshal.Copy(outputPtr, bytes, 0, outputLen);
-                return bytes;
-            }
-            finally
-            {
-                NativeMethods.FreeBytes(outputPtr);
-            }
+                System.Buffers.BuffersExtensions.Write(writer, bytes);
+                return bytes.Length;
+            });
         }
 
         /// <summary>
         /// Saves the PDF to a stream.
         /// </summary>
+        /// <remarks>
+        /// The bytes are written from the library's buffer, with no intermediate managed array.
+        /// </remarks>
         /// <param name="stream">The output stream.</param>
         /// <exception cref="ArgumentNullException">Thrown if <paramref name="stream"/> is null.</exception>
         /// <exception cref="ObjectDisposedException">Thrown if the document has been disposed.</exception>
@@ -395,14 +398,50 @@ namespace PdfOxide.Core
         public void SaveToStream(Stream stream)
         {
             ArgumentNullException.ThrowIfNull(stream);
+            WithSavedBytes(bytes =>
+            {
+                stream.Write(bytes);
+                return 0;
+            });
+        }
 
-            byte[] bytes = SaveToBytes();
-            stream.Write(bytes, 0, bytes.Length);
+        // Saves the PDF and hands the library's buffer to `use` as a span; the buffer is
+        // freed when `use` returns, so `use` must copy what it keeps.
+        private unsafe T WithSavedBytes<T>(NativeBytesReader<T> use)
+        {
+            ThrowIfDisposed();
+
+            var outputPtr = NativeMethods.PdfSaveToBytes(_handle, out var outputLen, out var errorCode);
+            if (errorCode != 0)
+            {
+                ExceptionMapper.ThrowIfError(errorCode);
+            }
+            if (outputPtr == IntPtr.Zero || outputLen <= 0)
+            {
+                if (outputPtr != IntPtr.Zero)
+                    NativeMethods.FreeBytes(outputPtr);
+                return use(ReadOnlySpan<byte>.Empty);
+            }
+
+            try
+            {
+                return use(new ReadOnlySpan<byte>((void*)outputPtr, outputLen));
+            }
+            finally
+            {
+                NativeMethods.FreeBytes(outputPtr);
+            }
         }
 
         /// <summary>
         /// Asynchronously saves the PDF to a file.
         /// </summary>
+        /// <remarks>
+        /// This runs the blocking native call on a thread-pool thread for the whole
+        /// call, so budget pool threads when many run at once. The token is checked
+        /// before the call starts only: the library has no cancellation, so a call
+        /// that has begun runs to completion and its result is then discarded.
+        /// </remarks>
         /// <param name="path">The output file path.</param>
         /// <param name="cancellationToken">A cancellation token.</param>
         /// <returns>A task that completes when the file is saved.</returns>
@@ -422,6 +461,12 @@ namespace PdfOxide.Core
         /// <summary>
         /// Asynchronously saves the PDF to a stream.
         /// </summary>
+        /// <remarks>
+        /// This runs the blocking native call on a thread-pool thread for the whole
+        /// call, so budget pool threads when many run at once. The token is checked
+        /// before the call starts only: the library has no cancellation, so a call
+        /// that has begun runs to completion and its result is then discarded.
+        /// </remarks>
         /// <param name="stream">The output stream.</param>
         /// <param name="cancellationToken">A cancellation token.</param>
         /// <returns>A task that completes when the PDF is saved.</returns>

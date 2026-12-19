@@ -138,12 +138,11 @@ pub fn is_policy_set() -> bool {
 /// Process-wide crypto inventory: bit `AlgorithmId::index()` is set
 /// the first time that algorithm is exercised at an enforcement
 /// boundary. This is the minimal "what crypto did this run use?"
-/// report regulated buyers ask for (CBOM-adjacent — see #230 plan
-/// §3.7).
+/// report regulated buyers ask for (CBOM-adjacent).
 ///
 /// It is a **content-keyed** atomic bitset, *not* a pointer-keyed
 /// global cache — explicitly the allowed shape per the shared
-/// foundation §6.2 (no #505-class data race). 17 ids fit in 64 bits
+/// foundation §6.2 (no data race). 17 ids fit in 64 bits
 /// with head-room.
 static INVENTORY: AtomicU64 = AtomicU64::new(0);
 
@@ -173,12 +172,12 @@ mod tests {
     fn lazy_default_is_rust_crypto() {
         let p = active();
         assert_eq!(p.name(), "rust-crypto");
-        #[cfg(feature = "legacy-crypto")]
+        #[cfg(legacy_crypto)]
         assert!(p.is_legacy_allowed());
-        #[cfg(not(feature = "legacy-crypto"))]
+        #[cfg(not(legacy_crypto))]
         assert!(!p.is_legacy_allowed());
         // Sanity: MD5 hasher works under default provider (when legacy-crypto is on).
-        #[cfg(feature = "legacy-crypto")]
+        #[cfg(legacy_crypto)]
         {
             let mut h = p.hasher(HashAlgorithm::Md5).unwrap();
             h.update(b"abc");
@@ -186,7 +185,7 @@ mod tests {
             assert_eq!(out.len(), 16);
         }
         // When legacy-crypto is off, MD5 should return an error.
-        #[cfg(not(feature = "legacy-crypto"))]
+        #[cfg(not(legacy_crypto))]
         {
             assert!(p.hasher(HashAlgorithm::Md5).is_err());
         }

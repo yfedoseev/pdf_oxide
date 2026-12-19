@@ -19,7 +19,7 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+use pdf_oxide::editor::{DocumentEditor, SaveOptions};
 
 /// A one-page PDF whose trailer carries `/ID` and a custom entry, written to a
 /// temp file so the incremental path can append to it.

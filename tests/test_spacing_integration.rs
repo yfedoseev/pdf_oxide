@@ -46,6 +46,7 @@ fn create_test_span(
         mcid: None,
         mcid_scope: None,
         sequence: 0,
+        bdc_seq: 0,
         split_boundary_before: false,
         offset_semantic: false,
         char_spacing: 0.0,         // Tc parameter (Section 9.3.1)
@@ -56,11 +57,20 @@ fn create_test_span(
         char_x_offsets: Vec::new(),
         heading_level: None,
         rotation_degrees: 0.0,
+        bidi_settled: false,
         wmode: 0,
+        snap_shift: 0.0,
+        drawn_parts: Vec::new(),
         text_rise: 0.0,
         rtl_draw_logical: false,
+        visual_order: false,
         mirrored: false,
         page_rotation_applied: 0,
+        render_mode: 0,
+        replacement_text: false,
+        caps: Default::default(),
+        clipped: false,
+        font_key: 0,
     }
 }
 

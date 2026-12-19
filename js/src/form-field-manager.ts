@@ -299,20 +299,6 @@ export class FormFieldManager extends EventEmitter {
   }
 
   /**
-   * Imports form data from a file
-   * Supports FDF, XFDF, and JSON formats (auto-detected)
-   * @param filename Path to form data file
-   * @returns Number of fields updated
-   */
-  async importFormData(filename: string): Promise<number> {
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldImportFormData(acroformHandle, filename)
-    this.clearCachePattern('form:.*');
-    this.emit('formDataImported', filename);
-    return 0;
-  }
-
-  /**
    * Resets all form fields to their default values
    * @returns Number of fields reset
    */

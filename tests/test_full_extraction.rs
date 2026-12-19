@@ -6,15 +6,16 @@
 )]
 #[cfg(feature = "ocr")]
 #[test]
+#[ignore] // the scanned_samples corpus is not distributed
 fn test_full_document_extraction() {
     use pdf_oxide::converters::ConversionOptions;
     use pdf_oxide::document::PdfDocument;
 
     let pdf_path = "scanned_samples/pride_prejudice.pdf";
-    if !std::path::Path::new(pdf_path).exists() {
-        println!("PDF not found!");
-        return;
-    }
+    assert!(
+        std::path::Path::new(pdf_path).exists(),
+        "the scanned_samples corpus is not distributed; run with --ignored where it is present"
+    );
 
     println!("\n=== FULL DOCUMENT EXTRACTION TEST ===\n");
 
@@ -99,17 +100,15 @@ fn test_full_document_extraction() {
 
     println!("✅ Generated Markdown: {} chars", all_markdown.len());
 
-    // Save it
-    if let Ok(_) = std::fs::write("/tmp/pride_prejudice_full.md", &all_markdown) {
-        println!("✅ Saved full document to /tmp/pride_prejudice_full.md");
-
-        // Show stats
-        let lines = all_markdown.lines().count();
-        let words: Vec<&str> = all_markdown.split_whitespace().collect();
-        println!("\nMarkdown Statistics:");
-        println!("  Lines: {}", lines);
-        println!("  Words: {}", words.len());
-        println!("  Bytes: {}", all_markdown.len());
-        println!("  First 200 chars:\n{}\n", all_markdown.chars().take(200).collect::<String>());
-    }
+    // The statistics were previously printed only if a debug copy could be
+    // written to an absolute path under /tmp, which made them conditional on
+    // the machine and left a file behind. They are diagnostics, so they are
+    // printed unconditionally and nothing is written.
+    let lines = all_markdown.lines().count();
+    let words: Vec<&str> = all_markdown.split_whitespace().collect();
+    println!("\nMarkdown Statistics:");
+    println!("  Lines: {}", lines);
+    println!("  Words: {}", words.len());
+    println!("  Bytes: {}", all_markdown.len());
+    println!("  First 200 chars:\n{}\n", all_markdown.chars().take(200).collect::<String>());
 }

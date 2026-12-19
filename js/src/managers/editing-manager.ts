@@ -15,6 +15,8 @@
 
 import { EventEmitter } from 'events';
 import { mapFfiErrorCode, PdfException } from '../errors';
+import { getNative } from '../native-loader.js';
+import { unavailable } from './unavailable.js';
 
 // =============================================================================
 // Type Definitions
@@ -94,11 +96,7 @@ export class EditingManager extends EventEmitter {
   constructor(document: any) {
     super();
     this.document = document;
-    try {
-      this.native = require('../../index.node');
-    } catch {
-      this.native = null;
-    }
+    this.native = getNative();
   }
 
   // ===========================================================================
@@ -202,7 +200,7 @@ export class EditingManager extends EventEmitter {
     } else if (this.document?.applyRedactions) {
       const count = this.document.applyRedactions(options);
       this.emit('redactionsApplied', { count, scrubMetadata });
-      return count ?? 0;
+      return count;
     }
 
     return this.redactionUnavailable('applyRedactions');
@@ -215,7 +213,7 @@ export class EditingManager extends EventEmitter {
    * such as author names, creation tools, and JavaScript.
    *
    * The underlying native sanitize (`pdf_redaction_scrub_metadata`,
-   * #231) is intentionally **all-or-nothing**: it strips `/Info`, the
+   * an earlier report) is intentionally **all-or-nothing**: it strips `/Info`, the
    * catalog XMP `/Metadata`, document JavaScript and
    * `/Names/EmbeddedFiles` together (a secret must not survive because
    * one category was opted out). A *selective* request is therefore
@@ -306,7 +304,7 @@ export class EditingManager extends EventEmitter {
 
       return result;
     } else if (this.document?.getRedactionCount) {
-      return this.document.getRedactionCount(page) ?? 0;
+      return this.document.getRedactionCount(page);
     }
 
     return this.redactionUnavailable('getRedactionCount');
@@ -315,13 +313,13 @@ export class EditingManager extends EventEmitter {
   /**
    * Fail loudly when no real redaction backend is wired.
    *
-   * Latent bug fix (README / #231): `editing-manager.ts` referenced
+   * Latent bug fix (README / an earlier report): `editing-manager.ts` referenced
    * native `pdf_redaction_add/apply/scrub_metadata/count` symbols that
    * do **not** exist in `src/ffi.rs`. The previous fall-throughs
    * silently no-op'd / returned 0 / emitted a success event — a
    * security-critical "redaction" API pretending to succeed while
    * removing nothing. Destructive redaction is implemented as of
-   * v0.3.50 (#231); reaching here now means the loaded native addon is
+   * v0.3.50; reaching here now means the loaded native addon is
    * missing/older than the bindings and does not export the
    * `pdf_redaction_*` symbols — these operations must refuse rather
    * than give a false sense of safety.
@@ -368,6 +366,11 @@ export class EditingManager extends EventEmitter {
       }
     } else if (this.document?.flattenForms) {
       this.document.flattenForms();
+    } else {
+      unavailable(
+        'EditingManager.flattenForms',
+        'neither the native module nor the document flattens'
+      );
     }
 
     this.emit('formsFlattened');
@@ -402,6 +405,11 @@ export class EditingManager extends EventEmitter {
       }
     } else if (this.document?.flattenFormsPage) {
       this.document.flattenFormsPage(page);
+    } else {
+      unavailable(
+        'EditingManager.flattenFormsPage',
+        'neither the native module nor the document flattens'
+      );
     }
 
     this.emit('formsPageFlattened', { page });
@@ -438,6 +446,11 @@ export class EditingManager extends EventEmitter {
       }
     } else if (this.document?.flattenAnnotations) {
       this.document.flattenAnnotations();
+    } else {
+      unavailable(
+        'EditingManager.flattenAnnotations',
+        'neither the native module nor the document flattens'
+      );
     }
 
     this.emit('annotationsFlattened');
@@ -472,6 +485,11 @@ export class EditingManager extends EventEmitter {
       }
     } else if (this.document?.flattenAnnotationsPage) {
       this.document.flattenAnnotationsPage(page);
+    } else {
+      unavailable(
+        'EditingManager.flattenAnnotationsPage',
+        'neither the native module nor the document flattens'
+      );
     }
 
     this.emit('annotationsPageFlattened', { page });
@@ -480,71 +498,6 @@ export class EditingManager extends EventEmitter {
   // ===========================================================================
   // Form Data Import/Export
   // ===========================================================================
-
-  /**
-   * Import form data from a file (FDF or XFDF, auto-detected by extension).
-   * @param filePath Path to the FDF or XFDF file
-   * @returns Number of fields imported
-   */
-  importFormDataFromFile(filePath: string): number {
-    if (this.native?.pdf_document_import_form_data) {
-      const errorCode = { value: 0 };
-      const count = this.native.pdf_document_import_form_data(
-        this.document?.handle ?? this.document,
-        filePath,
-        errorCode
-      );
-      if (errorCode.value !== 0) {
-        throw mapFfiErrorCode(errorCode.value, `Failed to import form data from ${filePath}`);
-      }
-      return count;
-    }
-    throw new Error('Form data import not available');
-  }
-
-  /**
-   * Import FDF form data from in-memory bytes.
-   * @param data FDF data bytes
-   * @returns Number of fields imported
-   */
-  importFdfBytes(data: Buffer): number {
-    if (this.native?.pdf_editor_import_fdf_bytes) {
-      const errorCode = { value: 0 };
-      const count = this.native.pdf_editor_import_fdf_bytes(
-        this.document?.handle ?? this.document,
-        data,
-        data.length,
-        errorCode
-      );
-      if (errorCode.value !== 0) {
-        throw mapFfiErrorCode(errorCode.value, 'Failed to import FDF bytes');
-      }
-      return count;
-    }
-    throw new Error('FDF byte import not available');
-  }
-
-  /**
-   * Import XFDF form data from in-memory bytes.
-   * @param data XFDF data bytes
-   * @returns Number of fields imported
-   */
-  importXfdfBytes(data: Buffer): number {
-    if (this.native?.pdf_editor_import_xfdf_bytes) {
-      const errorCode = { value: 0 };
-      const count = this.native.pdf_editor_import_xfdf_bytes(
-        this.document?.handle ?? this.document,
-        data,
-        data.length,
-        errorCode
-      );
-      if (errorCode.value !== 0) {
-        throw mapFfiErrorCode(errorCode.value, 'Failed to import XFDF bytes');
-      }
-      return count;
-    }
-    throw new Error('XFDF byte import not available');
-  }
 
   /**
    * Export form data to in-memory bytes.
@@ -566,7 +519,10 @@ export class EditingManager extends EventEmitter {
       }
       return Buffer.from(ptr, 0, outLen.value);
     }
-    throw new Error('Form data export not available');
+    return unavailable(
+      'EditingManager.exportFormDataToBytes',
+      'the native module has no pdf_document_export_form_data_to_bytes'
+    );
   }
 
   // ===========================================================================

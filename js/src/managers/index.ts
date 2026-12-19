@@ -248,6 +248,8 @@ export {
   type PageMetadataData,
   type SearchResultData,
   SearchStream,
+  WorkerExtractionStream,
+  type WorkerExtractionStreamOptions,
 } from './streams.js';
 export {
   XFAManager,

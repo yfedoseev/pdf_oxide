@@ -1,12 +1,17 @@
-use pdf_oxide::editor::{DocumentEditor, EditableDocument};
+use std::fmt::Write as _;
 use std::path::Path;
 
-pub fn run(file: &Path, password: Option<&str>, json: bool) -> pdf_oxide::Result<()> {
+pub fn run(
+    file: &Path,
+    output: Option<&Path>,
+    password: Option<&str>,
+    json: bool,
+) -> pdf_oxide::Result<()> {
     let doc = super::open_doc(file, password)?;
     let page_count = doc.page_count()?;
     let (major, minor) = doc.version();
 
-    let mut editor = DocumentEditor::open(file)?;
+    let mut editor = super::open_editor(file, password)?;
     let info = editor.get_info()?;
 
     if json {
@@ -24,35 +29,37 @@ pub fn run(file: &Path, password: Option<&str>, json: bool) -> pdf_oxide::Result
             "mod_date": info.mod_date,
         });
         let out = serde_json::to_string_pretty(&json_out).unwrap();
-        super::write_output(&out, None)?;
+        super::write_output(&out, output)?;
     } else {
-        println!("File:          {}", file.display());
-        println!("PDF version:   {major}.{minor}");
-        println!("Pages:         {page_count}");
+        let mut out = String::new();
+        let _ = writeln!(out, "File:          {}", file.display());
+        let _ = writeln!(out, "PDF version:   {major}.{minor}");
+        let _ = writeln!(out, "Pages:         {page_count}");
         if let Some(t) = &info.title {
-            println!("Title:         {t}");
+            let _ = writeln!(out, "Title:         {t}");
         }
         if let Some(a) = &info.author {
-            println!("Author:        {a}");
+            let _ = writeln!(out, "Author:        {a}");
         }
         if let Some(s) = &info.subject {
-            println!("Subject:       {s}");
+            let _ = writeln!(out, "Subject:       {s}");
         }
         if let Some(k) = &info.keywords {
-            println!("Keywords:      {k}");
+            let _ = writeln!(out, "Keywords:      {k}");
         }
         if let Some(c) = &info.creator {
-            println!("Creator:       {c}");
+            let _ = writeln!(out, "Creator:       {c}");
         }
         if let Some(p) = &info.producer {
-            println!("Producer:      {p}");
+            let _ = writeln!(out, "Producer:      {p}");
         }
         if let Some(d) = &info.creation_date {
-            println!("Created:       {d}");
+            let _ = writeln!(out, "Created:       {d}");
         }
         if let Some(d) = &info.mod_date {
-            println!("Modified:      {d}");
+            let _ = writeln!(out, "Modified:      {d}");
         }
+        super::write_output(&out, output)?;
     }
 
     Ok(())

@@ -1,4 +1,4 @@
-//! #230 — process-wide crypto inventory (CBOM-adjacent observability).
+//! Process-wide crypto inventory (CBOM-adjacent observability).
 //!
 //! Own integration binary: `INVENTORY` is a per-process atomic bitset.
 

@@ -45,6 +45,18 @@ pdf_to_bytes <- function(pdf) {
 
 # ── Document ──────────────────────────────────────────────────────────────────
 
+# A page argument is checked here rather than coerced: `NA` would become
+# INT_MIN, a vector would silently use its first element and a fraction would
+# be truncated, all of them passed on to the library.
+.page_index <- function(page) {
+  if (!is.numeric(page) || length(page) != 1L || is.na(page) || page < 0 ||
+        page != trunc(page) || page > .Machine$integer.max) {
+    stop("`page` must be a single non-negative whole number (a 0-based page index)",
+         call. = FALSE)
+  }
+  as.integer(page)
+}
+
 #' Open a PDF document for extraction.
 #' @param path Path to a PDF.
 #' @return A `pdfoxide_document` handle.
@@ -99,27 +111,27 @@ pdf_has_structure_tree <- function(doc) .Call(C_r_doc_has_structure_tree, doc)
 #' @param page 0-based page index.
 #' @export
 pdf_extract_text <- function(doc, page) {
-  .Call(C_r_doc_extract_text, doc, as.integer(page))
+  .Call(C_r_doc_extract_text, doc, .page_index(page))
 }
 #' @rdname pdf_extract_text
 #' @export
 pdf_to_plain_text <- function(doc, page) {
-  .Call(C_r_doc_to_plain_text, doc, as.integer(page))
+  .Call(C_r_doc_to_plain_text, doc, .page_index(page))
 }
 #' @rdname pdf_extract_text
 #' @export
 pdf_to_markdown <- function(doc, page) {
-  .Call(C_r_doc_to_markdown, doc, as.integer(page))
+  .Call(C_r_doc_to_markdown, doc, .page_index(page))
 }
 #' @rdname pdf_extract_text
 #' @export
 pdf_to_html <- function(doc, page) {
-  .Call(C_r_doc_to_html, doc, as.integer(page))
+  .Call(C_r_doc_to_html, doc, .page_index(page))
 }
 #' @rdname pdf_extract_text
 #' @export
 pdf_extract_structured_json <- function(doc, page) {
-  .Call(C_r_doc_extract_structured_json, doc, as.integer(page))
+  .Call(C_r_doc_extract_structured_json, doc, .page_index(page))
 }
 
 #' Markdown for the whole document.
@@ -155,13 +167,90 @@ pdf_authenticate <- function(doc, password) {
 #'
 #' @param doc A `pdfoxide_document`.
 #' @param page 0-based page index (required).
+#' @param reading_order `"top_to_bottom"` (default) or `"content_stream"`
+#'   (sorted by `sequence`); another order is an error.
 #' @return A list of `Char` records, each `list(character=, bbox=, font_name=,
-#'   font_size=)` where `bbox` is `list(x=, y=, width=, height=)` and
-#'   `character` is the Unicode codepoint as an integer.
+#'   font_size=, synthetic=, ascent=, descent=, rendered_advance=, matrix=,
+#'   sequence=, font_ascent=, font_descent=, color=, stroke_color=,
+#'   render_mode=)` where `bbox` is `list(x=, y=, width=, height=)`,
+#'   `character` is the Unicode codepoint as an integer, `matrix` six numbers
+#'   or `NULL`, `font_ascent` / `font_descent` the font's own metrics in em
+#'   (`NULL` when it declares none), `color` the fill colour `c(r, g, b)` in
+#'   0..1, `stroke_color` the stroke colour `c(r, g, b)` (`NULL` when the
+#'   character does not record one) and `render_mode` the text rendering
+#'   mode `Tr` as an integer 0..7 (3 is invisible, 7 is clip only).
 #' @export
-pdf_extract_chars <- function(doc, page) {
-  .Call(C_r_doc_extract_chars, doc, as.integer(page))
+pdf_extract_chars <- function(doc, page, reading_order = "top_to_bottom") {
+  order <- .reading_order(reading_order)
+  if (order %in% c(1L, 2L)) {
+    stop(sprintf("characters have no %s order", reading_order), call. = FALSE)
+  }
+  .Call(C_r_doc_extract_chars_ordered, doc, .page_index(page), order)
 }
+
+.reading_order <- function(order) {
+  orders <- c(top_to_bottom = 0L, column_aware = 1L, structure = 2L, content_stream = 3L)
+  if (!is.character(order) || length(order) != 1L || !(order %in% names(orders))) {
+    stop("`reading_order` must be one of top_to_bottom, column_aware, structure, content_stream",
+         call. = FALSE)
+  }
+  orders[[order]]
+}
+
+#' The text spans of a (0-based) page in a reading order.
+#'
+#' @param doc A `pdfoxide_document`.
+#' @param page 0-based page index (required).
+#' @param reading_order `"top_to_bottom"` (default), `"column_aware"`,
+#'   `"structure"` or `"content_stream"` (one span per text run, unmerged, in
+#'   drawing order).
+#' @return A list of spans, each a named list with `text`, its boxes and
+#'   `sequence`.
+#' @export
+pdf_page_spans <- function(doc, page, reading_order = "top_to_bottom") {
+  jsonlite::fromJSON(
+    .Call(C_r_doc_spans_json, doc, .page_index(page), .reading_order(reading_order)),
+    simplifyVector = FALSE
+  )
+}
+
+.convert_with_options <- function(doc, kind, page, options) {
+  if (!is.list(options)) stop("`options` must be a named list", call. = FALSE)
+  json <- if (length(options) == 0L) "{}" else
+    as.character(jsonlite::toJSON(options, auto_unbox = TRUE, null = "null"))
+  .Call(
+    C_r_doc_convert_with_options, doc, kind,
+    if (is.null(page)) -1L else .page_index(page), json
+  )
+}
+
+#' Convert a page, or every page, with conversion options.
+#'
+#' @param doc A `pdfoxide_document`.
+#' @param page 0-based page index, or `NULL` for every page.
+#' @param options A named list of `ConversionOptions` fields by their Rust
+#'   names (e.g. `list(include_artifacts = FALSE)`); an unknown name is an
+#'   error.
+#' @return The converted text.
+#' @export
+pdf_to_markdown_with_options <- function(doc, page, options) {
+  .convert_with_options(doc, 0L, page, options)
+}
+#' @rdname pdf_to_markdown_with_options
+#' @export
+pdf_to_html_with_options <- function(doc, page, options) {
+  .convert_with_options(doc, 1L, page, options)
+}
+#' @rdname pdf_to_markdown_with_options
+#' @export
+pdf_to_plain_text_with_options <- function(doc, page, options) {
+  .convert_with_options(doc, 2L, page, options)
+}
+
+.read_json <- function(doc, name, page, arg = NULL) {
+  jsonlite::fromJSON(.Call(C_r_doc_read_json, doc, name, page, arg), simplifyVector = FALSE)
+}
+
 
 #' Extract positioned words for one (0-based) page.
 #'
@@ -176,7 +265,7 @@ pdf_extract_chars <- function(doc, page) {
 #'   unrotated page.
 #' @export
 pdf_extract_words <- function(doc, page) {
-  .Call(C_r_doc_extract_words, doc, as.integer(page))
+  .Call(C_r_doc_extract_words, doc, .page_index(page))
 }
 
 #' Extract reading-order text lines for one (0-based) page.
@@ -186,7 +275,7 @@ pdf_extract_words <- function(doc, page) {
 #' @return A list of `TextLine` records, each `list(text=, bbox=, word_count=)`.
 #' @export
 pdf_extract_text_lines <- function(doc, page) {
-  .Call(C_r_doc_extract_text_lines, doc, as.integer(page))
+  .Call(C_r_doc_extract_text_lines, doc, .page_index(page))
 }
 
 #' Extract detected tables for one (0-based) page.
@@ -198,7 +287,7 @@ pdf_extract_text_lines <- function(doc, page) {
 #'   matrix; index a cell with `tbl$cells[row, col]` (1-based).
 #' @export
 pdf_extract_tables <- function(doc, page) {
-  .Call(C_r_doc_extract_tables, doc, as.integer(page))
+  .Call(C_r_doc_extract_tables, doc, .page_index(page))
 }
 
 # ── Phase-2 element extraction ────────────────────────────────────────────────
@@ -211,7 +300,7 @@ pdf_extract_tables <- function(doc, page) {
 #'   embedded=, subset=)`.
 #' @export
 pdf_embedded_fonts <- function(doc, page) {
-  .Call(C_r_doc_embedded_fonts, doc, as.integer(page))
+  .Call(C_r_doc_embedded_fonts, doc, .page_index(page))
 }
 
 #' Extract embedded images for one (0-based) page.
@@ -219,11 +308,34 @@ pdf_embedded_fonts <- function(doc, page) {
 #' @param doc A `pdfoxide_document`.
 #' @param page 0-based page index (required).
 #' @return A list of `Image` records, each `list(width=, height=,
-#'   bits_per_component=, format=, colorspace=, data=)` where `data` is a `raw`
-#'   vector of the image bytes.
+#'   bits_per_component=, format=, colorspace=, data=, bbox=, rotation=,
+#'   matrix=)` where `data` is a `raw` vector of the image bytes, `bbox` is
+#'   where the image is drawn as `list(x=, y=, width=, height=)` in PDF user
+#'   space (`NULL` when the image has no placement), `rotation` is the
+#'   placement's rotation in degrees (0 = upright) and `matrix` the numeric
+#'   transformation matrix `c(a, b, c, d, e, f)` in effect when it is painted.
 #' @export
 pdf_embedded_images <- function(doc, page) {
-  .Call(C_r_doc_embedded_images, doc, as.integer(page))
+  .Call(C_r_doc_embedded_images, doc, .page_index(page))
+}
+
+#' List the images one (0-based) page paints, without decoding them.
+#'
+#' Reads each image's size, colour space and depth from its dictionary and
+#' where the page paints it; no image stream is inflated or decoded. An
+#' Indexed image reports the colour space `"Indexed"`.
+#'
+#' @param doc A `pdfoxide_document`.
+#' @param page 0-based page index (required).
+#' @return A list of records, each `list(width=, height=, bits_per_component=,
+#'   colorspace=, bbox=, rotation=, matrix=, inline=)`, in paint order: `bbox`
+#'   is where the image is drawn as `list(x=, y=, width=, height=)` in PDF
+#'   user space, `rotation` its rotation in degrees (0 = upright), `matrix`
+#'   the numeric matrix `c(a, b, c, d, e, f)` it is painted under and
+#'   `inline` whether it is an inline image.
+#' @export
+pdf_page_image_handles <- function(doc, page) {
+  .Call(C_r_doc_page_image_handles, doc, .page_index(page))
 }
 
 #' Extract annotations for one (0-based) page.
@@ -232,10 +344,10 @@ pdf_embedded_images <- function(doc, page) {
 #' @param page 0-based page index (required).
 #' @return A list of `Annotation` records, each `list(type=, subtype=, content=,
 #'   author=, rect=, border_width=)` where `rect` is `list(x=, y=, width=,
-#'   height=)`.
+#'   height=)`; `content` and `author` are `NA` when the annotation has none.
 #' @export
 pdf_page_annotations <- function(doc, page) {
-  .Call(C_r_doc_page_annotations, doc, as.integer(page))
+  .Call(C_r_doc_page_annotations, doc, .page_index(page))
 }
 
 #' Extract vector paths for one (0-based) page.
@@ -248,7 +360,7 @@ pdf_page_annotations <- function(doc, page) {
 #'   side of the path); identical to `bbox` for unstroked paths.
 #' @export
 pdf_extract_paths <- function(doc, page) {
-  .Call(C_r_doc_extract_paths, doc, as.integer(page))
+  .Call(C_r_doc_extract_paths, doc, .page_index(page))
 }
 
 #' Search a single (0-based) page for a term.
@@ -257,10 +369,14 @@ pdf_extract_paths <- function(doc, page) {
 #' @param page 0-based page index (required).
 #' @param term The search term.
 #' @param case_sensitive Whether to match case.
-#' @return A list of `SearchResult` records, each `list(text=, page=, bbox=)`.
+#' @return A list of `SearchResult` records, each
+#'   `list(text=, page=, bbox=, span_boxes=, bbox_from_glyphs=)`: `span_boxes`
+#'   holds one box per text run the match touches (so one per line), `bbox` is
+#'   their union, and `bbox_from_glyphs` is `FALSE` when a run kept its whole
+#'   box because its glyph positions were not recorded.
 #' @export
 pdf_search <- function(doc, page, term, case_sensitive = FALSE) {
-  .Call(C_r_doc_search, doc, as.integer(page), term,
+  .Call(C_r_doc_search, doc, .page_index(page), term,
         isTRUE(case_sensitive))
 }
 
@@ -269,7 +385,7 @@ pdf_search <- function(doc, page, term, case_sensitive = FALSE) {
 #' @param doc A `pdfoxide_document`.
 #' @param term The search term.
 #' @param case_sensitive Whether to match case.
-#' @return A list of `SearchResult` records, each `list(text=, page=, bbox=)`.
+#' @return A list of `SearchResult` records, as [pdf_search()] gives them.
 #' @export
 pdf_search_all <- function(doc, term, case_sensitive = FALSE) {
   .Call(C_r_doc_search_all, doc, term, isTRUE(case_sensitive))
@@ -310,20 +426,20 @@ pdf_clear_search_index <- function(doc) {
 #'   (a `raw` vector of the encoded image bytes), plus a `save(path)` method.
 #' @export
 pdf_render_page <- function(doc, page, format = 0L) {
-  img <- .Call(C_r_doc_render_page, doc, as.integer(page), as.integer(format))
+  img <- .Call(C_r_doc_render_page, doc, .page_index(page), as.integer(format))
   new_rendered_image(img)
 }
 #' @rdname pdf_render_page
 #' @export
 pdf_render_page_zoom <- function(doc, page, zoom, format = 0L) {
-  img <- .Call(C_r_doc_render_page_zoom, doc, as.integer(page),
+  img <- .Call(C_r_doc_render_page_zoom, doc, .page_index(page),
                as.double(zoom), as.integer(format))
   new_rendered_image(img)
 }
 #' @rdname pdf_render_page
 #' @export
 pdf_render_page_thumbnail <- function(doc, page, size, format = 0L) {
-  img <- .Call(C_r_doc_render_page_thumbnail, doc, as.integer(page),
+  img <- .Call(C_r_doc_render_page_thumbnail, doc, .page_index(page),
                as.integer(size), as.integer(format))
   new_rendered_image(img)
 }
@@ -466,6 +582,7 @@ pdf_editor_source_path <- function(editor) {
 
 #' Get / set the document producer (`/Info.Producer`).
 #' @param editor A `pdfoxide_editor`.
+#' @return The getter gives the producer, or `NA` when the document has none.
 #' @param value New producer string.
 #' @export
 pdf_editor_get_producer <- function(editor) {
@@ -479,6 +596,7 @@ pdf_editor_set_producer <- function(editor, value) {
 
 #' Get / set the document creation date (`/Info.CreationDate`, raw PDF date).
 #' @param editor A `pdfoxide_editor`.
+#' @return The getter gives the date string, or `NA` when the document has none.
 #' @param value Raw PDF date string.
 #' @export
 pdf_editor_get_creation_date <- function(editor) {
@@ -495,7 +613,7 @@ pdf_editor_set_creation_date <- function(editor, value) {
 #' @param page 0-based page index.
 #' @export
 pdf_editor_delete_page <- function(editor, page) {
-  invisible(.Call(C_r_editor_delete_page, editor, as.integer(page)))
+  invisible(.Call(C_r_editor_delete_page, editor, .page_index(page)))
 }
 
 #' Move a page from one (0-based) index to another.
@@ -512,7 +630,7 @@ pdf_editor_move_page <- function(editor, from, to) {
 #' @param degrees Degrees to rotate.
 #' @export
 pdf_editor_rotate_page_by <- function(editor, page, degrees) {
-  invisible(.Call(C_r_editor_rotate_page_by, editor, as.integer(page),
+  invisible(.Call(C_r_editor_rotate_page_by, editor, .page_index(page),
                   as.integer(degrees)))
 }
 
@@ -530,12 +648,12 @@ pdf_editor_rotate_all_pages <- function(editor, degrees) {
 #' @param degrees Absolute rotation in degrees.
 #' @export
 pdf_editor_get_page_rotation <- function(editor, page) {
-  .Call(C_r_editor_get_page_rotation, editor, as.integer(page))
+  .Call(C_r_editor_get_page_rotation, editor, .page_index(page))
 }
 #' @rdname pdf_editor_get_page_rotation
 #' @export
 pdf_editor_set_page_rotation <- function(editor, page, degrees) {
-  invisible(.Call(C_r_editor_set_page_rotation, editor, as.integer(page),
+  invisible(.Call(C_r_editor_set_page_rotation, editor, .page_index(page),
                   as.integer(degrees)))
 }
 
@@ -555,12 +673,12 @@ pdf_editor_crop_margins <- function(editor, left, right, top, bottom) {
 #' @return For the getter, a Bbox `list(x=, y=, width=, height=)`.
 #' @export
 pdf_editor_get_page_crop_box <- function(editor, page) {
-  .Call(C_r_editor_get_page_crop_box, editor, as.integer(page))
+  .Call(C_r_editor_get_page_crop_box, editor, .page_index(page))
 }
 #' @rdname pdf_editor_get_page_crop_box
 #' @export
 pdf_editor_set_page_crop_box <- function(editor, page, x, y, w, h) {
-  invisible(.Call(C_r_editor_set_page_crop_box, editor, as.integer(page),
+  invisible(.Call(C_r_editor_set_page_crop_box, editor, .page_index(page),
                   as.double(x), as.double(y), as.double(w), as.double(h)))
 }
 
@@ -571,12 +689,12 @@ pdf_editor_set_page_crop_box <- function(editor, page, x, y, w, h) {
 #' @return For the getter, a Bbox `list(x=, y=, width=, height=)`.
 #' @export
 pdf_editor_get_page_media_box <- function(editor, page) {
-  .Call(C_r_editor_get_page_media_box, editor, as.integer(page))
+  .Call(C_r_editor_get_page_media_box, editor, .page_index(page))
 }
 #' @rdname pdf_editor_get_page_media_box
 #' @export
 pdf_editor_set_page_media_box <- function(editor, page, x, y, w, h) {
-  invisible(.Call(C_r_editor_set_page_media_box, editor, as.integer(page),
+  invisible(.Call(C_r_editor_set_page_media_box, editor, .page_index(page),
                   as.double(x), as.double(y), as.double(w), as.double(h)))
 }
 
@@ -592,7 +710,7 @@ pdf_editor_apply_all_redactions <- function(editor) {
 #' @param page 0-based page index.
 #' @export
 pdf_editor_apply_page_redactions <- function(editor, page) {
-  invisible(.Call(C_r_editor_apply_page_redactions, editor, as.integer(page)))
+  invisible(.Call(C_r_editor_apply_page_redactions, editor, .page_index(page)))
 }
 
 #' Whether a (0-based) page is marked for redaction.
@@ -601,7 +719,7 @@ pdf_editor_apply_page_redactions <- function(editor, page) {
 #' @return A logical scalar.
 #' @export
 pdf_editor_is_page_marked_for_redaction <- function(editor, page) {
-  .Call(C_r_editor_is_page_marked_for_redaction, editor, as.integer(page))
+  .Call(C_r_editor_is_page_marked_for_redaction, editor, .page_index(page))
 }
 
 #' Remove the redaction mark from a (0-based) page.
@@ -609,7 +727,7 @@ pdf_editor_is_page_marked_for_redaction <- function(editor, page) {
 #' @param page 0-based page index.
 #' @export
 pdf_editor_unmark_page_for_redaction <- function(editor, page) {
-  invisible(.Call(C_r_editor_unmark_page_for_redaction, editor, as.integer(page)))
+  invisible(.Call(C_r_editor_unmark_page_for_redaction, editor, .page_index(page)))
 }
 
 #' Erase a single rectangular region on a (0-based) page.
@@ -618,7 +736,7 @@ pdf_editor_unmark_page_for_redaction <- function(editor, page) {
 #' @param x,y,w,h Rectangle in page user-space.
 #' @export
 pdf_editor_erase_region <- function(editor, page, x, y, w, h) {
-  invisible(.Call(C_r_editor_erase_region, editor, as.integer(page),
+  invisible(.Call(C_r_editor_erase_region, editor, .page_index(page),
                   as.double(x), as.double(y), as.double(w), as.double(h)))
 }
 
@@ -636,7 +754,7 @@ pdf_editor_erase_regions <- function(editor, page, rects) {
   } else {
     rects <- as.double(rects)
   }
-  invisible(.Call(C_r_editor_erase_regions, editor, as.integer(page), rects))
+  invisible(.Call(C_r_editor_erase_regions, editor, .page_index(page), rects))
 }
 
 #' Clear all pending erase-region entries for a (0-based) page.
@@ -644,7 +762,7 @@ pdf_editor_erase_regions <- function(editor, page, rects) {
 #' @param page 0-based page index.
 #' @export
 pdf_editor_clear_erase_regions <- function(editor, page) {
-  invisible(.Call(C_r_editor_clear_erase_regions, editor, as.integer(page)))
+  invisible(.Call(C_r_editor_clear_erase_regions, editor, .page_index(page)))
 }
 
 #' Flatten all forms in the document (bake form values into page content).
@@ -659,7 +777,7 @@ pdf_editor_flatten_forms <- function(editor) {
 #' @param page 0-based page index.
 #' @export
 pdf_editor_flatten_forms_on_page <- function(editor, page) {
-  invisible(.Call(C_r_editor_flatten_forms_on_page, editor, as.integer(page)))
+  invisible(.Call(C_r_editor_flatten_forms_on_page, editor, .page_index(page)))
 }
 
 #' Set a form field value.
@@ -676,7 +794,7 @@ pdf_editor_set_form_field_value <- function(editor, name, value) {
 #' @param page 0-based page index.
 #' @export
 pdf_editor_flatten_annotations <- function(editor, page) {
-  invisible(.Call(C_r_editor_flatten_annotations, editor, as.integer(page)))
+  invisible(.Call(C_r_editor_flatten_annotations, editor, .page_index(page)))
 }
 
 #' Flatten all annotations across the document.
@@ -707,7 +825,7 @@ pdf_editor_flatten_warning <- function(editor, index) {
 #' @return A logical scalar.
 #' @export
 pdf_editor_is_page_marked_for_flatten <- function(editor, page) {
-  .Call(C_r_editor_is_page_marked_for_flatten, editor, as.integer(page))
+  .Call(C_r_editor_is_page_marked_for_flatten, editor, .page_index(page))
 }
 
 #' Remove the flatten mark from a (0-based) page.
@@ -715,7 +833,7 @@ pdf_editor_is_page_marked_for_flatten <- function(editor, page) {
 #' @param page 0-based page index.
 #' @export
 pdf_editor_unmark_page_for_flatten <- function(editor, page) {
-  invisible(.Call(C_r_editor_unmark_page_for_flatten, editor, as.integer(page)))
+  invisible(.Call(C_r_editor_unmark_page_for_flatten, editor, .page_index(page)))
 }
 
 #' Merge pages from another PDF file into this document.
@@ -930,6 +1048,18 @@ pdf_builder_on_open <- function(builder, script) {
 #' @export
 pdf_builder_language <- function(builder, lang) {
   .Call(C_r_builder_language, builder, lang)
+  invisible(builder)
+}
+
+#' Register a named destination: `name` goes to the (0-based) page `page`.
+#' A page's `pdf_page_link_named()` link must name a registered destination,
+#' or `pdf_builder_build()` fails.
+#' @param builder A `pdfoxide_builder`.
+#' @param name Destination name.
+#' @param page 0-based page index.
+#' @export
+pdf_builder_named_destination <- function(builder, name, page) {
+  .Call(C_r_builder_named_destination, builder, name, .page_index(page))
   invisible(builder)
 }
 
@@ -1825,6 +1955,29 @@ pdf_sign_bytes <- function(pdf, cert, reason = NULL, location = NULL) {
   .Call(C_r_sign_bytes, pdf, cert, reason, location)
 }
 
+#' Sign raw PDF bytes into an existing, empty signature field.
+#'
+#' Signs into the document's signature field named `field_name` (its fully
+#' qualified name: its ancestors' names and its own, joined by periods). The
+#' field's seed values (/SV) are checked and its lock (/Lock) recorded. A field
+#' the document does not have, one that is not a signature field or one already
+#' signed raises an error; the signature never goes into a new field instead.
+#' @param pdf A `raw` vector of PDF bytes.
+#' @param cert A `pdfoxide_certificate`.
+#' @param field_name The signature field's fully qualified name.
+#' @param reason Signing reason, or `NULL`.
+#' @param location Location, or `NULL`.
+#' @return A `raw` vector of the signed PDF.
+#' @export
+pdf_sign_bytes_into_field <- function(pdf, cert, field_name, reason = NULL, location = NULL) {
+  if (!inherits(cert, "pdfoxide_certificate"))
+    stop("pdf_sign_bytes_into_field: expected a pdfoxide_certificate")
+  if (!is.character(field_name) || length(field_name) != 1L || is.na(field_name) ||
+      !nzchar(field_name))
+    stop("pdf_sign_bytes_into_field: field_name must be one non-empty string")
+  .Call(C_r_sign_bytes_into_field, pdf, cert, field_name, reason, location)
+}
+
 #' Sign raw PDF bytes at a PAdES baseline level.
 #'
 #' `level`: `0` = B-B, `1` = B-T, `2` = B-LT (`3` = B-LTA is unsupported).
@@ -1884,6 +2037,7 @@ pdf_get_signature <- function(doc, index) {
 
 #' Signature signer name / signing reason / signing location.
 #' @param sig A `pdfoxide_signature`.
+#' @return The value, or `NA` when the signature has none.
 #' @export
 pdf_signature_signer_name <- function(sig) {
   .Call(C_r_signature_get_signer_name, sig)
@@ -1952,14 +2106,17 @@ pdf_signature_add_timestamp <- function(sig, timestamp) {
 
 #' Verify a signature's signer-attributes crypto check.
 #'
-#' Returns `1` valid, `0` invalid, `-1` unknown / unsupported.
+#' Returns `1` valid, `0` invalid. Raises an error when no verdict can be
+#' reached (a CMS blob that does not parse, an algorithm the library cannot
+#' judge, or a build without signatures).
 #' @param sig A `pdfoxide_signature`.
 #' @export
 pdf_signature_verify <- function(sig) .Call(C_r_signature_verify, sig)
 
 #' Verify a signature end-to-end against the full PDF bytes.
 #'
-#' Returns `1` valid, `0` invalid, `-1` unknown / unsupported.
+#' Returns `1` valid, `2` valid for the signed revision but the file was updated
+#' after it, `0` invalid. Raises an error when no verdict can be reached.
 #' @param sig A `pdfoxide_signature`.
 #' @param pdf A `raw` vector of the full PDF.
 #' @export
@@ -2029,9 +2186,12 @@ pdf_timestamp_hash_algorithm <- function(timestamp) {
   .Call(C_r_timestamp_get_hash_algorithm, timestamp)
 }
 
-#' Verify a timestamp token.
+#' Verify a timestamp token: the TSA's signature and the token's messageDigest.
 #' @param timestamp A `pdfoxide_timestamp`.
-#' @return A logical scalar.
+#' @return A logical scalar: `FALSE` when a check fails (a tampered token or the
+#'   wrong key). An error is raised when no verdict can be reached (a bare
+#'   TSTInfo with no CMS wrapper, a token whose signed content is not a TSTInfo,
+#'   or a signer algorithm the library cannot judge).
 #' @export
 pdf_timestamp_verify <- function(timestamp) {
   .Call(C_r_timestamp_verify, timestamp)
@@ -2196,10 +2356,10 @@ pdf_a_results_close <- function(results) {
 
 #' Validate a document against a PDF/UA accessibility level.
 #' @param doc A `pdfoxide_document`.
-#' @param level PDF/UA level.
+#' @param level PDF/UA level: 1 (PDF/UA-1, the default) or 2 (PDF/UA-2).
 #' @return A `pdfoxide_ua_results` handle.
 #' @export
-pdf_validate_pdf_ua <- function(doc, level = 0L) {
+pdf_validate_pdf_ua <- function(doc, level = 1L) {
   structure(.Call(C_r_validate_pdf_ua, doc, as.integer(level)),
             class = "pdfoxide_ua_results")
 }
@@ -2272,6 +2432,28 @@ pdf_x_errors <- function(results) {
   n <- .Call(C_r_pdf_x_error_count, results)
   if (n <= 0) return(character(0))
   vapply(seq_len(n) - 1L, function(i) .Call(C_r_pdf_x_get_error, results, i),
+         character(1))
+}
+
+#' PDF/X validation warnings as a character vector.
+#' @param results A `pdfoxide_pdf_x_results`.
+#' @export
+pdf_x_warnings <- function(results) {
+  n <- .Call(C_r_pdf_x_warning_count, results)
+  if (n <= 0) return(character(0))
+  vapply(seq_len(n) - 1L, function(i) .Call(C_r_pdf_x_get_warning, results, i),
+         character(1))
+}
+
+#' The PDF/X rules the validator did not check, as a character vector: their
+#' absence from [pdf_x_errors()] is no pass.
+#' @param results A `pdfoxide_pdf_x_results`.
+#' @export
+pdf_x_unchecked_rules <- function(results) {
+  n <- .Call(C_r_pdf_x_unchecked_rule_count, results)
+  if (n <= 0) return(character(0))
+  vapply(seq_len(n) - 1L,
+         function(i) .Call(C_r_pdf_x_get_unchecked_rule, results, i),
          character(1))
 }
 
@@ -2364,7 +2546,7 @@ pdf_editor_add_barcode_to_page <- function(editor, page, barcode, x, y, width,
                                            height) {
   if (!inherits(barcode, "pdfoxide_barcode"))
     stop("pdf_editor_add_barcode_to_page: expected a pdfoxide_barcode")
-  invisible(.Call(C_r_editor_add_barcode_to_page, editor, as.integer(page),
+  invisible(.Call(C_r_editor_add_barcode_to_page, editor, .page_index(page),
                   barcode, as.double(x), as.double(y), as.double(width),
                   as.double(height)))
 }
@@ -2397,7 +2579,7 @@ pdf_ocr_engine_close <- function(engine) {
 #' @return A logical scalar.
 #' @export
 pdf_ocr_page_needs_ocr <- function(doc, page) {
-  .Call(C_r_ocr_page_needs_ocr, doc, as.integer(page))
+  .Call(C_r_ocr_page_needs_ocr, doc, .page_index(page))
 }
 
 #' Extract text from a (0-based) page using OCR.
@@ -2408,7 +2590,7 @@ pdf_ocr_page_needs_ocr <- function(doc, page) {
 #' @param engine A `pdfoxide_ocr_engine` or `NULL`.
 #' @export
 pdf_ocr_extract_text <- function(doc, page, engine = NULL) {
-  .Call(C_r_ocr_extract_text, doc, as.integer(page), engine)
+  .Call(C_r_ocr_extract_text, doc, .page_index(page), engine)
 }
 
 # ── PHASE-7: render variants ──────────────────────────────────────────────────
@@ -2433,7 +2615,7 @@ pdf_render_page_with_options <- function(doc, page, dpi = 150L, format = 0L,
                                          transparent_background = FALSE,
                                          render_annotations = TRUE,
                                          jpeg_quality = 85L) {
-  img <- .Call(C_r_render_page_with_options, doc, as.integer(page),
+  img <- .Call(C_r_render_page_with_options, doc, .page_index(page),
                as.integer(dpi), as.integer(format), as.double(bg_r),
                as.double(bg_g), as.double(bg_b), as.double(bg_a),
                as.integer(isTRUE(transparent_background)),
@@ -2456,7 +2638,7 @@ pdf_render_page_with_options_ex <- function(doc, page, dpi = 150L, format = 0L,
                                             jpeg_quality = 85L,
                                             excluded_layers = NULL) {
   layers <- if (is.null(excluded_layers)) NULL else as.character(excluded_layers)
-  img <- .Call(C_r_render_page_with_options_ex, doc, as.integer(page),
+  img <- .Call(C_r_render_page_with_options_ex, doc, .page_index(page),
                as.integer(dpi), as.integer(format), as.double(bg_r),
                as.double(bg_g), as.double(bg_b), as.double(bg_a),
                as.integer(isTRUE(transparent_background)),
@@ -2474,7 +2656,7 @@ pdf_render_page_with_options_ex <- function(doc, page, dpi = 150L, format = 0L,
 #' @export
 pdf_render_page_region <- function(doc, page, crop_x, crop_y, crop_width,
                                    crop_height, format = 0L) {
-  img <- .Call(C_r_render_page_region, doc, as.integer(page), as.double(crop_x),
+  img <- .Call(C_r_render_page_region, doc, .page_index(page), as.double(crop_x),
                as.double(crop_y), as.double(crop_width), as.double(crop_height),
                as.integer(format))
   new_rendered_image(img)
@@ -2488,7 +2670,7 @@ pdf_render_page_region <- function(doc, page, crop_x, crop_y, crop_width,
 #' @return A `pdfoxide_rendered_image`.
 #' @export
 pdf_render_page_fit <- function(doc, page, w, h, format = 0L) {
-  img <- .Call(C_r_render_page_fit, doc, as.integer(page), as.integer(w),
+  img <- .Call(C_r_render_page_fit, doc, .page_index(page), as.integer(w),
                as.integer(h), as.integer(format))
   new_rendered_image(img)
 }
@@ -2500,7 +2682,7 @@ pdf_render_page_fit <- function(doc, page, w, h, format = 0L) {
 #' @return A `pdfoxide_rendered_image` (its `data` is the raw RGBA buffer).
 #' @export
 pdf_render_page_raw <- function(doc, page, dpi = 150L) {
-  img <- .Call(C_r_render_page_raw, doc, as.integer(page), as.integer(dpi))
+  img <- .Call(C_r_render_page_raw, doc, .page_index(page), as.integer(dpi))
   new_rendered_image(img)
 }
 
@@ -2536,7 +2718,7 @@ pdf_renderer_close <- function(renderer) {
 #' @param page 0-based page index.
 #' @export
 pdf_estimate_render_time <- function(doc, page) {
-  .Call(C_r_estimate_render_time, doc, as.integer(page))
+  .Call(C_r_estimate_render_time, doc, .page_index(page))
 }
 
 # ── PHASE-7: redaction (methods on pdfoxide_editor) ───────────────────────────
@@ -2548,7 +2730,7 @@ pdf_estimate_render_time <- function(doc, page) {
 #' @param r,g,b Overlay fill colour (0-1).
 #' @export
 pdf_redaction_add <- function(editor, page, x1, y1, x2, y2, r = 0, g = 0, b = 0) {
-  invisible(.Call(C_r_redaction_add, editor, as.integer(page), as.double(x1),
+  invisible(.Call(C_r_redaction_add, editor, .page_index(page), as.double(x1),
                   as.double(y1), as.double(x2), as.double(y2), as.double(r),
                   as.double(g), as.double(b)))
 }
@@ -2558,7 +2740,7 @@ pdf_redaction_add <- function(editor, page, x1, y1, x2, y2, r = 0, g = 0, b = 0)
 #' @param page 0-based page index.
 #' @export
 pdf_redaction_count <- function(editor, page) {
-  .Call(C_r_redaction_count, editor, as.integer(page))
+  .Call(C_r_redaction_count, editor, .page_index(page))
 }
 
 #' Destructively apply all queued redactions; returns glyphs removed.
@@ -2639,7 +2821,7 @@ pdf_merge <- function(paths) {
 #' @param page 0-based page index.
 #' @export
 pdf_page_get_width <- function(doc, page) {
-  .Call(C_r_page_get_width, doc, as.integer(page))
+  .Call(C_r_page_get_width, doc, .page_index(page))
 }
 
 #' Page height in user-space points for a (0-based) page.
@@ -2647,7 +2829,7 @@ pdf_page_get_width <- function(doc, page) {
 #' @param page 0-based page index.
 #' @export
 pdf_page_get_height <- function(doc, page) {
-  .Call(C_r_page_get_height, doc, as.integer(page))
+  .Call(C_r_page_get_height, doc, .page_index(page))
 }
 
 #' Page rotation in degrees for a (0-based) page.
@@ -2655,7 +2837,42 @@ pdf_page_get_height <- function(doc, page) {
 #' @param page 0-based page index.
 #' @export
 pdf_page_get_rotation <- function(doc, page) {
-  .Call(C_r_page_get_rotation, doc, as.integer(page))
+  .Call(C_r_page_get_rotation, doc, .page_index(page))
+}
+
+#' A page boundary box (ISO 32000-1 §14.11.2) for a (0-based) page.
+#'
+#' Each box is clipped to the media box: `pdf_page_get_media_box()` reads the
+#' `/MediaBox`, `pdf_page_get_crop_box()` the `/CropBox` (default: the media
+#' box), and `pdf_page_get_art_box()`, `pdf_page_get_bleed_box()` and
+#' `pdf_page_get_trim_box()` the `/ArtBox`, `/BleedBox` and `/TrimBox`
+#' (default: the crop box).
+#' @param doc A `pdfoxide_document`.
+#' @param page 0-based page index.
+#' @return `list(x=, y=, width=, height=)` in user-space points.
+#' @export
+pdf_page_get_media_box <- function(doc, page) {
+  .Call(C_r_page_get_media_box, doc, .page_index(page))
+}
+#' @rdname pdf_page_get_media_box
+#' @export
+pdf_page_get_crop_box <- function(doc, page) {
+  .Call(C_r_page_get_crop_box, doc, .page_index(page))
+}
+#' @rdname pdf_page_get_media_box
+#' @export
+pdf_page_get_art_box <- function(doc, page) {
+  .Call(C_r_page_get_art_box, doc, .page_index(page))
+}
+#' @rdname pdf_page_get_media_box
+#' @export
+pdf_page_get_bleed_box <- function(doc, page) {
+  .Call(C_r_page_get_bleed_box, doc, .page_index(page))
+}
+#' @rdname pdf_page_get_media_box
+#' @export
+pdf_page_get_trim_box <- function(doc, page) {
+  .Call(C_r_page_get_trim_box, doc, .page_index(page))
 }
 
 #' Extract layout elements for a (0-based) page.
@@ -2663,12 +2880,16 @@ pdf_page_get_rotation <- function(doc, page) {
 #' @param doc A `pdfoxide_document`.
 #' @param page 0-based page index.
 #' @return A list of `Element` records, each `list(type=, text=, rect=,
-#'   page_rect=)` where `rect` is `list(x=, y=, width=, height=)`. `page_rect`
-#'   is the same rect with any text-matrix rotation resolved into an
+#'   page_rect=, provenance=)` where `rect` is `list(x=, y=, width=, height=)`.
+#'   `page_rect` is the same rect with any text-matrix rotation resolved into an
 #'   axis-aligned page-space hull; identical to `rect` for upright runs.
+#'   `provenance` says how the text was mapped to Unicode (ISO 32000-1
+#'   §9.10.2): `"to_unicode"`, `"encoding"`, `"predefined_cmap"`,
+#'   `"embedded_cmap"`, `"actual_text"` or `"fallback"` (a glyph-index echo, not
+#'   read from the file); `NA` when the span's font could not be resolved.
 #' @export
 pdf_page_get_elements <- function(doc, page) {
-  .Call(C_r_page_get_elements, doc, as.integer(page))
+  .Call(C_r_page_get_elements, doc, .page_index(page))
 }
 
 # ── PHASE-7: timestamp ────────────────────────────────────────────────────────
@@ -2728,7 +2949,7 @@ pdf_to_xlsx <- function(doc) .Call(C_r_doc_to_xlsx, doc)
 #' @param x,y,width,height The rectangle in user-space points.
 #' @export
 pdf_extract_text_in_rect <- function(doc, page, x, y, width, height) {
-  .Call(C_r_doc_extract_text_in_rect, doc, as.integer(page),
+  .Call(C_r_doc_extract_text_in_rect, doc, .page_index(page),
         as.double(x), as.double(y), as.double(width), as.double(height))
 }
 #' Extract words within a rectangle on a (0-based) page.
@@ -2739,7 +2960,7 @@ pdf_extract_text_in_rect <- function(doc, page, x, y, width, height) {
 #'   `rotation_degrees` is the quadrant-snapped glyph-run rotation in degrees).
 #' @export
 pdf_extract_words_in_rect <- function(doc, page, x, y, width, height) {
-  .Call(C_r_doc_extract_words_in_rect, doc, as.integer(page),
+  .Call(C_r_doc_extract_words_in_rect, doc, .page_index(page),
         as.double(x), as.double(y), as.double(width), as.double(height))
 }
 #' Extract text lines within a rectangle on a (0-based) page.
@@ -2747,7 +2968,7 @@ pdf_extract_words_in_rect <- function(doc, page, x, y, width, height) {
 #' @return A list of `TextLine` records.
 #' @export
 pdf_extract_lines_in_rect <- function(doc, page, x, y, width, height) {
-  .Call(C_r_doc_extract_lines_in_rect, doc, as.integer(page),
+  .Call(C_r_doc_extract_lines_in_rect, doc, .page_index(page),
         as.double(x), as.double(y), as.double(width), as.double(height))
 }
 #' Extract tables within a rectangle on a (0-based) page.
@@ -2755,7 +2976,7 @@ pdf_extract_lines_in_rect <- function(doc, page, x, y, width, height) {
 #' @return A list of `Table` records.
 #' @export
 pdf_extract_tables_in_rect <- function(doc, page, x, y, width, height) {
-  .Call(C_r_doc_extract_tables_in_rect, doc, as.integer(page),
+  .Call(C_r_doc_extract_tables_in_rect, doc, .page_index(page),
         as.double(x), as.double(y), as.double(width), as.double(height))
 }
 #' Extract images within a rectangle on a (0-based) page.
@@ -2763,7 +2984,7 @@ pdf_extract_tables_in_rect <- function(doc, page, x, y, width, height) {
 #' @return A list of `Image` records.
 #' @export
 pdf_extract_images_in_rect <- function(doc, page, x, y, width, height) {
-  .Call(C_r_doc_extract_images_in_rect, doc, as.integer(page),
+  .Call(C_r_doc_extract_images_in_rect, doc, .page_index(page),
         as.double(x), as.double(y), as.double(width), as.double(height))
 }
 
@@ -2779,7 +3000,7 @@ pdf_extract_all_text <- function(doc) .Call(C_r_doc_extract_all_text, doc)
 #' @param page 0-based page index.
 #' @export
 pdf_extract_text_auto <- function(doc, page) {
-  .Call(C_r_doc_extract_text_auto, doc, as.integer(page))
+  .Call(C_r_doc_extract_text_auto, doc, .page_index(page))
 }
 
 #' Rich per-page auto extraction (JSON `PageExtraction`).
@@ -2788,7 +3009,7 @@ pdf_extract_text_auto <- function(doc, page) {
 #' @param options_json `{}`-tolerant `AutoExtractOptions` JSON, or `NULL`.
 #' @export
 pdf_extract_page_auto <- function(doc, page, options_json = NULL) {
-  .Call(C_r_doc_extract_page_auto, doc, as.integer(page), options_json)
+  .Call(C_r_doc_extract_page_auto, doc, .page_index(page), options_json)
 }
 
 #' Cheap per-page text-vs-OCR classification (JSON `PageClassification`).
@@ -2796,7 +3017,7 @@ pdf_extract_page_auto <- function(doc, page, options_json = NULL) {
 #' @param page 0-based page index.
 #' @export
 pdf_classify_page <- function(doc, page) {
-  .Call(C_r_doc_classify_page, doc, as.integer(page))
+  .Call(C_r_doc_classify_page, doc, .page_index(page))
 }
 
 #' Cheap whole-document classification (JSON `DocumentClassification`).
@@ -2805,16 +3026,114 @@ pdf_classify_page <- function(doc, page) {
 pdf_classify_document <- function(doc) .Call(C_r_doc_classify_document, doc)
 
 #' The document's structured diagnostics as a raw JSON array string (`"[]"`
-#' when there are none). Non-destructive. Each entry's `category` is an
-#' open-ended snake_case token -- tolerate tokens you do not know.
+#' when there are none). Prefer `pdf_structured_warnings()`, which returns a
+#' data frame; this is for callers forwarding the wire format verbatim.
 #' @param doc A `pdfoxide_document`.
 #' @export
-pdf_structured_warnings <- function(doc) .Call(C_r_doc_structured_warnings, doc)
+pdf_structured_warnings_json <- function(doc) .Call(C_r_doc_structured_warnings, doc)
+
+#' As `pdf_structured_warnings_json()`, but drains: the returned entries are
+#' removed.
+#' @param doc A `pdfoxide_document`.
+#' @export
+pdf_take_structured_warnings_json <- function(doc) {
+  .Call(C_r_doc_take_structured_warnings, doc)
+}
+
+#' The category tokens known when this binding was generated.
+#'
+#' The set is **open**: `WarningCategory` is `#[non_exhaustive]` on the Rust
+#' side and gains variants in minor releases. Use these for comparison and
+#' autocompletion; never treat an unlisted token as invalid, and never build a
+#' `factor` with these as the only levels -- an unseen token would become `NA`
+#' and the warning would be silently lost.
+#' @return A character vector of snake_case tokens.
+#' @export
+pdf_warning_categories <- function() {
+  c(
+    "spec_violation",
+    "to_unicode_missing",
+    "xref_recovery",
+    "operator_cap_exceeded",
+    "type3_font",
+    "eof_premature",
+    "encryption",
+    "font"
+  )
+}
+
+#' Parse the C ABI's JSON warning array into a data frame.
+#'
+#' JSON is the right *wire* format across the ABI -- it is the frozen contract,
+#' and fields can be added without touching a C signature -- but it is the wrong
+#' API format, so the parse happens here rather than in every script.
+#'
+#' `category` stays `character`, never a `factor`: a factor's levels are a
+#' closed set, and a token added in a minor release would arrive as `NA`.
+#'
+#' Every "nothing to report" payload yields a zero-row data frame with the same
+#' columns, so `nrow()`, `$category` and `rbind()` behave identically whether or
+#' not the document raised anything.
+#'
+#' @param raw A JSON array string.
+#' @return A data frame with columns `category` (character), `page` (integer,
+#'   `NA` for a document-scoped warning), `message` (character) and
+#'   `spec_section` (character, `NA` when absent).
+#' @noRd
+pdfoxide_parse_warnings <- function(raw) {
+  empty <- data.frame(
+    category = character(0),
+    page = integer(0),
+    message = character(0),
+    spec_section = character(0),
+    stringsAsFactors = FALSE
+  )
+  if (is.null(raw) || length(raw) == 0L || !nzchar(raw) ||
+        identical(raw, "[]") || identical(raw, "null")) {
+    return(empty)
+  }
+  parsed <- jsonlite::fromJSON(raw, simplifyDataFrame = FALSE)
+  if (!is.list(parsed) || !is.null(names(parsed))) {
+    stop("structured warnings: expected a JSON array", call. = FALSE)
+  }
+  if (length(parsed) == 0L) {
+    return(empty)
+  }
+  pick <- function(e, key, mode) {
+    v <- e[[key]]
+    if (is.null(v)) {
+      return(if (mode == "integer") NA_integer_ else NA_character_)
+    }
+    if (mode == "integer") as.integer(v) else as.character(v)
+  }
+  data.frame(
+    category = vapply(parsed, pick, character(1), "category", "character"),
+    page = vapply(parsed, pick, integer(1), "page", "integer"),
+    message = vapply(parsed, pick, character(1), "message", "character"),
+    spec_section = vapply(parsed, pick, character(1), "spec_section", "character"),
+    stringsAsFactors = FALSE
+  )
+}
+
+#' The document's structured diagnostics as a data frame.
+#'
+#' Non-destructive: a later call returns the same entries plus any raised since.
+#' `page` is `NA` for a document-scoped warning (xref recovery, trailer parse) --
+#' `NA` and `0` are different answers.
+#' @param doc A `pdfoxide_document`.
+#' @return A data frame; see [pdfoxide_parse_warnings].
+#' @export
+pdf_structured_warnings <- function(doc) {
+  pdfoxide_parse_warnings(pdf_structured_warnings_json(doc))
+}
 
 #' As `pdf_structured_warnings()`, but drains: the returned entries are removed.
 #' @param doc A `pdfoxide_document`.
+#' @return A data frame.
 #' @export
-pdf_take_structured_warnings <- function(doc) .Call(C_r_doc_take_structured_warnings, doc)
+pdf_take_structured_warnings <- function(doc) {
+  pdfoxide_parse_warnings(pdf_take_structured_warnings_json(doc))
+}
 
 # ── Header / footer / artifact removal ────────────────────────────────────────
 
@@ -2842,17 +3161,17 @@ pdf_remove_artifacts <- function(doc, threshold = 0.5) {
 #' @param page 0-based page index.
 #' @export
 pdf_erase_header <- function(doc, page) {
-  .Call(C_r_doc_erase_header, doc, as.integer(page))
+  .Call(C_r_doc_erase_header, doc, .page_index(page))
 }
 #' @rdname pdf_erase_header
 #' @export
 pdf_erase_footer <- function(doc, page) {
-  .Call(C_r_doc_erase_footer, doc, as.integer(page))
+  .Call(C_r_doc_erase_footer, doc, .page_index(page))
 }
 #' @rdname pdf_erase_header
 #' @export
 pdf_erase_artifacts <- function(doc, page) {
-  .Call(C_r_doc_erase_artifacts, doc, as.integer(page))
+  .Call(C_r_doc_erase_artifacts, doc, .page_index(page))
 }
 
 # ── Forms ─────────────────────────────────────────────────────────────────────
@@ -2871,21 +3190,6 @@ pdf_get_form_fields <- function(doc) .Call(C_r_doc_get_form_fields, doc)
 #' @export
 pdf_export_form_data_to_bytes <- function(doc, format_type = 0L) {
   .Call(C_r_doc_export_form_data_to_bytes, doc, as.integer(format_type))
-}
-#' Import form data from a file path into the document.
-#' @param doc A `pdfoxide_document`.
-#' @param data_path Path to FDF/XFDF data.
-#' @export
-pdf_import_form_data <- function(doc, data_path) {
-  invisible(.Call(C_r_doc_import_form_data, doc, data_path))
-}
-#' Import form fields from a file into the document.
-#' @param doc A `pdfoxide_document`.
-#' @param filename Path to the form file.
-#' @return `TRUE` on success.
-#' @export
-pdf_form_import_from_file <- function(doc, filename) {
-  .Call(C_r_form_import_from_file, doc, filename)
 }
 #' Import FDF / XFDF bytes into an editor's form.
 #' @param editor A `pdfoxide_editor`.
@@ -2914,6 +3218,43 @@ pdf_get_page_labels <- function(doc) .Call(C_r_doc_get_page_labels, doc)
 #' @param doc A `pdfoxide_document`.
 #' @export
 pdf_get_xmp_metadata <- function(doc) .Call(C_r_doc_get_xmp_metadata, doc)
+#' Document information dictionary (/Info).
+#' @param doc A `pdfoxide_document`.
+#' @return A named list with the elements `title`, `author`, `subject`,
+#'   `keywords`, `creator`, `producer`, `creation_date` and
+#'   `modification_date`. Every element is present; it is `NULL` when the
+#'   document does not carry that entry. Dates are raw PDF date strings
+#'   (e.g. `"D:20090401163925-07'00'"`).
+#' @export
+pdf_get_document_info <- function(doc) {
+  raw <- jsonlite::fromJSON(.Call(C_r_doc_get_info_json, doc), simplifyVector = FALSE)
+  keys <- c(title = "title", author = "author", subject = "subject",
+            keywords = "keywords", creator = "creator", producer = "producer",
+            creation_date = "creation_date", modification_date = "mod_date")
+  lapply(keys, function(k) raw[[k]])
+}
+#' Catalog viewer settings (page mode and layout, viewer preferences).
+#' @param doc A `pdfoxide_document`.
+#' @return A named list in the C ABI's JSON shape: `page_mode`,
+#'   `page_layout`, `preferences` (`hide_toolbar`, `fit_window`,
+#'   `right_to_left`, ...), `uri_base`, `needs_rendering`, `requirements`,
+#'   `permissions`, `legal` and `collection`. An entry the document leaves
+#'   out reads as its default.
+#' @export
+pdf_get_viewer_settings <- function(doc) {
+  jsonlite::fromJSON(.Call(C_r_doc_get_viewer_settings, doc), simplifyVector = FALSE)
+}
+#' What the document does when opened (the catalog's /OpenAction).
+#' @param doc A `pdfoxide_document`.
+#' @return `NULL` when the document has none, else a named list: `kind` is
+#'   `"destination"` (with a `destination` whose `type` is `"explicit"`, with
+#'   a 0-based `page`, `fit` and `params`, or `"named"`, with a `name`) or
+#'   `"action"` (with an `action` whose `type` is the PDF action name, e.g.
+#'   `"URI"`).
+#' @export
+pdf_get_open_action <- function(doc) {
+  jsonlite::fromJSON(.Call(C_r_doc_get_open_action, doc), simplifyVector = FALSE)
+}
 #' Current source bytes of the document (after any in-place conversion).
 #' @param doc A `pdfoxide_document`.
 #' @return A `raw` vector.
@@ -2947,7 +3288,9 @@ pdf_sign <- function(doc, certificate, reason = NULL, location = NULL) {
 }
 #' Verify all signatures in the document.
 #' @param doc A `pdfoxide_document`.
-#' @return An integer status (1 valid / 0 invalid / -1 unknown).
+#' @return An integer status: 1 all valid, 2 all valid but the file was updated
+#'   after the latest signature, 0 invalid, -1 no signature to verify. Raises an
+#'   error when no verdict can be reached.
 #' @export
 pdf_verify_all_signatures <- function(doc) {
   .Call(C_r_doc_verify_all_signatures, doc)
@@ -2965,68 +3308,70 @@ pdf_has_timestamp <- function(doc) .Call(C_r_doc_has_timestamp, doc)
 #' @param index 0-based annotation index.
 #' @export
 pdf_annotation_get_color <- function(doc, page, index) {
-  .Call(C_r_annotation_get_color, doc, as.integer(page), as.integer(index))
+  .Call(C_r_annotation_get_color, doc, .page_index(page), as.integer(index))
 }
 #' Annotation creation date (epoch seconds).
 #' @inheritParams pdf_annotation_get_color
 #' @export
 pdf_annotation_get_creation_date <- function(doc, page, index) {
-  .Call(C_r_annotation_get_creation_date, doc, as.integer(page), as.integer(index))
+  .Call(C_r_annotation_get_creation_date, doc, .page_index(page), as.integer(index))
 }
 #' Annotation modification date (epoch seconds).
 #' @inheritParams pdf_annotation_get_color
 #' @export
 pdf_annotation_get_modification_date <- function(doc, page, index) {
-  .Call(C_r_annotation_get_modification_date, doc, as.integer(page), as.integer(index))
+  .Call(C_r_annotation_get_modification_date, doc, .page_index(page), as.integer(index))
 }
 #' Whether the annotation is hidden.
 #' @inheritParams pdf_annotation_get_color
 #' @export
 pdf_annotation_is_hidden <- function(doc, page, index) {
-  .Call(C_r_annotation_is_hidden, doc, as.integer(page), as.integer(index))
+  .Call(C_r_annotation_is_hidden, doc, .page_index(page), as.integer(index))
 }
 #' Whether the annotation is marked deleted.
 #' @inheritParams pdf_annotation_get_color
 #' @export
 pdf_annotation_is_marked_deleted <- function(doc, page, index) {
-  .Call(C_r_annotation_is_marked_deleted, doc, as.integer(page), as.integer(index))
+  .Call(C_r_annotation_is_marked_deleted, doc, .page_index(page), as.integer(index))
 }
 #' Whether the annotation is printable.
 #' @inheritParams pdf_annotation_get_color
 #' @export
 pdf_annotation_is_printable <- function(doc, page, index) {
-  .Call(C_r_annotation_is_printable, doc, as.integer(page), as.integer(index))
+  .Call(C_r_annotation_is_printable, doc, .page_index(page), as.integer(index))
 }
 #' Whether the annotation is read-only.
 #' @inheritParams pdf_annotation_get_color
 #' @export
 pdf_annotation_is_read_only <- function(doc, page, index) {
-  .Call(C_r_annotation_is_read_only, doc, as.integer(page), as.integer(index))
+  .Call(C_r_annotation_is_read_only, doc, .page_index(page), as.integer(index))
 }
 #' URI of a link annotation.
 #' @inheritParams pdf_annotation_get_color
+#' @return The URI, or `NA` when the annotation has none.
 #' @export
 pdf_link_annotation_get_uri <- function(doc, page, index) {
-  .Call(C_r_link_annotation_get_uri, doc, as.integer(page), as.integer(index))
+  .Call(C_r_link_annotation_get_uri, doc, .page_index(page), as.integer(index))
 }
 #' Icon name of a text annotation.
 #' @inheritParams pdf_annotation_get_color
+#' @return The icon name, or `NA` when the annotation has none.
 #' @export
 pdf_text_annotation_get_icon_name <- function(doc, page, index) {
-  .Call(C_r_text_annotation_get_icon_name, doc, as.integer(page), as.integer(index))
+  .Call(C_r_text_annotation_get_icon_name, doc, .page_index(page), as.integer(index))
 }
 #' Number of quad points of a highlight annotation.
 #' @inheritParams pdf_annotation_get_color
 #' @export
 pdf_highlight_annotation_quad_points_count <- function(doc, page, index) {
-  .Call(C_r_highlight_annotation_quad_points_count, doc, as.integer(page), as.integer(index))
+  .Call(C_r_highlight_annotation_quad_points_count, doc, .page_index(page), as.integer(index))
 }
 #' The `quad_index`-th quad point (8 numbers: x1,y1..x4,y4) of a highlight.
 #' @inheritParams pdf_annotation_get_color
 #' @param quad_index 0-based quad index.
 #' @export
 pdf_highlight_annotation_quad_point <- function(doc, page, index, quad_index) {
-  .Call(C_r_highlight_annotation_quad_point, doc, as.integer(page),
+  .Call(C_r_highlight_annotation_quad_point, doc, .page_index(page),
         as.integer(index), as.integer(quad_index))
 }
 #' All annotations on a page serialized to JSON.
@@ -3034,7 +3379,7 @@ pdf_highlight_annotation_quad_point <- function(doc, page, index, quad_index) {
 #' @param page 0-based page index.
 #' @export
 pdf_annotations_to_json <- function(doc, page) {
-  .Call(C_r_annotations_to_json, doc, as.integer(page))
+  .Call(C_r_annotations_to_json, doc, .page_index(page))
 }
 
 # ── Element / font / search JSON accessors ────────────────────────────────────
@@ -3045,21 +3390,21 @@ pdf_annotations_to_json <- function(doc, page) {
 #' @param index 0-based font index.
 #' @export
 pdf_font_get_size <- function(doc, page, index) {
-  .Call(C_r_font_get_size, doc, as.integer(page), as.integer(index))
+  .Call(C_r_font_get_size, doc, .page_index(page), as.integer(index))
 }
 #' Embedded fonts of a page serialized to JSON.
 #' @param doc A `pdfoxide_document`.
 #' @param page 0-based page index.
 #' @export
 pdf_fonts_to_json <- function(doc, page) {
-  .Call(C_r_fonts_to_json, doc, as.integer(page))
+  .Call(C_r_fonts_to_json, doc, .page_index(page))
 }
 #' Layout elements of a page serialized to JSON.
 #' @param doc A `pdfoxide_document`.
 #' @param page 0-based page index.
 #' @export
 pdf_elements_to_json <- function(doc, page) {
-  .Call(C_r_elements_to_json, doc, as.integer(page))
+  .Call(C_r_elements_to_json, doc, .page_index(page))
 }
 #' Search results for a term on a page serialized to JSON.
 #' @param doc A `pdfoxide_document`.
@@ -3068,7 +3413,7 @@ pdf_elements_to_json <- function(doc, page) {
 #' @param case_sensitive Logical.
 #' @export
 pdf_search_results_to_json <- function(doc, page, term, case_sensitive = FALSE) {
-  .Call(C_r_search_results_to_json, doc, as.integer(page), term,
+  .Call(C_r_search_results_to_json, doc, .page_index(page), term,
         as.logical(case_sensitive))
 }
 
@@ -3133,3 +3478,154 @@ pdf_set_preserve_unmapped_glyphs <- function(preserve) {
 pdf_convert_to_pdf_a <- function(doc, level = 2L) {
   .Call(C_r_doc_convert_to_pdf_a, doc, as.integer(level))
 }
+
+# ── Document and page reads ────────────────────────────────────────────────────
+
+#' The document and page reads (ISO 32000-1 entries the library parses).
+#'
+#' Each answers in the C ABI's JSON shape (byte strings as base64 text):
+#' a named list, a list, a number, a string or `NULL`.
+#' @param doc A `pdfoxide_document`.
+#' @param page 0-based page index (required for a page read; `NULL` for the
+#'   document's own associated files or piece info).
+#' @param tree A name-tree key (`Dests`, `AP`, `JavaScript`, `Pages`,
+#'   `Templates`, `IDS`, `URLS`, `EmbeddedFiles`, `AlternatePresentations`,
+#'   `Renditions`).
+#' @param id A structure element's `/ID`.
+#' @return The read's answer.
+#' @name pdf_document_reads
+NULL
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_effective_metadata <- function(doc) .read_json(doc, "effective_metadata", -1L)
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_file_identifier <- function(doc) .read_json(doc, "file_identifier", -1L)
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_optional_content <- function(doc) .read_json(doc, "optional_content", -1L)
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_document_additional_actions <- function(doc) .read_json(doc, "document_actions", -1L)
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_signature_field_constraints <- function(doc) {
+  .read_json(doc, "signature_field_constraints", -1L)
+}
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_pdf_extensions <- function(doc) .read_json(doc, "extensions", -1L)
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_collection_items <- function(doc) .read_json(doc, "collection_items", -1L)
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_alternate_presentations <- function(doc) .read_json(doc, "alternate_presentations", -1L)
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_related_files <- function(doc) .read_json(doc, "related_files", -1L)
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_document_javascript <- function(doc) .read_json(doc, "document_javascript", -1L)
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_web_capture <- function(doc) .read_json(doc, "web_capture", -1L)
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_name_tree <- function(doc, tree) .read_json(doc, "name_tree", -1L, as.character(tree))
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_structure_element_by_id <- function(doc, id) {
+  .read_json(doc, "structure_element", -1L, as.character(id))
+}
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_associated_files <- function(doc, page = NULL) {
+  .read_json(doc, "associated_files", if (is.null(page)) -1L else .page_index(page))
+}
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_piece_info <- function(doc, page = NULL) {
+  .read_json(doc, "piece_info", if (is.null(page)) -1L else .page_index(page))
+}
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_page_xmp_metadata <- function(doc, page) .read_json(doc, "xmp_metadata", .page_index(page))
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_page_thumbnail <- function(doc, page) .read_json(doc, "thumbnail", .page_index(page))
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_page_transition <- function(doc, page) .read_json(doc, "transition", .page_index(page))
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_page_user_unit <- function(doc, page) .read_json(doc, "user_unit", .page_index(page))
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_page_tab_order <- function(doc, page) .read_json(doc, "tab_order", .page_index(page))
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_page_display_duration <- function(doc, page) {
+  .read_json(doc, "display_duration", .page_index(page))
+}
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_page_last_modified <- function(doc, page) {
+  .read_json(doc, "last_modified", .page_index(page))
+}
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_page_font_descriptors <- function(doc, page) {
+  .read_json(doc, "font_descriptors", .page_index(page))
+}
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_page_viewports <- function(doc, page) .read_json(doc, "viewports", .page_index(page))
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_separation_info <- function(doc, page) .read_json(doc, "separation_info", .page_index(page))
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_page_box_color_info <- function(doc, page) {
+  .read_json(doc, "box_color_info", .page_index(page))
+}
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_page_additional_actions <- function(doc, page) {
+  .read_json(doc, "page_actions", .page_index(page))
+}
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_three_d <- function(doc, page) .read_json(doc, "three_d", .page_index(page))
+
+#' @rdname pdf_document_reads
+#' @export
+pdf_get_rich_media <- function(doc, page) .read_json(doc, "rich_media", .page_index(page))

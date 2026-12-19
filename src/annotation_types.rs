@@ -162,6 +162,53 @@ impl AnnotationSubtype {
     }
 }
 
+/// Where an annotation is being presented (Table 165): its flags differ
+/// for the screen and for print.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presentation {
+    /// On screen: Hidden and NoView hide it.
+    Display,
+    /// In print: Hidden hides it, and only the Print flag prints it.
+    Print,
+}
+
+/// ISO 32000-1:2008 Table 169: the annotation subtypes a conforming reader
+/// recognises (with the ISO 32000-2 additions). Table 165's Invisible flag
+/// hides an annotation of any other subtype.
+pub fn is_standard_annotation_subtype(subtype: &str) -> bool {
+    matches!(
+        subtype,
+        "Text"
+            | "Link"
+            | "FreeText"
+            | "Line"
+            | "Square"
+            | "Circle"
+            | "Polygon"
+            | "PolyLine"
+            | "Highlight"
+            | "Underline"
+            | "Squiggly"
+            | "StrikeOut"
+            | "Stamp"
+            | "Caret"
+            | "Ink"
+            | "Popup"
+            | "FileAttachment"
+            | "Sound"
+            | "Movie"
+            | "Widget"
+            | "Screen"
+            | "PrinterMark"
+            | "TrapNet"
+            | "Watermark"
+            | "3D"
+            | "Redact"
+            | "Projection"
+            | "RichMedia"
+    )
+}
+
 /// Annotation flags per PDF spec Table 165.
 ///
 /// These flags control how the annotation behaves when displayed or printed.
@@ -223,6 +270,29 @@ impl AnnotationFlags {
     /// Clear a flag.
     pub fn clear(&mut self, flag: u32) {
         self.0 &= !flag;
+    }
+
+    /// Whether an annotation of `subtype` with these flags is shown in
+    /// `presentation` (Table 165). Hidden always hides it; on screen NoView
+    /// hides it, and in print only the Print flag prints it, "regardless of
+    /// whether it is displayed on the screen"; Invisible hides only an
+    /// annotation of a subtype that is not standard (Table 169).
+    pub fn shows(&self, subtype: Option<&str>, presentation: Presentation) -> bool {
+        let presented = match presentation {
+            Presentation::Display => !self.contains(Self::NO_VIEW),
+            Presentation::Print => self.contains(Self::PRINT),
+        };
+        presented && !self.suppresses(subtype)
+    }
+
+    /// Whether these flags hide an annotation of `subtype` wherever it is
+    /// presented (Table 165): Hidden, or Invisible on a subtype that is not
+    /// standard. Flattening, which makes the appearance page content both
+    /// shown and printed, leaves such an annotation out, as qpdf does.
+    pub fn suppresses(&self, subtype: Option<&str>) -> bool {
+        self.contains(Self::HIDDEN)
+            || (self.contains(Self::INVISIBLE)
+                && !subtype.is_some_and(is_standard_annotation_subtype))
     }
 
     /// Check if invisible.
@@ -949,6 +1019,31 @@ pub mod quad_points {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_flags_decide_where_an_annotation_shows() {
+        use Presentation::{Display, Print};
+        let f = |bits| AnnotationFlags::new(bits);
+        // Invisible hides only a subtype that is not standard.
+        assert!(f(AnnotationFlags::INVISIBLE).shows(Some("Widget"), Display));
+        assert!(!f(AnnotationFlags::INVISIBLE).shows(Some("Custom"), Display));
+        assert!(!f(AnnotationFlags::INVISIBLE).shows(None, Display));
+        // Hidden hides everywhere.
+        let hidden_print = AnnotationFlags::HIDDEN | AnnotationFlags::PRINT;
+        assert!(!f(hidden_print).shows(Some("Text"), Display));
+        assert!(!f(hidden_print).shows(Some("Text"), Print));
+        // NoView is screen-only; print needs the Print flag.
+        let no_view_print = AnnotationFlags::NO_VIEW | AnnotationFlags::PRINT;
+        assert!(!f(no_view_print).shows(Some("Text"), Display));
+        assert!(f(no_view_print).shows(Some("Text"), Print));
+        assert!(f(0).shows(Some("Text"), Display));
+        assert!(!f(0).shows(Some("Text"), Print));
+        // Suppressed everywhere: Hidden, or Invisible on an unknown subtype.
+        assert!(f(AnnotationFlags::HIDDEN).suppresses(Some("Square")));
+        assert!(f(AnnotationFlags::INVISIBLE).suppresses(Some("Custom")));
+        assert!(!f(AnnotationFlags::INVISIBLE).suppresses(Some("Square")));
+        assert!(!f(AnnotationFlags::NO_VIEW).suppresses(Some("Square")));
+    }
     use crate::geometry::Rect;
 
     #[test]

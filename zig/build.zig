@@ -1,7 +1,7 @@
 // pdf_oxide — Zig bindings build.
 //
-// First-class C interop: the module @cImports include/pdf_oxide_c/pdf_oxide.h
-// and links the default-feature cdylib (libpdf_oxide). Paths are taken from
+// First-class C interop: the build translates include/pdf_oxide_c/pdf_oxide.h
+// into the module the bindings import as "c", and links the default-feature cdylib (libpdf_oxide). Paths are taken from
 // -DPDF_OXIDE_INCLUDE_DIR / -DPDF_OXIDE_LIB_DIR (defaults: ../include,
 // ../target/release).
 //
@@ -14,6 +14,16 @@ pub fn build(b: *std.Build) void {
 
     const include_dir = b.option([]const u8, "PDF_OXIDE_INCLUDE_DIR", "C header dir") orelse "../include";
     const lib_dir = b.option([]const u8, "PDF_OXIDE_LIB_DIR", "cdylib dir") orelse "../target/release";
+
+    // The C header, translated once by the build (Zig 0.16 moved C imports
+    // from @cImport into the build system's translate-c).
+    const c_header = b.addTranslateC(.{
+        .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ include_dir, "pdf_oxide_c", "pdf_oxide.h" }) },
+        .target = target,
+        .optimize = optimize,
+    });
+    c_header.addIncludePath(.{ .cwd_relative = include_dir });
+    const c_mod = c_header.createModule();
 
     // Apply the C header + cdylib link settings to a module (Zig 0.15 moved
     // these from the Compile step onto Module).
@@ -32,7 +42,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    mod.addIncludePath(.{ .cwd_relative = include_dir });
+    mod.addImport("c", c_mod);
 
     // ── tests (api-coverage) — root module is the lib itself ──────────────
     const test_mod = b.createModule(.{
@@ -40,6 +50,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    test_mod.addImport("c", c_mod);
     wire(test_mod, include_dir, lib_dir);
     const tests = b.addTest(.{ .root_module = test_mod });
     const run_tests = b.addRunArtifact(tests);

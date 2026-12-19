@@ -1,4 +1,4 @@
-//! Text-run pruning for destructive redaction (#231, T5 — guarantees
+//! Text-run pruning for destructive redaction (T5 — guarantees
 //! G1 "no recoverable text" and G2 "no width/shift side channel").
 //!
 //! A `Tj`/`TJ`/`'`/`"` show is a sequence of glyphs. To redact text we
@@ -78,11 +78,16 @@ pub fn prune_run(glyphs: &[Glyph], regions: &RegionSet, min_padding: f32) -> Tex
     let mut out = TextPruneResult::default();
     let mut cur: Option<PrunedRun> = None;
     // O(1) membership for the dedup; the Vec still carries the public
-    // first-seen order (Copilot review, PR #512 — avoids O(n²)).
+    // first-seen order (Copilot review, avoids O(n²)).
     let mut seen_codes: HashSet<(u32, u32)> = HashSet::new();
 
     for g in glyphs {
-        let removed = regions.any_intersects(&g.bbox, min_padding);
+        // A box that is not finite cannot be placed against a region, so
+        // it is taken to touch one.
+        let finite = [g.bbox.x, g.bbox.y, g.bbox.width, g.bbox.height]
+            .iter()
+            .all(|v| v.is_finite());
+        let removed = !finite || regions.any_intersects(&g.bbox, min_padding);
         if removed {
             // Close any open surviving run (each run is independently,
             // absolutely anchored — no offset bridges the gap).
@@ -129,6 +134,20 @@ mod tests {
         let mut rs = RegionSet::new(0);
         rs.push(RedactionRegion::from_rect(x0, y0, x1, y1, None));
         rs
+    }
+
+    /// A glyph whose box is not a finite number cannot be placed against
+    /// a region, so it is removed, wherever the region is.
+    #[test]
+    fn test_a_glyph_whose_box_is_not_finite_is_removed() {
+        let mut lost = glyph(b"X", 0.0, 0.0, 10.0, 12.0, (0, 1));
+        lost.bbox = Rect::new(f32::NAN, f32::NAN, f32::NAN, f32::NAN);
+        let kept = glyph(b"i", 10.0, 0.0, 16.0, 12.0, (0, 2));
+        let r = region_at(500.0, 500.0, 600.0, 600.0);
+        let out = prune_run(&[lost, kept], &r, DEFAULT_EDGE_PADDING);
+        assert_eq!(out.glyphs_removed, 1);
+        assert_eq!(out.runs.len(), 1);
+        assert_eq!(out.runs[0].bytes, b"i".to_vec());
     }
 
     #[test]

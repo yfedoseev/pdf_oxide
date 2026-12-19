@@ -4,9 +4,9 @@
 # No pixel dimensions needed — the library auto-detects them from the
 # image header. Just supply the display rectangle in PDF points (72 pt = 1 inch).
 #
-# Addresses issue #425: ImageContent::new() required explicit width/height;
+# Unlike ImageContent::new(), which needs explicit width/height,
 # image_from_bytes() does not.
-# Addresses issue #450: PNG images with an alpha channel previously displayed
+# PNG images with an alpha channel previously displayed
 # a diagonal stripe; fixed by adding DecodeParms to the soft-mask XObject.
 #
 # Run: python main.py
@@ -96,7 +96,7 @@ WHITE_PNG = bytes(
     ]
 )
 
-# 1×1 semi-transparent red PNG (RGBA, color type 6) — demonstrates #450 fix.
+# 1×1 semi-transparent red PNG (RGBA, color type 6) — demonstrates the alpha-channel fix.
 # Previously a diagonal stripe appeared due to missing DecodeParms in the SMask XObject.
 RGBA_PNG = bytes(
     [
@@ -184,10 +184,8 @@ page.at(72, 720).heading(1, "Image embedding with auto-detected dimensions")
 page.at(72, 690).paragraph("No pixel dims needed — the library reads them from the image header.")
 page.image_with_alt(WHITE_PNG, 72, 480, 200, 200, "white square test image")
 page.at(72, 460).paragraph("Image displayed 200×200 pt — pixel resolution is auto-detected.")
-# Embed a semi-transparent PNG (#450 regression check: no diagonal stripe).
-page.at(72, 420).paragraph(
-    "Transparent PNG below — rendered without diagonal-line artifact (#450)."
-)
+# Embed a semi-transparent PNG (alpha-channel regression check: no diagonal stripe).
+page.at(72, 420).paragraph("Transparent PNG below — rendered without diagonal-line artifact.")
 page.image_with_alt(RGBA_PNG, 72, 200, 200, 200, "semi-transparent red square")
 page.done()
 

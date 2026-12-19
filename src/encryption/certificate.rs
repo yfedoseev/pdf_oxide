@@ -325,12 +325,18 @@ impl CertificateEncryption {
             ));
         }
 
-        // Generate random file encryption key
-        let key_length = self.sub_filter.key_length();
-        self.file_key = generate_random_key(key_length)?;
-
-        // Create recipient entries (encrypted key for each recipient)
-        let recipient_entries = self.create_recipient_entries()?;
+        // §7.6.4.3.2: a 20-byte seed shared by every recipient, each
+        // recipient's envelope holding it with that recipient's
+        // permissions, and the file key digested from the seed and every
+        // envelope.
+        let seed = generate_random_key(20)?;
+        let recipient_entries = self.create_recipient_entries(&seed)?;
+        self.file_key = derive_file_key(
+            &seed,
+            &recipient_entries,
+            self.encrypt_metadata,
+            self.sub_filter.key_length(),
+        )?;
 
         Ok(CertificateEncryptionHandler {
             sub_filter: self.sub_filter,
@@ -342,32 +348,11 @@ impl CertificateEncryption {
     }
 
     /// Create PKCS#7 enveloped data for each recipient.
-    fn create_recipient_entries(&self) -> Result<Vec<Vec<u8>>> {
-        let mut entries = Vec::new();
-
-        for recipient in &self.recipients {
-            let entry = self.create_recipient_entry(recipient)?;
-            entries.push(entry);
-        }
-
-        Ok(entries)
-    }
-
-    /// Create a single recipient entry (PKCS#7 enveloped data).
-    ///
-    /// This encrypts the file key with the recipient's public key.
-    fn create_recipient_entry(&self, recipient: &RecipientInfo) -> Result<Vec<u8>> {
-        // In a full implementation, this would:
-        // 1. Extract the public key from the X.509 certificate
-        // 2. Encrypt the file key using RSA-OAEP or RSA PKCS#1 v1.5
-        // 3. Build the PKCS#7 EnvelopedData structure
-        //
-        // For now, return a placeholder indicating this needs the signatures feature
-
-        let _ = recipient; // Suppress unused warning
-
-        // Placeholder: Return empty - full implementation needs crypto libraries
-        Ok(Vec::new())
+    fn create_recipient_entries(&self, seed: &[u8]) -> Result<Vec<Vec<u8>>> {
+        self.recipients
+            .iter()
+            .map(|recipient| create_recipient_entry(recipient, seed))
+            .collect()
     }
 }
 
@@ -429,7 +414,12 @@ impl CertificateEncryptionHandler {
     /// Encrypt a string with object-specific key derivation.
     ///
     /// Uses the same mechanism as password-based encryption.
-    pub fn encrypt_string(&self, data: &[u8], obj_num: u32, gen_num: u16) -> Vec<u8> {
+    pub fn encrypt_string(
+        &self,
+        data: &[u8],
+        obj_num: u32,
+        gen_num: u16,
+    ) -> crate::Result<Vec<u8>> {
         use super::write_handler::EncryptionWriteHandler;
 
         let handler = EncryptionWriteHandler::from_key(
@@ -441,7 +431,12 @@ impl CertificateEncryptionHandler {
     }
 
     /// Encrypt a stream with object-specific key derivation.
-    pub fn encrypt_stream(&self, data: &[u8], obj_num: u32, gen_num: u16) -> Vec<u8> {
+    pub fn encrypt_stream(
+        &self,
+        data: &[u8],
+        obj_num: u32,
+        gen_num: u16,
+    ) -> crate::Result<Vec<u8>> {
         use super::write_handler::EncryptionWriteHandler;
 
         let handler = EncryptionWriteHandler::from_key(
@@ -489,13 +484,17 @@ impl CertEncryptDict {
             dict.insert("EncryptMetadata".to_string(), Object::Boolean(false));
         }
 
-        // Recipients array (PKCS#7 EnvelopedData for each)
+        // Recipients array (PKCS#7 EnvelopedData for each): the
+        // dictionary's own for V < 4 (Table 23), the crypt filter's for
+        // V 4 and 5 (Table 27).
         let recipients_array: Vec<Object> = self
             .recipients
             .iter()
             .map(|r| Object::String(r.clone()))
             .collect();
-        dict.insert("Recipients".to_string(), Object::Array(recipients_array));
+        if self.version < 4 {
+            dict.insert("Recipients".to_string(), Object::Array(recipients_array.clone()));
+        }
 
         // Add crypt filter for V=4/5
         if self.version >= 4 {
@@ -513,6 +512,10 @@ impl CertEncryptDict {
             std_cf.insert("CFM".to_string(), Object::Name(cfm.to_string()));
             std_cf.insert("AuthEvent".to_string(), Object::Name("DocOpen".to_string()));
             std_cf.insert("Length".to_string(), Object::Integer(key_length));
+            std_cf.insert("Recipients".to_string(), Object::Array(recipients_array));
+            if !self.encrypt_metadata {
+                std_cf.insert("EncryptMetadata".to_string(), Object::Boolean(false));
+            }
             cf_dict.insert("DefaultCryptFilter".to_string(), Object::Dictionary(std_cf));
             dict.insert("CF".to_string(), Object::Dictionary(cf_dict));
             dict.insert("StmF".to_string(), Object::Name("DefaultCryptFilter".to_string()));
@@ -524,6 +527,39 @@ impl CertEncryptDict {
 }
 
 /// Generate a cryptographically secure random key.
+/// One recipient's envelope: the seed and the recipient's permissions (four
+/// bytes, most significant first), enveloped for its certificate.
+#[cfg(feature = "signatures")]
+fn create_recipient_entry(recipient: &RecipientInfo, seed: &[u8]) -> Result<Vec<u8>> {
+    let mut content = seed.to_vec();
+    content.extend_from_slice(&recipient.permissions.to_bits().to_be_bytes());
+    super::pubsec::envelope_for(&recipient.certificate, &content)
+}
+
+#[cfg(not(feature = "signatures"))]
+fn create_recipient_entry(_recipient: &RecipientInfo, _seed: &[u8]) -> Result<Vec<u8>> {
+    Err(Error::Unsupported(
+        "certificate encryption needs the `signatures` feature (CMS and RSA)".to_string(),
+    ))
+}
+
+#[cfg(feature = "signatures")]
+fn derive_file_key(
+    seed: &[u8],
+    recipients: &[Vec<u8>],
+    encrypt_metadata: bool,
+    key_len: usize,
+) -> Result<Vec<u8>> {
+    Ok(super::pubsec::file_key(seed, recipients, encrypt_metadata, key_len))
+}
+
+#[cfg(not(feature = "signatures"))]
+fn derive_file_key(_: &[u8], _: &[Vec<u8>], _: bool, _: usize) -> Result<Vec<u8>> {
+    Err(Error::Unsupported(
+        "certificate encryption needs the `signatures` feature (CMS and RSA)".to_string(),
+    ))
+}
+
 fn generate_random_key(length: usize) -> Result<Vec<u8>> {
     let mut key = vec![0u8; length];
     crate::crypto::active()
@@ -589,8 +625,12 @@ mod tests {
         assert!(empty.is_err());
     }
 
+    /// §7.6.4.3: each recipient's envelope is built for its certificate.
+    /// A certificate that does not parse cannot receive one, and the build
+    /// fails rather than writing an envelope nobody can open (it used to
+    /// succeed with an empty one).
     #[test]
-    fn test_certificate_encryption_builder() {
+    fn test_an_unparseable_recipient_certificate_is_refused() {
         let mock_cert = vec![0x30, 0x82, 0x01, 0x00, 0x00];
         let recipient = RecipientInfo::from_der(&mock_cert).unwrap();
 
@@ -600,7 +640,7 @@ mod tests {
             .encrypt_metadata(true)
             .build();
 
-        assert!(encryptor.is_ok());
+        assert!(encryptor.is_err());
     }
 
     #[test]
@@ -626,8 +666,15 @@ mod tests {
             assert!(d.contains_key("SubFilter"));
             assert!(d.contains_key("V"));
             assert!(d.contains_key("R"));
-            assert!(d.contains_key("Recipients"));
-            assert!(d.contains_key("CF")); // V=5 should have crypt filter
+            // Table 27: for V 5 the recipients are the crypt filter's.
+            assert!(!d.contains_key("Recipients"));
+            let Some(Object::Dictionary(cf)) = d.get("CF") else {
+                panic!("V=5 should have a crypt filter");
+            };
+            let Some(Object::Dictionary(default)) = cf.get("DefaultCryptFilter") else {
+                panic!("no DefaultCryptFilter");
+            };
+            assert!(default.contains_key("Recipients"));
         } else {
             panic!("Expected dictionary");
         }

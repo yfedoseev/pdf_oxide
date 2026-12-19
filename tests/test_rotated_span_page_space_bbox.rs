@@ -93,7 +93,7 @@ fn upright_run_page_box_equals_its_bbox() {
     }
 }
 
-/// The same sideways run on a `/Rotate 90` page — #806's sideways-landscape
+/// The same sideways run on a `/Rotate 90` page — an earlier report's sideways-landscape
 /// class. `postprocess_spans` has already rewritten `bbox` into the displayed
 /// frame (recorded in `page_rotation_applied`) while keeping
 /// `rotation_degrees` at the raw content angle, so `page_bbox` must build its

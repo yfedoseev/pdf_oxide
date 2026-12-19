@@ -308,9 +308,6 @@ mod tests {
             .join("tests")
             .join("fixtures")
             .join("simple.pdf");
-        if !fixture.exists() {
-            return;
-        }
 
         let processor = BatchProcessor::new();
         let results = processor.extract_text_from_files(&[fixture.as_path()]);

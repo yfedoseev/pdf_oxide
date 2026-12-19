@@ -30,8 +30,8 @@ return $config
     ->setRules([
         '@PER-CS2.0'           => true,
         '@PER-CS2.0:risky'     => true,
-        '@PHP82Migration'      => true,
-        '@PHP82Migration:risky' => true,
+        '@PHP8x3Migration'     => true,
+        '@PHP8x3Migration:risky' => true,
         'declare_strict_types' => true,
         'no_unused_imports'    => true,
         'ordered_imports'      => [

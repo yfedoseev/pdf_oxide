@@ -1,0 +1,59 @@
+%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AA << /WC 9 0 R >> /Extensions << /ADBE << /BaseVersion /1.7 /ExtensionLevel 3 >> >> /Names << /JavaScript << /Names [(Init) 9 0 R] >> /Dests << /Names [(Intro) [3 0 R /Fit]] >> >> /PieceInfo << /SyntheticApp << /LastModified (D:20260101000000Z) /Private (synthetic data) >> >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> /XObject << /Fm0 8 0 R >> >> /UserUnit 2 /Tabs /S /Dur 5 /Trans << /S /Dissolve /D 2 >> /AA << /O 10 0 R >> /LastModified (D:20260102030405Z) >>
+endobj
+4 0 obj
+<<  /Length 216 >>
+stream
+/Artifact BMC BT /F1 9 Tf 72 760 Td (Running header) Tj ET EMC BT /F1 10 Tf 300 700 Td (tail) Tj ET /Fm0 Do BT /F1 10 Tf 72 700 Td (Bo) Tj ET BT /F1 10 Tf 84.23 700 Td (dy) Tj ET BT /F2 10 Tf 72 650 Td (Ledger) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+6 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /SyntheticFace /FontDescriptor 7 0 R >>
+endobj
+7 0 obj
+<< /Type /FontDescriptor /FontName /SyntheticFace /Flags 32 /FontBBox [0 -200 1000 800] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 >>
+endobj
+8 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Length 36 >>
+stream
+BT /F1 10 Tf 72 720 Td (Title) Tj ET
+endstream
+endobj
+9 0 obj
+<< /S /JavaScript /JS (var ready = true;) >>
+endobj
+10 0 obj
+<< /S /URI /URI (https://example.invalid/) >>
+endobj
+11 0 obj
+<< /Title (Read surface) >>
+endobj
+xref
+0 12
+0000000000 65535 f 
+0000000009 00000 n 
+0000000337 00000 n 
+0000000394 00000 n 
+0000000669 00000 n 
+0000000937 00000 n 
+0000001007 00000 n 
+0000001103 00000 n 
+0000001275 00000 n 
+0000001450 00000 n 
+0000001510 00000 n 
+0000001572 00000 n 
+trailer
+<< /Size 12 /Root 1 0 R /Info 11 0 R /ID [<00112233445566778899AABBCCDDEEFF> <00112233445566778899AABBCCDDEEFF>] >>
+startxref
+1616
+%%EOF

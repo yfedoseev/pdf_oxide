@@ -33,10 +33,23 @@ use crate::error::{Error, Result};
 use crate::object::Object;
 
 mod aes;
-mod algorithms;
+pub(crate) mod algorithms;
 mod certificate;
 mod handler;
 pub mod permissions;
+#[cfg(feature = "signatures")]
+pub(crate) mod pubsec;
+
+/// A PKCS#7 envelope giving `certificate_der`'s holder `plaintext`
+/// (§7.6.4.3), as a public-key security handler writes one. Test support
+/// only: it lets a test build a file whose crypt filters carry recipient
+/// envelopes the writer does not produce.
+#[cfg(all(feature = "signatures", feature = "test-support"))]
+pub fn pubsec_envelope_for_tests(certificate_der: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+    pubsec::envelope_for(certificate_der, plaintext)
+}
+mod saslprep;
+mod saslprep_unassigned;
 // `pub(crate)` so the `crypto::RustCryptoProvider::SymmetricCipher`
 // impl in `src/crypto/rust_provider.rs` can call
 // `rc4::rc4_crypt_impl` (the cipher-only entry point that does NOT
@@ -46,6 +59,9 @@ pub mod permissions;
 pub(crate) mod rc4;
 mod write_handler;
 
+#[cfg(test)]
+mod encrypted_objstm_tests;
+
 pub use algorithms::{
     compute_encryption_key, compute_owner_password_hash, compute_user_password_hash,
 };
@@ -53,13 +69,16 @@ pub use certificate::{
     CertEncryptDict, CertSubFilter, CertificateEncryption, CertificateEncryptionHandler,
     KeyTransportAlgorithm, RecipientInfo, RecipientPermissions,
 };
+// Its only users are the host-only document tests.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use handler::tests::aes256_handler_for_tests;
 pub use handler::EncryptionHandler;
 pub use permissions::PdfPermissions;
 pub use write_handler::EncryptionWriteHandler;
 
 /// A fresh MD5 hasher for the ISO 32000-1 §7.6.3 Standard-Security-
 /// Handler password key-derivation, obtained through the active
-/// [`crate::crypto`] provider (#230 Phase C).
+/// [`crate::crypto`] provider (Phase C).
 ///
 /// Routing the *primitive* through the provider — not just the
 /// operation gate in [`handler::EncryptionHandler::new`] /
@@ -84,7 +103,7 @@ pub use write_handler::EncryptionWriteHandler;
 /// ([`crate::crypto::Error::AlgorithmNotPermitted`]) to a clear
 /// [`Error::InvalidPdf`], consistent with the existing R≤4 / legacy
 /// rejection messages in this module.
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 pub(crate) fn md5_kdf_hasher() -> Result<Box<dyn crate::crypto::Hasher>> {
     crate::crypto::active()
         .hasher(crate::crypto::HashAlgorithm::Md5)
@@ -95,6 +114,27 @@ pub(crate) fn md5_kdf_hasher() -> Result<Box<dyn crate::crypto::Hasher>> {
                  Handler, R≤4): {e}"
             ))
         })
+}
+
+/// The `/V` and `/R` of the standard security handler dictionary written for
+/// `algorithm` with `permissions`: the one place both are decided, shared by
+/// the dictionary builder and the write handler so the two cannot disagree on
+/// the key a dictionary derives.
+///
+/// Table 20: R is 2 only if V is less than 2 and none of the access
+/// permissions designated "revision 3 or greater" in Table 22 (bits 9 to 12)
+/// is cleared; with any of them cleared R is 3, the first revision in which
+/// those bits exist.
+pub(crate) fn version_and_revision(algorithm: Algorithm, permissions: i32) -> (u32, u32) {
+    const R3_PERMISSION_BITS: i32 = 0xF00;
+    match algorithm {
+        Algorithm::None => (0, 0),
+        Algorithm::RC4_40 if permissions & R3_PERMISSION_BITS == R3_PERMISSION_BITS => (1, 2),
+        Algorithm::RC4_40 => (1, 3),
+        Algorithm::Rc4_128 => (2, 3),
+        Algorithm::Aes128 => (4, 4),
+        Algorithm::Aes256 => (5, 6),
+    }
 }
 
 /// Encryption algorithm used in the PDF.
@@ -167,6 +207,27 @@ pub struct EncryptDict {
     /// Stream crypt filter method (CFM from /CF dictionary, for V=4).
     /// "V2" = RC4-128, "AESV2" = AES-128. None means not specified (defaults to AES-128).
     pub stream_crypt_method: Option<String>,
+    /// The `/CFM` of the crypt filter `/StrF` names (V=4): strings may be
+    /// encrypted by another method than streams (§7.6.5 Table 20).
+    pub string_crypt_method: Option<String>,
+    /// Whether streams are left as they are: `/StmF` is `/Identity` (its
+    /// default, §7.6.5 Table 20) on a crypt-filter document (V ≥ 4). A file
+    /// that encrypts only its embedded files (`/EFF /StdCF`) says so this
+    /// way, and its pages need no key. Always false below V 4, where
+    /// everything is encrypted.
+    pub streams_identity: bool,
+    /// Whether strings are left as they are: `/StrF` is `/Identity`.
+    pub strings_identity: bool,
+    /// The `/CFM` of the crypt filter `/EFF` names (V=4): embedded file
+    /// streams may be encrypted by another filter than other streams
+    /// (§7.6.5 Table 20).
+    pub embedded_file_crypt_method: Option<String>,
+    /// Whether embedded file streams are left as they are: `/EFF` is
+    /// `/Identity`, or is absent and `/StmF` is.
+    pub embedded_files_identity: bool,
+    /// Each named crypt filter of `/CF` with its `/CFM` (§7.6.5, Table
+    /// 25), for streams that name one with a `/Crypt` filter (§7.4.10).
+    pub crypt_filter_methods: std::collections::HashMap<String, String>,
 }
 
 impl EncryptDict {
@@ -184,6 +245,24 @@ impl EncryptDict {
             .and_then(|o| o.as_name())
             .ok_or_else(|| Error::InvalidPdf("Encrypt dictionary missing /Filter".to_string()))?
             .to_string();
+        // A public-key security handler (§7.6.4) has no /O or /U; it holds
+        // /Recipients, and decrypting it needs the private key of one of
+        // them. Say so, rather than failing on the first Standard-handler
+        // field it lacks.
+        if filter != "Standard" {
+            let sub = dict
+                .get("SubFilter")
+                .and_then(|o| o.as_name())
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default();
+            // The document is valid; the handler is one this library does
+            // not implement, which is Unsupported, not an invalid file.
+            return Err(Error::Unsupported(format!(
+                "Encrypt dictionary uses the /{filter} security handler{sub}, which \
+                 needs a recipient's certificate and private key; only the Standard \
+                 (password) handler can open a document without them"
+            )));
+        }
 
         let version = dict
             .get("V")
@@ -227,10 +306,58 @@ impl EncryptDict {
             .and_then(|o| o.as_name())
             .map(|s| s.to_string());
 
-        let length = dict.get("Length").and_then(|o| match o {
-            Object::Integer(i) => Some(*i as u32),
-            _ => None,
-        });
+        // Table 20's /Length; with none, on a crypt-filter document the
+        // stream filter's own /Length (Table 25). The Standard handler is
+        // widely written with that one in bytes (16 for 128 bits), so a
+        // value under 40 is read as bytes, as pdf.js reads it.
+        //
+        // Table 20 bounds /Length at versions 2 and 3 to a multiple of 8 from
+        // 40 to 128. A value outside that would derive a key of another
+        // length — /Length 0 an empty one — that no password authenticates,
+        // and the file would read as locked by a wrong password. Such a
+        // value is not used: the version's default of 40 bits is, and the
+        // substitution is reported.
+        let length = dict
+            .get("Length")
+            .and_then(|o| match o {
+                Object::Integer(i) => Some(*i),
+                _ => None,
+            })
+            .and_then(|declared| {
+                let in_range = (40..=128).contains(&declared) && declared % 8 == 0;
+                if (2..=3).contains(&version) && !in_range {
+                    let message = format!(
+                        "Encrypt dictionary /Length {declared} is not a multiple of 8 from \
+                         40 to 128; the key is derived with the default length of 40 bits"
+                    );
+                    log::warn!("{message}");
+                    crate::extractors::warnings::push_global_warning(
+                        crate::extractors::warnings::Warning {
+                            category: crate::extractors::warnings::WarningCategory::Encryption,
+                            page: None,
+                            message,
+                            spec_section: Some("7.6.1"),
+                        },
+                    );
+                    return None;
+                }
+                u32::try_from(declared).ok()
+            })
+            .or_else(|| {
+                if version != 4 {
+                    return None;
+                }
+                let stmf = dict.get("StmF").and_then(|o| o.as_name())?;
+                let l = dict
+                    .get("CF")?
+                    .as_dict()?
+                    .get(stmf)?
+                    .as_dict()?
+                    .get("Length")?
+                    .as_integer()?;
+                let l = u32::try_from(l).ok()?;
+                Some(if l < 40 { l * 8 } else { l })
+            });
 
         let encrypt_metadata = dict
             .get("EncryptMetadata")
@@ -259,21 +386,77 @@ impl EncryptDict {
         // V=4: Parse /CF crypt filter dictionary to determine the actual algorithm.
         // /StmF names the crypt filter for streams; look up its /CFM entry.
         // CFM "V2" = RC4-128, "AESV2" = AES-128 (PDF Spec Table 25).
-        let stream_crypt_method = if version == 4 {
-            let stm_filter_name = dict
-                .get("StmF")
-                .and_then(|o| o.as_name())
-                .unwrap_or("Identity");
+        // Table 20: /StmF and /StrF default to /Identity, and /EFF to the
+        // filter /StmF names.
+        let filter_name = |key: &str| -> &str {
+            let named = dict.get(key).and_then(|o| o.as_name());
+            match (key, named) {
+                (_, Some(name)) => name,
+                ("EFF", None) => dict
+                    .get("StmF")
+                    .and_then(|o| o.as_name())
+                    .unwrap_or("Identity"),
+                _ => "Identity",
+            }
+        };
+        let crypt_method_of = |key: &str| -> Option<String> {
+            if version != 4 {
+                return None;
+            }
+            let filter_name = filter_name(key);
             dict.get("CF")
                 .and_then(|cf| cf.as_dict())
-                .and_then(|cf_dict| cf_dict.get(stm_filter_name))
+                .and_then(|cf_dict| cf_dict.get(filter_name))
                 .and_then(|filter_obj| filter_obj.as_dict())
                 .and_then(|filter_dict| filter_dict.get("CFM"))
                 .and_then(|cfm| cfm.as_name())
                 .map(|s| s.to_string())
-        } else {
-            None
         };
+        let stream_crypt_method = crypt_method_of("StmF");
+        let string_crypt_method = crypt_method_of("StrF");
+        let embedded_file_crypt_method = crypt_method_of("EFF");
+
+        // §7.6.5: on a crypt-filter document /StmF and /StrF name the filters
+        // for streams and strings, and both default to /Identity — "the
+        // application shall not decrypt data". A file that encrypts only its
+        // embedded files (/EFF) leaves both at Identity, and its content is
+        // readable without a key.
+        // Table 25: a crypt filter's /CFM defaults to /None, under which the
+        // reader does not decrypt the data: for the Standard handler that
+        // is the Identity filter's effect. Only V2 and AESV2 decrypt.
+        let method_is_none = |key: &str| -> bool {
+            version >= 4
+                && dict
+                    .get("CF")
+                    .and_then(|cf| cf.as_dict())
+                    .and_then(|cf| cf.get(filter_name(key)))
+                    .and_then(|f| f.as_dict())
+                    .is_some_and(|f| {
+                        matches!(f.get("CFM").and_then(|m| m.as_name()), None | Some("None"))
+                    })
+        };
+        let filter_is_identity = |key: &str| -> bool {
+            version >= 4 && (filter_name(key) == "Identity" || method_is_none(key))
+        };
+        let streams_identity = filter_is_identity("StmF");
+        let strings_identity = filter_is_identity("StrF");
+        let embedded_files_identity = filter_is_identity("EFF");
+        let crypt_filter_methods = dict
+            .get("CF")
+            .and_then(|cf| cf.as_dict())
+            .map(|cf| {
+                cf.iter()
+                    .filter_map(|(name, filter)| {
+                        // Table 25: /CFM defaults to /None.
+                        let cfm = match filter.as_dict()?.get("CFM") {
+                            Some(m) => m.as_name()?,
+                            None => "None",
+                        };
+                        Some((name.clone(), cfm.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         Ok(EncryptDict {
             filter,
@@ -289,22 +472,134 @@ impl EncryptDict {
             user_encryption,
             perms,
             stream_crypt_method,
+            string_crypt_method,
+            streams_identity,
+            strings_identity,
+            embedded_file_crypt_method,
+            embedded_files_identity,
+            crypt_filter_methods,
         })
+    }
+
+    /// Parse a public-key security handler's encryption dictionary
+    /// (`/Adobe.PubSec`, §7.6.4): its version, key length and crypt filters
+    /// as for the Standard handler, and its recipient envelopes, from the
+    /// stream crypt filter's `/Recipients` (Table 27, adbe.pkcs7.s5) or the
+    /// dictionary's own (Table 23, s3 and s4). `/P` comes from the
+    /// envelope that opens, so it is left at -1 here.
+    ///
+    /// The third value lists the crypt filters whose `/Recipients` is a
+    /// single string: Table 27 gives that form to a filter a stream names in
+    /// its `/Crypt` decode parameters, whose envelope holds that stream's own
+    /// seed rather than the document's.
+    #[cfg(feature = "signatures")]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn from_public_key_object(
+        obj: &Object,
+    ) -> Result<(Self, Vec<Vec<u8>>, Vec<(String, Vec<u8>)>)> {
+        let dict = obj
+            .as_dict()
+            .ok_or_else(|| Error::InvalidPdf("Encrypt entry is not a dictionary".to_string()))?;
+        let filter = dict
+            .get("Filter")
+            .and_then(|o| o.as_name())
+            .unwrap_or_default();
+        let version = dict.get("V").and_then(|o| o.as_integer()).unwrap_or(0);
+        // The Standard fields a public-key dictionary has no use for.
+        let mut standard = dict.clone();
+        standard.insert("Filter".to_string(), Object::Name("Standard".to_string()));
+        let revision = match version {
+            1 => 2,
+            2 => 3,
+            4 => 4,
+            5 => 6,
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "/{filter} encryption dictionary version /V {other}"
+                )))
+            },
+        };
+        standard.insert("R".to_string(), Object::Integer(revision));
+        standard.insert("O".to_string(), Object::String(vec![0; 48]));
+        standard.insert("U".to_string(), Object::String(vec![0; 48]));
+        standard.insert("P".to_string(), Object::Integer(-1));
+        let mut parsed = Self::from_object(&Object::Dictionary(standard))?;
+        parsed.filter = filter.to_string();
+
+        let stream_filter = dict
+            .get("StmF")
+            .and_then(|o| o.as_name())
+            .and_then(|name| dict.get("CF")?.as_dict()?.get(name)?.as_dict());
+        let strings = |o: Option<&Object>| -> Vec<Vec<u8>> {
+            o.and_then(Object::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|r| r.as_string().map(<[u8]>::to_vec))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut recipients = strings(stream_filter.and_then(|f| f.get("Recipients")));
+        if recipients.is_empty() {
+            recipients = strings(dict.get("Recipients"));
+        }
+        // Table 27: a crypt filter's own /EncryptMetadata governs (default
+        // true).
+        if let Some(Object::Boolean(b)) = stream_filter.and_then(|f| f.get("EncryptMetadata")) {
+            parsed.encrypt_metadata = *b;
+        }
+        if recipients.is_empty() {
+            return Err(Error::InvalidPdf(format!(
+                "the /{filter} encryption dictionary has no /Recipients (§7.6.4.3)"
+            )));
+        }
+        let stream_filters = dict
+            .get("CF")
+            .and_then(Object::as_dict)
+            .map(|cf| {
+                let mut named: Vec<(String, Vec<u8>)> = cf
+                    .iter()
+                    .filter_map(|(name, f)| {
+                        let envelope = f.as_dict()?.get("Recipients")?.as_string()?;
+                        Some((name.clone(), envelope.to_vec()))
+                    })
+                    .collect();
+                named.sort();
+                named
+            })
+            .unwrap_or_default();
+        Ok((parsed, recipients, stream_filters))
     }
 
     /// Determine the encryption algorithm from V and R values.
     ///
     /// PDF Spec: Table 20 - Encryption dictionary entries
     pub fn algorithm(&self) -> Result<Algorithm> {
+        self.algorithm_for(self.stream_crypt_method.as_deref())
+    }
+
+    /// The algorithm strings are encrypted with: the `/StrF` filter's method
+    /// on a crypt-filter document, which may differ from the streams'.
+    pub fn string_algorithm(&self) -> Result<Algorithm> {
+        self.algorithm_for(self.string_crypt_method.as_deref())
+    }
+
+    /// The algorithm embedded file streams are encrypted with: the `/EFF`
+    /// filter's method on a crypt-filter document.
+    pub fn embedded_file_algorithm(&self) -> Result<Algorithm> {
+        self.algorithm_for(self.embedded_file_crypt_method.as_deref())
+    }
+
+    fn algorithm_for(&self, crypt_method: Option<&str>) -> Result<Algorithm> {
         match (self.version, self.revision) {
-            (1, 2) => Ok(Algorithm::RC4_40),
+            (1, 2) | (1, 3) => Ok(Algorithm::RC4_40),
             (2, 3) => Ok(Algorithm::Rc4_128),
             (4, _) => {
                 // V=4 means crypt-filter-based encryption. The actual algorithm
                 // is determined by /CFM in the /CF dictionary (PDF Spec Table 25):
                 //   "V2" = RC4-128
                 //   "AESV2" = AES-128
-                match self.stream_crypt_method.as_deref() {
+                match crypt_method {
                     Some("V2") => {
                         log::info!("V=4 R={}: CFM=V2 → RC4-128", self.revision);
                         Ok(Algorithm::Rc4_128)
@@ -314,14 +609,16 @@ impl EncryptDict {
                         // for backward compatibility.
                         Ok(Algorithm::Aes128)
                     },
-                    Some(other) => {
-                        log::warn!(
-                            "V=4 R={}: unknown CFM '{}', falling back to AES-128",
-                            self.revision,
-                            other
-                        );
-                        Ok(Algorithm::Aes128)
-                    },
+                    // Table 25 names V2 and AESV2 for this revision (and None,
+                    // which hands decryption to the security handler).
+                    // Anything else is not guessed: a wrong algorithm decrypts
+                    // every stream to noise, and the failure surfaces far from
+                    // its cause.
+                    Some(other) => Err(Error::Unsupported(format!(
+                        "V=4 R={}: crypt filter method /{other} is not one ISO 32000-1 \
+                         Table 25 defines for the standard security handler",
+                        self.revision
+                    ))),
                 }
             },
             (5, 5) | (5, 6) => Ok(Algorithm::Aes256),
@@ -346,13 +643,13 @@ impl EncryptDict {
         if let Some(length) = self.length {
             (length / 8) as usize
         } else {
-            // Default key lengths based on version
+            // Default key lengths based on version. Table 20: /Length
+            // (versions 2 and 3) defaults to 40 bits.
             match self.version {
-                1 => 5,  // 40 bits
-                2 => 16, // 128 bits
-                4 => 16, // 128 bits (AES-128)
-                5 => 32, // 256 bits (AES-256)
-                _ => 16, // Default to 128 bits
+                1..=3 => 5, // 40 bits
+                4 => 16,    // 128 bits (AES-128)
+                5 => 32,    // 256 bits (AES-256)
+                _ => 16,    // Default to 128 bits
             }
         }
     }
@@ -511,16 +808,13 @@ impl EncryptDictBuilder {
     /// computed from the password correctly — and then decrypted every stream
     /// to noise, in this library and in any other.
     ///
-    /// Returns `None` for R≤4, where the key is derived from the password and
-    /// the file id rather than generated, so the writer can recompute it.
+    /// For R≤4 the key is the one derived from the password, the owner hash,
+    /// the permissions and the file id (Algorithm 2), for the revision the
+    /// dictionary states. The key is returned for every revision, so the
+    /// option is always `Some` today; it is kept `Option` so callers need not
+    /// change should a revision without a file key be added.
     pub fn build_with_key(self, file_id: &[u8]) -> Result<(EncryptDict, Option<Vec<u8>>)> {
-        let (version, revision) = match self.algorithm {
-            Algorithm::None => (0, 0),
-            Algorithm::RC4_40 => (1, 2),
-            Algorithm::Rc4_128 => (2, 3),
-            Algorithm::Aes128 => (4, 4),
-            Algorithm::Aes256 => (5, 6),
-        };
+        let (version, revision) = version_and_revision(self.algorithm, self.permissions);
 
         // FIPS gate: the FIPS-validated `AwsLcProvider`
         // refuses MD5 / RC4 entirely, so writing an R≤4 dict under it
@@ -538,7 +832,7 @@ impl EncryptDictBuilder {
             )));
         }
 
-        // Runtime crypto-governance policy (#230). No-op under the
+        // Runtime crypto-governance policy. No-op under the
         // default `compat` policy (byte-stable); `strict`/`fips-strict`
         // forbid *writing* legacy R≤4 (it fundamentally needs the MD5
         // KDF, ISO 32000-1 §7.6.3) while still allowing legacy reads.
@@ -557,6 +851,18 @@ impl EncryptDictBuilder {
                 crate::crypto::active_policy().mode().token(),
                 revision
             )));
+        }
+
+        // Table 20: /EncryptMetadata is meaningful only with crypt filters
+        // (V 4 and later). With RC4 (V 1 or 2) a reader has no way to learn
+        // that the metadata stream is clear, so the file would be written
+        // with metadata a reader then tries to decrypt: refuse instead.
+        if !self.encrypt_metadata && !self.algorithm.is_aes() {
+            return Err(crate::Error::InvalidPdf(
+                "/EncryptMetadata false needs a crypt-filter cipher (AES-128 or AES-256); \
+                 RC4 documents encrypt their metadata"
+                    .to_string(),
+            ));
         }
 
         let key_length = self.algorithm.key_length();
@@ -580,6 +886,8 @@ impl EncryptDictBuilder {
                 &user_hash,
                 revision,
             )?;
+            let perms =
+                algorithms::compute_perms(&file_key, self.permissions, self.encrypt_metadata)?;
             return Ok((
                 EncryptDict {
                     filter: "Standard".to_string(),
@@ -593,8 +901,14 @@ impl EncryptDictBuilder {
                     encrypt_metadata: self.encrypt_metadata,
                     owner_encryption: Some(owner_encryption),
                     user_encryption: Some(user_encryption),
-                    perms: None,
+                    perms: Some(perms),
                     stream_crypt_method: None,
+                    string_crypt_method: None,
+                    streams_identity: false,
+                    strings_identity: false,
+                    embedded_file_crypt_method: None,
+                    embedded_files_identity: false,
+                    crypt_filter_methods: std::collections::HashMap::new(),
                 },
                 // The key /UE and /OE wrap. Streams must use this one.
                 Some(file_key),
@@ -638,11 +952,19 @@ impl EncryptDictBuilder {
                 user_encryption: None,
                 perms: None,
                 stream_crypt_method: None,
+                string_crypt_method: None,
+                streams_identity: false,
+                strings_identity: false,
+                embedded_file_crypt_method: None,
+                embedded_files_identity: false,
+                crypt_filter_methods: std::collections::HashMap::new(),
             },
             // R<=4 derives the key from the password, the owner hash, the
-            // permissions and the file id, so the writer recomputes the same
-            // value rather than being handed one.
-            None,
+            // permissions and the file id. The key is returned so the writer
+            // encrypts under exactly the one this revision derived, rather
+            // than re-deriving it from the algorithm alone (RC4-40 is R 2 or
+            // R 3 depending on the permissions).
+            Some(encryption_key),
         ))
     }
 }
@@ -744,12 +1066,12 @@ pub fn generate_file_id() -> (Vec<u8>, Vec<u8>) {
 
     // PDF spec (ISO 32000-1 §14.4) specifies MD5; when legacy-crypto is off
     // we use SHA-256 truncated to 16 bytes — still a unique opaque identifier.
-    // #230 Phase C: intentionally a *direct* MD5 — the file identifier
+    // Phase C: intentionally a *direct* MD5 — the file identifier
     // is a non-security opaque tag, not a key-derivation. It is NOT
     // routed through `md5_kdf_hasher` (see that fn's docs): doing so
     // would let a strict policy refuse to write an otherwise-compliant
     // AES-256 document, and `AlgorithmUse` has no non-security variant.
-    #[cfg(feature = "legacy-crypto")]
+    #[cfg(legacy_crypto)]
     let id = {
         use md5::{Digest, Md5};
         let mut h = Md5::new();
@@ -760,7 +1082,7 @@ pub fn generate_file_id() -> (Vec<u8>, Vec<u8>) {
         h.finalize().to_vec()
     };
 
-    #[cfg(not(feature = "legacy-crypto"))]
+    #[cfg(not(legacy_crypto))]
     let id = {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
@@ -778,6 +1100,35 @@ pub fn generate_file_id() -> (Vec<u8>, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Table 25: a crypt filter with no /CFM, or /CFM /None, decrypts
+    /// nothing; one with no encryption-dictionary /Length takes the
+    /// filter's /Length, read as bytes below 40.
+    #[test]
+    fn test_crypt_filter_method_default_and_length() {
+        let dict = |cf: &str, length: &str| {
+            crate::parser::parse_object(
+                format!(
+                    "<< /Filter /Standard /V 4 /R 4 {length} /O <00> /U <00> /P -4 \
+                     /StmF /StdCF /StrF /StdCF /CF << /StdCF << {cf} >> >> >>"
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+            .1
+        };
+        let e = EncryptDict::from_object(&dict("/AuthEvent /DocOpen /Length 16", "")).unwrap();
+        assert!(e.streams_identity && e.strings_identity);
+        assert_eq!(e.key_length_bytes(), 16);
+        let e = EncryptDict::from_object(&dict("/CFM /None", "")).unwrap();
+        assert!(e.streams_identity);
+        let e = EncryptDict::from_object(&dict("/CFM /V2 /Length 5", "")).unwrap();
+        assert!(!e.streams_identity);
+        assert_eq!(e.key_length_bytes(), 5);
+        // The encryption dictionary's own /Length comes first.
+        let e = EncryptDict::from_object(&dict("/CFM /AESV2 /Length 16", "/Length 128")).unwrap();
+        assert_eq!(e.key_length_bytes(), 16);
+    }
     use crate::object::Object;
     use std::collections::HashMap;
 
@@ -871,6 +1222,31 @@ mod tests {
 
     // === EncryptDict::from_object tests ===
 
+    /// A document encrypted for recipients' certificates carries
+    /// `/Filter /Adobe.PubSec` and no `/O` or `/U`; §7.6.4 gives it
+    /// `/Recipients` instead. Read as a Standard-handler dictionary it
+    /// failed with "missing /O", which names a field the document is not
+    /// required to have. The error names the handler and what it needs.
+    #[test]
+    fn test_a_public_key_security_handler_is_named_in_its_error() {
+        let mut dict = HashMap::new();
+        dict.insert("Filter".to_string(), Object::Name("Adobe.PubSec".to_string()));
+        dict.insert("SubFilter".to_string(), Object::Name("adbe.pkcs7.s5".to_string()));
+        dict.insert("V".to_string(), Object::Integer(4));
+        dict.insert("R".to_string(), Object::Integer(131102));
+        let err = EncryptDict::from_object(&Object::Dictionary(dict)).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Adobe.PubSec") && msg.contains("certificate"),
+            "the error names the public-key handler and the certificate it needs: {msg}"
+        );
+        // The file is valid: a handler not implemented is Unsupported, not
+        // an invalid document (qpdf, MuPDF and pdf.js decline it the same way).
+        assert!(matches!(err, crate::error::Error::Unsupported(_)), "{err:?}");
+    }
+
+    // === EncryptDict::from_object tests ===
+
     #[test]
     fn test_encrypt_dict_from_object_rc4_40() {
         let obj = make_encrypt_dict_obj("Standard", 1, 2, &[0u8; 32], &[0u8; 32], -4);
@@ -938,6 +1314,44 @@ mod tests {
         assert_eq!(ed.sub_filter.as_deref(), Some("adbe.pkcs7.s4"));
         assert_eq!(ed.length, Some(128));
         assert!(!ed.encrypt_metadata);
+    }
+
+    /// A version 2 or 3 `/Length` outside the multiples of 8 from 40 to 128
+    /// is not used: the key takes the default 40 bits, and that is reported.
+    #[test]
+    fn test_an_out_of_range_key_length_takes_the_default_and_is_reported() {
+        let parse = |version: i64, length: i64| {
+            let mut dict = HashMap::new();
+            dict.insert("Filter".to_string(), Object::Name("Standard".to_string()));
+            dict.insert("V".to_string(), Object::Integer(version));
+            dict.insert("R".to_string(), Object::Integer(3));
+            dict.insert("Length".to_string(), Object::Integer(length));
+            dict.insert("O".to_string(), Object::String(vec![0u8; 32]));
+            dict.insert("U".to_string(), Object::String(vec![0u8; 32]));
+            dict.insert("P".to_string(), Object::Integer(-4));
+            EncryptDict::from_object(&Object::Dictionary(dict)).unwrap()
+        };
+        let reports = || {
+            crate::extractors::warnings::drain_global_warnings()
+                .into_iter()
+                .filter(|w| {
+                    w.category == crate::extractors::warnings::WarningCategory::Encryption
+                        && w.message.contains("/Length")
+                })
+                .count()
+        };
+        let _ = crate::extractors::warnings::drain_global_warnings();
+        for bad in [0, 8, 41, 136, -40] {
+            let ed = parse(2, bad);
+            assert_eq!(ed.length, None, "/Length {bad}");
+            assert_eq!(ed.key_length_bytes(), 5, "/Length {bad}");
+            assert_eq!(reports(), 1, "/Length {bad}");
+        }
+        for good in [40, 64, 128] {
+            let ed = parse(3, good);
+            assert_eq!(ed.length, Some(good as u32));
+            assert_eq!(reports(), 0, "/Length {good}");
+        }
     }
 
     #[test]
@@ -1048,6 +1462,20 @@ mod tests {
         assert_eq!(ed.algorithm().unwrap(), Algorithm::Aes128);
     }
 
+    /// A crypt filter method outside Table 25 is not guessed: taking it for
+    /// AES-128 decrypted every stream to noise, and the failure surfaced far
+    /// from its cause.
+    #[test]
+    fn test_unknown_crypt_filter_method_is_refused() {
+        let mut ed = EncryptDict::from_object(&make_encrypt_dict_obj(
+            "Standard", 4, 4, &[0u8; 32], &[0u8; 32], -1,
+        ))
+        .unwrap();
+        ed.stream_crypt_method = Some("NotAMethod".to_string());
+        let err = ed.algorithm().expect_err("an unknown /CFM was guessed");
+        assert!(err.to_string().contains("NotAMethod"), "{err}");
+    }
+
     #[test]
     fn test_algorithm_detection_v5_r5() {
         let obj = make_encrypt_dict_obj("Standard", 5, 5, &[0u8; 32], &[0u8; 32], -1);
@@ -1119,11 +1547,12 @@ mod tests {
         assert_eq!(ed.key_length_bytes(), 5); // 40 bits
     }
 
+    /// Table 20: `/Length` "Default value: 40", for versions 2 and 3.
     #[test]
     fn test_key_length_bytes_default_v2() {
         let obj = make_encrypt_dict_obj("Standard", 2, 3, &[0u8; 32], &[0u8; 32], -1);
         let ed = EncryptDict::from_object(&obj).unwrap();
-        assert_eq!(ed.key_length_bytes(), 16); // 128 bits
+        assert_eq!(ed.key_length_bytes(), 5); // 40 bits
     }
 
     #[test]
@@ -1140,9 +1569,17 @@ mod tests {
         assert_eq!(ed.key_length_bytes(), 32); // 256 bits
     }
 
+    /// Table 20: `/Length` applies to versions 2 and 3 and defaults to 40.
+    #[test]
+    fn test_key_length_bytes_default_v3() {
+        let obj = make_encrypt_dict_obj("Standard", 3, 3, &[0u8; 32], &[0u8; 32], -1);
+        let ed = EncryptDict::from_object(&obj).unwrap();
+        assert_eq!(ed.key_length_bytes(), 5); // 40 bits
+    }
+
     #[test]
     fn test_key_length_bytes_default_unknown_v() {
-        let obj = make_encrypt_dict_obj("Standard", 3, 3, &[0u8; 32], &[0u8; 32], -1);
+        let obj = make_encrypt_dict_obj("Standard", 7, 3, &[0u8; 32], &[0u8; 32], -1);
         let ed = EncryptDict::from_object(&obj).unwrap();
         assert_eq!(ed.key_length_bytes(), 16); // default 128 bits
     }
@@ -1165,6 +1602,12 @@ mod tests {
             user_encryption: None,
             perms: None,
             stream_crypt_method: None,
+            string_crypt_method: None,
+            streams_identity: false,
+            strings_identity: false,
+            embedded_file_crypt_method: None,
+            embedded_files_identity: false,
+            crypt_filter_methods: std::collections::HashMap::new(),
         };
         let obj = ed.to_object();
         let dict = obj.as_dict().unwrap();
@@ -1194,6 +1637,12 @@ mod tests {
             user_encryption: None,
             perms: None,
             stream_crypt_method: None,
+            string_crypt_method: None,
+            streams_identity: false,
+            strings_identity: false,
+            embedded_file_crypt_method: None,
+            embedded_files_identity: false,
+            crypt_filter_methods: std::collections::HashMap::new(),
         };
         let obj = ed.to_object();
         let dict = obj.as_dict().unwrap();
@@ -1218,6 +1667,12 @@ mod tests {
             user_encryption: None,
             perms: None,
             stream_crypt_method: None,
+            string_crypt_method: None,
+            streams_identity: false,
+            strings_identity: false,
+            embedded_file_crypt_method: None,
+            embedded_files_identity: false,
+            crypt_filter_methods: std::collections::HashMap::new(),
         };
         let obj = ed.to_object();
         let dict = obj.as_dict().unwrap();
@@ -1242,6 +1697,12 @@ mod tests {
             user_encryption: Some(vec![0u8; 32]),
             perms: Some(vec![0u8; 16]),
             stream_crypt_method: None,
+            string_crypt_method: None,
+            streams_identity: false,
+            strings_identity: false,
+            embedded_file_crypt_method: None,
+            embedded_files_identity: false,
+            crypt_filter_methods: std::collections::HashMap::new(),
         };
         let obj = ed.to_object();
         let dict = obj.as_dict().unwrap();
@@ -1358,7 +1819,7 @@ mod tests {
 
     // === EncryptDictBuilder tests ===
 
-    #[cfg(feature = "legacy-crypto")]
+    #[cfg(legacy_crypto)]
     #[test]
     fn test_builder_rc4_40() {
         let file_id = vec![0u8; 16];
@@ -1376,7 +1837,7 @@ mod tests {
         assert!(ed.encrypt_metadata);
     }
 
-    #[cfg(feature = "legacy-crypto")]
+    #[cfg(legacy_crypto)]
     #[test]
     fn test_builder_rc4_128() {
         let file_id = vec![0u8; 16];
@@ -1389,7 +1850,7 @@ mod tests {
         assert_eq!(ed.length, Some(128)); // 16 * 8
     }
 
-    #[cfg(feature = "legacy-crypto")]
+    #[cfg(legacy_crypto)]
     #[test]
     fn test_builder_aes128() {
         let file_id = vec![0u8; 16];
@@ -1416,7 +1877,7 @@ mod tests {
         assert_eq!(ed.length, Some(256)); // 32 * 8
     }
 
-    #[cfg(feature = "legacy-crypto")]
+    #[cfg(legacy_crypto)]
     #[test]
     fn test_builder_owner_password_defaults_to_user() {
         let file_id = vec![0u8; 16];
@@ -1429,7 +1890,7 @@ mod tests {
         assert!(!ed.owner_password.is_empty());
     }
 
-    #[cfg(feature = "legacy-crypto")]
+    #[cfg(legacy_crypto)]
     #[test]
     fn test_builder_default_permissions() {
         let file_id = vec![0u8; 16];
@@ -1489,6 +1950,12 @@ mod tests {
             user_encryption: None,
             perms: None,
             stream_crypt_method: None,
+            string_crypt_method: None,
+            streams_identity: false,
+            strings_identity: false,
+            embedded_file_crypt_method: None,
+            embedded_files_identity: false,
+            crypt_filter_methods: std::collections::HashMap::new(),
         };
         let obj = original.to_object();
         let parsed = EncryptDict::from_object(&obj).unwrap();
@@ -1516,6 +1983,12 @@ mod tests {
             user_encryption: None,
             perms: None,
             stream_crypt_method: None,
+            string_crypt_method: None,
+            streams_identity: false,
+            strings_identity: false,
+            embedded_file_crypt_method: None,
+            embedded_files_identity: false,
+            crypt_filter_methods: std::collections::HashMap::new(),
         };
         let obj = original.to_object();
         let parsed = EncryptDict::from_object(&obj).unwrap();
@@ -1528,7 +2001,7 @@ mod tests {
     #[test]
     fn test_v4_cfm_v2_selects_rc4_128() {
         // V=4 with CFM=V2 means RC4-128, NOT AES-128.
-        // This is the exact case from issue #202 (OpenPDF 1.3.26).
+        // This is the exact case from an earlier report (OpenPDF 1.3.26).
         let ed = EncryptDict {
             filter: "Standard".to_string(),
             sub_filter: None,
@@ -1543,6 +2016,12 @@ mod tests {
             user_encryption: None,
             perms: None,
             stream_crypt_method: Some("V2".to_string()),
+            string_crypt_method: Some("V2".to_string()),
+            streams_identity: false,
+            strings_identity: false,
+            embedded_file_crypt_method: None,
+            embedded_files_identity: false,
+            crypt_filter_methods: std::collections::HashMap::new(),
         };
         assert_eq!(ed.algorithm().unwrap(), Algorithm::Rc4_128);
     }
@@ -1564,11 +2043,131 @@ mod tests {
             user_encryption: None,
             perms: None,
             stream_crypt_method: Some("V2".to_string()),
+            string_crypt_method: Some("V2".to_string()),
+            streams_identity: false,
+            strings_identity: false,
+            embedded_file_crypt_method: None,
+            embedded_files_identity: false,
+            crypt_filter_methods: std::collections::HashMap::new(),
         };
         let obj = original.to_object();
         let parsed = EncryptDict::from_object(&obj).unwrap();
         assert_eq!(parsed.version, 4);
         assert_eq!(parsed.stream_crypt_method.as_deref(), Some("V2"));
         assert_eq!(parsed.algorithm().unwrap(), Algorithm::Rc4_128);
+    }
+
+    /// Table 20: RC4-40 is R 2 unless a "revision 3 or greater" permission
+    /// (Table 22 bits 9-12) is cleared, then R 3; the returned key is the one
+    /// that revision derives, so the writer encrypts under the key a reader
+    /// will derive.
+    #[cfg(legacy_crypto)]
+    #[test]
+    fn test_rc4_40_revision_follows_the_revision_3_permission_bits() {
+        let all: i32 = -4;
+        for (permissions, revision) in [
+            (all, 2),
+            (all & !(1 << 8), 3),
+            (all & !(1 << 9), 3),
+            (all & !(1 << 10), 3),
+            (all & !(1 << 11), 3),
+            (all & !(1 << 4), 2),
+        ] {
+            let (dict, key) = EncryptDictBuilder::new(Algorithm::RC4_40)
+                .user_password(b"u")
+                .owner_password(b"o")
+                .permissions(permissions)
+                .build_with_key(b"file-id")
+                .expect("build");
+            assert_eq!(dict.revision, revision, "P = {permissions}");
+            assert_eq!(dict.version, 1);
+            let derived = algorithms::compute_encryption_key(
+                b"u",
+                &dict.owner_password,
+                permissions,
+                b"file-id",
+                revision,
+                5,
+                true,
+            )
+            .expect("key");
+            assert_eq!(key.as_deref(), Some(derived.as_slice()));
+            assert_eq!(dict.algorithm().expect("algorithm"), Algorithm::RC4_40);
+        }
+    }
+
+    /// The dictionary builder and the write handler are a pair: the handler
+    /// must encrypt under the key the dictionary's revision derives, for every
+    /// permission value (RC4-40 is R2 or R3 by its permissions).
+    #[cfg(legacy_crypto)]
+    #[test]
+    fn test_write_handler_and_dictionary_builder_agree_on_the_rc4_40_key() {
+        for permissions in [-4, -4 & !(1 << 10), -4 & !(1 << 4)] {
+            let (dict, key) = EncryptDictBuilder::new(Algorithm::RC4_40)
+                .user_password(b"u")
+                .owner_password(b"o")
+                .permissions(permissions)
+                .build_with_key(b"file-id")
+                .expect("build");
+            let handler = EncryptionWriteHandler::new(
+                b"u",
+                &dict.owner_password,
+                permissions,
+                b"file-id",
+                Algorithm::RC4_40,
+                true,
+            )
+            .expect("handler");
+            assert_eq!(
+                Some(handler.encryption_key()),
+                key.as_deref(),
+                "P = {permissions}, R = {}",
+                dict.revision
+            );
+        }
+    }
+
+    /// `/EncryptMetadata false` needs crypt filters; RC4 is refused rather
+    /// than written with metadata a reader would try to decrypt.
+    #[cfg(legacy_crypto)]
+    #[test]
+    fn test_clear_metadata_is_refused_for_rc4_and_written_for_aes() {
+        for algorithm in [Algorithm::RC4_40, Algorithm::Rc4_128] {
+            let result = EncryptDictBuilder::new(algorithm)
+                .encrypt_metadata(false)
+                .build(b"id");
+            assert!(result.is_err(), "{algorithm:?}");
+        }
+        let dict = EncryptDictBuilder::new(Algorithm::Aes128)
+            .encrypt_metadata(false)
+            .build(b"id")
+            .expect("aes");
+        assert!(!dict.encrypt_metadata);
+    }
+
+    /// An R6 dictionary carries a `/Perms` made under the file key it wraps,
+    /// for the `/P` and `/EncryptMetadata` it states.
+    #[test]
+    fn test_aes256_dictionary_has_perms_for_its_own_p_and_metadata_flag() {
+        for encrypt_metadata in [true, false] {
+            let (dict, key) = EncryptDictBuilder::new(Algorithm::Aes256)
+                .user_password(b"u")
+                .owner_password(b"o")
+                .permissions(-3904)
+                .encrypt_metadata(encrypt_metadata)
+                .build_with_key(b"id")
+                .expect("build");
+            let key = key.expect("R6 returns its file key");
+            let perms = dict.perms.expect("/Perms");
+            assert_eq!(perms.len(), 16);
+            assert_eq!(
+                algorithms::perms_are_consistent(&key, &perms, -3904, encrypt_metadata),
+                Some(true)
+            );
+            assert_eq!(
+                algorithms::perms_are_consistent(&key, &perms, -3904 ^ 0x10, encrypt_metadata),
+                Some(false)
+            );
+        }
     }
 }

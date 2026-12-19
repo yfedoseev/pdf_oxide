@@ -16,6 +16,7 @@ package pdfoxide
 // success-path assertions.
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -25,6 +26,9 @@ import (
 func isUnsupportedError(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, ErrUnsupported) {
+		return true
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "unsupported") ||

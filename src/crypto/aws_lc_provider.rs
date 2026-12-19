@@ -27,7 +27,7 @@
 //! | ECDSA P-256 / P-384 verify | ✅ | implemented |
 //! | OS RNG | ✅ | `aws_lc_rs::rand::SystemRandom` |
 //!
-//! Issue #236.
+//! An earlier report.
 
 use aws_lc_rs::cipher::{
     DecryptingKey, EncryptingKey, EncryptionContext, PaddedBlockDecryptingKey,
@@ -338,6 +338,32 @@ impl SignatureVerifier for AwsLcVerifier {
         let scheme: &dyn signature::VerificationAlgorithm = match curve {
             EcCurve::P256 => &ECDSA_P256_SHA256_ASN1,
             EcCurve::P384 => &ECDSA_P384_SHA384_ASN1,
+        };
+        let key = UnparsedPublicKey::new(scheme, pubkey_sec1);
+        key.verify(message, signature_der)
+            .map_err(|_| Error::Verification("ECDSA signature did not verify"))
+    }
+
+    fn verify_ecdsa_with_hash(
+        &self,
+        curve: EcCurve,
+        hash: HashAlgorithm,
+        pubkey_sec1: &[u8],
+        message: &[u8],
+        signature_der: &[u8],
+    ) -> Result<()> {
+        let scheme: &dyn signature::VerificationAlgorithm = match (curve, hash) {
+            (EcCurve::P256, HashAlgorithm::Sha256) => &ECDSA_P256_SHA256_ASN1,
+            (EcCurve::P256, HashAlgorithm::Sha384) => &signature::ECDSA_P256_SHA384_ASN1,
+            (EcCurve::P256, HashAlgorithm::Sha512) => &signature::ECDSA_P256_SHA512_ASN1,
+            (EcCurve::P384, HashAlgorithm::Sha256) => &signature::ECDSA_P384_SHA256_ASN1,
+            (EcCurve::P384, HashAlgorithm::Sha384) => &ECDSA_P384_SHA384_ASN1,
+            (EcCurve::P384, HashAlgorithm::Sha512) => &signature::ECDSA_P384_SHA512_ASN1,
+            _ => {
+                return Err(Error::Backend(
+                    "ECDSA verification supports SHA-256, SHA-384 and SHA-512",
+                ))
+            },
         };
         let key = UnparsedPublicKey::new(scheme, pubkey_sec1);
         key.verify(message, signature_der)

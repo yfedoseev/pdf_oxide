@@ -12,6 +12,7 @@
 
 import { promises as fs } from 'fs';
 import { dirname } from 'path';
+import { getNative } from '../native-loader.js';
 import {
   BaseManager,
   type ManagerOptions,
@@ -21,6 +22,7 @@ import {
   type PdfDocumentHandle,
   type TextRegion,
 } from '../types/manager-types.js';
+import { documentCall, nativeFunction } from './unavailable.js';
 
 export type { OcrBatchResult, OcrResult, TextRegion };
 // Re-export types for convenience
@@ -67,7 +69,8 @@ export interface OcrSpan {
 export interface OcrPageAnalysis {
   pageIndex: number;
   needsOcr: boolean;
-  confidence: number;
+  /** Recognition confidence, or `null` when the analysis ran no recognition. */
+  confidence: number | null;
   spanCount: number;
   text: string;
 }
@@ -92,11 +95,7 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
 
   constructor(document: PdfDocumentHandle, options?: ManagerOptions) {
     super(document, options);
-    try {
-      this.native = require('../../index.node');
-    } catch {
-      this.native = null;
-    }
+    this.native = getNative();
   }
 
   // ==========================================================================
@@ -104,15 +103,15 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
   // ==========================================================================
 
   /**
-   * Initialize OCR engine with specified configuration
+   * Create the OCR engine from the detection model, recognition model and
+   * character dictionary files (see `prefetchModels` for fetching them).
+   * Fails when the library was built without OCR support.
    */
-  async initializeEngine(
-    detectionThreshold: number = 0.5,
-    recognitionThreshold: number = 0.5,
-    maxSideLen: number = 960,
-    useGpu: boolean = false,
-    gpuDeviceId: number = 0
-  ): Promise<boolean> {
+  async initializeEngine(models: {
+    detModelPath: string;
+    recModelPath: string;
+    dictPath: string;
+  }): Promise<boolean> {
     try {
       this.recordOperation();
 
@@ -120,25 +119,13 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
         return true;
       }
 
-      this.ocrEngine = await (this.document as any)?.createOcrEngine(
-        detectionThreshold,
-        recognitionThreshold,
-        maxSideLen,
-        useGpu,
-        gpuDeviceId
+      this.ocrEngine = getNative().createOCREngine(
+        models.detModelPath,
+        models.recModelPath,
+        models.dictPath
       );
-
-      if (this.ocrEngine) {
-        this.emit('ocr-engine-initialized', {
-          useGpu,
-          gpuDeviceId,
-          detectionThreshold,
-          recognitionThreshold,
-        });
-        return true;
-      }
-
-      return false;
+      this.emit('ocr-engine-initialized', { ...models });
+      return true;
     } catch (error) {
       this.recordError(error instanceof Error ? error : new Error(String(error)));
       throw error;
@@ -153,7 +140,7 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
       this.recordOperation();
 
       if (this.ocrEngine) {
-        await (this.document as any)?.destroyOcrEngine(this.ocrEngine);
+        getNative().freeOCREngine(this.ocrEngine);
         this.ocrEngine = null;
         this.emit('ocr-engine-destroyed', { timestamp: Date.now() });
       }
@@ -173,7 +160,12 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
   async pageNeedsOcr(pageIndex: number): Promise<boolean> {
     try {
       this.recordOperation();
-      return (await (this.document as any)?.pageNeedsOcr(pageIndex)) || false;
+      return await documentCall(
+        this.document,
+        'pageNeedsOcr',
+        'OcrManager.pageNeedsOcr',
+        pageIndex
+      );
     } catch (error) {
       this.recordError(error instanceof Error ? error : new Error(String(error)));
       throw error;
@@ -191,7 +183,7 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
         throw new Error('OCR engine not initialized. Call initializeEngine() first.');
       }
 
-      const text = await (this.document as any)?.recognizePage(pageIndex, this.ocrEngine);
+      const text = (this.document as any).ocrExtractText(pageIndex, this.ocrEngine);
 
       this.emit('page-recognized', {
         pageIndex,
@@ -199,7 +191,7 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
         timestamp: Date.now(),
       });
 
-      return text || '';
+      return text;
     } catch (error) {
       this.recordError(error instanceof Error ? error : new Error(String(error)));
       throw error;
@@ -214,10 +206,15 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
       this.recordOperation();
 
       if (!this.ocrEngine) {
-        return 0;
+        throw new Error('OCR engine not initialized. Call initializeEngine() first.');
       }
 
-      return (await (this.document as any)?.getOcrConfidence(pageIndex)) || 0;
+      return await documentCall(
+        this.document,
+        'getOcrConfidence',
+        'OcrManager.getOcrConfidence',
+        pageIndex
+      );
     } catch (error) {
       this.recordError(error instanceof Error ? error : new Error(String(error)));
       throw error;
@@ -232,12 +229,18 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
       this.recordOperation();
 
       if (!this.ocrEngine) {
-        return [];
+        throw new Error('OCR engine not initialized. Call initializeEngine() first.');
       }
 
-      const regions = await (this.document as any)?.detectTextRegions(pageIndex, this.ocrEngine);
+      const regions = await documentCall(
+        this.document,
+        'detectTextRegions',
+        'OcrManager.detectTextRegions',
+        pageIndex,
+        this.ocrEngine
+      );
 
-      return regions || [];
+      return regions;
     } catch (error) {
       this.recordError(error instanceof Error ? error : new Error(String(error)));
       throw error;
@@ -259,7 +262,13 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
         throw new Error('OCR engine not initialized');
       }
 
-      const result = await (this.document as any)?.setOcrLanguage(this.ocrEngine, language);
+      const result = await documentCall(
+        this.document,
+        'setOcrLanguage',
+        'OcrManager.setOcrLanguage',
+        this.ocrEngine,
+        language
+      );
 
       if (result) {
         this.currentLanguage = (language as OcrLanguage) || OcrLanguage.ENGLISH;
@@ -301,8 +310,11 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
     try {
       this.recordOperation();
 
-      const languages =
-        (await (this.document as any)?.getAvailableLanguages()) || Object.values(OcrLanguage);
+      const languages = await documentCall(
+        this.document,
+        'getAvailableLanguages',
+        'OcrManager.getAvailableLanguages'
+      );
 
       return languages;
     } catch (error) {
@@ -322,7 +334,13 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
     try {
       this.recordOperation();
 
-      const result = await (this.document as any)?.preprocessPage(pageIndex, preprocessingType);
+      const result = await documentCall(
+        this.document,
+        'preprocessPage',
+        'OcrManager.preprocessPage',
+        pageIndex,
+        preprocessingType
+      );
 
       this.preprocessingType = preprocessingType;
       this.emit('page-preprocessed', {
@@ -519,7 +537,12 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
         return 'not_initialized';
       }
 
-      return (await (this.document as any)?.getEngineStatus(this.ocrEngine)) || 'unknown';
+      return await documentCall(
+        this.document,
+        'getEngineStatus',
+        'OcrManager.getEngineStatus',
+        this.ocrEngine
+      );
     } catch (error) {
       this.recordError(error instanceof Error ? error : new Error(String(error)));
       throw error;
@@ -556,10 +579,12 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
       return cached;
     }
 
-    let result = '';
-    if ((this.document as any)?.extractText) {
-      result = (this.document as any).extractText(pageIndex) || '';
-    }
+    const result: string = await documentCall(
+      this.document,
+      'extractText',
+      'OcrManager.extractText',
+      pageIndex
+    );
     this.setCached(cacheKey, result);
     this.emit('textExtracted', pageIndex, result.length);
     return result;
@@ -576,18 +601,19 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
       return cached;
     }
 
-    let text = '';
-    let needsOcr = false;
+    const text: string = await documentCall(
+      this.document,
+      'extractText',
+      'OcrManager.analyzePage',
+      pageIndex
+    );
+    const needsOcr = !text || text.trim().length < 10;
 
-    if ((this.document as any)?.extractText) {
-      text = (this.document as any).extractText(pageIndex) || '';
-      needsOcr = !text || text.trim().length < 10;
-    }
-
+    // No recognition runs here, so there is no recognition confidence to report.
     const result: OcrPageAnalysis = {
       pageIndex,
       needsOcr,
-      confidence: needsOcr ? 0.0 : 0.95,
+      confidence: null,
       spanCount: text.split(' ').length || 0,
       text,
     };
@@ -608,7 +634,11 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
     }
 
     const results: OcrPageAnalysis[] = [];
-    const pageCount = (this.document as any)?.pageCount || 0;
+    const pageCount: number = await documentCall(
+      this.document,
+      'pageCount',
+      'OcrManager.analyzeDocument'
+    );
 
     for (let i = 0; i < pageCount; i++) {
       const analysis = await this.analyzePage(i, config);
@@ -632,15 +662,12 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
       return cached;
     }
 
-    let spans: OcrSpan[] = [];
-    if (this.native?.extract_spans) {
-      try {
-        const spansJson = this.native.extract_spans(pageIndex) ?? [];
-        spans = spansJson.length > 0 ? spansJson.map((json: string) => JSON.parse(json)) : [];
-      } catch {
-        spans = [];
-      }
-    }
+    const spansJson: string[] = nativeFunction(
+      this.native,
+      'extract_spans',
+      'OcrManager.extractSpans'
+    )(pageIndex);
+    const spans: OcrSpan[] = spansJson.map((json: string) => JSON.parse(json));
 
     this.setCached(cacheKey, spans);
     this.emit('spansExtracted', { page: pageIndex, count: spans.length });
@@ -652,15 +679,8 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
    * From root-level OCRManager
    */
   async isAvailable(): Promise<boolean> {
-    const cacheKey = 'ocr:available';
-    const cached = this.getCached<boolean>(cacheKey);
-    if (cached !== undefined) {
-      return cached;
-    }
-
-    const result = this.native ? true : false;
-    this.setCached(cacheKey, result);
-    return result;
+    // The native module reports whether it was built with OCR.
+    return Boolean(nativeFunction(this.native, 'prefetchAvailable', 'OcrManager.isAvailable')());
   }
 
   /**
@@ -674,14 +694,11 @@ export class OcrManager extends BaseManager<PdfDocumentHandle> {
       return cached;
     }
 
-    let version = '0.0.0';
-    if (this.native?.get_ocr_version) {
-      try {
-        version = this.native.get_ocr_version() ?? '0.0.0';
-      } catch {
-        version = '0.0.0';
-      }
-    }
+    const version: string = nativeFunction(
+      this.native,
+      'get_ocr_version',
+      'OcrManager.getVersion'
+    )();
 
     this.setCached(cacheKey, version);
     return version;

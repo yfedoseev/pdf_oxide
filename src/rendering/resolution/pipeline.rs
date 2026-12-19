@@ -224,110 +224,20 @@ fn eval_separation_alt_cmyk(
     tint: Option<f32>,
     ctx: &ResolutionContext,
 ) -> Option<[f32; 4]> {
-    use crate::object::Object;
     let tint = tint?;
     let alt_cs = arr.get(2)?;
     if alt_cs.as_name() != Some("DeviceCMYK") && alt_cs.as_name() != Some("CMYK") {
         return None;
     }
-    let func_obj_raw = arr.get(3)?;
-    let func_obj_owned;
-    let func_obj: &Object = match ctx.doc.resolve_object(func_obj_raw) {
-        Ok(resolved) => {
-            func_obj_owned = resolved;
-            &func_obj_owned
-        },
-        Err(_) => func_obj_raw,
+    // Any function type (Table 38), through the one evaluator shadings,
+    // images and the composite colour use, prepared once per page. A
+    // transform giving fewer than four components is not a CMYK tint
+    // transform.
+    let out = super::color::eval_tint_transform(arr.get(3)?, &[tint], ctx)?;
+    let [c, m, y, k, ..] = out.as_slice() else {
+        return None;
     };
-    let func_dict = func_obj.as_dict()?;
-    let func_type = func_dict.get("FunctionType").and_then(|o| o.as_integer())?;
-    match func_type {
-        2 => {
-            // Type 2 exponential: y_j = C0_j + tint^N * (C1_j - C0_j).
-            let n = func_dict
-                .get("N")
-                .and_then(|o| o.as_real().or_else(|| o.as_integer().map(|i| i as f64)))
-                .unwrap_or(1.0) as f32;
-            let c0 = func_dict.get("C0").and_then(|o| o.as_array());
-            let c1 = func_dict.get("C1").and_then(|o| o.as_array());
-            let pow = if n == 1.0 { tint } else { tint.powf(n) };
-            let mut out = [0.0f32; 4];
-            for j in 0..4 {
-                let c0j = c0
-                    .and_then(|a| a.get(j))
-                    .and_then(|o| o.as_real().or_else(|| o.as_integer().map(|i| i as f64)))
-                    .unwrap_or(0.0) as f32;
-                let c1j = c1
-                    .and_then(|a| a.get(j))
-                    .and_then(|o| o.as_real().or_else(|| o.as_integer().map(|i| i as f64)))
-                    .unwrap_or(if j == 3 { 0.0 } else { 1.0 }) as f32;
-                out[j] = (c0j + pow * (c1j - c0j)).clamp(0.0, 1.0);
-            }
-            Some(out)
-        },
-        4 => {
-            // Type 4 PostScript calculator: invoke the shared evaluator.
-            let Object::Stream { dict, .. } = func_obj else {
-                return None;
-            };
-            let bytes = func_obj.decode_stream_data().ok()?;
-            let domain = dict
-                .get("Domain")
-                .and_then(|o| o.as_array())
-                .map(|a| {
-                    a.as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| {
-                            let lo = c[0]
-                                .as_real()
-                                .or_else(|| c[0].as_integer().map(|i| i as f64))
-                                .unwrap_or(0.0);
-                            let hi = c[1]
-                                .as_real()
-                                .or_else(|| c[1].as_integer().map(|i| i as f64))
-                                .unwrap_or(1.0);
-                            [lo, hi]
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let range = dict
-                .get("Range")
-                .and_then(|o| o.as_array())
-                .map(|a| {
-                    a.as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| {
-                            let lo = c[0]
-                                .as_real()
-                                .or_else(|| c[0].as_integer().map(|i| i as f64))
-                                .unwrap_or(0.0);
-                            let hi = c[1]
-                                .as_real()
-                                .or_else(|| c[1].as_integer().map(|i| i as f64))
-                                .unwrap_or(1.0);
-                            [lo, hi]
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let inputs = vec![tint as f64];
-            let out =
-                crate::functions::evaluate_type4_clamped(&bytes, &inputs, &domain, &range).ok()?;
-            if out.len() < 4 {
-                return None;
-            }
-            Some([
-                out[0].clamp(0.0, 1.0) as f32,
-                out[1].clamp(0.0, 1.0) as f32,
-                out[2].clamp(0.0, 1.0) as f32,
-                out[3].clamp(0.0, 1.0) as f32,
-            ])
-        },
-        _ => None,
-    }
+    Some([c, m, y, k].map(|v| v.clamp(0.0, 1.0)))
 }
 
 #[cfg(test)]

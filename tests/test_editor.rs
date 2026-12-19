@@ -1,6 +1,6 @@
 //! Integration tests for PDF editing functionality.
 
-use pdf_oxide::editor::{DocumentEditor, DocumentInfo, EditableDocument, SaveOptions};
+use pdf_oxide::editor::{DocumentEditor, DocumentInfo, SaveOptions};
 use pdf_oxide::writer::{DocumentBuilder, DocumentMetadata, PageSize};
 use std::fs;
 use tempfile::tempdir;

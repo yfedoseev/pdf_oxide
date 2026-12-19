@@ -1,8 +1,7 @@
-//! RFC 5035 ESS `signing-certificate-v2` signed attribute (#235,
-//! feature plan §4.4, TODO #3).
+//! RFC 5035 ESS `signing-certificate-v2` signed attribute.
 //!
 //! CAdES-B-B / PAdES-B-B *mandate* this signed attribute (the one true
-//! gap in the crate's prior B-B claim — feature plan §2.2). It binds the
+//! gap in the crate's earlier B-B claim). It binds the
 //! signature to the exact signer certificate via a hash + issuer/serial.
 //!
 //! ```text
@@ -23,11 +22,11 @@
 //! Strict DER: a `hashAlgorithm` equal to its DEFAULT (`id-sha256`)
 //! **must be omitted** (RFC 5035 + X.690 §11.5); for SHA-384/512 the
 //! `AlgorithmIdentifier` is encoded with *absent* parameters (RFC 5754).
-//! The cert hash is taken via the active [`crypto`] provider so #230 /
+//! The cert hash is taken via the active [`crypto`] provider so an earlier report /
 //! FIPS policy is honoured (no direct `sha2::`). This module only
 //! *builds* the attribute (a pure `cert_der + digest → DER` step,
 //! round-trip-verifiable here); splicing it into the signed attributes
-//! and the EU-DSS conformance check are the wiring step (TODO #4).
+//! and the EU-DSS conformance check are the sign path's concern.
 
 use crate::crypto::{self, HashAlgorithm};
 use crate::error::{Error, Result};
@@ -77,7 +76,7 @@ fn hash_alg_id(d: DigestAlgorithm) -> Option<Vec<u8>> {
 ///   issuer/serial cannot be re-encoded.
 /// - the crypto provider's error if it refuses the digest (fail-loud —
 ///   never substitute a different hash; the ESS hash must match the
-///   signature digest, feature plan §8).
+///   signature digest).
 pub fn build_signing_certificate_v2(
     cert_der: &[u8],
     digest_alg: DigestAlgorithm,

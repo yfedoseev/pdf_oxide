@@ -2,7 +2,7 @@
 //!
 //! Tests the ability to create parent/child field structures in PDF documents.
 
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, FormFieldType, ParentFieldConfig};
+use pdf_oxide::editor::{DocumentEditor, FormFieldType, ParentFieldConfig};
 use pdf_oxide::geometry::Rect;
 use pdf_oxide::writer::form_fields::TextFieldWidget;
 use std::fs;

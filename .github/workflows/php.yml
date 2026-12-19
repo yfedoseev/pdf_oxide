@@ -28,8 +28,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # Cached cdylib path that the PHP integration tests pick up
-  # via PDF_OXIDE_CDYLIB_PATH (see php/tests/bootstrap.php).
-  PDF_OXIDE_CDYLIB_DIR: ${{ github.workspace }}/target/release
+  # via PDF_OXIDE_LIB_PATH (see php/tests/bootstrap.php).
+  PDF_OXIDE_LIB_DIR: ${{ github.workspace }}/target/release
 
 # Least-privilege default token (OpenSSF Scorecard Token-Permissions). Jobs
 # opt into wider scopes only where they actually need them.
@@ -40,6 +40,9 @@ jobs:
   # Per-cell test job. Builds the cdylib once and runs Unit + Integration.
   test:
     name: PHP ${{ matrix.php-version }} on ${{ matrix.os }}
+    # A cold cache (any Cargo.toml change) builds the release library from
+    # nothing: on a Windows runner that alone takes most of half an hour.
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -47,20 +50,28 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         # v0.3.55 baseline: PHP 8.2–8.5 × Linux/macOS/Windows = 12 cells.
         # PHP 8.1 dropped — EOL 2025-11.
+        # PHP 8.2 dropped — its security support ends 2026-12-31, and
+        # PHPUnit 12 needs 8.3.
         # PHP 8.5 added — GA 2025-11-20.
+        # PHP 8.6 added — GA 2026-11-19.
         # aarch64 deliberately deferred to v0.3.56 (too-few runners).
-        php-version: ['8.2', '8.3', '8.4', '8.5']
+        php-version: ['8.3', '8.4', '8.5', '8.6']
+        # One cell measures the PHP layer's coverage (pcov, Clover report).
+        include:
+          - os: ubuntu-latest
+            php-version: '8.4'
+            coverage: true
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up PHP ${{ matrix.php-version }}
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2.40.0
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: ${{ matrix.php-version }}
           extensions: ffi, mbstring, json
           ini-values: ffi.enable=true, memory_limit=512M
-          coverage: none
+          coverage: ${{ matrix.coverage && 'pcov' || 'none' }}
           tools: composer:v2
         env:
           # setup-php does not patch a pre-installed PHP by default. The
@@ -71,30 +82,52 @@ jobs:
           update: true
 
       - name: Set up Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Cache Cargo registry
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache Cargo index
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/git
           key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache Cargo build
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: ${{ runner.os }}-cargo-build-release-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-build-release-php-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-build-release-
+            ${{ runner.os }}-cargo-build-release-php-
 
       - name: Build cdylib (release)
         # PHP CI must build the cdylib with the SAME features that ship
@@ -102,33 +135,33 @@ jobs:
         # suite exercises the same surface end users will load. The
         # canonical "shipped binding cdylib" feature set is taken from
         # release.yml line 417.
-        run: cargo build --release --lib --features ocr,rendering,signatures,barcodes,tsa-client,system-fonts
+        run: cargo rustc --release --lib --crate-type cdylib --crate-type staticlib --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
 
       - name: Compute cdylib path (POSIX)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == "Linux" ]]; then
-            CDYLIB="$PDF_OXIDE_CDYLIB_DIR/libpdf_oxide.so"
+            CDYLIB="$PDF_OXIDE_LIB_DIR/libpdf_oxide.so"
           else
-            CDYLIB="$PDF_OXIDE_CDYLIB_DIR/libpdf_oxide.dylib"
+            CDYLIB="$PDF_OXIDE_LIB_DIR/libpdf_oxide.dylib"
           fi
           test -f "$CDYLIB" || { echo "::error::cdylib not produced at $CDYLIB"; exit 1; }
-          echo "PDF_OXIDE_CDYLIB_PATH=$CDYLIB" >> "$GITHUB_ENV"
+          echo "PDF_OXIDE_LIB_PATH=$CDYLIB" >> "$GITHUB_ENV"
 
       - name: Compute cdylib path (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $candidate = Join-Path $env:PDF_OXIDE_CDYLIB_DIR 'pdf_oxide.dll'
+          $candidate = Join-Path $env:PDF_OXIDE_LIB_DIR 'pdf_oxide.dll'
           if (-not (Test-Path $candidate)) {
-            $candidate = Join-Path $env:PDF_OXIDE_CDYLIB_DIR 'libpdf_oxide.dll'
+            $candidate = Join-Path $env:PDF_OXIDE_LIB_DIR 'libpdf_oxide.dll'
           }
           if (-not (Test-Path $candidate)) {
-            Write-Error "cdylib not produced under $env:PDF_OXIDE_CDYLIB_DIR"
+            Write-Error "cdylib not produced under $env:PDF_OXIDE_LIB_DIR"
             exit 1
           }
-          echo "PDF_OXIDE_CDYLIB_PATH=$candidate" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
+          echo "PDF_OXIDE_LIB_PATH=$candidate" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
 
       - name: Validate composer.json
         working-directory: php
@@ -148,7 +181,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          find src tests scripts -name '*.php' -print0 | xargs -0 -n1 php -l > /tmp/php-lint.log 2>&1 || (cat /tmp/php-lint.log; exit 1)
+          find src tests scripts composer-plugin -name '*.php' -print0 | xargs -0 -n1 php -l > /tmp/php-lint.log 2>&1 || (cat /tmp/php-lint.log; exit 1)
           echo "All PHP files lint cleanly."
 
       - name: Run Unit testsuite (no cdylib needed)
@@ -156,28 +189,74 @@ jobs:
         run: vendor/bin/phpunit --testsuite=Unit
 
       - name: Run Integration testsuite (cdylib via env var)
+        if: ${{ ! matrix.coverage }}
         working-directory: php
         env:
-          PDF_OXIDE_CDYLIB_PATH: ${{ env.PDF_OXIDE_CDYLIB_PATH }}
+          PDF_OXIDE_LIB_PATH: ${{ env.PDF_OXIDE_LIB_PATH }}
         run: vendor/bin/phpunit --testsuite=Integration
 
-      # Core example (01-extract-text) runs on Linux/macOS/Windows with an
-      # output assertion — the cross-language cross-OS guard.
-      - name: Run PHP example (01-extract-text, with assertion)
+      # The measured cell runs Unit and Integration together under pcov,
+      # over src/ (phpunit.xml <source>).
+      - name: Run Unit and Integration testsuites with coverage
+        if: ${{ matrix.coverage }}
+        working-directory: php
+        env:
+          PDF_OXIDE_LIB_PATH: ${{ env.PDF_OXIDE_LIB_PATH }}
+        run: vendor/bin/phpunit --testsuite=Unit,Integration --coverage-clover coverage/clover.xml
+
+      - name: Check the PHP coverage report
+        if: ${{ matrix.coverage }}
+        run: python3 scripts/check_coverage_report.py php/coverage/clover.xml
+
+      - name: Upload PHP coverage to Codecov
+        if: ${{ matrix.coverage }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: php/coverage/clover.xml
+          flags: php
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+      # Installs the package into a throwaway consumer project through
+      # Composer (plugin, download, checksum verification, first use) against
+      # a local file:// release built from the cdylib above. POSIX only: the
+      # fixture builds its release with tar and python3.
+      - name: Run Packaging testsuite (consumer install)
+        if: runner.os != 'Windows'
+        working-directory: php
+        env:
+          PDF_OXIDE_LIB_PATH: ${{ env.PDF_OXIDE_LIB_PATH }}
+        run: vendor/bin/phpunit --testsuite=Packaging
+
+      # The curated examples (01-06) run on Linux/macOS/Windows, each
+      # asserting its output — the cross-language cross-OS guard.
+      - name: Run PHP examples (01-06, with assertions)
         shell: bash
         env:
-          PDF_OXIDE_CDYLIB_PATH: ${{ env.PDF_OXIDE_CDYLIB_PATH }}
+          PDF_OXIDE_LIB_PATH: ${{ env.PDF_OXIDE_LIB_PATH }}
         run: |
           set -uo pipefail
+          . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
           PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
-          out="$(php "$GITHUB_WORKSPACE/examples/php/01-extract-text/main.php" "$PDF" 2>&1)" \
-            || { echo "$out"; echo "ASSERT FAILED (exit)"; exit 1; }
-          echo "$out"
-          echo "$out" | grep -q "Pages:" || { echo "ASSERT FAILED: missing 'Pages:'"; exit 1; }
+          # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+          TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+          # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+          FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+          out_dir="${RUNNER_TEMP:-/tmp}"
+          php_ex() { # php_ex <example dir> <args...>
+            local dir="$1"; shift
+            php "$GITHUB_WORKSPACE/examples/php/$dir/main.php" "$@"
+          }
+          check 01-extract-text "Hello World" -- php_ex 01-extract-text "$TEXT"
+          check 02-convert-formats "Hello World" -- php_ex 02-convert-formats "$TEXT"
+          check 03-create-pdf "Text: Hello from pdf_oxide" -- php_ex 03-create-pdf "$out_dir/php_created.pdf"
+          check 04-search-text 'page 2: "World"' -- php_ex 04-search-text "$TEXT" "World"
+          check 05-extract-structured '"Hello" at' -- php_ex 05-extract-structured "$TEXT"
+          check 06-edit-document "Glyphs removed: 11" "Saved" -- php_ex 06-edit-document "$TEXT" "$out_dir/php_edited.pdf"
 
       - name: Upload test artifacts on failure
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: php-test-artifacts-${{ matrix.os }}-${{ matrix.php-version }}
           path: |
@@ -191,12 +270,13 @@ jobs:
   # Splits out of `test` so a style nit doesn't cost 12 cells of CI.
   lint:
     name: PHP lint (PHPStan + CS-Fixer)
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up PHP 8.4
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2.40.0
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: '8.4'
           extensions: ffi, mbstring, json
@@ -228,12 +308,13 @@ jobs:
   # Composer 2.4; zero extra dependency.
   audit:
     name: Composer security audit
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up PHP 8.4
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2.40.0
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: '8.4'
           extensions: ffi, mbstring, json

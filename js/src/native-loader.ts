@@ -1,8 +1,9 @@
 // Shared loader for the pdf-oxide native N-API module.
 //
-// The top-level index.ts owns the primary load, but standalone classes like
-// Timestamp and TsaClient need access too. Rather than plumb the module
-// object through every constructor, both files import `getNative()` here.
+// The top-level classes, the managers, the workers and standalone classes like
+// Timestamp and TsaClient all reach the addon through `getNative()` here, so a
+// native failure throws the same typed exception whichever of them made the
+// call.
 //
 // The loader resolves the prebuilt .node via the same prebuilds/<triple>
 // layout index.ts uses, with fallbacks for development builds.
@@ -11,6 +12,7 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { arch, platform } from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { mapFfiErrorCode, PdfException } from './errors.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -41,24 +43,71 @@ function prebuildPath(): string {
   return join(__dirname, rel);
 }
 
+const FFI_ERROR_CODE = /\(error code (\d+)\)/;
+
 /**
- * Returns the loaded native module, loading it on first call. Throws if the
- * prebuilt .node is missing and the development fallback also fails.
+ * Turns a native failure that carries a C ABI error code into the typed
+ * exception for that code, so `instanceof ParseException` and friends hold,
+ * with the code as `ffiCode` and the addon function that failed as `op`.
+ * Failures without a code pass through unchanged.
  */
-export function getNative(): NativeModule {
-  if (cached) return cached;
+function toTypedError(error: unknown, op: string): unknown {
+  if (error instanceof PdfException) {
+    error.op ??= op;
+    return error;
+  }
+  const match = error instanceof Error ? FFI_ERROR_CODE.exec(error.message) : null;
+  if (!match) return error;
+  const typed = mapFfiErrorCode(Number(match[1]), (error as Error).message);
+  typed.ffiCode = Number(match[1]);
+  typed.op = op;
+  return typed;
+}
+
+/** The native module with every function throwing typed exceptions. */
+function withTypedErrors(nativeModule: NativeModule): NativeModule {
+  const wrapped: NativeModule = {};
+  for (const key of Object.keys(nativeModule)) {
+    const member = nativeModule[key];
+    if (typeof member !== 'function') {
+      wrapped[key] = member;
+      continue;
+    }
+    wrapped[key] = function (this: unknown, ...args: unknown[]) {
+      try {
+        const result = member.apply(this, args);
+        return result instanceof Promise
+          ? result.catch((e) => Promise.reject(toTypedError(e, key)))
+          : result;
+      } catch (e) {
+        throw toTypedError(e, key);
+      }
+    };
+  }
+  return wrapped;
+}
+
+function loadAddon(): NativeModule {
   try {
-    cached = require(prebuildPath()) as NativeModule;
+    return require(prebuildPath()) as NativeModule;
   } catch (e) {
     if (process.env.NODE_ENV === 'development' || process.env.NAPI_DEV) {
       try {
-        cached = require('../build/Release/pdf_oxide.node') as NativeModule;
+        return require('../build/Release/pdf_oxide.node') as NativeModule;
       } catch {
         throw e;
       }
-    } else {
-      throw e;
     }
+    throw e;
   }
-  return cached as NativeModule;
+}
+
+/**
+ * Returns the loaded native module, loading it on first call; its functions
+ * throw typed exceptions. Throws if the prebuilt .node is missing and the
+ * development fallback also fails.
+ */
+export function getNative(): NativeModule {
+  cached ??= withTypedErrors(loadAddon());
+  return cached;
 }

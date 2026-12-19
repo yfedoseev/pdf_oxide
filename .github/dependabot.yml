@@ -1,3 +1,8 @@
+# Update policy: Dependabot opens weekly update PRs for every ecosystem it
+# supports (below); .github/workflows/outdated.yml runs monthly freshness
+# reports for the rest (cargo-outdated, sbt, Julia); R imports carry no version bound. Security updates
+# come out of band through the vulnerability scans in CI.
+# scripts/check_dependency_automation.py fails CI when a manifest is left out.
 version: 2
 updates:
   # Rust dependencies
@@ -11,6 +16,19 @@ updates:
       - "dependencies"
       - "rust"
     open-pull-requests-limit: 5
+    groups:
+      # The signatures stack is a pre-release chain (cms 0.3 pre, rsa 0.10
+      # rc, pkcs1 0.8 rc) that must move together; one PR updates all three.
+      signatures-prerelease-chain:
+        patterns: ["cms", "rsa", "pkcs1"]
+    # The JBIG2 and JPEG 2000 decoders are pinned exactly (`=`) to the
+    # versions the image tests were verified against; a PR that moves the
+    # pin is reviewed with a render sweep before it merges.
+    ignore:
+      # Kept on its 0.25 line until the font stack moves to one parser:
+      # patch updates still come through.
+      - dependency-name: "ttf-parser"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   # GitHub Actions
   - package-ecosystem: "github-actions"
@@ -45,6 +63,20 @@ updates:
       - "dependencies"
       - "go"
 
+  # Runnable Go examples: each has a go.mod of its own.
+  - package-ecosystem: "gomod"
+    directories:
+      - "/examples/go/*"
+      - "/examples/go/09-new-features/*"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "chore(deps)"
+    labels:
+      - "dependencies"
+      - "go"
+    open-pull-requests-limit: 3
+
   # NuGet / C# dependencies
   - package-ecosystem: "nuget"
     directory: "/csharp"
@@ -55,6 +87,20 @@ updates:
     labels:
       - "dependencies"
       - "dotnet"
+
+  # Runnable C# examples: each has a project file of its own.
+  - package-ecosystem: "nuget"
+    directories:
+      - "/examples/csharp/*"
+      - "/examples/csharp/09-new-features/*"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "chore(deps)"
+    labels:
+      - "dependencies"
+      - "dotnet"
+    open-pull-requests-limit: 3
 
   # Node.js native binding
   - package-ecosystem: "npm"
@@ -90,7 +136,7 @@ updates:
       - "ruby"
     open-pull-requests-limit: 5
 
-  # Maven / Java binding
+  # Java binding
   - package-ecosystem: "maven"
     directory: "/java"
     schedule:
@@ -99,9 +145,8 @@ updates:
       prefix: "chore(deps)"
     labels:
       - "dependencies"
-      - "java"
 
-  # Gradle / Kotlin binding
+  # Kotlin binding
   - package-ecosystem: "gradle"
     directory: "/kotlin"
     schedule:
@@ -110,24 +155,8 @@ updates:
       prefix: "chore(deps)"
     labels:
       - "dependencies"
-      - "kotlin"
 
-  # Composer / PHP binding. Two manifests: Packagist reads the one at the
-  # repo root, local dev uses php/ — they are kept in sync by hand, so both
-  # are watched.
-  - package-ecosystem: "composer"
-    directories:
-      - "/"
-      - "/php"
-    schedule:
-      interval: "weekly"
-    commit-message:
-      prefix: "chore(deps)"
-    labels:
-      - "dependencies"
-      - "php"
-
-  # Dart / Flutter binding
+  # Dart binding
   - package-ecosystem: "pub"
     directory: "/dart"
     schedule:
@@ -136,7 +165,16 @@ updates:
       prefix: "chore(deps)"
     labels:
       - "dependencies"
-      - "dart"
+
+  # PHP binding
+  - package-ecosystem: "composer"
+    directory: "/php"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "chore(deps)"
+    labels:
+      - "dependencies"
 
   # Elixir binding
   - package-ecosystem: "mix"
@@ -147,47 +185,38 @@ updates:
       prefix: "chore(deps)"
     labels:
       - "dependencies"
-      - "elixir"
 
-  # Swift binding
+  # Swift package (manifest at the repository root)
   - package-ecosystem: "swift"
-    directory: "/swift"
+    directory: "/"
     schedule:
       interval: "weekly"
     commit-message:
       prefix: "chore(deps)"
     labels:
       - "dependencies"
-      - "swift"
 
-  # Runnable examples — they pin their own toolchain versions and drift
-  # out of step with the bindings they demonstrate otherwise.
-  - package-ecosystem: "gomod"
-    directories:
-      - "/examples/go/*"
-      - "/examples/go/09-new-features/*"
+  # Fuzz targets (their own workspace and lockfile)
+  - package-ecosystem: "cargo"
+    directory: "/fuzz"
     schedule:
       interval: "weekly"
     commit-message:
       prefix: "chore(deps)"
     labels:
       - "dependencies"
-      - "go"
-    open-pull-requests-limit: 3
 
-  - package-ecosystem: "nuget"
-    directories:
-      - "/examples/csharp/*"
-      - "/examples/csharp/09-new-features/*"
+  # Python tooling scripts
+  - package-ecosystem: "pip"
+    directory: "/scripts"
     schedule:
       interval: "weekly"
     commit-message:
       prefix: "chore(deps)"
     labels:
       - "dependencies"
-      - "dotnet"
-    open-pull-requests-limit: 3
 
+  # JavaScript examples' development dependencies
   - package-ecosystem: "npm"
     directory: "/examples/javascript"
     schedule:
@@ -196,5 +225,3 @@ updates:
       prefix: "chore(deps)"
     labels:
       - "dependencies"
-      - "javascript"
-    open-pull-requests-limit: 3

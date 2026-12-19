@@ -2,7 +2,7 @@
 //! across Hebrew, Arabic, and 16 other scripts — built from **real**
 //! OCR-engine-format data, not hand-invented text.
 //!
-//! Issue #826: a scanned Hebrew OCR PDF (invisible `Tr 3` text layer,
+//! A scanned Hebrew OCR PDF (invisible `Tr 3` text layer,
 //! simple TrueType font, one `TJ` array **per recognized word** placed at
 //! plain ascending x) extracted with every Hebrew word both
 //! letter-reversed and word-order-reversed. `tests/rtl_tj_array_word_buffer.rs`
@@ -14,13 +14,10 @@
 //!
 //! This is the **per-word** OCR-sandwich shape (one show op per whole
 //! word). There is a distinct **per-glyph** shape (one show op per
-//! character — see PR#828 / `tests/rtl_ocr_multiscript_regression.rs`'s
-//! sibling repros under `~/projects/pdf_oxide_corpora/issue_826_repro/`)
+//! character, seen in a reported file)
 //! that this fix does **not** address — it lives in a different part of
 //! the pipeline (`merge_adjacent_spans`) and needs its own, separately
-//! render-mode-gated fix. Confirmed via the full 419-PDF corpus
-//! regression sweep that naively fixing the per-glyph shape (as PR#828
-//! currently does) regresses ordinary, non-OCR Hebrew/Arabic PDFs
+//! render-mode-gated fix. Naively fixing the per-glyph shape regresses ordinary, non-OCR Hebrew/Arabic PDFs
 //! (Wikipedia-style exports) by reversing already-correct text — so this
 //! fix's scope is intentionally narrower: real bug, zero regressions.
 //!
@@ -44,7 +41,7 @@
 //! pixel coordinates (300 DPI, 2550×3300px page) to PDF points.
 //!
 //! Placement here uses the plain-positive-advance-per-word convention —
-//! the shape issue #826's reporter described and the one that exposed
+//! the shape a reporter described and the one that exposed
 //! the bug — rather than OCRmyPDF's own `-1`-x-scale trick (a separate,
 //! also-correct encoding some fpdf2-based renderers use to route around
 //! a ligature-shaping quirk in that specific library; both encodings
@@ -243,7 +240,7 @@ const WORDS: &[(&str, bool, &str, f32, f32, &str)] = &[
 /// `/Widths`, `/ToUnicode`) plus a content stream drawing each of
 /// `WORDS` as its own invisible (`3 Tr`) `TJ` array at its real hOCR
 /// position — one `TJ` call per word, matching the buffer scoping that
-/// exposed #826 (`process_tj_array_tiebreaker`'s buffer never persists
+/// exposed a defect (`process_tj_array_tiebreaker`'s buffer never persists
 /// across separate `TJ` operators).
 fn build_ocr_sandwich_pdf() -> Vec<u8> {
     let tounicode = format!(
@@ -309,7 +306,7 @@ fn build_ocr_sandwich_pdf() -> Vec<u8> {
 
 /// All 20 words across 18 language codes (incl. Hebrew + 2 Arabic) must
 /// come out in correct, un-reversed logical order in plain-text
-/// extraction — the core #826 regression guard, broadened to every
+/// extraction — the core regression guard, broadened to every
 /// script sharing the same buffer-flush code path.
 #[test]
 fn ocr_sandwich_multiscript_text_extraction() {
@@ -340,7 +337,7 @@ fn ocr_sandwich_multiscript_text_extraction() {
 /// (`document.rs`), a *separate* RTL pass from the one this fix corrected
 /// in `extractors/text.rs`. That pass still unconditionally character-reverses
 /// pure-RTL spans with no render-mode gating — deliberately left as-is
-/// (see the corpus-regression-sweep finding: gating it the same way regressed
+/// (gating it the same way regressed
 /// real-world visual-order-storing Hebrew/Arabic producers, e.g. Wikipedia
 /// PDF exports, which rely on that unconditional reversal being correct for
 /// *their* shape). Fixing the OCR-sandwich case for md/html too needs

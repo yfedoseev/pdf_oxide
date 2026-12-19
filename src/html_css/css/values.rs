@@ -1,17 +1,17 @@
-//! Typed CSS property values + per-property parsers (CSS-8).
+//! Typed CSS property values + per-property parsers.
 //!
-//! Cascade (CSS-5) hands back per-property `Vec<ComponentValue>`.
-//! Layout (Phase LAYOUT) wants typed values: a `Color` it can paint
+//! Cascade hands back per-property `Vec<ComponentValue>`.
+//! Layout wants typed values: a `Color` it can paint
 //! with, a `Length` it can resolve to px against a [`CalcContext`],
 //! a `Display` it can switch on. This module provides the parsers
 //! that bridge the two.
 //!
-//! v0.3.35 first cut covers the high-leverage properties:
+//! The properties parsed are the high-leverage ones:
 //!
 //! - **Colour values** — named (CSS Color L4 list), `#rgb` / `#rrggbb`
 //!   / `#rgba` / `#rrggbbaa`, `rgb()`/`rgba()`, `hsl()`/`hsla()`,
 //!   `currentColor`, `transparent`.
-//! - **Lengths** — every unit from CSS-6 plus `auto`, including
+//! - **Lengths** — every unit the calc evaluator knows plus `auto`, including
 //!   `calc()` / `min()` / `max()` / `clamp()` integration.
 //! - **Core property keywords** — `display`, `font-style`,
 //!   `font-weight`, `text-align`, `position`, `overflow`,
@@ -38,7 +38,7 @@ use super::tokenizer::Token;
 // ─────────────────────────────────────────────────────────────────────
 
 /// CSS value after typed parsing. Intentionally narrow — adding new
-/// variants is cheap, but every Phase LAYOUT consumer reads them so
+/// variants is cheap, but every layout consumer reads them so
 /// changes ripple.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -371,7 +371,7 @@ pub enum ParseError {
     /// Empty value.
     #[error("empty value")]
     Empty,
-    /// We don't know how to parse this property yet (v0.3.35 cuts).
+    /// We don't know how to parse this property yet (not yet supported).
     #[error("unsupported property: {0}")]
     Unsupported(String),
     /// Malformed value for a property we do know.
@@ -389,10 +389,37 @@ pub enum ParseError {
 // ─────────────────────────────────────────────────────────────────────
 
 /// Parse a property value into a typed [`Value`]. Returns
-/// `Err(ParseError::Unsupported)` for properties that v0.3.35 doesn't
+/// `Err(ParseError::Unsupported)` for properties that this implementation doesn't
 /// type yet — caller can fall back to inspecting the raw component
 /// values for those.
 pub fn parse_property(property: &str, value: &[ComponentValue<'_>]) -> Result<Value, ParseError> {
+    let parsed = parse_property_value(property, value);
+    // A value a known property cannot take is dropped, as the CSS spec has a
+    // parser drop it; say so, once per property and value (it is parsed again
+    // wherever it is used).
+    if let Err(ParseError::Malformed { property, reason }) = &parsed {
+        report_invalid_value(property, reason, value);
+    }
+    parsed
+}
+
+/// Report an invalid value of a known property as a layout warning, once per
+/// property, reason and value.
+fn report_invalid_value(property: &str, reason: &str, value: &[ComponentValue<'_>]) {
+    use crate::extractors::warnings::{push_global_warning_once, Warning, WarningCategory};
+    use std::hash::{Hash, Hasher};
+    let shown = format!("{:?}", trim_ws(value));
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    ("css-invalid-value", property, reason, &shown).hash(&mut hasher);
+    push_global_warning_once(hasher.finish(), || Warning {
+        category: WarningCategory::Layout,
+        page: None,
+        message: format!("CSS dropped: invalid value for {property} ({reason})"),
+        spec_section: None,
+    });
+}
+
+fn parse_property_value(property: &str, value: &[ComponentValue<'_>]) -> Result<Value, ParseError> {
     let trimmed = trim_ws(value);
     if trimmed.is_empty() {
         return Err(ParseError::Empty);
@@ -486,6 +513,8 @@ pub fn parse_property(property: &str, value: &[ComponentValue<'_>]) -> Result<Va
         ),
         "font-style" => parse_keyword(trimmed, property, &["normal", "italic", "oblique"]),
         "box-sizing" => parse_keyword(trimmed, property, &["content-box", "border-box"]),
+        "float" => parse_keyword(trimmed, property, &["none", "left", "right"]),
+        "clear" => parse_keyword(trimmed, property, &["none", "left", "right", "both"]),
         "font-weight" => parse_font_weight(trimmed),
         "font-family" => parse_font_family(trimmed),
         "line-height" => parse_line_height(trimmed),
@@ -504,6 +533,14 @@ fn parse_color_value(value: &[ComponentValue<'_>], property: &str) -> Result<Val
 /// Parse a CSS colour from a value list. Handles named, hex, rgb(),
 /// rgba(), hsl(), hsla(), `transparent`, `currentColor`.
 pub fn parse_color(value: &[ComponentValue<'_>], property: &str) -> Result<Color, ParseError> {
+    let parsed = parse_color_inner(value, property);
+    if let Err(ParseError::Malformed { property, reason }) = &parsed {
+        report_invalid_value(property, reason, value);
+    }
+    parsed
+}
+
+fn parse_color_inner(value: &[ComponentValue<'_>], property: &str) -> Result<Color, ParseError> {
     // Find the first non-whitespace component value.
     let cv = value
         .iter()
@@ -659,7 +696,7 @@ fn colour_components(body: &[ComponentValue<'_>]) -> Vec<ColourComponent> {
             },
             ComponentValue::Token(Token::Dimension { value, .. }) => {
                 // hsl() accepts deg/turn/rad units for hue. We treat
-                // any dimension as a number for v0.3.35; CSS-9 (units
+                // any dimension as a number for now; unit
                 // in colour functions) refines.
                 Some(ColourComponent::Number(value.value as f32))
             },
@@ -863,6 +900,14 @@ fn parse_length_or_auto(value: &[ComponentValue<'_>], property: &str) -> Result<
 
 /// Parse one CSS length (or `auto`).
 pub fn parse_length(value: &[ComponentValue<'_>], property: &str) -> Result<Length, ParseError> {
+    let parsed = parse_length_inner(value, property);
+    if let Err(ParseError::Malformed { property, reason }) = &parsed {
+        report_invalid_value(property, reason, value);
+    }
+    parsed
+}
+
+fn parse_length_inner(value: &[ComponentValue<'_>], property: &str) -> Result<Length, ParseError> {
     let cv = value
         .iter()
         .find(|cv| !matches!(cv, ComponentValue::Token(Token::Whitespace)))
@@ -1090,6 +1135,33 @@ fn split_top_level_commas<'a, 'i>(cvs: &'a [ComponentValue<'i>]) -> Vec<&'a [Com
 
 #[cfg(test)]
 mod tests {
+    /// An invalid value of a known property is reported once, however often
+    /// it is parsed; an unknown property is not reported here.
+    #[test]
+    fn test_an_invalid_value_is_reported_once() {
+        use crate::extractors::warnings::drain_global_warnings;
+        let _ = drain_global_warnings();
+        let sheet = crate::html_css::css::parser::parse_stylesheet(
+            "p { color: notacolour; frobnicate: 3; }",
+        )
+        .unwrap();
+        let crate::html_css::css::parser::Rule::Qualified(rule) = &sheet.rules[0] else {
+            panic!("a rule");
+        };
+        for _ in 0..3 {
+            for d in &rule.declarations {
+                let _ = parse_property(&d.name, &d.value);
+            }
+        }
+        let invalid: Vec<String> = drain_global_warnings()
+            .into_iter()
+            .map(|w| w.message)
+            .filter(|m| m.contains("invalid value"))
+            .collect();
+        assert_eq!(invalid.len(), 1, "{invalid:?}");
+        assert!(invalid[0].contains("color"), "{invalid:?}");
+    }
+
     use super::*;
     use crate::html_css::css::parser::{parse_stylesheet, Rule};
 

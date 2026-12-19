@@ -9,7 +9,7 @@ repos:
 
 # https://docs.rs/cargo-deny/latest/cargo_deny/#pre-commit-hook
 - repo: https://github.com/EmbarkStudios/cargo-deny
-  rev: 0.20.2 # choose your preferred tag
+  rev: 0.22.0 # choose your preferred tag
   hooks:
     - id: cargo-deny
       args: ["check"]
@@ -40,20 +40,20 @@ repos:
 
     - id: cargo-clippy-python
       name: cargo clippy python
-      entry: cargo --features python -- -D warnings
+      entry: cargo clippy --features python -- -D warnings
       language: system
       pass_filenames: false
       types: [rust]
 
 - repo: https://github.com/allganize/ty-pre-commit
-  rev: v0.0.78
+  rev: v0.0.107
   hooks:
     # Run the type checker.
     - id: ty-check
       exclude: .*test.*.py$
 
 - repo: https://github.com/astral-sh/ruff-pre-commit
-  rev: v0.16.6
+  rev: v0.17.6
   hooks:
   - id: ruff-check
     args: [--fix]

@@ -404,7 +404,7 @@ fn test_image_embedding_inline() {
     let config = TextPipelineConfig {
         output: OutputConfig {
             include_images: true,
-            image_output_dir: Some("/tmp/images".to_string()),
+            image_output_dir: Some("target/test-images".to_string()),
             ..Default::default()
         },
         ..Default::default()

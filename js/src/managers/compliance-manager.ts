@@ -11,6 +11,8 @@
 import { EventEmitter } from 'events';
 import { promises as fs } from 'fs';
 import { dirname } from 'path';
+import { getNative } from '../native-loader.js';
+import { documentCall, nativeFunction } from './unavailable.js';
 
 // =============================================================================
 // Type Definitions (from root-level compliance-manager.ts)
@@ -72,6 +74,72 @@ export interface ComplianceValidationResult {
   validationTime: number;
 }
 
+/** 'PDF/A-2b' (the enum value) or '2b' as the document's short level, '2b'. */
+function shortPdfALevel(level: string): string {
+  return String(level)
+    .replace(/^PDF\/A-/i, '')
+    .toLowerCase();
+}
+
+/**
+ * 'PDF/X-4' (the enum value) or '4' as the document's short level, '4'
+ * ('1a' and '3' name PDF/X-1a and PDF/X-3 without their year). The
+ * validator checks PDF/X-1a:2001, PDF/X-3:2002 and PDF/X-4; a part named
+ * without its year is the one edition it checks. A level it does not check
+ * (the 2003 editions) is refused: validating another level and reporting it
+ * as this one would be a wrong answer.
+ */
+function shortPdfXLevel(level: string): string {
+  const short: Record<string, string> = {
+    [PdfXLevel.X1a]: '1a_2001',
+    [PdfXLevel.X1a2001]: '1a_2001',
+    [PdfXLevel.X3]: '3_2002',
+    [PdfXLevel.X3_2002]: '3_2002',
+    [PdfXLevel.X4]: '4',
+    '1a': '1a_2001',
+    '3': '3_2002',
+  };
+  const name = String(level);
+  if (name in short) return short[name] as string;
+  if (['1a_2001', '3_2002', '4'].includes(name)) return name;
+  throw new RangeError(`PDF/X level "${name}" is not checked by the validator`);
+}
+
+/** 'PDF/UA-1' (the enum value) or 'ua1' as the document's short level, 'ua1'. */
+function shortPdfUALevel(level: string): string {
+  return String(level)
+    .replace(/^PDF\/UA-/i, 'ua')
+    .toLowerCase();
+}
+
+/**
+ * Reads a document validator's answer: a bare verdict, or the
+ * `{ compliant, errors, warnings }` report the document returns. Any other
+ * shape is an error — an object that merely exists is not a pass.
+ */
+function readVerdict(answer: unknown): { isCompliant: boolean; issues: ComplianceIssue[] } {
+  if (typeof answer === 'boolean') return { isCompliant: answer, issues: [] };
+  const report = answer as { compliant?: unknown; errors?: unknown; warnings?: unknown } | null;
+  if (report && typeof report === 'object' && typeof report.compliant === 'boolean') {
+    const asIssues = (messages: unknown, severity: IssueSeverity): ComplianceIssue[] =>
+      Array.isArray(messages)
+        ? messages.map((message) => ({
+            type: ComplianceIssueType.Other,
+            severity,
+            message: String(message),
+          }))
+        : [];
+    return {
+      isCompliant: report.compliant,
+      issues: [
+        ...asIssues(report.errors, IssueSeverity.Error),
+        ...asIssues(report.warnings, IssueSeverity.Warning),
+      ],
+    };
+  }
+  throw new Error('Validator returned neither a verdict nor a compliance report');
+}
+
 // Types from managers version
 export interface ComplianceResult {
   type: string;
@@ -93,11 +161,7 @@ export class ComplianceManager extends EventEmitter {
   constructor(document: any) {
     super();
     this.document = document;
-    try {
-      this.native = require('../../index.node');
-    } catch {
-      this.native = null;
-    }
+    this.native = getNative();
   }
 
   // ===========================================================================
@@ -110,33 +174,26 @@ export class ComplianceManager extends EventEmitter {
     const cacheKey = `compliance:pdfa:${level}`;
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
 
-    let isCompliant = true;
+    // A check that cannot run, or fails, is an error, never a pass: a
+    // validator that reports success without checking turns an open question
+    // into a false assurance.
+    let isCompliant: boolean;
     let issues: ComplianceIssue[] = [];
     let validationTime = 0;
 
     if (this.native?.validate_pdf_a) {
-      try {
-        const nativeResult = this.native.validate_pdf_a(level);
-        isCompliant = nativeResult.is_compliant ?? true;
-        validationTime = nativeResult.validation_time ?? 0;
-        if (nativeResult.issues_json) {
-          try {
-            issues = JSON.parse(nativeResult.issues_json);
-          } catch {
-            issues = [];
-          }
-        }
-      } catch {
-        isCompliant = true;
-        issues = [];
+      const nativeResult = this.native.validate_pdf_a(level);
+      isCompliant = nativeResult.is_compliant ?? false;
+      validationTime = nativeResult.validation_time ?? 0;
+      if (nativeResult.issues_json) {
+        issues = JSON.parse(nativeResult.issues_json);
       }
     } else if (this.document?.validatePdfA) {
-      try {
-        const valid = await this.document.validatePdfA(typeof level === 'string' ? level : '1b');
-        isCompliant = !!valid;
-      } catch {
-        isCompliant = true;
-      }
+      ({ isCompliant, issues } = readVerdict(
+        await this.document.validatePdfA(shortPdfALevel(level))
+      ));
+    } else {
+      throw new Error('PDF/A validation is not available: no validator is reachable');
     }
 
     const result: ComplianceValidationResult = {
@@ -156,33 +213,26 @@ export class ComplianceManager extends EventEmitter {
     const cacheKey = `compliance:pdfx:${level}`;
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
 
-    let isCompliant = true;
+    // A check that cannot run, or fails, is an error, never a pass: a
+    // validator that reports success without checking turns an open question
+    // into a false assurance.
+    let isCompliant: boolean;
     let issues: ComplianceIssue[] = [];
     let validationTime = 0;
 
     if (this.native?.validate_pdf_x) {
-      try {
-        const nativeResult = this.native.validate_pdf_x(level);
-        isCompliant = nativeResult.is_compliant ?? true;
-        validationTime = nativeResult.validation_time ?? 0;
-        if (nativeResult.issues_json) {
-          try {
-            issues = JSON.parse(nativeResult.issues_json);
-          } catch {
-            issues = [];
-          }
-        }
-      } catch {
-        isCompliant = true;
-        issues = [];
+      const nativeResult = this.native.validate_pdf_x(level);
+      isCompliant = nativeResult.is_compliant ?? false;
+      validationTime = nativeResult.validation_time ?? 0;
+      if (nativeResult.issues_json) {
+        issues = JSON.parse(nativeResult.issues_json);
       }
     } else if (this.document?.validatePdfX) {
-      try {
-        const valid = await this.document.validatePdfX(typeof level === 'string' ? level : '1a');
-        isCompliant = !!valid;
-      } catch {
-        isCompliant = true;
-      }
+      ({ isCompliant, issues } = readVerdict(
+        await this.document.validatePdfX(shortPdfXLevel(level))
+      ));
+    } else {
+      throw new Error('PDF/X validation is not available: no validator is reachable');
     }
 
     const result: ComplianceValidationResult = {
@@ -202,32 +252,24 @@ export class ComplianceManager extends EventEmitter {
     const cacheKey = `compliance:pdfua:${level}`;
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
 
-    let isCompliant = true;
+    // A check that cannot run, or fails, is an error, never a pass.
+    let isCompliant: boolean;
     let issues: ComplianceIssue[] = [];
     let validationTime = 0;
 
     if (this.native?.validate_pdf_ua) {
-      try {
-        const nativeResult = this.native.validate_pdf_ua(level);
-        isCompliant = nativeResult.is_compliant ?? true;
-        validationTime = nativeResult.validation_time ?? 0;
-        if (nativeResult.issues_json) {
-          try {
-            issues = JSON.parse(nativeResult.issues_json);
-          } catch {
-            issues = [];
-          }
-        }
-      } catch {
-        isCompliant = true;
-        issues = [];
+      const nativeResult = this.native.validate_pdf_ua(level);
+      isCompliant = nativeResult.is_compliant ?? false;
+      validationTime = nativeResult.validation_time ?? 0;
+      if (nativeResult.issues_json) {
+        issues = JSON.parse(nativeResult.issues_json);
       }
     } else if (this.document?.validatePdfUA) {
-      try {
-        isCompliant = !!(await this.document.validatePdfUA());
-      } catch {
-        isCompliant = true;
-      }
+      ({ isCompliant, issues } = readVerdict(
+        await this.document.validatePdfUA(shortPdfUALevel(level))
+      ));
+    } else {
+      throw new Error('PDF/UA validation is not available: no validator is reachable');
     }
 
     const result: ComplianceValidationResult = {
@@ -248,14 +290,9 @@ export class ComplianceManager extends EventEmitter {
   async getAllIssues(): Promise<ComplianceIssue[]> {
     const cacheKey = 'compliance:all_issues';
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
-    let issues: ComplianceIssue[] = [];
-    if (this.native?.compliance_get_all_issues) {
-      try {
-        issues = JSON.parse(this.native.compliance_get_all_issues()) || [];
-      } catch {
-        issues = [];
-      }
-    }
+    const issues: ComplianceIssue[] = JSON.parse(
+      nativeFunction(this.native, 'compliance_get_all_issues', 'ComplianceManager.getAllIssues')()
+    );
     this.setCached(cacheKey, issues);
     this.emit('issuesRetrieved', { count: issues.length });
     return issues;
@@ -282,44 +319,61 @@ export class ComplianceManager extends EventEmitter {
 
   async convertToPdfA(level: string = '1b'): Promise<boolean> {
     try {
-      const result = await this.document?.convertToPdfA?.(level);
+      const result = await documentCall(
+        this.document,
+        'convertToPdfA',
+        'ComplianceManager.convertToPdfA',
+        level
+      );
       this.resultCache.delete(`compliance:pdfa:${level}`);
       this.emit('conversion-complete', { type: 'PDF/A', level, success: result });
       return !!result;
     } catch (error) {
       this.emit('error', error);
-      return false;
+      throw error;
     }
   }
 
   async convertToPdfUA(): Promise<boolean> {
     try {
-      const result = await this.document?.convertToPdfUA?.();
+      const result = await documentCall(
+        this.document,
+        'convertToPdfUA',
+        'ComplianceManager.convertToPdfUA'
+      );
       this.resultCache.delete('compliance:pdfua:');
       this.emit('conversion-complete', { type: 'PDF/UA', success: result });
       return !!result;
     } catch (error) {
       this.emit('error', error);
-      return false;
+      throw error;
     }
   }
 
   async getComplianceReport(complianceType: string = 'all'): Promise<string> {
     try {
-      return (await this.document?.getComplianceReport?.(complianceType)) ?? '';
+      return await documentCall(
+        this.document,
+        'getComplianceReport',
+        'ComplianceManager.getComplianceReport',
+        complianceType
+      );
     } catch (error) {
       this.emit('error', error);
-      return '';
+      throw error;
     }
   }
 
   async checkFontEmbedding(): Promise<boolean> {
     const cacheKey = 'compliance:fonts_embedded';
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
-    const result =
-      this.document?.checkFontEmbedding?.() ??
-      this.native?.compliance_has_embedded_fonts?.() ??
-      true;
+    const result = this.document?.checkFontEmbedding
+      ? await this.document.checkFontEmbedding()
+      : nativeFunction(
+          this.native,
+          'compliance_has_embedded_fonts',
+          'ComplianceManager.checkFontEmbedding'
+        )();
     this.setCached(cacheKey, result);
     return result;
   }
@@ -332,10 +386,13 @@ export class ComplianceManager extends EventEmitter {
   async checkColorSpace(): Promise<boolean> {
     const cacheKey = 'compliance:valid_color_space';
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
-    const result =
-      this.document?.checkColorSpace?.() ??
-      this.native?.compliance_has_valid_color_space?.() ??
-      true;
+    const result = this.document?.checkColorSpace
+      ? await this.document.checkColorSpace()
+      : nativeFunction(
+          this.native,
+          'compliance_has_valid_color_space',
+          'ComplianceManager.checkColorSpace'
+        )();
     this.setCached(cacheKey, result);
     return result;
   }
@@ -347,54 +404,74 @@ export class ComplianceManager extends EventEmitter {
 
   async checkTaggedContent(): Promise<boolean> {
     try {
-      return (await this.document?.checkTaggedContent?.()) ?? false;
+      return await documentCall(
+        this.document,
+        'checkTaggedContent',
+        'ComplianceManager.checkTaggedContent'
+      );
     } catch (error) {
       this.emit('error', error);
-      return false;
+      throw error;
     }
   }
 
   async addMissingTags(): Promise<boolean> {
     try {
-      const result = await this.document?.addMissingTags?.();
+      const result = await documentCall(
+        this.document,
+        'addMissingTags',
+        'ComplianceManager.addMissingTags'
+      );
       this.emit('tags-added');
       return !!result;
     } catch (error) {
       this.emit('error', error);
-      return false;
+      throw error;
     }
   }
 
   async fixFontIssues(): Promise<number> {
     try {
-      const count = (await this.document?.fixFontIssues?.()) ?? 0;
+      const count = await documentCall(
+        this.document,
+        'fixFontIssues',
+        'ComplianceManager.fixFontIssues'
+      );
       this.emit('fonts-fixed', { count });
       return count;
     } catch (error) {
       this.emit('error', error);
-      return 0;
+      throw error;
     }
   }
 
   async fixColorIssues(): Promise<number> {
     try {
-      const count = (await this.document?.fixColorIssues?.()) ?? 0;
+      const count = await documentCall(
+        this.document,
+        'fixColorIssues',
+        'ComplianceManager.fixColorIssues'
+      );
       this.emit('colors-fixed', { count });
       return count;
     } catch (error) {
       this.emit('error', error);
-      return 0;
+      throw error;
     }
   }
 
   async removeUnsupportedFeatures(): Promise<number> {
     try {
-      const count = (await this.document?.removeUnsupportedFeatures?.()) ?? 0;
+      const count = await documentCall(
+        this.document,
+        'removeUnsupportedFeatures',
+        'ComplianceManager.removeUnsupportedFeatures'
+      );
       this.emit('features-removed', { count });
       return count;
     } catch (error) {
       this.emit('error', error);
-      return 0;
+      throw error;
     }
   }
 
@@ -415,7 +492,7 @@ export class ComplianceManager extends EventEmitter {
       return issues;
     } catch (error) {
       this.emit('error', error);
-      return [];
+      throw error;
     }
   }
 
@@ -435,7 +512,7 @@ export class ComplianceManager extends EventEmitter {
       return true;
     } catch (error) {
       this.emit('error', error);
-      return false;
+      throw error;
     }
   }
 
@@ -452,7 +529,7 @@ export class ComplianceManager extends EventEmitter {
       };
     } catch (error) {
       this.emit('error', error);
-      return {};
+      throw error;
     }
   }
 

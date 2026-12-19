@@ -116,7 +116,7 @@ def test_ocr_engine_raises_runtime_error_not_attribute_error_when_no_models():
 
 
 def test_extract_text_ocr_error_is_actionable_not_opaque_513():
-    """#513: a wheel/build without the ``ocr`` feature must NOT raise the
+    """A wheel/build without the ``ocr`` feature must NOT raise the
     old opaque ``RuntimeError("OCR feature not enabled.")`` (which left
     the reporter, on Windows, with no path forward). The message must be
     *actionable*: name the install extra and point at the graceful auto
@@ -129,16 +129,14 @@ def test_extract_text_ocr_error_is_actionable_not_opaque_513():
         msg = str(exc)
         low = msg.lower()
         if "ocr" in low and ("unavailable" in low or "not enabled" in low or "without the" in low):
-            # OCR-disabled build → the message MUST be actionable (#513).
+            # OCR-disabled build → the message MUST be actionable.
             assert msg.strip() != "OCR feature not enabled.", (
-                "#513 regression: the bare opaque message is back"
+                "regression: the bare opaque message is back"
             )
             assert "pip install" in low and "[ocr]" in low, (
-                f"#513: extract_text_ocr error must say how to fix it: {msg!r}"
+                f"extract_text_ocr error must say how to fix it: {msg!r}"
             )
-            assert "extract_text_auto" in low, (
-                f"#513: error must point at the graceful path: {msg!r}"
-            )
+            assert "extract_text_auto" in low, f"the error must point at the graceful path: {msg!r}"
     # OCR-enabled build (or any other outcome) → no opaque error: pass.
 
 
@@ -151,7 +149,7 @@ def test_extract_text_ocr_only_requires_an_ocr_engine():
         doc.extract_text_ocr_only(0)
     with pytest.raises((TypeError, RuntimeError)) as info:
         doc.extract_text_ocr_only(0, object())
-    if info.type is RuntimeError:
+    if issubclass(info.type, RuntimeError):
         low = str(info.value).lower()
         assert "pip install" in low and "[ocr]" in low, (
             f"extract_text_ocr_only error must say how to fix it: {info.value!r}"
@@ -167,7 +165,7 @@ def test_extract_spans_ocr_requires_an_ocr_engine():
         doc.extract_spans_ocr(0)
     with pytest.raises((TypeError, RuntimeError)) as info:
         doc.extract_spans_ocr(0, object())
-    if info.type is RuntimeError:
+    if issubclass(info.type, RuntimeError):
         low = str(info.value).lower()
         assert "pip install" in low and "[ocr]" in low, (
             f"extract_spans_ocr error must say how to fix it: {info.value!r}"

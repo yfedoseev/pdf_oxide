@@ -1,12 +1,12 @@
-//! CSS parser — tokens (CSS-1) → stylesheet AST (CSS-2).
+//! CSS parser — tokens → stylesheet AST.
 //!
 //! Implements CSS Syntax Module Level 3 §5 (parsing) — specifically:
 //! "consume a list of rules", "consume a qualified rule", "consume an
 //! at-rule", "consume a declaration", and "consume a component value".
 //!
 //! The output is a `Stylesheet` of `Rule`s. Each rule preserves its
-//! prelude as a `Vec<ComponentValue>` so the selector parser (CSS-3)
-//! and at-rule handlers (CSS-9) can re-tokenize subtrees on demand —
+//! prelude as a `Vec<ComponentValue>` so the selector parser
+//! and at-rule handlers can re-tokenize subtrees on demand —
 //! this matches how `cssparser` and Stylo divide labour.
 //!
 //! Recovery model per spec: parsing is **forgiving**. Unbalanced
@@ -41,15 +41,56 @@ pub enum Rule<'i> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct QualifiedRule<'i> {
     /// The component values that came before `{`. The selector parser
-    /// (CSS-3) re-walks these.
+    /// re-walks these.
     pub prelude: Vec<ComponentValue<'i>>,
     /// Declarations inside the `{ ... }` block. Forgiving — invalid
-    /// declarations are dropped during parse with a warning we emit
-    /// via the tracing layer (TODO: hook up tracing in CSS-9 so
-    /// downstream callers can surface bad CSS).
+    /// declarations are dropped during parse, and each drop is reported as
+    /// a structured warning.
     pub declarations: Vec<Declaration<'i>>,
     /// Where the rule started — useful for diagnostics.
     pub location: SourceLocation,
+    /// The prelude parsed as a selector list, on first use.
+    pub selector_cache: SelectorCache,
+}
+
+impl QualifiedRule<'_> {
+    /// The prelude as a selector list, or `None` when it is not a valid
+    /// one. Parsed on first use and kept: the cascade asks once per
+    /// element it styles.
+    pub fn selectors(&self) -> Option<&super::selectors::SelectorList> {
+        self.selector_cache
+            .0
+            .get_or_init(|| match super::selectors::parse_selector_list(&self.prelude) {
+                Ok(list) => Some(list),
+                Err(error) => {
+                    // The rule is skipped (Selectors 4 §3.5: an invalid
+                    // selector invalidates the whole rule); said once, here.
+                    report_dropped_css(&format!(
+                        "rule at line {}, column {}: {error}",
+                        self.location.line, self.location.column
+                    ));
+                    None
+                },
+            })
+            .as_ref()
+    }
+}
+
+/// A rule's parsed selectors, filled by [`QualifiedRule::selectors`]. It is
+/// derived from the prelude, so it takes no part in comparing rules.
+#[derive(Clone, Default)]
+pub struct SelectorCache(std::sync::OnceLock<Option<super::selectors::SelectorList>>);
+
+impl PartialEq for SelectorCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for SelectorCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SelectorCache")
+    }
 }
 
 /// `@name prelude [ { body } | ; ]`.
@@ -70,7 +111,7 @@ pub struct AtRule<'i> {
 /// `@font-face`, `@counter-style`, `@property` carry declarations.
 /// At parse time we don't know which kind we're looking at (the
 /// at-rule handler decides) so we store both possibilities — the
-/// raw component-value soup and a best-effort split. CSS-9 picks the
+/// raw component-value soup and a best-effort split. The at-rule handlers pick the
 /// right one per at-rule name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AtRuleBlock<'i> {
@@ -84,7 +125,7 @@ pub struct Declaration<'i> {
     /// Property name, without leading whitespace or trailing colon.
     pub name: Cow<'i, str>,
     /// Component values that comprised the value. Property-specific
-    /// parsers (CSS-8) re-walk these.
+    /// parsers re-walk these.
     pub value: Vec<ComponentValue<'i>>,
     /// Whether the declaration carried `!important`.
     pub important: bool,
@@ -113,7 +154,7 @@ pub enum ComponentValue<'i> {
     /// matchers; values can use it for grid-template-areas etc.).
     Square(Vec<ComponentValue<'i>>),
     /// `{ ... }` simple block (used inside function calls in some
-    /// experimental syntaxes; v0.3.35 just preserves it for forward
+    /// experimental syntaxes; the current implementation just preserves it for forward
     /// compatibility).
     Curly(Vec<ComponentValue<'i>>),
 }
@@ -122,14 +163,30 @@ pub enum ComponentValue<'i> {
 // Public entry point
 // ─────────────────────────────────────────────────────────────────────
 
+/// Say that the parser dropped CSS it could not parse. CSS Syntax Level 3
+/// §2.2 has a parser recover from such input by dropping it; the drop is
+/// reported to the structured-warning sink, so a caller whose styling went
+/// missing can find out why.
+fn report_dropped_css(what: &str) {
+    use crate::extractors::warnings::{push_global_warning, Warning, WarningCategory};
+    push_global_warning(Warning {
+        category: WarningCategory::Layout,
+        page: None,
+        message: format!("CSS dropped: {what}"),
+        spec_section: None,
+    });
+}
+
 /// Parse a CSS source string into a [`Stylesheet`].
 ///
 /// Tokenization errors propagate (currently unreachable — the
 /// tokenizer's only error variant is a strict-mode hook). Parse-level
-/// problems (invalid declarations, unbalanced brackets) are recovered
-/// silently per the CSS spec.
+/// problems (invalid declarations, unbalanced brackets) are recovered as
+/// the CSS spec has a parser recover, by dropping what cannot be parsed,
+/// and each drop is reported as a structured warning.
 pub fn parse_stylesheet(input: &str) -> Result<Stylesheet<'_>, TokenizerError> {
     let tokens = tokenize(input)?;
+    check_nesting(&tokens)?;
     let mut p = Parser::new(tokens);
     let rules = p.consume_list_of_rules(/* top_level = */ true);
     Ok(Stylesheet { rules })
@@ -137,11 +194,63 @@ pub fn parse_stylesheet(input: &str) -> Result<Stylesheet<'_>, TokenizerError> {
 
 /// Parse a single declaration list (the body of a `style="..."`
 /// attribute, or the body of a rule that the caller already extracted).
-/// Useful for HTML inline styles in HTML-2.
+/// Useful for HTML inline styles.
 pub fn parse_declaration_list(input: &str) -> Result<Vec<Declaration<'_>>, TokenizerError> {
     let tokens = tokenize(input)?;
+    check_nesting(&tokens)?;
     let mut p = Parser::new(tokens);
     Ok(p.consume_list_of_declarations())
+}
+
+/// The deepest blocks (`{}`, `()`, `[]`) and functions may nest in CSS.
+///
+/// Component values are parsed recursively, one frame per open bracket, and
+/// so is everything built from them — `calc()`, `var()` substitution,
+/// `:is()` selectors. Real stylesheets nest a handful of levels; a source that
+/// nests past this is refused rather than overflow the stack.
+pub const MAX_CSS_NESTING: usize = 256;
+
+/// Refuse a token stream whose brackets nest past [`MAX_CSS_NESTING`].
+///
+/// Tracks nesting as the parser does: a block ends only at its own closer,
+/// and any other closer inside it is an ordinary token (§5.4.8), so `(]`
+/// repeated nests as deep as `(` repeated.
+fn check_nesting(tokens: &[(Token<'_>, SourceLocation)]) -> Result<(), TokenizerError> {
+    #[derive(PartialEq)]
+    enum Close {
+        Brace,
+        Paren,
+        Square,
+    }
+    let mut open: Vec<Close> = Vec::new();
+    for (tok, loc) in tokens {
+        let opens = match tok {
+            Token::LeftBrace => Close::Brace,
+            Token::LeftParen | Token::Function(_) => Close::Paren,
+            Token::LeftSquare => Close::Square,
+            Token::RightBrace | Token::RightParen | Token::RightSquare => {
+                let closes = match tok {
+                    Token::RightBrace => Close::Brace,
+                    Token::RightParen => Close::Paren,
+                    _ => Close::Square,
+                };
+                if open.last() == Some(&closes) {
+                    open.pop();
+                }
+                continue;
+            },
+            _ => continue,
+        };
+        open.push(opens);
+        if open.len() > MAX_CSS_NESTING {
+            return Err(TokenizerError::NestingTooDeep {
+                max: MAX_CSS_NESTING,
+                line: loc.line,
+                column: loc.column,
+            });
+        }
+    }
+    Ok(())
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -286,6 +395,7 @@ impl<'i> Parser<'i> {
                         prelude,
                         declarations,
                         location,
+                        selector_cache: SelectorCache::default(),
                     });
                 },
                 _ => {
@@ -310,21 +420,30 @@ impl<'i> Parser<'i> {
                 Token::AtKeyword(_) => {
                     // At-rule inside a declaration block (rare —
                     // @supports nested in @media etc.). We consume but
-                    // discard for v0.3.35; full nesting support is a
+                    // discard for now; full nesting support is a
                     // post-release item.
-                    let _ = self.consume_at_rule();
+                    let at_rule = self.consume_at_rule();
+                    report_dropped_css(&format!(
+                        "@{} rule inside a declaration block",
+                        at_rule.name
+                    ));
                 },
-                Token::Ident(_) => {
+                Token::Ident(name) => {
+                    let name = name.to_string();
                     if let Some(decl) = self.consume_declaration() {
                         out.push(decl);
                     } else {
                         // Bad declaration — skip to next semicolon /
                         // close brace.
+                        report_dropped_css(&format!(
+                            "declaration {name:?} has no ':' after its property name"
+                        ));
                         self.skip_until_semicolon_or_close();
                     }
                 },
-                _ => {
+                other => {
                     // Garbage at the start of a declaration — skip.
+                    report_dropped_css(&format!("{other:?} where a declaration should start"));
                     self.skip_until_semicolon_or_close();
                 },
             }
@@ -540,11 +659,35 @@ fn strip_important_suffix(value: &mut Vec<ComponentValue<'_>>) {
 mod tests {
     use super::*;
 
+    /// A rule's selectors are parsed once, not once per element styled:
+    /// the cascade re-parsed every rule's prelude for every element.
+    #[test]
+    fn test_a_rule_parses_its_selectors_once() {
+        let sheet = parse_stylesheet("div p, .x > span { color: red }").unwrap();
+        let Rule::Qualified(rule) = &sheet.rules[0] else {
+            panic!("a qualified rule");
+        };
+        let first = rule.selectors().expect("valid selectors");
+        let second = rule.selectors().expect("valid selectors");
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(first.selectors.len(), 2);
+    }
+
     fn unwrap_ident(cv: &ComponentValue<'_>) -> String {
         match cv {
             ComponentValue::Token(Token::Ident(s)) => s.to_string(),
             other => panic!("expected ident, got {other:?}"),
         }
+    }
+
+    /// A closer that does not match its block is an ordinary token inside
+    /// it, so `(]` repeated nests as deep as `(` repeated.
+    #[test]
+    fn test_mismatched_closers_do_not_hide_nesting() {
+        let css = format!("a {{ b: {} }}", "(]".repeat(MAX_CSS_NESTING + 1));
+        assert!(parse_stylesheet(&css).is_err());
+        let shallow = format!("a {{ b: {} }}", "(]".repeat(MAX_CSS_NESTING - 2));
+        assert!(parse_stylesheet(&shallow).is_ok());
     }
 
     #[test]
@@ -617,6 +760,31 @@ mod tests {
         // The invalid declaration is dropped, color: red survives.
         assert_eq!(r.declarations.len(), 1);
         assert_eq!(r.declarations[0].name, "color");
+    }
+
+    #[test]
+    fn test_dropped_css_is_reported_as_warnings() {
+        use crate::extractors::warnings::drain_global_warnings;
+        let _ = drain_global_warnings();
+        let s =
+            parse_stylesheet("p { invalid bare tokens; @media print { a { b: c } } color: red; }")
+                .unwrap();
+        // Selectors are parsed on first use; ask for them.
+        if let Rule::Qualified(q) = &s.rules[0] {
+            let _ = q.selectors();
+        }
+        let bad = parse_stylesheet("!! { color: red }").unwrap();
+        if let Rule::Qualified(q) = &bad.rules[0] {
+            assert!(q.selectors().is_none());
+        }
+        let messages: Vec<String> = drain_global_warnings()
+            .into_iter()
+            .map(|w| w.message)
+            .collect();
+        let said = |needle: &str| messages.iter().any(|m| m.contains(needle));
+        assert!(said("\"invalid\" has no ':'"), "{messages:?}");
+        assert!(said("@media rule inside a declaration block"), "{messages:?}");
+        assert!(said("CSS dropped: rule at line"), "{messages:?}");
     }
 
     #[test]

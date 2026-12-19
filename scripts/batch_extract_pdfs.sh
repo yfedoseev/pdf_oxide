@@ -26,18 +26,22 @@ mkdir -p "$OUTPUT_DIR"
 echo "Output directory: $OUTPUT_DIR"
 echo ""
 
-# Change to project directory
-cd /home/yfedoseev/projects/pdf_oxide
+# The corpus is private and not distributed: PDF_OXIDE_CORPUS names its root.
+. "$(dirname "$0")/corpus_env.sh"
+PDFS="$CORPUS_ROOT/pdfs"
+
+# Change to the repository root
+cd "$(dirname "$0")/.."
 
 # Run export_to_markdown ONCE with --input-dir and --output-dir
 # This processes all PDFs in the directory in a single execution
 echo "Starting batch extraction..."
-echo "PDFs will be extracted from: /home/yfedoseev/projects/pdf_oxide_tests/pdfs/"
+echo "PDFs will be extracted from: $PDFS/"
 echo "Output format: Markdown (.md files)"
 echo ""
 
-cargo run --release --bin export_to_markdown -- \
-    --input-dir /home/yfedoseev/projects/pdf_oxide_tests/pdfs \
+cargo run --release --features dev-tools --bin export_to_markdown -- \
+    --input-dir "$PDFS" \
     --output-dir "$OUTPUT_DIR" \
     --verbose 2>&1 | tee /tmp/extraction_output.log
 

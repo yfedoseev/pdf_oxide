@@ -1,5 +1,5 @@
 //! Image-placement redaction planning for destructive redaction
-//! (#231, T6 core / G3).
+//! (T6 core / G3).
 //!
 //! ISO 32000-1:2008 §12.5.6.23: image data under a redaction region
 //! *"shall be destroyed; clipping or image masks shall not be used to

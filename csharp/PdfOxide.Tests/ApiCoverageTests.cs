@@ -152,6 +152,10 @@ namespace PdfOxide.Tests
         {
             using var tmp = WriteTempPdf("CHARTEST");
             using var doc = PdfDocument.Open(tmp);
+            var records = doc.ExtractCharRecords(0);
+            Assert.NotEmpty(records);
+            Assert.True(records[0].FontSize > 0);
+            _ = records[0].Synthetic;
             var chars = doc.ExtractChars(0);
             Assert.NotNull(chars);
             Assert.True(chars.Length > 0);

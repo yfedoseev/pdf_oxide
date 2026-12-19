@@ -6,6 +6,9 @@
 //! - Module compilation with feature flags
 //! - Basic API compatibility
 
+// These tests construct OcrExtractOptions with its deprecated `config` field.
+#![allow(deprecated)]
+
 #[cfg(feature = "ocr")]
 mod ocr_tests {
     use pdf_oxide::ocr::{OcrConfig, OcrConfigBuilder, OcrExtractOptions};
@@ -22,9 +25,11 @@ mod ocr_tests {
             (config.det_threshold - 0.3).abs() < f32::EPSILON,
             "Default detection threshold should be 0.3"
         );
+        // PaddleOCR's DB post-processing keeps a box whose mean score clears
+        // 0.6 (`det_db_box_thresh`), the value the models were tuned with.
         assert!(
-            (config.box_threshold - 0.5).abs() < f32::EPSILON,
-            "Default box threshold should be 0.5"
+            (config.box_threshold - 0.6).abs() < f32::EPSILON,
+            "Default box threshold should be 0.6"
         );
         assert!(
             (config.rec_threshold - 0.5).abs() < f32::EPSILON,
@@ -171,14 +176,9 @@ mod ocr_tests {
     fn test_ocr_extract_options_default() {
         let options = OcrExtractOptions::default();
 
-        // Default scale should be 300 DPI / 72 points
-        let expected_scale = 300.0 / 72.0;
-        assert!(
-            (options.scale - expected_scale).abs() < 0.01,
-            "Default scale should be 300 DPI / 72 points = {}, got {}",
-            expected_scale,
-            options.scale
-        );
+        // No resolution is assumed: an image whose placement is unknown is
+        // an error until the caller gives one with `with_dpi`.
+        assert_eq!(options.scale, 0.0, "the default assumes no scan resolution");
 
         assert!(
             options.fallback_to_native,

@@ -75,6 +75,7 @@ def rules() -> list[tuple[str, str, bool]]:
         ("java/pom.xml", r"<tag>v([^<]+)</tag>", False),
         ("java/pom.xml", r"(?m)^  version:\s+([0-9][^\s]+)", False),  # header comment
         ("go/cmd/install/main.go", r'fallbackVersion\s*=\s*"([^"]+)"', False),
+        ("go/version.go", r'bindingVersion\s*=\s*"([^"]+)"', False),
         ("ruby/lib/pdf_oxide/version.rb", r"VERSION\s*=\s*'([^']+)'", False),
         ("ruby/spec/cdylib_smoke_spec.rb", r"PdfOxide::VERSION\)\.to eq\('([^']+)'\)", False),
         ("ruby/spec/core_parity_spec.rb", r"exposes version ([0-9][^'\s]+)", False),
@@ -89,7 +90,9 @@ def rules() -> list[tuple[str, str, bool]]:
         ("php/scripts/download-native-lib.php", r"pdf_oxide-php-installer/([0-9][^']+)'", True),
         # ── v0.3.68 new bindings ───────────────────────────────────────────
         ("dart/pubspec.yaml", r"(?m)^version:\s*([0-9][^\s]+)", False),
+        ("dart/lib/src/native_install.dart", r"packageVersion = '([^']+)'", False),
         ("r/DESCRIPTION", r"(?m)^Version:\s*([0-9][^\s]+)", False),
+        ("r/README.md", r"pdfoxide_([0-9][^\s/]*?)\.tar\.gz", True),
         ("julia/Project.toml", r'(?m)^version\s*=\s*"([^"]+)"', False),
         ("kotlin/build.gradle.kts", r'(?m)^version\s*=\s*"([^"]+)"', False),
         ("scala/build.sbt", r'ThisBuild / version := "([^"]+)"', False),
@@ -98,11 +101,51 @@ def rules() -> list[tuple[str, str, bool]]:
         ("kotlin/build.gradle.kts", r'fyi\.oxide:pdf-oxide:([0-9][^"]+)"', False),
         ("scala/build.sbt", r'"fyi\.oxide" % "pdf-oxide" % "([0-9][^"]+)"', False),
         ("clojure/deps.edn", r'fyi\.oxide/pdf-oxide \{:mvn/version "([^"]+)"', False),
+        # The Clojure *artifact's own* version, not its dependency on the core.
+        # Kotlin and Scala have carried both lines since they were added;
+        # Clojure had only the dependency, so `(def version ...)` never advanced
+        # and the binding sat nine releases stale while `--check` reported
+        # "all bindings in sync" — a guard cannot catch a file it does not list.
+        ("clojure/build.clj", r'\(def version "([^"]+)"', False),
         ("zig/build.zig.zon", r'\.version\s*=\s*"([^"]+)"', False),
         ("cpp/CMakeLists.txt", r"project\(pdf_oxide_cpp VERSION ([0-9][^\s]+)", False),
         ("elixir/mix.exs", r'version:\s*"([^"]+)"', False),
         ("objc/include/POXPdfOxide.h", r'POX_PDF_OXIDE_VERSION "([^"]+)"', False),
         ("objc/PdfOxide.podspec", r"spec\.version\s*=\s*'([^']+)'", False),
+        # ── install snippets in READMEs and in-code version constants ─────
+        # A README's install line is what a user copies; left out of this list
+        # they drifted release after release (Java at 0.3.53, Kotlin, Scala,
+        # Swift, C++, Dart, Elixir, Clojure at 0.3.69) while `--check`
+        # reported everything in sync.
+        ("README.md", r"fyi\.oxide:pdf-oxide:([0-9][^`\"'\s)]+)", True),
+        ("README.md", r"fyi\.oxide:pdf-oxide-kotlin:([0-9][^`\"'\s)]+)", True),
+        ("README.md", r'\{:pdf_oxide, "~> ([^"]+)"\}', True),
+        ("README.md", r"<version>([0-9][^<]+)</version>", True),
+        ("java/README.md", r"<version>([0-9][^<]+)</version>", True),
+        ("java/README.md", r"fyi\.oxide:pdf-oxide:([0-9][^\"'\s)]+)", True),
+        (
+            "java/src/main/java/fyi/oxide/pdf/internal/NativeLoader.java",
+            r'static final String VERSION = "([^"]+)"',
+            False,
+        ),
+        ("kotlin/README.md", r'fyi\.oxide:pdf-oxide-kotlin:([0-9][^"]+)"', True),
+        ("scala/README.md", r'"pdf-oxide-scala" % "([^"]+)"', True),
+        ("clojure/README.md", r'pdf-oxide-clojure \{:mvn/version "([^"]+)"\}', True),
+        ("clojure/README.md", r'\[fyi\.oxide/pdf-oxide-clojure "([^"]+)"\]', True),
+        ("swift/README.md", r'pdf_oxide", from: "([^"]+)"', True),
+        ("objc/README.md", r"releases/download/v([0-9][^/]+)/PdfOxide\.podspec", True),
+        ("objc/PUBLISHING.md", r"releases/download/v([0-9][^/]+)/PdfOxide\.podspec", True),
+        ("objc/PUBLISHING.md", r"PdfOxide-objc-([0-9][^\"\s]+)\.zip", True),
+        ("objc/PUBLISHING.md", r'gh release upload "v([^"]+)"', True),
+        ("cpp/README.md", r"pdf_oxide_cpp/([0-9][^\s`]+)", True),
+        ("cpp/README.md", r"find_package\(pdf_oxide_cpp ([0-9][^\s]+) ", True),
+        ("cpp/conanfile.py", r'(?m)^\s*version = "([^"]+)"', False),
+        ("dart/README.md", r"pdf_oxide: \^([0-9][^\s]+)", True),
+        ("elixir/README.md", r'\{:pdf_oxide, "~> ([^"]+)"\}', True),
+        ("ruby/README.md", r"gem 'pdf_oxide', '~> ([^']+)'", True),
+        ("zig/README.md", r"archive/refs/tags/v([0-9][^/\s]+)\.tar\.gz", True),
+        ("go/README.md", r"go/cmd/install@v([0-9][^\s]+)", True),
+        ("go/README.md", r"\.cache/pdf_oxide/v([0-9][^/\s]+)/", True),
         # uv lockfile — the editable pdf-oxide package entry (matches only the
         # pdf-oxide block, not the hundreds of other package version lines).
         ("uv.lock", r'name = "pdf-oxide"\nversion = "([^"]+)"', False),
@@ -150,7 +193,7 @@ def apply(check: bool) -> int:
             for d in drift:
                 print("  " + d)
             return 1
-        print("all bindings in sync ✓")
+        print("all bindings in sync")
         return 0
     for c in changed:
         print("  " + c)

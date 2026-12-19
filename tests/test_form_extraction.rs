@@ -1,5 +1,5 @@
-//! Integration tests for form field extraction (Issue #172) and
-//! checkbox text leak prevention (Issue #173).
+//! Integration tests for form field extraction and
+//! checkbox text leak prevention.
 
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::extractors::forms::{FieldType, FieldValue, FormExtractor};
@@ -65,7 +65,7 @@ fn open_pdf_from_bytes(bytes: &[u8]) -> (NamedTempFile, PdfDocument) {
 }
 
 // ============================================================================
-// Issue #172: Form field extraction tests
+// Form field extraction tests
 // ============================================================================
 
 #[test]
@@ -161,7 +161,7 @@ fn test_form_field_has_bounds() {
 }
 
 // ============================================================================
-// Issue #173: Checkbox text leak tests
+// Checkbox text leak tests
 // ============================================================================
 
 #[test]
@@ -462,7 +462,7 @@ fn test_parse_font_size_from_da() {
 #[test]
 fn test_save_incremental_persists_text_value() {
     use pdf_oxide::editor::form_fields::FormFieldValue;
-    use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+    use pdf_oxide::editor::{DocumentEditor, SaveOptions};
 
     let bytes = create_form_pdf_bytes();
     let mut temp = NamedTempFile::new().expect("create temp");
@@ -494,7 +494,7 @@ fn test_save_incremental_persists_text_value() {
 #[test]
 fn test_save_incremental_persists_checkbox() {
     use pdf_oxide::editor::form_fields::FormFieldValue;
-    use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+    use pdf_oxide::editor::{DocumentEditor, SaveOptions};
 
     let bytes = create_form_pdf_bytes();
     let mut temp = NamedTempFile::new().expect("create temp");
@@ -538,7 +538,7 @@ fn test_save_incremental_persists_checkbox() {
 #[test]
 fn test_save_incremental_text_value_inline() {
     use pdf_oxide::editor::form_fields::FormFieldValue;
-    use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+    use pdf_oxide::editor::{DocumentEditor, SaveOptions};
 
     let bytes = create_form_pdf_bytes();
     let mut temp = NamedTempFile::new().expect("create temp");
@@ -568,7 +568,7 @@ fn test_save_incremental_text_value_inline() {
 fn test_save_incremental_to_markdown_with_values() {
     use pdf_oxide::converters::ConversionOptions;
     use pdf_oxide::editor::form_fields::FormFieldValue;
-    use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+    use pdf_oxide::editor::{DocumentEditor, SaveOptions};
 
     let bytes = create_form_pdf_bytes();
     let mut temp = NamedTempFile::new().expect("create temp");

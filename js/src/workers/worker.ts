@@ -4,6 +4,8 @@
  */
 
 import { parentPort } from 'worker_threads';
+import { getNative } from '../native-loader.js';
+import { DocumentCache } from './document-cache.js';
 import type { WorkerResult, WorkerTask } from './pool.js';
 
 // Types for operations - will be available at runtime via the PdfDocument
@@ -12,6 +14,27 @@ type PdfDocument = any;
 /**
  * Process a worker task
  */
+let documents: DocumentCache | null = null;
+
+/** The worker's open document for the task. */
+function documentFor(PdfDocumentClass: any, task: WorkerTask<any>): PdfDocument {
+  documents ??= new DocumentCache(
+    (p) => PdfDocumentClass.open(p),
+    4,
+    (bytes) => PdfDocumentClass.openFromBuffer(bytes)
+  );
+  if (task.documentBytes) return documents.getBytes(task.documentBytes, task.documentKey).doc;
+  return documents.get(task.documentPath as string);
+}
+
+/** Forget the task's document after a failure, so a bad handle is not reused. */
+function dropDocument(task: WorkerTask<any>): void {
+  if (!documents) return;
+  if (task.documentBytes)
+    documents.drop(task.documentKey ?? DocumentCache.keyOfBytes(task.documentBytes));
+  else if (task.documentPath) documents.drop(task.documentPath);
+}
+
 async function handleTask(task: WorkerTask<any>): Promise<WorkerResult<any>> {
   const startTime = Date.now();
 
@@ -28,48 +51,45 @@ async function handleTask(task: WorkerTask<any>): Promise<WorkerResult<any>> {
 
     switch (task.operation) {
       case 'extract': {
-        const doc = PdfDocument.open(task.documentPath);
-        const extMgr = doc.extraction;
-
-        if (task.params.type === 'markdown') {
-          result = extMgr.extractMarkdown(task.params.pageIndex, task.params.options);
-        } else if (task.params.type === 'html') {
-          result = extMgr.extractHtml(task.params.pageIndex, task.params.options);
+        const doc = documentFor(PdfDocument, task);
+        const { type, pageIndex } = task.params;
+        const wholeDocument = pageIndex === undefined || pageIndex === null;
+        if (type === 'markdown') {
+          result = wholeDocument ? doc.toMarkdownAll() : doc.toMarkdown(pageIndex);
+        } else if (type === 'html') {
+          result = wholeDocument ? doc.toHtmlAll() : doc.toHtml(pageIndex);
         } else {
-          result = extMgr.extractText(task.params.pageIndex, task.params.options);
+          result = wholeDocument ? doc.extractAllText() : doc.extractText(pageIndex);
         }
         break;
       }
 
       case 'search': {
-        const doc = PdfDocument.open(task.documentPath);
-        const searchMgr = doc.search;
-        result = searchMgr.searchAll(task.params.query, task.params.options || {});
+        const doc = documentFor(PdfDocument, task);
+        // The native result list is a handle that cannot cross to the caller,
+        // so the worker reports the match count and releases it.
+        const handle = doc.searchAll(
+          task.params.query,
+          task.params.options?.caseSensitive ?? false
+        );
+        const native = getNative();
+        try {
+          result = { count: native.searchResultCount(handle) };
+        } finally {
+          native.searchResultFree(handle);
+        }
         break;
       }
 
       case 'render': {
-        const doc = PdfDocument.open(task.documentPath);
-        const renderMgr = doc.rendering;
-        result = renderMgr.renderPage(task.params.pageIndex, task.params.options || {});
+        const doc = documentFor(PdfDocument, task);
+        result = doc.renderPageWithOptions(task.params.pageIndex ?? 0, task.params.options || {});
         break;
       }
 
       case 'analyze': {
-        const doc = PdfDocument.open(task.documentPath);
-
-        result = {
-          pageCount: doc.pageCount,
-          metadata: doc.metadata?.getMetadata?.() || null,
-          outline: {
-            count: doc.outline?.getOutlineCount?.() || 0,
-            isFlat: doc.outline?.isFlat?.() || false,
-          },
-          layers: {
-            count: doc.layers?.getLayerCount?.() || 0,
-            visible: doc.layers?.getVisibleLayerCount?.() || 0,
-          },
-        };
+        const doc = documentFor(PdfDocument, task);
+        result = { pageCount: doc.pageCount() };
         break;
       }
 
@@ -85,6 +105,7 @@ async function handleTask(task: WorkerTask<any>): Promise<WorkerResult<any>> {
       duration,
     };
   } catch (error) {
+    dropDocument(task);
     const duration = Date.now() - startTime;
 
     return {

@@ -11,16 +11,13 @@ import java.util.Objects;
  * Static converters from a {@link PdfDocument} to Markdown or HTML.
  *
  * <p>Thread-safe (the methods are stateless static; the underlying
- * Rust call takes a borrowed {@code &PdfDocument}, and per
- * {@code 00-common-foundation.md} §2.7 a {@code PdfDocument} handle
- * is single-threaded — so a caller must not invoke a converter
- * concurrently against the same document, but two threads each with
- * their own document are fine).
+ * Rust call takes a borrowed {@code &PdfDocument}). Threads may convert
+ * pages of one shared document concurrently; see the thread-safety note
+ * on {@link PdfDocument} for the calls that run exclusively.
  *
- * <p>v0.3.53 ships the per-page and whole-document converters with
- * default conversion options. Tunable options (table extraction
- * toggle, image-embedding mode, heading inference) come in a follow-
- * up issue (see {@code api-design.md} §7).
+ * <p>The per-page and whole-document converters use the default
+ * conversion options; table extraction, image embedding and heading
+ * inference are not tunable from this class.
  */
 public final class MarkdownConverter {
 
@@ -41,7 +38,7 @@ public final class MarkdownConverter {
      */
     public static String toMarkdown(PdfDocument doc, int pageIndex) {
         Objects.requireNonNull(doc, "doc");
-        return nativeToMarkdownPage(doc.requireHandleForCallers(), pageIndex);
+        return doc.withHandle(nativePtr -> nativeToMarkdownPage(nativePtr, pageIndex));
     }
 
     /**
@@ -52,7 +49,7 @@ public final class MarkdownConverter {
      */
     public static String toMarkdown(PdfDocument doc) {
         Objects.requireNonNull(doc, "doc");
-        return nativeToMarkdownAll(doc.requireHandleForCallers());
+        return doc.withHandle(nativePtr -> nativeToMarkdownAll(nativePtr));
     }
 
     /**
@@ -64,7 +61,7 @@ public final class MarkdownConverter {
      */
     public static String toHtml(PdfDocument doc, int pageIndex) {
         Objects.requireNonNull(doc, "doc");
-        return nativeToHtmlPage(doc.requireHandleForCallers(), pageIndex);
+        return doc.withHandle(nativePtr -> nativeToHtmlPage(nativePtr, pageIndex));
     }
 
     /**
@@ -75,7 +72,7 @@ public final class MarkdownConverter {
      */
     public static String toHtml(PdfDocument doc) {
         Objects.requireNonNull(doc, "doc");
-        return nativeToHtmlAll(doc.requireHandleForCallers());
+        return doc.withHandle(nativePtr -> nativeToHtmlAll(nativePtr));
     }
 
     // ─────────────────────── native ────────────────────────

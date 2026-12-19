@@ -1,4 +1,4 @@
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+use pdf_oxide::editor::SaveOptions;
 use std::path::Path;
 
 pub fn run(
@@ -32,17 +32,14 @@ pub fn run(
 
     let page_indices = super::resolve_pages(pages, page_count)?;
 
-    let mut editor = DocumentEditor::open(file)?;
+    let mut editor = super::open_editor(file, password)?;
 
-    // Apply crop to selected pages using per-page crop box
+    // Check every selected page before cropping any.
+    let mut boxes = Vec::with_capacity(page_indices.len());
     for &idx in &page_indices {
-        let media_box = editor.get_page_media_box(idx)?;
-        let crop_box = [
-            media_box[0] + left,
-            media_box[1] + bottom,
-            media_box[2] - right,
-            media_box[3] - top,
-        ];
+        boxes.push((idx, editor.crop_box_from_margins(idx, left, right, top, bottom)?));
+    }
+    for (idx, crop_box) in boxes {
         editor.set_page_crop_box(idx, crop_box)?;
     }
 
@@ -59,7 +56,7 @@ pub fn run(
         },
     )?;
 
-    eprintln!(
+    status!(
         "Cropped {} page(s) (margins: l={left}, r={right}, t={top}, b={bottom}) → {}",
         page_indices.len(),
         out_path.display()

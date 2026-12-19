@@ -15,8 +15,9 @@
 //! - Code 93
 //! - Codabar
 //!
-//! ### 2D Barcodes (via `qrcode` crate)
-//! - QR Code (with configurable error correction levels)
+//! ### 2D Barcodes
+//! - QR Code (with configurable error correction levels, via `qrcode`)
+//! - Data Matrix, ECC 200 square symbols (ISO/IEC 16022, via `datamatrix`)
 //!
 //! ## Example
 //!
@@ -218,6 +219,64 @@ impl BarcodeOptions {
     }
 }
 
+/// Options for Data Matrix generation.
+///
+/// Symbols are ECC 200 and square (ISO/IEC 16022); the encoder picks the
+/// smallest square size that holds the data.
+#[derive(Debug, Clone)]
+pub struct DataMatrixOptions {
+    /// Size of the image in pixels (width = height).
+    pub size: u32,
+    /// Quiet zone (light border) in modules. ISO/IEC 16022 asks for one.
+    pub quiet_zone: u32,
+    /// Foreground colour (RGBA).
+    pub foreground: [u8; 4],
+    /// Background colour (RGBA).
+    pub background: [u8; 4],
+}
+
+impl Default for DataMatrixOptions {
+    fn default() -> Self {
+        Self {
+            size: 200,
+            quiet_zone: 1,
+            foreground: [0, 0, 0, 255],
+            background: [255, 255, 255, 255],
+        }
+    }
+}
+
+impl DataMatrixOptions {
+    /// Default options: 200 px, a one-module quiet zone, black on white.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the size in pixels.
+    pub fn size(mut self, size: u32) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// Set the quiet zone in modules.
+    pub fn quiet_zone(mut self, modules: u32) -> Self {
+        self.quiet_zone = modules;
+        self
+    }
+
+    /// Set the foreground colour.
+    pub fn foreground(mut self, r: u8, g: u8, b: u8, a: u8) -> Self {
+        self.foreground = [r, g, b, a];
+        self
+    }
+
+    /// Set the background colour.
+    pub fn background(mut self, r: u8, g: u8, b: u8, a: u8) -> Self {
+        self.background = [r, g, b, a];
+        self
+    }
+}
+
 /// Barcode generator for creating 1D and 2D barcodes as PNG images.
 pub struct BarcodeGenerator;
 
@@ -286,36 +345,30 @@ impl BarcodeGenerator {
         data: &str,
         options: &BarcodeOptions,
     ) -> Result<Vec<u8>> {
-        use barcoders::generators::image::*;
-
-        let encoded = Self::encode_1d(barcode_type, data)?;
-
-        let image_gen = Image::PNG {
-            height: options.height,
-            xdim: 1,
-            rotation: Rotation::Zero,
-            foreground: Color::new(options.foreground),
-            background: Color::new(options.background),
-        };
-
-        let png_bytes = image_gen
-            .generate(&encoded)
-            .map_err(|e| Error::Barcode(format!("Image generation error: {}", e)))?;
-
-        if let Ok(img) = image::load_from_memory(&png_bytes) {
-            let scaled = img.resize_exact(
-                options.width,
-                options.height,
-                image::imageops::FilterType::Nearest,
-            );
-            let mut buf = Vec::new();
-            scaled
-                .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-                .map_err(|e| Error::Barcode(format!("PNG encoding error: {}", e)))?;
-            Ok(buf)
-        } else {
-            Ok(png_bytes)
+        let modules = Self::encode_1d(barcode_type, data)?;
+        if modules.is_empty() || options.width == 0 || options.height == 0 {
+            return Err(Error::Barcode("a barcode needs modules and a size".to_string()));
         }
+        // One pixel per module, stretched to the requested size; a module of
+        // 1 is a bar.
+        let bars = image::RgbaImage::from_fn(modules.len() as u32, 1, |x, _| {
+            image::Rgba(if modules[x as usize] == 1 {
+                options.foreground
+            } else {
+                options.background
+            })
+        });
+        let scaled = image::imageops::resize(
+            &bars,
+            options.width,
+            options.height,
+            image::imageops::FilterType::Nearest,
+        );
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgba8(scaled)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .map_err(|e| Error::Barcode(format!("PNG encoding error: {}", e)))?;
+        Ok(buf)
     }
 
     /// Generate a 1D barcode as SVG string.
@@ -463,6 +516,67 @@ impl BarcodeGenerator {
         ))
     }
 
+    /// Encode `data` as a square ECC 200 Data Matrix symbol.
+    fn encode_datamatrix(data: &str) -> Result<datamatrix::DataMatrix> {
+        datamatrix::DataMatrix::encode_str(data, datamatrix::SymbolList::default().enforce_square())
+            .map_err(|e| Error::Barcode(format!("Data Matrix encoding error: {e:?}")))
+    }
+
+    /// Generate a Data Matrix barcode as PNG bytes.
+    ///
+    /// Each module is a whole number of pixels, so the image is the largest
+    /// multiple of the symbol's module count (quiet zone included) that fits
+    /// `options.size`; it is never resampled, which would blur module edges a
+    /// reader has to find.
+    pub fn generate_datamatrix(data: &str, options: &DataMatrixOptions) -> Result<Vec<u8>> {
+        let code = Self::encode_datamatrix(data)?;
+        let bitmap = code.bitmap();
+        let (w, h) = (bitmap.width(), bitmap.height());
+        let quiet = options.quiet_zone as usize;
+        let modules = w.max(h) + 2 * quiet;
+        let module = (options.size as usize / modules).max(1);
+        let side = (modules * module) as u32;
+        let mut img = image::RgbaImage::from_pixel(side, side, image::Rgba(options.background));
+        for (x, y) in bitmap.pixels() {
+            let (x0, y0) = ((quiet + x) * module, (quiet + y) * module);
+            for py in y0..y0 + module {
+                for px in x0..x0 + module {
+                    img.put_pixel(px as u32, py as u32, image::Rgba(options.foreground));
+                }
+            }
+        }
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .map_err(|e| Error::Barcode(format!("PNG encoding error: {}", e)))?;
+        Ok(buf)
+    }
+
+    /// Generate a Data Matrix barcode as an SVG string, one `<rect>` per
+    /// dark module.
+    pub fn generate_datamatrix_svg(data: &str, options: &DataMatrixOptions) -> Result<String> {
+        let code = Self::encode_datamatrix(data)?;
+        let bitmap = code.bitmap();
+        let quiet = options.quiet_zone as usize;
+        let modules = bitmap.width().max(bitmap.height()) + 2 * quiet;
+        let module = (options.size as usize / modules).max(1);
+        let side = modules * module;
+        let hex = |c: [u8; 4]| format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+        let mut rects = String::new();
+        for (x, y) in bitmap.pixels() {
+            rects.push_str(&format!(
+                r#"<rect x="{}" y="{}" width="{module}" height="{module}"/>"#,
+                (quiet + x) * module,
+                (quiet + y) * module
+            ));
+        }
+        Ok(format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {side} {side}" width="{side}" height="{side}"><rect width="{side}" height="{side}" fill="{}"/><g fill="{}">{rects}</g></svg>"#,
+            hex(options.background),
+            hex(options.foreground),
+        ))
+    }
+
     /// Generate a QR code with default options.
     pub fn generate_qr_simple(data: &str, size: u32) -> Result<Vec<u8>> {
         Self::generate_qr(data, &QrCodeOptions::default().size(size))
@@ -502,6 +616,20 @@ impl BarcodeGenerator {
     /// Generate a QR code (requires `barcodes` feature).
     pub fn generate_qr(_data: &str, _options: &QrCodeOptions) -> Result<Vec<u8>> {
         Err(Error::Barcode("QR code generation requires the 'barcodes' feature".to_string()))
+    }
+
+    /// Generate a Data Matrix barcode (requires `barcodes` feature).
+    pub fn generate_datamatrix(_data: &str, _options: &DataMatrixOptions) -> Result<Vec<u8>> {
+        Err(Error::Barcode(
+            "Data Matrix generation requires the 'barcodes' feature".to_string(),
+        ))
+    }
+
+    /// Generate a Data Matrix barcode as SVG (requires `barcodes` feature).
+    pub fn generate_datamatrix_svg(_data: &str, _options: &DataMatrixOptions) -> Result<String> {
+        Err(Error::Barcode(
+            "Data Matrix generation requires the 'barcodes' feature".to_string(),
+        ))
     }
 
     /// Generate a QR code with default options (requires `barcodes` feature).

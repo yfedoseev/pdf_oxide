@@ -12,7 +12,16 @@
 
 import { EventEmitter } from 'events';
 import { promises as fs } from 'fs';
-import { mapFfiErrorCode, SignatureException } from '../errors';
+import {
+  InvalidPassword,
+  mapFfiErrorCode,
+  PdfException,
+  SignatureException,
+  UnsupportedFeatureException,
+  ValidationException,
+} from '../errors';
+import { getNative } from '../native-loader.js';
+import { documentCall, nativeFunction, unavailable } from './unavailable.js';
 
 // =============================================================================
 // Type Definitions (merged from all 3 sources)
@@ -248,13 +257,53 @@ export interface TimestampResult {
 
 /**
  * Opaque handle to signing credentials loaded via FFI.
- * Wraps a native pointer returned by pdf_credentials_from_pkcs12 or pdf_credentials_from_pem.
+ * Wraps the native certificate handle the PKCS#12 or PEM loader returns
+ * (`pdf_certificate_load_from_bytes`, `pdf_certificate_load_from_pem`).
  */
 export interface SigningCredentials {
   /** Internal native handle - do not access directly */
   readonly _handle: any;
   /** Source type: 'pkcs12' or 'pem' */
   readonly sourceType: 'pkcs12' | 'pem';
+}
+
+/**
+ * Native handles already freed. The handle itself is the key, so a copy of
+ * the credentials object (`{ ...credentials }`) shares the freed state. The
+ * native free is idempotent as well, and a handle never freed is freed when
+ * it is collected.
+ */
+const freedHandles = new WeakSet<object>();
+
+function isFreed(credentials: SigningCredentials): boolean {
+  const handle = credentials._handle;
+  return typeof handle === 'object' && handle !== null && freedHandles.has(handle);
+}
+
+/** The options `SignOptions` defines; any other key is a mistake, refused. */
+const SIGN_OPTION_KEYS = new Set(['reason', 'location', 'contact', 'algorithm', 'subfilter']);
+
+/**
+ * The native credential handle `load` returns. A password that does not open
+ * the container (the C ABI's invalid-argument code, 1) is `InvalidPassword`;
+ * any other failure a SignatureException saying why there is none.
+ */
+function loadCredentials(load: () => unknown, failure: string): unknown {
+  let handle: unknown;
+  try {
+    handle = load();
+  } catch (error) {
+    const message = `${failure}: ${(error as Error).message}`;
+    if (error instanceof PdfException && error.ffiCode === 1) {
+      const refused = new InvalidPassword(message);
+      refused.ffiCode = error.ffiCode;
+      refused.op = error.op;
+      throw refused;
+    }
+    throw new SignatureException(message);
+  }
+  if (!handle) throw new SignatureException(`${failure}: no credentials`);
+  return handle;
 }
 
 /**
@@ -305,6 +354,28 @@ export enum FfiSignatureSubFilter {
  * - Document signing with timestamps and LTV (from SignatureCreationManager)
  * - Detailed signature info (from SignaturesManager)
  */
+/**
+ * The certificate fields a loader reported. A field the loader left out is
+ * an error: a placeholder subject or a validity window starting now would be
+ * read as the certificate's own.
+ */
+function certificateInfoOf(raw: any): CertificateInfo {
+  for (const field of ['subject', 'issuer', 'serialNumber', 'validFrom', 'validTo']) {
+    if (raw[field] === undefined || raw[field] === null) {
+      throw new SignatureException(`The certificate loader did not report ${field}`);
+    }
+  }
+  return {
+    subject: raw.subject,
+    issuer: raw.issuer,
+    serialNumber: raw.serialNumber,
+    validFrom: new Date(raw.validFrom),
+    validTo: new Date(raw.validTo),
+    isValid: raw.isValid === true,
+    isSelfSigned: raw.isSelfSigned === true,
+  };
+}
+
 export class SignatureManager extends EventEmitter {
   private document: any;
   private resultCache = new Map<string, any>();
@@ -319,11 +390,7 @@ export class SignatureManager extends EventEmitter {
       throw new Error('Document cannot be null or undefined');
     }
     this.document = document;
-    try {
-      this.native = require('../../index.node');
-    } catch {
-      this.native = null;
-    }
+    this.native = getNative();
   }
 
   // ===========================================================================
@@ -333,15 +400,13 @@ export class SignatureManager extends EventEmitter {
   async getSignatures(): Promise<DigitalSignature[]> {
     const cacheKey = 'signatures:all';
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
-    let signatures: DigitalSignature[] = [];
-    if (this.native?.get_signatures) {
-      try {
-        const signaturesJson = this.native.get_signatures() ?? [];
-        signatures = signaturesJson.length > 0 ? JSON.parse(signaturesJson[0] || '[]') : [];
-      } catch {
-        signatures = [];
-      }
-    }
+    const signaturesJson: string[] = nativeFunction(
+      this.native,
+      'get_signatures',
+      'SignatureManager.getSignatures'
+    )();
+    const signatures: DigitalSignature[] =
+      signaturesJson.length > 0 ? JSON.parse(signaturesJson[0] as string) : [];
     this.setCached(cacheKey, signatures);
     this.emit('signaturesRetrieved', { count: signatures.length });
     return signatures;
@@ -350,15 +415,13 @@ export class SignatureManager extends EventEmitter {
   async getSignatureFields(): Promise<SignatureField[]> {
     const cacheKey = 'signatures:fields';
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
-    let fields: SignatureField[] = [];
-    if (this.native?.get_signature_fields) {
-      try {
-        const fieldsJson = this.native.get_signature_fields() ?? [];
-        fields = fieldsJson.length > 0 ? JSON.parse(fieldsJson[0] || '[]') : [];
-      } catch {
-        fields = [];
-      }
-    }
+    const fieldsJson: string[] = nativeFunction(
+      this.native,
+      'get_signature_fields',
+      'SignatureManager.getSignatureFields'
+    )();
+    const fields: SignatureField[] =
+      fieldsJson.length > 0 ? JSON.parse(fieldsJson[0] as string) : [];
     this.setCached(cacheKey, fields);
     return fields;
   }
@@ -366,14 +429,9 @@ export class SignatureManager extends EventEmitter {
   async verifySignatures(): Promise<SignatureValidationResult> {
     const cacheKey = 'signatures:verification';
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
-    let result: SignatureValidationResult = { isValid: true, signatures: [], issues: [] };
-    if (this.native?.verify_signatures) {
-      try {
-        result = JSON.parse(this.native.verify_signatures());
-      } catch {
-        /* defaults */
-      }
-    }
+    const result: SignatureValidationResult = JSON.parse(
+      nativeFunction(this.native, 'verify_signatures', 'SignatureManager.verifySignatures')()
+    );
     this.setCached(cacheKey, result);
     this.emit('signaturesVerified', { isValid: result.isValid, issueCount: result.issues.length });
     return result;
@@ -382,14 +440,13 @@ export class SignatureManager extends EventEmitter {
   async verifySignature(signatureName: string): Promise<SignatureValidationResult> {
     const cacheKey = `signatures:verify:${signatureName}`;
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
-    let result: SignatureValidationResult = { isValid: true, signatures: [], issues: [] };
-    if (this.native?.verify_signature) {
-      try {
-        result = JSON.parse(this.native.verify_signature(signatureName));
-      } catch {
-        /* defaults */
-      }
-    }
+    const result: SignatureValidationResult = JSON.parse(
+      nativeFunction(
+        this.native,
+        'verify_signature',
+        'SignatureManager.verifySignature'
+      )(signatureName)
+    );
     this.setCached(cacheKey, result);
     return result;
   }
@@ -397,7 +454,9 @@ export class SignatureManager extends EventEmitter {
   async isCertified(): Promise<boolean> {
     const cacheKey = 'signatures:is_certified';
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
-    const result = this.document?.isCertified?.() ?? this.native?.is_certified?.() ?? false;
+    const result = this.document?.isCertified
+      ? await this.document.isCertified()
+      : nativeFunction(this.native, 'is_certified', 'SignatureManager.isCertified')();
     this.setCached(cacheKey, result);
     return result;
   }
@@ -405,7 +464,9 @@ export class SignatureManager extends EventEmitter {
   async getSignatureCount(): Promise<number> {
     const cacheKey = 'signatures:count';
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
-    const count = this.document?.getSignatureCount?.() ?? this.native?.get_signature_count?.() ?? 0;
+    const count = this.document?.getSignatureCount
+      ? await this.document.getSignatureCount()
+      : nativeFunction(this.native, 'get_signature_count', 'SignatureManager.getSignatureCount')();
     this.setCached(cacheKey, count);
     return count;
   }
@@ -428,7 +489,7 @@ export class SignatureManager extends EventEmitter {
       return this.loadCertificateFromBytes(certData, password, format);
     } catch (error) {
       this.emit('error', error);
-      return null;
+      throw error;
     }
   }
 
@@ -439,20 +500,20 @@ export class SignatureManager extends EventEmitter {
   ): Promise<LoadedCertificate | null> {
     try {
       const certId = `cert_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-      const nativeResult = await this.document?.loadCertificate?.(certData, password, format);
-      const info: CertificateInfo = nativeResult?.info ?? {
-        subject: nativeResult?.subject ?? 'Unknown',
-        issuer: nativeResult?.issuer ?? 'Unknown',
-        serialNumber: nativeResult?.serialNumber ?? '',
-        validFrom: new Date(nativeResult?.validFrom ?? Date.now()),
-        validTo: new Date(nativeResult?.validTo ?? Date.now() + 365 * 24 * 60 * 60 * 1000),
-        isValid: nativeResult?.isValid ?? false,
-        isSelfSigned: nativeResult?.isSelfSigned ?? false,
-      };
+      const nativeResult = await documentCall(
+        this.document,
+        'loadCertificate',
+        'SignatureManager.loadCertificateFromBytes',
+        certData,
+        password,
+        format
+      );
+      if (!nativeResult) throw new SignatureException('Failed to load certificate');
+      const info: CertificateInfo = nativeResult.info ?? certificateInfoOf(nativeResult);
       const loadedCert: LoadedCertificate = {
         certificateId: certId,
         info,
-        hasPrivateKey: nativeResult?.hasPrivateKey ?? true,
+        hasPrivateKey: nativeResult.hasPrivateKey === true,
         chain: nativeResult?.chain,
       };
       this.loadedCertificates.set(certId, loadedCert);
@@ -460,7 +521,7 @@ export class SignatureManager extends EventEmitter {
       return loadedCert;
     } catch (error) {
       this.emit('error', error);
-      return null;
+      throw error;
     }
   }
 
@@ -471,21 +532,16 @@ export class SignatureManager extends EventEmitter {
   ): Promise<LoadedCertificate | null> {
     try {
       const certId = `cert_pem_${Date.now()}`;
-      const nativeResult = await this.document?.loadCertificateFromPem?.(
+      const nativeResult = await documentCall(
+        this.document,
+        'loadCertificateFromPem',
+        'SignatureManager.loadCertificateFromPem',
         certificatePem,
         privateKeyPem,
         privateKeyPassword
       );
       if (!nativeResult) throw new Error('Failed to load PEM certificate');
-      const info: CertificateInfo = {
-        subject: nativeResult.subject ?? 'Unknown',
-        issuer: nativeResult.issuer ?? 'Unknown',
-        serialNumber: nativeResult.serialNumber ?? '',
-        validFrom: new Date(nativeResult.validFrom ?? Date.now()),
-        validTo: new Date(nativeResult.validTo ?? Date.now() + 365 * 24 * 60 * 60 * 1000),
-        isValid: nativeResult.isValid ?? false,
-        isSelfSigned: nativeResult.isSelfSigned ?? false,
-      };
+      const info: CertificateInfo = certificateInfoOf(nativeResult);
       const loadedCert: LoadedCertificate = {
         certificateId: certId,
         info,
@@ -496,7 +552,7 @@ export class SignatureManager extends EventEmitter {
       return loadedCert;
     } catch (error) {
       this.emit('error', error);
-      return null;
+      throw error;
     }
   }
 
@@ -509,10 +565,15 @@ export class SignatureManager extends EventEmitter {
       const cert = this.loadedCertificates.get(certificateId);
       if (!cert) return null;
       if (cert.chain) return cert.chain;
-      return (await this.document?.getCertificateChain?.(certificateId)) ?? null;
+      return await documentCall(
+        this.document,
+        'getCertificateChain',
+        'SignatureManager.getCertificateChain',
+        certificateId
+      );
     } catch (error) {
       this.emit('error', error);
-      return null;
+      throw error;
     }
   }
 
@@ -522,21 +583,21 @@ export class SignatureManager extends EventEmitter {
     try {
       const cert = this.loadedCertificates.get(certificateId);
       if (!cert) return { valid: false, errors: ['Certificate not found'], warnings: [] };
-      const result = await this.document?.validateCertificate?.(certificateId);
-      return (
-        result ?? {
-          valid: cert.info.isValid,
-          errors: cert.info.isValid ? [] : ['Certificate validation failed'],
-          warnings: [],
-        }
+      const result = await documentCall(
+        this.document,
+        'validateCertificate',
+        'SignatureManager.validateCertificate',
+        certificateId
       );
+      // No answer is no validation: the loaded validity window is not a
+      // validation result.
+      if (result === undefined || result === null) {
+        unavailable('SignatureManager.validateCertificate', 'the document gave no result');
+      }
+      return result;
     } catch (error) {
       this.emit('error', error);
-      return {
-        valid: false,
-        errors: [error instanceof Error ? error.message : 'Unknown error'],
-        warnings: [],
-      };
+      throw error;
     }
   }
 
@@ -556,7 +617,10 @@ export class SignatureManager extends EventEmitter {
 
   async addSignatureField(config: SignatureFieldConfig): Promise<boolean> {
     try {
-      const result = await this.document?.addSignatureField?.(
+      const result = await documentCall(
+        this.document,
+        'addSignatureField',
+        'SignatureManager.addSignatureField',
         config.fieldName,
         config.pageIndex,
         config.x,
@@ -578,13 +642,18 @@ export class SignatureManager extends EventEmitter {
       return result !== false;
     } catch (error) {
       this.emit('error', error);
-      return false;
+      throw error;
     }
   }
 
   async removeSignatureField(fieldName: string): Promise<boolean> {
     try {
-      const result = await this.document?.removeSignatureField?.(fieldName);
+      const result = await documentCall(
+        this.document,
+        'removeSignatureField',
+        'SignatureManager.removeSignatureField',
+        fieldName
+      );
       if (result) {
         this.createdFields.delete(fieldName);
         this.clearCachePattern('signatures:');
@@ -593,16 +662,20 @@ export class SignatureManager extends EventEmitter {
       return !!result;
     } catch (error) {
       this.emit('error', error);
-      return false;
+      throw error;
     }
   }
 
   async getSignatureFieldNames(): Promise<string[]> {
     try {
-      return (await this.document?.getSignatureFields?.()) ?? [];
+      return await documentCall(
+        this.document,
+        'getSignatureFields',
+        'SignatureManager.getSignatureFieldNames'
+      );
     } catch (error) {
       this.emit('error', error);
-      return [];
+      throw error;
     }
   }
 
@@ -612,7 +685,7 @@ export class SignatureManager extends EventEmitter {
       return fields.includes(fieldName);
     } catch (error) {
       this.emit('error', error);
-      return false;
+      throw error;
     }
   }
 
@@ -621,12 +694,18 @@ export class SignatureManager extends EventEmitter {
     appearance: SignatureAppearance
   ): Promise<boolean> {
     try {
-      const result = await this.document?.updateSignatureFieldAppearance?.(fieldName, appearance);
+      const result = await documentCall(
+        this.document,
+        'updateSignatureFieldAppearance',
+        'SignatureManager.updateSignatureFieldAppearance',
+        fieldName,
+        appearance
+      );
       this.emit('appearance-updated', { fieldName });
       return !!result;
     } catch (error) {
       this.emit('error', error);
-      return false;
+      throw error;
     }
   }
 
@@ -645,16 +724,23 @@ export class SignatureManager extends EventEmitter {
       if (!cert) return { success: false, error: 'Certificate not found' };
       if (!cert.hasPrivateKey)
         return { success: false, error: 'Certificate does not have private key' };
-      const nativeResult = await this.document?.signDocument?.(fieldName, certId, {
-        reason: options?.reason,
-        location: options?.location,
-        contactInfo: options?.contactInfo,
-        signatureType: options?.signatureType ?? SignatureType.APPROVAL,
-        certificationPermission: options?.certificationPermission,
-        algorithm: options?.algorithm ?? SignatureAlgorithm.RSA_SHA256,
-        digestAlgorithm: options?.digestAlgorithm ?? DigestAlgorithm.SHA256,
-        appearance: options?.appearance,
-      });
+      const nativeResult = await documentCall(
+        this.document,
+        'signDocument',
+        'SignatureManager.signDocument',
+        fieldName,
+        certId,
+        {
+          reason: options?.reason,
+          location: options?.location,
+          contactInfo: options?.contactInfo,
+          signatureType: options?.signatureType ?? SignatureType.APPROVAL,
+          certificationPermission: options?.certificationPermission,
+          algorithm: options?.algorithm ?? SignatureAlgorithm.RSA_SHA256,
+          digestAlgorithm: options?.digestAlgorithm ?? DigestAlgorithm.SHA256,
+          appearance: options?.appearance,
+        }
+      );
       const signingTime = new Date();
       let timestampTime: Date | undefined;
       if (options?.embedTimestamp && options?.timestampServerUrl) {
@@ -681,7 +767,7 @@ export class SignatureManager extends EventEmitter {
       };
     } catch (error) {
       this.emit('error', error);
-      return { success: false, error: error instanceof Error ? error.message : 'Unknown error' };
+      throw error;
     }
   }
 
@@ -708,7 +794,7 @@ export class SignatureManager extends EventEmitter {
       return this.signDocument(fieldName, certificate, options);
     } catch (error) {
       this.emit('error', error);
-      return { success: false, error: error instanceof Error ? error.message : 'Unknown error' };
+      throw error;
     }
   }
 
@@ -730,7 +816,7 @@ export class SignatureManager extends EventEmitter {
       return this.signDocument(fieldName, certificate, options);
     } catch (error) {
       this.emit('error', error);
-      return { success: false, error: error instanceof Error ? error.message : 'Unknown error' };
+      throw error;
     }
   }
 
@@ -759,15 +845,21 @@ export class SignatureManager extends EventEmitter {
     options?: { estimatedSize?: number; digestAlgorithm?: DigestAlgorithm }
   ): Promise<{ hash: Buffer; byteRange: [number, number, number, number] } | null> {
     try {
-      const result = await this.document?.prepareForExternalSigning?.(fieldName, {
-        estimatedSize: options?.estimatedSize ?? 8192,
-        digestAlgorithm: options?.digestAlgorithm ?? DigestAlgorithm.SHA256,
-      });
+      const result = await documentCall(
+        this.document,
+        'prepareForExternalSigning',
+        'SignatureManager.prepareForExternalSigning',
+        fieldName,
+        {
+          estimatedSize: options?.estimatedSize ?? 8192,
+          digestAlgorithm: options?.digestAlgorithm ?? DigestAlgorithm.SHA256,
+        }
+      );
       this.emit('prepared-for-external-signing', { fieldName });
       return result ?? null;
     } catch (error) {
       this.emit('error', error);
-      return null;
+      throw error;
     }
   }
 
@@ -777,16 +869,22 @@ export class SignatureManager extends EventEmitter {
 
   async embedTimestamp(fieldName: string, config: TimestampConfig): Promise<TimestampResult> {
     try {
-      const result = await this.document?.embedTimestamp?.(fieldName, {
-        serverUrl: config.serverUrl,
-        username: config.username,
-        password: config.password,
-        hashAlgorithm: config.hashAlgorithm ?? DigestAlgorithm.SHA256,
-        timeout: config.timeout ?? 30000,
-        policy: config.policy,
-        nonce: config.nonce ?? true,
-        certReq: config.certReq ?? true,
-      });
+      const result = await documentCall(
+        this.document,
+        'embedTimestamp',
+        'SignatureManager.embedTimestamp',
+        fieldName,
+        {
+          serverUrl: config.serverUrl,
+          username: config.username,
+          password: config.password,
+          hashAlgorithm: config.hashAlgorithm ?? DigestAlgorithm.SHA256,
+          timeout: config.timeout ?? 30000,
+          policy: config.policy,
+          nonce: config.nonce ?? true,
+          certReq: config.certReq ?? true,
+        }
+      );
       if (result?.success) {
         this.emit('timestamp-embedded', { fieldName, timestamp: result.timestamp });
         return {
@@ -802,10 +900,7 @@ export class SignatureManager extends EventEmitter {
       };
     } catch (error) {
       this.emit('error', error);
-      return {
-        status: TimestampStatus.FAILED,
-        error: error instanceof Error ? error.message : 'Unknown error',
-      };
+      throw error;
     }
   }
 
@@ -813,7 +908,13 @@ export class SignatureManager extends EventEmitter {
     try {
       const fieldName = `DocTimestamp_${Date.now()}`;
       await this.addSignatureField({ fieldName, pageIndex: 0, x: 0, y: 0, width: 0, height: 0 });
-      const result = await this.document?.addDocumentTimestamp?.(fieldName, config);
+      const result = await documentCall(
+        this.document,
+        'addDocumentTimestamp',
+        'SignatureManager.addDocumentTimestamp',
+        fieldName,
+        config
+      );
       if (result?.success) {
         this.emit('document-timestamp-added', { timestamp: result.timestamp });
         return {
@@ -829,10 +930,7 @@ export class SignatureManager extends EventEmitter {
       };
     } catch (error) {
       this.emit('error', error);
-      return {
-        status: TimestampStatus.FAILED,
-        error: error instanceof Error ? error.message : 'Unknown error',
-      };
+      throw error;
     }
   }
 
@@ -840,15 +938,19 @@ export class SignatureManager extends EventEmitter {
     fieldName: string
   ): Promise<{ valid: boolean; timestamp?: Date; errors: string[] }> {
     try {
-      return (
-        (await this.document?.validateTimestamp?.(fieldName)) ?? {
-          valid: false,
-          errors: ['Timestamp validation not available'],
-        }
+      const result = await documentCall(
+        this.document,
+        'validateTimestamp',
+        'SignatureManager.validateTimestamp',
+        fieldName
       );
+      if (result === undefined || result === null) {
+        unavailable('SignatureManager.validateTimestamp', 'the document gave no result');
+      }
+      return result;
     } catch (error) {
       this.emit('error', error);
-      return { valid: false, errors: [error instanceof Error ? error.message : 'Unknown error'] };
+      throw error;
     }
   }
 
@@ -859,10 +961,15 @@ export class SignatureManager extends EventEmitter {
     policy?: string;
   } | null> {
     try {
-      return (await this.document?.getTimestampInfo?.(fieldName)) ?? null;
+      return await documentCall(
+        this.document,
+        'getTimestampInfo',
+        'SignatureManager.getTimestampInfo',
+        fieldName
+      );
     } catch (error) {
       this.emit('error', error);
-      return null;
+      throw error;
     }
   }
 
@@ -875,15 +982,21 @@ export class SignatureManager extends EventEmitter {
     options?: { ocspResponderUrl?: string; crlDistributionPoints?: readonly string[] }
   ): Promise<boolean> {
     try {
-      const result = await this.document?.enableLtvForSignature?.(fieldName, {
-        ocspResponderUrl: options?.ocspResponderUrl,
-        crlDistributionPoints: options?.crlDistributionPoints,
-      });
+      const result = await documentCall(
+        this.document,
+        'enableLtvForSignature',
+        'SignatureManager.enableLtvForSignature',
+        fieldName,
+        {
+          ocspResponderUrl: options?.ocspResponderUrl,
+          crlDistributionPoints: options?.crlDistributionPoints,
+        }
+      );
       if (result) this.emit('ltv-enabled', { fieldName });
       return !!result;
     } catch (error) {
       this.emit('error', error);
-      return false;
+      throw error;
     }
   }
 
@@ -900,7 +1013,7 @@ export class SignatureManager extends EventEmitter {
       return count;
     } catch (error) {
       this.emit('error', error);
-      return 0;
+      throw error;
     }
   }
 
@@ -909,21 +1022,32 @@ export class SignatureManager extends EventEmitter {
     info: { ocspResponse?: Buffer; crl?: Buffer; certificates?: readonly Buffer[] }
   ): Promise<boolean> {
     try {
-      const result = await this.document?.addValidationInfo?.(fieldName, info);
+      const result = await documentCall(
+        this.document,
+        'addValidationInfo',
+        'SignatureManager.addValidationInfo',
+        fieldName,
+        info
+      );
       if (result) this.emit('validation-info-added', { fieldName });
       return !!result;
     } catch (error) {
       this.emit('error', error);
-      return false;
+      throw error;
     }
   }
 
   async hasLtvEnabled(fieldName: string): Promise<boolean> {
     try {
-      return (await this.document?.hasLtvEnabled?.(fieldName)) ?? false;
+      return await documentCall(
+        this.document,
+        'hasLtvEnabled',
+        'SignatureManager.hasLtvEnabled',
+        fieldName
+      );
     } catch (error) {
       this.emit('error', error);
-      return false;
+      throw error;
     }
   }
 
@@ -932,67 +1056,75 @@ export class SignatureManager extends EventEmitter {
   // ===========================================================================
 
   async getSignerName(index: number): Promise<string> {
-    try {
-      return (await this.document?.getSignerName?.(index)) || '';
-    } catch {
-      return '';
-    }
+    return await documentCall(
+      this.document,
+      'getSignerName',
+      'SignatureManager.getSignerName',
+      index
+    );
   }
 
   async getSigningTime(index: number): Promise<number> {
-    try {
-      return (await this.document?.getSigningTime?.(index)) || 0;
-    } catch {
-      return 0;
-    }
+    return await documentCall(
+      this.document,
+      'getSigningTime',
+      'SignatureManager.getSigningTime',
+      index
+    );
   }
 
   async getSigningReason(index: number): Promise<string | null> {
-    try {
-      return (await this.document?.getSigningReason?.(index)) || null;
-    } catch {
-      return null;
-    }
+    return await documentCall(
+      this.document,
+      'getSigningReason',
+      'SignatureManager.getSigningReason',
+      index
+    );
   }
 
   async getSigningLocation(index: number): Promise<string | null> {
-    try {
-      return (await this.document?.getSigningLocation?.(index)) || null;
-    } catch {
-      return null;
-    }
+    return await documentCall(
+      this.document,
+      'getSigningLocation',
+      'SignatureManager.getSigningLocation',
+      index
+    );
   }
 
   async getCertificateSubject(index: number): Promise<string> {
-    try {
-      return (await this.document?.getCertificateSubject?.(index)) || '';
-    } catch {
-      return '';
-    }
+    return await documentCall(
+      this.document,
+      'getCertificateSubject',
+      'SignatureManager.getCertificateSubject',
+      index
+    );
   }
 
   async getCertificateIssuer(index: number): Promise<string> {
-    try {
-      return (await this.document?.getCertificateIssuer?.(index)) || '';
-    } catch {
-      return '';
-    }
+    return await documentCall(
+      this.document,
+      'getCertificateIssuer',
+      'SignatureManager.getCertificateIssuer',
+      index
+    );
   }
 
   async getCertificateSerial(index: number): Promise<string> {
-    try {
-      return (await this.document?.getCertificateSerial?.(index)) || '';
-    } catch {
-      return '';
-    }
+    return await documentCall(
+      this.document,
+      'getCertificateSerial',
+      'SignatureManager.getCertificateSerial',
+      index
+    );
   }
 
   async getCertificateValidity(index: number): Promise<[number, number]> {
-    try {
-      return (await this.document?.getCertificateValidity?.(index)) || [0, 0];
-    } catch {
-      return [0, 0];
-    }
+    return await documentCall(
+      this.document,
+      'getCertificateValidity',
+      'SignatureManager.getCertificateValidity',
+      index
+    );
   }
 
   async getSignatureDetails(index: number): Promise<Signature | null> {
@@ -1012,20 +1144,26 @@ export class SignatureManager extends EventEmitter {
         reason: (await this.getSigningReason(index)) || undefined,
         location: (await this.getSigningLocation(index)) || undefined,
         certificate,
-        isValid: true,
+        isValid: await documentCall(
+          this.document,
+          'isSignatureValid',
+          'SignatureManager.getSignatureDetails',
+          index
+        ),
       };
     } catch (error) {
       this.emit('error', error);
-      return null;
+      throw error;
     }
   }
 
   async isCertificateValidByIndex(index: number): Promise<boolean> {
-    try {
-      return (await this.document?.isCertificateValid?.(index)) || false;
-    } catch {
-      return false;
-    }
+    return await documentCall(
+      this.document,
+      'isCertificateValid',
+      'SignatureManager.isCertificateValidByIndex',
+      index
+    );
   }
 
   // ===========================================================================
@@ -1033,15 +1171,17 @@ export class SignatureManager extends EventEmitter {
   // ===========================================================================
 
   /**
-   * Load signing credentials from a PKCS#12 (.p12/.pfx) file.
+   * Load signing credentials from a PKCS#12 (.p12/.pfx) container.
    *
-   * Calls the native `pdf_credentials_from_pkcs12` FFI function to load
-   * a certificate and private key from a PKCS#12 container.
+   * Opens the container with the native PKCS#12 loader
+   * (`pdf_certificate_load_from_bytes`): the certificate and its private key.
    *
-   * @param filePath - Path to the .p12 or .pfx file
-   * @param password - Password to decrypt the PKCS#12 file
-   * @returns SigningCredentials handle for use with signing methods
-   * @throws SignatureException if the file cannot be loaded or the password is incorrect
+   * @param source - Path to the .p12 or .pfx file, or the container's bytes
+   * @param password - Password to decrypt the PKCS#12 container
+   * @returns SigningCredentials handle for use with signing methods; free it
+   *   with {@link freeCredentials}
+   * @throws InvalidPassword if the password does not open the container
+   * @throws SignatureException if the container cannot be read or opened
    *
    * @example
    * ```typescript
@@ -1049,36 +1189,48 @@ export class SignatureManager extends EventEmitter {
    * const signed = await sigManager.signWithPkcs12(pdfData, '/path/to/cert.p12', 'password');
    * ```
    */
-  async loadCredentialsPkcs12(filePath: string, password: string): Promise<SigningCredentials> {
-    if (!this.native?.pdf_credentials_from_pkcs12) {
+  async loadCredentialsPkcs12(
+    source: string | Buffer | Uint8Array,
+    password: string
+  ): Promise<SigningCredentials> {
+    const load = nativeFunction(
+      this.native,
+      'certificateLoadFromBytes',
+      'SignatureManager.loadCredentialsPkcs12'
+    );
+    const where = typeof source === 'string' ? ` from ${source}` : '';
+    let bytes: Buffer;
+    try {
+      bytes = typeof source === 'string' ? await fs.readFile(source) : Buffer.from(source);
+    } catch (error) {
       throw new SignatureException(
-        'Native signing not available: pdf_credentials_from_pkcs12 not found'
+        `Failed to read PKCS#12 credentials${where}: ${(error as Error).message}`
       );
     }
-
-    const errorCode = Buffer.alloc(4);
-    const handle = this.native.pdf_credentials_from_pkcs12(filePath, password, errorCode);
-    const code = errorCode.readInt32LE(0);
-
-    if (code !== 0 || !handle) {
-      throw mapFfiErrorCode(code, `Failed to load PKCS#12 credentials from ${filePath}`);
-    }
-
-    this.emit('credentials-loaded', { sourceType: 'pkcs12', filePath });
+    const handle = loadCredentials(
+      () => load(bytes, password),
+      `Failed to load PKCS#12 credentials${where}`
+    );
+    this.emit('credentials-loaded', {
+      sourceType: 'pkcs12',
+      filePath: typeof source === 'string' ? source : undefined,
+    });
     return { _handle: handle, sourceType: 'pkcs12' };
   }
 
   /**
    * Load signing credentials from PEM certificate and key files.
    *
-   * Calls the native `pdf_credentials_from_pem` FFI function to load
+   * Reads both files and calls the native PEM loader
+   * (`pdf_certificate_load_from_pem`) to load
    * credentials from separate PEM-encoded certificate and private key files.
    *
    * @param certFile - Path to the PEM certificate file
    * @param keyFile - Path to the PEM private key file
-   * @param keyPassword - Optional password for an encrypted private key
+   * @param keyPassword - Not supported: a non-empty password (an encrypted
+   *   key) is refused with UnsupportedFeatureException; `''` is no password
    * @returns SigningCredentials handle for use with signing methods
-   * @throws SignatureException if the files cannot be loaded
+   * @throws SignatureException if the files cannot be read or loaded
    *
    * @example
    * ```typescript
@@ -1090,25 +1242,35 @@ export class SignatureManager extends EventEmitter {
     keyFile: string,
     keyPassword?: string
   ): Promise<SigningCredentials> {
-    if (!this.native?.pdf_credentials_from_pem) {
-      throw new SignatureException(
-        'Native signing not available: pdf_credentials_from_pem not found'
+    if (keyPassword != null && keyPassword !== '') {
+      // The native PEM loader reads an unencrypted PKCS#8 or PKCS#1 key; a
+      // password it cannot use is refused rather than ignored.
+      throw new UnsupportedFeatureException(
+        'SignatureManager.loadCredentialsPem: an encrypted private key is not supported; ' +
+          'pass the key unencrypted or use a PKCS#12 container'
       );
     }
-
-    const errorCode = Buffer.alloc(4);
-    const handle = this.native.pdf_credentials_from_pem(
-      certFile,
-      keyFile,
-      keyPassword ?? null,
-      errorCode
+    const load = nativeFunction(
+      this.native,
+      'certificateLoadFromPem',
+      'SignatureManager.loadCredentialsPem'
     );
-    const code = errorCode.readInt32LE(0);
-
-    if (code !== 0 || !handle) {
-      throw mapFfiErrorCode(code, `Failed to load PEM credentials from ${certFile} and ${keyFile}`);
+    let certPem: string;
+    let keyPem: string;
+    try {
+      [certPem, keyPem] = await Promise.all([
+        fs.readFile(certFile, 'utf8'),
+        fs.readFile(keyFile, 'utf8'),
+      ]);
+    } catch (error) {
+      throw new SignatureException(
+        `Failed to read PEM credentials from ${certFile} and ${keyFile}: ${(error as Error).message}`
+      );
     }
-
+    const handle = loadCredentials(
+      () => load(certPem, keyPem),
+      `Failed to load PEM credentials from ${certFile} and ${keyFile}`
+    );
     this.emit('credentials-loaded', { sourceType: 'pem', certFile, keyFile });
     return { _handle: handle, sourceType: 'pem' };
   }
@@ -1116,7 +1278,7 @@ export class SignatureManager extends EventEmitter {
   /**
    * Free signing credentials when they are no longer needed.
    *
-   * Calls the native `pdf_credentials_free` FFI function to release
+   * Calls the native `pdf_certificate_free` function to release
    * memory associated with the credentials handle.
    *
    * @param credentials - The credentials handle to free
@@ -1129,8 +1291,13 @@ export class SignatureManager extends EventEmitter {
    * ```
    */
   freeCredentials(credentials: SigningCredentials): void {
-    if (credentials._handle && this.native?.pdf_credentials_free) {
-      this.native.pdf_credentials_free(credentials._handle);
+    if (credentials._handle && !isFreed(credentials)) {
+      nativeFunction(
+        this.native,
+        'certificateFree',
+        'SignatureManager.freeCredentials'
+      )(credentials._handle);
+      if (typeof credentials._handle === 'object') freedHandles.add(credentials._handle);
       this.emit('credentials-freed', { sourceType: credentials.sourceType });
     }
   }
@@ -1142,7 +1309,7 @@ export class SignatureManager extends EventEmitter {
    * the signed PDF bytes. Credentials are automatically freed after signing.
    *
    * @param pdfData - Buffer containing the PDF document bytes
-   * @param filePath - Path to the .p12 or .pfx certificate file
+   * @param source - Path to the .p12 or .pfx certificate file, or its bytes
    * @param password - Password for the PKCS#12 file
    * @param options - Optional signing parameters (reason, location, contact, algorithm, subfilter)
    * @returns Buffer containing the signed PDF document
@@ -1160,12 +1327,12 @@ export class SignatureManager extends EventEmitter {
    * ```
    */
   async signWithPkcs12(
-    pdfData: Buffer,
-    filePath: string,
+    pdfData: Buffer | Uint8Array,
+    source: string | Buffer | Uint8Array,
     password: string,
     options?: SignOptions
   ): Promise<Buffer> {
-    const credentials = await this.loadCredentialsPkcs12(filePath, password);
+    const credentials = await this.loadCredentialsPkcs12(source, password);
     try {
       return await this.signWithCredentials(pdfData, credentials, options);
     } finally {
@@ -1197,7 +1364,7 @@ export class SignatureManager extends EventEmitter {
    * ```
    */
   async signWithPem(
-    pdfData: Buffer,
+    pdfData: Buffer | Uint8Array,
     certFile: string,
     keyFile: string,
     options?: SignOptions
@@ -1213,12 +1380,14 @@ export class SignatureManager extends EventEmitter {
   /**
    * Sign a PDF document in memory using pre-loaded credentials.
    *
-   * Calls the native `pdf_document_sign` FFI function to apply a digital
+   * Calls the native `pdf_sign_bytes` function to apply a digital
    * signature to the PDF data using the provided credentials handle.
    *
    * @param pdfData - Buffer containing the PDF document bytes
    * @param credentials - Pre-loaded signing credentials handle
-   * @param options - Optional signing parameters
+   * @param options - Optional reason and location; `algorithm` other than
+   *   SHA-256, `subfilter` other than PKCS7_DETACHED, or `contact` are refused
+   *   with UnsupportedFeatureException
    * @returns Buffer containing the signed PDF document
    * @throws SignatureException if signing fails
    *
@@ -1234,53 +1403,60 @@ export class SignatureManager extends EventEmitter {
    * ```
    */
   async signWithCredentials(
-    pdfData: Buffer,
+    pdfData: Buffer | Uint8Array,
     credentials: SigningCredentials,
     options?: SignOptions
   ): Promise<Buffer> {
-    if (!this.native?.pdf_document_sign) {
-      throw new SignatureException('Native signing not available: pdf_document_sign not found');
+    if (!credentials._handle || isFreed(credentials)) {
+      throw new SignatureException('Invalid credentials: they were never loaded or are freed');
     }
-
-    if (!credentials._handle) {
-      throw new SignatureException('Invalid credentials: handle is null');
+    for (const key of Object.keys(options ?? {})) {
+      if (!SIGN_OPTION_KEYS.has(key)) {
+        throw new ValidationException(
+          `SignatureManager.signWithCredentials: unknown signing option "${key}"; ` +
+            `the options are ${[...SIGN_OPTION_KEYS].join(', ')}`
+        );
+      }
     }
-
-    const errorCode = Buffer.alloc(4);
-    const outDataPtr = Buffer.alloc(8); // pointer to output data
-    const outLen = Buffer.alloc(8); // output length (size_t)
-
+    // The native signer writes a SHA-256 adbe.pkcs7.detached signature with a
+    // reason and a location. An option asking for anything else is refused,
+    // not dropped: a signature made other than as asked is a wrong result.
     const algorithm = options?.algorithm ?? FfiDigestAlgorithm.SHA256;
     const subfilter = options?.subfilter ?? FfiSignatureSubFilter.PKCS7_DETACHED;
-
-    const success = this.native.pdf_document_sign(
-      pdfData,
-      pdfData.length,
-      credentials._handle,
-      options?.reason ?? null,
-      options?.location ?? null,
-      options?.contact ?? null,
-      algorithm,
-      subfilter,
-      outDataPtr,
-      outLen,
-      errorCode
+    if (algorithm !== FfiDigestAlgorithm.SHA256) {
+      throw new UnsupportedFeatureException(
+        `SignatureManager.signWithCredentials: digest algorithm ${algorithm} is not supported; ` +
+          'the signer uses SHA-256'
+      );
+    }
+    if (subfilter !== FfiSignatureSubFilter.PKCS7_DETACHED) {
+      throw new UnsupportedFeatureException(
+        `SignatureManager.signWithCredentials: signature subfilter ${subfilter} is not supported; ` +
+          'the signer writes adbe.pkcs7.detached (use signPdfBytesPades for a PAdES signature)'
+      );
+    }
+    if (options?.contact != null) {
+      throw new UnsupportedFeatureException(
+        'SignatureManager.signWithCredentials: a contact entry is not supported by the signer'
+      );
+    }
+    const sign = nativeFunction(
+      this.native,
+      'signPdfBytes',
+      'SignatureManager.signWithCredentials'
     );
-
-    const code = errorCode.readInt32LE(0);
-
-    if (!success || code !== 0) {
-      throw mapFfiErrorCode(code, 'Failed to sign PDF document');
+    let signed: Buffer | null;
+    try {
+      signed = sign(
+        Buffer.isBuffer(pdfData) ? pdfData : Buffer.from(pdfData),
+        credentials._handle,
+        options?.reason ?? null,
+        options?.location ?? null
+      );
+    } catch (error) {
+      throw new SignatureException(`Failed to sign PDF document: ${(error as Error).message}`);
     }
-
-    // Read the output buffer from the native pointer
-    const resultLen = Number(outLen.readBigUInt64LE(0));
-    const resultData = this.native.pdf_read_signed_bytes(outDataPtr, resultLen);
-
-    // Free the native signed bytes buffer
-    if (this.native.pdf_signed_bytes_free) {
-      this.native.pdf_signed_bytes_free(outDataPtr, resultLen);
-    }
+    if (!signed) throw new SignatureException('Failed to sign PDF document: no output');
 
     this.clearCachePattern('signatures:');
     this.emit('document-signed-ffi', {
@@ -1290,7 +1466,7 @@ export class SignatureManager extends EventEmitter {
       subfilter,
     });
 
-    return Buffer.from(resultData);
+    return Buffer.from(signed);
   }
 
   /**
@@ -2008,7 +2184,8 @@ export class SignatureManager extends EventEmitter {
         location ?? null
       );
       if (!result) throw new SignatureException('signPdfBytes returned null');
-      return Buffer.from(result);
+      // Already a Buffer V8 owns (transferable): returned as it is.
+      return result;
     } finally {
       if (this.native?.pdf_certificate_free) {
         this.native.pdf_certificate_free(certHandle);
@@ -2018,7 +2195,7 @@ export class SignatureManager extends EventEmitter {
 
   /**
    * Sign a PDF at a PAdES baseline level (ETSI EN 319 142-1) using PEM
-   * credentials (#235). `level`: 0=B-B, 1=B-T, 2=B-LT, 3=B-LTA (frozen
+   * credentials. `level`: 0=B-B, 1=B-T, 2=B-LT, 3=B-LTA (frozen
    * mapping shared with every binding). For B-T/B-LT/B-LTA an
    * `options.tsaUrl` (RFC 3161 source) is required; `options.revocation`
    * supplies the B-LT DSS material.
@@ -2073,7 +2250,7 @@ export class SignatureManager extends EventEmitter {
   /**
    * Read the document's Document Security Store (`/DSS`,
    * ISO 32000-2:2020 §12.8.4.3) — PAdES-B-LT long-term-validation
-   * material — or `null` when the PDF has no DSS (#235).
+   * material — or `null` when the PDF has no DSS.
    */
   getDocumentSecurityStore(): {
     certs: Buffer[];
@@ -2090,7 +2267,7 @@ export class SignatureManager extends EventEmitter {
   /**
    * Whether the document carries a document-scoped RFC 3161
    * `/DocTimeStamp` archival timestamp (PAdES-B-LTA,
-   * ISO 32000-2:2020 §12.8.5) (#235).
+   * ISO 32000-2:2020 §12.8.5).
    */
   hasDocumentTimestamp(): boolean {
     if (!this.native?.documentHasTimestamp) {

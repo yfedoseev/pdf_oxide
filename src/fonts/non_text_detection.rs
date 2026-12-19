@@ -13,7 +13,7 @@
 //! 3. Marking or skipping figures/diagrams in output
 //! 4. Preserving text extraction accuracy
 
-use crate::layout::TextSpan;
+use crate::model::TextSpan;
 
 /// Confidence score for character-to-Unicode mapping (0.0 to 1.0).
 ///
@@ -143,7 +143,8 @@ impl NonTextDetector {
     ///
     /// * `text` - The extracted text (may contain unmapped characters)
     /// * `confidences` - Per-character confidence scores
-    /// * `font_name` - Name of the font (for heuristics)
+    /// * `_font_name` - Name of the font; not consulted (a font's name does
+    ///   not say whether its glyphs are text), kept for compatibility
     ///
     /// # Returns
     ///
@@ -152,7 +153,7 @@ impl NonTextDetector {
         &self,
         text: &str,
         confidences: &[CharacterConfidence],
-        font_name: &str,
+        _font_name: &str,
     ) -> NonTextStats {
         if text.len() < self.min_sequence_length {
             return NonTextStats::default();
@@ -175,10 +176,10 @@ impl NonTextDetector {
         // Classify as likely non-text if:
         // 1. High unmapped ratio (>50%)
         // 2. Low average confidence (<0.4)
-        // 3. Font name suggests symbol/diagram font (Symbol, Wingdings, etc.)
-        let likely_non_text = unmapped_ratio > self.unmapped_threshold
-            || avg_confidence < self.confidence_threshold
-            || self.is_diagram_font(font_name);
+        // Not by the font's name: a face called "Symbol" whose glyphs map to
+        // Unicode is text like any other; the mapping says so.
+        let likely_non_text =
+            unmapped_ratio > self.unmapped_threshold || avg_confidence < self.confidence_threshold;
 
         NonTextStats {
             total_chars,
@@ -190,25 +191,16 @@ impl NonTextDetector {
         }
     }
 
-    /// Check if a font name suggests diagram/symbol content.
-    fn is_diagram_font(&self, font_name: &str) -> bool {
-        let name_lower = font_name.to_lowercase();
-        [
-            "symbol",
-            "wingdings",
-            "webdings",
-            "zapf dingbats",
-            "dingbats",
-            "mathematical alphanumeric",
-        ]
-        .iter()
-        .any(|&pattern| name_lower.contains(pattern))
-    }
-
     /// Detect and mark sequences as non-text content.
     ///
     /// This method analyzes spans and marks those that likely represent
     /// figures, diagrams, or other non-text content.
+    #[deprecated(
+        since = "0.3.79",
+        note = "decides by the share of non-ASCII characters and by Unicode block, which drops \
+                real text in many scripts; whether a glyph is text is its Unicode mapping \
+                (`analyze_sequence`)"
+    )]
     pub fn mark_non_text_spans(&self, spans: &[TextSpan]) -> Vec<SpanClassification> {
         spans
             .iter()
@@ -217,8 +209,9 @@ impl NonTextDetector {
                 // For now, use a simple heuristic:
                 // If span has mostly non-ASCII characters or low-confidence mappings,
                 // it's likely non-text content
+                // A share of the characters, not of the UTF-8 bytes.
                 let non_ascii_ratio = span.text.chars().filter(|c| !c.is_ascii()).count() as f32
-                    / span.text.len().max(1) as f32;
+                    / span.text.chars().count().max(1) as f32;
 
                 let non_ascii_drop = non_ascii_ratio > self.non_ascii_drop_threshold;
                 let suspicious_drop =
@@ -329,6 +322,7 @@ fn is_likely_diagram_font(font_name: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // tests the deprecated span marker
 mod tests {
     use super::*;
 
@@ -368,14 +362,14 @@ mod tests {
         assert!(stats.likely_non_text); // >50% unmapped
     }
 
+    /// A font's name does not make its glyphs non-text: a face called
+    /// `Symbol` whose glyphs all map to Unicode is text.
     #[test]
-    fn test_non_text_detector_symbol_font() {
+    fn test_a_mapped_font_is_text_whatever_its_name() {
         let detector = NonTextDetector::default();
-        let confidences = vec![CharacterConfidence::mapped(); 10];
-
-        // Symbol fonts should be flagged even with good confidence
+        let confidences = vec![CharacterConfidence::mapped(); 16];
         let stats = detector.analyze_sequence("test content 123", &confidences, "Symbol");
-        assert!(stats.likely_non_text);
+        assert!(!stats.likely_non_text);
     }
 
     #[test]
@@ -411,11 +405,13 @@ mod tests {
     // PDX-7 (liteparse report): the span-drop heuristics in mark_non_text_spans
     // must be configurable so symbol/CJK/accented content can be preserved.
     // Defaults keep historical behaviour; relaxing the knobs keeps the content.
-    fn span_with_text(text: &str) -> crate::layout::TextSpan {
+    fn span_with_text(text: &str) -> crate::model::TextSpan {
         use crate::geometry::Rect;
-        use crate::layout::{Color, FontWeight, TextSpan};
+        use crate::model::{Color, FontWeight, TextSpan};
         TextSpan {
             provenance: None,
+            snap_shift: 0.0,
+            drawn_parts: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: text.to_string(),
@@ -427,6 +423,7 @@ mod tests {
             mcid: None,
             mcid_scope: None,
             sequence: 0,
+            bdc_seq: 0,
             split_boundary_before: false,
             offset_semantic: false,
             is_italic: false,
@@ -439,18 +436,34 @@ mod tests {
             char_x_offsets: Vec::new(),
             heading_level: None,
             rotation_degrees: 0.0,
+            bidi_settled: false,
             wmode: 0,
             rtl_draw_logical: false,
+            visual_order: false,
             mirrored: false,
             page_rotation_applied: 0,
+            render_mode: 0,
+            replacement_text: false,
+            caps: Default::default(),
+            clipped: false,
+            font_key: 0,
         }
+    }
+
+    /// The non-ASCII share is of characters: four ideographs among six
+    /// ASCII letters are 40% of the span, over the 0.3 default, where four
+    /// over the span's 18 UTF-8 bytes counted 22%.
+    #[test]
+    fn test_the_non_ascii_share_counts_characters() {
+        let mixed = span_with_text("日本語文abcdef");
+        assert!(NonTextDetector::default().mark_non_text_spans(&[mixed])[0].is_non_text);
     }
 
     #[test]
     fn test_non_text_drop_is_configurable() {
         // --- non-ASCII-ratio knob ---
-        // Pure CJK is ~33% non-ASCII (1 char / 3 UTF-8 bytes), over the 0.3
-        // default — real text the heuristic wrongly drops. CJK is not in the
+        // Pure CJK is all non-ASCII, over the 0.3 default — real text the
+        // heuristic wrongly drops. CJK is not in the
         // "suspicious" Unicode blocks, so this isolates the non-ASCII gate.
         let cjk = span_with_text("日本語のテキスト処理");
         assert!(

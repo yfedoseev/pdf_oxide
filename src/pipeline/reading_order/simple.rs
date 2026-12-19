@@ -54,6 +54,8 @@ mod tests {
     fn make_span(text: &str, x: f32, y: f32) -> TextSpan {
         TextSpan {
             provenance: None,
+            snap_shift: 0.0,
+            drawn_parts: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: text.to_string(),
@@ -67,6 +69,7 @@ mod tests {
             mcid: None,
             mcid_scope: None,
             sequence: 0,
+            bdc_seq: 0,
             offset_semantic: false,
             split_boundary_before: false,
             char_spacing: 0.0,
@@ -77,10 +80,17 @@ mod tests {
             char_x_offsets: Vec::new(),
             heading_level: None,
             rotation_degrees: 0.0,
+            bidi_settled: false,
             wmode: 0,
             rtl_draw_logical: false,
+            visual_order: false,
             mirrored: false,
             page_rotation_applied: 0,
+            render_mode: 0,
+            replacement_text: false,
+            caps: Default::default(),
+            clipped: false,
+            font_key: 0,
         }
     }
 

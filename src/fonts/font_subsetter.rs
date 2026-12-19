@@ -102,12 +102,29 @@ pub struct FontSubsetter {
     used_glyphs: BTreeSet<u16>,
     /// Subset tag (6 uppercase letters, e.g., "ABCDEF")
     subset_tag: Option<String>,
+    /// SHA-256 of the font program the subset is cut from, when known.
+    source_digest: Option<[u8; 32]>,
 }
 
 impl FontSubsetter {
     /// Create a new font subsetter.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Name the font program the subset is cut from, so its tag differs
+    /// from the tag of the same glyph ids cut from another font.
+    ///
+    /// ISO 32000-1 §9.6.4 requires different subsets in one file to carry
+    /// different tags; two fonts with one name and the same glyph ids are
+    /// different subsets, so the tag hashes the program's SHA-256 with the
+    /// glyph ids. A tag already generated is discarded.
+    pub fn set_source_font(&mut self, font_program: &[u8]) {
+        use sha2::{Digest, Sha256};
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&Sha256::digest(font_program));
+        self.source_digest = Some(digest);
+        self.subset_tag = None;
     }
 
     /// Record a character as used.
@@ -189,13 +206,28 @@ impl FontSubsetter {
     }
 
     /// Compute a hash of the subset for tag generation.
+    ///
+    /// The value is the first eight bytes (big-endian) of the SHA-256
+    /// digest of the source font program's 32-byte SHA-256 (when
+    /// [`Self::set_source_font`] named one) followed by the used glyph ids,
+    /// each written as a big-endian `u16` in ascending order. SHA-256 is a
+    /// fixed, specified algorithm, so the same font and glyph set yield the
+    /// same tag on every toolchain and platform; `DefaultHasher` gives no
+    /// such guarantee across Rust releases. The program's digest keeps two
+    /// different fonts with the same glyph ids apart (§9.6.4).
     fn compute_subset_hash(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        for glyph in &self.used_glyphs {
-            glyph.hash(&mut hasher);
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        if let Some(source) = &self.source_digest {
+            hasher.update(source);
         }
-        hasher.finish()
+        for glyph in &self.used_glyphs {
+            hasher.update(glyph.to_be_bytes());
+        }
+        let digest = hasher.finalize();
+        let mut head = [0u8; 8];
+        head.copy_from_slice(&digest[..8]);
+        u64::from_be_bytes(head)
     }
 
     /// Convert a hash to a 6-letter uppercase tag.
@@ -372,6 +404,53 @@ mod tests {
     }
 
     #[test]
+    fn test_subset_tag_is_pinned_for_a_fixed_font_and_glyph_set() {
+        // The tag must not depend on the toolchain's hasher: a fixed font
+        // program and glyph set always map to the same six letters.
+        //
+        // Expected values computed independently with Python's hashlib:
+        //   d = sha256(sha256(program).digest() + b"".join(
+        //           struct.pack(">H", g) for g in sorted(gids))).digest()
+        //   v = int.from_bytes(d[:8], "big")
+        //   six letters, each chr(v % 26 + 65) then v //= 26
+        // With no program named, the leading program digest is omitted.
+        let program = b"source font program one";
+        let mut subsetter = FontSubsetter::new();
+        subsetter.set_source_font(program);
+        for gid in [1u16, 2, 3] {
+            subsetter.use_glyph(gid);
+        }
+        assert_eq!(subsetter.generate_subset_tag(), "NFKOBP");
+
+        let mut other = FontSubsetter::new();
+        other.set_source_font(program);
+        other.use_glyph(1);
+        other.use_glyph(0);
+        assert_eq!(other.generate_subset_tag(), "UVOGVI");
+
+        // No program named: the glyph ids alone.
+        let mut bare = FontSubsetter::new();
+        for gid in [1u16, 2, 3] {
+            bare.use_glyph(gid);
+        }
+        assert_eq!(bare.generate_subset_tag(), "ZNWSJF");
+    }
+
+    #[test]
+    fn test_same_glyph_ids_from_different_font_programs_get_different_tags() {
+        let mut one = FontSubsetter::new();
+        one.set_source_font(b"source font program one");
+        let mut two = FontSubsetter::new();
+        two.set_source_font(b"source font program two");
+        for gid in [1u16, 2, 3] {
+            one.use_glyph(gid);
+            two.use_glyph(gid);
+        }
+        assert_eq!(one.generate_subset_tag(), "NFKOBP");
+        assert_eq!(two.generate_subset_tag(), "ZPJPYL");
+    }
+
+    #[test]
     fn test_subset_font_name() {
         let mut subsetter = FontSubsetter::new();
         subsetter.use_char(0x0041, 1);
@@ -431,7 +510,7 @@ mod tests {
         assert!(subsetter.subset_tag().is_none());
     }
 
-    /// Regression test for #449: subsetting a CFF/OTF font must not change
+    /// Regression test for an earlier report: subsetting a CFF/OTF font must not change
     /// the font's SFNT magic bytes — the output must remain a valid CFF font
     /// (starts with "OTTO") so callers can detect the font type and emit the
     /// correct PDF objects (FontFile3 / CIDFontType0, not FontFile2 / CIDFontType2).

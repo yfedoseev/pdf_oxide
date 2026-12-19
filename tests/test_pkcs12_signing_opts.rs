@@ -1,5 +1,5 @@
 //! PKCS#12 sign round-trip via the `pdf_sign_bytes_pades_opts` 5-arg
-//! struct-shim (#546).
+//! struct-shim.
 //!
 //! Companion to `tests/test_pkcs12_signing.rs` (which exercises the
 //! original 7-arg `pdf_sign_bytes`). This file is the first end-to-end

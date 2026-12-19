@@ -53,22 +53,57 @@
 #![allow(clippy::let_unit_value)]
 
 // ---- Phase 2 (read surface) ----
+/// Local-reference capacity reserved for the frame one list element is
+/// built in (an object, its box, its strings). JNI grows a frame past its
+/// hint, so this sizes it; it does not cap it.
+pub(crate) const LOCAL_REFS_PER_ELEMENT: usize = 16;
+
+/// `text` as a `java.lang.String`, made with JNI `NewString` from UTF-16.
+///
+/// `Env::new_string` re-encodes the text into a new modified-UTF-8 buffer
+/// (a scan and a copy, astral characters split into six-byte surrogate
+/// pairs) for `NewStringUTF`, which the JVM then decodes into its own
+/// UTF-16 or Latin-1 form: two transcodings per string. `NewString` takes
+/// UTF-16, the JVM's own unit, so the one transcoding is this function's
+/// and the JVM only copies (or compacts) the units.
+pub(crate) fn java_string<'local>(
+    env: &mut jni::Env<'local>,
+    text: impl AsRef<str>,
+) -> jni::errors::Result<jni::objects::JString<'local>> {
+    let units: Vec<u16> = text.as_ref().encode_utf16().collect();
+    let len = jni::sys::jsize::try_from(units.len())
+        .map_err(|_| jni::errors::Error::JniCall(jni::errors::JniError::NoMemory))?;
+    if env.exception_check() {
+        return Err(jni::errors::Error::JavaException);
+    }
+    let raw_env = env.get_raw();
+    // SAFETY: `raw_env` is the live JNIEnv of this native call, no exception
+    // is pending, and `units` holds `len` UTF-16 units for the call.
+    let raw = unsafe { ((**raw_env).v1_1.NewString)(raw_env, units.as_ptr(), len) };
+    if raw.is_null() {
+        // NewString throws OutOfMemoryError when it fails. Cleared and
+        // answered as an allocation failure, as `Env::new_string` answers
+        // it, so the caller's error handling is the same.
+        env.exception_clear();
+        return Err(jni::errors::Error::JniCall(jni::errors::JniError::NoMemory));
+    }
+    // SAFETY: `raw` is a new local reference to a `java.lang.String`.
+    Ok(unsafe { jni::objects::JString::from_raw(env, raw) })
+}
+
 pub mod attachments;
 pub mod auto_extractor;
+pub(crate) mod class_cache;
 pub mod error;
-pub mod images;
 pub mod markdown;
-pub mod metadata;
 pub mod pdf_document;
 pub mod pdf_page;
 pub mod search;
-pub mod text;
 
 // ---- Phase 3 (edit surface) ----
 pub mod editor;
 pub mod forms;
 pub mod pdf;
-pub mod redaction;
 pub mod split;
 
 // ---- Phase 4 (security surface) ----
@@ -84,7 +119,6 @@ pub mod render;
 // ---- Cross-cutting ----
 pub mod annotations;
 pub mod compliance;
-pub mod dom;
 
 // ---- JNI lifecycle ----
 
@@ -118,15 +152,25 @@ pub unsafe extern "system" fn JNI_OnLoad(
     JNI_VERSION_1_8 as jint
 }
 
-/// JNI_OnUnload — invoked when the JVM unloads the library.
-/// Used to flush any global state cleanly. The default no-op is
-/// correct for our handle-per-document model since handles are
-/// freed by the Java `close()` path before the JVM tears down.
+/// JNI_OnUnload — invoked when the JVM unloads the library (its class
+/// loader was collected). Deletes the class cache's weak references;
+/// document handles are freed by the Java `close()` path.
 ///
 /// # Safety
 ///
 /// Called by the JVM. `vm` is a valid `*mut JavaVM` pointer.
 #[no_mangle]
-pub unsafe extern "system" fn JNI_OnUnload(_vm: *mut jni::sys::JavaVM, _reserved: *mut c_void) {
-    // No-op in v0.3.53.
+pub unsafe extern "system" fn JNI_OnUnload(vm: *mut jni::sys::JavaVM, _reserved: *mut c_void) {
+    // The class cache holds only weak references, so it never keeps this
+    // library's class loader alive; delete them as the library goes.
+    if vm.is_null() {
+        return;
+    }
+    let mut env: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `vm` is the JavaVM unloading this library; GetEnv answers this
+    // thread's JNIEnv when it is attached.
+    let ok = unsafe { ((**vm).v1_2.GetEnv)(vm, &mut env, JNI_VERSION_1_8 as jint) };
+    if ok == jni::sys::JNI_OK && !env.is_null() {
+        class_cache::clear_all(env as *mut jni::sys::JNIEnv);
+    }
 }

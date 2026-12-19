@@ -6,7 +6,7 @@ Julia, and Zig — to their respective package registries. All eleven are thin
 layers over the same **pdf_oxide C ABI** (the JVM trio — Kotlin/Scala/Clojure —
 go through the Java JNI binding).
 
-The canonical workspace version is **0.3.70** (kept in lock-step across every
+The canonical workspace version is the one in `Cargo.toml` (kept in lock-step across every
 manifest by `scripts/sync_version.py`).
 
 For the **established** bindings (Python→PyPI, Node→npm, Java→Maven Central,
@@ -69,9 +69,10 @@ Kotlin publishes via the `com.vanniktech.maven.publish` Gradle plugin (reads
 the env). Scala publishes via `sbt-ci-release` + `sbt-sonatype` targeting
 `central.sonatype.com` (reads `SONATYPE_USERNAME` / `SONATYPE_PASSWORD` and
 `PGP_SECRET` / `PGP_PASSPHRASE`). Map the four canonical secrets above into
-whichever env var names each tool expects in the job step. Both publish to the
-Central Portal with the publish gate left **manual** (matching the Java binding:
-the maintainer flips "Publish" in the Portal UI per the release gate).
+whichever env var names each tool expects in the job step. Java, Kotlin and
+Scala all release on Central without a manual step: the Java pom sets
+`autoPublish=true`, Kotlin sets `automaticRelease = true`, and `sbt ci-release`
+performs a full release. The release gate is the tag.
 
 ### Clojars (Clojure)
 
@@ -118,6 +119,18 @@ is *no* API token to store. One-time setup by a maintainer:
 3. A workflow job then uses the
    `dart-lang/setup-dart` action's OIDC support and runs `dart pub publish
    --force`; pub.dev validates the OIDC token against the configured repo + tag.
+
+## One-time registry setup
+
+Some registries need a step done by hand before CI can publish to them for the first time. No re-run of a job can do these steps. Each publish job checks for its own step before it publishes, and when the step is missing the job fails with an `::error::` naming it. Once a step is done, re-run that job against the same tag; a re-run never needs a new tag.
+
+| Registry | The one-time step | What the job reports until it is done |
+|---|---|---|
+| npm (`pdf-oxide`, `pdf-oxide-wasm`) | Store a granular access token, with read and write access to **both** packages, in the `NPM_TOKEN` secret. Granular tokens expire, so renew this one before it does. | `Check the npm publish credential` fails if the secret is empty or `npm whoami` rejects it. If the registry still refuses, the publish step explains why: for a package that exists, npm answers an unauthorised `PUT` with `E404`, not `E403`. |
+| Clojars (`fyi.oxide/pdf-oxide-clojure`) | Sign in to clojars.org as the account behind `CLOJARS_USERNAME` and register the group `fyi.oxide`, verified against the `oxide.fyi` domain. | `Check the Clojars group is registered` warns while `https://clojars.org/api/groups/fyi.oxide` answers 404 (as it also does for a registered group with no artifact yet). If Clojars then refuses the deploy with "Deploy group does not exist", `Deploy to Clojars` fails naming the registration. `Check the Clojure version is the release version` fails if `clojure/build.clj` or `clojure/deps.edn` lags behind (run `scripts/sync_version.py`). |
+| pub.dev (`pdf_oxide`) | Publish the package's first version by hand (`cd dart && dart pub publish`) from an account that will own it. pub.dev never accepts a package's first version from automation. Then, on the package's admin page, enable automated publishing for `yfedoseev/pdf_oxide` with the tag pattern `v{{version}}`. | `Check pub.dev has the package and not this version` fails while `https://pub.dev/api/packages/pdf_oxide` answers 404. |
+| Packagist (`oxide/pdf-oxide`) | Create the read-only repository `yfedoseev/pdf-oxide-php`. Add a deploy key with write access to it, and store the private key in the `PHP_SPLIT_DEPLOY_KEY` secret. Point the Packagist package at `https://github.com/yfedoseev/pdf-oxide-php` (the package name stays the same) and enable its GitHub webhook. | Optional: until this is done, the package keeps publishing from the monorepo's root `composer.json`, and `Push the split and the release tag` skips with a warning. Once the key and repository exist, repoint Packagist right after the first split push, so it never points at a repository without the new version. |
+| Maven Central (`fyi.oxide:pdf-oxide`) | None beyond the secrets above. The jar is classes-only, and the JVM natives are release assets (`pdf_oxide_jni-<classifier>.<ext>` plus `pdf_oxide_jni.sha256`). The per-platform classifier jars go to Central only on `X.Y.0` tags, or when `java_native_classifiers` is set on a `workflow_dispatch`. | `Check the Central size budget` fails if the jar is over 5 MiB (a native library got in), or the bundle with classifier jars is over 70 MiB. |
 
 ## Manual bindings — step-by-step
 
@@ -217,12 +230,12 @@ Swift's idiomatic channel is SwiftPM by git tag — no upload. Pushing the
 ## Release order checklist
 
 1. **Version sync** — run `scripts/sync_version.py`; confirm every binding
-   manifest reads `0.3.70` (Cargo.toml, `build.gradle.kts`, `build.sbt`,
+   manifest reads the `Cargo.toml` version (Cargo.toml, `build.gradle.kts`, `build.sbt`,
    `build.clj`, `pubspec.yaml`, `mix.exs`, `DESCRIPTION`, `Project.toml`,
    `build.zig.zon`, `PdfOxide.podspec`, `CMakeLists.txt`).
 2. **Green CI** — the established `release.yml` pipeline plus the per-binding
    workflows (`kotlin.yml`, `scala.yml`, … `zig.yml`) all pass.
-3. **Tag** — merge the release branch and push `v0.3.70` (this alone releases
+3. **Tag** — merge the release branch and push the `v<version>` tag (this alone releases
    Swift and Zig).
 4. **JVM trio** — publish the Java binding first (Kotlin/Scala/Clojure depend on
    `fyi.oxide:pdf-oxide`), then Maven Central for Kotlin + Scala, then Clojars
@@ -236,4 +249,4 @@ Swift's idiomatic channel is SwiftPM by git tag — no upload. Pushing the
    (<https://cran.r-project.org/submit.html>, confirm the email) and comment
    `@JuliaRegistrator register subdir=julia` on the Julia release commit.
 8. **Verify** — once indexes propagate, smoke-test each install snippet from the
-   binding READMEs against `0.3.70`.
+   binding READMEs against that version.

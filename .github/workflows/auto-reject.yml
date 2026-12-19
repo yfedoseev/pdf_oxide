@@ -30,6 +30,7 @@ concurrency:
 jobs:
   reject:
     name: Close if the author's intake is capped
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     if: ${{ vars.AUTO_REJECT_ACCOUNTS != '' }}
     steps:

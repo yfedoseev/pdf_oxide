@@ -1,4 +1,5 @@
 #![allow(clippy::needless_range_loop)]
+#![allow(deprecated)] // exercises the deprecated pattern detector
 //! Test suite for Week 2 Day 7: Email/URL Pattern Preservation (2C)
 //!
 //! This test suite verifies that email addresses and URLs are detected and

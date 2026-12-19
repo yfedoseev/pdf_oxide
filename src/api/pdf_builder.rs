@@ -3,7 +3,7 @@
 //! Provides `Pdf` for simple operations and `PdfBuilder` for customized creation.
 
 use crate::converters::ConversionOptions;
-use crate::editor::{DocumentEditor, EditableDocument, PdfPage};
+use crate::editor::{DocumentEditor, PdfPage};
 use crate::error::{Error, Result};
 use crate::writer::{DocumentBuilder, DocumentMetadata, PageSize};
 use std::fs;
@@ -140,6 +140,11 @@ impl GfmTable {
     }
 
     /// Render the table as formatted text lines.
+    ///
+    /// The page path does not call this: it places each cell. These
+    /// methods stay for the parser tests, which check the grid the
+    /// parser understood.
+    #[cfg(test)]
     fn render(&self) -> Vec<String> {
         let widths = self.column_widths();
         let mut lines = Vec::new();
@@ -148,7 +153,7 @@ impl GfmTable {
         lines.push(self.render_row(&self.headers, &widths, &self.alignments));
 
         // Render separator
-        lines.push(self.render_separator(&widths, &self.alignments));
+        lines.push(self.render_separator(&widths));
 
         // Render data rows
         for row in &self.rows {
@@ -159,6 +164,7 @@ impl GfmTable {
     }
 
     /// Render a single row with proper padding and alignment.
+    #[cfg(test)]
     fn render_row(&self, cells: &[String], widths: &[usize], alignments: &[GfmAlign]) -> String {
         let mut parts = Vec::new();
         for (i, cell) in cells.iter().enumerate() {
@@ -174,19 +180,21 @@ impl GfmTable {
         format!("| {} |", parts.join(" | "))
     }
 
-    /// Render the separator row.
-    fn render_separator(&self, widths: &[usize], alignments: &[GfmAlign]) -> String {
-        let mut parts = Vec::new();
-        for (i, width) in widths.iter().enumerate() {
-            let align = alignments.get(i).copied().unwrap_or(GfmAlign::Left);
-            let dashes = "-".repeat(*width);
-            let sep = match align {
-                GfmAlign::Left => format!(":{}", dashes),
-                GfmAlign::Center => format!(":{}:", &dashes[..dashes.len().saturating_sub(1)]),
-                GfmAlign::Right => format!("{}:", dashes),
-            };
-            parts.push(sep);
-        }
+    /// Render the rule between the header and the body as a **rule**.
+    ///
+    /// GFM's `|:---|---:|` is *syntax*: the colons say how a column is
+    /// aligned, and painting them puts markdown source on the page where a
+    /// reader expects a table. The alignment they encode is already
+    /// applied — `render_row` pads each cell to its column width in the
+    /// requested direction — so nothing is lost by drawing a rule instead.
+    ///
+    /// Each segment is `width + 2` characters because `render_row` writes
+    /// `| ` before and ` |` after every cell, so the rule spans the padding
+    /// too and the grid lines up. The colon form did not: on a 3-wide
+    /// centred column it emitted `:--:`, one character past its own column.
+    #[cfg(test)]
+    fn render_separator(&self, widths: &[usize]) -> String {
+        let parts: Vec<String> = widths.iter().map(|w| "-".repeat(w + 2)).collect();
         format!("|{}|", parts.join("|"))
     }
 }
@@ -205,6 +213,33 @@ struct InlineRun {
     bold: bool,
     italic: bool,
     code: bool,
+    /// The target of the `[label](target)` this run came from, if any. A run
+    /// that carries one is painted as its label and covered by a link
+    /// annotation (ISO 32000-1:2008 §12.5.6.5); the bracket-and-parenthesis
+    /// source is never drawn.
+    link: Option<String>,
+}
+
+/// Split `[label](target)` beginning at `chars[i] == '['`, returning the
+/// label, the target, and the index just past the closing parenthesis.
+///
+/// The scan is deliberately flat — the first `]` closes the label and the
+/// first `)` closes the target — so a nested bracket or a parenthesised URL
+/// is not recognised and the text falls through to being drawn literally.
+/// That is the discipline [`parse_inline_runs`] already applies to `*` and
+/// back-ticks: a delimiter with no matching closer stays visible rather than
+/// swallowing the rest of the line.
+fn split_link(chars: &[char], i: usize) -> Option<(String, String, usize)> {
+    let close = (i + 1..chars.len()).find(|&k| chars[k] == ']')?;
+    if chars.get(close + 1) != Some(&'(') {
+        return None;
+    }
+    let end = (close + 2..chars.len()).find(|&k| chars[k] == ')')?;
+    Some((
+        chars[i + 1..close].iter().collect(),
+        chars[close + 2..end].iter().collect(),
+        end + 1,
+    ))
 }
 
 /// True if `pat` occurs anywhere in `chars[from..]`.
@@ -231,7 +266,29 @@ fn parse_inline_runs(s: &str) -> Vec<InlineRun> {
                 bold,
                 italic,
                 code,
+                link: None,
             });
+        }
+    }
+
+    /// Parse a link or image label for emphasis in its own right, then carry
+    /// the enclosing emphasis and `link` onto every run it produced. The
+    /// label is strictly shorter than the line it came from — it excludes at
+    /// least the two brackets — so the recursion terminates.
+    fn push_label(
+        runs: &mut Vec<InlineRun>,
+        label: &str,
+        bold: bool,
+        italic: bool,
+        code: bool,
+        link: Option<&str>,
+    ) {
+        for mut r in parse_inline_runs(label) {
+            r.bold |= bold;
+            r.italic |= italic;
+            r.code |= code;
+            r.link = link.map(str::to_string);
+            runs.push(r);
         }
     }
 
@@ -243,6 +300,26 @@ fn parse_inline_runs(s: &str) -> Vec<InlineRun> {
 
     while i < chars.len() {
         let c = chars[i];
+        if c == '!' && !code && chars.get(i + 1) == Some(&'[') {
+            // An image. This writer cannot fetch the resource, so the
+            // alternate text is what goes on the page — and it is **not**
+            // linked: activating a picture's caption should not open the
+            // picture's own URL, and §12.5.6.5 link annotations are for
+            // hypertext links, not for embedded resources.
+            if let Some((alt, _target, next)) = split_link(&chars, i + 1) {
+                flush(&mut runs, &mut buf, bold, italic, code);
+                push_label(&mut runs, &alt, bold, italic, code, None);
+                i = next;
+                continue;
+            }
+        } else if c == '[' && !code {
+            if let Some((label, target, next)) = split_link(&chars, i) {
+                flush(&mut runs, &mut buf, bold, italic, code);
+                push_label(&mut runs, &label, bold, italic, code, Some(&target));
+                i = next;
+                continue;
+            }
+        }
         if c == '`' {
             if code {
                 flush(&mut runs, &mut buf, bold, italic, code);
@@ -429,8 +506,7 @@ impl Pdf {
         PdfBuilder::new().from_html(content)
     }
 
-    /// Create a PDF from HTML + optional CSS using the v0.3.35 HTML→
-    /// PDF pipeline (issue #248).
+    /// Create a PDF from HTML + optional CSS using the HTML→PDF pipeline.
     ///
     /// Walks the full pipeline:
     /// HTML → DOM → cascade → box tree → Taffy layout → paginate →
@@ -485,9 +561,25 @@ impl Pdf {
         css: &str,
         fonts: Vec<(String, Vec<u8>)>,
     ) -> Result<Self> {
-        use crate::html_css::css::{apply_inline_declarations, cascade, parse_stylesheet};
+        crate::html_css::with_pipeline_stack(move || {
+            Self::convert_html_css_with_fonts(html, css, fonts)
+        })
+    }
+
+    /// The conversion behind [`Pdf::from_html_css_with_fonts`], on the
+    /// calling thread's stack.
+    fn convert_html_css_with_fonts(
+        html: &str,
+        css: &str,
+        fonts: Vec<(String, Vec<u8>)>,
+    ) -> Result<Self> {
+        use crate::extractors::warnings::{push_global_warning, Warning, WarningCategory};
+        use crate::html_css::css::{
+            apply_inline_declarations, cascade, parse_stylesheet, resolve_stylesheet, MediaContext,
+            Rule, SrcEntry, Stylesheet,
+        };
         use crate::html_css::html::{extract_stylesheets, parse_document, StylesheetSource};
-        use crate::html_css::layout::{build_box_tree, run_layout};
+        use crate::html_css::layout::{build_box_tree, run_layout_with, ContentHooks};
         use crate::html_css::paginate::{paginate_with_styles, PageConfig};
         use crate::html_css::paint::paint_document;
         use crate::writer::{EmbeddedFont, PdfWriter};
@@ -499,7 +591,11 @@ impl Pdf {
         // closure — `parse_stylesheet` returns `Stylesheet<'a>` that
         // borrows into `combined_css`, and `cascade`/`build_box_tree`
         // accept non-'static references, so no `Box::leak` is needed.
-        let dom = parse_document(html);
+        // CSS Syntax 3 §3.3 and the HTML tokenizer both read a NUL as U+FFFD;
+        // replacing it once here covers the stylesheets, the `<style>`
+        // blocks and the inline `style` attributes alike.
+        let html = html.replace('\0', "\u{FFFD}");
+        let dom = parse_document(&html);
         let extracted = extract_stylesheets(&dom);
         let mut combined_css = String::new();
         for src in &extracted.sheets {
@@ -508,66 +604,85 @@ impl Pdf {
                 combined_css.push('\n');
             }
         }
-        combined_css.push_str(css);
+        combined_css.push_str(&css.replace('\0', "\u{FFFD}"));
 
-        let stylesheet = parse_stylesheet(&combined_css)
+        let parsed = parse_stylesheet(&combined_css)
             .map_err(|e| crate::error::Error::Unsupported(format!("CSS parse error: {e}")))?;
+        // The cascade reads top-level style rules only, so the at-rules are
+        // resolved first: `@page` sets the page, and the rules inside a
+        // matching `@media` or `@supports` join the top level. `@media`
+        // conditions are measured against the page's content box, so the
+        // page comes from a first pass.
+        let page_config = PageConfig::from_page_rules(
+            &resolve_stylesheet(&parsed, MediaContext::default()).page_rules,
+        );
+        let resolved = resolve_stylesheet(
+            &parsed,
+            MediaContext {
+                width_px: page_config.content_width_px(),
+                height_px: page_config.content_height_px(),
+                print: true,
+            },
+        );
+        for url in &resolved.imports {
+            push_global_warning(Warning {
+                category: WarningCategory::Layout,
+                page: None,
+                message: format!(
+                    "@import \"{url}\" not loaded: the converter reads no files; pass its CSS in"
+                ),
+                spec_section: None,
+            });
+        }
+        let stylesheet = Stylesheet {
+            rules: resolved
+                .rules
+                .iter()
+                .cloned()
+                .map(Rule::Qualified)
+                .collect(),
+        };
 
         let tree = build_box_tree(&dom, &stylesheet)
             .map_err(|e| crate::error::Error::Unsupported(format!("box tree error: {e}")))?;
 
-        let calc_ctx = crate::html_css::css::CalcContext::default();
-        let layout = run_layout(
-            &tree,
-            |id| {
-                let node = tree.get(id);
-                let Some(elem_id) = node.element else {
-                    return crate::html_css::css::ComputedStyles::default();
-                };
-                let element = dom.element(elem_id).unwrap();
-                let mut styles = cascade(&stylesheet, element, None);
-                let inline_style = match &dom.node(elem_id).kind {
-                    crate::html_css::html::NodeKind::Element { attrs, .. } => attrs
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("style"))
-                        .map(|(_, v)| v.as_str()),
-                    _ => None,
-                };
-                if let Some(inline) = inline_style {
-                    if let Ok(decls) = crate::html_css::css::parser::parse_declaration_list(inline)
-                    {
-                        apply_inline_declarations(&mut styles, &decls);
-                    }
-                }
-                styles
-            },
-            Size {
-                width: 600.0,
-                height: 800.0,
-            },
-            &calc_ctx,
-            12.0,
-        );
-
-        let paginated = paginate_with_styles(&tree, &layout, PageConfig::a4(), |id| {
-            let node = tree.get(id);
-            let elem_id = node.element?;
-            let element = dom.element(elem_id).unwrap();
+        // Each element's styles — the cascade plus its inline `style` — are
+        // computed once and shared: layout, pagination, generated content,
+        // paint and the font lookup all ask for them, the font lookup once
+        // per box for each of its ancestors, and every cascade matches the
+        // element against every rule.
+        let style_cache: std::cell::RefCell<
+            std::collections::HashMap<
+                crate::html_css::html::NodeId,
+                std::rc::Rc<crate::html_css::css::ComputedStyles<'_>>,
+            >,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+        let styles_of = |elem_id: crate::html_css::html::NodeId| {
+            if let Some(styles) = style_cache.borrow().get(&elem_id) {
+                return Some(styles.clone());
+            }
+            let element = dom.element(elem_id)?;
             let mut styles = cascade(&stylesheet, element, None);
-            let inline_style = match &dom.node(elem_id).kind {
-                crate::html_css::html::NodeKind::Element { attrs, .. } => attrs
+            if let crate::html_css::html::NodeKind::Element { attrs, .. } = &dom.node(elem_id).kind
+            {
+                let inline = attrs
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case("style"))
-                    .map(|(_, v)| v.as_str()),
-                _ => None,
-            };
-            if let Some(inline) = inline_style {
-                if let Ok(decls) = crate::html_css::css::parser::parse_declaration_list(inline) {
+                    .and_then(|(_, v)| {
+                        crate::html_css::css::parser::parse_declaration_list(v).ok()
+                    });
+                if let Some(decls) = inline {
                     apply_inline_declarations(&mut styles, &decls);
                 }
             }
+            let styles = std::rc::Rc::new(styles);
+            style_cache.borrow_mut().insert(elem_id, styles.clone());
             Some(styles)
-        });
+        };
+        // An owned copy, for the callers that take one: the font lookup asks
+        // for the styles of every ancestor of every text box, and shares them.
+        let styles_owned =
+            |elem_id: crate::html_css::html::NodeId| styles_of(elem_id).map(|rc| (*rc).clone());
 
         if fonts.is_empty() {
             return Err(crate::error::Error::Unsupported(
@@ -587,35 +702,226 @@ impl Pdf {
             }
             family_to_resource.push((family.to_lowercase(), rn));
         }
+        // `@font-face` gives a family name to a font: one whose `local()`
+        // source names a registered font becomes another name for it. A
+        // `url()` source is a file the converter does not read.
+        for face in &resolved.font_faces {
+            let local = face.sources.iter().find_map(|src| match src {
+                SrcEntry::Local(name) => family_to_resource
+                    .iter()
+                    .find(|(fam, _)| fam.eq_ignore_ascii_case(name.trim()))
+                    .map(|(_, rn)| rn.clone()),
+                SrcEntry::Url { .. } => None,
+            });
+            match local {
+                Some(rn) => family_to_resource.push((face.family.to_lowercase(), rn)),
+                None => {
+                    let sources: Vec<String> = face
+                        .sources
+                        .iter()
+                        .map(|src| match src {
+                            SrcEntry::Local(name) => format!("local(\"{name}\")"),
+                            SrcEntry::Url { url, .. } => format!("url(\"{url}\")"),
+                        })
+                        .collect();
+                    push_global_warning(Warning {
+                        category: WarningCategory::Font,
+                        page: None,
+                        message: format!(
+                            "@font-face \"{}\" not loaded from {}: the converter reads no files \
+                             and no registered font matches; pass its bytes in",
+                            face.family,
+                            sources.join(", ")
+                        ),
+                        spec_section: None,
+                    });
+                },
+            }
+        }
         let resource_name = default_resource;
+        let font_resource_of = |id: u32| -> Option<String> {
+            // font-family resolution: walk up the box tree to find the
+            // nearest ancestor with a declared `font-family`, then
+            // match each comma-separated family name (case-insensitive,
+            // quotes stripped) against the registered family_to_resource
+            // map. First hit wins; None falls back to the default font.
+            let mut cur = Some(id);
+            while let Some(bid) = cur {
+                let node = tree.get(bid);
+                if let Some(elem_id) = node.element {
+                    // Inline styles can override font-family too.
+                    if let Some(styles) = styles_of(elem_id) {
+                        // font-family accepts a comma-separated list where
+                        // each entry is either a quoted string or one-or-
+                        // more unquoted identifiers (CSS Fonts L4 §15.3).
+                        // Unquoted multi-word families (`DejaVu Sans`)
+                        // tokenise as two `Ident`s separated by whitespace,
+                        // so we collect consecutive idents into a buffer
+                        // and flush it as a single candidate family name
+                        // at each top-level comma (or at EOL).
+                        if let Some(rv) = styles.get("font-family") {
+                            use crate::html_css::css::parser::ComponentValue;
+                            use crate::html_css::css::tokenizer::Token;
+
+                            let try_lookup = |candidate: &str| -> Option<String> {
+                                let needle = candidate.trim().to_lowercase();
+                                if needle.is_empty() {
+                                    return None;
+                                }
+                                for (fam, rn) in &family_to_resource {
+                                    if fam == &needle {
+                                        return Some(rn.clone());
+                                    }
+                                }
+                                None
+                            };
+
+                            let mut idents: Vec<String> = Vec::new();
+                            for cv in &rv.value {
+                                match cv {
+                                    ComponentValue::Token(Token::Ident(s)) => {
+                                        idents.push(s.as_ref().to_string());
+                                    },
+                                    ComponentValue::Token(Token::Whitespace) => {},
+                                    ComponentValue::Token(Token::Comma) => {
+                                        if let Some(rn) = try_lookup(&idents.join(" ")) {
+                                            return Some(rn);
+                                        }
+                                        idents.clear();
+                                    },
+                                    ComponentValue::Token(Token::String(s)) => {
+                                        // Flush any pending unquoted idents first, then
+                                        // try the quoted name as a standalone candidate.
+                                        if let Some(rn) = try_lookup(&idents.join(" ")) {
+                                            return Some(rn);
+                                        }
+                                        idents.clear();
+                                        if let Some(rn) = try_lookup(s.as_ref()) {
+                                            return Some(rn);
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            }
+                            // Flush the trailing entry (no comma after the
+                            // last family name).
+                            if let Some(rn) = try_lookup(&idents.join(" ")) {
+                                return Some(rn);
+                            }
+                        }
+                    }
+                }
+                cur = node.parent;
+            }
+            None
+        };
+        // Text is measured in the font it is painted in, so the width a block
+        // wraps its text at and the width the text is drawn at agree.
+        // The font of a text box is looked up once: the lookup walks the box's
+        // ancestors, and the formatter measures a box many times.
+        let font_memo: std::cell::RefCell<std::collections::HashMap<u32, Option<String>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+        let font_for_box = |box_id: u32| -> Option<String> {
+            font_memo
+                .borrow_mut()
+                .entry(box_id)
+                .or_insert_with(|| font_resource_of(box_id))
+                .clone()
+        };
+        let measure = |box_id: u32, text: &str, size_px: f32| -> f32 {
+            let resource = font_for_box(box_id).unwrap_or_else(|| resource_name.clone());
+            match writer.embedded_font(&resource) {
+                Some(font) => font.text_width(text, size_px),
+                None => text.chars().count() as f32 * size_px * 0.5,
+            }
+        };
+        // Relative units resolve against the page the document is set on.
+        let calc_ctx = crate::html_css::css::CalcContext {
+            viewport_w_px: page_config.content_width_px(),
+            viewport_h_px: page_config.content_height_px(),
+            ..crate::html_css::css::CalcContext::default()
+        };
+        // The number of each item of an ordered list, counted once for the
+        // list rather than once per item.
+        let mut ol_numbers: std::collections::HashMap<u32, usize> =
+            std::collections::HashMap::new();
+        for b in &tree.boxes {
+            if b.tag.as_deref() == Some("ol") {
+                let mut n = 0usize;
+                for &child in &b.children {
+                    if tree.get(child).tag.as_deref() == Some("li") {
+                        n += 1;
+                        ol_numbers.insert(child, n);
+                    }
+                }
+            }
+        }
+        // Counters run through the document, so `::before` / `::after` text
+        // is resolved in one walk in document order; the text of an inline
+        // element's pseudo-elements is set in its line.
+        let generated =
+            crate::html_css::generated_content::generated_content(&dom, &stylesheet, |elem_id| {
+                styles_owned(elem_id).unwrap_or_default()
+            });
+        // The natural size of each `<img>` whose source is a data URI, read
+        // from the image's header.
+        let natural_size = |id: u32| -> Option<(f32, f32)> {
+            let elem_id = tree.get(id).element?;
+            use crate::html_css::css::matcher::Element;
+            let element = dom.element(elem_id)?;
+            if !element.local_name().eq_ignore_ascii_case("img") {
+                return None;
+            }
+            let bytes = crate::html_css::paint::decode_image_src(element.attribute("src")?)?;
+            let (w, h) = crate::html_css::paint::image_dimensions(&bytes)?;
+            Some((w as f32, h as f32))
+        };
+        let before = |id: u32| -> Option<String> {
+            let elem_id = tree.get(id).element?;
+            generated.before.get(&elem_id).cloned()
+        };
+        let after = |id: u32| -> Option<String> {
+            let elem_id = tree.get(id).element?;
+            generated.after.get(&elem_id).cloned()
+        };
+        let hooks = ContentHooks {
+            natural_size: &natural_size,
+            before: &before,
+            after: &after,
+        };
+        let layout = run_layout_with(
+            &tree,
+            |id| {
+                tree.get(id)
+                    .element
+                    .and_then(styles_owned)
+                    .unwrap_or_default()
+            },
+            Size {
+                width: page_config.content_width_px(),
+                height: page_config.content_height_px(),
+            },
+            &calc_ctx,
+            12.0,
+            &measure,
+            &hooks,
+        );
+
+        let paginated = paginate_with_styles(&tree, &layout, page_config, |id| {
+            tree.get(id).element.and_then(styles_owned)
+        })?;
+
         // `family_to_resource` lives through `paint_document` as a
         // local — closures borrow &family_to_resource with a scoped
         // lifetime; no `Box::leak` required.
+
+        let image_budget = crate::html_css::paint::ImageBudget::new();
 
         paint_document(
             &mut writer,
             &paginated,
             &tree,
-            |id| {
-                let node = tree.get(id);
-                let elem_id = node.element?;
-                let element = dom.element(elem_id).unwrap();
-                let mut styles = cascade(&stylesheet, element, None);
-                let inline_style = match &dom.node(elem_id).kind {
-                    crate::html_css::html::NodeKind::Element { attrs, .. } => attrs
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("style"))
-                        .map(|(_, v)| v.as_str()),
-                    _ => None,
-                };
-                if let Some(inline) = inline_style {
-                    if let Ok(decls) = crate::html_css::css::parser::parse_declaration_list(inline)
-                    {
-                        apply_inline_declarations(&mut styles, &decls);
-                    }
-                }
-                Some(styles)
-            },
+            |id| tree.get(id).element.and_then(styles_owned),
             &resource_name,
             12.0,
             |id| {
@@ -656,20 +962,7 @@ impl Pdf {
                         if let Some(pel) = dom.element(peid) {
                             let tag = pel.local_name();
                             if tag.eq_ignore_ascii_case("ol") {
-                                let mut idx = 1usize;
-                                for &sib in &pnode.children {
-                                    if sib == id {
-                                        break;
-                                    }
-                                    let sn = tree.get(sib);
-                                    if let Some(seid) = sn.element {
-                                        if let Some(se) = dom.element(seid) {
-                                            if se.local_name().eq_ignore_ascii_case("li") {
-                                                idx += 1;
-                                            }
-                                        }
-                                    }
-                                }
+                                let idx = ol_numbers.get(&id).copied().unwrap_or(1);
                                 return Some(format!("{idx}."));
                             }
                             if tag.eq_ignore_ascii_case("ul") {
@@ -681,122 +974,20 @@ impl Pdf {
                 }
                 None
             },
+            font_for_box,
             |id| {
-                // font-family resolution: walk up the box tree to find the
-                // nearest ancestor with a declared `font-family`, then
-                // match each comma-separated family name (case-insensitive,
-                // quotes stripped) against the registered family_to_resource
-                // map. First hit wins; None falls back to the default font.
-                let mut cur = Some(id);
-                while let Some(bid) = cur {
-                    let node = tree.get(bid);
-                    if let Some(elem_id) = node.element {
-                        if let Some(element) = dom.element(elem_id) {
-                            let mut styles = cascade(&stylesheet, element, None);
-                            // Inline styles can override font-family too.
-                            let inline_style = match &dom.node(elem_id).kind {
-                                crate::html_css::html::NodeKind::Element { attrs, .. } => attrs
-                                    .iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case("style"))
-                                    .map(|(_, v)| v.as_str()),
-                                _ => None,
-                            };
-                            if let Some(inline) = inline_style {
-                                if let Ok(decls) =
-                                    crate::html_css::css::parser::parse_declaration_list(inline)
-                                {
-                                    apply_inline_declarations(&mut styles, &decls);
-                                }
-                            }
-                            // font-family accepts a comma-separated list where
-                            // each entry is either a quoted string or one-or-
-                            // more unquoted identifiers (CSS Fonts L4 §15.3).
-                            // Unquoted multi-word families (`DejaVu Sans`)
-                            // tokenise as two `Ident`s separated by whitespace,
-                            // so we collect consecutive idents into a buffer
-                            // and flush it as a single candidate family name
-                            // at each top-level comma (or at EOL).
-                            if let Some(rv) = styles.get("font-family") {
-                                use crate::html_css::css::parser::ComponentValue;
-                                use crate::html_css::css::tokenizer::Token;
-
-                                let try_lookup = |candidate: &str| -> Option<String> {
-                                    let needle = candidate.trim().to_lowercase();
-                                    if needle.is_empty() {
-                                        return None;
-                                    }
-                                    for (fam, rn) in &family_to_resource {
-                                        if fam == &needle {
-                                            return Some(rn.clone());
-                                        }
-                                    }
-                                    None
-                                };
-
-                                let mut idents: Vec<String> = Vec::new();
-                                for cv in &rv.value {
-                                    match cv {
-                                        ComponentValue::Token(Token::Ident(s)) => {
-                                            idents.push(s.as_ref().to_string());
-                                        },
-                                        ComponentValue::Token(Token::Whitespace) => {},
-                                        ComponentValue::Token(Token::Comma) => {
-                                            if let Some(rn) = try_lookup(&idents.join(" ")) {
-                                                return Some(rn);
-                                            }
-                                            idents.clear();
-                                        },
-                                        ComponentValue::Token(Token::String(s)) => {
-                                            // Flush any pending unquoted idents first, then
-                                            // try the quoted name as a standalone candidate.
-                                            if let Some(rn) = try_lookup(&idents.join(" ")) {
-                                                return Some(rn);
-                                            }
-                                            idents.clear();
-                                            if let Some(rn) = try_lookup(s.as_ref()) {
-                                                return Some(rn);
-                                            }
-                                        },
-                                        _ => {},
-                                    }
-                                }
-                                // Flush the trailing entry (no comma after the
-                                // last family name).
-                                if let Some(rn) = try_lookup(&idents.join(" ")) {
-                                    return Some(rn);
-                                }
-                            }
-                        }
-                    }
-                    cur = node.parent;
-                }
-                None
+                let elem_id = tree.get(id).element?;
+                generated.before.get(&elem_id).cloned()
             },
             |id| {
-                let node = tree.get(id);
-                let elem_id = node.element?;
-                let element = dom.element(elem_id)?;
-                crate::html_css::css::pseudo_content_for(
-                    &stylesheet,
-                    element,
-                    crate::html_css::css::PseudoKind::Before,
-                )
-            },
-            |id| {
-                let node = tree.get(id);
-                let elem_id = node.element?;
-                let element = dom.element(elem_id)?;
-                crate::html_css::css::pseudo_content_for(
-                    &stylesheet,
-                    element,
-                    crate::html_css::css::PseudoKind::After,
-                )
+                let elem_id = tree.get(id).element?;
+                generated.after.get(&elem_id).cloned()
             },
             |id| {
                 // <img src=…> — decode data-URI sources to a
                 // PaintImage. External URLs and local paths are not
-                // resolved here (no filesystem / HTTP access from the
-                // v0.3.37 first cut); returning None leaves the <img>
+                // resolved here (no filesystem or network access);
+                // returning None leaves the <img>
                 // box empty, matching the "alt text or nothing"
                 // fallback behaviour of browsers with image loading
                 // disabled.
@@ -809,10 +1000,17 @@ impl Pdf {
                 }
                 let src = element.attribute("src")?;
                 let bytes = crate::html_css::paint::decode_image_src(src)?;
+                // The size is read from the header: an image that would take
+                // the document past its pixel budget is refused before any
+                // pixel is decoded, and the conversion fails below.
+                if !image_budget.admit(&bytes) {
+                    return None;
+                }
                 let data = crate::writer::ImageData::from_bytes(&bytes).ok()?;
                 Some(crate::html_css::paint::PaintImage { data })
             },
         );
+        image_budget.check()?;
 
         let bytes = writer
             .finish()
@@ -820,7 +1018,7 @@ impl Pdf {
         // Store the writer bytes directly without going through
         // DocumentEditor — the editor's parse-and-re-serialise loop
         // doesn't preserve the embedded-font object graph, which is
-        // the whole point of the v0.3.35 pipeline. Direct byte storage
+        // the whole point of this pipeline. Direct byte storage
         // keeps the PDF byte-stable.
         let mut pdf = Pdf::new();
         pdf.bytes = bytes;
@@ -1067,6 +1265,7 @@ impl Pdf {
     /// println!("Document has {} pages", doc.page_count()?);
     /// ```
     pub fn page_count(&mut self) -> Result<usize> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.page_count()
         } else {
@@ -1102,6 +1301,7 @@ impl Pdf {
     /// }
     /// ```
     pub fn page(&mut self, index: usize) -> Result<PdfPage> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.get_page(index)
         } else {
@@ -1132,6 +1332,7 @@ impl Pdf {
     /// doc.save("output.pdf")?;
     /// ```
     pub fn save_page(&mut self, page: PdfPage) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.save_page(page)
         } else {
@@ -1164,6 +1365,7 @@ impl Pdf {
     /// doc.save("output.pdf")?;
     /// ```
     pub fn set_title(&mut self, title: impl Into<String>) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.set_title(title);
             Ok(())
@@ -1176,6 +1378,7 @@ impl Pdf {
 
     /// Set the document author.
     pub fn set_author(&mut self, author: impl Into<String>) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.set_author(author);
             Ok(())
@@ -1188,6 +1391,7 @@ impl Pdf {
 
     /// Set the document subject.
     pub fn set_subject(&mut self, subject: impl Into<String>) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.set_subject(subject);
             Ok(())
@@ -1200,6 +1404,7 @@ impl Pdf {
 
     /// Set the document keywords.
     pub fn set_keywords(&mut self, keywords: impl Into<String>) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.set_keywords(keywords);
             Ok(())
@@ -1224,6 +1429,7 @@ impl Pdf {
     /// println!("{}", markdown);
     /// ```
     pub fn to_markdown(&mut self, page: usize) -> Result<String> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             let options = ConversionOptions::default();
             editor.source_mut().to_markdown(page, &options)
@@ -1236,6 +1442,7 @@ impl Pdf {
 
     /// Convert a page to HTML.
     pub fn to_html(&mut self, page: usize) -> Result<String> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             let options = ConversionOptions::default();
             editor.source_mut().to_html(page, &options)
@@ -1248,6 +1455,7 @@ impl Pdf {
 
     /// Convert a page to plain text.
     pub fn to_text(&mut self, page: usize) -> Result<String> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.source_mut().extract_text(page)
         } else {
@@ -1598,6 +1806,7 @@ impl Pdf {
     /// }
     /// ```
     pub fn search(&mut self, pattern: &str) -> Result<Vec<crate::search::SearchResult>> {
+        self.ensure_editor()?;
         use crate::search::{SearchOptions, TextSearcher};
 
         if let Some(ref mut editor) = self.editor {
@@ -1703,14 +1912,32 @@ impl Pdf {
         }
 
         // Process each page
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "each page's highlights are stored under its own page; ids are allocated when the file is written, in page order"
+        )]
         for (page_num, page_results) in by_page {
             let mut page = self.page(page_num)?;
 
             for result in page_results {
-                // Create a highlight annotation using from_rect which auto-generates quad points
-                let annotation =
+                // One quadrilateral per run the match touches, so a match
+                // across lines marks its text on each line and not the
+                // rectangle between them (§12.5.6.10, QuadPoints).
+                let quads: Vec<[f64; 8]> = result
+                    .span_boxes
+                    .iter()
+                    .map(|r| {
+                        let (x0, y0) = (r.x as f64, r.y as f64);
+                        let (x1, y1) = ((r.x + r.width) as f64, (r.y + r.height) as f64);
+                        [x0, y0, x1, y0, x1, y1, x0, y1]
+                    })
+                    .collect();
+                let annotation = if quads.is_empty() {
                     TextMarkupAnnotation::from_rect(TextMarkupType::Highlight, result.bbox)
-                        .with_color(color[0], color[1], color[2]);
+                } else {
+                    TextMarkupAnnotation::new(TextMarkupType::Highlight, result.bbox, quads)
+                }
+                .with_color(color[0], color[1], color[2]);
                 page.add_annotation(annotation);
             }
 
@@ -1722,6 +1949,7 @@ impl Pdf {
 
     /// Convert all pages to Markdown and save to a file.
     pub fn to_markdown_file(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             let page_count = editor.page_count()?;
             let options = ConversionOptions::default();
@@ -1860,6 +2088,7 @@ impl Pdf {
             owner_password: owner_password.to_string(),
             algorithm: EncryptionAlgorithm::Aes256, // Use strongest by default
             permissions: Permissions::all(),
+            encrypt_metadata: true,
         };
 
         if let Some(ref mut editor) = self.editor {
@@ -1894,6 +2123,7 @@ impl Pdf {
     ///     owner_password: "owner".to_string(),
     ///     algorithm: EncryptionAlgorithm::Aes128,
     ///     permissions: perms,
+    ///     encrypt_metadata: true,
     /// };
     /// doc.save_with_encryption("output.pdf", config)?;
     /// ```
@@ -1942,6 +2172,7 @@ impl Pdf {
     /// println!("Page 0 is rotated {} degrees", rotation);
     /// ```
     pub fn page_rotation(&mut self, page: usize) -> Result<i32> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.get_page_rotation(page)
         } else {
@@ -1963,6 +2194,7 @@ impl Pdf {
     /// doc.save("rotated.pdf")?;
     /// ```
     pub fn set_page_rotation(&mut self, page: usize, degrees: i32) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.set_page_rotation(page, degrees)
         } else {
@@ -1984,6 +2216,7 @@ impl Pdf {
     /// doc.save("rotated.pdf")?;
     /// ```
     pub fn rotate_page(&mut self, page: usize, degrees: i32) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.rotate_page_by(page, degrees)
         } else {
@@ -2003,6 +2236,7 @@ impl Pdf {
     /// doc.save("rotated.pdf")?;
     /// ```
     pub fn rotate_all_pages(&mut self, degrees: i32) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.rotate_all_pages(degrees)
         } else {
@@ -2024,6 +2258,7 @@ impl Pdf {
     /// println!("Page size: {}x{}", urx - llx, ury - lly);
     /// ```
     pub fn page_media_box(&mut self, page: usize) -> Result<[f32; 4]> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.get_page_media_box(page)
         } else {
@@ -2035,6 +2270,7 @@ impl Pdf {
 
     /// Set the MediaBox of a page (physical page size).
     pub fn set_page_media_box(&mut self, page: usize, rect: [f32; 4]) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.set_page_media_box(page, rect)
         } else {
@@ -2048,6 +2284,7 @@ impl Pdf {
     ///
     /// Returns None if no CropBox is set (defaults to MediaBox).
     pub fn page_crop_box(&mut self, page: usize) -> Result<Option<[f32; 4]>> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.get_page_crop_box(page)
         } else {
@@ -2068,6 +2305,7 @@ impl Pdf {
     /// doc.save("cropped.pdf")?;
     /// ```
     pub fn set_page_crop_box(&mut self, page: usize, rect: [f32; 4]) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.set_page_crop_box(page, rect)
         } else {
@@ -2090,6 +2328,7 @@ impl Pdf {
     /// doc.save("cropped.pdf")?;
     /// ```
     pub fn crop_margins(&mut self, left: f32, right: f32, top: f32, bottom: f32) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.crop_margins(left, right, top, bottom)
         } else {
@@ -2122,6 +2361,7 @@ impl Pdf {
     /// doc.save("output.pdf")?;
     /// ```
     pub fn erase_region(&mut self, page: usize, rect: [f32; 4]) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.erase_region(page, rect)
         } else {
@@ -2144,6 +2384,7 @@ impl Pdf {
     /// doc.save("output.pdf")?;
     /// ```
     pub fn erase_regions(&mut self, page: usize, rects: &[[f32; 4]]) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.erase_regions(page, rects)
         } else {
@@ -2180,6 +2421,7 @@ impl Pdf {
     /// pdf.save("flattened.pdf")?;
     /// ```
     pub fn flatten_page_annotations(&mut self, page: usize) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.flatten_page_annotations(page)
         } else {
@@ -2202,6 +2444,7 @@ impl Pdf {
     /// pdf.save("flattened.pdf")?;
     /// ```
     pub fn flatten_all_annotations(&mut self) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.flatten_all_annotations()
         } else {
@@ -2247,6 +2490,7 @@ impl Pdf {
     /// pdf.save("flattened.pdf")?;
     /// ```
     pub fn flatten_forms_on_page(&mut self, page: usize) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.flatten_forms_on_page(page)
         } else {
@@ -2271,6 +2515,7 @@ impl Pdf {
     /// pdf.save("flattened.pdf")?;
     /// ```
     pub fn flatten_forms(&mut self) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.flatten_forms()
         } else {
@@ -2314,6 +2559,7 @@ impl Pdf {
     /// pdf.export_form_data_fdf("form_data.fdf")?;
     /// ```
     pub fn export_form_data_fdf(&mut self, output_path: impl AsRef<std::path::Path>) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.export_form_data_fdf(output_path)
         } else {
@@ -2373,6 +2619,7 @@ impl Pdf {
     /// pdf.save("output.pdf")?;
     /// ```
     pub fn embed_file(&mut self, name: &str, data: Vec<u8>) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.embed_file(name, data)
         } else {
@@ -2403,6 +2650,7 @@ impl Pdf {
     /// pdf.save("output.pdf")?;
     /// ```
     pub fn embed_file_with_options(&mut self, file: crate::writer::EmbeddedFile) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.embed_file_with_options(file)
         } else {
@@ -2453,6 +2701,7 @@ impl Pdf {
     /// pdf.save("redacted.pdf")?;
     /// ```
     pub fn apply_page_redactions(&mut self, page: usize) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.apply_page_redactions(page)
         } else {
@@ -2475,6 +2724,7 @@ impl Pdf {
     /// pdf.save("redacted.pdf")?;
     /// ```
     pub fn apply_all_redactions(&mut self) -> Result<()> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.apply_all_redactions()
         } else {
@@ -2515,6 +2765,7 @@ impl Pdf {
     /// A vector of `ImageInfo` structs containing image name, bounds (x, y, width, height),
     /// and transformation matrix.
     pub fn page_images(&mut self, page: usize) -> Result<Vec<crate::editor::ImageInfo>> {
+        self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor.get_page_images(page)
         } else {
@@ -2635,6 +2886,7 @@ impl Pdf {
     /// }
     /// ```
     pub fn page_labels(&mut self) -> Result<Vec<crate::extractors::page_labels::PageLabelRange>> {
+        self.ensure_editor()?;
         use crate::extractors::page_labels::PageLabelExtractor;
 
         if let Some(ref mut editor) = self.editor {
@@ -2708,6 +2960,7 @@ impl Pdf {
     /// }
     /// ```
     pub fn xmp_metadata(&mut self) -> Result<Option<crate::extractors::xmp::XmpMetadata>> {
+        self.ensure_editor()?;
         use crate::extractors::xmp::XmpExtractor;
 
         if let Some(ref mut editor) = self.editor {
@@ -3204,6 +3457,7 @@ impl PdfBuilder {
                 soft_mask: image.soft_mask.clone(),
                 matrix: None,
                 is_artifact: false,
+                colour_data: None,
             };
             image_content.calculate_dpi();
 
@@ -3305,7 +3559,7 @@ impl PdfBuilder {
         }
 
         // Parse and render Markdown
-        let (_page_width, page_height) = self.config.page_size.dimensions();
+        let (page_width, page_height) = self.config.page_size.dimensions();
         let start_y = page_height - self.config.margin_top;
 
         // Resolve the font family up front. The Unicode path embeds DejaVu
@@ -3368,6 +3622,12 @@ impl PdfBuilder {
             font: &'static str,
             size: f32,
             first: bool,
+            /// Carried from [`InlineRun::link`]; emitted as a link
+            /// annotation over this run's own box once the run is drawn.
+            link: Option<String>,
+            /// A horizontal rule from `x0` to this x at `y`, drawn in place
+            /// of text (a table's top, header and bottom rules).
+            rule_to: Option<f32>,
         }
 
         let mut runs_out: Vec<LaidRun> = Vec::new();
@@ -3391,27 +3651,92 @@ impl PdfBuilder {
                     j += 1;
                 }
 
-                // Try to parse as GFM table. Rendered monospace so the
-                // column padding actually lines up.
+                // A GFM table is cell text, one run per cell. The pipes and
+                // the `|:---|` row are syntax: painting them puts markdown
+                // source on the page. §9.4.3 shows the cell strings; the
+                // alignment row is not a string the reader is meant to see.
+                // Column x is the running sum of (widest cell × half an em
+                // plus one em of gap). Half an em is the advance this pass
+                // can know before the font is measured; `first` parks the
+                // pen at that x rather than after the previous cell.
                 if let Some(table) = GfmTable::parse(&table_lines) {
                     let table_font_size = self.config.font_size * 0.9;
                     let line_height = table_font_size * self.config.line_height;
+                    let advance = table_font_size * 0.5;
+                    let gap = table_font_size;
+                    let col_pts: Vec<f32> = table
+                        .column_widths()
+                        .iter()
+                        .map(|w| *w as f32 * advance + gap)
+                        .collect();
 
-                    y -= line_height * 0.5;
-                    for table_line in table.render() {
-                        y -= line_height;
-                        if y < self.config.margin_bottom {
-                            y = start_y - line_height;
+                    let place = |cells: &[String], y: &mut f32, runs: &mut Vec<LaidRun>| {
+                        *y -= line_height;
+                        if *y < self.config.margin_bottom {
+                            *y = start_y - line_height;
                         }
-                        runs_out.push(LaidRun {
-                            x0: self.config.margin_left,
-                            y,
-                            text: table_line,
-                            font: mono_font,
-                            size: table_font_size,
-                            first: true,
-                        });
+                        let mut x = self.config.margin_left;
+                        for (i, cell) in cells.iter().enumerate() {
+                            let col = col_pts.get(i).copied().unwrap_or(gap * 4.0);
+                            if !cell.is_empty() {
+                                let text_w = cell.chars().count() as f32 * advance;
+                                let x_text = match table
+                                    .alignments
+                                    .get(i)
+                                    .copied()
+                                    .unwrap_or(GfmAlign::Left)
+                                {
+                                    GfmAlign::Right => x + (col - text_w).max(0.0),
+                                    GfmAlign::Center => x + ((col - text_w) * 0.5).max(0.0),
+                                    GfmAlign::Left => x,
+                                };
+                                runs.push(LaidRun {
+                                    x0: x_text,
+                                    y: *y,
+                                    text: cell.clone(),
+                                    font: body_font,
+                                    size: table_font_size,
+                                    first: true,
+                                    link: None,
+                                    rule_to: None,
+                                });
+                            }
+                            x += col;
+                        }
+                    };
+
+                    // The rules a printed table carries — above the header,
+                    // under it (the rule the `|---|` row stands for) and
+                    // under the last row — so the grid reads as one and a
+                    // reader can find its rows: two rows of cells with no
+                    // rule are two lines of words to any extractor. The rules
+                    // run the text measure, or the table's own width where
+                    // that is wider: a rule as wide as two short cells looks
+                    // like a fraction bar, and this crate's rule detector
+                    // ignores rules under 100 pt for that reason.
+                    let measure_x1 = page_width - self.config.margin_right;
+                    let table_x1 = (self.config.margin_left + col_pts.iter().sum::<f32>() - gap)
+                        .max(measure_x1);
+                    let rule = |y: f32| LaidRun {
+                        x0: self.config.margin_left,
+                        y,
+                        text: String::new(),
+                        font: body_font,
+                        size: table_font_size,
+                        first: true,
+                        link: None,
+                        rule_to: Some(table_x1),
+                    };
+                    let below = line_height - table_font_size * 0.75;
+                    y -= line_height * 0.5;
+                    let header_at = runs_out.len();
+                    place(&table.headers, &mut y, &mut runs_out);
+                    runs_out.insert(header_at, rule(y + table_font_size));
+                    runs_out.push(rule(y - below * 0.5));
+                    for row in &table.rows {
+                        place(row, &mut y, &mut runs_out);
                     }
+                    runs_out.push(rule(y - below * 0.5));
                     y -= line_height * 0.5;
 
                     i = j; // Skip all table lines
@@ -3457,6 +3782,7 @@ impl PdfBuilder {
                 y = start_y - line_height;
             }
 
+            let bullet = !in_code && block_text.starts_with('\u{2022}');
             // Inside a fenced code block the line is verbatim — no inline
             // parsing (back-ticks etc. are literal there).
             let parsed = if in_code {
@@ -3465,26 +3791,50 @@ impl PdfBuilder {
                     bold: false,
                     italic: false,
                     code: true,
+                    link: None,
                 }]
             } else {
                 parse_inline_runs(&block_text)
             };
 
+            // Wrap at the right margin: each line's runs are placed
+            // at the x the measure gives them, so a wrapped line restarts at
+            // the left edge (a bullet's continuation under its first word).
             let x0 = self.config.margin_left + indent;
-            let mut first = true;
-            for r in &parsed {
-                if r.text.is_empty() {
-                    continue;
+            let max_width = page_width - self.config.margin_right - x0;
+            let parsed: Vec<&InlineRun> = parsed.iter().filter(|r| !r.text.is_empty()).collect();
+            let texts: Vec<&str> = parsed.iter().map(|r| r.text.as_str()).collect();
+            let measure = |run: usize, text: &str| {
+                builder.text_width(font_for(parsed[run], heading_bold), size, text)
+            };
+            let hang = if bullet && !parsed.is_empty() {
+                measure(0, "\u{2022} ")
+            } else {
+                0.0
+            };
+            for (n, pieces) in wrap_styled_runs(&texts, max_width, hang, &measure)
+                .into_iter()
+                .enumerate()
+            {
+                if n > 0 {
+                    y -= line_height;
+                    if y < self.config.margin_bottom {
+                        y = start_y - line_height;
+                    }
                 }
-                runs_out.push(LaidRun {
-                    x0,
-                    y,
-                    text: r.text.clone(),
-                    font: font_for(r, heading_bold),
-                    size,
-                    first,
-                });
-                first = false;
+                for piece in pieces {
+                    let r = parsed[piece.run];
+                    runs_out.push(LaidRun {
+                        x0: x0 + piece.x,
+                        y,
+                        text: piece.text,
+                        font: font_for(r, heading_bold),
+                        size,
+                        first: true,
+                        link: r.link.clone(),
+                        rule_to: None,
+                    });
+                }
             }
 
             i += 1;
@@ -3509,12 +3859,24 @@ impl PdfBuilder {
                         .page(self.config.page_size)
                         .font(body_font, self.config.font_size);
                 }
+                if let Some(x1) = run.rule_to {
+                    page = page.line(run.x0, run.y, x1, run.y);
+                    last_y = run.y;
+                    continue;
+                }
                 if run.first {
                     pen_x = run.x0;
                 }
                 page = page.font(run.font, run.size);
                 let width = page.measure(&run.text);
                 page = page.at(pen_x, run.y).text(&run.text);
+                if let Some(url) = &run.link {
+                    // `link_url` covers the box of the text just drawn, which
+                    // is this run and no more — so `[**a** b](u)` gets one
+                    // annotation per styled run rather than one box that
+                    // guesses where the label ended.
+                    page = page.link_url(url);
+                }
                 pen_x += width;
                 last_y = run.y;
             }
@@ -3532,55 +3894,55 @@ impl PdfBuilder {
     }
 
     /// Convert basic HTML to Markdown.
+    ///
+    /// The document is read with the HTML parser, so tag names are
+    /// case-insensitive, entities are decoded and a `<` in text is text.
+    /// Headings, paragraphs, line breaks, emphasis, code, block quotes and
+    /// list items become their markdown forms; other elements contribute
+    /// their text.
     fn html_to_markdown(&self, html: &str) -> String {
-        let mut result = html.to_string();
+        use crate::html_css::html::{parse_document, Dom, NodeId, NodeKind};
 
-        // Replace common HTML tags with Markdown equivalents
-        result = result.replace("<h1>", "# ").replace("</h1>", "\n");
-        result = result.replace("<h2>", "## ").replace("</h2>", "\n");
-        result = result.replace("<h3>", "### ").replace("</h3>", "\n");
-        result = result.replace("<h4>", "#### ").replace("</h4>", "\n");
-        result = result.replace("<h5>", "##### ").replace("</h5>", "\n");
-        result = result.replace("<h6>", "###### ").replace("</h6>", "\n");
-
-        result = result.replace("<p>", "").replace("</p>", "\n\n");
-        result = result
-            .replace("<br>", "\n")
-            .replace("<br/>", "\n")
-            .replace("<br />", "\n");
-
-        result = result.replace("<strong>", "**").replace("</strong>", "**");
-        result = result.replace("<b>", "**").replace("</b>", "**");
-        result = result.replace("<em>", "*").replace("</em>", "*");
-        result = result.replace("<i>", "*").replace("</i>", "*");
-
-        result = result.replace("<code>", "`").replace("</code>", "`");
-        result = result.replace("<pre>", "```\n").replace("</pre>", "\n```");
-
-        result = result
-            .replace("<blockquote>", "> ")
-            .replace("</blockquote>", "\n");
-
-        result = result.replace("<ul>", "").replace("</ul>", "");
-        result = result.replace("<ol>", "").replace("</ol>", "");
-        result = result.replace("<li>", "- ").replace("</li>", "\n");
-
-        // Remove any remaining HTML tags
-        let mut in_tag = false;
-        let mut cleaned = String::new();
-        for c in result.chars() {
-            if c == '<' {
-                in_tag = true;
-            } else if c == '>' {
-                in_tag = false;
-            } else if !in_tag {
-                cleaned.push(c);
+        fn walk(dom: &Dom, id: NodeId, out: &mut String) {
+            let node = dom.node(id);
+            let tag = match &node.kind {
+                NodeKind::Text(text) => {
+                    out.push_str(text);
+                    return;
+                },
+                NodeKind::Comment(_) | NodeKind::RawText { .. } => return,
+                NodeKind::Document => None,
+                NodeKind::Element { tag, .. } => Some(tag.as_str()),
+            };
+            let (open, close) = match tag {
+                Some("h1") => ("# ", "\n"),
+                Some("h2") => ("## ", "\n"),
+                Some("h3") => ("### ", "\n"),
+                Some("h4") => ("#### ", "\n"),
+                Some("h5") => ("##### ", "\n"),
+                Some("h6") => ("###### ", "\n"),
+                Some("p") => ("", "\n\n"),
+                Some("br") => ("\n", ""),
+                Some("strong" | "b") => ("**", "**"),
+                Some("em" | "i") => ("*", "*"),
+                Some("code") => ("`", "`"),
+                Some("pre") => ("```\n", "\n```"),
+                Some("blockquote") => ("> ", "\n"),
+                Some("li") => ("- ", "\n"),
+                Some("head" | "script" | "style" | "template") => return,
+                _ => ("", ""),
+            };
+            out.push_str(open);
+            for &child in &node.children {
+                walk(dom, child, out);
             }
+            out.push_str(close);
         }
 
-        // Clean up extra whitespace
-        let lines: Vec<&str> = cleaned.lines().collect();
-        lines.join("\n")
+        let dom = parse_document(html);
+        let mut markdown = String::new();
+        walk(&dom, Dom::ROOT, &mut markdown);
+        markdown.lines().collect::<Vec<_>>().join("\n")
     }
 
     /// Render plain text to PDF bytes.
@@ -3602,7 +3964,7 @@ impl PdfBuilder {
         }
 
         // Render text
-        let (_page_width, page_height) = self.config.page_size.dimensions();
+        let (page_width, page_height) = self.config.page_size.dimensions();
         let start_y = page_height - self.config.margin_top;
         let line_height = self.config.font_size * self.config.line_height;
 
@@ -3610,15 +3972,26 @@ impl PdfBuilder {
         let mut text_items: Vec<(f32, f32, String)> = Vec::new();
         let mut y = start_y;
 
+        // The page draws in its default font; a line wraps at the right
+        // margin by that font's widths.
+        let text_font = crate::writer::TextConfig::default();
+        let max_width = page_width - self.config.margin_right - self.config.margin_left;
+        let measure =
+            |_: usize, text: &str| builder.text_width(&text_font.font, text_font.size, text);
         for line in content.lines() {
-            y -= line_height;
-
-            if y < self.config.margin_bottom {
-                y = start_y - line_height;
-            }
-
-            if !line.is_empty() {
-                text_items.push((self.config.margin_left, y, line.to_string()));
+            for (n, pieces) in wrap_styled_runs(&[line], max_width, 0.0, &measure)
+                .into_iter()
+                .enumerate()
+            {
+                if n == 0 || !pieces.is_empty() {
+                    y -= line_height;
+                    if y < self.config.margin_bottom {
+                        y = start_y - line_height;
+                    }
+                }
+                for piece in pieces {
+                    text_items.push((self.config.margin_left + piece.x, y, piece.text));
+                }
             }
         }
 
@@ -3640,6 +4013,117 @@ impl PdfBuilder {
 
         builder.build()
     }
+}
+
+/// One piece of a wrapped line: the styled run it comes from, its text, and
+/// its x offset from the left edge of the measure.
+#[derive(Debug, Clone, PartialEq)]
+struct WrappedPiece {
+    run: usize,
+    text: String,
+    x: f32,
+}
+
+/// Break styled runs into lines no wider than `max_width` points.
+///
+/// A line breaks only at white space between words, the space at the break
+/// being dropped, as a word processor breaks running text. A word wider than
+/// the whole measure is broken between its characters, so no glyph is drawn
+/// past the margin. Lines after the first start at `hang` (a bullet's
+/// width). White space before the first word is kept (a code line's
+/// indentation). `measure(run, text)` is the width of `text` in run `run`'s
+/// font and size.
+fn wrap_styled_runs(
+    runs: &[&str],
+    max_width: f32,
+    hang: f32,
+    measure: &dyn Fn(usize, &str) -> f32,
+) -> Vec<Vec<WrappedPiece>> {
+    // Each word as pieces of runs, with the white space before it.
+    struct Word {
+        space: Option<(usize, String)>,
+        pieces: Vec<(usize, String)>,
+    }
+    let mut words: Vec<Word> = Vec::new();
+    let mut space: Option<(usize, String)> = None;
+    let mut in_word = false;
+    for (r, text) in runs.iter().enumerate() {
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                space.get_or_insert_with(|| (r, String::new())).1.push(ch);
+                in_word = false;
+                continue;
+            }
+            if !in_word {
+                words.push(Word {
+                    space: space.take(),
+                    pieces: Vec::new(),
+                });
+                in_word = true;
+            }
+            let pieces = &mut words.last_mut().expect("a word was just pushed").pieces;
+            match pieces.last_mut() {
+                Some((pr, t)) if *pr == r => t.push(ch),
+                _ => pieces.push((r, ch.to_string())),
+            }
+        }
+    }
+
+    // Pieces of one run that touch on a line are drawn as one string.
+    fn place(line: &mut Vec<WrappedPiece>, run: usize, text: &str, x: f32) {
+        match line.last_mut() {
+            Some(last) if last.run == run => last.text.push_str(text),
+            _ => line.push(WrappedPiece {
+                run,
+                text: text.to_string(),
+                x,
+            }),
+        }
+    }
+    let mut lines: Vec<Vec<WrappedPiece>> = vec![Vec::new()];
+    let mut pen = 0.0f32;
+    for (i, word) in words.iter().enumerate() {
+        let word_width: f32 = word.pieces.iter().map(|(r, t)| measure(*r, t)).sum();
+        let space_width = word.space.as_ref().map_or(0.0, |(r, t)| measure(*r, t));
+        if i == 0 || pen + space_width + word_width <= max_width {
+            if let Some((r, t)) = &word.space {
+                place(lines.last_mut().expect("one line"), *r, t, pen);
+                pen += space_width;
+            }
+        } else {
+            lines.push(Vec::new());
+            pen = hang;
+        }
+        if pen + word_width <= max_width {
+            for (r, t) in &word.pieces {
+                place(lines.last_mut().expect("one line"), *r, t, pen);
+                pen += measure(*r, t);
+            }
+            continue;
+        }
+        // Wider than what is left of an empty line: break between characters.
+        for (r, t) in &word.pieces {
+            for ch in t.chars() {
+                let mut buf = [0u8; 4];
+                let c = ch.encode_utf8(&mut buf);
+                let w = measure(*r, c);
+                let line_has_ink = lines
+                    .last()
+                    .is_some_and(|l| l.iter().any(|p| !p.text.trim().is_empty()));
+                if pen + w > max_width && line_has_ink {
+                    lines.push(Vec::new());
+                    pen = hang;
+                }
+                place(lines.last_mut().expect("one line"), *r, c, pen);
+                pen += w;
+            }
+        }
+    }
+    lines.retain(|l| !l.is_empty());
+    if lines.is_empty() {
+        lines.push(Vec::new());
+    }
+    lines
 }
 
 impl Default for PdfBuilder {
@@ -3968,5 +4452,39 @@ End of table.
         // Should be able to save to bytes
         let saved = doc.save_to_bytes().unwrap();
         assert!(!saved.is_empty());
+    }
+
+    /// A source line longer than the measure is broken into lines that each
+    /// end inside the right margin, with every word kept in order.
+    #[test]
+    fn test_long_markdown_line_is_laid_out_inside_the_right_margin() {
+        let text = (0..60)
+            .map(|i| ["lorem", "ipsum", "dolor", "amet"][i % 4])
+            .collect::<Vec<_>>()
+            .join(" ");
+        for source in [text.clone(), format!("**{text}**"), format!("- {text}")] {
+            let pdf = Pdf::from_markdown(&source).unwrap();
+            let doc = crate::PdfDocument::from_bytes(pdf.into_bytes()).unwrap();
+            let chars = doc.extract_chars(0).unwrap();
+            let right = chars
+                .iter()
+                .map(|c| c.bbox.x + c.bbox.width)
+                .fold(f32::MIN, f32::max);
+            assert!(right <= 612.0 - 72.0 + 0.5, "{source:.20}: right edge {right}");
+            let baselines = {
+                let mut ys: Vec<i32> = chars.iter().map(|c| c.origin_y.round() as i32).collect();
+                ys.sort_unstable();
+                ys.dedup();
+                ys.len()
+            };
+            assert!(baselines >= 3, "{source:.20}: {baselines} lines");
+            let drawn: String = chars
+                .iter()
+                .map(|c| c.char)
+                .filter(|c| c.is_alphabetic())
+                .collect();
+            let want: String = text.chars().filter(|c| c.is_alphabetic()).collect();
+            assert_eq!(drawn, want, "{source:.20}");
+        }
     }
 }

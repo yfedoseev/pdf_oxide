@@ -12,6 +12,8 @@
 
 import { EventEmitter } from 'events';
 import { mapFfiErrorCode, OptimizationException } from '../errors';
+import { getNative } from '../native-loader.js';
+import { unavailable } from './unavailable.js';
 
 // =============================================================================
 // Type Definitions
@@ -69,11 +71,7 @@ export class OptimizationManager extends EventEmitter {
       throw new Error('Document cannot be null or undefined');
     }
     this.document = document;
-    try {
-      this.native = require('../../index.node');
-    } catch {
-      this.native = null;
-    }
+    this.native = getNative();
   }
 
   // ===========================================================================
@@ -234,39 +232,18 @@ export class OptimizationManager extends EventEmitter {
   // ===========================================================================
 
   private parseOptimizationResult(resultPtr: any): OptimizationResult {
+    // A missing or unreadable result is an error: a zero-byte saving reported
+    // as success cannot be told apart from a real one.
     if (!resultPtr) {
-      return {
-        success: true,
-        bytesSaved: 0,
-        originalSize: 0,
-        optimizedSize: 0,
-        compressionRatio: 0,
-      };
+      throw new OptimizationException('The optimizer returned no result');
     }
-
     if (typeof resultPtr === 'string') {
-      try {
-        return JSON.parse(resultPtr);
-      } catch {
-        return {
-          success: true,
-          bytesSaved: 0,
-          originalSize: 0,
-          optimizedSize: 0,
-          compressionRatio: 0,
-        };
-      }
+      return JSON.parse(resultPtr);
     }
-
-    // Handle native result handle
-    const bytesSaved = this.native?.pdf_optimization_result_bytes_saved?.(resultPtr) ?? 0;
-    return {
-      success: true,
-      bytesSaved,
-      originalSize: 0,
-      optimizedSize: 0,
-      compressionRatio: 0,
-    };
+    return unavailable(
+      'OptimizationManager.parseOptimizationResult',
+      'the native module returned a result handle this binding cannot read'
+    );
   }
 
   private freeOptimizationResult(resultPtr: any): void {

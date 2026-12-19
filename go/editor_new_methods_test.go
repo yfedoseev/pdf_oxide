@@ -187,7 +187,7 @@ func TestDocumentEditor_ApplyAllRedactions_DoesNotError(t *testing.T) {
 	}
 }
 
-// ── Destructive redaction (#231): AddRedaction / RedactionCount / ApplyRedactions
+// ── Destructive redaction: AddRedaction / RedactionCount / ApplyRedactions
 
 func TestDocumentEditor_DestructiveRedaction_Parity(t *testing.T) {
 	editor, cleanup := openEditorForTest(t, "# Destructive redact parity")

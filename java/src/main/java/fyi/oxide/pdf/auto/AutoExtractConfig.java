@@ -13,8 +13,8 @@ import org.jspecify.annotations.Nullable;
 /**
  * Configuration for {@link fyi.oxide.pdf.AutoExtractor}. Built via
  * {@link #builder()}; all fields are nullable so the underlying Rust
- * core can pick a sensible per-field default. The kreuzberg-style
- * one-mega-config-with-nullable-nested-records pattern (see
+ * core can pick a sensible per-field default: one configuration with
+ * nullable nested records (see
  * {@code docs/releases/plans/v0.3.53/competitive-analysis.md} §1.2).
  *
  * <p>Presets ({@code fast()} / {@code balanced()} / {@code highFidelity()})
@@ -115,7 +115,7 @@ public final class AutoExtractConfig {
 
     /**
      * Builder with {@code with}-prefixed setters per the
-     * kreuzberg / Jackson POJO-builder convention
+     * Jackson POJO-builder convention
      * ({@code @JsonPOJOBuilder(withPrefix = "with")}).
      */
     public static final class Builder {

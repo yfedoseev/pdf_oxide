@@ -33,8 +33,12 @@ mkdir -p "$OUTPUT_PIPELINE"
 echo "Comparison timestamp: $TIMESTAMP"
 echo ""
 
-# Change to project directory
-cd /home/yfedoseev/projects/pdf_oxide
+# The corpus is private and not distributed: PDF_OXIDE_CORPUS names its root.
+. "$(dirname "$0")/corpus_env.sh"
+PDFS="$CORPUS_ROOT/pdfs"
+
+# Change to the repository root
+cd "$(dirname "$0")/.."
 
 # ============================================================================
 # STEP 1: Extract using export_to_markdown binary
@@ -43,8 +47,8 @@ echo "STEP 1: Extracting with export_to_markdown binary..."
 echo "Output directory: $OUTPUT_BINARY"
 echo ""
 
-cargo run --release --bin export_to_markdown -- \
-    --input-dir /home/yfedoseev/projects/pdf_oxide_tests/pdfs \
+cargo run --release --features dev-tools --bin export_to_markdown -- \
+    --input-dir "$PDFS" \
     --output-dir "$OUTPUT_BINARY" \
     --verbose 2>&1 | tee /tmp/extraction_binary_${TIMESTAMP}.log
 
@@ -60,7 +64,7 @@ echo "Output directory: $OUTPUT_PIPELINE"
 echo ""
 
 cargo run --release --bin extract_with_pipeline -- \
-    --input-dir /home/yfedoseev/projects/pdf_oxide_tests/pdfs \
+    --input-dir "$PDFS" \
     --output-dir "$OUTPUT_PIPELINE" \
     --verbose 2>&1 | tee /tmp/extraction_pipeline_${TIMESTAMP}.log
 
@@ -196,8 +200,8 @@ echo ""
     echo "  head -50 $OUTPUT_PIPELINE/*.md"
     echo ""
     echo "Find differences in a specific file:"
-    echo "  diff <(head -100 $OUTPUT_BINARY/academic/arxiv_2510.21165v1.md) \\"
-    echo "       <(head -100 $OUTPUT_PIPELINE/academic/arxiv_2510.21165v1.md)"
+    echo "  diff <(head -100 $OUTPUT_BINARY/academic/paper_1.md) \\"
+    echo "       <(head -100 $OUTPUT_PIPELINE/academic/paper_1.md)"
     echo ""
     echo "Count unique lines (shows content differences):"
     echo "  comm -3 <(sort $OUTPUT_BINARY/file.md | uniq) \\"

@@ -21,6 +21,8 @@
 //! The synthetic PDFs are built byte-by-byte so no third-party CJK fonts
 //! are required.
 
+mod common;
+
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::geometry::Rect;
 use pdf_oxide::layout::TextSpan;
@@ -455,7 +457,13 @@ fn probe10_per_span_wmode_visible_via_extract_spans_but_not_in_html_output() {
 /// this convention, update this test.
 #[test]
 fn probe11_large_negative_tj_offset_in_vertical_mode_no_overflow_or_nan() {
-    let content = b"BT /F1 12 Tf 100 700 Td [<0001> -32767 <0002>] TJ ET";
+    // Td 100 200, not 100 700. The offset shifts B upward by ~381 (see below),
+    // and from y=700 that puts it at ~1081 — off the top of a 792 pt page,
+    // where an earlier report/an earlier report's off-page filter now drops it and `.expect("B")`
+    // panics. The probe is about the arithmetic at large magnitudes, not about
+    // where the run starts, so it starts low enough for both glyphs to land on
+    // the page.
+    let content = b"BT /F1 12 Tf 100 200 Td [<0001> -32767 <0002>] TJ ET";
     let pdf = build_pdf("Identity-V", content, 1000, (880, -1000), None, None);
     let doc = PdfDocument::from_bytes(pdf).expect("parse");
     let chars = doc.extract_chars(0).expect("extract_chars");
@@ -466,7 +474,7 @@ fn probe11_large_negative_tj_offset_in_vertical_mode_no_overflow_or_nan() {
     assert!(b.bbox.x.is_finite() && b.bbox.y.is_finite(), "B position must be finite");
     // Pin: current sign convention puts B ABOVE A. The magnitude of the
     // y-jump (ignoring the v_y origin offset) is ~|32767/1000 * 12| - 12 = 381.
-    let dy = b.bbox.y - a.bbox.y;
+    let dy = b.origin_y - a.origin_y;
     assert!(
         dy > 300.0,
         "large negative TJ offset must shift B upward by ~381 in current convention; dy={}",
@@ -491,7 +499,7 @@ fn probe12_empty_tj_in_vertical_mode_no_nan_no_panic() {
     let a = chars.iter().find(|c| c.char == 'A').expect("A");
     let b = chars.iter().find(|c| c.char == 'B').expect("B");
     // Expected dy = 12 (one glyph's advance — the empty Tj contributes 0).
-    let dy = a.bbox.y - b.bbox.y;
+    let dy = a.origin_y - b.origin_y;
     assert!(
         (dy - 12.0).abs() < 0.05,
         "empty Tj in vertical mode must not displace cursor; dy={} (expected 12.0)",
@@ -535,7 +543,7 @@ fn probe14_multi_cid_tj_vertical_per_glyph_advance() {
     let chars = doc.extract_chars(0).expect("extract_chars");
     let a = chars.iter().find(|c| c.char == 'A').expect("A");
     let b = chars.iter().find(|c| c.char == 'B').expect("B");
-    let dy = a.bbox.y - b.bbox.y;
+    let dy = a.origin_y - b.origin_y;
     assert!((dy - 12.0).abs() < 0.05, "intra-Tj vertical dy = {}", dy);
 }
 
@@ -576,10 +584,10 @@ fn probe15_w2_interleaved_form_a_and_form_b() {
     let c = chars.iter().find(|c| c.char == 'C').unwrap();
     let d = chars.iter().find(|c| c.char == 'D').unwrap();
     let e = chars.iter().find(|c| c.char == 'E').unwrap();
-    let dy_ab = a.bbox.y - b.bbox.y;
-    let dy_bc = b.bbox.y - c.bbox.y;
-    let dy_cd = c.bbox.y - d.bbox.y;
-    let dy_de = d.bbox.y - e.bbox.y;
+    let dy_ab = a.origin_y - b.origin_y;
+    let dy_bc = b.origin_y - c.origin_y;
+    let dy_cd = c.origin_y - d.origin_y;
+    let dy_de = d.origin_y - e.origin_y;
     // A→B uses CID 1's w1y=-500 → 6.0
     assert!((dy_ab - 6.0).abs() < 0.1, "CID1 dy = {}, expected 6.0", dy_ab);
     // B→C uses CID 2's w1y=-700 → 8.4
@@ -683,7 +691,7 @@ fn probe19_w2_with_real_numbers() {
     let chars = doc.extract_chars(0).expect("extract_chars");
     let a = chars.iter().find(|c| c.char == 'A').unwrap();
     let b = chars.iter().find(|c| c.char == 'B').unwrap();
-    let dy = a.bbox.y - b.bbox.y;
+    let dy = a.origin_y - b.origin_y;
     // CID 1: w1y=-456.5 → dy = 5.478
     assert!(
         (dy - 5.478).abs() < 0.05,
@@ -722,7 +730,7 @@ fn probe20_w2_indirect_reference_resolves() {
     let chars = doc.extract_chars(0).expect("extract_chars");
     let a = chars.iter().find(|c| c.char == 'A').unwrap();
     let b = chars.iter().find(|c| c.char == 'B').unwrap();
-    let dy = a.bbox.y - b.bbox.y;
+    let dy = a.origin_y - b.origin_y;
     // CID 1: w1y=-500 (via indirect-ref'd /W2) → dy = 6.0
     // If the parser failed to resolve the indirect ref, dy would be 12.0 (DW2 default).
     assert!(
@@ -853,7 +861,7 @@ fn probe25_identity_v_with_absent_w2_uses_dw2_default() {
     let chars = doc.extract_chars(0).expect("extract_chars");
     let a = chars.iter().find(|c| c.char == 'A').unwrap();
     let b = chars.iter().find(|c| c.char == 'B').unwrap();
-    let dy = a.bbox.y - b.bbox.y;
+    let dy = a.origin_y - b.origin_y;
     // w1y = -800 → dy = |-800 * 12 / 1000| = 9.6
     assert!(
         (dy - 9.6).abs() < 0.1,
@@ -1032,7 +1040,7 @@ fn probe32_horizontal_text_with_90deg_rotated_ctm_advances_perpendicularly() {
         // Under a 90° CCW CTM, the horizontal Tj advance becomes a +Y user
         // space advance. So B.y > A.y, and A.x ≈ B.x.
         let dx = (a.bbox.x - b.bbox.x).abs();
-        let dy = b.bbox.y - a.bbox.y;
+        let dy = b.origin_y - a.origin_y;
         // Document the observed behavior. A 90° rotation means horizontal
         // mode under a rotated CTM produces ~12-unit Y advances per glyph.
         assert!(
@@ -1161,7 +1169,7 @@ fn probe04_mongolian_vertical_y_advance_works_synthetic() {
     let mut sorted = chars.clone();
     sorted.sort_by(|a, b| b.bbox.y.partial_cmp(&a.bbox.y).unwrap());
     for w in sorted.windows(2) {
-        let dy = w[0].bbox.y - w[1].bbox.y;
+        let dy = w[0].origin_y - w[1].origin_y;
         assert!((dy - 12.0).abs() < 0.05, "Mongolian/CJK vertical dy = {}", dy);
     }
 }
@@ -1301,14 +1309,14 @@ fn probe_cache_poison_dw2_collision_across_documents() {
     let chars1 = doc1.extract_chars(0).expect("chars1");
     let a1 = chars1.iter().find(|c| c.char == 'A').unwrap();
     let b1 = chars1.iter().find(|c| c.char == 'B').unwrap();
-    let dy1 = a1.bbox.y - b1.bbox.y;
+    let dy1 = a1.origin_y - b1.origin_y;
     assert!((dy1 - 12.0).abs() < 0.1, "doc1 dy = {}", dy1);
 
     let doc2 = PdfDocument::from_bytes(pdf2).expect("parse 2");
     let chars2 = doc2.extract_chars(0).expect("chars2");
     let a2 = chars2.iter().find(|c| c.char == 'A').unwrap();
     let b2 = chars2.iter().find(|c| c.char == 'B').unwrap();
-    let dy2 = a2.bbox.y - b2.bbox.y;
+    let dy2 = a2.origin_y - b2.origin_y;
     // FAILING ASSERTION: dy2 should be 9.6 per its own /DW2, but it will be
     // 12.0 (doc1's cached w1y) because the cache key did not include /DW2.
     assert!(
@@ -1341,7 +1349,7 @@ fn probe_cache_poison_w2_collision_across_documents() {
     let chars_b = doc_b.extract_chars(0).expect("chars_b");
     let a_b = chars_b.iter().find(|c| c.char == 'A').unwrap();
     let b_b = chars_b.iter().find(|c| c.char == 'B').unwrap();
-    let dy_b = a_b.bbox.y - b_b.bbox.y;
+    let dy_b = a_b.origin_y - b_b.origin_y;
     assert!(
         (dy_b - 6.0).abs() < 0.1,
         "BUG: doc B's /W2 override ignored due to cache poisoning. dy_b={} (expected 6.0; got 12.0 means cache served doc A's FontInfo)",
@@ -1489,9 +1497,9 @@ fn probe37_horizontal_extraction_bulk_within_bound() {
     content.extend_from_slice(b"> Tj ET");
     let pdf = build_pdf("Identity-H", &content, 1000, (880, -1000), None, None);
     let doc = PdfDocument::from_bytes(pdf).expect("parse");
-    let start = std::time::Instant::now();
+    let start = common::cost::thread_cpu();
     let _spans = doc.extract_spans(0).expect("extract_spans");
-    let elapsed = start.elapsed();
+    let elapsed = common::cost::thread_cpu().saturating_sub(start);
     // A 200-glyph horizontal page should extract well under 200ms on any
     // reasonable machine. This is generous; the goal is to catch ~100x
     // regressions, not micro-regressions.

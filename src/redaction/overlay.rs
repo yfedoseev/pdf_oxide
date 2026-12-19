@@ -1,4 +1,4 @@
-//! Redaction overlay content-stream generation (#231, T13 — guarantee
+//! Redaction overlay content-stream generation (T13 — guarantee
 //! G7: an opaque mark is the *only* thing drawn where content was
 //! removed).
 //!

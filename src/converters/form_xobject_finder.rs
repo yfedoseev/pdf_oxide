@@ -49,7 +49,7 @@ pub fn find_inline_image_invocations(
     doc: &crate::document::PdfDocument,
     page_idx: usize,
 ) -> Vec<FormInvocation> {
-    let content_bytes = match doc.get_page_content_data(page_idx) {
+    let content_bytes = match doc.cached_page_content(page_idx) {
         Ok(b) => b,
         Err(_) => return Vec::new(),
     };
@@ -109,6 +109,10 @@ pub fn find_form_xobject_invocations(
     // not present here are either raster Images (skipped here) or
     // unresolvable refs.
     let mut form_info: HashMap<String, FormGeometry> = HashMap::new();
+    #[expect(
+        clippy::iter_over_hash_type,
+        reason = "each entry is inserted into a map under its own name"
+    )]
     for (name, value) in &xobject_dict {
         let obj_ref = match value.as_reference() {
             Some(r) => r,
@@ -124,7 +128,7 @@ pub fn find_form_xobject_invocations(
 
     // Pull the page's content stream bytes. `get_page_content_data`
     // joins all stream parts in order and decompresses them.
-    let content_bytes = match doc.get_page_content_data(page_idx) {
+    let content_bytes = match doc.cached_page_content(page_idx) {
         Ok(b) => b,
         Err(_) => return Vec::new(),
     };
@@ -220,7 +224,7 @@ fn get_page_xobjects(
     doc: &crate::document::PdfDocument,
     page_idx: usize,
 ) -> Option<HashMap<String, Object>> {
-    let page = doc.get_page(page_idx).ok()?;
+    let page = doc.page_object(page_idx).ok()?;
     let page_dict = page.as_dict()?;
     let resources = {
         let r = page_dict.get("Resources")?;
@@ -326,11 +330,11 @@ pub fn rasterize_form_and_inline_regions(
     // page with N Form-XObjects re-rendered the page N times. On a
     // 10-page LaTeX paper with 12 Form-XObjects we saw 263 seconds
     // for PDF→DOCX; with this caching it should drop by ~Nx.
-    let bytes = doc.source_bytes.clone();
-    if bytes.is_empty() {
+    // A second document over the same bytes or file, shared, not copied.
+    if doc.source_len() == 0 {
         return Vec::new();
     }
-    let doc_mut = match crate::document::PdfDocument::from_bytes(bytes) {
+    let doc_mut = match doc.reopen() {
         Ok(d) => d,
         Err(_) => return Vec::new(),
     };
@@ -369,21 +373,32 @@ pub fn rasterize_form_and_inline_regions(
             continue;
         }
         let cropped = full_img.crop_imm(x, y, cw, ch);
-        let mut buf = Vec::new();
-        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-        use image::ImageEncoder;
-        if PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::Sub)
-            .write_image(cropped.as_bytes(), cw, ch, cropped.color().into())
-            .is_err()
-        {
+        let Some(buf) = office_picture_png(&cropped) else {
             continue;
-        }
-        if buf.is_empty() {
-            continue;
-        }
+        };
         out.push(((x_pdf, y_pdf, w, h), buf));
     }
     out
+}
+
+/// A picture packed into an Office document, as PNG. `None` when the
+/// encoder fails or writes nothing.
+///
+/// Compressed at the default level with adaptive per-row filtering, as
+/// [`crate::extractors::images::PdfImage::to_png_bytes`] encodes an image
+/// extracted from the PDF. A page rendered to the screen is encoded once
+/// and read once, so it takes the fastest level; a picture in a DOCX, PPTX
+/// or XLSX is inflated by every reader of the file, and at the fastest
+/// level it stays near its raw size.
+#[cfg(feature = "rendering")]
+pub(crate) fn office_picture_png(img: &image::DynamicImage) -> Option<Vec<u8>> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+    let mut buf = Vec::new();
+    PngEncoder::new_with_quality(&mut buf, CompressionType::Default, FilterType::Adaptive)
+        .write_image(img.as_bytes(), img.width(), img.height(), img.color().into())
+        .ok()?;
+    (!buf.is_empty()).then_some(buf)
 }
 
 /// Transform a form-space BBox (llx, lly, urx, ury) through the
@@ -417,4 +432,45 @@ fn transform_bbox(bbox: &(f32, f32, f32, f32), m: &[f32; 6]) -> (f32, f32, f32, 
         }
     }
     (min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0))
+}
+
+#[cfg(all(test, feature = "rendering"))]
+mod office_picture_tests {
+    use super::office_picture_png;
+
+    /// A figure-like picture: a white page with a grey gradient band and
+    /// thin dark rules, the shape a rasterized chart has.
+    fn figure(w: u32, h: u32) -> image::DynamicImage {
+        let mut img = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]));
+        for y in 0..h {
+            for x in 0..w {
+                if y % 40 == 0 || x % 60 == 0 {
+                    img.put_pixel(x, y, image::Rgba([20, 20, 20, 255]));
+                } else if (h / 3..2 * h / 3).contains(&y) {
+                    let g = (x * 255 / w) as u8;
+                    img.put_pixel(x, y, image::Rgba([g, g, 255 - g, 255]));
+                }
+            }
+        }
+        image::DynamicImage::ImageRgba8(img)
+    }
+
+    /// The compression level a zlib stream declares (RFC 1950 FLEVEL):
+    /// 0 is the fastest, 2 the default.
+    fn idat_level(png: &[u8]) -> u8 {
+        let at = png
+            .windows(4)
+            .position(|w| w == b"IDAT")
+            .expect("an IDAT chunk");
+        png[at + 5] >> 6
+    }
+
+    #[test]
+    fn test_an_office_picture_is_compressed_at_the_default_level() {
+        let png = office_picture_png(&figure(600, 400)).expect("encoded");
+        assert!(idat_level(&png) >= 2, "zlib level {}", idat_level(&png));
+        // And it decodes to the same pixels.
+        let back = image::load_from_memory(&png).expect("decodes").to_rgba8();
+        assert_eq!(back.as_raw(), figure(600, 400).to_rgba8().as_raw());
+    }
 }

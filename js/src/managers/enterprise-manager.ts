@@ -11,6 +11,8 @@
 
 import { EventEmitter } from 'events';
 import { mapFfiErrorCode, PdfException } from '../errors';
+import { getNative } from '../native-loader.js';
+import { nativeFunction } from './unavailable.js';
 
 // =============================================================================
 // Enums
@@ -130,11 +132,7 @@ export class EnterpriseManager extends EventEmitter {
       throw new Error('Document cannot be null or undefined');
     }
     this.document = document;
-    try {
-      this.native = require('../../index.node');
-    } catch {
-      this.native = null;
-    }
+    this.native = getNative();
   }
 
   // ===========================================================================
@@ -275,14 +273,26 @@ export class EnterpriseManager extends EventEmitter {
     }
 
     try {
-      const similarity = this.native.pdf_comparison_get_similarity?.(comparisonPtr) ?? 0;
-      const diffCount = this.native.pdf_comparison_get_diff_count?.(comparisonPtr) ?? 0;
+      const similarity = nativeFunction(
+        this.native,
+        'pdf_comparison_get_similarity',
+        'EnterpriseManager.comparePages'
+      )(comparisonPtr);
+      const diffCount = nativeFunction(
+        this.native,
+        'pdf_comparison_get_diff_count',
+        'EnterpriseManager.comparePages'
+      )(comparisonPtr);
 
       const differences: Difference[] = [];
       for (let i = 0; i < diffCount; i++) {
         const diffPtr = this.native.pdf_comparison_get_diff?.(comparisonPtr, i);
         if (diffPtr) {
-          const diffType = this.native.pdf_comparison_get_diff_type?.(diffPtr) ?? 0;
+          const diffType = nativeFunction(
+            this.native,
+            'pdf_comparison_get_diff_type',
+            'EnterpriseManager.comparePages'
+          )(diffPtr);
           differences.push({
             type: diffType as DifferenceType,
             description: `Difference ${i + 1}`,
@@ -333,13 +343,10 @@ export class EnterpriseManager extends EventEmitter {
       if (typeof resultPtr === 'string') {
         result = JSON.parse(resultPtr);
       } else {
-        result = resultPtr ?? {
-          similarity: 0,
-          pageResults: [],
-          pagesA: 0,
-          pagesB: 0,
-          totalDifferences: 0,
-        };
+        if (!resultPtr) {
+          throw new PdfException('9900', 'The document comparison returned no result');
+        }
+        result = resultPtr;
       }
 
       this.emit('documents-compared', {

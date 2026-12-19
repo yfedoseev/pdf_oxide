@@ -15,7 +15,7 @@
 #   ### Fixed
 #   - ...
 #
-# The script is STRICT (issue #506): it fails loudly — instead of silently
+# The script is STRICT: it fails loudly — instead of silently
 # producing a stale or bare title — when, for the requested version:
 #   * the `## [VERSION]` section is missing entirely, or
 #   * no `> ...` subtitle blockquote appears in that section, or

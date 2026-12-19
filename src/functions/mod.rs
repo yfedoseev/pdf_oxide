@@ -29,13 +29,14 @@
 //!
 //! # Integration
 //!
-//! The renderer at `src/rendering/page_renderer.rs` (lines 566-642) currently
-//! handles Type 2 (exponential interpolation) tint transforms and falls back
-//! to grayscale for everything else. To support Type 4, add a branch for
-//! `FunctionType == 4`: decode the function stream, then call
-//! `evaluate_type4(stream_bytes, &[tint])` to get CMYK components.
+//! `pdf_function` evaluates a PDF function of any type (0, 2, 3 and 4, and
+//! arrays of functions) and compiles a Type 4 program through [`Program`].
+//! Shadings, soft-mask transfer functions and backdrops, image tint
+//! transforms and the overprint alternate-colour path all use it.
 
 #![forbid(unsafe_code)]
+
+pub(crate) mod pdf_function;
 
 use crate::error::{Error, Result};
 
@@ -325,22 +326,23 @@ fn parse_numeric_literal(token: &str) -> Result<Instruction> {
 /// Post-process: attach preceding procedure bodies to `if`/`ifelse` and reject
 /// orphan procedure bodies that aren't consumed by a conditional.
 fn resolve_conditionals(instructions: &mut Vec<Instruction>) -> Result<()> {
-    let mut i = 0;
-    while i < instructions.len() {
-        match &instructions[i] {
+    // One pass into a new list: each conditional takes its bodies off the end
+    // of what has been built so far. Removing them from the middle of the
+    // list in place shifted everything after them, which made a program of n
+    // conditionals cost O(n²) to compile.
+    let mut resolved: Vec<Instruction> = Vec::with_capacity(instructions.len());
+    for instruction in std::mem::take(instructions) {
+        match instruction {
             Instruction::If(body) if body.is_empty() => {
                 // `if`: one preceding procedure body
-                if i == 0 {
-                    return Err(Error::InvalidPdf(
-                        "Type 4 `if` without preceding procedure body".into(),
-                    ));
-                }
-                match instructions.remove(i - 1) {
-                    Instruction::ProcedureBody(body) => {
-                        instructions[i - 1] = Instruction::If(body);
-                        // Don't increment i; we removed an element before
+                match resolved.pop() {
+                    Some(Instruction::ProcedureBody(body)) => resolved.push(Instruction::If(body)),
+                    None => {
+                        return Err(Error::InvalidPdf(
+                            "Type 4 `if` without preceding procedure body".into(),
+                        ));
                     },
-                    _ => {
+                    Some(_) => {
                         return Err(Error::InvalidPdf(
                             "Type 4 `if` requires a procedure body".into(),
                         ));
@@ -349,35 +351,26 @@ fn resolve_conditionals(instructions: &mut Vec<Instruction>) -> Result<()> {
             },
             Instruction::IfElse(true_b, false_b) if true_b.is_empty() && false_b.is_empty() => {
                 // `ifelse`: two preceding procedure bodies
-                if i < 2 {
+                if resolved.len() < 2 {
                     return Err(Error::InvalidPdf(
                         "Type 4 `ifelse` without two preceding procedure bodies".into(),
                     ));
                 }
-                let false_branch = match instructions.remove(i - 1) {
-                    Instruction::ProcedureBody(body) => body,
-                    _ => {
-                        return Err(Error::InvalidPdf(
-                            "Type 4 `ifelse` requires two procedure bodies".into(),
-                        ))
-                    },
+                let (
+                    Some(Instruction::ProcedureBody(false_branch)),
+                    Some(Instruction::ProcedureBody(true_branch)),
+                ) = (resolved.pop(), resolved.pop())
+                else {
+                    return Err(Error::InvalidPdf(
+                        "Type 4 `ifelse` requires two procedure bodies".into(),
+                    ));
                 };
-                let true_branch = match instructions.remove(i - 2) {
-                    Instruction::ProcedureBody(body) => body,
-                    _ => {
-                        return Err(Error::InvalidPdf(
-                            "Type 4 `ifelse` requires two procedure bodies".into(),
-                        ))
-                    },
-                };
-                instructions[i - 2] = Instruction::IfElse(true_branch, false_branch);
-                i = i.saturating_sub(1);
+                resolved.push(Instruction::IfElse(true_branch, false_branch));
             },
-            _ => {
-                i += 1;
-            },
+            other => resolved.push(other),
         }
     }
+    *instructions = resolved;
     // Any procedure body that survives the resolve pass is an orphan — a
     // `{ ... }` block not followed by `if`/`ifelse`. PLRM has no concept of
     // executing a procedure object directly from this subset; reject it.
@@ -424,6 +417,7 @@ impl Program {
     /// never by `compile`. The resulting `Program` is reusable across many
     /// `evaluate` calls.
     pub fn compile(bytes: &[u8]) -> Result<Self> {
+        note_compile();
         Ok(Self {
             instructions: parse(bytes)?,
         })
@@ -497,6 +491,41 @@ impl Program {
             })
             .collect();
         let mut result = self.evaluate(&clamped_inputs)?;
+
+        // §7.10.5.1 (`docs/spec/pdf.md:7264`): "the items remaining on the
+        // operand stack after execution of the function shall be the output
+        // variables. It shall be an error for the number of remaining operands
+        // to differ from the number of output variables specified by Range".
+        //
+        // `range` is that count, so this is the one place that can enforce it —
+        // [`Self::evaluate`] has no /Range to consult and keeps returning the
+        // whole stack. Without the check a calculator that left scratch below
+        // its result had that scratch read as the first colour components: a
+        // silent wrong colour on every type-4 path, with no diagnostic.
+        //
+        // The two mismatches are not symmetric. Too *few* operands cannot be
+        // repaired — there is no value to report for the missing component — so
+        // that is the error the clause names. Too *many* is equally malformed,
+        // but rejecting the page shows nothing where every other reader shows a
+        // colour; poppler takes the top `n`, which is the sound recovery,
+        // because a program computes its result last and anything below it is
+        // scratch. An empty `range` means the caller does not know the arity,
+        // so there is nothing to check against.
+        if !range.is_empty() {
+            if result.len() < range.len() {
+                return Err(Error::Type4Runtime(format!(
+                    "Type 4 function left {} operand(s) on the stack but /Range \
+                     specifies {} output(s); ISO 32000-1:2008 §7.10.5.1 requires \
+                     them to match",
+                    result.len(),
+                    range.len()
+                )));
+            }
+            if result.len() > range.len() {
+                result.drain(..result.len() - range.len());
+            }
+        }
+
         for (i, val) in result.iter_mut().enumerate() {
             if let Some(&[lo, hi]) = range.get(i) {
                 *val = safe_clamp(*val, lo, hi);
@@ -505,6 +534,40 @@ impl Program {
         Ok(result)
     }
 }
+
+/// How many times [`Program::compile`] has parsed a program on this thread.
+///
+/// A compiled `Program` is meant to be reused: the doc on [`Program`] says to
+/// compile once and evaluate many times, because a shading evaluates its
+/// function once per grid point and an image tint transform once per pixel.
+/// That intent is invisible to a test unless the count is observable, so this
+/// counter exists to let one assert compile-once directly rather than by
+/// timing, which would be flaky and would not say *why* it got slower.
+///
+/// The count is **per thread**. A process-wide counter would be read by
+/// concurrent tests as each other's compiles, which makes an exact
+/// compile-once assertion impossible to write; per-thread, each caller sees
+/// only the work it caused.
+///
+/// Test-only, so a release build carries neither the cell nor the increment.
+#[cfg(test)]
+pub(crate) fn compile_count() -> usize {
+    COMPILE_COUNT.with(|c| c.get())
+}
+
+#[cfg(test)]
+thread_local! {
+    static COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Record one compile against the calling thread. See [`compile_count`].
+#[cfg(test)]
+fn note_compile() {
+    COMPILE_COUNT.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_compile() {}
 
 /// Evaluate a Type 4 PostScript calculator program.
 ///
@@ -517,6 +580,31 @@ impl Program {
 /// use [`Program::compile`] once and call [`Program::evaluate`] many times.
 pub fn evaluate_type4(program: &[u8], inputs: &[f64]) -> Result<Vec<f64>> {
     Program::compile(program)?.evaluate(inputs)
+}
+
+/// Clip `values` to the `[min max]` pairs of `bounds` — a function's
+/// `/Domain` for its inputs or `/Range` for its outputs (§7.10.1: they "shall
+/// be clipped"). A value without a pair of its own is left as it is.
+#[cfg_attr(not(feature = "rendering"), allow(dead_code))]
+/// Cubic interpolation within a cell of a sampled function (§7.10.2,
+/// Table 39 /Order 3): the cubic between samples `f1` and `f2` at fraction
+/// `t`, its slopes there the central differences `(f2 - f0) / 2` and
+/// `(f3 - f1) / 2` (Catmull-Rom). It passes through every sample, and on
+/// linear samples it is the line.
+pub(crate) fn cubic_between(f0: f64, f1: f64, f2: f64, f3: f64, t: f64) -> f64 {
+    let (t2, t3) = (t * t, t * t * t);
+    0.5 * (2.0 * f1
+        + (f2 - f0) * t
+        + (2.0 * f0 - 5.0 * f1 + 4.0 * f2 - f3) * t2
+        + (3.0 * f1 - f0 - 3.0 * f2 + f3) * t3)
+}
+
+pub(crate) fn clip_to_bounds(values: &mut [f32], bounds: &[f32]) {
+    for (i, v) in values.iter_mut().enumerate() {
+        if let (Some(&lo), Some(&hi)) = (bounds.get(2 * i), bounds.get(2 * i + 1)) {
+            *v = v.clamp(lo.min(hi), lo.max(hi));
+        }
+    }
 }
 
 /// Evaluate with Domain/Range clamping per the PDF function dictionary.
@@ -976,6 +1064,18 @@ mod tests {
 
     fn approx_eq(a: &[f64], b: &[f64], eps: f64) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < eps)
+    }
+
+    /// Table 39 /Order 3: the cubic passes through its samples, is the line
+    /// on linear samples, and between non-linear ones follows the slopes.
+    #[test]
+    fn test_cubic_between_samples() {
+        assert_eq!(cubic_between(0.0, 64.0, 128.0, 255.0, 0.0), 64.0);
+        assert_eq!(cubic_between(0.0, 64.0, 128.0, 255.0, 1.0), 128.0);
+        assert!((cubic_between(0.0, 1.0, 2.0, 3.0, 0.25) - 1.25).abs() < 1e-12);
+        // Midway: (-f0 + 9 f1 + 9 f2 - f3) / 16.
+        let mid = cubic_between(0.0, 64.0, 128.0, 255.0, 0.5);
+        assert!((mid - (9.0 * 64.0 + 9.0 * 128.0 - 255.0) / 16.0).abs() < 1e-9, "{mid}");
     }
 
     #[test]

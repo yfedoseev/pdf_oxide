@@ -1,6 +1,6 @@
 # pdf-oxide — The Fastest PDF CLI Toolkit
 
-A command-line tool for PDF text extraction, markdown conversion, search, merge, split, image extraction, and more. Built on [pdf_oxide](https://crates.io/crates/pdf_oxide), the fastest Rust PDF library (0.8ms mean, 100% pass rate on 3,830 PDFs). MIT licensed.
+A command-line tool for PDF text extraction, markdown conversion, search, merge, split, image extraction, and more. Built on [pdf_oxide](https://crates.io/crates/pdf_oxide), the fastest Rust PDF library (median 0.8 ms per document and a 100% pass rate on 3,830 conformance and regression PDFs). MIT licensed.
 
 [![Crates.io](https://img.shields.io/crates/v/pdf_oxide_cli.svg)](https://crates.io/crates/pdf_oxide_cli)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://opensource.org/licenses)
@@ -78,7 +78,7 @@ pdf-oxide text paper.pdf --pages 1,3,7-10
 
 ```bash
 pdf-oxide markdown paper.pdf -o paper.md
-pdf-oxide markdown paper.pdf --pages 1 --detect-headings
+pdf-oxide markdown paper.pdf --pages 1   # headings are detected by default
 ```
 
 ### Search across a PDF
@@ -110,7 +110,7 @@ pdf-oxide images paper.pdf -o ./figures/ --pages 1-10
 
 ## Performance
 
-pdf_oxide processes PDFs at 0.8ms mean per document — 5× faster than PyMuPDF, 15× faster than pypdf. Text extraction, markdown conversion, and all operations share the same high-performance Rust core.
+pdf_oxide processes PDFs at a median 0.8 ms per document on a conformance corpus — 5× faster than PyMuPDF, 15× faster than pypdf. Text extraction, markdown conversion, and all operations share the same high-performance Rust core.
 
 ## Documentation
 

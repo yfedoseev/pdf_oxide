@@ -414,6 +414,7 @@ impl LinearizationAnalyzer {
         let mut reference_counts: HashMap<u32, usize> = HashMap::new();
 
         for obj in &self.objects {
+            #[expect(clippy::iter_over_hash_type, reason = "counts and set inserts only")]
             for &page in &obj.referenced_by_pages {
                 *reference_counts.entry(obj.obj_ref.id).or_default() += 1;
 

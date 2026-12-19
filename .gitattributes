@@ -20,6 +20,11 @@
 *.yaml  text eol=lf
 *.md    text eol=lf
 *.sh    text eol=lf
+# Read by tests that match on line ends.
+Cargo.lock text eol=lf
+*.h     text eol=lf
+*.php   text eol=lf
+*.tsv   text eol=lf
 Makefile text eol=lf
 
 # Windows-specific files that expect CRLF
@@ -31,5 +36,5 @@ Makefile text eol=lf
 # GitHub source archive: the release "Source code" assets, "Download ZIP",
 # codeload tarballs, and tools that read the repository through them (OpenSSF
 # Scorecard saw a repository with no workflows, no SECURITY.md and no fuzz
-# target). Slimming a per-language package must be done on that package's
-# side (a subtree split for Packagist), never by hiding the source tree.
+# target). The Composer package is slimmed on its own side: it is published
+# from a split of php/ (scripts/split_php_package.sh).

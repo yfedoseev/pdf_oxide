@@ -38,19 +38,19 @@ export interface Color {
 // ===== Document Info Types =====
 
 /**
- * Document metadata and properties
+ * The document information dictionary (`/Info`). A field is `null` when the
+ * document does not carry that entry. Dates are raw PDF date strings
+ * (e.g. `D:20090401163925-07'00'`).
  */
 export interface DocumentInfo {
-  title?: string;
-  author?: string;
-  subject?: string;
-  keywords?: string[];
-  creator?: string;
-  producer?: string;
-  creationDate?: Date;
-  modificationDate?: Date;
-  encrypted?: boolean;
-  pages?: number;
+  title: string | null;
+  author: string | null;
+  subject: string | null;
+  keywords: string | null;
+  creator: string | null;
+  producer: string | null;
+  creationDate: string | null;
+  modificationDate: string | null;
 }
 
 /**

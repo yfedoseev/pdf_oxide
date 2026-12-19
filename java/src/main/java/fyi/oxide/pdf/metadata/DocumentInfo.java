@@ -10,7 +10,8 @@ import org.jspecify.annotations.Nullable;
 /**
  * The PDF Info dictionary: title, author, subject, keywords, creator,
  * producer, creation/modification dates. Encoded in PDFDocEncoding or
- * UTF-16; pdf_oxide normalizes both to Java {@code String}.
+ * UTF-16; pdf_oxide normalizes both to Java {@code String}. Returned by
+ * {@link fyi.oxide.pdf.PdfDocument#documentInfo()}.
  */
 public final class DocumentInfo {
 
@@ -65,11 +66,11 @@ public final class DocumentInfo {
     public Optional<String> producer() {
         return Optional.ofNullable(producer);
     }
-    /** @return ISO 8601-formatted creation date string, if present. */
+    /** @return the raw PDF creation date string ({@code D:YYYYMMDDHHmmSS...}), if present. */
     public Optional<String> creationDate() {
         return Optional.ofNullable(creationDate);
     }
-    /** @return ISO 8601-formatted modification date string, if present. */
+    /** @return the raw PDF modification date string ({@code D:YYYYMMDDHHmmSS...}), if present. */
     public Optional<String> modificationDate() {
         return Optional.ofNullable(modificationDate);
     }

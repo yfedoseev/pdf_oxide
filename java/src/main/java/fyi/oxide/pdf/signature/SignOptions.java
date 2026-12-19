@@ -10,7 +10,7 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * Configuration for a PAdES signing operation. Builder-driven per
- * the kreuzberg-style {@code with}-prefix convention.
+ * the {@code with}-prefix convention.
  */
 public final class SignOptions {
 

@@ -34,7 +34,7 @@ build:
 
 # Build wheel for all Python versions
 build-all:
-	maturin build --release --interpreter python3.8 python3.9 python3.10 python3.11 python3.12
+	maturin build --release --interpreter python3.11 python3.12 python3.13 python3.14 python3.15
 
 # Regenerate the C ABI header from src/ffi.rs (cbindgen).
 # The committed header had silently drifted to v0.3.24 (missing every
@@ -43,14 +43,23 @@ build-all:
 c-header:
 	cbindgen --config cbindgen.toml --crate pdf_oxide \
 		--output include/pdf_oxide_c/pdf_oxide.h
+	python3 scripts/sync_c_headers.py
 
 # CI drift guard: fail if the committed C header is out of sync with
-# src/ffi.rs. Keeps the C/C++ binding from going stale again.
+# src/ffi.rs, or if a binding's copy of it (Elixir's vendored header, PHP's
+# FFI::cdef declarations) differs from what scripts/sync_c_headers.py
+# derives from it, or if any binding declares or calls a C symbol that
+# src/ffi.rs does not export (scripts/check_binding_symbols.py). Keeps every
+# C-ABI binding from going stale again.
 c-header-check:
 	cbindgen --config cbindgen.toml --crate pdf_oxide \
 		--output /tmp/pdf_oxide.h.gen 2>/dev/null
 	diff -u include/pdf_oxide_c/pdf_oxide.h /tmp/pdf_oxide.h.gen \
 		|| (echo "C header out of sync with src/ffi.rs — run 'make c-header'"; exit 1)
+	python3 scripts/sync_c_headers.py --check
+	python3 scripts/check_binding_symbols.py
+	python3 scripts/check_read_parity.py
+	python3 scripts/check_binding_contract.py
 
 # Clean build artifacts
 # Removes all build artifacts and compiled extensions

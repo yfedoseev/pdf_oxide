@@ -1,8 +1,8 @@
-#!/usr/bin/env cargo
-
-//! Benchmark all PDFs in test_datasets/pdfs/
+//! Benchmark text extraction over a directory of PDFs.
 //!
-//! This binary tests text extraction on all 356 PDFs in the dataset
+//! Usage: `benchmark_all_pdfs [DIR]`. `DIR` (default `test_datasets/pdfs`,
+//! which is not part of the repository) holds one sub-directory per
+//! category, each holding PDFs. The binary extracts text from every PDF
 //! and reports:
 //! - Success/failure count
 //! - Average extraction time
@@ -40,12 +40,24 @@ struct BenchmarkSummary {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", "=".repeat(80));
-    println!("PDF Library - Rust Benchmark (All 356 PDFs)");
+    println!("PDF Library - Rust Benchmark");
     println!("{}", "=".repeat(80));
     println!();
 
-    // Find all PDFs in test_datasets/pdfs/
-    let base_dir = PathBuf::from("test_datasets/pdfs");
+    // The corpus is not distributed with the repository; take its directory
+    // from the first argument and name it when it is missing.
+    let base_dir = std::env::args_os()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("test_datasets/pdfs"));
+    if !base_dir.is_dir() {
+        eprintln!(
+            "error: PDF directory {} does not exist; usage: benchmark_all_pdfs [DIR] \
+             (DIR holds one sub-directory of PDFs per category)",
+            base_dir.display()
+        );
+        std::process::exit(2);
+    }
     let mut pdf_paths: Vec<(String, PathBuf)> = Vec::new();
 
     for entry in fs::read_dir(&base_dir)? {
@@ -180,7 +192,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output_dir = PathBuf::from("benchmark_results");
     fs::create_dir_all(&output_dir)?;
 
-    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    // Natively the local time, or UTC where the system's zone cannot be read;
+    // a wasm build has no file stamp to give.
+    #[cfg(target_arch = "wasm32")]
+    let timestamp = "wasm";
+    #[cfg(not(target_arch = "wasm32"))]
+    let now = jiff::ZonedDateTime::now();
+    #[cfg(not(target_arch = "wasm32"))]
+    let timestamp = format!(
+        "{:04}{:02}{:02}_{:02}{:02}{:02}",
+        now.year(),
+        now.month(),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
     let json_path = output_dir.join(format!("rust_benchmark_{}.json", timestamp));
 
     let json = serde_json::to_string_pretty(&summary)?;

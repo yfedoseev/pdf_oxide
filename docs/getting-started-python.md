@@ -113,21 +113,18 @@ print(f"Markdown:\n{markdown}")
 print(f"Pages: {doc.page_count()}")
 ```
 
-## Builder Pattern for Advanced Creation
+## Document Metadata
 
-For full control over PDF creation, use `PdfBuilder`:
+Set the title and author when creating a PDF:
 
 ```python
-from pdf_oxide import PdfBuilder, PageSize
+from pdf_oxide import Pdf
 
-pdf = (PdfBuilder()
-    .title("Annual Report 2025")
-    .author("Company Inc.")
-    .subject("Financial Summary")
-    .page_size(PageSize.A4)
-    .margins(72.0, 72.0, 72.0, 72.0)  # 1 inch margins
-    .font_size(11.0)
-    .from_markdown("# Annual Report\n\n..."))
+pdf = Pdf.from_markdown(
+    "# Annual Report\n\n...",
+    title="Annual Report 2025",
+    author="Company Inc.",
+)
 
 pdf.save("annual-report.pdf")
 ```
@@ -159,15 +156,16 @@ text = doc.extract_text(0)
 ### With Options
 
 ```python
-from pdf_oxide import PdfDocument, ConversionOptions
+from pdf_oxide import PdfDocument
 
 doc = PdfDocument("paper.pdf")
-options = ConversionOptions(
+
+# Markdown options are keyword arguments
+markdown = doc.to_markdown(
+    0,
     detect_headings=True,
-    detect_lists=True,
-    embed_images=True
+    embed_images=True,
 )
-markdown = doc.to_markdown(0, options)
 ```
 
 ### Extract All Pages
@@ -178,7 +176,7 @@ from pdf_oxide import PdfDocument
 doc = PdfDocument("book.pdf")
 
 # Extract text from all pages
-all_text = doc.extract_text_all()
+all_text = doc.to_plain_text_all()
 
 # Convert entire document to Markdown
 all_markdown = doc.to_markdown_all()
@@ -221,13 +219,12 @@ for i, img in enumerate(images):
 ### Embed Images in Output
 
 ```python
-from pdf_oxide import PdfDocument, ConversionOptions
+from pdf_oxide import PdfDocument
 
 doc = PdfDocument("paper.pdf")
-options = ConversionOptions(embed_images=True)
 
 # Images embedded as base64 data URIs
-html = doc.to_html(0, options)
+html = doc.to_html(0, embed_images=True)
 ```
 
 ## OCR - Extracting Text from Scanned PDFs
@@ -236,7 +233,7 @@ html = doc.to_html(0, options)
 
 ### Setup
 
-The OCR feature requires heavy machine learning dependencies (ONNX Runtime) and is optional.
+OCR runs on the wheel's built-in pure-Rust inference engine; only the models need providing. `pip install pdf_oxide[ocr]` adds ONNX Runtime, which the wheel then uses instead and which is several times faster on full-page scans.
 
 ```bash
 # Recommended: Install with OCR support
@@ -272,14 +269,20 @@ The **V4 detection + V5 recognition** combination gives the best results for Eng
 ```bash
 # Recommended: V4 detection + V5 recognition
 # Detection (4.7 MB):
-curl -L https://huggingface.co/deepghs/paddleocr/resolve/main/det/ch_PP-OCRv4_det/model.onnx -o .models/det.onnx
+curl -L https://huggingface.co/deepghs/paddleocr/resolve/e7bd63d9c674c96bd4fdab435af0efb383919c18/det/ch_PP-OCRv4_det/model.onnx -o .models/det.onnx
 
 # Recognition (7.8 MB):
-curl -L https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/rec.onnx -o .models/rec.onnx
+curl -L https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/english/rec.onnx -o .models/rec.onnx
 
-# Dictionary (must include space as last entry):
-curl -L https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/dict.txt -o .models/en_dict.txt
-echo " " >> .models/en_dict.txt
+# Dictionary (the recognizer adds PaddleOCR's trailing space class):
+curl -L https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/english/dict.txt -o .models/en_dict.txt
+
+# Verify the downloads:
+sha256sum -c <<'EOF_SUMS'
+30a86f5731181461d08021402766601e4302a9b9b9666be8aff402696339cdff  .models/det.onnx
+4e16deb22c4da6468bdca539b2cd3c8687825538b67109177c47d359ab994cd7  .models/rec.onnx
+e025a66d31f327ba0c232e03f407ae8d105e1e709e7ccb3f408aa778c24e70d6  .models/en_dict.txt
+EOF_SUMS
 ```
 
 ### Basic OCR Usage
@@ -299,18 +302,6 @@ doc = PdfDocument("scanned.pdf")
 text = doc.extract_text_ocr(page=0, engine=engine)
 print(text)
 ```
-
-### OCR Lines with a Bounding Box
-
-`extract_text_ocr` joins the OCR lines of a page into one string. `extract_spans_ocr` gives the lines as the same `TextSpan` objects as `extract_spans`, each with its `bbox`:
-
-```python
-doc = PdfDocument("scanned.pdf")
-for span in doc.extract_spans_ocr(page=0, engine=engine):
-    print(span.bbox, span.text)
-```
-
-A page with usable native text gives its native spans, as `extract_spans_with_ocr` in Rust decides. OCR spans have the `font_name` "OCR". OCR reads only the largest embedded image of the page, so on a page split into several image strips, only the largest strip gets OCR.
 
 ### Processing Multiple Pages
 
@@ -332,23 +323,23 @@ doc = PdfDocument("searchable.pdf")
 text = doc.extract_text_ocr_only(page=0, engine=engine)
 ```
 
-`extract_text_ocr_only` runs OCR on the largest embedded image of the page. It does not render the page, so it suits PDFs with one scanned image per page. A page with no embedded image gives an empty string.
+`extract_text_ocr_only` recognises the images the page draws. It does not render the page, so it suits PDFs whose pages are scanned images. A page with no image gives an empty string.
 
-### Using PP-OCRv5 Detection
+### Tuning the OCR Configuration
 
-If you use the full PP-OCRv5 stack (v5 detection + v5 recognition), pass `use_v5=True` to `OcrConfig`. This preserves the original image resolution instead of downscaling to 960px, which the larger v5 detection model needs:
+`OcrConfig` accepts optional `det_threshold`, `rec_threshold` and `num_threads` arguments and is passed to `OcrEngine` as `config`:
 
 ```python
-config = OcrConfig(use_v5=True)
+config = OcrConfig(det_threshold=0.3, num_threads=4)
 engine = OcrEngine(
-    det_model_path="v5_det.onnx",
-    rec_model_path="v5_rec.onnx",
-    dict_path="v5_dict.txt",
+    det_model_path=".models/det.onnx",
+    rec_model_path=".models/rec.onnx",
+    dict_path=".models/en_dict.txt",
     config=config,
 )
 ```
 
-> **Note:** The `OcrEngine` is reusable — create it once and pass it to multiple `extract_text_ocr` calls. ONNX Runtime requires `libonnxruntime.so` (v1.23+) to be available at runtime (via `LD_LIBRARY_PATH` or system install).
+> **Note:** The `OcrEngine` is reusable — create it once and pass it to multiple `extract_text_ocr` calls. ONNX Runtime is optional; when installed it is used for speed.
 
 ## Structured Extraction
 
@@ -495,21 +486,20 @@ doc.export_form_data("form_data.xfdf", format="xfdf")
 ## Performance Tips
 
 1. **Reuse document objects** - Opening a PDF has overhead, reuse the object for multiple operations
-2. **Use specific page extraction** - `extract_text(page_num)` is faster than `extract_text_all()` if you only need some pages
-3. **Disable features you don't need** - Use `ConversionOptions` to skip heading detection, image extraction, etc.
+2. **Use specific page extraction** - `extract_text(page_num)` is faster than `to_plain_text_all()` if you only need some pages
+3. **Disable features you don't need** - Pass keyword arguments to `to_markdown` to skip heading detection, image embedding, etc.
 
 ```python
-from pdf_oxide import PdfDocument, ConversionOptions
+from pdf_oxide import PdfDocument
 
 doc = PdfDocument("large.pdf")
 
 # Fast extraction - minimal processing
-options = ConversionOptions(
+text = doc.to_markdown(
+    0,
     detect_headings=False,
-    detect_lists=False,
-    embed_images=False
+    embed_images=False,
 )
-text = doc.to_markdown(0, options)
 ```
 
 ## Error Handling
@@ -541,7 +531,7 @@ from pathlib import Path
 for pdf_path in Path("documents").glob("*.pdf"):
     # PdfDocument accepts pathlib.Path directly
     with PdfDocument(pdf_path) as doc:
-        text = doc.extract_text_all()
+        text = doc.to_plain_text_all()
 
     output_path = pdf_path.with_suffix(".txt")
     output_path.write_text(text)

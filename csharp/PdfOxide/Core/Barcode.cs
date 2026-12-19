@@ -33,6 +33,9 @@ namespace PdfOxide.Core
     {
         private IntPtr _handle;
         private bool _disposed;
+        // Calls and Dispose take it, so a dispose never frees a handle a call is
+        // still using.
+        private readonly object _gate = new();
 
         private Barcode(IntPtr handle)
         {
@@ -82,10 +85,13 @@ namespace PdfOxide.Core
         {
             get
             {
-                ThrowIfDisposed();
-                int v = NativeMethods.PdfBarcodeGetFormat(_handle, out int err);
-                ExceptionMapper.ThrowIfError(err);
-                return (BarcodeFormat)v;
+                lock (_gate)
+                {
+                    ThrowIfDisposed();
+                    int v = NativeMethods.PdfBarcodeGetFormat(_handle, out int err);
+                    ExceptionMapper.ThrowIfError(err);
+                    return (BarcodeFormat)v;
+                }
             }
         }
 
@@ -94,12 +100,15 @@ namespace PdfOxide.Core
         {
             get
             {
-                ThrowIfDisposed();
-                var ptr = NativeMethods.PdfBarcodeGetData(_handle, out int err);
-                ExceptionMapper.ThrowIfError(err);
-                if (ptr == IntPtr.Zero) return string.Empty;
-                try { return StringMarshaler.PtrToString(ptr); }
-                finally { NativeMethods.FreeString(ptr); }
+                lock (_gate)
+                {
+                    ThrowIfDisposed();
+                    var ptr = NativeMethods.PdfBarcodeGetData(_handle, out int err);
+                    ExceptionMapper.ThrowIfError(err);
+                    if (ptr == IntPtr.Zero) return string.Empty;
+                    try { return StringMarshaler.PtrToString(ptr); }
+                    finally { NativeMethods.FreeString(ptr); }
+                }
             }
         }
 
@@ -112,10 +121,13 @@ namespace PdfOxide.Core
         {
             get
             {
-                ThrowIfDisposed();
-                float v = NativeMethods.PdfBarcodeGetConfidence(_handle, out int err);
-                ExceptionMapper.ThrowIfError(err);
-                return v;
+                lock (_gate)
+                {
+                    ThrowIfDisposed();
+                    float v = NativeMethods.PdfBarcodeGetConfidence(_handle, out int err);
+                    ExceptionMapper.ThrowIfError(err);
+                    return v;
+                }
             }
         }
 
@@ -130,38 +142,49 @@ namespace PdfOxide.Core
         /// </param>
         public byte[] ToPng(int sizePx = 300)
         {
-            ThrowIfDisposed();
-            var ptr = NativeMethods.PdfBarcodeGetImagePng(_handle, sizePx, out int dataLen, out int err);
-            ExceptionMapper.ThrowIfError(err);
-            if (ptr == IntPtr.Zero || dataLen <= 0) return Array.Empty<byte>();
-            try
+            lock (_gate)
             {
-                var bytes = new byte[dataLen];
-                System.Runtime.InteropServices.Marshal.Copy(ptr, bytes, 0, dataLen);
-                return bytes;
-            }
-            finally
-            {
-                NativeMethods.FreeBytes(ptr);
+                ThrowIfDisposed();
+                var ptr = NativeMethods.PdfBarcodeGetImagePng(_handle, sizePx, out int dataLen, out int err);
+                ExceptionMapper.ThrowIfError(err);
+                if (ptr == IntPtr.Zero || dataLen <= 0) return Array.Empty<byte>();
+                try
+                {
+                    var bytes = new byte[dataLen];
+                    System.Runtime.InteropServices.Marshal.Copy(ptr, bytes, 0, dataLen);
+                    return bytes;
+                }
+                finally
+                {
+                    NativeMethods.FreeBytes(ptr);
+                }
             }
         }
 
         /// <summary>Returns the barcode as a vector SVG string.</summary>
         public string ToSvg()
         {
-            ThrowIfDisposed();
-            var ptr = NativeMethods.PdfBarcodeGetSvg(_handle, 0, out int err);
-            ExceptionMapper.ThrowIfError(err);
-            if (ptr == IntPtr.Zero) return string.Empty;
-            try { return StringMarshaler.PtrToString(ptr); }
-            finally { NativeMethods.FreeString(ptr); }
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                var ptr = NativeMethods.PdfBarcodeGetSvg(_handle, 0, out int err);
+                ExceptionMapper.ThrowIfError(err);
+                if (ptr == IntPtr.Zero) return string.Empty;
+                try { return StringMarshaler.PtrToString(ptr); }
+                finally { NativeMethods.FreeString(ptr); }
+            }
         }
+
+        /// <summary>Frees the native handle if <see cref="Dispose"/> was never called.</summary>
+        ~Barcode() => Dispose();
 
         /// <inheritdoc />
         public void Dispose()
         {
-            if (!_disposed)
+            GC.SuppressFinalize(this);
+            lock (_gate)
             {
+                if (_disposed) return;
                 if (_handle != IntPtr.Zero)
                 {
                     NativeMethods.PdfBarcodeFree(_handle);

@@ -18,6 +18,8 @@
  * ```
  */
 
+import { documentFunction } from './unavailable.js';
+
 export interface Annotation {
   type: string;
   content?: string;
@@ -98,15 +100,13 @@ export class AnnotationManager {
       return this._annotationCache;
     }
 
-    try {
-      // This would require native API support for getting annotations
-      const annotations: Annotation[] = [];
-      // Cache the result
-      this._annotationCache = annotations;
-      return annotations;
-    } catch (error) {
-      return [];
-    }
+    const annotations: Annotation[] = documentFunction(
+      this._page,
+      'annotations',
+      'AnnotationManager.getAnnotations'
+    )();
+    this._annotationCache = annotations;
+    return annotations;
   }
 
   /**

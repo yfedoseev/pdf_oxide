@@ -29,7 +29,7 @@ def main() -> None:
     )
 
     reader = pdf_oxide.PdfDocument.from_bytes(pdf_bytes)
-    text = "\n".join(reader.extract_text(p) for p in range(reader.page_count()))
+    text = "\n".join(reader.extract_text(p) for p in range(reader.page_count))
     print(f"  Extracted {len(text)} chars from in-memory PDF")
     assert "In-Memory" in text, "round-trip text missing"
 

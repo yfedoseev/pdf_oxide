@@ -3,6 +3,7 @@
 require 'bundler/gem_tasks'
 require 'rspec/core/rake_task'
 require 'fileutils'
+require_relative 'lib/pdf_oxide/ffi/library'
 
 task default: %i[spec]
 
@@ -49,15 +50,15 @@ end
 #
 # Mapping table (gem-platform tag -> cargo target triple -> cdylib name).
 NATIVE_GEM_PLATFORMS = {
-  'x86_64-linux'    => { triple: 'x86_64-unknown-linux-gnu',  cdylib: 'libpdf_oxide.so' },
-  'aarch64-linux'   => { triple: 'aarch64-unknown-linux-gnu', cdylib: 'libpdf_oxide.so' },
-  'x86_64-darwin'   => { triple: 'x86_64-apple-darwin',       cdylib: 'libpdf_oxide.dylib' },
-  'arm64-darwin'    => { triple: 'aarch64-apple-darwin',      cdylib: 'libpdf_oxide.dylib' },
+  'x86_64-linux' => { triple: 'x86_64-unknown-linux-gnu', cdylib: 'libpdf_oxide.so' },
+  'aarch64-linux' => { triple: 'aarch64-unknown-linux-gnu', cdylib: 'libpdf_oxide.so' },
+  'x86_64-darwin' => { triple: 'x86_64-apple-darwin',       cdylib: 'libpdf_oxide.dylib' },
+  'arm64-darwin' => { triple: 'aarch64-apple-darwin', cdylib: 'libpdf_oxide.dylib' },
   # Ruby 3.1+ switched the Windows toolchain from MSYS2 to UCRT64; the
   # canonical gem-platform triple is `x64-mingw-ucrt`. The legacy
   # `x64-mingw32` tag is broken for Ruby >= 3.1 and silently produces
   # gems that nobody can install — see SOTA-2026 §9.
-  'x64-mingw-ucrt'  => { triple: 'x86_64-pc-windows-msvc',    cdylib: 'pdf_oxide.dll' }
+  'x64-mingw-ucrt' => { triple: 'x86_64-pc-windows-msvc', cdylib: 'pdf_oxide.dll' }
 }.freeze
 
 # Default cargo target directory (parent repo root).
@@ -66,15 +67,17 @@ def repo_root
 end
 
 # Stage the cdylib for `platform` from the cargo build output into
-# `ruby/ext/pdf_oxide/`.  CI sets PDF_OXIDE_CDYLIB_PATH directly when the
-# cdylib was produced under a non-standard path; honor it first.
+# `ruby/ext/pdf_oxide/`.  CI sets PDF_OXIDE_LIB_PATH directly when the
+# cdylib was produced under a non-standard path; honor it first (the former
+# name PDF_OXIDE_CDYLIB_PATH as the library reads it: see
+# PdfOxide::FFI::Library.named_library_file).
 def stage_cdylib_for(platform)
   cfg = NATIVE_GEM_PLATFORMS.fetch(platform)
   dest_dir = File.expand_path('ext/pdf_oxide', __dir__)
   FileUtils.mkdir_p(dest_dir)
 
-  src = ENV['PDF_OXIDE_CDYLIB_PATH']
-  if src.nil? || src.empty?
+  src = PdfOxide::FFI::Library.named_library_file
+  if src.empty?
     # default cargo layout for cross-compiled artifact
     src = File.join(repo_root, 'target', cfg[:triple], 'release', cfg[:cdylib])
     # host-native fallback
@@ -83,7 +86,7 @@ def stage_cdylib_for(platform)
 
   unless File.exist?(src)
     raise "cdylib not found for platform=#{platform} at #{src}.  " \
-          'Set PDF_OXIDE_CDYLIB_PATH or run cargo build --release --target ' \
+          'Set PDF_OXIDE_LIB_PATH or run cargo build --release --target ' \
           "#{cfg[:triple]} --lib first."
   end
 

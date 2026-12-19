@@ -1,6 +1,6 @@
 //! Hand-rolled CSS engine — tokenizer, parser, selectors, cascade.
 //!
-//! See `docs/v0.3.35-html-css-pdf-plan.md` for the supported CSS surface
+//! The supported CSS surface is what the submodules below parse:
 //! and the rationale for hand-rolling instead of depending on the
 //! Mozilla stack (MPL-2.0 — denied by `deny.toml`).
 
@@ -25,8 +25,8 @@ pub use calc::{
     Expr as CalcExpr, Unit,
 };
 pub use cascade::{
-    apply_inline_declarations, cascade, initial_value, pseudo_content_for, ComputedStyles,
-    PseudoKind, ResolvedValue,
+    apply_inline_declarations, cascade, initial_value, pseudo_content_for, pseudo_content_with,
+    pseudo_value_for, ComputedStyles, PseudoKind, ResolvedValue,
 };
 pub use counters::{
     evaluate_content, parse_content, parse_counter_ops, Content, CounterOp, CounterState, ListStyle,

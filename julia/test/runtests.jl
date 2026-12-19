@@ -14,6 +14,75 @@ sample_pdf() =
     Aqua.test_all(PdfOxide; persistent_tasks = false)
 end
 
+# Loading the package must leave Julia's own names alone: a package exporting
+# `Char` made `Char(65)` ambiguous in the user's session.
+@testset "exports do not shadow Base" begin
+    @test Char(65) == 'A'
+    @test !(:Char in names(PdfOxide))
+    @test !(:Path in filter(n -> isdefined(Base, n), names(PdfOxide)))
+end
+
+# The library path follows the environment of the session that loads the package,
+# not the one that precompiled it. Each path holds a copy of the library this session
+# loaded: loading checks the library's version, so the file must be a real one.
+@testset "library path is read at load time" begin
+    project = dirname(@__DIR__)
+    julia = Base.julia_cmd()
+    for name in ("libpdf_oxide_a.so", "libpdf_oxide_b.so")
+        path = joinpath(mktempdir(), name)
+        cp(Base.Libc.Libdl.dlpath(PdfOxide.LIB), path)
+        out = withenv("PDF_OXIDE_LIB_PATH" => path) do
+            read(`$julia --project=$project -e "using PdfOxide; print(PdfOxide.LIB)"`, String)
+        end
+        @test out == path
+    end
+end
+
+@testset "element provenance" begin
+    doc = open_from_bytes(sample_pdf())
+    els = page_get_elements(doc, 0)
+    @test element_count(els) >= 1
+    # A standard font read through its built-in encoding.
+    @test element_provenance(els, 0) == "encoding"
+    # A bad index is the library's error, not `nothing`.
+    e = try
+        element_provenance(els, 99)
+    catch err
+        err
+    end
+    @test e isa PdfOxideError && e.code == 6
+    e = try
+        element_provenance(els, -1)
+    catch err
+        err
+    end
+    @test e isa PdfOxideError && e.code == 1
+    close!(doc)
+end
+
+@testset "a call keeps its document alive" begin
+    doc = open_from_bytes(sample_pdf())
+    # The document, not its raw pointer, is what a ccall receives, so the
+    # finalizer cannot close it while the library is still using it.
+    @test Base.cconvert(Ptr{Cvoid}, PdfOxide._doc(doc)) === doc
+    @test Base.unsafe_convert(Ptr{Cvoid}, doc) == doc.handle
+    close!(doc)
+    @test_throws ErrorException PdfOxide._doc(doc)
+
+    # A document that is garbage the moment its call starts, with the collector
+    # running on another task, still answers correctly.
+    bytes = sample_pdf()
+    stop = Threads.Atomic{Bool}(false)
+    collector = Threads.@spawn while !stop[]
+        GC.gc(false)
+        sleep(0.002)
+    end
+    counts = [page_count(open_from_bytes(bytes)) for _ = 1:40]
+    stop[] = true
+    wait(collector)
+    @test all(==(1), counts)
+end
+
 @testset "PdfOxide api coverage" begin
     # ── Pdf builder ───────────────────────────────────────────────────────────
     @test length(to_bytes(from_markdown("# md\n\nbody\n"))) > 100
@@ -65,6 +134,8 @@ end
         @test !isempty(chars)
         @test chars[1].character isa UInt32
         @test chars[1].bbox isa Bbox
+        @test chars[1].synthetic isa Bool
+        @test chars isa Vector{TextChar}              # the glyph type is TextChar
     end
     let lines = extract_text_lines(doc, 0)        # extract_text_lines
         @test !isempty(lines)
@@ -111,8 +182,8 @@ end
         for a in annots
             @test a.type isa String
             @test a.subtype isa String
-            @test a.content isa String
-            @test a.author isa String
+            @test a.content isa Union{String,Nothing}
+            @test a.author isa Union{String,Nothing}
             @test a.rect isa Bbox
             @test a.borderWidth >= 0
         end
@@ -250,6 +321,7 @@ end
         @test is_compliant(ra) isa Bool            # is_compliant (PDF/A)
         @test errors(ra) isa Vector{String}        # errors (PDF/A)
         @test warnings(ra) isa Vector{String}      # warnings (PDF/A)
+        @test length(warnings(ra)) == pdf_a_warning_count(ra)
         @test pdf_a_error_count(ra) >= 0           # pdf_a_error_count
         @test pdf_a_warning_count(ra) >= 0         # pdf_a_warning_count
         @test length(errors(ra)) == pdf_a_error_count(ra)
@@ -257,7 +329,7 @@ end
     end
     @test validatePdfA(doc, 0) isa PdfAResults     # validatePdfA alias
 
-    let ru = validate_pdf_ua(doc, 0)               # validate_pdf_ua
+    let ru = validate_pdf_ua(doc, 1)               # validate_pdf_ua
         @test is_accessible(ru) isa Bool           # is_accessible
         @test errors(ru) isa Vector{String}        # errors (PDF/UA)
         @test warnings(ru) isa Vector{String}      # warnings (PDF/UA)
@@ -273,7 +345,7 @@ end
         end
         close!(ru)
     end
-    @test validatePdfUa(doc, 0) isa UaResults      # validatePdfUa alias
+    @test validatePdfUa(doc, 1) isa UaResults      # validatePdfUa alias
 
     let rx = validate_pdf_x(doc, 0)                 # validate_pdf_x
         @test is_compliant(rx) isa Bool            # is_compliant (PDF/X)
@@ -570,6 +642,22 @@ end
     end
     @test_throws PdfOxideError from_image("/nonexistent/nope.png")  # from_image (missing file)
 
+    # An image page reports each image's bbox, rotation and matrix.
+    let qr = generate_qr_code("placement", 1, 256)
+        png = barcode_get_image_png(qr, 128)
+        close!(qr)
+        p = from_image_bytes(png)
+        imgdoc = open_from_bytes(to_bytes(p))
+        close!(p)
+        images = embedded_images(imgdoc, 0)
+        @test !isempty(images)
+        im = first(images)
+        @test im.bbox isa Bbox
+        @test im.rotation isa Int
+        @test im.matrix isa NTuple{6,Float64}
+        close!(imgdoc)
+    end
+
     # from_html_css builds a PDF where the html-render path is available, else
     # raises (e.g. no default font in this cdylib). Either outcome exercises it.
     try
@@ -650,6 +738,33 @@ end
         end
     end
 
+    # Document information dictionary: all eight fields, each a String or nothing.
+    let info = get_document_info(doc)                        # get_document_info
+        @test info isa DocumentInfo
+        @test fieldnames(DocumentInfo) == (
+            :title,
+            :author,
+            :subject,
+            :keywords,
+            :creator,
+            :producer,
+            :creation_date,
+            :modification_date,
+        )
+        @test all(
+            f -> getfield(info, f) isa Union{String,Nothing},
+            fieldnames(DocumentInfo),
+        )
+    end
+
+    # Viewer settings and the open action: the catalog's entries as parsed JSON.
+    let settings = get_viewer_settings(doc)                  # get_viewer_settings
+        @test settings["page_mode"] == "UseNone"
+        @test settings["page_layout"] == "SinglePage"
+        @test settings["preferences"] isa AbstractDict
+        @test get_open_action(doc) === nothing               # get_open_action
+    end
+
     # Header/footer/artifact removal (mutating; return-or-raise -> Int count).
     for call in (
         () -> erase_header(doc, 0),
@@ -683,32 +798,29 @@ end
     catch e
         @test e isa PdfOxideError
     end
-    try
-        r = import_form_data(doc, tempname() * ".fdf")       # import_form_data
-        @test r isa Int
-    catch e
-        @test e isa PdfOxideError
-    end
-    try
-        r = form_import_from_file(doc, tempname() * ".fdf")  # form_import_from_file
-        @test r isa Bool
-    catch e
-        @test e isa PdfOxideError
-    end
     # Editor-side FDF/XFDF import (return-or-raise -> Int).
     let ed = open_editor_from_bytes(sample_pdf())
-        try
-            r = import_fdf_bytes(ed, UInt8[])               # import_fdf_bytes
-            @test r isa Int
-        catch e
-            @test e isa PdfOxideError
-        end
-        try
-            r = import_xfdf_bytes(ed, UInt8[])              # import_xfdf_bytes
-            @test r isa Int
-        catch e
-            @test e isa PdfOxideError
-        end
+        fdf = Vector{UInt8}(
+            codeunits(
+                "%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [ << /T (unknown) /V (x) >> ] >> >>\nendobj\n",
+            ),
+        )
+        xfdf = Vector{UInt8}(
+            codeunits(
+                "<xfdf xmlns=\"http://ns.adobe.com/xfdf/\"><fields><field name=\"unknown\"><value>x</value></field></fields></xfdf>",
+            ),
+        )
+        # Form data the form has no field for is accepted; bytes that are not form data are an error.
+        @test import_fdf_bytes(ed, fdf) isa Int                                    # import_fdf_bytes
+        @test import_xfdf_bytes(ed, xfdf) isa Int                                  # import_xfdf_bytes
+        @test_throws PdfOxideError import_fdf_bytes(
+            ed,
+            Vector{UInt8}(codeunits("not an fdf")),
+        )
+        @test_throws PdfOxideError import_xfdf_bytes(
+            ed,
+            Vector{UInt8}(codeunits("not xml")),
+        )
         close!(ed)
     end
 
@@ -913,3 +1025,43 @@ end
 
     close!(doc)
 end
+
+# Structured diagnostics. Kept in its own file because it drives the
+# parser directly and needs no native library, so it runs even where the C ABI
+# is unavailable.
+include("structured_warnings.jl")
+
+# PDF/A warning text is not read from the error list.
+include("pdf_a_warnings_are_not_errors.jl")
+
+# The document and page reads, the conversion options and the text order.
+include("reads_options_and_text_order.jl")
+
+# A wrong password is refused.
+include("a_wrong_password_is_refused.jl")
+
+# Signing into a document's existing signature field.
+include("signing_into_an_existing_signature_field.jl")
+
+# Page boxes on an open document; named destinations in the builder.
+include("page_boxes_and_named_destinations.jl")
+
+# Search matches carry their run boxes; PDF/X results their unchecked rules.
+include("search_matches_carry_their_run_boxes.jl")
+
+# The images a page paints, listed without decoding them.
+include("page_image_handles_list_images_without_decoding.jl")
+
+# Whole-list reads against the per-field getters (identity, layout, absent cell).
+include("list_reads_match_the_per_field_getters.jl")
+
+# Installing the native library for a consuming project (deps/build.jl) and
+# the load-time error when none is installed.
+include("native_install.jl")
+include("native_version.jl")
+
+# Values a document does not have read as nothing.
+include("absent_strings_read_as_nothing.jl")
+
+# Rooted string copies, checked array counts and handle conversions.
+include("strings_lengths_and_handles_reach_the_library_whole.jl")

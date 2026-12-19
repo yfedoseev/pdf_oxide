@@ -9,14 +9,19 @@ import fyi.oxide.pdf.exception.PdfIoException;
 import fyi.oxide.pdf.geometry.BBox;
 import fyi.oxide.pdf.internal.NativeLoader;
 import fyi.oxide.pdf.redaction.RedactResult;
+import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongConsumer;
+import java.util.function.LongFunction;
 
 /**
  * Write-side counterpart to {@link PdfDocument}: form-fill,
- * destructive redaction (v0.3.50 #231), signing, metadata scrubbing,
+ * destructive redaction (v0.3.50), signing, metadata scrubbing,
  * and incremental save.
  *
  * <p>{@link AutoCloseable} with idempotent close (calling {@code close()}
@@ -24,10 +29,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * register a {@link java.lang.ref.Cleaner} backstop — callers
  * <b>must</b> close it explicitly (try-with-resources or a manual
  * {@code close()}) or the native handle leaks for the lifetime of the
- * JVM. <b>Not thread-safe</b>; one editor per worker.
+ * JVM. Calls on one editor from several threads run one at a time, and
+ * {@link #close()} waits for a call that is running; an editor that is never
+ * closed is freed once it is unreachable. One editor per worker still gives
+ * the most throughput.
  *
- * <p><b>Status (v0.3.53)</b>: API surface complete; native bindings
- * stub to {@link UnsupportedOperationException} until Phase 3 lands.
  * The shape of every method matches the locked design in
  * {@code docs/releases/plans/v0.3.53/api-design.md} §3.
  */
@@ -37,10 +43,32 @@ public final class DocumentEditor implements AutoCloseable {
         NativeLoader.ensureLoaded();
     }
 
+    /** Frees a handle that was never closed once its owner is unreachable. */
+    private static final Cleaner CLEANER = Cleaner.create();
+
+    /** Handles not yet freed, across the JVM (tests read it). */
+    private static final AtomicLong LIVE_HANDLES = new AtomicLong(0);
+
+    /**
+     * The native handle, shared with the {@link HandleCleaner}: whichever
+     * of {@link #close()} and the cleaner zeroes it first frees it.
+     */
     private final AtomicLong handleState;
+
+    /**
+     * Orders native calls against {@link #close()}: every call takes it
+     * alone (the native side changes the object), so the handle is never
+     * freed under a running call and two calls never overlap.
+     */
+    private final ReentrantLock callLock = new ReentrantLock();
+
+    /** Cleaner registration for a handle that is never closed. */
+    private final Cleaner.Cleanable cleanable;
 
     private DocumentEditor(long handle) {
         this.handleState = new AtomicLong(handle);
+        LIVE_HANDLES.incrementAndGet();
+        this.cleanable = CLEANER.register(this, new HandleCleaner(this.handleState));
     }
 
     // ────────────────────── factories ──────────────────────
@@ -75,7 +103,7 @@ public final class DocumentEditor implements AutoCloseable {
     public DocumentEditor setFormField(String name, String value) {
         Objects.requireNonNull(name, "name");
         Objects.requireNonNull(value, "value");
-        nativeSetFormFieldText(checkHandle(), name, value);
+        runWithHandle(h -> nativeSetFormFieldText(h, name, value));
         return this;
     }
 
@@ -85,7 +113,7 @@ public final class DocumentEditor implements AutoCloseable {
      */
     public DocumentEditor setFormField(String name, boolean checked) {
         Objects.requireNonNull(name, "name");
-        nativeSetFormFieldBoolean(checkHandle(), name, checked);
+        runWithHandle(h -> nativeSetFormFieldBoolean(h, name, checked));
         return this;
     }
 
@@ -101,7 +129,7 @@ public final class DocumentEditor implements AutoCloseable {
      */
     public DocumentEditor addRedaction(int pageIndex, BBox region) {
         Objects.requireNonNull(region, "region");
-        nativeAddRedaction(checkHandle(), pageIndex, region.x0(), region.y0(), region.x1(), region.y1());
+        runWithHandle(h -> nativeAddRedaction(h, pageIndex, region.x0(), region.y0(), region.x1(), region.y1()));
         return this;
     }
 
@@ -112,7 +140,7 @@ public final class DocumentEditor implements AutoCloseable {
      * @param pageIndex 0-based page index.
      */
     public int redactionCount(int pageIndex) {
-        return nativeRedactionCount(checkHandle(), pageIndex);
+        return withHandle(h -> nativeRedactionCount(h, pageIndex));
     }
 
     /**
@@ -129,10 +157,10 @@ public final class DocumentEditor implements AutoCloseable {
     }
 
     /**
-     * Execute all queued redactions destructively per v0.3.50 #231.
+     * Execute all queued redactions destructively per v0.3.50.
      * Uses default {@code RedactionOptions} which also scrub document
      * metadata, remove embedded files, drop JavaScript, and strip
-     * hidden optional-content layers (the v0.3.50 #231 safety
+     * hidden optional-content layers (the v0.3.50 safety
      * contract). The Rust core fail-closes on composite / Type0 /
      * unknown-font pages (throws {@link
      * fyi.oxide.pdf.exception.PdfUnsupportedException} rather than
@@ -142,20 +170,21 @@ public final class DocumentEditor implements AutoCloseable {
      * applying to obtain the redacted bytes.
      *
      * @return a {@link RedactResult} carrying the count of regions
-     *         applied. The {@code oracleVerified} flag is currently
-     *         hardcoded to {@code true} pending v0.3.50 #231's
-     *         in-binding [BLOCK] extract-and-assert-absent check
-     *         landing as a JUnit-level oracle (follow-up).
+     *         applied. {@code oracleVerified} is {@code false}: this
+     *         binding does not run the extract-and-assert-absent check
+     *         on the result, so it makes no claim that the redacted
+     *         content is gone. A caller that needs the assurance
+     *         extracts the saved file's text and checks it.
      */
     public RedactResult applyRedactionsDestructive() {
-        int regions = nativeApplyRedactionsDestructive(checkHandle());
-        return new RedactResult(regions, true);
+        int regions = withHandle(h -> nativeApplyRedactionsDestructive(h));
+        return new RedactResult(regions, false);
     }
 
     /**
      * Scrub document metadata (Info dict, XMP, PieceInfo).
      *
-     * <p>v0.3.53 implementation: the underlying pdf_oxide API folds
+     * <p>Implementation note: the underlying pdf_oxide API folds
      * metadata scrubbing into the redaction-apply pipeline (default
      * {@code RedactionOptions.scrub_metadata = true}). This method
      * therefore invokes {@link #applyRedactionsDestructive()} as a
@@ -165,14 +194,14 @@ public final class DocumentEditor implements AutoCloseable {
      * have redactions to apply.
      */
     public DocumentEditor scrubMetadata() {
-        nativeApplyRedactionsDestructive(checkHandle());
+        runWithHandle(h -> nativeApplyRedactionsDestructive(h));
         return this;
     }
 
     // ─────────────────── save (T10/T11) ────────────────────
 
     public byte[] save() {
-        return nativeSaveToBytes(checkHandle());
+        return withHandle(h -> nativeSaveToBytes(h));
     }
 
     public void saveTo(Path out) {
@@ -184,13 +213,21 @@ public final class DocumentEditor implements AutoCloseable {
         }
     }
 
+    /**
+     * Saves as an incremental update: the original bytes unchanged, followed by
+     * the appended changes, so earlier signatures stay valid.
+     */
     public byte[] saveIncremental() {
-        throw new UnsupportedOperationException("DocumentEditor.saveIncremental(): Phase 3 T10");
+        return withHandle(h -> nativeSaveIncremental(h));
     }
 
     public void saveIncrementalTo(Path out) {
         Objects.requireNonNull(out, "out");
-        throw new UnsupportedOperationException("DocumentEditor.saveIncrementalTo(Path): Phase 3 T10");
+        try {
+            java.nio.file.Files.write(out, saveIncremental());
+        } catch (java.io.IOException e) {
+            throw new PdfIoException("DocumentEditor.saveIncrementalTo: " + out + ": " + e.getMessage(), e);
+        }
     }
 
     // ─────────────────────── lifecycle ─────────────────────
@@ -199,11 +236,76 @@ public final class DocumentEditor implements AutoCloseable {
         return handleState.get() != 0L;
     }
 
+    /**
+     * Free the native handle. Idempotent. Waits for a native call already
+     * running on this object, so the handle is never freed under it.
+     */
     @Override
     public void close() {
-        final long h = handleState.getAndSet(0L);
-        if (h != 0L) {
+        callLock.lock();
+        try {
+            final long h = handleState.getAndSet(0L);
+            if (h == 0L) {
+                return;
+            }
             nativeClose(h);
+        } finally {
+            callLock.unlock();
+        }
+        LIVE_HANDLES.decrementAndGet();
+        cleanable.clean();
+    }
+
+    /** Runs {@code body} with the live handle while no other native call runs. */
+    <T> T withHandle(LongFunction<T> body) {
+        callLock.lock();
+        try {
+            return body.apply(checkHandle());
+        } finally {
+            // The cleaner must not free the handle while this call runs.
+            callLock.unlock();
+            // Unlocked first: the fence only keeps this object reachable past the
+            // call above, and the lock is then released on every path.
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    /** {@link #withHandle} for calls with no result. */
+    void runWithHandle(LongConsumer body) {
+        callLock.lock();
+        try {
+            body.accept(checkHandle());
+        } finally {
+            callLock.unlock();
+            // Unlocked first: the fence only keeps this object reachable past the
+            // call above, and the lock is then released on every path.
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    /** Test-only: how many handles of this class are not yet freed. */
+    static long liveHandleCount() {
+        return LIVE_HANDLES.get();
+    }
+
+    /**
+     * Cleaner action: holds the same {@link AtomicLong} as the object (not
+     * the object), so a handle {@link #close()} already freed is skipped.
+     */
+    private static final class HandleCleaner implements Runnable {
+        private final AtomicLong state;
+
+        HandleCleaner(AtomicLong state) {
+            this.state = state;
+        }
+
+        @Override
+        public void run() {
+            final long h = state.getAndSet(0L);
+            if (h != 0L) {
+                LIVE_HANDLES.decrementAndGet();
+                nativeClose(h);
+            }
         }
     }
 
@@ -233,6 +335,8 @@ public final class DocumentEditor implements AutoCloseable {
     private static native int nativeApplyRedactionsDestructive(long handle);
 
     private static native byte[] nativeSaveToBytes(long handle);
+
+    private static native byte[] nativeSaveIncremental(long handle);
 
     private static native void nativeClose(long handle);
 }

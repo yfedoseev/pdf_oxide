@@ -5,6 +5,13 @@
 use phf::phf_map;
 
 /// Adobe Glyph List - complete 4000+ glyph name to Unicode mapping
+///
+/// One departure, marked on its entries: the glyphs the list puts in Adobe's
+/// private use area that Unicode has since encoded (the pieces of large
+/// parentheses, brackets, braces and integrals, the arrow and radical
+/// extenders, the serif and sans-serif ©®™) map to those characters, as the
+/// Symbol encoding's table does. A private-use code point shows as an empty
+/// box to a reader; the piece shows as what is drawn.
 pub(crate) static ADOBE_GLYPH_LIST: phf::Map<&'static str, char> = phf_map! {
     "A" => '\u{0041}',
     "AE" => '\u{00C6}',
@@ -1138,7 +1145,7 @@ pub(crate) static ADOBE_GLYPH_LIST: phf::Map<&'static str, char> = phf_map! {
     "arrowheadleftmod" => '\u{02C2}',
     "arrowheadrightmod" => '\u{02C3}',
     "arrowheadupmod" => '\u{02C4}',
-    "arrowhorizex" => '\u{F8E7}',
+    "arrowhorizex" => '\u{23AF}', // Adobe's U+F8E7
     "arrowleft" => '\u{2190}',
     "arrowleftdbl" => '\u{21D0}',
     "arrowleftdblstroke" => '\u{21CD}',
@@ -1159,7 +1166,7 @@ pub(crate) static ADOBE_GLYPH_LIST: phf::Map<&'static str, char> = phf_map! {
     "arrowupleftofdown" => '\u{21C5}',
     "arrowupright" => '\u{2197}',
     "arrowupwhite" => '\u{21E7}',
-    "arrowvertex" => '\u{F8E6}',
+    "arrowvertex" => '\u{23D0}', // Adobe's U+F8E6
     "asciicircum" => '\u{005E}',
     "asciicircummonospace" => '\u{FF3E}',
     "asciitilde" => '\u{007E}',
@@ -1275,31 +1282,31 @@ pub(crate) static ADOBE_GLYPH_LIST: phf::Map<&'static str, char> = phf_map! {
     "bokatakana" => '\u{30DC}',
     "bparen" => '\u{249D}',
     "bqsquare" => '\u{33C3}',
-    "braceex" => '\u{F8F4}',
+    "braceex" => '\u{23AA}', // Adobe's U+F8F4
     "braceleft" => '\u{007B}',
-    "braceleftbt" => '\u{F8F3}',
-    "braceleftmid" => '\u{F8F2}',
+    "braceleftbt" => '\u{23A9}', // Adobe's U+F8F3
+    "braceleftmid" => '\u{23A8}', // Adobe's U+F8F2
     "braceleftmonospace" => '\u{FF5B}',
     "braceleftsmall" => '\u{FE5B}',
-    "bracelefttp" => '\u{F8F1}',
+    "bracelefttp" => '\u{23A7}', // Adobe's U+F8F1
     "braceleftvertical" => '\u{FE37}',
     "braceright" => '\u{007D}',
-    "bracerightbt" => '\u{F8FE}',
-    "bracerightmid" => '\u{F8FD}',
+    "bracerightbt" => '\u{23AD}', // Adobe's U+F8FE
+    "bracerightmid" => '\u{23AC}', // Adobe's U+F8FD
     "bracerightmonospace" => '\u{FF5D}',
     "bracerightsmall" => '\u{FE5C}',
-    "bracerighttp" => '\u{F8FC}',
+    "bracerighttp" => '\u{23AB}', // Adobe's U+F8FC
     "bracerightvertical" => '\u{FE38}',
     "bracketleft" => '\u{005B}',
-    "bracketleftbt" => '\u{F8F0}',
-    "bracketleftex" => '\u{F8EF}',
+    "bracketleftbt" => '\u{23A3}', // Adobe's U+F8F0
+    "bracketleftex" => '\u{23A2}', // Adobe's U+F8EF
     "bracketleftmonospace" => '\u{FF3B}',
-    "bracketlefttp" => '\u{F8EE}',
+    "bracketlefttp" => '\u{23A1}', // Adobe's U+F8EE
     "bracketright" => '\u{005D}',
-    "bracketrightbt" => '\u{F8FB}',
-    "bracketrightex" => '\u{F8FA}',
+    "bracketrightbt" => '\u{23A6}', // Adobe's U+F8FB
+    "bracketrightex" => '\u{23A5}', // Adobe's U+F8FA
     "bracketrightmonospace" => '\u{FF3D}',
-    "bracketrighttp" => '\u{F8F9}',
+    "bracketrighttp" => '\u{23A4}', // Adobe's U+F8F9
     "breve" => '\u{02D8}',
     "brevebelowcmb" => '\u{032E}',
     "brevecmb" => '\u{0306}',
@@ -1466,8 +1473,8 @@ pub(crate) static ADOBE_GLYPH_LIST: phf::Map<&'static str, char> = phf_map! {
     "controlUS" => '\u{001F}',
     "controlVT" => '\u{000B}',
     "copyright" => '\u{00A9}',
-    "copyrightsans" => '\u{F8E9}',
-    "copyrightserif" => '\u{F6D9}',
+    "copyrightsans" => '\u{00A9}', // Adobe's U+F8E9
+    "copyrightserif" => '\u{00A9}', // Adobe's U+F6D9
     "cornerbracketleft" => '\u{300C}',
     "cornerbracketlefthalfwidth" => '\u{FF62}',
     "cornerbracketleftvertical" => '\u{FE41}',
@@ -2277,7 +2284,7 @@ pub(crate) static ADOBE_GLYPH_LIST: phf::Map<&'static str, char> = phf_map! {
     "integral" => '\u{222B}',
     "integralbottom" => '\u{2321}',
     "integralbt" => '\u{2321}',
-    "integralex" => '\u{F8F5}',
+    "integralex" => '\u{23AE}', // Adobe's U+F8F5
     "integraltop" => '\u{2320}',
     "integraltp" => '\u{2320}',
     "intersection" => '\u{2229}',
@@ -2985,23 +2992,23 @@ pub(crate) static ADOBE_GLYPH_LIST: phf::Map<&'static str, char> = phf_map! {
     "parallel" => '\u{2225}',
     "parenleft" => '\u{0028}',
     "parenleftaltonearabic" => '\u{FD3E}',
-    "parenleftbt" => '\u{F8ED}',
-    "parenleftex" => '\u{F8EC}',
+    "parenleftbt" => '\u{239D}', // Adobe's U+F8ED
+    "parenleftex" => '\u{239C}', // Adobe's U+F8EC
     "parenleftinferior" => '\u{208D}',
     "parenleftmonospace" => '\u{FF08}',
     "parenleftsmall" => '\u{FE59}',
     "parenleftsuperior" => '\u{207D}',
-    "parenlefttp" => '\u{F8EB}',
+    "parenlefttp" => '\u{239B}', // Adobe's U+F8EB
     "parenleftvertical" => '\u{FE35}',
     "parenright" => '\u{0029}',
     "parenrightaltonearabic" => '\u{FD3F}',
-    "parenrightbt" => '\u{F8F8}',
-    "parenrightex" => '\u{F8F7}',
+    "parenrightbt" => '\u{23A0}', // Adobe's U+F8F8
+    "parenrightex" => '\u{239F}', // Adobe's U+F8F7
     "parenrightinferior" => '\u{208E}',
     "parenrightmonospace" => '\u{FF09}',
     "parenrightsmall" => '\u{FE5A}',
     "parenrightsuperior" => '\u{207E}',
-    "parenrighttp" => '\u{F8F6}',
+    "parenrighttp" => '\u{239E}', // Adobe's U+F8F6
     "parenrightvertical" => '\u{FE36}',
     "partialdiff" => '\u{2202}',
     "paseqhebrew" => '\u{05C0}',
@@ -3218,7 +3225,7 @@ pub(crate) static ADOBE_GLYPH_LIST: phf::Map<&'static str, char> = phf_map! {
     "racute" => '\u{0155}',
     "radeva" => '\u{0930}',
     "radical" => '\u{221A}',
-    "radicalex" => '\u{F8E5}',
+    "radicalex" => '\u{203E}', // Adobe's U+F8E5
     "radoverssquare" => '\u{33AE}',
     "radoverssquaredsquare" => '\u{33AF}',
     "radsquare" => '\u{33AD}',
@@ -3246,8 +3253,8 @@ pub(crate) static ADOBE_GLYPH_LIST: phf::Map<&'static str, char> = phf_map! {
     "reflexsubset" => '\u{2286}',
     "reflexsuperset" => '\u{2287}',
     "registered" => '\u{00AE}',
-    "registersans" => '\u{F8E8}',
-    "registerserif" => '\u{F6DA}',
+    "registersans" => '\u{00AE}', // Adobe's U+F8E8
+    "registerserif" => '\u{00AE}', // Adobe's U+F6DA
     "reharabic" => '\u{0631}',
     "reharmenian" => '\u{0580}',
     "rehfinalarabic" => '\u{FEAE}',
@@ -3827,8 +3834,8 @@ pub(crate) static ADOBE_GLYPH_LIST: phf::Map<&'static str, char> = phf_map! {
     "tpalatalhook" => '\u{01AB}',
     "tparen" => '\u{24AF}',
     "trademark" => '\u{2122}',
-    "trademarksans" => '\u{F8EA}',
-    "trademarkserif" => '\u{F6DB}',
+    "trademarksans" => '\u{2122}', // Adobe's U+F8EA
+    "trademarkserif" => '\u{2122}', // Adobe's U+F6DB
     "tretroflexhook" => '\u{0288}',
     "triagdn" => '\u{25BC}',
     "triaglf" => '\u{25C4}',
@@ -4290,3 +4297,42 @@ pub(crate) static ADOBE_GLYPH_LIST: phf::Map<&'static str, char> = phf_map! {
 };
 
 // Total entries: 4281
+
+/// The glyph name and the character for one of the private-use code points
+/// the Adobe Glyph List gives a glyph Unicode has since encoded (the entries
+/// marked above): `U+F8F1` is `bracelefttp`, U+23A7. `None` for any other
+/// code point.
+pub(crate) fn encoded_private_use_glyph(code_point: char) -> Option<(&'static str, char)> {
+    Some(match code_point {
+        '\u{F6D9}' => ("copyrightserif", '\u{00A9}'),
+        '\u{F6DA}' => ("registerserif", '\u{00AE}'),
+        '\u{F6DB}' => ("trademarkserif", '\u{2122}'),
+        '\u{F8E5}' => ("radicalex", '\u{203E}'),
+        '\u{F8E6}' => ("arrowvertex", '\u{23D0}'),
+        '\u{F8E7}' => ("arrowhorizex", '\u{23AF}'),
+        '\u{F8E8}' => ("registersans", '\u{00AE}'),
+        '\u{F8E9}' => ("copyrightsans", '\u{00A9}'),
+        '\u{F8EA}' => ("trademarksans", '\u{2122}'),
+        '\u{F8EB}' => ("parenlefttp", '\u{239B}'),
+        '\u{F8EC}' => ("parenleftex", '\u{239C}'),
+        '\u{F8ED}' => ("parenleftbt", '\u{239D}'),
+        '\u{F8EE}' => ("bracketlefttp", '\u{23A1}'),
+        '\u{F8EF}' => ("bracketleftex", '\u{23A2}'),
+        '\u{F8F0}' => ("bracketleftbt", '\u{23A3}'),
+        '\u{F8F1}' => ("bracelefttp", '\u{23A7}'),
+        '\u{F8F2}' => ("braceleftmid", '\u{23A8}'),
+        '\u{F8F3}' => ("braceleftbt", '\u{23A9}'),
+        '\u{F8F4}' => ("braceex", '\u{23AA}'),
+        '\u{F8F5}' => ("integralex", '\u{23AE}'),
+        '\u{F8F6}' => ("parenrighttp", '\u{239E}'),
+        '\u{F8F7}' => ("parenrightex", '\u{239F}'),
+        '\u{F8F8}' => ("parenrightbt", '\u{23A0}'),
+        '\u{F8F9}' => ("bracketrighttp", '\u{23A4}'),
+        '\u{F8FA}' => ("bracketrightex", '\u{23A5}'),
+        '\u{F8FB}' => ("bracketrightbt", '\u{23A6}'),
+        '\u{F8FC}' => ("bracerighttp", '\u{23AB}'),
+        '\u{F8FD}' => ("bracerightmid", '\u{23AC}'),
+        '\u{F8FE}' => ("bracerightbt", '\u{23AD}'),
+        _ => return None,
+    })
+}

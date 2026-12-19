@@ -15,10 +15,16 @@ pub struct RunLengthDecoder;
 
 impl StreamDecoder for RunLengthDecoder {
     fn decode(&self, input: &[u8]) -> Result<Vec<u8>> {
+        // A two-byte run writes 128 bytes, so the output can be 64 times the
+        // input; it is stopped at the decompression limit as it grows.
+        let limit = super::flate::decompression_limit();
         let mut output = Vec::new();
         let mut i = 0;
 
         while i < input.len() {
+            if output.len() as u64 > limit {
+                return Err(super::flate::limit_reached("RunLengthDecode", limit));
+            }
             let length = input[i];
             i += 1;
 
@@ -28,11 +34,13 @@ impl StreamDecoder for RunLengthDecoder {
                     let count = length as usize + 1;
 
                     if i + count > input.len() {
-                        return Err(Error::Decode(format!(
-                            "RunLengthDecode: not enough data for literal run (need {}, have {})",
-                            count,
-                            input.len() - i
-                        )));
+                        // The bytes that are there are data; the rest of
+                        // the run, and of the stream, is lost.
+                        output.extend_from_slice(&input[i..]);
+                        return recovered_prefix(
+                            output,
+                            format!("a literal run of {count} bytes has {} left", input.len() - i),
+                        );
                     }
 
                     output.extend_from_slice(&input[i..i + count]);
@@ -47,9 +55,7 @@ impl StreamDecoder for RunLengthDecoder {
                     let count = 257 - length as usize;
 
                     if i >= input.len() {
-                        return Err(Error::Decode(
-                            "RunLengthDecode: missing byte for run".to_string(),
-                        ));
+                        return recovered_prefix(output, "a repeat run has no byte".to_string());
                     }
 
                     let byte = input[i];
@@ -57,6 +63,9 @@ impl StreamDecoder for RunLengthDecoder {
                     output.resize(output.len() + count, byte);
                 },
             }
+        }
+        if output.len() as u64 > limit {
+            return Err(super::flate::limit_reached("RunLengthDecode", limit));
         }
 
         Ok(output)
@@ -67,8 +76,45 @@ impl StreamDecoder for RunLengthDecoder {
     }
 }
 
+/// A stream cut short (§7.4.5 says nothing of recovery): the bytes decoded
+/// before the fault are the stream, as LZWDecode keeps its prefix, and the
+/// loss is reported. Nothing decoded is still an error.
+fn recovered_prefix(output: Vec<u8>, fault: String) -> Result<Vec<u8>> {
+    if output.is_empty() {
+        return Err(Error::Decode(format!("RunLengthDecode: {fault}")));
+    }
+    let message = format!(
+        "RunLengthDecode stream recovered only in part, the rest is lost: {} bytes decoded \
+         before the fault ({fault})",
+        output.len()
+    );
+    log::warn!("{message}");
+    crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
+        category: crate::extractors::warnings::WarningCategory::ContentSkipped,
+        page: None,
+        message,
+        spec_section: Some("7.4.5"),
+    });
+    Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn test_a_literal_run_cut_short_keeps_the_bytes_before_and_in_it() {
+        assert_eq!(RunLengthDecoder.decode(&[4, b'H', b'e']).unwrap(), b"He");
+    }
+
+    #[test]
+    fn test_a_repeat_run_with_no_byte_keeps_the_bytes_before_it() {
+        assert_eq!(RunLengthDecoder.decode(&[1, b'O', b'K', 250]).unwrap(), b"OK");
+    }
+
+    #[test]
+    fn test_a_stream_with_nothing_decoded_is_still_an_error() {
+        assert!(RunLengthDecoder.decode(&[250]).is_err());
+    }
     use super::*;
 
     #[test]
@@ -139,10 +185,9 @@ mod tests {
     #[test]
     fn test_runlength_decode_insufficient_data_literal() {
         let decoder = RunLengthDecoder;
-        // Says copy 5 bytes but only provides 3
+        // Says copy 5 bytes but only provides 3: those 3 are the stream.
         let input = vec![4, b'A', b'B', b'C'];
-        let result = decoder.decode(&input);
-        assert!(result.is_err());
+        assert_eq!(decoder.decode(&input).unwrap(), b"ABC");
     }
 
     #[test]

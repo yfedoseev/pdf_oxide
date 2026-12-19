@@ -1,0 +1,115 @@
+//! A removed page leaves nothing of itself in the saved file.
+//!
+//! Removing a page took it out of the page tree the save writes, but the save
+//! decided what else to write by walking the *source* document: the source
+//! page tree still listed the removed page, and a save without garbage
+//! collection writes every source object anyway. The removed page's object,
+//! its content stream and its annotations went out whole — the deleted text
+//! one decompression away — and the catalog's `/AcroForm /Fields` still named
+//! its form field, which reopening the one-page document returned.
+//!
+//! What only the removed page reaches is now left out of the save, and its
+//! fields leave the form. What a surviving page shares — a font — stays.
+
+use pdf_oxide::editor::DocumentEditor;
+use pdf_oxide::object::{Object, ObjectRef};
+
+fn fixture() -> Vec<u8> {
+    let first = "BT /F1 12 Tf 72 720 Td (ALPHA-DELETED-TEXT) Tj ET";
+    let second = "BT /F1 12 Tf 72 720 Td (BETA-KEPT-TEXT) Tj ET";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [7 0 R] >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R /Annots [7 0 R] \
+         /Resources << /Font << /F1 8 0 R >> >> >>"
+            .to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R \
+         /Resources << /Font << /F1 8 0 R >> >> >>"
+            .to_string(),
+        format!("<< /Length {} >>\nstream\n{first}\nendstream", first.len()),
+        format!("<< /Length {} >>\nstream\n{second}\nendstream", second.len()),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (tf) /V (FIELD-ON-DELETED-PAGE) \
+         /Rect [72 600 300 620] /P 3 0 R >>"
+            .to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    let n = objects.len() + 1;
+    pdf.extend_from_slice(format!("xref\n0 {n}\n0000000000 65535 f \n").as_bytes());
+    for off in &offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
+
+fn every_object_decoded(doc: &pdf_oxide::PdfDocument) -> Vec<u8> {
+    fn strings(obj: &Object, out: &mut Vec<u8>) {
+        match obj {
+            Object::String(s) => {
+                out.extend_from_slice(s);
+                out.push(b' ');
+            },
+            Object::Array(a) => a.iter().for_each(|o| strings(o, out)),
+            Object::Dictionary(d) => d.values().for_each(|o| strings(o, out)),
+            Object::Stream { dict, .. } => dict.values().for_each(|o| strings(o, out)),
+            _ => {},
+        }
+    }
+    let mut all = Vec::new();
+    for id in doc.all_object_ids() {
+        let Ok(obj) = doc.load_object(ObjectRef::new(id, 0)) else {
+            continue;
+        };
+        strings(&obj, &mut all);
+        if let Ok(data) = obj.decode_stream_data() {
+            all.extend_from_slice(&data);
+        }
+    }
+    all
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|w| w == needle.as_bytes())
+}
+
+#[test]
+fn test_the_removed_page_and_its_field_are_not_saved() {
+    let mut editor = DocumentEditor::from_bytes(fixture()).expect("fixture opens");
+    editor.remove_page(0).expect("remove");
+    let saved = editor.save_to_bytes().expect("save");
+    let doc = pdf_oxide::PdfDocument::from_bytes(saved).expect("saved file reopens");
+    assert_eq!(doc.page_count().unwrap(), 1);
+    let everything = every_object_decoded(&doc);
+    assert!(
+        !contains(&everything, "ALPHA-DELETED-TEXT"),
+        "the removed page's content was saved"
+    );
+    assert!(
+        !contains(&everything, "FIELD-ON-DELETED-PAGE"),
+        "the removed page's field was saved"
+    );
+    assert!(contains(&everything, "BETA-KEPT-TEXT"), "the kept page's content is saved");
+    let fields = doc
+        .catalog()
+        .ok()
+        .and_then(|c| c.as_dict().and_then(|d| d.get("AcroForm")).cloned())
+        .and_then(|a| match a {
+            Object::Reference(r) => doc.load_object(r).ok(),
+            other => Some(other),
+        })
+        .and_then(|a| a.as_dict().and_then(|d| d.get("Fields")).cloned())
+        .and_then(|f| f.as_array().map(|a| a.len()))
+        .unwrap_or(0);
+    assert_eq!(fields, 0, "the form still lists the removed page's field");
+}

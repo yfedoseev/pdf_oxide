@@ -82,8 +82,28 @@ impl LayoutObjectSpatial for TextChar {
 }
 
 impl LayoutObjectSpatial for TextSpan {
+    /// The rectangle the run **displays** in, not the one it is stored in.
+    ///
+    /// A region query answers "what does the reader see here", so it has to be
+    /// asked in the frame the reader sees. `TextSpan::bbox` holds the extents in
+    /// the unrotated frame: a run drawn with `Tm [0 18 -18 0]` advances along
+    /// page *y*, so its advance lands in `height` while `width` carries only the
+    /// font size. Filtering on that rectangle answered region queries about a
+    /// wide, short box where the run is tall and narrow.
+    ///
+    /// It also broke the obvious round trip — take the rectangle the library
+    /// reports for a span, ask for the spans in it — because `page_bbox()` had
+    /// call sites only in the bindings and nothing internal read it. The
+    /// three path-side queries were already right: `extract_paths_in_rect`,
+    /// `extract_rects_in_rect` and `extract_lines_in_rect` all filter on
+    /// [`crate::elements::PathContent::rendered_bbox`], which is this accessor
+    /// for paths. Only the text side read the stored rectangle.
+    ///
+    /// Upright pages cannot move: `page_bbox()` returns `bbox` unchanged at
+    /// `rotation_degrees == 0`, which is every run on a page with no rotated
+    /// text.
     fn bbox(&self) -> Rect {
-        self.bbox
+        self.page_bbox()
     }
 }
 

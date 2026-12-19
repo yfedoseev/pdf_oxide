@@ -57,18 +57,32 @@ What landed:
 
 - `display`: `block`, `inline`, `inline-block`, `flex`, `grid`,
   `table`, `list-item`, `none`, `contents`, all internal table parts
-- `position`: `static`, `relative`, `absolute`, `fixed`, `sticky`
+- `position`: `static`, `relative`, `absolute`, `fixed` (placed once, on the
+  first page), `sticky`
 - `width`, `height`, `min-*`, `max-*` in every unit (px/pt/pc/in/cm/mm/em/rem/ex/ch/vw/vh/vmin/vmax/%)
 - Margins (incl. `auto`), padding, border, border-radius, box-sizing
 - Block + flex + grid via Taffy (block, flex, grid features)
 - Inline formatting with UAX #14 line breaks via `unicode-linebreak`
 - `text-align`: `left`/`right`/`center`/`justify`/`start`/`end`
 - `white-space`: `normal`/`nowrap`/`pre`/`pre-wrap`/`pre-line`
-- Float / clear scaffolding (line-shortening data path lands; full
-  float-aware wrapping in v0.3.36)
+- `float` / `clear`: lines beside a float are shortened, and move below it
+  when a word does not fit; a float after text in its line is placed below
+  that text (with a warning); floats paint over the blocks after them
 - Margin collapsing per CSS 2.1 §8.3.1
-- Multi-column (`column-count`/`column-width`/`column-gap`)
-- Table layout (auto + fixed algorithms)
+- Multi-column (`column-count`/`column-width`/`columns`/`column-gap`),
+  balanced; `column-rule` is not drawn, `column-span: all` is not laid out
+  and a multi-column box taller than a page is balanced as one box (each
+  raises a warning)
+- `z-index` stacking contexts (positioned boxes, flex and grid items)
+- Table layout, with `border-spacing` and `border-collapse: collapse`
+- `inline-block` (and `inline-flex` / `inline-grid` / `inline-table`),
+  shrink-to-fit, on the baseline of its last line
+- Inline `<img>` sized by CSS, its `width`/`height` attributes or its
+  pixels; backgrounds, borders and padding of inline elements on every line
+  they span; `::before` / `::after` of inline elements in their line
+- `position: sticky`, laid out at the page's first scroll position
+- Borders in their width and colour per side; styles other than solid are
+  drawn solid (with a warning)
 
 ### Typography & colour
 
@@ -87,11 +101,17 @@ What landed:
 
 ### At-rules
 
-- `@media print` (always true) and `@media (min/max-width|height: …)`
-- `@page { size; margin; … }` plus `:first` / `:left` / `:right` /
-  `:blank` selectors and margin boxes
-- `@font-face` with `local()` and `url(...) format(...)` sources
-- `@import` (URLs forwarded; local files resolved)
+- `@media print` (always true) and `@media (min/max-width|height: …)`,
+  measured against the page's content box
+- `@page { size; margin }` without a selector: `size` takes lengths or
+  `A5`/`A4`/`A3`/`B5`/`B4`/`JIS-B5`/`JIS-B4`/`letter`/`legal`/`ledger`
+  with `portrait`/`landscape`. Every page takes the same size; rules for
+  `:first` / `:left` / `:right` / `:blank`, and margin boxes, are not
+  applied and raise a warning
+- `@font-face` whose `local()` source names a font you registered gives
+  that font another family name. The converter reads no files: a face
+  with only `url(...)` sources raises a warning; register its bytes instead
+- `@import` is not loaded (a warning names it); pass its CSS in
 - `@supports (property: value)` evaluated against our supported set
 - `@keyframes` parsed and ignored (no animations in paged output)
 

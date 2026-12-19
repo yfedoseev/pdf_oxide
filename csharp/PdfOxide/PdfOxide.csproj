@@ -1,10 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <!-- Target Frameworks: LibraryImport source generator requires
-         net7.0+, and all of netstandard2.1 / net5.0 / net6.0 are out of
-         Microsoft support. Ship the two current LTS runtimes only —
-         net8.0 is supported through Nov 2026, net10.0 through Nov 2028. -->
-    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <!-- Target Framework: LibraryImport source generator requires net7.0+,
+         and net8.0 left Microsoft support on 2026-11-10. Ship the current
+         LTS runtime, net10.0 (supported through Nov 2028). -->
+    <TargetFramework>net10.0</TargetFramework>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -19,24 +18,24 @@
     <!-- NuGet Package Configuration -->
     <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
     <PackageId>PdfOxide</PackageId>
-    <Version>0.3.78</Version>
+    <Version>0.3.79</Version>
     <Title>PdfOxide</Title>
     <Authors>pdf_oxide Contributors</Authors>
     <Company>pdf_oxide Project</Company>
     <Product>pdf_oxide</Product>
 
     <!-- Package Description and Metadata -->
-    <Description>The fastest .NET PDF library — 0.8ms mean, 5× faster than the industry leaders, 100% pass rate on 3,830 real-world PDFs. Idiomatic C# APIs for reading, creating, and editing PDFs: text extraction, format conversion (Markdown/HTML), element and annotation access, full-text search, and async operations.</Description>
-    <Summary>The fastest .NET PDF library — 5× faster than the industry leaders, 100% pass rate on 3,830 real-world PDFs</Summary>
+    <Description>The fastest .NET PDF library — median 0.8 ms per document and 5× faster than the industry leaders on 3,830 conformance and regression PDFs, all of which pass. Idiomatic C# APIs for reading, creating, and editing PDFs: text extraction, format conversion (Markdown/HTML), element and annotation access, full-text search, and async operations.</Description>
+    <Summary>The fastest .NET PDF library — 5× faster than the industry leaders on 3,830 conformance and regression PDFs, all of which pass</Summary>
     <PackageReadmeFile>README.md</PackageReadmeFile>
 
     <!-- Release Notes -->
     <PackageReleaseNotes>
-v0.3.30 — NativeAOT + LibraryImport migration (#333) + v0.3.30 shipping fixes
+v0.3.30 — NativeAOT + LibraryImport migration + v0.3.30 shipping fixes
 - v0.3.30 was canceled mid-release after the release pipeline surfaced
   binding.gyp framework wiring, binding.cc C++20 syntax, and a
   go/.gitignore negation that silently blocked the Go staticlib commits.
-  v0.3.30 rolls the same feature set (#311-#335) forward with those three
+  v0.3.30 rolls the same feature set forward with those three
   bugs fixed; no v0.3.30 artifact was ever published to NuGet.
 - Migrated all 881 native declarations from DllImport to LibraryImport
   so the binding is NativeAOT-publish-ready and trim-safe.
@@ -90,23 +89,17 @@ v0.3.30 — NativeAOT + LibraryImport migration (#333) + v0.3.30 shipping fixes
 
     <!--
       Warning suppressions for v0.3.24 first release. These are code-hygiene
-      warnings (missing XML docs, nullable annotations, malformed XML fragments)
-      that don't affect runtime behavior. They will be tightened over subsequent
-      releases rather than blocking the initial ship.
+      warnings (missing XML docs, malformed XML fragments)
+      that don't affect runtime behavior. Nullable warnings are not suppressed.
 
       CS1591 — missing XML comment for publicly visible type or member
       CS1570 — XML comment has badly formed XML
       CS1573 — parameter has no matching param tag in XML comment
       CS1574 — XML comment has cref attribute that could not be resolved
-      CS8618 — non-nullable field/property uninitialized (we rely on builder-set defaults)
-      CS8603 — possible null reference return
-      CS8600 — converting null literal or possible null value to non-nullable type
-      CS8604 — possible null reference argument
-      CS8625 — cannot convert null literal to non-nullable reference type
-      CS8629 — nullable value type may be null
-      CS8765 — nullability of parameter does not match overridden member
     -->
-    <NoWarn>$(NoWarn);CS1591;CS1570;CS1573;CS1574;CS8618;CS8603;CS8600;CS8604;CS8625;CS8629;CS8765</NoWarn>
+    <NoWarn>$(NoWarn);CS1591;CS1570;CS1573;CS1574</NoWarn>
+    <!-- Nullable diagnostics are on and fail the build, so new code keeps the annotations honest. -->
+    <WarningsAsErrors>$(WarningsAsErrors);nullable</WarningsAsErrors>
 
     <!-- Code Generation and Safety -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -168,9 +161,9 @@ v0.3.30 — NativeAOT + LibraryImport migration (#333) + v0.3.30 shipping fixes
     <InternalsVisibleTo Include="PdfOxide.Tests" />
   </ItemGroup>
 
-  <!-- No framework-conditional package references needed: net8.0+ includes
+  <!-- No framework-conditional package references needed: net10.0 includes
        System.Collections.Immutable, Microsoft.Bcl.AsyncInterfaces (built in
-       via BCL), and System.Text.Json out of the box. #333 dropped all
+       via BCL), and System.Text.Json out of the box. The NativeAOT migration dropped all
        netstandard targets, so this ItemGroup is gone. -->
 
 

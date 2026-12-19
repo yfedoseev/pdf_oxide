@@ -5,7 +5,7 @@
 package fyi.oxide.pdf.annotation;
 
 /**
- * PDF annotation subtype enum per ISO 32000-1 §12.5. v0.3.53 ships
+ * PDF annotation subtype enum per ISO 32000-1 §12.5. this enum covers
  * the most common types; the {@link #OTHER} bucket holds any
  * subtype pdf_oxide recognises but Java hasn't subclassed.
  */

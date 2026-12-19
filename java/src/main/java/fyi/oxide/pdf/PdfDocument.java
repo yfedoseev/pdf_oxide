@@ -10,10 +10,14 @@ import fyi.oxide.pdf.internal.NativeLoader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.LongConsumer;
+import java.util.function.LongFunction;
 
 /**
  * The primary read-only entry point to a PDF.
@@ -34,9 +38,18 @@ import java.util.concurrent.atomic.AtomicLong;
  * callers must not rely on it for timely cleanup; it runs on a
  * dedicated thread with no ordering guarantees.
  *
- * <p><b>Thread safety.</b> Instances are <b>not thread-safe</b>.
- * Open one document per worker. (Stateless static helpers like
- * {@link MarkdownConverter} and {@link PdfValidator} are thread-safe.)
+ * <p><b>Thread safety.</b> One instance can be shared between threads.
+ * Reads (text, Markdown, HTML, rendering, search, page content) run
+ * concurrently. {@link #close()}, {@link #authenticate}, search-index
+ * changes, draining structured warnings and the {@link PdfValidator}
+ * checks run exclusively: they wait for the calls already running and
+ * make later calls wait. Every call blocks the calling thread until the
+ * native work finishes; there is no cancellation of a running call. The
+ * {@code *Async} methods ({@link #extractTextAsync(int)},
+ * {@link #toMarkdownAsync()}, {@link #renderAsync(int)}, ...) run the same
+ * call on an executor and return a {@link java.util.concurrent.CompletableFuture}
+ * (see {@link PdfExecutors}). A call made after {@code close()} throws
+ * {@link PdfInvalidStateException}.
  *
  * <p><b>Convenience helpers.</b> {@link #extractText(String)},
  * {@link #extractMarkdown(String)} and {@link #extractAuto(String)}
@@ -72,6 +85,15 @@ public final class PdfDocument implements AutoCloseable {
      * GC-eligible once user code drops it.
      */
     private final AtomicLong handleState;
+
+    /**
+     * Orders native calls against {@link #close()}. Reads share the read
+     * lock, so concurrent reads stay concurrent; {@code close()} and the
+     * calls that mutate or take the document mutably take the write lock,
+     * so the handle is never freed under a running call and two mutable
+     * calls never overlap.
+     */
+    private final ReentrantReadWriteLock callLock = new ReentrantReadWriteLock();
 
     /** Cleaner registration for leak detection. */
     private final Cleaner.Cleanable cleanable;
@@ -209,7 +231,7 @@ public final class PdfDocument implements AutoCloseable {
      */
     public boolean authenticate(byte[] password) {
         Objects.requireNonNull(password, "password");
-        return nativeAuthenticate(checkHandle(), password);
+        return withExclusiveHandle(nativePtr -> nativeAuthenticate(nativePtr, password));
     }
 
     /** Convenience: {@code authenticate(password.getBytes(StandardCharsets.UTF_8))}. */
@@ -218,16 +240,289 @@ public final class PdfDocument implements AutoCloseable {
         return authenticate(password.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
+    /** The PDF header version of a document. */
+    public static final class Version {
+        private final int major;
+        private final int minor;
+
+        Version(int major, int minor) {
+            this.major = major;
+            this.minor = minor;
+        }
+
+        public int major() {
+            return major;
+        }
+
+        public int minor() {
+            return minor;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (!(other instanceof Version)) {
+                return false;
+            }
+            Version v = (Version) other;
+            return v.major == major && v.minor == minor;
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * major + minor;
+        }
+
+        @Override
+        public String toString() {
+            return major + "." + minor;
+        }
+    }
+
+    /**
+     * @return the PDF header version (for example 1.7 is {@code Version(1, 7)}).
+     * @throws PdfInvalidStateException if this document has been closed.
+     */
+    public Version version() {
+        int packed = withHandle(nativePtr -> nativeVersion(nativePtr));
+        return new Version(packed >> 8, packed & 0xFF);
+    }
+
+    /**
+     * @return {@code true} if the document has an encryption dictionary.
+     * @throws PdfInvalidStateException if this document has been closed.
+     */
+    public boolean isEncrypted() {
+        return withHandle(nativePtr -> nativeIsEncrypted(nativePtr));
+    }
+
+    /**
+     * @return {@code true} if the document carries a logical structure tree (a tagged PDF).
+     * @throws PdfInvalidStateException if this document has been closed.
+     */
+    public boolean hasStructureTree() {
+        return withHandle(nativePtr -> nativeHasStructureTree(nativePtr));
+    }
+
+    /**
+     * @return the plain text of the whole document, pages separated as in the other bindings.
+     * @throws PdfInvalidStateException if this document has been closed.
+     */
+    public String toPlainText() {
+        return withHandle(nativePtr -> nativeToPlainText(nativePtr));
+    }
+
+    /**
+     * One read of the C ABI's {@code pdf_document_read_json}: JSON text in the
+     * shape of the Rust type, byte strings as base64.
+     */
+    private String readJson(String name, int pageIndex, @org.jspecify.annotations.Nullable String arg) {
+        return withHandle(nativePtr -> nativeReadJson(nativePtr, name, pageIndex, arg));
+    }
+
+    /** The document information with the XMP metadata's precedence applied. @return the JSON text. */
+    public String effectiveMetadataJson() {
+        return readJson("effective_metadata", -1, null);
+    }
+
+    /** The trailer /ID pair as two base64 strings, or null. @return the JSON text. */
+    public String fileIdentifierJson() {
+        return readJson("file_identifier", -1, null);
+    }
+
+    /** The optional content properties (/OCProperties), or null. @return the JSON text. */
+    public String optionalContentJson() {
+        return readJson("optional_content", -1, null);
+    }
+
+    /** The catalog's additional actions (/AA) as [{event, action}]. @return the JSON text. */
+    public String documentAdditionalActionsJson() {
+        return readJson("document_actions", -1, null);
+    }
+
+    /** The /Lock and /SV entries of each signature field. @return the JSON text. */
+    public String signatureFieldConstraintsJson() {
+        return readJson("signature_field_constraints", -1, null);
+    }
+
+    /** The developer extensions the catalog declares (/Extensions). @return the JSON text. */
+    public String pdfExtensionsJson() {
+        return readJson("extensions", -1, null);
+    }
+
+    /** The items of a portable collection. @return the JSON text. */
+    public String collectionItemsJson() {
+        return readJson("collection_items", -1, null);
+    }
+
+    /** The alternate presentations (slide shows). @return the JSON text. */
+    public String alternatePresentationsJson() {
+        return readJson("alternate_presentations", -1, null);
+    }
+
+    /** The related-files arrays (/RF) of the embedded files. @return the JSON text. */
+    public String relatedFilesJson() {
+        return readJson("related_files", -1, null);
+    }
+
+    /** The document-level JavaScript as [{name, script}]. @return the JSON text. */
+    public String documentJavascriptJson() {
+        return readJson("document_javascript", -1, null);
+    }
+
+    /** The web capture information, or null. @return the JSON text. */
+    public String webCaptureJson() {
+        return readJson("web_capture", -1, null);
+    }
+
+    /** The entries of one name tree, by its key (Dests, AP, JavaScript, Pages, Templates, IDS, URLS, EmbeddedFiles, AlternatePresentations, Renditions). @return the JSON text. */
+    public String nameTreeJson(String tree) {
+        return readJson("name_tree", -1, java.util.Objects.requireNonNull(tree, "tree"));
+    }
+
+    /** The structure element with this /ID, or null. @return the JSON text ({@code null} JSON when there is none). */
+    public String structureElementByIdJson(String id) {
+        return readJson("structure_element", -1, java.util.Objects.requireNonNull(id, "id"));
+    }
+
+    /** The associated files (/AF) of a page, or of the document when no page is given. @return the document's, as JSON text. */
+    public String associatedFilesJson() {
+        return readJson("associated_files", -1, null);
+    }
+
+    /** The associated files (/AF) of a page, or of the document when no page is given. @param pageIndex 0-based page index. @return the page's, as JSON text. */
+    public String associatedFilesJson(int pageIndex) {
+        return readJson("associated_files", pageIndex, null);
+    }
+
+    /** The page-piece data (/PieceInfo) of a page, or of the document when no page is given. @return the document's, as JSON text. */
+    public String pieceInfoJson() {
+        return readJson("piece_info", -1, null);
+    }
+
+    /** The page-piece data (/PieceInfo) of a page, or of the document when no page is given. @param pageIndex 0-based page index. @return the page's, as JSON text. */
+    public String pieceInfoJson(int pageIndex) {
+        return readJson("piece_info", pageIndex, null);
+    }
+
+    /** The page's own XMP metadata, or null. @param pageIndex 0-based page index. @return the JSON text. */
+    public String pageXmpMetadataJson(int pageIndex) {
+        return readJson("xmp_metadata", pageIndex, null);
+    }
+
+    /** The page's thumbnail as {width, height, png}, or null. @param pageIndex 0-based page index. @return the JSON text. */
+    public String pageThumbnailJson(int pageIndex) {
+        return readJson("thumbnail", pageIndex, null);
+    }
+
+    /** The page's transition (/Trans), or null. @param pageIndex 0-based page index. @return the JSON text. */
+    public String pageTransitionJson(int pageIndex) {
+        return readJson("transition", pageIndex, null);
+    }
+
+    /** The page's user unit (/UserUnit, 1 when absent). @param pageIndex 0-based page index. @return the JSON text. */
+    public String pageUserUnitJson(int pageIndex) {
+        return readJson("user_unit", pageIndex, null);
+    }
+
+    /** The page's tab order (/Tabs), or null. @param pageIndex 0-based page index. @return the JSON text. */
+    public String pageTabOrderJson(int pageIndex) {
+        return readJson("tab_order", pageIndex, null);
+    }
+
+    /** The page's display duration in seconds (/Dur), or null. @param pageIndex 0-based page index. @return the JSON text. */
+    public String pageDisplayDurationJson(int pageIndex) {
+        return readJson("display_duration", pageIndex, null);
+    }
+
+    /** The page's modification date (/LastModified), or null. @param pageIndex 0-based page index. @return the JSON text. */
+    public String pageLastModifiedJson(int pageIndex) {
+        return readJson("last_modified", pageIndex, null);
+    }
+
+    /** The font descriptors of the page's fonts. @param pageIndex 0-based page index. @return the JSON text. */
+    public String pageFontDescriptorsJson(int pageIndex) {
+        return readJson("font_descriptors", pageIndex, null);
+    }
+
+    /** The page's viewports (/VP) and their measures. @param pageIndex 0-based page index. @return the JSON text. */
+    public String pageViewportsJson(int pageIndex) {
+        return readJson("viewports", pageIndex, null);
+    }
+
+    /** The page's separation information, or null. @param pageIndex 0-based page index. @return the JSON text. */
+    public String separationInfoJson(int pageIndex) {
+        return readJson("separation_info", pageIndex, null);
+    }
+
+    /** The page's box colour information, or null. @param pageIndex 0-based page index. @return the JSON text. */
+    public String pageBoxColorInfoJson(int pageIndex) {
+        return readJson("box_color_info", pageIndex, null);
+    }
+
+    /** The page's additional actions (/AA) as [{event, action}]. @param pageIndex 0-based page index. @return the JSON text. */
+    public String pageAdditionalActionsJson(int pageIndex) {
+        return readJson("page_actions", pageIndex, null);
+    }
+
+    /** The page's 3D annotations. @param pageIndex 0-based page index. @return the JSON text. */
+    public String threeDJson(int pageIndex) {
+        return readJson("three_d", pageIndex, null);
+    }
+
+    /** The page's rich media annotations. @param pageIndex 0-based page index. @return the JSON text. */
+    public String richMediaJson(int pageIndex) {
+        return readJson("rich_media", pageIndex, null);
+    }
+
+    private String convert(int kind, int pageIndex, boolean all, java.util.Map<String, ?> options) {
+        String json = new org.json.JSONObject(java.util.Objects.requireNonNull(options, "options")).toString();
+        return withHandle(nativePtr -> nativeConvertWithOptions(nativePtr, kind, pageIndex, json, all));
+    }
+
+    /**
+     * Convert one page to Markdown with {@code options}, the
+     * {@code ConversionOptions} fields by their Rust names (e.g.
+     * {@code include_artifacts}); an unknown key throws.
+     */
+    public String toMarkdown(int pageIndex, java.util.Map<String, ?> options) {
+        return convert(0, pageIndex, false, options);
+    }
+
+    /** Convert one page to HTML with {@code options}. */
+    public String toHtml(int pageIndex, java.util.Map<String, ?> options) {
+        return convert(1, pageIndex, false, options);
+    }
+
+    /** Convert one page to plain text with {@code options}. */
+    public String toPlainText(int pageIndex, java.util.Map<String, ?> options) {
+        return convert(2, pageIndex, false, options);
+    }
+
+    /** Convert every page to Markdown with {@code options}. */
+    public String toMarkdown(java.util.Map<String, ?> options) {
+        return convert(0, 0, true, options);
+    }
+
+    /** Convert every page to HTML with {@code options}. */
+    public String toHtml(java.util.Map<String, ?> options) {
+        return convert(1, 0, true, options);
+    }
+
+    /** Convert every page to plain text with {@code options}. */
+    public String toPlainText(java.util.Map<String, ?> options) {
+        return convert(2, 0, true, options);
+    }
+
     /**
      * @return the number of pages in the document.
      * @throws PdfInvalidStateException if this document has been closed.
      */
     public int pageCount() {
-        return nativePageCount(checkHandle());
+        return withHandle(nativePtr -> nativePageCount(nativePtr));
     }
 
     /**
-     * Auto-routed extraction for a single page (v0.3.51 #517).
+     * Auto-routed extraction for a single page (v0.3.51).
      * Returns native text-layer content when present, OCR text for
      * scanned regions when the {@code ocr} feature is available, and
      * gracefully falls back to native + a logged warning when OCR is
@@ -240,7 +535,7 @@ public final class PdfDocument implements AutoCloseable {
      * @return the extracted text; may be empty if the page has no text.
      */
     public String extractTextAuto(int pageIndex) {
-        return nativeExtractTextAuto(checkHandle(), pageIndex);
+        return withHandle(nativePtr -> nativeExtractTextAuto(nativePtr, pageIndex));
     }
 
     /**
@@ -255,8 +550,8 @@ public final class PdfDocument implements AutoCloseable {
      *
      * @return a JSON array string; never {@code null}.
      */
-    public String structuredWarnings() {
-        return nativeStructuredWarnings(checkHandle());
+    public String structuredWarningsJson() {
+        return withHandle(nativePtr -> nativeStructuredWarnings(nativePtr));
     }
 
     /**
@@ -266,8 +561,35 @@ public final class PdfDocument implements AutoCloseable {
      *
      * @return a JSON array string; never {@code null}.
      */
-    public String takeStructuredWarnings() {
-        return nativeTakeStructuredWarnings(checkHandle());
+    public String takeStructuredWarningsJson() {
+        return withExclusiveHandle(nativePtr -> nativeTakeStructuredWarnings(nativePtr));
+    }
+
+    /**
+     * The document's structured diagnostics as records.
+     * Non-destructive: a later call returns the same entries plus any raised
+     * since.
+     *
+     * <p>Each {@link fyi.oxide.pdf.diagnostic.PdfWarning#category()} is an open
+     * string, never an enum: the underlying set gains variants in minor
+     * releases, and an unrecognised token is returned verbatim rather than
+     * rejected.
+     *
+     * @return an unmodifiable list; never {@code null}.
+     */
+    public java.util.List<fyi.oxide.pdf.diagnostic.PdfWarning> structuredWarnings() {
+        return fyi.oxide.pdf.diagnostic.PdfWarning.parseList(structuredWarningsJson());
+    }
+
+    /**
+     * As {@link #structuredWarnings()}, but drains: the returned entries are
+     * removed, so a batch pipeline can read per document without the sink
+     * growing across the run.
+     *
+     * @return an unmodifiable list; never {@code null}.
+     */
+    public java.util.List<fyi.oxide.pdf.diagnostic.PdfWarning> takeStructuredWarnings() {
+        return fyi.oxide.pdf.diagnostic.PdfWarning.parseList(takeStructuredWarningsJson());
     }
 
     /**
@@ -281,7 +603,7 @@ public final class PdfDocument implements AutoCloseable {
      *         javax.imageio.ImageIO#read(java.io.InputStream)}).
      */
     public byte[] render(int pageIndex) {
-        return nativeRenderPng(checkHandle(), pageIndex, 0);
+        return withHandle(nativePtr -> nativeRenderPng(nativePtr, pageIndex, 0));
     }
 
     /**
@@ -292,7 +614,7 @@ public final class PdfDocument implements AutoCloseable {
      *            Must be positive; {@code &le; 0} uses the default 150.
      */
     public byte[] render(int pageIndex, int dpi) {
-        return nativeRenderPng(checkHandle(), pageIndex, dpi);
+        return withHandle(nativePtr -> nativeRenderPng(nativePtr, pageIndex, dpi));
     }
 
     /**
@@ -300,7 +622,7 @@ public final class PdfDocument implements AutoCloseable {
      *         or {@link java.util.Optional#empty()} if missing.
      */
     public java.util.Optional<String> producer() {
-        return java.util.Optional.ofNullable(nativeProducer(checkHandle()));
+        return java.util.Optional.ofNullable(withHandle(nativePtr -> nativeProducer(nativePtr)));
     }
 
     /**
@@ -308,18 +630,74 @@ public final class PdfDocument implements AutoCloseable {
      *         or {@link java.util.Optional#empty()} if missing.
      */
     public java.util.Optional<String> creator() {
-        return java.util.Optional.ofNullable(nativeCreator(checkHandle()));
+        return java.util.Optional.ofNullable(withHandle(nativePtr -> nativeCreator(nativePtr)));
     }
 
     /**
-     * @return all AcroForm fields in this document. v0.3.53
-     *         limitation: each field's {@code pageIndex} is {@code -1}
+     * The document information dictionary (ISO 32000-1 §14.3.3): title,
+     * author, subject, keywords, creator, producer and the creation and
+     * modification dates (raw PDF date strings, {@code D:YYYYMMDDHHmmSS...}).
+     *
+     * @return the information; an entry the document does not carry is
+     *         {@link java.util.Optional#empty()}.
+     */
+    public fyi.oxide.pdf.metadata.DocumentInfo documentInfo() {
+        String json = withHandle(nativePtr -> nativeDocumentInfo(nativePtr));
+        org.json.JSONObject o = new org.json.JSONObject(json);
+        return new fyi.oxide.pdf.metadata.DocumentInfo(
+                optText(o, "title"),
+                optText(o, "author"),
+                optText(o, "subject"),
+                optText(o, "keywords"),
+                optText(o, "creator"),
+                optText(o, "producer"),
+                optText(o, "creation_date"),
+                optText(o, "mod_date"));
+    }
+
+    private static @org.jspecify.annotations.Nullable String optText(org.json.JSONObject o, String key) {
+        return o.isNull(key) ? null : o.getString(key);
+    }
+
+    /**
+     * The catalog's viewer settings (ISO 32000-1 §7.7.2 Table 28, §12.2
+     * Table 150) as a JSON object: {@code page_mode}, {@code page_layout},
+     * {@code preferences} ({@code hide_toolbar}, {@code fit_window},
+     * {@code right_to_left}, ...), {@code uri_base}, {@code needs_rendering},
+     * {@code requirements}, {@code permissions}, {@code legal} and
+     * {@code collection}. An entry the document leaves out reads as its
+     * default.
+     *
+     * @return a JSON object string; never {@code null}.
+     */
+    public String viewerSettingsJson() {
+        return withHandle(nativePtr -> nativeViewerSettings(nativePtr));
+    }
+
+    /**
+     * What the document does when it is opened (the catalog's
+     * {@code /OpenAction}) as a JSON object: {@code {"kind": "destination",
+     * "destination": ...}} (an {@code explicit} destination has a 0-based
+     * {@code page}, {@code fit} and {@code params}; a {@code named} one a
+     * {@code name}) or {@code {"kind": "action", "action": ...}} (whose
+     * {@code type} is the PDF action name, e.g. {@code URI}).
+     *
+     * @return the JSON, or {@link java.util.Optional#empty()} when the
+     *         document has no open action.
+     */
+    public java.util.Optional<String> openActionJson() {
+        return java.util.Optional.ofNullable(withHandle(nativePtr -> nativeOpenAction(nativePtr)));
+    }
+
+    /**
+     * @return all AcroForm fields in this document.
+     *         Limitation: each field's {@code pageIndex} is {@code -1}
      *         because pdf_oxide's form extractor doesn't yet expose
      *         per-field page placement; the field is identified by
      *         its {@code name} only.
      */
     public java.util.List<fyi.oxide.pdf.form.FormField> formFields() {
-        return nativeFormFields(checkHandle());
+        return withHandle(nativePtr -> nativeFormFields(nativePtr));
     }
 
     /**
@@ -338,7 +716,28 @@ public final class PdfDocument implements AutoCloseable {
     public java.util.List<fyi.oxide.pdf.search.SearchMatch> search(
             String query, boolean caseInsensitive, boolean regex, int maxResults) {
         Objects.requireNonNull(query, "query");
-        return nativeSearch(checkHandle(), query, caseInsensitive, !regex, maxResults);
+        return search(query, caseInsensitive, regex, false, maxResults);
+    }
+
+    private java.util.List<fyi.oxide.pdf.search.SearchMatch> search(
+            String query, boolean caseInsensitive, boolean regex, boolean wholeWord, int maxResults) {
+        return withHandle(nativePtr -> nativeSearch(nativePtr, query, caseInsensitive, !regex, wholeWord, maxResults));
+    }
+
+    /**
+     * Search with an options object; every option is honoured, including
+     * {@code wholeWord}.
+     */
+    public java.util.List<fyi.oxide.pdf.search.SearchMatch> search(
+            String query, fyi.oxide.pdf.search.SearchOptions options) {
+        Objects.requireNonNull(query, "query");
+        Objects.requireNonNull(options, "options");
+        return search(
+                query,
+                !options.caseSensitive(),
+                options.regex(),
+                options.wholeWord(),
+                options.maxResults().orElse(0));
     }
 
     /** {@link #search(String, boolean, boolean, int)} with defaults (literal, case-sensitive, no cap). */
@@ -352,7 +751,7 @@ public final class PdfDocument implements AutoCloseable {
      * first use.
      */
     public void prepareSearch() {
-        nativePrepareSearch(checkHandle());
+        runExclusive(nativePtr -> nativePrepareSearch(nativePtr));
     }
 
     /**
@@ -360,7 +759,7 @@ public final class PdfDocument implements AutoCloseable {
      * {@link #search(String)} rebuilds it lazily on next use.
      */
     public void clearSearchIndex() {
-        nativeClearSearchIndex(checkHandle());
+        runExclusive(nativePtr -> nativeClearSearchIndex(nativePtr));
     }
 
     /**
@@ -395,6 +794,248 @@ public final class PdfDocument implements AutoCloseable {
         return MarkdownConverter.toHtml(this, pageIndex);
     }
 
+    // ─────────────────────── async ────────────────────────
+    //
+    // Each *Async method runs the blocking native call of its synchronous
+    // counterpart on an executor (PdfExecutors.defaultExecutor(), or the one
+    // passed) and completes the returned future with the result. The call
+    // takes this document's lock as the synchronous call does: reads share
+    // it, close() waits for them. Cancelling the future before its task starts
+    // skips the native call; a call that has started runs to completion.
+
+    /**
+     * {@link #extractText(int)} on the default executor.
+     *
+     * @param pageIndex 0-based page index.
+     * @return a future of the page's text; it fails with the exception the synchronous call
+     *         throws ({@link PdfInvalidStateException} once the document is closed).
+     */
+    public java.util.concurrent.CompletableFuture<String> extractTextAsync(int pageIndex) {
+        return extractTextAsync(pageIndex, PdfExecutors.defaultExecutor());
+    }
+
+    /**
+     * {@link #extractText(int)} on {@code executor}: the native call blocks one of its threads
+     * for its whole length. Cancelling the future before the task starts skips the call.
+     *
+     * @param pageIndex 0-based page index.
+     * @param executor  where the call runs.
+     * @return a future of the page's text.
+     */
+    public java.util.concurrent.CompletableFuture<String> extractTextAsync(
+            int pageIndex, java.util.concurrent.Executor executor) {
+        return PdfExecutors.supply(executor, () -> extractText(pageIndex));
+    }
+
+    /**
+     * {@link #extractText(int)} for every page, on the default executor, one task per page.
+     *
+     * @return a future of the pages' text in page order.
+     */
+    public java.util.concurrent.CompletableFuture<java.util.List<String>> extractTextPagesAsync() {
+        return extractTextPagesAsync(PdfExecutors.defaultExecutor());
+    }
+
+    /**
+     * {@link #extractText(int)} for every page, on {@code executor}. Pages are read one at a
+     * time, each as its own task submitted when the previous page finishes, so cancelling the
+     * future stops the read before the next page (the page being read finishes first), and other
+     * work on the executor runs between pages. A failing page fails the future.
+     *
+     * @param executor where the page reads run.
+     * @return a future of the pages' text in page order.
+     */
+    public java.util.concurrent.CompletableFuture<java.util.List<String>> extractTextPagesAsync(
+            java.util.concurrent.Executor executor) {
+        Objects.requireNonNull(executor, "executor");
+        java.util.concurrent.CompletableFuture<java.util.List<String>> result =
+                new java.util.concurrent.CompletableFuture<>();
+        new PageTextReader(executor, result).requestNext();
+        return result;
+    }
+
+    /**
+     * Reads one page per task on an executor, scheduling the next page when one finishes.
+     * Scheduling is a trampoline: {@code wip} counts requests, and only the caller that
+     * raises it from zero submits, looping while requests arrive. So an executor that runs
+     * the task on the submitting thread ({@code Runnable::run}) reads page after page in a
+     * loop instead of one stack frame chain per page, and a pool executor sees exactly one
+     * task per page.
+     */
+    private final class PageTextReader implements Runnable {
+        private final java.util.concurrent.Executor executor;
+        private final java.util.concurrent.CompletableFuture<java.util.List<String>> result;
+        private final java.util.List<String> pages = new java.util.ArrayList<>();
+        private final java.util.concurrent.atomic.AtomicInteger wip = new java.util.concurrent.atomic.AtomicInteger();
+        private int total = -1;
+
+        PageTextReader(
+                java.util.concurrent.Executor executor,
+                java.util.concurrent.CompletableFuture<java.util.List<String>> result) {
+            this.executor = executor;
+            this.result = result;
+        }
+
+        void requestNext() {
+            if (wip.getAndIncrement() != 0) {
+                return;
+            }
+            do {
+                if (result.isDone()) {
+                    wip.set(0);
+                    return;
+                }
+                try {
+                    executor.execute(this);
+                } catch (RuntimeException rejected) {
+                    result.completeExceptionally(rejected);
+                }
+            } while (wip.decrementAndGet() != 0);
+        }
+
+        @Override
+        public void run() {
+            if (result.isDone()) {
+                return;
+            }
+            try {
+                if (total < 0) {
+                    total = pageCount();
+                }
+                if (pages.size() < total) {
+                    pages.add(extractText(pages.size()));
+                }
+            } catch (Throwable t) {
+                result.completeExceptionally(t);
+                return;
+            }
+            if (pages.size() >= total) {
+                result.complete(java.util.Collections.unmodifiableList(pages));
+            } else {
+                requestNext();
+            }
+        }
+    }
+
+    /**
+     * {@link #extractTextAuto(int)} on the default executor: native text, or OCR for a
+     * scanned page, which can take seconds.
+     *
+     * @return a future of the page's text.
+     */
+    public java.util.concurrent.CompletableFuture<String> extractTextAutoAsync(int pageIndex) {
+        return extractTextAutoAsync(pageIndex, PdfExecutors.defaultExecutor());
+    }
+
+    /**
+     * {@link #extractTextAuto(int)} on {@code executor}; the call (OCR included) blocks one of
+     * its threads for its whole length, and cancellation skips it only before it starts.
+     *
+     * @return a future of the page's text.
+     */
+    public java.util.concurrent.CompletableFuture<String> extractTextAutoAsync(
+            int pageIndex, java.util.concurrent.Executor executor) {
+        return PdfExecutors.supply(executor, () -> extractTextAuto(pageIndex));
+    }
+
+    /** {@link #toMarkdown()} on the default executor. @return a future of the Markdown. */
+    public java.util.concurrent.CompletableFuture<String> toMarkdownAsync() {
+        return toMarkdownAsync(PdfExecutors.defaultExecutor());
+    }
+
+    /**
+     * {@link #toMarkdown()} on {@code executor}: one native call over the whole document, which
+     * blocks one executor thread until it finishes; cancellation skips it only before it starts.
+     *
+     * @param executor where the call runs.
+     * @return a future of the Markdown.
+     */
+    public java.util.concurrent.CompletableFuture<String> toMarkdownAsync(java.util.concurrent.Executor executor) {
+        return PdfExecutors.supply(executor, this::toMarkdown);
+    }
+
+    /** {@link #toMarkdown(int)} on the default executor. @return a future of the page's Markdown. */
+    public java.util.concurrent.CompletableFuture<String> toMarkdownAsync(int pageIndex) {
+        return toMarkdownAsync(pageIndex, PdfExecutors.defaultExecutor());
+    }
+
+    /** {@link #toMarkdown(int)} on {@code executor}. @return a future of the page's Markdown. */
+    public java.util.concurrent.CompletableFuture<String> toMarkdownAsync(
+            int pageIndex, java.util.concurrent.Executor executor) {
+        return PdfExecutors.supply(executor, () -> toMarkdown(pageIndex));
+    }
+
+    /** {@link #toHtml()} on the default executor. @return a future of the HTML. */
+    public java.util.concurrent.CompletableFuture<String> toHtmlAsync() {
+        return toHtmlAsync(PdfExecutors.defaultExecutor());
+    }
+
+    /**
+     * {@link #toHtml()} on {@code executor}: one native call over the whole document;
+     * cancellation skips it only before it starts.
+     */
+    public java.util.concurrent.CompletableFuture<String> toHtmlAsync(java.util.concurrent.Executor executor) {
+        return PdfExecutors.supply(executor, this::toHtml);
+    }
+
+    /** {@link #toHtml(int)} on the default executor. @return a future of the page's HTML. */
+    public java.util.concurrent.CompletableFuture<String> toHtmlAsync(int pageIndex) {
+        return toHtmlAsync(pageIndex, PdfExecutors.defaultExecutor());
+    }
+
+    /** {@link #toHtml(int)} on {@code executor}. @return a future of the page's HTML. */
+    public java.util.concurrent.CompletableFuture<String> toHtmlAsync(
+            int pageIndex, java.util.concurrent.Executor executor) {
+        return PdfExecutors.supply(executor, () -> toHtml(pageIndex));
+    }
+
+    /** {@link #toPlainText()} on the default executor. @return a future of the plain text. */
+    public java.util.concurrent.CompletableFuture<String> toPlainTextAsync() {
+        return toPlainTextAsync(PdfExecutors.defaultExecutor());
+    }
+
+    /**
+     * {@link #toPlainText()} on {@code executor}: one native call over the whole document;
+     * cancellation skips it only before it starts.
+     */
+    public java.util.concurrent.CompletableFuture<String> toPlainTextAsync(java.util.concurrent.Executor executor) {
+        return PdfExecutors.supply(executor, this::toPlainText);
+    }
+
+    /** {@link #render(int)} on the default executor. @return a future of the PNG bytes. */
+    public java.util.concurrent.CompletableFuture<byte[]> renderAsync(int pageIndex) {
+        return renderAsync(pageIndex, 0, PdfExecutors.defaultExecutor());
+    }
+
+    /** {@link #render(int, int)} on the default executor. @return a future of the PNG bytes. */
+    public java.util.concurrent.CompletableFuture<byte[]> renderAsync(int pageIndex, int dpi) {
+        return renderAsync(pageIndex, dpi, PdfExecutors.defaultExecutor());
+    }
+
+    /**
+     * {@link #render(int, int)} on {@code executor} ({@code dpi} {@code <= 0} is the default
+     * 150); cancellation skips the render only before it starts.
+     *
+     * @return a future of the PNG bytes.
+     */
+    public java.util.concurrent.CompletableFuture<byte[]> renderAsync(
+            int pageIndex, int dpi, java.util.concurrent.Executor executor) {
+        return PdfExecutors.supply(executor, () -> render(pageIndex, dpi));
+    }
+
+    /** {@link #search(String)} on the default executor. @return a future of the matches. */
+    public java.util.concurrent.CompletableFuture<java.util.List<fyi.oxide.pdf.search.SearchMatch>> searchAsync(
+            String query) {
+        return searchAsync(query, PdfExecutors.defaultExecutor());
+    }
+
+    /** {@link #search(String)} on {@code executor}. @return a future of the matches. */
+    public java.util.concurrent.CompletableFuture<java.util.List<fyi.oxide.pdf.search.SearchMatch>> searchAsync(
+            String query, java.util.concurrent.Executor executor) {
+        Objects.requireNonNull(query, "query");
+        return PdfExecutors.supply(executor, () -> search(query));
+    }
+
     /**
      * Get a lightweight view of the page at {@code index}. The
      * returned {@link PdfPage} borrows from this document — it is
@@ -426,9 +1067,13 @@ public final class PdfDocument implements AutoCloseable {
     }
 
     /**
-     * @return all pages as a lazy {@link java.util.stream.Stream}.
-     *         The stream borrows from this document — fully consume
-     *         it before closing the document.
+     * @return all pages as a lazy {@link java.util.stream.Stream}: each
+     *         {@link PdfPage} is made when the stream reaches it, so
+     *         {@code limit}/{@code filter} touch only the pages they read.
+     *         The stream is {@link AutoCloseable} like every stream (closing
+     *         it releases nothing native; the pages borrow this document).
+     *         Consume it before closing the document: a page read after
+     *         that throws {@link PdfInvalidStateException}.
      */
     public java.util.stream.Stream<PdfPage> pagesStream() {
         final int n = pageCount();
@@ -444,12 +1089,12 @@ public final class PdfDocument implements AutoCloseable {
      * @throws PdfInvalidStateException if this document has been closed.
      */
     public String extractText(int pageIndex) {
-        return nativeExtractText(checkHandle(), pageIndex);
+        return withHandle(nativePtr -> nativeExtractText(nativePtr, pageIndex));
     }
 
     /**
      * Extract the structured layout of a single page as a JSON string
-     * (#536). The returned JSON is a serialized {@code StructuredPage}:
+     *. The returned JSON is a serialized {@code StructuredPage}:
      * {@code {page_index, page_width, page_height, regions:[{kind, text,
      * bbox, spans, column_index}]}}.
      *
@@ -464,7 +1109,7 @@ public final class PdfDocument implements AutoCloseable {
      * @throws PdfInvalidStateException if this document has been closed.
      */
     public String extractStructured(int page) {
-        return nativeExtractStructured(checkHandle(), page);
+        return withHandle(nativePtr -> nativeExtractStructured(nativePtr, page));
     }
 
     /**
@@ -485,11 +1130,17 @@ public final class PdfDocument implements AutoCloseable {
         // Atomically zero the handle and capture the prior value.
         // Two concurrent close() calls cooperate: only the winner of
         // the CAS frees; the loser sees 0 and bails.
-        final long h = handleState.getAndSet(0L);
-        if (h == 0L) {
-            return; // already closed
+        final long h;
+        callLock.writeLock().lock();
+        try {
+            h = handleState.getAndSet(0L);
+            if (h == 0L) {
+                return; // already closed
+            }
+            nativeClose(h);
+        } finally {
+            callLock.writeLock().unlock();
         }
-        nativeClose(h);
         LIVE_HANDLES.decrementAndGet();
         // The cleaner now sees handleState == 0 and skips its free.
         // Still call clean() to deregister so it doesn't keep the
@@ -498,24 +1149,54 @@ public final class PdfDocument implements AutoCloseable {
         cleanable.clean();
     }
 
+    /** Runs {@code body} with the live handle under the shared lock. */
+    <T> T withHandle(LongFunction<T> body) {
+        callLock.readLock().lock();
+        try {
+            return body.apply(checkHandle());
+        } finally {
+            // The cleaner must not free the handle while this call runs.
+            callLock.readLock().unlock();
+            // Unlocked first: the fence only keeps this object reachable past the
+            // call above, and the lock is then released on every path.
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    /** Runs {@code body} with the live handle while no other native call runs. */
+    <T> T withExclusiveHandle(LongFunction<T> body) {
+        callLock.writeLock().lock();
+        try {
+            return body.apply(checkHandle());
+        } finally {
+            // The cleaner must not free the handle while this call runs.
+            callLock.writeLock().unlock();
+            // Unlocked first: the fence only keeps this object reachable past the
+            // call above, and the lock is then released on every path.
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    /** {@link #withExclusiveHandle} for calls with no result. */
+    void runExclusive(LongConsumer body) {
+        callLock.writeLock().lock();
+        try {
+            body.accept(checkHandle());
+        } finally {
+            // The cleaner must not free the handle while this call runs.
+            callLock.writeLock().unlock();
+            // Unlocked first: the fence only keeps this object reachable past the
+            // call above, and the lock is then released on every path.
+            Reference.reachabilityFence(this);
+        }
+    }
+
     private long checkHandle() {
         final long h = handleState.get();
         if (h == 0L) {
             throw new PdfInvalidStateException("PdfDocument has been closed");
         }
         return h;
-    }
-
-    /**
-     * Package-private accessor used by sibling classes in
-     * {@code fyi.oxide.pdf.*} (MarkdownConverter, AutoExtractor,
-     * PdfSigner, …) that need the raw handle to pass to their own
-     * JNI methods. Same precondition as {@link #checkHandle()}.
-     *
-     * @throws PdfInvalidStateException if this document has been closed.
-     */
-    long requireHandleForCallers() {
-        return checkHandle();
     }
 
     /** Test-only: how many handles are currently outstanding across the JVM. */
@@ -571,6 +1252,14 @@ public final class PdfDocument implements AutoCloseable {
 
     private static native int nativePageCount(long handle);
 
+    private static native int nativeVersion(long handle);
+
+    private static native boolean nativeIsEncrypted(long handle);
+
+    private static native boolean nativeHasStructureTree(long handle);
+
+    private static native String nativeToPlainText(long handle);
+
     private static native String nativeExtractText(long handle, int pageIndex);
 
     private static native boolean nativeAuthenticate(long handle, byte[] password);
@@ -578,6 +1267,18 @@ public final class PdfDocument implements AutoCloseable {
     private static native String nativeProducer(long handle);
 
     private static native String nativeCreator(long handle);
+
+    private static native String nativeDocumentInfo(long handle);
+
+    private static native String nativeViewerSettings(long handle);
+
+    private static native String nativeOpenAction(long handle);
+
+    private static native String nativeReadJson(
+            long handle, String name, int pageIndex, @org.jspecify.annotations.Nullable String arg);
+
+    private static native String nativeConvertWithOptions(
+            long handle, int kind, int pageIndex, String optionsJson, boolean all);
 
     private static native String nativeExtractTextAuto(long handle, int pageIndex);
 
@@ -592,7 +1293,7 @@ public final class PdfDocument implements AutoCloseable {
     private static native java.util.List<fyi.oxide.pdf.form.FormField> nativeFormFields(long handle);
 
     private static native java.util.List<fyi.oxide.pdf.search.SearchMatch> nativeSearch(
-            long handle, String pattern, boolean caseInsensitive, boolean literal, int maxResults);
+            long handle, String pattern, boolean caseInsensitive, boolean literal, boolean wholeWord, int maxResults);
 
     private static native void nativePrepareSearch(long handle);
 

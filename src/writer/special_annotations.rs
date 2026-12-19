@@ -652,9 +652,17 @@ impl RedactAnnotation {
             dict.insert("Q".to_string(), Object::Integer(self.overlay_text_alignment as i64));
         }
 
-        // Default appearance
-        if let Some(ref da) = self.default_appearance {
-            dict.insert("DA".to_string(), Object::text_string(da));
+        // Default appearance. Table 192 requires it when there is overlay
+        // text; the default names Helvetica, which the interactive form's
+        // default resources define (§12.7.3.3).
+        match (&self.default_appearance, &self.overlay_text) {
+            (Some(da), _) => {
+                dict.insert("DA".to_string(), Object::text_string(da));
+            },
+            (None, Some(_)) => {
+                dict.insert("DA".to_string(), Object::text_string("/Helv 12 Tf 0 g"));
+            },
+            (None, None) => {},
         }
 
         // Contents

@@ -6,9 +6,8 @@ package fyi.oxide.pdf.signature;
 
 /**
  * PAdES (PDF Advanced Electronic Signatures) baseline levels per
- * ETSI EN 319 142-1. v0.3.53 ships through B-LT (long-term
- * validation) — B-LTA (with archival timestamp) is a follow-up
- * artifact for v0.3.54.
+ * ETSI EN 319 142-1. The levels run through B-LT (long-term
+ * validation); B-LTA (with archival timestamp) is not offered.
  */
 public enum SignatureLevel {
     /** Basic — signed-attributes only (no timestamp, no revocation material). */

@@ -1,14 +1,14 @@
 //! Comprehensive regression tests for the DocumentEditor API.
 //!
 //! Tests are organized into groups:
-//!   1. #483 overlay: add_text / add_path preserves original content
+//!   1. An earlier report overlay: add_text / add_path preserves original content
 //!   2. select_pages-first ordering: modification after select_pages uses correct page
 //!   3. erase_region combined with select_pages
 //!   4. set_page_rotation combined with select_pages
 //!   5. set_page_media_box / set_page_crop_box combined with select_pages
 //!   6. Multiple pages edited in one document
 //!   7. add_image / add_path overlay on existing PDFs
-//!   8. Real-PDF round-trips using files from ~/projects/pdf_oxide_tests/irs/
+//!   8. Real-PDF round-trips using `$PDF_OXIDE_CORPUS/irs/` (corpus-tests feature)
 
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::editor::DocumentEditor;
@@ -475,17 +475,31 @@ fn erase_then_add_text_on_existing_page() {
 }
 
 // ── Group 8: Real-PDF round-trips ────────────────────────────────────────────
+//
+// These open a real multi-page IRS form (object streams, an AcroForm, shared
+// resources) rather than the minimal builders above. It is a third-party PDF,
+// so it is not committed; the tests are ignored without `--features
+// corpus-tests`, and when they are run a missing file fails them rather than
+// passing them — they used to return quietly, which certified behaviour they
+// never checked on any machine but one.
+
+/// The IRS form fixture, from `$PDF_OXIDE_CORPUS/irs/fw2_2024.pdf`.
+fn irs_form_bytes() -> Vec<u8> {
+    let root =
+        std::env::var("PDF_OXIDE_CORPUS").expect("PDF_OXIDE_CORPUS must be set for corpus tests");
+    let path = std::path::Path::new(&root).join("irs/fw2_2024.pdf");
+    assert!(path.exists(), "corpus file missing: {}", path.display());
+    std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
 
 /// Round-trip an IRS form PDF without modifications — it must remain openable.
 #[test]
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the local corpus at $PDF_OXIDE_CORPUS/irs/fw2_2024.pdf"
+)]
 fn real_pdf_fw2_noop_roundtrip() {
-    let path = std::path::Path::new("/home/yfedoseev/projects/pdf_oxide_tests/irs/fw2_2024.pdf");
-    if !path.exists() {
-        eprintln!("skipping real-PDF test: {path:?} not found");
-        return;
-    }
-
-    let bytes = std::fs::read(path).expect("read fw2_2024.pdf");
+    let bytes = irs_form_bytes();
     let mut editor = DocumentEditor::from_bytes(bytes).expect("open fw2_2024");
 
     let output = editor.save_to_bytes().expect("save fw2_2024");
@@ -496,14 +510,12 @@ fn real_pdf_fw2_noop_roundtrip() {
 
 /// Add text overlay to IRS form page 0 — original form content must survive.
 #[test]
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the local corpus at $PDF_OXIDE_CORPUS/irs/fw2_2024.pdf"
+)]
 fn real_pdf_fw2_add_text_overlay() {
-    let path = std::path::Path::new("/home/yfedoseev/projects/pdf_oxide_tests/irs/fw2_2024.pdf");
-    if !path.exists() {
-        eprintln!("skipping real-PDF test: {path:?} not found");
-        return;
-    }
-
-    let bytes = std::fs::read(path).expect("read fw2_2024.pdf");
+    let bytes = irs_form_bytes();
     let mut editor = DocumentEditor::from_bytes(bytes).expect("open fw2_2024");
 
     let mut page = editor.get_page(0).expect("get_page 0");
@@ -525,22 +537,20 @@ fn real_pdf_fw2_add_text_overlay() {
 
 /// select_pages on a real multi-page PDF preserves the selected page.
 #[test]
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the local corpus at $PDF_OXIDE_CORPUS/irs/fw2_2024.pdf"
+)]
 fn real_pdf_select_pages_preserves_content() {
-    let path = std::path::Path::new("/home/yfedoseev/projects/pdf_oxide_tests/irs/fw2_2024.pdf");
-    if !path.exists() {
-        eprintln!("skipping real-PDF test: {path:?} not found");
-        return;
-    }
-
-    let bytes = std::fs::read(path).expect("read fw2_2024.pdf");
+    let bytes = irs_form_bytes();
     let orig_doc = PdfDocument::from_bytes(bytes.clone()).expect("open original");
     let page_count = orig_doc.page_count().unwrap_or(0);
     drop(orig_doc);
 
-    if page_count < 2 {
-        eprintln!("skipping: fw2_2024.pdf has only {page_count} page(s)");
-        return;
-    }
+    assert!(
+        page_count >= 2,
+        "fw2_2024.pdf has only {page_count} page(s); select_pages needs a multi-page fixture"
+    );
 
     let mut editor = DocumentEditor::from_bytes(bytes).expect("open fw2_2024");
     editor.select_pages(&[0]).expect("select_pages");
@@ -553,14 +563,12 @@ fn real_pdf_select_pages_preserves_content() {
 
 /// select_pages-then-add_text on a real PDF: overlay must land on the right page.
 #[test]
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the local corpus at $PDF_OXIDE_CORPUS/irs/fw2_2024.pdf"
+)]
 fn real_pdf_select_pages_then_add_text() {
-    let path = std::path::Path::new("/home/yfedoseev/projects/pdf_oxide_tests/irs/fw2_2024.pdf");
-    if !path.exists() {
-        eprintln!("skipping real-PDF test: {path:?} not found");
-        return;
-    }
-
-    let bytes = std::fs::read(path).expect("read fw2_2024.pdf");
+    let bytes = irs_form_bytes();
     let mut editor = DocumentEditor::from_bytes(bytes).expect("open fw2_2024");
 
     editor.select_pages(&[0]).expect("select_pages");

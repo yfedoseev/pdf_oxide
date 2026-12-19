@@ -208,17 +208,22 @@ Fluent API for advanced PDF configuration.
 // Create builder
 static create(): PdfBuilder
 
-// Configuration methods (chainable)
+// Metadata (chainable), written into the document information dictionary
 title(title: string): PdfBuilder
 author(author: string): PdfBuilder
 subject(subject: string): PdfBuilder
-page_size(size: PageSize): PdfBuilder
+keywords(keywords: string[]): PdfBuilder
+
+// Page geometry (chainable). The Markdown, HTML and text factories cannot
+// apply these, so a factory call with either set throws
+// UnsupportedFeatureException; use DocumentBuilder for page geometry.
+pageSize(size: string): PdfBuilder
 margins(top: number, right: number, bottom: number, left: number): PdfBuilder
 
-// Terminal methods
-from_markdown(markdown: string): Pdf
-from_html(html: string): Pdf
-from_text(text: string): Pdf
+// Terminal methods (and their Async forms)
+fromMarkdown(markdown: string): Pdf
+fromHtml(html: string): Pdf
+fromText(text: string): Pdf
 ```
 
 #### Usage Example
@@ -228,9 +233,7 @@ const doc = PdfBuilder.create()
   .title('My Report')
   .author('John Doe')
   .subject('Q4 Results')
-  .page_size('A4')
-  .margins(72, 72, 72, 72)
-  .from_markdown('# Content');
+  .fromMarkdown('# Content');
 
 doc.save('report.pdf');
 ```

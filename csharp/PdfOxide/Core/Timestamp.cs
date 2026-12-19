@@ -29,14 +29,16 @@ namespace PdfOxide.Core
     /// An RFC 3161 timestamp — parsed from a DER TimeStampToken (the
     /// CMS-wrapped response from a TSA) or a bare TSTInfo. The
     /// inspection surface (issuer, serial, accuracy, digests) is
-    /// implemented; <see cref="Verify"/> surfaces as
-    /// <see cref="UnsupportedFeatureException"/> until the Rust CMS
-    /// signature-verification path lands.
+    /// implemented; <see cref="Verify"/> checks the TSA's signature and the
+    /// token's <c>messageDigest</c>.
     /// </summary>
     public sealed class Timestamp : IDisposable
     {
         private IntPtr _handle;
         private bool _disposed;
+        // Calls and Dispose take it, so a dispose never frees a handle a call is
+        // still using.
+        private readonly object _gate = new();
 
         private Timestamp(IntPtr handle)
         {
@@ -85,10 +87,13 @@ namespace PdfOxide.Core
         {
             get
             {
-                ThrowIfDisposed();
-                var epoch = NativeMethods.pdf_timestamp_get_time(_handle, out int err);
-                ExceptionMapper.ThrowIfError(err);
-                return DateTimeOffset.FromUnixTimeSeconds(epoch);
+                lock (_gate)
+                {
+                    ThrowIfDisposed();
+                    var epoch = NativeMethods.pdf_timestamp_get_time(_handle, out int err);
+                    ExceptionMapper.ThrowIfError(err);
+                    return DateTimeOffset.FromUnixTimeSeconds(epoch);
+                }
             }
         }
 
@@ -110,10 +115,13 @@ namespace PdfOxide.Core
         {
             get
             {
-                ThrowIfDisposed();
-                int code = NativeMethods.pdf_timestamp_get_hash_algorithm(_handle, out int err);
-                ExceptionMapper.ThrowIfError(err);
-                return (TimestampHashAlgorithm)code;
+                lock (_gate)
+                {
+                    ThrowIfDisposed();
+                    int code = NativeMethods.pdf_timestamp_get_hash_algorithm(_handle, out int err);
+                    ExceptionMapper.ThrowIfError(err);
+                    return (TimestampHashAlgorithm)code;
+                }
             }
         }
 
@@ -122,43 +130,60 @@ namespace PdfOxide.Core
         {
             get
             {
-                ThrowIfDisposed();
-                // Native returns a BORROWED pointer into the Timestamp's
-                // own buffer (see src/ffi.rs:3589-3608); do NOT free.
-                var ptr = NativeMethods.pdf_timestamp_get_message_imprint(
-                    _handle, out UIntPtr len, out int err);
-                ExceptionMapper.ThrowIfError(err);
-                if (ptr == IntPtr.Zero || len == UIntPtr.Zero) return Array.Empty<byte>();
-                ulong nativeLen = len.ToUInt64();
-                if (nativeLen > int.MaxValue)
-                    throw new OverflowException("Message-imprint length exceeds managed array limits.");
-                var bytes = new byte[(int)nativeLen];
-                Marshal.Copy(ptr, bytes, 0, bytes.Length);
-                return bytes;
+                lock (_gate)
+                {
+                    ThrowIfDisposed();
+                    // Native returns a BORROWED pointer into the Timestamp's
+                    // own buffer (see src/ffi.rs:3589-3608); do NOT free.
+                    var ptr = NativeMethods.pdf_timestamp_get_message_imprint(
+                        _handle, out UIntPtr len, out int err);
+                    ExceptionMapper.ThrowIfError(err);
+                    if (ptr == IntPtr.Zero || len == UIntPtr.Zero) return Array.Empty<byte>();
+                    ulong nativeLen = len.ToUInt64();
+                    if (nativeLen > int.MaxValue)
+                        throw new OverflowException("Message-imprint length exceeds managed array limits.");
+                    var bytes = new byte[(int)nativeLen];
+                    Marshal.Copy(ptr, bytes, 0, bytes.Length);
+                    return bytes;
+                }
             }
         }
 
         /// <summary>
-        /// Cryptographically verify the timestamp's signer. Currently
-        /// unsupported — the RFC 3161 TSA-token signer-verification
-        /// path is not yet wired through the FFI.
+        /// Cryptographically verify the timestamp token: the TSA's signature
+        /// (RSA PKCS#1 v1.5, RSA-PSS or ECDSA, as for a document signature)
+        /// and the token's <c>messageDigest</c>. Returns <c>false</c> when a
+        /// check fails (a tampered token or the wrong key).
         /// </summary>
-        /// <exception cref="UnsupportedFeatureException">Always, until Rust-core TSA-token verify lands.</exception>
+        /// <exception cref="UnsupportedFeatureException">The token is a bare
+        /// TSTInfo with no CMS wrapper, its signed content is not a TSTInfo,
+        /// or the signer's algorithm cannot be judged.</exception>
         public bool Verify()
         {
-            ThrowIfDisposed();
-            var ok = NativeMethods.pdf_timestamp_verify(_handle, out int err);
-            ExceptionMapper.ThrowIfError(err);
-            return ok;
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                var ok = NativeMethods.pdf_timestamp_verify(_handle, out int err);
+                ExceptionMapper.ThrowIfError(err);
+                return ok;
+            }
         }
+
+        /// <summary>Frees the native handle if <see cref="Dispose"/> was never called.</summary>
+        ~Timestamp() => Dispose();
 
         /// <inheritdoc />
         public void Dispose()
         {
-            if (!_disposed && _handle != IntPtr.Zero)
+            GC.SuppressFinalize(this);
+            lock (_gate)
             {
-                NativeMethods.pdf_timestamp_free(_handle);
-                _handle = IntPtr.Zero;
+                if (_disposed) return;
+                if (_handle != IntPtr.Zero)
+                {
+                    NativeMethods.pdf_timestamp_free(_handle);
+                    _handle = IntPtr.Zero;
+                }
                 _disposed = true;
             }
         }
@@ -167,12 +192,15 @@ namespace PdfOxide.Core
 
         private string ReadString(NativeStringAccessor accessor)
         {
-            ThrowIfDisposed();
-            var ptr = accessor(_handle, out int err);
-            ExceptionMapper.ThrowIfError(err);
-            if (ptr == IntPtr.Zero) return string.Empty;
-            try { return StringMarshaler.PtrToString(ptr); }
-            finally { NativeMethods.FreeString(ptr); }
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                var ptr = accessor(_handle, out int err);
+                ExceptionMapper.ThrowIfError(err);
+                if (ptr == IntPtr.Zero) return string.Empty;
+                try { return StringMarshaler.PtrToString(ptr); }
+                finally { NativeMethods.FreeString(ptr); }
+            }
         }
 
         private void ThrowIfDisposed()

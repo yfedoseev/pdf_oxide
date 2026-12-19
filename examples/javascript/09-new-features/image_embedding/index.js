@@ -4,9 +4,9 @@
 // No pixel dimensions needed — the library auto-detects them from the
 // image header. Just supply the display rectangle in PDF points (72 pt = 1 inch).
 //
-// Addresses issue #425: ImageContent::new() required explicit width/height;
+// Unlike ImageContent::new(), which needs explicit width/height,
 // PageBuilder.image() does not.
-// Addresses issue #450: PNG images with an alpha channel previously displayed
+// PNG images with an alpha channel previously displayed
 // a diagonal stripe; fixed by adding DecodeParms to the soft-mask XObject.
 //
 // Run: node index.js
@@ -30,7 +30,7 @@ const WHITE_PNG = Buffer.from([
   0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ]);
 
-// 1×1 semi-transparent red PNG (RGBA, color type 6) — #450 regression check.
+// 1×1 semi-transparent red PNG (RGBA, color type 6) — alpha-channel regression check.
 // Previously a diagonal stripe appeared due to missing DecodeParms in the SMask XObject.
 const RGBA_PNG = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
@@ -50,7 +50,7 @@ builder.letterPage()
   .at(72, 690).paragraph("No pixel dims needed — the library reads them from the image header.")
   .image(WHITE_PNG, 72, 480, 200, 200)
   .at(72, 460).paragraph("Image displayed 200×200 pt — pixel resolution is auto-detected.")
-  .at(72, 420).paragraph("Transparent PNG below — rendered without diagonal-line artifact (#450).")
+  .at(72, 420).paragraph("Transparent PNG below — rendered without diagonal-line artifact.")
   .image(RGBA_PNG, 72, 200, 200, 200)
   .done();
 

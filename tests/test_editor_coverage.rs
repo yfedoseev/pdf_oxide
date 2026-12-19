@@ -10,8 +10,7 @@
 
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::editor::{
-    DocumentEditor, DocumentInfo, EditableDocument, EncryptionAlgorithm, EncryptionConfig,
-    Permissions, SaveOptions,
+    DocumentEditor, DocumentInfo, EncryptionAlgorithm, EncryptionConfig, Permissions, SaveOptions,
 };
 
 // ---------------------------------------------------------------------------
@@ -337,7 +336,7 @@ fn test_encryption_config_default() {
     assert!(config.permissions.print); // Permissions::all() by default
 }
 
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 #[test]
 fn test_encryption_config_with_algorithm() {
     let config = EncryptionConfig::new("u", "o").with_algorithm(EncryptionAlgorithm::Aes128);
@@ -351,7 +350,7 @@ fn test_encryption_config_with_permissions() {
     assert!(config.permissions.accessibility);
 }
 
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 #[test]
 fn test_encryption_algorithm_variants() {
     assert_ne!(EncryptionAlgorithm::Rc4_40, EncryptionAlgorithm::Rc4_128);
@@ -742,14 +741,14 @@ fn test_editable_document_trait() {
     let mut editor = DocumentEditor::open(&path).unwrap();
 
     // Test trait methods
-    let page_count = EditableDocument::page_count(&mut editor).unwrap();
+    let page_count = DocumentEditor::page_count(&mut editor).unwrap();
     assert_eq!(page_count, 1);
 
-    let info = EditableDocument::get_info(&mut editor).unwrap();
+    let info = DocumentEditor::get_info(&mut editor).unwrap();
     let _ = info;
 
     let new_info = DocumentInfo::new().title("Via Trait");
-    EditableDocument::set_info(&mut editor, new_info).unwrap();
+    DocumentEditor::set_info(&mut editor, new_info).unwrap();
 
     let _ = std::fs::remove_file(&path);
 }
@@ -819,7 +818,7 @@ fn test_editable_remove_page() {
     let mut editor = DocumentEditor::open(&path).unwrap();
 
     assert_eq!(editor.current_page_count(), 3);
-    EditableDocument::remove_page(&mut editor, 1).unwrap();
+    DocumentEditor::remove_page(&mut editor, 1).unwrap();
     assert_eq!(editor.current_page_count(), 2);
     assert!(editor.is_modified());
 
@@ -832,7 +831,7 @@ fn test_editable_remove_page_out_of_range() {
     let path = write_temp_pdf(&pdf, "editable_remove_oob.pdf");
     let mut editor = DocumentEditor::open(&path).unwrap();
 
-    let result = EditableDocument::remove_page(&mut editor, 5);
+    let result = DocumentEditor::remove_page(&mut editor, 5);
     assert!(result.is_err(), "Removing page beyond range should fail");
 
     let _ = std::fs::remove_file(&path);
@@ -844,9 +843,9 @@ fn test_editable_remove_all_pages_one_by_one() {
     let path = write_temp_pdf(&pdf, "editable_remove_all.pdf");
     let mut editor = DocumentEditor::open(&path).unwrap();
 
-    EditableDocument::remove_page(&mut editor, 0).unwrap();
+    DocumentEditor::remove_page(&mut editor, 0).unwrap();
     assert_eq!(editor.current_page_count(), 1);
-    EditableDocument::remove_page(&mut editor, 0).unwrap();
+    DocumentEditor::remove_page(&mut editor, 0).unwrap();
     assert_eq!(editor.current_page_count(), 0);
 
     let _ = std::fs::remove_file(&path);
@@ -858,7 +857,7 @@ fn test_editable_move_page() {
     let path = write_temp_pdf(&pdf, "editable_move_page.pdf");
     let mut editor = DocumentEditor::open(&path).unwrap();
 
-    EditableDocument::move_page(&mut editor, 0, 2).unwrap();
+    DocumentEditor::move_page(&mut editor, 0, 2).unwrap();
     assert!(editor.is_modified());
     assert_eq!(editor.current_page_count(), 3);
 
@@ -871,7 +870,7 @@ fn test_editable_move_page_same_position() {
     let path = write_temp_pdf(&pdf, "editable_move_same.pdf");
     let mut editor = DocumentEditor::open(&path).unwrap();
 
-    EditableDocument::move_page(&mut editor, 1, 1).unwrap();
+    DocumentEditor::move_page(&mut editor, 1, 1).unwrap();
     assert_eq!(editor.current_page_count(), 3);
 
     let _ = std::fs::remove_file(&path);
@@ -883,7 +882,7 @@ fn test_editable_move_page_out_of_range() {
     let path = write_temp_pdf(&pdf, "editable_move_oob.pdf");
     let mut editor = DocumentEditor::open(&path).unwrap();
 
-    let result = EditableDocument::move_page(&mut editor, 0, 10);
+    let result = DocumentEditor::move_page(&mut editor, 0, 10);
     assert!(result.is_err(), "Moving page to out-of-range index should fail");
 
     let _ = std::fs::remove_file(&path);
@@ -895,7 +894,7 @@ fn test_editable_duplicate_page() {
     let path = write_temp_pdf(&pdf, "editable_dup_page.pdf");
     let mut editor = DocumentEditor::open(&path).unwrap();
 
-    let new_index = EditableDocument::duplicate_page(&mut editor, 0).unwrap();
+    let new_index = DocumentEditor::duplicate_page(&mut editor, 0).unwrap();
     assert_eq!(new_index, 2);
     assert_eq!(editor.current_page_count(), 3);
     assert!(editor.is_modified());
@@ -909,7 +908,7 @@ fn test_editable_duplicate_page_out_of_range() {
     let path = write_temp_pdf(&pdf, "editable_dup_oob.pdf");
     let mut editor = DocumentEditor::open(&path).unwrap();
 
-    let result = EditableDocument::duplicate_page(&mut editor, 5);
+    let result = DocumentEditor::duplicate_page(&mut editor, 5);
     assert!(result.is_err(), "Duplicating non-existent page should fail");
 
     let _ = std::fs::remove_file(&path);
@@ -921,10 +920,10 @@ fn test_editable_duplicate_then_remove() {
     let path = write_temp_pdf(&pdf, "editable_dup_remove.pdf");
     let mut editor = DocumentEditor::open(&path).unwrap();
 
-    let new_idx = EditableDocument::duplicate_page(&mut editor, 0).unwrap();
+    let new_idx = DocumentEditor::duplicate_page(&mut editor, 0).unwrap();
     assert_eq!(editor.current_page_count(), 3);
 
-    EditableDocument::remove_page(&mut editor, new_idx).unwrap();
+    DocumentEditor::remove_page(&mut editor, new_idx).unwrap();
     assert_eq!(editor.current_page_count(), 2);
 
     let _ = std::fs::remove_file(&path);
@@ -1612,6 +1611,7 @@ fn test_editor_save_with_compression() {
         garbage_collect: true,
         linearize: false,
         encryption: None,
+        object_streams: false,
     };
     editor.save_with_options(&out_path, opts).unwrap();
 
@@ -1635,6 +1635,7 @@ fn test_editor_save_no_compress_no_gc() {
         garbage_collect: false,
         linearize: false,
         encryption: None,
+        object_streams: false,
     };
     editor.save_with_options(&out_path, opts).unwrap();
 
@@ -1838,6 +1839,7 @@ fn test_save_to_bytes_with_compress_produces_valid_pdf() {
         linearize: false,
         incremental: false,
         encryption: None,
+        object_streams: false,
     };
     let bytes = editor.save_to_bytes_with_options(opts).unwrap();
     assert!(!bytes.is_empty());
@@ -1861,6 +1863,7 @@ fn test_save_to_bytes_with_garbage_collect_produces_valid_pdf() {
         linearize: false,
         incremental: false,
         encryption: None,
+        object_streams: false,
     };
     let bytes = editor.save_to_bytes_with_options(opts).unwrap();
     assert!(!bytes.is_empty());
@@ -1919,6 +1922,7 @@ fn test_gc_produces_smaller_or_equal_output_than_no_gc() {
             linearize: false,
             incremental: false,
             encryption: None,
+            object_streams: false,
         })
         .unwrap();
 
@@ -1930,6 +1934,7 @@ fn test_gc_produces_smaller_or_equal_output_than_no_gc() {
             linearize: false,
             incremental: false,
             encryption: None,
+            object_streams: false,
         })
         .unwrap();
 
@@ -1977,6 +1982,7 @@ fn test_compress_produces_smaller_or_equal_output_for_raw_streams() {
             linearize: false,
             incremental: false,
             encryption: None,
+            object_streams: false,
         })
         .unwrap();
 
@@ -1988,6 +1994,7 @@ fn test_compress_produces_smaller_or_equal_output_for_raw_streams() {
             linearize: false,
             incremental: false,
             encryption: None,
+            object_streams: false,
         })
         .unwrap();
 
@@ -2005,8 +2012,10 @@ fn test_compress_produces_smaller_or_equal_output_for_raw_streams() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Asking for linearized (Annex F) output writes a file that starts with a
+/// linearization dictionary, not an ordinary file.
 #[test]
-fn test_linearize_true_does_not_panic() {
+fn test_linearize_true_writes_a_linearized_file() {
     let pdf = build_minimal_pdf();
     let path = write_temp_pdf(&pdf, "linearize_src.pdf");
     let mut editor = DocumentEditor::open(&path).unwrap();
@@ -2017,9 +2026,13 @@ fn test_linearize_true_does_not_panic() {
         linearize: true,
         incremental: false,
         encryption: None,
+        object_streams: false,
     };
-    let bytes = editor.save_to_bytes_with_options(opts).unwrap();
-    assert!(bytes.starts_with(b"%PDF-"));
+    let bytes = editor
+        .save_to_bytes_with_options(opts)
+        .expect("linearized save");
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).into_owned();
+    assert!(head.contains("/Linearized 1"), "{head}");
 
     let _ = std::fs::remove_file(&path);
 }

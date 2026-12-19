@@ -108,7 +108,7 @@ pub fn run(
         });
         super::write_output(&serde_json::to_string_pretty(&json_out).unwrap(), None)?;
     } else {
-        eprintln!("Extracted {} image(s) to {}", total_images, out_dir.display());
+        status!("Extracted {} image(s) to {}", total_images, out_dir.display());
     }
 
     Ok(())

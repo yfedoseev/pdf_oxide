@@ -1,4 +1,4 @@
-//! #524 — cross-target (real wasm runtime) tests for the WASM OCR
+//! Cross-target (real wasm runtime) tests for the WASM OCR
 //! surface. Model-free by design: they assert the *contract* the
 //! browser/Deno/edge JS recipe depends on (manifest shape, clean error
 //! paths across the wasm boundary) without fetching tens of MB of
@@ -14,7 +14,7 @@
 //! would let this file try to compile under
 //! `--features ocr-tract --target wasm32` *without* `wasm`, where
 //! `pdf_oxide::wasm` doesn't exist and the imports below fail.
-//! (#523 Copilot review.)
+//! (Copilot review.)
 #![cfg(all(target_arch = "wasm32", feature = "wasm-ocr"))]
 
 use wasm_bindgen_test::*;

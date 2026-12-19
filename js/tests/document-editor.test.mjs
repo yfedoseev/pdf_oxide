@@ -106,3 +106,29 @@ test('DocumentEditor methods throw after close', { skip }, () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// A document is read-only, so form data is imported through the editor.
+test('DocumentEditor imports FDF and XFDF and rejects bytes that are not form data', {
+  skip,
+}, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pdfoxide-ed-'));
+  const path = join(dir, 'form.pdf');
+  writeTestPdf(path, '# Form\n\nA page with no fields.');
+  try {
+    const editor = DocumentEditor.open(path);
+    const fdf = Buffer.from(
+      '%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [ << /T (unknown) /V (x) >> ] >> >>\nendobj\n'
+    );
+    editor.importFdfBytes(fdf);
+    const xfdf = Buffer.from(
+      '<xfdf xmlns="http://ns.adobe.com/xfdf/"><fields><field name="unknown"><value>x</value></field></fields></xfdf>'
+    );
+    editor.importXfdfBytes(xfdf);
+    assert.throws(() => editor.importFdfBytes(Buffer.from('not an fdf')));
+    assert.throws(() => editor.importXfdfBytes(Buffer.from('not xml')));
+    editor.close();
+    assert.throws(() => editor.importFdfBytes(fdf));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

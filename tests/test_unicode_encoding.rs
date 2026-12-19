@@ -1,4 +1,4 @@
-//! Regression tests for issue #402 and #406 — systemic UTF-8 encoding loss.
+//! Regression tests for systemic UTF-8 encoding loss.
 //!
 //! These tests verify that non-ASCII text (accented Latin characters, CJK,
 //! Arabic, etc.) is correctly encoded in every PDF string context:
@@ -25,7 +25,7 @@ fn encode_ascii_is_identity() {
 
 #[test]
 fn encode_latin1_extended_char_preserves_bytes() {
-    // The exact example from issue #402
+    // The exact example from an earlier report
     let bytes = encode_pdf_text_string("Lógico");
     // L=0x4C ó=0xF3 g=0x67 i=0x69 c=0x63 o=0x6F
     assert_eq!(bytes, &[0x4C, 0xF3, 0x67, 0x69, 0x63, 0x6F]);
@@ -104,9 +104,10 @@ fn encode_empty_string() {
 
 #[test]
 fn encode_null_byte_boundary() {
-    // U+0000 should encode as byte 0x00 (PDFDocEncoding path)
+    // U+0000 has no code in PDFDocEncoding (Annex D.2 leaves 0x00 undefined),
+    // so it is written in UTF-16BE with the byte-order mark.
     let bytes = encode_pdf_text_string("\u{0000}");
-    assert_eq!(bytes, &[0x00]);
+    assert_eq!(bytes, &[0xFE, 0xFF, 0x00, 0x00]);
 }
 
 // ---------------------------------------------------------------------------
@@ -165,7 +166,7 @@ fn metadata_title_with_accents_uses_pdfdocencoding_not_utf8() {
 
 #[test]
 fn content_stream_latin1_text_uses_single_byte_not_utf8() {
-    // Build a page that writes "Lógico" (the exact example from issue #402)
+    // Build a page that writes "Lógico" (the exact example from an earlier report)
     // via the default Helvetica / base-14 font path.
     let mut builder = DocumentBuilder::new();
     builder.a4_page().at(72.0, 700.0).text("Lógico").done();

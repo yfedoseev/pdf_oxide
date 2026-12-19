@@ -8,7 +8,7 @@
 //! parsing or signature-construction code.
 //!
 //! See `docs/CRYPTO_PROVIDERS.md` (added in Phase 8) for the
-//! end-to-end story; tracking issue #236.
+//! end-to-end story; tracking an earlier report.
 //!
 //! # Trait shape
 //!
@@ -32,7 +32,7 @@
 //! historical signatures is permitted (NIST SP 800-131A) — the policy
 //! split happens in [`SignatureVerifier`] vs [`Signer`].
 
-use super::error::Result;
+use super::error::{Error, Result};
 use super::types::{
     AesKeySize, EcCurve, HashAlgorithm, Padding, RsaPublicKey, RsaScheme, SigningAlgorithm,
 };
@@ -148,6 +148,35 @@ pub trait SignatureVerifier: Send + Sync {
         message: &[u8],
         signature_der: &[u8],
     ) -> Result<()>;
+
+    /// Verify an ECDSA signature over the *message* bytes, hashed with `hash`
+    /// whichever curve the key is on: CMS names the digest in the signature
+    /// algorithm (`ecdsa-with-SHA384` over a P-256 key is common), so the hash
+    /// is not fixed by the curve.
+    ///
+    /// The default accepts only the curve's own hash (SHA-256 for P-256,
+    /// SHA-384 for P-384) by calling [`verify_ecdsa`](Self::verify_ecdsa), so a
+    /// provider written before this method keeps working; a provider that can
+    /// do more overrides it. Any other pairing it cannot do returns
+    /// [`Error::Backend`], never a silent pass.
+    fn verify_ecdsa_with_hash(
+        &self,
+        curve: EcCurve,
+        hash: HashAlgorithm,
+        pubkey_sec1: &[u8],
+        message: &[u8],
+        signature_der: &[u8],
+    ) -> Result<()> {
+        let natural = match curve {
+            EcCurve::P256 => HashAlgorithm::Sha256,
+            EcCurve::P384 => HashAlgorithm::Sha384,
+        };
+        if hash == natural {
+            self.verify_ecdsa(curve, pubkey_sec1, message, signature_der)
+        } else {
+            Err(Error::Backend("this provider verifies ECDSA only with the curve's own hash"))
+        }
+    }
 }
 
 /// Opaque signing handle.

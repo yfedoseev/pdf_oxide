@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""olmOCR-bench regression harness for pdf_oxide (#567).
+"""olmOCR-bench regression harness for pdf_oxide.
 
 Scores pdf_oxide's plain-text extraction against the allenai/olmOCR-bench
 assertion set. Checkable assertion types for a plain-text (non-OCR, non-LLM)

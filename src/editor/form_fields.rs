@@ -118,11 +118,23 @@ impl From<&FieldValue> for FormFieldValue {
     }
 }
 
+impl FormFieldValue {
+    /// The value of a field read from a document, as its field type reads
+    /// it. A choice field stores its selection as a text string (ISO
+    /// 32000-1 §12.7.4.4), which is a [`FormFieldValue::Choice`], not text.
+    pub fn of_field(field: &FormField) -> Self {
+        match (&field.field_type, &field.value) {
+            (FieldType::Choice, FieldValue::Text(s)) => FormFieldValue::Choice(s.clone()),
+            (_, value) => FormFieldValue::from(value),
+        }
+    }
+}
+
 /// Convert FormFieldValue to PDF Object for serialization.
 impl From<&FormFieldValue> for Object {
     fn from(value: &FormFieldValue) -> Self {
         match value {
-            // #616: encode as a conformant PDF text string (ISO 32000-1
+            // Encode as a conformant PDF text string (ISO 32000-1
             // §7.9.2.2) — PDFDocEncoding-compatible literal for ASCII/Latin-1,
             // UTF-16BE + FEFF BOM for anything above U+00FF — instead of raw
             // UTF-8 bytes, which a reader misreads as PDFDocEncoding (mojibake).
@@ -374,7 +386,7 @@ impl FormFieldWrapper {
     pub fn from_read(field: FormField, page_index: usize, object_ref: Option<ObjectRef>) -> Self {
         let name = field.full_name.clone();
         let partial_name = extract_partial_name(&name);
-        // #617: retain the field's type so a terminal field re-emits its own
+        // Retain the field's type so a terminal field re-emits its own
         // `/FT` on save. Without it `FormExtractor` can't classify the rewritten
         // field and it vanishes from the form.
         let field_type = match &field.field_type {
@@ -536,7 +548,7 @@ impl FormFieldWrapper {
         }
 
         if let Some(ref original) = self.original {
-            FormFieldValue::from(&original.value)
+            FormFieldValue::of_field(original)
         } else {
             FormFieldValue::None
         }
@@ -562,7 +574,8 @@ impl FormFieldWrapper {
         if let Some(ref original) = self.original {
             original
                 .bounds
-                .map(|b| Rect::new(b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32))
+                // `/Rect` is two corners (§7.9.5), in either order.
+                .map(|b| Rect::from_points(b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32))
         } else {
             None
         }
@@ -653,9 +666,8 @@ impl FormFieldWrapper {
             dict.insert("Parent".to_string(), Object::Reference(parent_ref));
             // Use partial name instead of full name for child fields
             dict.insert("T".to_string(), Object::text_string(&self.partial_name));
-        // #616
         } else if !dict.contains_key("FT") {
-            // #617: a terminal field with no /Parent must carry its own /FT
+            // A terminal field with no /Parent must carry its own /FT
             // (an inheritable, required key — ISO 32000-1 §12.7.4.1). Without it
             // the rewritten dictionary is an untyped widget annotation and
             // `FormExtractor::extract_fields` no longer recognises it, so the
@@ -675,10 +687,103 @@ impl FormFieldWrapper {
             }
         }
 
+        // Properties set after the field was added.
+        self.apply_field_properties(&mut dict);
+        if dict.get("Subtype").and_then(Object::as_name) == Some("Widget") {
+            let sub = |key: &str| dict.get(key).and_then(Object::as_dict).cloned();
+            let (mk, bs) = (sub("MK"), sub("BS"));
+            self.apply_widget_properties(&mut dict, mk, bs);
+        }
+
         dict
     }
 
-    // === Hierarchy methods ===
+    /// Write the field-level properties set in this session into `dict`
+    /// (§12.7.3.1, Tables 220–222, 229): `/Ff`, `/TU`, `/DV`, `/MaxLen`,
+    /// `/Q` and `/DA`. Entries not set here are left as they are.
+    pub(crate) fn apply_field_properties(&self, dict: &mut HashMap<String, Object>) {
+        if let Some(flags) = self.modified_flags {
+            dict.insert("Ff".to_string(), Object::Integer(i64::from(flags)));
+        }
+        if let Some(ref tooltip) = self.modified_tooltip {
+            dict.insert("TU".to_string(), Object::text_string(tooltip));
+        }
+        if let Some(ref dv) = self.modified_default_value {
+            let obj: Object = dv.into();
+            if !matches!(obj, Object::Null) {
+                dict.insert("DV".to_string(), obj);
+            }
+        }
+        if let Some(max_len) = self.modified_max_length {
+            dict.insert("MaxLen".to_string(), Object::Integer(i64::from(max_len)));
+        }
+        if let Some(q) = self.modified_alignment {
+            dict.insert("Q".to_string(), Object::Integer(i64::from(q)));
+        }
+        if let Some(ref da) = self.modified_default_appearance {
+            dict.insert("DA".to_string(), Object::String(da.as_bytes().to_vec()));
+        }
+    }
+
+    /// Whether a widget-level property (`/Rect`, `/MK` colours, `/BS`
+    /// width) was set in this session.
+    pub(crate) fn has_widget_properties(&self) -> bool {
+        self.modified_rect.is_some()
+            || self.modified_background_color.is_some()
+            || self.modified_border_color.is_some()
+            || self.modified_border_width.is_some()
+    }
+
+    /// Whether a property that changes how the field looks was set in this
+    /// session, so its appearance stream is out of date.
+    pub(crate) fn changes_appearance(&self) -> bool {
+        self.has_widget_properties()
+            || self.modified_alignment.is_some()
+            || self.modified_default_appearance.is_some()
+            || self.modified_max_length.is_some()
+    }
+
+    /// Write the widget-level properties set in this session into the
+    /// widget annotation `dict` (Tables 168, 189): `/Rect`, `/MK` `/BG` and
+    /// `/BC`, and `/BS` `/W`. The rest of `/MK` and `/BS` is kept. `mk` and
+    /// `bs` are the widget's current `/MK` and `/BS` dictionaries, resolved.
+    pub(crate) fn apply_widget_properties(
+        &self,
+        dict: &mut HashMap<String, Object>,
+        mk: Option<HashMap<String, Object>>,
+        bs: Option<HashMap<String, Object>>,
+    ) {
+        let rgb =
+            |c: [f32; 3]| Object::Array(c.iter().map(|&v| Object::Real(f64::from(v))).collect());
+        if let Some(r) = self.modified_rect {
+            dict.insert(
+                "Rect".to_string(),
+                Object::Array(vec![
+                    Object::Real(f64::from(r.x)),
+                    Object::Real(f64::from(r.y)),
+                    Object::Real(f64::from(r.x + r.width)),
+                    Object::Real(f64::from(r.y + r.height)),
+                ]),
+            );
+        }
+        if self.modified_background_color.is_some() || self.modified_border_color.is_some() {
+            let mut mk = mk.unwrap_or_default();
+            if let Some(c) = self.modified_background_color {
+                mk.insert("BG".to_string(), rgb(c));
+            }
+            if let Some(c) = self.modified_border_color {
+                mk.insert("BC".to_string(), rgb(c));
+            }
+            dict.insert("MK".to_string(), Object::Dictionary(mk));
+        }
+        if let Some(w) = self.modified_border_width {
+            let mut bs = bs.unwrap_or_default();
+            bs.insert("W".to_string(), Object::Real(f64::from(w)));
+            dict.insert("BS".to_string(), Object::Dictionary(bs));
+        }
+    }
+
+    // === Hierarchy methods ===    // === Hierarchy methods ===
 
     /// Get the partial name (last component of full name).
     pub fn partial_name(&self) -> &str {
@@ -728,7 +833,7 @@ impl FormFieldWrapper {
         let mut dict = HashMap::new();
 
         // Partial name (T) - required
-        dict.insert("T".to_string(), Object::text_string(&self.partial_name)); // #616
+        dict.insert("T".to_string(), Object::text_string(&self.partial_name));
 
         // Field type (FT) - optional for non-terminal, but useful for inheritance
         if let Some(ref ft) = self.field_type {
@@ -772,7 +877,7 @@ impl FormFieldWrapper {
 
         // Tooltip
         if let Some(ref tooltip) = self.modified_tooltip {
-            dict.insert("TU".to_string(), Object::text_string(tooltip)); // #616
+            dict.insert("TU".to_string(), Object::text_string(tooltip));
         }
 
         dict
@@ -1011,9 +1116,76 @@ pub fn is_merged_field_dict(dict: &HashMap<String, Object>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_field_and_widget_properties_are_written() {
+        let field = FormField {
+            name: "f".to_string(),
+            field_type: FieldType::Text,
+            value: FieldValue::Text(String::new()),
+            tooltip: None,
+            full_name: "f".to_string(),
+            bounds: None,
+            object_ref: None,
+            flags: None,
+            default_value: None,
+            max_length: None,
+            alignment: None,
+            default_appearance: None,
+            border_style: None,
+            options: Vec::new(),
+            top_index: None,
+            selected_indices: Vec::new(),
+            mapping_name: None,
+            rich_value: None,
+            default_style: None,
+            appearance_chars: None,
+        };
+        let mut w = FormFieldWrapper::from_read(field, 0, None);
+        w.set_readonly(true);
+        w.set_tooltip("Hint");
+        w.set_max_length(8);
+        w.set_alignment(2);
+        w.set_default_appearance("/Helv 9 Tf 0 g");
+        w.set_background_color([1.0, 0.0, 0.0]);
+        w.set_border_width(3.0);
+        w.set_rect(Rect::new(1.0, 2.0, 10.0, 20.0));
+
+        let mut field = HashMap::new();
+        w.apply_field_properties(&mut field);
+        assert_eq!(field.get("Ff"), Some(&Object::Integer(1)));
+        assert_eq!(field.get("MaxLen"), Some(&Object::Integer(8)));
+        assert_eq!(field.get("Q"), Some(&Object::Integer(2)));
+        assert_eq!(field.get("DA"), Some(&Object::String(b"/Helv 9 Tf 0 g".to_vec())));
+        assert!(field.contains_key("TU"));
+        assert!(!field.contains_key("Rect"));
+
+        // The widget keeps the /MK and /BS entries it had.
+        let mut widget = HashMap::new();
+        let mut mk = HashMap::new();
+        mk.insert("CA".to_string(), Object::String(b"4".to_vec()));
+        let mut bs = HashMap::new();
+        bs.insert("S".to_string(), Object::Name("D".into()));
+        w.apply_widget_properties(&mut widget, Some(mk), Some(bs));
+        let mk = widget.get("MK").and_then(Object::as_dict).unwrap();
+        assert!(mk.contains_key("CA") && mk.contains_key("BG") && !mk.contains_key("BC"));
+        let bs = widget.get("BS").and_then(Object::as_dict).unwrap();
+        assert_eq!(bs.get("S"), Some(&Object::Name("D".into())));
+        assert_eq!(bs.get("W"), Some(&Object::Real(3.0)));
+        assert_eq!(
+            widget.get("Rect"),
+            Some(&Object::Array(vec![
+                Object::Real(1.0),
+                Object::Real(2.0),
+                Object::Real(11.0),
+                Object::Real(22.0)
+            ]))
+        );
+        assert!(w.has_widget_properties() && w.changes_appearance());
+    }
     use crate::extractors::forms::{FieldType, FieldValue, FormField};
 
-    // #616: non-ASCII field values must serialize as a conformant PDF text
+    // Non-ASCII field values must serialize as a conformant PDF text
     // string — UTF-16BE prefixed with the U+FEFF BOM (ISO 32000-1 §7.9.2.2) —
     // not the raw UTF-8 bytes (which a reader misreads as PDFDocEncoding →
     // mojibake). 山田太郎 = U+5C71 U+7530 U+592A U+90CE.
@@ -1132,6 +1304,12 @@ mod tests {
             alignment: None,
             default_appearance: None,
             border_style: None,
+            options: Vec::new(),
+            top_index: None,
+            selected_indices: Vec::new(),
+            mapping_name: None,
+            rich_value: None,
+            default_style: None,
             appearance_chars: None,
         };
 
@@ -1161,6 +1339,12 @@ mod tests {
             alignment: None,
             default_appearance: None,
             border_style: None,
+            options: Vec::new(),
+            top_index: None,
+            selected_indices: Vec::new(),
+            mapping_name: None,
+            rich_value: None,
+            default_style: None,
             appearance_chars: None,
         };
 
@@ -1412,6 +1596,12 @@ mod tests {
                 style: crate::extractors::forms::BorderStyleType::Solid,
                 dash_array: None,
             }),
+            options: Vec::new(),
+            top_index: None,
+            selected_indices: Vec::new(),
+            mapping_name: None,
+            rich_value: None,
+            default_style: None,
             appearance_chars: Some(crate::extractors::forms::AppearanceCharacteristics {
                 background_color: Some([1.0, 1.0, 1.0]),
                 border_color: Some([0.0, 0.0, 0.0]),
@@ -1471,6 +1661,12 @@ mod tests {
             alignment: None,
             default_appearance: None,
             border_style: None,
+            options: Vec::new(),
+            top_index: None,
+            selected_indices: Vec::new(),
+            mapping_name: None,
+            rich_value: None,
+            default_style: None,
             appearance_chars: None,
         };
         let mut wrapper = FormFieldWrapper::from_read(field, 0, None);
@@ -1788,6 +1984,12 @@ mod tests {
             alignment: None,
             default_appearance: None,
             border_style: None,
+            options: Vec::new(),
+            top_index: None,
+            selected_indices: Vec::new(),
+            mapping_name: None,
+            rich_value: None,
+            default_style: None,
             appearance_chars: None,
         };
         let wrapper = FormFieldWrapper::from_read(field, 0, None);
@@ -1809,6 +2011,14 @@ mod tests {
         let bounds = wrapper.bounds().unwrap();
         assert_eq!(bounds.x, 10.0);
         assert_eq!(bounds.y, 20.0);
+    }
+
+    /// A field's `/Rect` is two corners (§7.9.5, `[llx lly urx ury]`);
+    /// `Rect::new` takes an origin, a width and a height.
+    #[test]
+    fn test_wrapper_bounds_are_the_rect_corners_as_a_size() {
+        let bounds = make_test_wrapper().bounds().unwrap();
+        assert_eq!((bounds.x, bounds.y, bounds.width, bounds.height), (10.0, 20.0, 190.0, 20.0));
     }
 
     #[test]

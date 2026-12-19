@@ -3,10 +3,16 @@
 //! This module detects common citation formats in text and preserves their integrity
 //! to prevent corruption or fragmentation during text processing.
 
+#![allow(deprecated)]
+
 use regex::Regex;
 use std::sync::OnceLock;
 
 /// Citation type enumeration.
+#[deprecated(
+    since = "0.3.79",
+    note = "not used by any extraction path; pattern-based citation detection conflicts with spec-based segmentation. Removed in 0.4.0"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CitationType {
     /// Numeric citations like \[1\], (1), or superscript
@@ -20,6 +26,10 @@ pub enum CitationType {
 }
 
 /// A detected citation in text.
+#[deprecated(
+    since = "0.3.79",
+    note = "not used by any extraction path; pattern-based citation detection conflicts with spec-based segmentation. Removed in 0.4.0"
+)]
 #[derive(Debug, Clone)]
 pub struct Citation {
     /// The citation text itself
@@ -31,6 +41,10 @@ pub struct Citation {
 }
 
 /// Detects and preserves citation references in text.
+#[deprecated(
+    since = "0.3.79",
+    note = "not used by any extraction path; pattern-based citation detection conflicts with spec-based segmentation. Removed in 0.4.0"
+)]
 #[derive(Debug, Clone)]
 pub struct CitationDetector;
 

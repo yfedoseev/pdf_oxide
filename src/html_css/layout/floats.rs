@@ -1,11 +1,9 @@
-//! Floats (LAYOUT-4).
+//! Floats.
 //!
-//! v0.3.35 ships the data structures and a basic line-shortening
+//! This module holds the data structures and a basic line-shortening
 //! helper. Full float-aware line-box interaction (`shape-outside`,
-//! complex avoidance) is deferred per the plan's R1 cut list — for
-//! the v0.3.35 first cut, floats render in-flow so simple
-//! invoice/report HTML doesn't crash, and v0.3.36 adds proper
-//! avoidance.
+//! complex avoidance) is not implemented: floats render in-flow so simple
+//! invoice/report HTML doesn't crash, and text does not wrap around them.
 
 use crate::html_css::css::ComputedStyles;
 

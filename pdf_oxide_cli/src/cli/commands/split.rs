@@ -1,4 +1,4 @@
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+use pdf_oxide::editor::SaveOptions;
 use std::path::Path;
 
 #[allow(clippy::too_many_arguments)] // internal CLI command mirroring clap args
@@ -46,7 +46,7 @@ pub fn run(
         };
         let paths = split_by_bookmarks_to_dir(file, &out_dir, &opts)?;
         for p in &paths {
-            eprintln!("Wrote {}", p.display());
+            status!("Wrote {}", p.display());
         }
         return Ok(());
     }
@@ -69,7 +69,7 @@ pub fn run(
     };
 
     for &page_idx in &page_indices {
-        let mut editor = DocumentEditor::open(file)?;
+        let mut editor = super::open_editor(file, password)?;
 
         // Remove pages from end to start to keep indices stable
         for i in (0..page_count).rev() {
@@ -87,7 +87,7 @@ pub fn run(
                 ..Default::default()
             },
         )?;
-        eprintln!("Saved page {} to {}", page_idx + 1, out_path.display());
+        status!("Saved page {} to {}", page_idx + 1, out_path.display());
     }
 
     Ok(())

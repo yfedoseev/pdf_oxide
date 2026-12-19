@@ -25,8 +25,34 @@ struct FixtureResult {
     extract_page0_ns: u128,
     extract_all_ns: u128,
     search_ns: u128,
+    /// The list reads, every page: the baseline for the bindings, which
+    /// marshal one value per word, character, line or table.
+    extract_words_ns: u128,
+    extract_chars_ns: u128,
+    extract_lines_ns: u128,
+    extract_tables_ns: u128,
+    /// Page 0 rendered to PNG at the default 150 dpi (average) and the
+    /// PNG's size; absent in a build without the `rendering` feature.
+    render: Option<(u128, usize)>,
     page_count: usize,
     text_len: usize,
+    word_count: usize,
+    char_count: usize,
+    line_count: usize,
+    table_count: usize,
+}
+
+/// Run `read` on every page; the time it took and the items it read.
+fn time_every_page(
+    page_count: usize,
+    mut read: impl FnMut(usize) -> pdf_oxide::Result<usize>,
+) -> pdf_oxide::Result<(u128, usize)> {
+    let start = Instant::now();
+    let mut total = 0;
+    for i in 0..page_count {
+        total += read(i)?;
+    }
+    Ok((start.elapsed().as_nanos(), total))
 }
 
 fn bench_fixture(path: &Path) -> Result<FixtureResult, Box<dyn std::error::Error>> {
@@ -80,6 +106,17 @@ fn bench_fixture(path: &Path) -> Result<FixtureResult, Box<dyn std::error::Error
     let _ = TextSearcher::search(&doc, "the", &search_opts)?;
     let search_ns = start.elapsed().as_nanos();
 
+    let (extract_words_ns, word_count) =
+        time_every_page(page_count, |p| Ok(doc.extract_words(p)?.len()))?;
+    let (extract_chars_ns, char_count) =
+        time_every_page(page_count, |p| Ok(doc.extract_chars(p)?.len()))?;
+    let (extract_lines_ns, line_count) =
+        time_every_page(page_count, |p| Ok(doc.extract_text_lines(p)?.len()))?;
+    let (extract_tables_ns, table_count) =
+        time_every_page(page_count, |p| Ok(doc.extract_tables(p)?.len()))?;
+
+    let render = render_page0(&doc)?;
+
     Ok(FixtureResult {
         language: "rust",
         fixture,
@@ -88,9 +125,40 @@ fn bench_fixture(path: &Path) -> Result<FixtureResult, Box<dyn std::error::Error
         extract_page0_ns,
         extract_all_ns,
         search_ns,
+        extract_words_ns,
+        extract_chars_ns,
+        extract_lines_ns,
+        extract_tables_ns,
+        render,
         page_count,
         text_len,
+        word_count,
+        char_count,
+        line_count,
+        table_count,
     })
+}
+
+/// Page 0 rendered to PNG at the default 150 dpi: the average time and the
+/// PNG's size.
+#[cfg(feature = "rendering")]
+fn render_page0(doc: &PdfDocument) -> pdf_oxide::Result<Option<(u128, usize)>> {
+    let options = pdf_oxide::rendering::RenderOptions::default();
+    let _ = pdf_oxide::rendering::render_page(doc, 0, &options)?;
+    let mut total: u128 = 0;
+    let mut len = 0;
+    for _ in 0..ITERATIONS {
+        let start = Instant::now();
+        let image = pdf_oxide::rendering::render_page(doc, 0, &options)?;
+        total += start.elapsed().as_nanos();
+        len = image.as_bytes().len();
+    }
+    Ok(Some((total / ITERATIONS as u128, len)))
+}
+
+#[cfg(not(feature = "rendering"))]
+fn render_page0(_doc: &PdfDocument) -> pdf_oxide::Result<Option<(u128, usize)>> {
+    Ok(None)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -105,8 +173,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match bench_fixture(path) {
             Ok(r) => {
                 // Emit one JSON object per line (NDJSON) — easy to aggregate.
+                let render = match r.render {
+                    Some((ns, bytes)) => format!(r#","renderPage0Ns":{ns},"renderBytes":{bytes}"#),
+                    None => String::new(),
+                };
                 println!(
-                    r#"{{"language":"{}","fixture":"{}","sizeBytes":{},"openNs":{},"extractPage0Ns":{},"extractAllNs":{},"searchNs":{},"pageCount":{},"textLen":{}}}"#,
+                    r#"{{"language":"{}","fixture":"{}","sizeBytes":{},"openNs":{},"extractPage0Ns":{},"extractAllNs":{},"searchNs":{},"extractWordsNs":{},"extractCharsNs":{},"extractLinesNs":{},"extractTablesNs":{}{},"pageCount":{},"textLen":{},"wordCount":{},"charCount":{},"lineCount":{},"tableCount":{}}}"#,
                     r.language,
                     r.fixture,
                     r.size_bytes,
@@ -114,8 +186,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     r.extract_page0_ns,
                     r.extract_all_ns,
                     r.search_ns,
+                    r.extract_words_ns,
+                    r.extract_chars_ns,
+                    r.extract_lines_ns,
+                    r.extract_tables_ns,
+                    render,
                     r.page_count,
-                    r.text_len
+                    r.text_len,
+                    r.word_count,
+                    r.char_count,
+                    r.line_count,
+                    r.table_count
                 );
             },
             Err(e) => {

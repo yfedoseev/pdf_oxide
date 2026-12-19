@@ -3,9 +3,9 @@
 // Demonstrates embedding PNG images into a PDF using raw bytes.
 // No pixel dimensions needed — the library auto-detects them from the image header.
 //
-// Addresses issue #425: ImageContent::new() required explicit width/height;
+// Unlike ImageContent::new(), which needs explicit width/height,
 // image_from_bytes() does not.
-// Addresses issue #450: PNG images with an alpha channel previously displayed
+// PNG images with an alpha channel previously displayed
 // a diagonal stripe; fixed by adding DecodeParms to the soft-mask XObject.
 //
 // Run: cargo run --example showcase_image_embedding
@@ -22,7 +22,7 @@ const WHITE_PNG: &[u8] = &[
     0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
-// 1×1 semi-transparent red PNG (RGBA, color type 6) — #450 regression check.
+// 1×1 semi-transparent red PNG (RGBA, color type 6) — alpha-channel regression check.
 // Previously a diagonal stripe appeared due to missing DecodeParms in the SMask XObject.
 const RGBA_PNG: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -48,7 +48,7 @@ fn main() -> Result<()> {
         .at(72.0, 460.0)
         .paragraph("Image displayed 200×200 pt — pixel resolution is auto-detected.")
         .at(72.0, 420.0)
-        .paragraph("Transparent PNG below — rendered without diagonal-line artifact (#450).")
+        .paragraph("Transparent PNG below — rendered without diagonal-line artifact.")
         .image_from_bytes(RGBA_PNG, Rect::new(72.0, 200.0, 200.0, 200.0))?
         .done();
 

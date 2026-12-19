@@ -40,15 +40,15 @@ fn get_academic_pdfs() -> Vec<(String, PathBuf)> {
     vec![
         (
             "academic_1".to_string(),
-            PathBuf::from("tests/fixtures/regression/academic/arxiv_2510.21165v1.pdf"),
+            PathBuf::from("tests/fixtures/regression/academic/paper_1.pdf"),
         ),
         (
             "academic_2".to_string(),
-            PathBuf::from("tests/fixtures/regression/academic/arxiv_2510.21912v1.pdf"),
+            PathBuf::from("tests/fixtures/regression/academic/paper_2.pdf"),
         ),
         (
             "academic_3".to_string(),
-            PathBuf::from("tests/fixtures/regression/academic/arxiv_2510.22293v1.pdf"),
+            PathBuf::from("tests/fixtures/regression/academic/paper_3.pdf"),
         ),
     ]
     .into_iter()

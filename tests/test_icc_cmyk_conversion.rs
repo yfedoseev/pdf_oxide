@@ -85,17 +85,24 @@ fn cmyk_transform_bulk_path_matches_pixel_path() {
 /// profile. The PDF ships a 32×12 blue swatch with a CMYK ICCBased
 /// colour space; with qcms live, it must decode close to the ICC
 /// reference RGB value of (62, 124, 191) rather than the §10.3.5
-/// fallback's (62, 142, 252). Gated on a local fixture path so fresh
-/// checkouts without the fixture simply skip.
+/// fallback's (62, 142, 252).
+///
+/// A working CMYK profile is a lookup table of several kilobytes that cannot
+/// be reduced to a synthetic fixture, so the specimen stays outside the
+/// repository. The test is ignored without `--features corpus-tests`; when it
+/// is run, a missing file fails it rather than passing it — a test that cannot
+/// find its fixture must not report success.
 #[test]
-#[ignore] // requires /tmp/issue375/report.pdf; run with --ignored
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the local corpus at $PDF_OXIDE_CORPUS/issue375/report.pdf"
+)]
 fn report_pdf_blue_swatch_matches_icc_reference() {
-    let pdf = std::path::Path::new("/tmp/issue375/report.pdf");
-    if !pdf.exists() {
-        eprintln!("skip: {} not present", pdf.display());
-        return;
-    }
-    let doc = pdf_oxide::PdfDocument::open(pdf).expect("open report.pdf");
+    let root =
+        std::env::var("PDF_OXIDE_CORPUS").expect("PDF_OXIDE_CORPUS must be set for corpus tests");
+    let pdf = std::path::Path::new(&root).join("issue375/report.pdf");
+    assert!(pdf.exists(), "corpus file missing: {}", pdf.display());
+    let doc = pdf_oxide::PdfDocument::open(&pdf).expect("open report.pdf");
     let images = doc.extract_images(0).expect("extract images");
 
     // Find the 32×12 blue swatch — unique dimensions in the document.

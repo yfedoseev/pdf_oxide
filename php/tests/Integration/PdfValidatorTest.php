@@ -63,4 +63,15 @@ final class PdfValidatorTest extends IntegrationTestCase
             $doc->close();
         }
     }
+
+    public function testAnUnknownLevelIsAnArgumentErrorNotAFalseVerdict(): void
+    {
+        $doc = PdfDocument::open($this->fixture('simple.pdf'));
+        try {
+            $this->expectException(\PdfOxide\Exceptions\ValidationException::class);
+            PdfValidator::isPdfA($doc, 99);
+        } finally {
+            $doc->close();
+        }
+    }
 }

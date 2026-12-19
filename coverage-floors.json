@@ -1,0 +1,18 @@
+{
+  "parser": {
+    "paths": "^src/(parser|lexer|object|xref|xref_reconstruction|objstm)[^/]*\\.rs$|^src/parser/",
+    "floor": 85
+  },
+  "decoders": {
+    "paths": "^src/decoders/",
+    "floor": 86
+  },
+  "crypto": {
+    "paths": "^src/(crypto|encryption)/",
+    "floor": 90
+  },
+  "extractors": {
+    "paths": "^src/extractors/",
+    "floor": 82
+  }
+}

@@ -1,16 +1,16 @@
-//! CSS Custom Properties (`var()`) resolver — CSS-7.
+//! CSS Custom Properties (`var()`) resolver.
 //!
 //! Custom properties are CSS properties whose name begins with `--`.
-//! They inherit by default (the cascade in CSS-5 already handles this
+//! They inherit by default (the cascade already handles this
 //! because every cascade operation walks `inherit_to_parent` style by
-//! name, regardless of the name's prefix). What CSS-7 adds is the
+//! name, regardless of the name's prefix). What this module adds is the
 //! `var()` substitution: when a regular property's value contains a
 //! `var(--name)` reference, this module looks the custom property up
 //! in [`ComputedStyles`] and substitutes its component values in
 //! place. If the custom property isn't defined, the optional fallback
 //! after the comma is used; failing that, the substitution returns
 //! `Err(VarError::Undefined)` and the calling property parser
-//! (CSS-8) treats the declaration as invalid (per CSS Custom
+//! treats the declaration as invalid (per CSS Custom
 //! Properties L1 §3.2 — "computed value of `var()` reference is the
 //! initial value of the property").
 //!
@@ -54,7 +54,7 @@ pub enum VarError {
 /// property definitions.
 ///
 /// Custom properties inside `styles` are themselves expected to live
-/// under their full `--name` key. The cascade in CSS-5 stores them
+/// under their full `--name` key. The cascade stores them
 /// that way already.
 pub fn substitute<'i>(
     value: &[ComponentValue<'i>],

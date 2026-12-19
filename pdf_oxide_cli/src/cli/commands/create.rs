@@ -15,16 +15,12 @@ pub fn run(file: &Path, from: &str, output: Option<&Path>) -> pdf_oxide::Result<
         },
     };
 
-    let out_path = output.map(|p| p.to_path_buf()).unwrap_or_else(|| {
-        let stem = file
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("output");
-        std::path::PathBuf::from(format!("{stem}.pdf"))
-    });
+    let out_path = output
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| super::output_beside(file, ".pdf"));
 
     pdf.save(&out_path)?;
-    eprintln!("Created {}", out_path.display());
+    status!("Created {}", out_path.display());
 
     Ok(())
 }

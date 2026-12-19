@@ -356,9 +356,9 @@ export class BatchManager {
 
         // Extract markdown from all pages
         let markdown = '';
-        const pageCount = (pdfDoc as any).pageCount || 0;
+        const pageCount: number = pdfDoc.pageCount();
         for (let i = 0; i < pageCount; i++) {
-          markdown += extractionMgr.extractMarkdown(i) || '';
+          markdown += extractionMgr.extractMarkdown(i);
           if (i < pageCount - 1) {
             markdown += '\n\n---\n\n';
           }
@@ -401,10 +401,10 @@ export class BatchManager {
 
         // Extract HTML from all pages
         let html = '<html><body>';
-        const pageCount = (pdfDoc as any).pageCount || 0;
+        const pageCount: number = pdfDoc.pageCount();
         for (let i = 0; i < pageCount; i++) {
           html += '<div class="page page-' + (i + 1) + '">';
-          html += extractionMgr.extractHtml(i) || '';
+          html += extractionMgr.extractHtml(i);
           html += '</div>';
         }
         html += '</body></html>';
@@ -453,9 +453,9 @@ export class BatchManager {
         }
 
         const results: Array<{ page: number; count: number }> = [];
-        const pageCount = (pdfDoc as any).pageCount || 0;
+        const pageCount: number = pdfDoc.pageCount();
         for (let i = 0; i < pageCount; i++) {
-          const matches = searchMgr.search(searchTerm, i) || [];
+          const matches = searchMgr.search(searchTerm, i);
           if (matches.length > 0) {
             results.push({ page: i, count: matches.length });
           }

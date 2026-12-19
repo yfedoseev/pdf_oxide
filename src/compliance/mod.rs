@@ -44,13 +44,13 @@
 //! let mut pdf = Pdf::open("document.pdf")?;
 //!
 //! // Validate against PDF/A-2b
-//! let pdf_a_result = validate_pdf_a(&mut pdf.document()?, PdfALevel::A2b)?;
+//! let pdf_a_result = validate_pdf_a(&pdf.document()?, PdfALevel::A2b)?;
 //! if pdf_a_result.is_compliant {
 //!     println!("Document is PDF/A-2b compliant");
 //! }
 //!
 //! // Validate against PDF/X-1a:2003 (print production)
-//! let pdf_x_result = validate_pdf_x(&mut pdf.document()?, PdfXLevel::X1a2003)?;
+//! let pdf_x_result = validate_pdf_x(&pdf.document()?, PdfXLevel::X1a2003)?;
 //! if pdf_x_result.is_compliant {
 //!     println!("Document is PDF/X-1a:2003 compliant");
 //! }
@@ -62,7 +62,7 @@
 //! }
 //!
 //! // Validate against PDF/UA-1
-//! let pdf_ua_result = validate_pdf_ua(&mut pdf.document()?, PdfUaLevel::Ua1)?;
+//! let pdf_ua_result = validate_pdf_ua(&pdf.document()?, PdfUaLevel::Ua1)?;
 //! if pdf_ua_result.is_compliant {
 //!     println!("Document is PDF/UA-1 compliant");
 //! }
@@ -81,27 +81,34 @@
 //! - ISO 15930-9:2020 (PDF/X-6)
 //! - ISO 14289-1:2014 (PDF/UA-1)
 
+pub(crate) mod colour_use;
 mod converter;
+pub(crate) mod dates;
+pub(crate) mod object_rules;
 pub(crate) mod pdf_a;
 pub(crate) mod pdf_ua;
 pub(crate) mod pdf_x;
+mod pdfa_objects;
+pub(crate) mod resources;
+pub(crate) mod tagging;
+mod transparency;
 pub(crate) mod types;
-mod validators;
+pub(crate) mod validators;
 
 pub use converter::{
     convert_to_pdf_a, ActionType, ConversionAction, ConversionConfig, ConversionError,
     ConversionResult, PdfAConverter,
 };
-pub use pdf_a::{validate_pdf_a, PdfAValidator};
+pub use pdf_a::{validate_pdf_a, PdfAValidator, PDFA_UNCHECKED_RULES};
 pub use pdf_ua::{
-    validate_pdf_ua, PdfUaLevel, PdfUaValidator, UaComplianceError, UaErrorCode,
-    UaValidationResult, UaValidationStats,
+    unchecked_ua_rule_reason, validate_pdf_ua, PdfUaLevel, PdfUaValidator, UaComplianceError,
+    UaErrorCode, UaValidationResult, UaValidationStats, PDFUA_UNCHECKED_RULES,
 };
 pub use pdf_x::{
     validate_pdf_x, PdfXLevel, PdfXValidator, XComplianceError, XErrorCode, XSeverity,
-    XValidationResult, XValidationStats,
+    XValidationResult, XValidationStats, PDFX_UNAUDITED_CLAUSES, PDFX_UNCHECKED_RULES,
 };
 pub use types::{
-    ComplianceError, ComplianceWarning, ErrorCode, PdfALevel, PdfAPart, ValidationResult,
-    ValidationStats, WarningCode,
+    ComplianceError, ComplianceStatus, ComplianceWarning, ErrorCode, PdfALevel, PdfAPart,
+    ValidationResult, ValidationStats, WarningCode,
 };

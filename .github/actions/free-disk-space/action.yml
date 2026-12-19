@@ -51,9 +51,10 @@ runs:
       run: df -h / /mnt 2>/dev/null || df -h /
 
     - name: 'Reclaim disk'
-      uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # main @ 2024-04
+      uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
       with:
-        tool-cache: ${{ inputs.tool-cache }}
+        # v2 named it preinstalled-runtimes; tool-cache is its deprecated alias.
+        preinstalled-runtimes: ${{ inputs.tool-cache }}
         android: true
         dotnet: true
         haskell: true

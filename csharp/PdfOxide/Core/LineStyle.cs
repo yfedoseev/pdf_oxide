@@ -112,7 +112,7 @@ namespace PdfOxide.Core
     }
 
     /// <summary>
-    /// Column-sizing strategy for streaming tables (issue #400).
+    /// Column-sizing strategy for streaming tables.
     /// </summary>
     public abstract class TableMode
     {

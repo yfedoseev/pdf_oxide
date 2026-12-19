@@ -1,8 +1,6 @@
-# PDFOxide - The Fastest PDF Toolkit for 20 Languages — Python, Rust, Go, JS/TS, C#, Java, Kotlin, Swift, C++ & more, plus CLI & AI
+# PDFOxide - A Fast PDF Toolkit for 20 Languages — Python, Rust, Go, JS/TS, C#, Java, Kotlin, Swift, C++ & more, plus CLI & AI
 
-> **New in v0.3.69 — eleven new language bindings.** PDFOxide now ships idiomatic bindings for **C++, Swift, Kotlin, Dart, R, Julia, Zig, Scala, Clojure, Objective-C, and Elixir**, each built over the stable C ABI with its own CI workflow, api-coverage tests, and runnable examples. That brings the toolkit to **20 languages** (Rust core + 19 bindings). Want another language? [Open an issue](https://github.com/yfedoseev/pdf_oxide/issues/new) and tell us.
-
-The fastest PDF library for text extraction, image extraction, and markdown conversion. A Rust core with bindings for **19 languages** — Python, Go, JavaScript / TypeScript, C# / .NET, Java, Kotlin, Scala, Clojure, Ruby, PHP, C++, Objective-C, Swift, Dart, R, Julia, Zig, Elixir, and WASM — plus a CLI tool and MCP server for AI assistants. 0.8ms mean per document, 5× faster than PyMuPDF, 15× faster than pypdf. 100% pass rate on 3,830 real-world PDFs. MIT licensed.
+A fast PDF library for text extraction, image extraction, and markdown conversion. A Rust core with bindings for **19 languages** — Python, Go, JavaScript / TypeScript, C# / .NET, Java, Kotlin, Scala, Clojure, Ruby, PHP, C++, Objective-C, Swift, Dart, R, Julia, Zig, Elixir, and WASM — plus a CLI tool and MCP server for AI assistants. Lowest CPU cost of any engine measured, 100% pass rate on a 3,830-file conformance corpus, and mid-field on agreement with a six-engine panel. MIT licensed.
 
 [![Crates.io](https://img.shields.io/crates/v/pdf_oxide.svg)](https://crates.io/crates/pdf_oxide)
 [![PyPI](https://img.shields.io/pypi/v/pdf_oxide.svg)](https://pypi.org/project/pdf_oxide/)
@@ -38,13 +36,16 @@ pip install pdf_oxide
 ```
 
 ### Rust
-```rust
+```rust,no_run
 use pdf_oxide::PdfDocument;
 
-let mut doc = PdfDocument::open("paper.pdf")?;
-let text = doc.extract_text(0)?;
-let images = doc.extract_images(0)?;
-let markdown = doc.to_markdown(0, Default::default())?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let doc = PdfDocument::open("paper.pdf")?;
+    let text = doc.extract_text(0)?;
+    let images = doc.extract_images(0)?;
+    let markdown = doc.to_markdown(0, &Default::default())?;
+    Ok(())
+}
 ```
 
 ```toml
@@ -79,8 +80,8 @@ brew install yfedoseev/tap/pdf-oxide   # includes pdf-oxide-mcp
 
 ## Why PDFOxide?
 
-- **Fast** — 0.8ms mean per document, 5× faster than PyMuPDF, 15× faster than pypdf, 29× faster than pdfplumber
-- **Reliable** — 100% pass rate on 3,830 test PDFs, zero panics, zero timeouts
+- **Fast** — a mean of 0.8 ms per document (p99 9 ms) on the conformance corpus in a cold, one-document-per-run harness (5× faster than PyMuPDF there, 15× faster than pypdf, 29× faster than pdfplumber). The ratio depends on the method: warmed in one process on the same kind of documents it is parity with PyMuPDF, about 2× pypdf and 5× pdfplumber, and on book-length documents PyMuPDF's plain text is faster. See [Performance](#performance) for the method, the tail and the long-document numbers.
+- **Reliable** — 100% pass rate on 3,830 conformance and regression test PDFs, zero panics, zero timeouts
 - **Complete** — Text extraction, image extraction, PDF creation, and editing in one library
 - **Multi-platform** — 20 languages (Rust core + 19 bindings: Python, Go, JS/TS, C#/.NET, Java, Kotlin, Scala, Clojure, Ruby, PHP, C++, Objective-C, Swift, Dart, R, Julia, Zig, Elixir, WASM), plus a CLI and MCP server for AI assistants
 - **Permissive license** — MIT / Apache-2.0 — use freely in commercial and open-source projects
@@ -89,9 +90,18 @@ brew install yfedoseev/tap/pdf-oxide   # includes pdf-oxide-mcp
 
 Benchmarked on 3,830 PDFs from three independent public test suites (veraPDF, Mozilla pdf.js, DARPA SafeDocs). Text extraction libraries only (no OCR). Single-thread, 60s timeout, no warm-up.
 
+> **What this corpus is, and is not.** All three suites are **conformance and
+> regression** collections, not a sample of documents in the wild: ~95% are
+> PDF/A conformance and regression fixtures, with a **4.4 KB median file size**
+> against 102.5 KB for real documents. The numbers below are accurate *for that
+> corpus*. They are not a claim about typical real-world PDFs, and the
+> throughput figures in particular are flattered by the small median file.
+> Real-world results are reported separately under
+> [Against real-world documents](#against-real-world-documents).
+
 ### Python Libraries
 
-| Library | Mean | p99 | Pass Rate | License |
+| Library | Mean per document | p99 | Pass Rate | License |
 |---------|------|-----|-----------|---------|
 | **PDFOxide** | **0.8ms** | **9ms** | **100%** | **MIT** |
 | PyMuPDF | 4.6ms | 28ms | 99.3% | AGPL-3.0 |
@@ -103,9 +113,32 @@ Benchmarked on 3,830 PDFs from three independent public test suites (veraPDF, Mo
 | markitdown | 108.8ms | 378ms | 98.6% | MIT |
 | pypdf | 12.1ms | 97ms | 98.4% | BSD-3 |
 
+> **What the columns are.** "Mean per document" is the mean over the
+> corpus and "p99" its 99th percentile. A mean over a corpus with a long
+> tail says little about the document a reader opens, so read the p99 with
+> it. For PDFOxide's own surfaces, `examples/timing_isolated.rs` prints the
+> p50, p95, p99 and maximum per surface, the slowest documents, and the work
+> and process model it measured.
+>
+> **The ratio depends on the method.** The table above is cold: one document
+> per run, no warm-up, so each library's per-document setup is in its time.
+> Re-measured on release builds with every library warmed in **one process**,
+> alternating order per document, whole-document text on both sides, 115
+> veraPDF documents where all four return text: PDFOxide median 0.94 ms,
+> PyMuPDF 1.08 ms (parity: per-document median 1.0×, mean 1.05×), pypdf 2.4×
+> slower (mean 3.3×), pdfplumber 5.1× slower (mean 7.0×). On long documents
+> PyMuPDF's plain `get_text` is faster than PDFOxide's `extract_text` (a
+> 700-page book: PyMuPDF 1.0 s, PDFOxide 2.4 s; figure-heavy papers range from
+> 1.7× faster to 1.7× slower), while PDFOxide does reading-order, column and
+> table analysis that plain `get_text` does not. v0.3.79 is 1.6× to 17× faster
+> than v0.3.78 on the long and figure-heavy documents measured, except one
+> arXiv paper (1811.02266) that is 15% slower. Machine,
+> versions and method: PyMuPDF 1.27.1, pypdf current, pdfplumber 0.11.9,
+> Linux x86_64, best of 3 per document.
+
 ### Rust Libraries
 
-| Library | Mean | p99 | Pass Rate | Text Extraction |
+| Library | Mean per document | p99 | Pass Rate | Text Extraction |
 |---------|------|-----|-----------|-----------------|
 | **PDFOxide** | **0.8ms** | **9ms** | **100%** | **Built-in** |
 | oxidize_pdf | 13.5ms | 11ms | 99.1% | Basic |
@@ -115,9 +148,63 @@ Benchmarked on 3,830 PDFs from three independent public test suites (veraPDF, Mo
 
 ### Text Quality
 
-99.5% text parity vs PyMuPDF and pypdfium2 across the full corpus. PDFOxide extracts text from 7–10× more "hard" files than it misses vs any competitor.
+99.5% text parity vs PyMuPDF and pypdfium2 **across the conformance corpus
+above**. PDFOxide extracts text from 7–10× more "hard" files than it misses vs
+any competitor on that corpus.
+
+That figure does not carry over to real-world documents; see
+[Against real-world documents](#against-real-world-documents) for where we
+actually rank.
+
+### Against real-world documents
+
+A separate sweep scores seven extractors on a **real-world-weighted panel** and
+measures each surface against a consensus of the other engines. It is a
+different corpus and a different question from the tables above, and both
+results are true of their own corpus — the disagreement is corpus, not
+arithmetic.
+
+| axis | result |
+|---|---|
+| **CPU cost** (60 documents, `getrusage(RUSAGE_CHILDREN)`) | **lowest measured** — median 0.0249 s for all three surfaces against 4.8704 s for the summed best-of-breed trio, 47.7× less in total, winning 58 of 58 paired documents |
+| **Text faithfulness** (712 documents, distance to nearest engine) | **5th of 7** — mean 0.0374 against MuPDF's 0.0189 |
+| **Text coverage** | **tied 4th of 7** |
+| **Markdown** vs `pymupdf4llm` | closer to a six-engine content consensus on **~55–65%** of documents, against 4.7% the other way; median distance 0.0000 |
+| **HTML** vs `pdftohtml` | closer on **73.7%**, against 24.2%; median distance 0.0000 |
+
+`pymupdf4llm` failed outright on 12.8% of that panel; PDFOxide failed on none.
+
+Five caveats, all of which travel with these numbers:
+
+- **The faithfulness metric measures agreement with the field, not truth.** An
+  extractor can be uniquely right. Ranking 5th is not evidence of being wrong
+  where we diverge.
+- **It compares token *sets*, so it is blind to word order by construction.**
+  Set distance is permutation-invariant: a document with exactly the right words
+  in almost entirely the wrong order scores 0. One panel document sits at 0.014
+  content distance (98.6% the same tokens) and 0.225 sequence distance (22.5%
+  sequence agreement) across 86,991 characters, and the gate does not flag it.
+  So this is a sound *content* audit and a **lower bound** on correctness — a
+  better rank here would not mean the order is right.
+- **The CPU spread is wide and the tail is not our best axis.** Median 0.0260 s
+  against a maximum of 23.9499 s is a 920× spread, and at **p90 poppler is
+  roughly 4× cheaper than us**. "Lowest median CPU" is the supported claim; a
+  mean is not a useful summary of a distribution shaped like this.
+- **The Markdown figure is a range on purpose.** The sweep stopped at 305 of 729
+  documents in panel order. Split-half, HTML is flat (74.3% / 73.1%) and quotable
+  as a point; Markdown drifts about ten points (55.5% / 65.1%), so it is quoted
+  as a range and should not be reported as a single number.
+- **Our 0.8% failure rate on that panel is an upper bound, not a measurement.**
+  Five of six failures are `TIMEOUT_OR_CRASH`, which is not a stable property of
+  a document.
+
+The sweep tooling is not vendored in this repository, so these figures are
+**reported, not reproducible from this checkout**.
 
 ### Corpus
+
+Three conformance and regression suites. None is a sample of real-world
+documents — see the note under [Performance](#performance).
 
 | Suite | PDFs | Pass Rate |
 |-------|-----:|----------:|
@@ -208,11 +295,11 @@ doc.save("filled.pdf")
 
 ## Rust API
 
-```rust
+```rust,no_run
 use pdf_oxide::PdfDocument;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut doc = PdfDocument::open("paper.pdf")?;
+    let doc = PdfDocument::open("paper.pdf")?;
 
     // Extract text
     let text = doc.extract_text(0)?;
@@ -232,13 +319,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Form Fields (Rust)
 
-```rust
+```rust,no_run
 use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
 use pdf_oxide::editor::form_fields::FormFieldValue;
 
-let mut editor = DocumentEditor::open("w2.pdf")?;
-editor.set_form_field_value("employee_name", FormFieldValue::Text("Jane Doe".into()))?;
-editor.save_with_options("filled.pdf", SaveOptions::incremental())?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut editor = DocumentEditor::open("w2.pdf")?;
+    editor.set_form_field_value("employee_name", FormFieldValue::Text("Jane Doe".into()))?;
+    editor.save_with_options("filled.pdf", SaveOptions::incremental())?;
+    Ok(())
+}
 ```
 
 ## Installation
@@ -249,7 +339,7 @@ editor.save_with_options("filled.pdf", SaveOptions::incremental())?;
 pip install pdf_oxide
 ```
 
-Wheels available for Linux, macOS, and Windows. Python 3.8–3.14.
+Wheels available for Linux, macOS, and Windows. Python 3.11–3.15.
 
 ### Rust
 
@@ -285,20 +375,15 @@ cargo install pdf_oxide_mcp             # Cargo
 
 ### Other languages
 
-Established bindings:
-
 - **Go** — `go get github.com/yfedoseev/pdf_oxide/go` — see [go/README.md](go/README.md)
 - **JavaScript / TypeScript (Node.js)** — `npm install pdf-oxide` — see [js/README.md](js/README.md)
 - **C# / .NET** — `dotnet add package PdfOxide` — see [csharp/README.md](csharp/README.md)
-- **Java (JDK 11+)** — Maven coords `fyi.oxide:pdf-oxide:0.3.70` — see [java/README.md](java/README.md)
+- **Java (JDK 11+)** — Maven coords `fyi.oxide:pdf-oxide:0.3.79` — see [java/README.md](java/README.md)
 - **Ruby** — `gem install pdf_oxide` — see [ruby/README.md](ruby/README.md)
 - **PHP** — `composer require oxide/pdf-oxide` — see [php/README.md](php/README.md)
-
-New in v0.3.69 (all over the stable C ABI):
-
 - **C++** (header-only, CMake / Conan) — see [cpp/README.md](cpp/README.md)
 - **Swift** (SwiftPM) — see [swift/README.md](swift/README.md)
-- **Kotlin** (`fyi.oxide:pdf-oxide-kotlin:0.3.70`) — see [kotlin/README.md](kotlin/README.md)
+- **Kotlin** (`fyi.oxide:pdf-oxide-kotlin:0.3.79`) — see [kotlin/README.md](kotlin/README.md)
 - **Scala** (`fyi.oxide %% pdf-oxide-scala`) — see [scala/README.md](scala/README.md)
 - **Clojure** (`fyi.oxide/pdf-oxide-clojure` on Clojars) — see [clojure/README.md](clojure/README.md)
 - **Dart / Flutter** (`dart pub add pdf_oxide`) — see [dart/README.md](dart/README.md)
@@ -306,27 +391,27 @@ New in v0.3.69 (all over the stable C ABI):
 - **Julia** (`Pkg.add("PdfOxide")`) — see [julia/README.md](julia/README.md)
 - **Zig** (`build.zig.zon`) — see [zig/README.md](zig/README.md)
 - **Objective-C** (CocoaPods) — see [objc/README.md](objc/README.md)
-- **Elixir** (`{:pdf_oxide, "~> 0.3.70"}` on Hex) — see [elixir/README.md](elixir/README.md)
+- **Elixir** (`{:pdf_oxide, "~> 0.3.79"}` on Hex) — see [elixir/README.md](elixir/README.md)
 
 ```xml
 <!-- Java (Maven) -->
 <dependency>
   <groupId>fyi.oxide</groupId>
   <artifactId>pdf-oxide</artifactId>
-  <version>0.3.70</version>
+  <version>0.3.79</version>
 </dependency>
 ```
 
 ```gradle
 // Kotlin (Gradle, Kotlin DSL)
-implementation("fyi.oxide:pdf-oxide-kotlin:0.3.70")
+implementation("fyi.oxide:pdf-oxide-kotlin:0.3.79")
 ```
 
 Every binding shares the same Rust core, so a bug fix in one lands in all of them — everything you read in this README applies, just with each language's native naming conventions. Publishing details for each registry are in [docs/RELEASING-bindings.md](docs/RELEASING-bindings.md).
 
 ## CLI
 
-22 commands for PDF processing directly from your terminal:
+Commands for PDF processing directly from your terminal:
 
 ```bash
 pdf-oxide text report.pdf                      # Extract text
@@ -373,9 +458,10 @@ cargo test
 # Build Python bindings
 maturin develop
 
-# Build the shared library for Go, JS/TS, and C# bindings
-cargo build --release --lib
-# Output: target/release/libpdf_oxide.{so,dylib} or pdf_oxide.dll
+# Build the shared and static libraries for the Go, JS/TS and C# bindings
+# (the crate declares only an rlib, so the library types are asked for here)
+cargo rustc --release --lib --crate-type cdylib --crate-type staticlib
+# Output: target/release/libpdf_oxide.{so,dylib,a} or pdf_oxide.dll
 ```
 
 ## Documentation
@@ -389,6 +475,8 @@ cargo build --release --lib
 - **[Getting Started (WASM)](docs/getting-started-wasm.md)** — Browser and Node.js WASM guide
 - **[API Docs](https://docs.rs/pdf_oxide)** — Full Rust API reference
 - **[Performance Benchmarks](https://pdf.oxide.fyi/docs/performance)** — Full benchmark methodology and results
+- **[Environment Variables](docs/ENVIRONMENT_VARIABLES.md)** — Every variable the library, bindings, installers and tests read, and how a binding finds the native library
+- **[Departures from ISO 32000-1](docs/spec-deviations.md)** — Where output deliberately differs from the literal standard, why, and how to change it
 
 ## Use Cases
 
@@ -398,7 +486,7 @@ cargo build --release --lib
 - **Data extraction** — Pull structured data from forms, tables, and layouts
 - **Academic research** — Parse papers, extract citations, and process large corpora
 - **PDF generation** — Create invoices, reports, certificates, and templated documents programmatically
-- **PyMuPDF alternative** — MIT licensed, 5× faster, no AGPL restrictions
+- **PyMuPDF alternative** — MIT licensed, no AGPL restrictions, and in the same speed class (faster cold on small documents, on par warmed; see [Performance](#performance))
 
 ## Notable Users
 
@@ -451,4 +539,4 @@ cargo build && cargo test && cargo fmt && cargo clippy -- -D warnings
 
 ---
 
-**20 languages** (Rust + Python + Go + JS/TS + C# + Java + Kotlin + Scala + Clojure + Ruby + PHP + C++ + Objective-C + Swift + Dart + R + Julia + Zig + Elixir + WASM) + **CLI** + **MCP** | MIT/Apache-2.0 | 100% pass rate on 3,830 PDFs | 0.8ms mean | 5× faster than the industry leaders
+**20 languages** (Rust + Python + Go + JS/TS + C# + Java + Kotlin + Scala + Clojure + Ruby + PHP + C++ + Objective-C + Swift + Dart + R + Julia + Zig + Elixir + WASM) + **CLI** + **MCP** | MIT/Apache-2.0 | 100% pass rate on a 3,830-file conformance corpus | lowest CPU cost in the cold harness | 5× faster than the industry leaders in that harness on that corpus (see Performance for the warmed numbers)

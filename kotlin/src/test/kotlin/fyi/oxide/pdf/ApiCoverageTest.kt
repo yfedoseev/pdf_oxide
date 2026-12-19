@@ -8,6 +8,7 @@ import fyi.oxide.pdf.annotation.Annotation
 import fyi.oxide.pdf.annotation.AnnotationType
 import fyi.oxide.pdf.compliance.ActionType
 import fyi.oxide.pdf.compliance.PdfALevel
+import fyi.oxide.pdf.diagnostic.PdfWarning
 import fyi.oxide.pdf.form.FormField
 import fyi.oxide.pdf.form.FormFieldType
 import fyi.oxide.pdf.geometry.BBox
@@ -63,6 +64,7 @@ class ApiCoverageTest {
             assertNotNull(page.chars())
             assertNotNull(page.tables())
             assertNotNull(page.images())
+            assertNotNull(page.imageHandles())
             assertNotNull(page.annotations())
         }
     }
@@ -137,6 +139,59 @@ class ApiCoverageTest {
         }
     }
 
+    @Test fun documentInfoReadsTheInformationDictionary() {
+        PdfDocument.open(sampleBytes()).use { doc ->
+            val info = doc.documentInfo()
+            assertEquals(doc.producerOrNull(), info.producerOrNull())
+            assertEquals("pdf_oxide", info.creatorOrNull())
+            assertTrue(info.producerOrNull()!!.startsWith("pdf_oxide "))
+            assertNull(info.keywordsOrNull())
+            // Every converter is callable and yields a value or null.
+            listOf(
+                info.titleOrNull(),
+                info.authorOrNull(),
+                info.subjectOrNull(),
+                info.creationDateOrNull(),
+                info.modificationDateOrNull(),
+            ).forEach { assertTrue(it == null || it.isNotEmpty()) }
+        }
+    }
+
+    @Test fun viewerSettingsAndOpenActionAreJson() {
+        PdfDocument
+            .open(
+                java.nio.file.Paths
+                    .get("../tests/fixtures/viewer_settings_open_action.pdf"),
+            ).use { doc ->
+                assertTrue(doc.viewerSettingsJson().contains("\"page_mode\":\"UseOutlines\""))
+                val action = assertNotNull(doc.openActionJsonOrNull())
+                assertTrue(action.contains("\"kind\":\"destination\""))
+                assertTrue(action.contains("\"fit\":\"Fit\""))
+            }
+        PdfDocument.open(sampleBytes()).use { doc ->
+            assertTrue(doc.viewerSettingsJson().contains("\"page_mode\":\"UseNone\""))
+        }
+    }
+
+    @Test fun documentReadsConversionOptionsAndTextOrderAreReachable() {
+        PdfDocument
+            .open(
+                java.nio.file.Paths
+                    .get("../tests/fixtures/read_surface.pdf"),
+            ).use { doc ->
+                assertTrue(doc.effectiveMetadataJson().contains("\"title\":\"Read surface\""))
+                assertEquals("2.0", doc.pageUserUnitJson(0))
+                assertEquals("\"Structure\"", doc.pageTabOrderJson(0))
+                assertTrue(doc.nameTreeJson("Dests").contains("\"name\":\"Intro\""))
+                val out = doc.toPlainText(0, mapOf("include_artifacts" to false))
+                assertTrue(!out.contains("Running header") && out.contains("Ledger"))
+                val spans = doc.page(0).spansJson(fyi.oxide.pdf.text.ReadingOrder.CONTENT_STREAM)
+                assertTrue(spans.indexOf("\"tail\"") < spans.indexOf("\"Title\""))
+                val chars = doc.page(0).charsJson(fyi.oxide.pdf.text.ReadingOrder.TOP_TO_BOTTOM)
+                assertTrue(chars.contains("\"font_ascent\":0.8"))
+            }
+    }
+
     @Test fun formFieldOrNull() {
         // No form fields in the sample, so construct the reachable value type.
         val withValue = FormField("f", FormFieldType.TEXT, "v", BBox(0.0, 0.0, 1.0, 1.0), 0)
@@ -176,5 +231,45 @@ class ApiCoverageTest {
             fyi.oxide.pdf.compliance
                 .ConversionAction(ActionType.EMBEDDED_FONT, "desc", null)
         assertNull(bare.fixedErrorCodeOrNull())
+    }
+
+    // ── Structured diagnostics are reachable from Kotlin ───────────────────
+    @Test fun structuredWarningsAreRecordsOnADamagedDocumentAndNoneOnAGoodOne() {
+        PdfDocument.open(sampleBytes()).use { doc ->
+            assertTrue(doc.structuredWarnings().isEmpty())
+        }
+        // The same file with its trailer cut off is read by recovery, which says so.
+        val damaged = sampleBytes().let { it.copyOf(it.size - 40) }
+        PdfDocument.open(damaged).use { doc ->
+            doc.pageCount()
+            val warnings: List<PdfWarning> = doc.structuredWarnings()
+            assertTrue(warnings.isNotEmpty(), "a damaged file reports what recovery did")
+            assertTrue(warnings.all { it.category().isNotEmpty() && it.message().isNotEmpty() })
+        }
+    }
+
+    @Test fun warningWithAnUnknownCategoryAndNoPageParses() {
+        val w =
+            PdfWarning
+                .parseList(
+                    "[{\"category\":\"a_future_category\",\"page\":null,\"message\":\"m\",\"spec_section\":null}]",
+                ).single()
+        assertEquals("a_future_category", w.category())
+        assertNull(w.page())
+        assertTrue(w.isDocumentScoped)
+    }
+
+    @Test fun signingIntoAnExistingSignatureFieldRoundTrips() {
+        val fixtures =
+            java.nio.file.Paths
+                .get("../tests/fixtures")
+        val pdf =
+            java.nio.file.Files
+                .readAllBytes(fixtures.resolve("empty_signature_field.pdf"))
+        val signer = PdfSigner.fromPkcs12(fixtures.resolve("test_signing.p12"), "testpass")
+        val signed = signer.signIntoField(pdf, "Approval", "Approved", null)
+        assertTrue(signed.size > pdf.size)
+        PdfDocument.open(signed).use { assertEquals(1, it.pageCount()) }
+        kotlin.test.assertFailsWith<fyi.oxide.pdf.exception.PdfException> { signer.signIntoField(pdf, "Missing") }
     }
 }

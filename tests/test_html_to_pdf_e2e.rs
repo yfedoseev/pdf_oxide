@@ -1,5 +1,5 @@
 //! End-to-end tests for `Pdf::from_html_css` — the v0.3.35
-//! HTML+CSS→PDF pipeline (issue #248).
+//! HTML+CSS→PDF pipeline.
 //!
 //! Walks the full path: HTML parse → cascade → box tree → Taffy
 //! layout → paginate → paint → PdfWriter → re-open via PdfDocument →
@@ -690,7 +690,7 @@ fn kitchen_sink_document_round_trips_all_features() {
     assert!(s.contains("example.com"));
 }
 
-/// Regression guard for the Python feature-guard tests that #523
+/// Regression guard for the Python feature-guard tests that an earlier report
 /// previously broke: `Pdf::from_html_css(html, css_a, font).to_bytes()`
 /// must produce different bytes from `from_html_css(html, css_b, font)`
 /// when the only CSS difference is a property the renderer takes through

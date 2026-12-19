@@ -2,14 +2,14 @@
 //!
 //! A single pure, deterministic primitive shared by features that turn
 //! arbitrary user-controlled text (PDF bookmark titles, metadata) into
-//! a filesystem-safe file stem — e.g. split-by-bookmarks (#482).
+//! a filesystem-safe file stem — e.g. split-by-bookmarks.
 //!
 //! Windows is the strictest target and drives the rules (forbidden
 //! characters, reserved device names, no trailing dot/space). The
 //! function is **pure**: collision handling (e.g. appending ` (2)`) is
 //! the caller's responsibility, never done here.
 //!
-//! NOTE (deviation from the #482 plan §1.5 rule 1): Unicode NFC
+//! NOTE (deviation from the original plan): Unicode NFC
 //! normalization is intentionally deferred — it would require adding
 //! `unicode-normalization` as a *direct* dependency (it is only a
 //! transitive dep today), which is out of scope for this increment and
@@ -26,6 +26,45 @@ const WINDOWS_RESERVED: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
+
+/// A file name an embedded file's name from the document can safely be
+/// saved under: the last path component only (a `/`- or `\\`-separated path,
+/// `..`, an absolute or UNC path, and a drive prefix are dropped), with no
+/// control character or character a file system reads as syntax
+/// (`< > : " | ? *`), no trailing dot or space, and no Windows device name
+/// (`CON`, `NUL`, `COM1`, … get a leading `_`). An empty result, `.` or `..`
+/// is `attachment`. Anything else — spaces, parentheses, non-ASCII — is kept.
+pub fn safe_attachment_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let mut out: String = last
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while out.ends_with(['.', ' ']) {
+        out.pop();
+    }
+    let out = out.trim_start().to_string();
+    if out.is_empty() || out == "." || out == ".." {
+        return "attachment".to_string();
+    }
+    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        format!("_{out}")
+    } else {
+        out
+    }
+}
 
 /// Turn an arbitrary title into a cross-platform-safe file **stem**
 /// (no extension), truncated to [`DEFAULT_MAX_SLUG_BYTES`].

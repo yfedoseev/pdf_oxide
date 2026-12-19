@@ -194,7 +194,7 @@ export class OutlineManager {
 
   /**
    * Plans (does not produce) a split of the document at outline /
-   * bookmark boundaries (#482), mirroring the core
+   * bookmark boundaries, mirroring the core
    * `plan_split_by_bookmarks`. Returns the planned segments.
    *
    * @param options - title-prefix filter / depth / front-matter controls

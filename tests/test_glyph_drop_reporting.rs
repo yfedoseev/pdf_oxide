@@ -14,7 +14,7 @@
 
 #![cfg(feature = "rendering")]
 
-use pdf_oxide::extractors::warnings::{drain_global_warnings, WarningCategory};
+use pdf_oxide::extractors::warnings::WarningCategory;
 use pdf_oxide::rendering::{PageRenderer, RenderOptions};
 use pdf_oxide::PdfDocument;
 
@@ -231,9 +231,18 @@ fn pdf_with_broken_font(page_count: usize) -> Vec<u8> {
     buf
 }
 
-/// Glyph-drop warnings naming our fixture font, drained from the global sink.
-fn drain_broken_subset_warnings() -> Vec<String> {
-    drain_global_warnings()
+/// Glyph-drop warnings naming our fixture font, drained from **this
+/// document's** sink.
+///
+/// Read here rather than from the thread-local free-function sink, which is
+/// where the rasteriser pushes them. `render_page` takes a
+/// `PdfDocument::sink_scope`, so by the time it returns the notices raised
+/// during it have been moved onto the document that was rendered — which is
+/// the point of the scope, and is what the C ABI's draining accessor
+/// exposes. Draining the thread sink after a render now finds it empty,
+/// because the warnings are no longer nobody's.
+fn drain_broken_subset_warnings(doc: &PdfDocument) -> Vec<String> {
+    doc.take_structured_warnings()
         .into_iter()
         .filter(|w| w.category == WarningCategory::GlyphDropped)
         .map(|w| w.message)
@@ -245,10 +254,10 @@ fn drain_broken_subset_warnings() -> Vec<String> {
 fn test_dropped_glyph_warns_on_every_page_it_paints() {
     let doc = PdfDocument::from_bytes(pdf_with_broken_font(2)).expect("parse fixture");
     let mut renderer = PageRenderer::new(RenderOptions::default());
-    let _ = drain_broken_subset_warnings();
+    let _ = drain_broken_subset_warnings(&doc);
 
     renderer.render_page(&doc, 0).expect("render page 0");
-    let first = drain_broken_subset_warnings();
+    let first = drain_broken_subset_warnings(&doc);
     assert_eq!(first.len(), 1, "page 0 must warn exactly once for the broken font: {first:?}");
     assert!(
         first[0].contains("0x42"),
@@ -257,7 +266,7 @@ fn test_dropped_glyph_warns_on_every_page_it_paints() {
     );
 
     renderer.render_page(&doc, 1).expect("render page 1");
-    let second = drain_broken_subset_warnings();
+    let second = drain_broken_subset_warnings(&doc);
     assert_eq!(
         second.len(),
         1,

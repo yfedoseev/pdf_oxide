@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-         xsi:noNamespaceSchemaLocation="https://schema.phpunit.de/11.0/phpunit.xsd"
+         xsi:noNamespaceSchemaLocation="https://schema.phpunit.de/12.5/phpunit.xsd"
          bootstrap="tests/bootstrap.php"
          colors="true"
          failOnWarning="true"
@@ -19,6 +19,15 @@
         </testsuite>
         <testsuite name="Integration">
             <directory>tests/Integration</directory>
+        </testsuite>
+        <!--
+             Installs the package the way a consumer does (native-library
+             download, checksum verification, Composer plugin) against a
+             local file:// release. Needs php, tar, python3 and composer;
+             the consumer-install test also needs a built cdylib.
+         -->
+        <testsuite name="Packaging">
+            <directory>tests/Packaging</directory>
         </testsuite>
     </testsuites>
 

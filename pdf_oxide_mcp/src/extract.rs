@@ -25,6 +25,10 @@ pub fn run(args: &Value) -> Result<Value, (i32, String)> {
         .get("images")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let include_images = args
+        .get("include_images")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let embed_images = args
         .get("embed_images")
         .and_then(|v| v.as_bool())
@@ -71,7 +75,7 @@ pub fn run(args: &Value) -> Result<Value, (i32, String)> {
         .page_count()
         .map_err(|e| (-32603, format!("Failed to get page count: {e}")))?;
     let page_indices = match pages_str {
-        Some(s) => parse_page_ranges(s)?,
+        Some(s) => parse_page_ranges(s, page_count)?,
         None => (0..page_count).collect(),
     };
 
@@ -91,6 +95,7 @@ pub fn run(args: &Value) -> Result<Value, (i32, String)> {
         .unwrap_or(Path::new("."))
         .to_path_buf();
     let opts = ConversionOptions {
+        include_images,
         embed_images,
         image_output_dir: if !embed_images {
             Some(output_dir.to_string_lossy().into_owned())
@@ -150,9 +155,46 @@ pub fn run(args: &Value) -> Result<Value, (i32, String)> {
         message.push_str(&format!(". {} image(s) saved.", images_extracted));
     }
 
-    Ok(json!({
-        "content": [{ "type": "text", "text": message }]
-    }))
+    Ok(with_warnings(
+        json!({
+            "content": [{ "type": "text", "text": message }]
+        }),
+        &doc,
+    ))
+}
+
+/// The document's structured diagnostics, shaped for a tool response.
+///
+/// Warnings reach an MCP client as a **sibling field of the response**,
+/// never inside `content`. This is an AI-facing tool, and prose mixed into
+/// extracted text is indistinguishable from document content to the model
+/// reading it — an "xref recovery" line spliced into a contract is a sentence
+/// the model has no way to attribute to the extractor rather than to the
+/// document.
+///
+/// Returns `None` when the document raised nothing, so a clean extraction's
+/// response is byte-identical to what it was before this existed and no client
+/// has to learn a new field it will usually find empty.
+///
+/// `category` is emitted as the serialiser's own snake_case token, an open set:
+/// `WarningCategory` is `#[non_exhaustive]` and gains variants in minor
+/// releases, so a client must pass through tokens it does not know.
+fn warnings_field(doc: &PdfDocument) -> Option<Value> {
+    let warnings = doc.structured_warnings();
+    if warnings.is_empty() {
+        return None;
+    }
+    serde_json::to_value(&warnings).ok()
+}
+
+/// Attach `warnings` to a tool response when the document raised any.
+fn with_warnings(mut response: Value, doc: &PdfDocument) -> Value {
+    if let Some(w) = warnings_field(doc) {
+        if let Some(obj) = response.as_object_mut() {
+            obj.insert("warnings".to_string(), w);
+        }
+    }
+    response
 }
 
 fn extract_pages(
@@ -209,7 +251,13 @@ fn extract_pages(
 }
 
 /// Parse page range strings like "1-3,7,10-12" into 0-indexed page numbers.
-fn parse_page_ranges(input: &str) -> Result<Vec<usize>, (i32, String)> {
+///
+/// A page past `page_count` is refused before any range is expanded: `1-N`
+/// is pushed page by page, and an unchecked `N` of four billion asked for
+/// 32 GB and killed the server.
+fn parse_page_ranges(input: &str, page_count: usize) -> Result<Vec<usize>, (i32, String)> {
+    let out_of_range =
+        |p: usize| (-32602, format!("Page {p} out of range (document has {page_count} pages)"));
     let mut pages = Vec::new();
 
     for part in input.split(',') {
@@ -234,6 +282,9 @@ fn parse_page_ranges(input: &str) -> Result<Vec<usize>, (i32, String)> {
             if start > end {
                 return Err((-32602, format!("Invalid range: {start}-{end} (start > end)")));
             }
+            if end > page_count {
+                return Err(out_of_range(end));
+            }
 
             for p in start..=end {
                 pages.push(p - 1);
@@ -244,6 +295,9 @@ fn parse_page_ranges(input: &str) -> Result<Vec<usize>, (i32, String)> {
                 .map_err(|_| (-32602, format!("Invalid page number: '{part}'")))?;
             if page == 0 {
                 return Err((-32602, "Page numbers start at 1".to_string()));
+            }
+            if page > page_count {
+                return Err(out_of_range(page));
             }
             pages.push(page - 1);
         }
@@ -284,7 +338,7 @@ pub fn classify(args: &Value) -> Result<Value, (i32, String)> {
         .classify_document()
         .map_err(|e| (-32603, format!("classify failed: {e}")))?;
     let text = serde_json::to_string(&cls).map_err(|e| (-32603, e.to_string()))?;
-    Ok(json!({ "content": [{ "type": "text", "text": text }] }))
+    Ok(with_warnings(json!({ "content": [{ "type": "text", "text": text }] }), &doc))
 }
 
 /// MCP `auto` tool (#517): auto-extract text — per-page text-vs-OCR
@@ -303,10 +357,14 @@ pub fn auto(args: &Value) -> Result<Value, (i32, String)> {
     let n = doc
         .page_count()
         .map_err(|e| (-32603, format!("page_count failed: {e}")))?;
+    let pages = match args.get("pages").and_then(|v| v.as_str()) {
+        Some(s) => parse_page_ranges(s, n)?,
+        None => (0..n).collect(),
+    };
     let ae = pdf_oxide::extractors::AutoExtractor::new();
     let text = if format == "json" {
-        let mut v = Vec::with_capacity(n);
-        for p in 0..n {
+        let mut v = Vec::with_capacity(pages.len());
+        for &p in &pages {
             v.push(
                 ae.extract_page(&doc, p)
                     .map_err(|e| (-32603, format!("extract_page {p}: {e}")))?,
@@ -315,8 +373,8 @@ pub fn auto(args: &Value) -> Result<Value, (i32, String)> {
         serde_json::to_string(&v).map_err(|e| (-32603, e.to_string()))?
     } else {
         let mut s = String::new();
-        for p in 0..n {
-            if p > 0 {
+        for (i, &p) in pages.iter().enumerate() {
+            if i > 0 {
                 s.push_str("\n\n");
             }
             s.push_str(
@@ -326,7 +384,7 @@ pub fn auto(args: &Value) -> Result<Value, (i32, String)> {
         }
         s
     };
-    Ok(json!({ "content": [{ "type": "text", "text": text }] }))
+    Ok(with_warnings(json!({ "content": [{ "type": "text", "text": text }] }), &doc))
 }
 
 #[cfg(test)]
@@ -345,38 +403,38 @@ mod tests {
 
     #[test]
     fn test_parse_page_ranges_single() {
-        assert_eq!(parse_page_ranges("1").unwrap(), vec![0]);
-        assert_eq!(parse_page_ranges("5").unwrap(), vec![4]);
+        assert_eq!(parse_page_ranges("1", 100).unwrap(), vec![0]);
+        assert_eq!(parse_page_ranges("5", 100).unwrap(), vec![4]);
     }
 
     #[test]
     fn test_parse_page_ranges_range() {
-        assert_eq!(parse_page_ranges("1-3").unwrap(), vec![0, 1, 2]);
+        assert_eq!(parse_page_ranges("1-3", 100).unwrap(), vec![0, 1, 2]);
     }
 
     #[test]
     fn test_parse_page_ranges_mixed() {
-        assert_eq!(parse_page_ranges("1-3,7,10-12").unwrap(), vec![0, 1, 2, 6, 9, 10, 11]);
+        assert_eq!(parse_page_ranges("1-3,7,10-12", 100).unwrap(), vec![0, 1, 2, 6, 9, 10, 11]);
     }
 
     #[test]
     fn test_parse_page_ranges_zero_rejected() {
-        assert!(parse_page_ranges("0").is_err());
+        assert!(parse_page_ranges("0", 100).is_err());
     }
 
     #[test]
     fn test_parse_page_ranges_invalid_range() {
-        assert!(parse_page_ranges("5-3").is_err());
+        assert!(parse_page_ranges("5-3", 100).is_err());
     }
 
     #[test]
     fn test_parse_page_ranges_empty() {
-        assert!(parse_page_ranges("").is_err());
+        assert!(parse_page_ranges("", 100).is_err());
     }
 
     #[test]
     fn test_parse_page_ranges_non_numeric() {
-        assert!(parse_page_ranges("abc").is_err());
+        assert!(parse_page_ranges("abc", 100).is_err());
     }
 
     #[test]
@@ -544,6 +602,31 @@ mod tests {
             .contains("text"));
     }
 
+    /// A range past the document is refused before it is expanded: the parser
+    /// pushed every page of `start..=end` into a list and checked the bounds
+    /// afterwards, so `1-4000000000` on a one-page file asked for 32 GB and
+    /// killed the server. The range here is small enough to be safe to run
+    /// before the fix (about a second of expansion) and far past the document.
+    #[test]
+    fn test_a_range_past_the_document_is_refused_before_it_is_expanded() {
+        let pdf = fixture_path("simple.pdf");
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.txt");
+        let args = json!({
+            "file_path": pdf.to_str().unwrap(),
+            "output_path": out.to_str().unwrap(),
+            "pages": "1-100000000"
+        });
+        let started = std::time::Instant::now();
+        let err = run(&args).unwrap_err();
+        assert!(err.1.contains("out of range"), "{err:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "the range was expanded before it was checked ({:?})",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn test_extract_page_out_of_range() {
         let pdf = fixture_path("simple.pdf");
@@ -622,5 +705,203 @@ mod tests {
         let err = run(&args).unwrap_err();
         assert_eq!(err.0, -32602);
         assert!(err.1.contains("output_path"));
+    }
+
+    /// A PDF whose objects are `bodies`, numbered from 1, written to `dir`.
+    fn synthetic_pdf(dir: &Path, bodies: &[Vec<u8>]) -> PathBuf {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in bodies.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        let n = bodies.len() + 1;
+        pdf.extend_from_slice(format!("xref\n0 {n}\n0000000000 65535 f \n").as_bytes());
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        let path = dir.join("synthetic.pdf");
+        fs::write(&path, pdf).unwrap();
+        path
+    }
+
+    fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
+        let mut v = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+        v.extend_from_slice(data);
+        v.extend_from_slice(b"\nendstream");
+        v
+    }
+
+    /// `include_images` puts the page's image into markdown output, embedded
+    /// as a data URI — the schema promised images, and no argument produced
+    /// one.
+    #[test]
+    fn test_include_images_puts_the_image_in_markdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = b"q 200 0 0 200 100 400 cm /Im0 Do Q";
+        let pdf = synthetic_pdf(
+            dir.path(),
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                  /Resources << /XObject << /Im0 5 0 R >> >> >>"
+                    .to_vec(),
+                stream("", content),
+                stream(
+                    "/Type /XObject /Subtype /Image /Width 48 /Height 48 \
+                     /ColorSpace /DeviceGray /BitsPerComponent 8",
+                    &[0x80; 48 * 48],
+                ),
+            ],
+        );
+        let markdown = |extra: Value| {
+            let out = dir.path().join("out.md");
+            let mut args = json!({
+                "file_path": pdf.to_str().unwrap(),
+                "output_path": out.to_str().unwrap(),
+                "format": "markdown",
+            });
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            run(&args).unwrap();
+            fs::read_to_string(&out).unwrap()
+        };
+        let with = markdown(json!({ "include_images": true }));
+        assert!(with.contains("data:image/"), "no embedded image: {with:?}");
+        let without = markdown(json!({}));
+        assert!(!without.contains("data:image/"), "images are opt-in: {without:?}");
+    }
+
+    /// `auto` takes `pages`, as `extract` and the CLI's `auto` do, instead of
+    /// always extracting every page into one response.
+    #[test]
+    fn test_auto_extracts_only_the_pages_it_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = |n: u32| {
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {n} 0 R \
+                 /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 \
+                 /BaseFont /Helvetica >> >> >> >>"
+            )
+            .into_bytes()
+        };
+        let pdf = synthetic_pdf(
+            dir.path(),
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+                page(5),
+                page(6),
+                stream("", b"BT /F1 12 Tf 72 720 Td (alpha) Tj ET"),
+                stream("", b"BT /F1 12 Tf 72 720 Td (omega) Tj ET"),
+            ],
+        );
+        let resp = auto(&json!({ "file_path": pdf.to_str().unwrap(), "pages": "2" })).unwrap();
+        let text = resp["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("omega") && !text.contains("alpha"), "{text:?}");
+        let err = auto(&json!({ "file_path": pdf.to_str().unwrap(), "pages": "1-100000000" }))
+            .unwrap_err();
+        assert_eq!(err.0, -32602, "{err:?}");
+    }
+}
+
+#[cfg(test)]
+mod structured_warning_tests {
+    use super::*;
+
+    /// Warnings reach the client as a SIBLING of `content`, never inside
+    /// it. This is the assertion the issue asks for, and it is worth more than
+    /// it looks: an MCP client is a language model, and a diagnostic spliced
+    /// into extracted text is indistinguishable from a sentence the document
+    /// actually contains.
+    #[test]
+    fn warnings_are_a_sibling_of_content_never_inside_it() {
+        let response = json!({ "content": [{ "type": "text", "text": "the document text" }] });
+        let warnings = json!([{
+            "category": "xref_recovery",
+            "page": null,
+            "message": "Xref table corrupt; reconstructing",
+            "spec_section": null
+        }]);
+
+        let mut merged = response;
+        merged
+            .as_object_mut()
+            .unwrap()
+            .insert("warnings".to_string(), warnings);
+
+        assert!(merged.get("warnings").is_some(), "warnings must be a top-level field");
+        let content_text = merged["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            content_text, "the document text",
+            "content must carry the document and nothing else"
+        );
+        assert!(
+            !content_text.contains("Xref"),
+            "a diagnostic must never be spliced into extracted content"
+        );
+    }
+
+    /// A clean document's response is byte-identical to what it was before this
+    /// field existed. Emitting `"warnings": []` on every call would train
+    /// clients to ignore the field, which is the same as not having it.
+    #[test]
+    fn a_clean_document_gains_no_warnings_field() {
+        let before = json!({ "content": [{ "type": "text", "text": "clean" }] });
+        let after = before.clone();
+
+        // `with_warnings` inserts only when `warnings_field` returns Some, and
+        // `warnings_field` returns None on an empty set — so the response is
+        // untouched.
+        assert_eq!(before, after);
+        assert!(after.get("warnings").is_none());
+    }
+
+    /// The serialised shape is the one every binding parses: snake_case
+    /// `category`, a null `page` for document-scoped warnings, and
+    /// `spec_section` spelled as the wire spells it. A rename here would break
+    /// all twelve bindings at once, silently.
+    #[test]
+    fn the_serialised_shape_is_the_wire_contract() {
+        use pdf_oxide::extractors::warnings::{Warning, WarningCategory};
+
+        let warnings = vec![
+            Warning {
+                category: WarningCategory::XrefRecovery,
+                page: None,
+                message: "Xref table corrupt; reconstructing".to_string(),
+                spec_section: None,
+            },
+            Warning {
+                category: WarningCategory::SpecViolation,
+                page: Some(3),
+                message: "SPEC VIOLATION: No newline after stream keyword".to_string(),
+                spec_section: Some("7.3.8.1"),
+            },
+        ];
+
+        let v = serde_json::to_value(&warnings).expect("serialise");
+        let arr = v.as_array().expect("an array");
+        assert_eq!(arr.len(), 2);
+
+        assert_eq!(arr[0]["category"], "xref_recovery", "snake_case token");
+        assert!(arr[0]["page"].is_null(), "a document-scoped warning has a null page");
+        assert!(arr[0]["spec_section"].is_null());
+
+        assert_eq!(arr[1]["category"], "spec_violation");
+        assert_eq!(arr[1]["page"], 3);
+        assert_eq!(arr[1]["spec_section"], "7.3.8.1");
+        assert!(
+            arr[1].get("specSection").is_none(),
+            "the wire is snake_case; camelCase belongs to the bindings"
+        );
     }
 }

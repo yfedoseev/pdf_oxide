@@ -310,7 +310,7 @@ pub enum Command {
         /// Input PDF file
         file: PathBuf,
 
-        /// Redaction rectangle as PAGE:x0,y0,x1,y1 (repeatable)
+        /// Redaction rectangle as PAGE:x0,y0,x1,y1, PAGE counted from 1 (repeatable)
         #[arg(long = "rect")]
         rects: Vec<String>,
 

@@ -8,10 +8,10 @@
                                namespace verification under oxide.fyi)
   artifactId:  pdf-oxide      (the Maven artifact; matches the
                                package fyi.oxide.pdf)
-  version:     0.3.78         (lockstep with Cargo workspace /
+  version:     0.3.79         (lockstep with Cargo workspace /
                                js/package.json / .csproj /
                                pyproject.toml — release-preflight
-                               from v0.3.51 #515 enforces parity)
+                               from v0.3.51 enforces parity)
 
   JDK floor:   11 LTS         (broadest enterprise reach; matches
                                the Polars/Lance/RocksDB precedent.
@@ -19,7 +19,7 @@
                                variant artifact, not the default.)
 
   Publishing:  Central Portal (post-OSSRH, June 2025) via
-               central-publishing-maven-plugin 0.9.0 with
+               central-publishing-maven-plugin 0.12.0 with
                autoPublish=true — the release gate fires at PR-merge,
                same as PyPI / npm / crates.io / RubyGems / NuGet.
 
@@ -33,7 +33,7 @@
 
     <groupId>fyi.oxide</groupId>
     <artifactId>pdf-oxide</artifactId>
-    <version>0.3.78</version>
+    <version>0.3.79</version>
     <packaging>jar</packaging>
 
     <name>pdf_oxide — Java binding</name>
@@ -41,8 +41,8 @@
         The fastest PDF library for Java: text extraction, markdown
         conversion, PAdES B-T/B-LT signing, destructive redaction,
         PDF/A·X·UA compliance. Native JNI on the same Rust core
-        Python/Go/JS/C# users get — 0.8 ms mean per document on a
-        3,830-PDF corpus, 100% pass rate on valid PDFs. MIT licensed.
+        Python/Go/JS/C# users get — median 0.8 ms per document on a
+        3,830-PDF conformance corpus, 100% pass rate on valid PDFs. MIT licensed.
     </description>
     <url>https://pdf.oxide.fyi</url>
 
@@ -72,7 +72,7 @@
         <connection>scm:git:https://github.com/yfedoseev/pdf_oxide.git</connection>
         <developerConnection>scm:git:git@github.com:yfedoseev/pdf_oxide.git</developerConnection>
         <url>https://github.com/yfedoseev/pdf_oxide</url>
-        <tag>v0.3.78</tag>
+        <tag>v0.3.79</tag>
     </scm>
 
     <issueManagement>
@@ -107,22 +107,23 @@
         <maven.jar.plugin.version>3.5.1</maven.jar.plugin.version>
         <maven.source.plugin.version>3.4.0</maven.source.plugin.version>
         <maven.javadoc.plugin.version>3.12.0</maven.javadoc.plugin.version>
-        <maven.surefire.plugin.version>3.6.0</maven.surefire.plugin.version>
+        <maven.surefire.plugin.version>3.6.1</maven.surefire.plugin.version>
         <maven.gpg.plugin.version>3.2.8</maven.gpg.plugin.version>
-        <central.publishing.plugin.version>0.11.0</central.publishing.plugin.version>
+        <central.publishing.plugin.version>0.12.0</central.publishing.plugin.version>
+        <build.helper.plugin.version>3.8.0</build.helper.plugin.version>
 
         <!-- Code-quality gates (parity with the other bindings:
              rustfmt+clippy / gofmt+golangci / biome / dotnet-format /
              ruff). Spotless = formatter (palantir-java-format),
              SpotBugs = static bug analysis. -->
-        <spotless.plugin.version>3.10.2</spotless.plugin.version>
-        <palantir.java.format.version>2.97.0</palantir.java.format.version>
-        <spotbugs.plugin.version>4.10.4.1</spotbugs.plugin.version>
-        <rust.maven.plugin.version>1.4.0</rust.maven.plugin.version>
+        <spotless.plugin.version>3.12.0</spotless.plugin.version>
+        <palantir.java.format.version>2.103.0</palantir.java.format.version>
+        <spotbugs.plugin.version>4.10.5.0</spotbugs.plugin.version>
+        <rust.maven.plugin.version>1.2.0</rust.maven.plugin.version>
 
         <!-- Dependency versions. -->
         <jspecify.version>1.0.1</jspecify.version>
-        <slf4j.version>2.0.19</slf4j.version>
+        <slf4j.version>2.0.20</slf4j.version>
         <junit.version>5.14.4</junit.version>
         <assertj.version>3.27.7</assertj.version>
     </properties>
@@ -185,15 +186,27 @@
         <testSourceDirectory>src/test/java</testSourceDirectory>
 
         <resources>
-            <!-- Native libraries land here via the rust-maven-plugin
-                 (build profile) or via CI artifact download (release
-                 profile). Resource path is /fyi/oxide/pdf/native/{OS}/{ARCH}/
-                 per the native-loader contract in
-                 docs/releases/plans/v0.3.53/00-common-foundation.md §3. -->
+            <!-- A local build's native lands here via the rust-maven-plugin
+                 (dev profile), at /fyi/oxide/pdf/native/{OS}/{ARCH}/ per the
+                 native-loader contract in NativeLoader's Javadoc. The
+                 release jar carries no native: the release job writes only
+                 natives.sha256 here (scripts/stage_jvm_natives.py), the
+                 digests NativeLoader checks a downloaded library against. -->
             <resource>
                 <directory>src/main/resources</directory>
                 <includes>
                     <include>fyi/oxide/pdf/native/**/*</include>
+                </includes>
+            </resource>
+            <!-- Both license texts travel inside the jar: MIT and
+                 Apache-2.0 require the notice to accompany every copy,
+                 and the jar redistributes the native libraries. -->
+            <resource>
+                <directory>${project.basedir}/..</directory>
+                <targetPath>META-INF</targetPath>
+                <includes>
+                    <include>LICENSE-MIT</include>
+                    <include>LICENSE-APACHE</include>
                 </includes>
             </resource>
         </resources>
@@ -258,16 +271,10 @@
                 <artifactId>maven-source-plugin</artifactId>
                 <version>${maven.source.plugin.version}</version>
                 <configuration>
-                    <!-- `jar-no-fork` sweeps src/main/resources, and the
-                         release job stages the five platform JNI natives
-                         there before packaging. That put 123 MB of
-                         binaries (50 MB compressed) into a "sources" jar
-                         whose actual sources are 0.18 MB, and shipped
-                         them to Central twice per release — once in the
-                         fat JAR, where they belong, and once here. An IDE
-                         attaches a sources jar to read .java; nothing
-                         reads a .dylib out of one. Nothing else lives
-                         under src/main/resources: it is empty in git. -->
+                    <!-- `jar-no-fork` sweeps src/main/resources into the
+                         sources jar. A local build stages its native
+                         there, and a sources jar is for reading .java;
+                         nothing reads a library out of one. -->
                     <excludeResources>true</excludeResources>
                 </configuration>
                 <executions>
@@ -382,13 +389,104 @@
         </profile>
 
         <!-- Profile: release
-             For CI / Maven Central publish. Assumes natives are
-             pre-built and staged into src/main/resources/fyi/oxide/
-             pdf/native/{OS}/{ARCH}/ by the GitHub Actions job
-             (per feature-NNN-java-binding.md T21). GPG-signs all
+             For CI / Maven Central publish. Assumes the digest table
+             is staged into src/main/resources/fyi/oxide/pdf/native/
+             natives.sha256 by the GitHub Actions job, and no native
+             library is (the jar stays classes-only). GPG-signs all
              artifacts; uploads to Central Portal via the central-
              publishing-maven-plugin with autoPublish=true (release
              gate fires at PR-merge, in line with other registries). -->
+        <!-- `mvn -P!dev,coverage test`: the JUnit suite under the JaCoCo
+             agent; writes target/site/jacoco/jacoco.xml for the Codecov
+             upload in CI. -->
+        <profile>
+            <id>coverage</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.jacoco</groupId>
+                        <artifactId>jacoco-maven-plugin</artifactId>
+                        <version>0.8.16</version>
+                        <executions>
+                            <execution>
+                                <id>prepare-agent</id>
+                                <goals>
+                                    <goal>prepare-agent</goal>
+                                </goals>
+                            </execution>
+                            <execution>
+                                <id>report</id>
+                                <phase>test</phase>
+                                <goals>
+                                    <goal>report</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <!-- Profile: native-classifiers
+             Attaches one jar per platform, each holding only that
+             platform's JNI library at the resource path NativeLoader
+             looks for, for offline and air-gapped installs:
+             fyi.oxide:pdf-oxide:<version>:<classifier>. The jars are
+             built by scripts/stage_jvm_natives.py into
+             target/native-classifiers/ before `mvn deploy`. Maven
+             Central gets them on minor releases (X.Y.0) only; every
+             release carries the libraries as GitHub Release assets. -->
+        <profile>
+            <id>native-classifiers</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>build-helper-maven-plugin</artifactId>
+                        <version>${build.helper.plugin.version}</version>
+                        <executions>
+                            <execution>
+                                <id>attach-native-classifiers</id>
+                                <phase>package</phase>
+                                <goals>
+                                    <goal>attach-artifact</goal>
+                                </goals>
+                                <configuration>
+                                    <artifacts>
+                                        <artifact>
+                                            <file>${project.build.directory}/native-classifiers/pdf-oxide-${project.version}-linux-x86_64.jar</file>
+                                            <type>jar</type>
+                                            <classifier>linux-x86_64</classifier>
+                                        </artifact>
+                                        <artifact>
+                                            <file>${project.build.directory}/native-classifiers/pdf-oxide-${project.version}-linux-aarch64.jar</file>
+                                            <type>jar</type>
+                                            <classifier>linux-aarch64</classifier>
+                                        </artifact>
+                                        <artifact>
+                                            <file>${project.build.directory}/native-classifiers/pdf-oxide-${project.version}-osx-x86_64.jar</file>
+                                            <type>jar</type>
+                                            <classifier>osx-x86_64</classifier>
+                                        </artifact>
+                                        <artifact>
+                                            <file>${project.build.directory}/native-classifiers/pdf-oxide-${project.version}-osx-aarch64.jar</file>
+                                            <type>jar</type>
+                                            <classifier>osx-aarch64</classifier>
+                                        </artifact>
+                                        <artifact>
+                                            <file>${project.build.directory}/native-classifiers/pdf-oxide-${project.version}-windows-x86_64.jar</file>
+                                            <type>jar</type>
+                                            <classifier>windows-x86_64</classifier>
+                                        </artifact>
+                                    </artifacts>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
         <profile>
             <id>release</id>
             <build>

@@ -250,7 +250,7 @@ fn cmd_html(state: &mut ReplState, args: &str) -> pdf_oxide::Result<()> {
 
 fn cmd_info(state: &mut ReplState, args: &str) -> pdf_oxide::Result<()> {
     if !args.is_empty() {
-        super::commands::info::run(Path::new(args), state.password.as_deref(), state.json)
+        super::commands::info::run(Path::new(args), None, state.password.as_deref(), state.json)
     } else {
         let path = state
             .current_file
@@ -261,7 +261,7 @@ fn cmd_info(state: &mut ReplState, args: &str) -> pdf_oxide::Result<()> {
                 )
             })?
             .clone();
-        super::commands::info::run(&path, state.password.as_deref(), state.json)
+        super::commands::info::run(&path, None, state.password.as_deref(), state.json)
     }
 }
 
@@ -324,7 +324,12 @@ fn cmd_pages(state: &mut ReplState) -> pdf_oxide::Result<()> {
 
 fn cmd_bookmarks(state: &mut ReplState, args: &str) -> pdf_oxide::Result<()> {
     if !args.is_empty() {
-        super::commands::bookmarks::run(Path::new(args), state.password.as_deref(), state.json)
+        super::commands::bookmarks::run(
+            Path::new(args),
+            None,
+            state.password.as_deref(),
+            state.json,
+        )
     } else {
         let path = state
             .current_file
@@ -335,7 +340,7 @@ fn cmd_bookmarks(state: &mut ReplState, args: &str) -> pdf_oxide::Result<()> {
                 )
             })?
             .clone();
-        super::commands::bookmarks::run(&path, state.password.as_deref(), state.json)
+        super::commands::bookmarks::run(&path, None, state.password.as_deref(), state.json)
     }
 }
 

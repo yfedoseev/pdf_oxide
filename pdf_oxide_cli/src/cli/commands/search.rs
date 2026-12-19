@@ -1,4 +1,5 @@
 use pdf_oxide::search::{SearchOptions, TextSearcher};
+use std::fmt::Write as _;
 use std::path::Path;
 
 pub fn run(
@@ -6,6 +7,7 @@ pub fn run(
     pattern: &str,
     ignore_case: bool,
     pages: Option<&str>,
+    output: Option<&Path>,
     password: Option<&str>,
     json: bool,
 ) -> pdf_oxide::Result<()> {
@@ -56,14 +58,19 @@ pub fn run(
             "matches": results.len(),
             "results": json_results,
         });
-        super::write_output(&serde_json::to_string_pretty(&json_out).unwrap(), None)?;
+        super::write_output(&serde_json::to_string_pretty(&json_out).unwrap(), output)?;
     } else if results.is_empty() {
         eprintln!("No matches found for '{pattern}'");
-    } else {
-        eprintln!("Found {} match(es) for '{pattern}':", results.len());
-        for r in &results {
-            println!("  Page {}: \"{}\"", r.page + 1, r.text);
+        if let Some(path) = output {
+            super::write_output("", Some(path))?;
         }
+    } else {
+        status!("Found {} match(es) for '{pattern}':", results.len());
+        let mut out = String::new();
+        for r in &results {
+            let _ = writeln!(out, "  Page {}: \"{}\"", r.page + 1, r.text);
+        }
+        super::write_output(&out, output)?;
     }
 
     Ok(())

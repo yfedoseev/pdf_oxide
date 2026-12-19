@@ -6,7 +6,7 @@
 //! all traces" diligence requires, and answers intersection / containment
 //! queries. Mapping marks (glyphs / images / paths) through the CTM and the
 //! precise polygon classification live in `classify.rs`; keeping the region
-//! model free of graphics-state concerns is the SRP boundary for #231.
+//! model free of graphics-state concerns is the SRP boundary for an earlier report.
 //!
 //! Safety rule (feature plan §4.3 / §9 risk 6): over-redaction is acceptable,
 //! **under-redaction is not**. Every primitive here errs toward "inside".

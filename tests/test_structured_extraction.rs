@@ -1,4 +1,4 @@
-//! `PdfDocument::extract_structured` end-to-end (issue #536).
+//! `PdfDocument::extract_structured` end-to-end.
 //!
 //! Builds a synthetic two-column page in memory and asserts the structured
 //! surface returns body regions tagged with the correct column order. No real

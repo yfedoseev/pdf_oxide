@@ -234,13 +234,15 @@ impl XfaParser {
         let xml_str = String::from_utf8_lossy(xfa_data);
         self.form.template_xml = Some(xml_str.to_string());
 
-        // Check if this is a complete XDP (XFA Data Package)
-        if xml_str.contains("<xdp:xdp") || xml_str.contains("<xfa:datasets") {
+        // Check if this is a complete XDP (XFA Data Package). A namespace
+        // prefix is the writer's choice, so the packets are found by their
+        // local names: `<xdp:xdp>` and `<pkg:xdp>` are the same element.
+        if element_span(&xml_str, "xdp").is_some() || element_span(&xml_str, "datasets").is_some() {
             self.parse_xdp(&xml_str)?;
         } else if xml_str.contains("<template") {
             // Just a template packet
             self.parse_template(&xml_str)?;
-        } else if xml_str.contains("<xfa:data") || xml_str.contains("<data>") {
+        } else if element_span(&xml_str, "data").is_some() {
             // Just a datasets packet
             self.parse_datasets(&xml_str)?;
         }
@@ -288,13 +290,11 @@ impl XfaParser {
             }
         }
 
-        // Extract datasets section
-        if let Some(data_start) = xml.find("<xfa:datasets") {
-            if let Some(data_end) = xml.find("</xfa:datasets>") {
-                let datasets_xml = &xml[data_start..data_end + 15];
-                self.form.datasets_xml = Some(datasets_xml.to_string());
-                self.parse_datasets(datasets_xml)?;
-            }
+        // Extract datasets section, under whatever prefix it was written.
+        if let Some(span) = element_span(xml, "datasets") {
+            let datasets_xml = &xml[span];
+            self.form.datasets_xml = Some(datasets_xml.to_string());
+            self.parse_datasets(datasets_xml)?;
         }
 
         Ok(())
@@ -307,17 +307,58 @@ impl XfaParser {
 
         let mut current_field: Option<XfaField> = None;
         let mut current_page: Option<XfaPage> = None;
+        // A field's x/y are relative to the subform that holds it (XFA
+        // §2.6); each open subform's offset from the page, innermost last.
+        let mut offsets: Vec<(f32, f32)> = Vec::new();
+        // The page size a pageArea's `medium` gives.
+        let mut medium: Option<(f32, f32)> = None;
         let mut in_items = false;
+        // An open exclGroup: one radio-group field whose options are the
+        // check buttons inside it (XFA §2.9).
+        let mut current_group: Option<XfaField> = None;
         let mut current_option_text = String::new();
         let mut current_option_value = String::new();
 
         loop {
-            match reader.read_event() {
+            let event = reader.read_event();
+            let is_empty = matches!(event, Ok(Event::Empty(_)));
+            match event {
                 Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                     let local_name = e.local_name().as_ref().to_string();
 
                     match local_name.as_str() {
+                        "medium" => {
+                            // §8 pageArea: `short` and `long` are the sheet's
+                            // edges; `landscape` turns the long one across.
+                            let short = self
+                                .get_attribute(e, "short")
+                                .and_then(|v| self.parse_dimension(&v));
+                            let long = self
+                                .get_attribute(e, "long")
+                                .and_then(|v| self.parse_dimension(&v));
+                            if let (Some(short), Some(long)) = (short, long) {
+                                let landscape = self.get_attribute(e, "orientation").as_deref()
+                                    == Some("landscape");
+                                medium.get_or_insert(if landscape {
+                                    (long, short)
+                                } else {
+                                    (short, long)
+                                });
+                            }
+                        },
                         "subform" => {
+                            if !is_empty {
+                                let (px, py) = offsets.last().copied().unwrap_or((0.0, 0.0));
+                                let x = self
+                                    .get_attribute(e, "x")
+                                    .and_then(|v| self.parse_dimension(&v))
+                                    .unwrap_or(0.0);
+                                let y = self
+                                    .get_attribute(e, "y")
+                                    .and_then(|v| self.parse_dimension(&v))
+                                    .unwrap_or(0.0);
+                                offsets.push((px + x, py + y));
+                            }
                             // Check if this is a page-level subform
                             let name = self.get_attribute(e, "name");
                             if let Some(name) = name {
@@ -349,19 +390,52 @@ impl XfaParser {
                             if let Some(h) = self.get_attribute(e, "h") {
                                 field.height = self.parse_dimension(&h);
                             }
+                            // Relative to the enclosing subform, measured
+                            // down from its top.
+                            let (ox, oy) = offsets.last().copied().unwrap_or((0.0, 0.0));
                             if let Some(x) = self.get_attribute(e, "x") {
-                                field.x = self.parse_dimension(&x);
+                                field.x = self.parse_dimension(&x).map(|x| ox + x);
                             }
                             if let Some(y) = self.get_attribute(e, "y") {
-                                field.y = self.parse_dimension(&y);
+                                field.y = self.parse_dimension(&y).map(|y| oy + y);
                             }
 
                             current_field = Some(field);
+                        },
+                        "exclGroup" if !is_empty => {
+                            let name = self.get_attribute(e, "name").unwrap_or_default();
+                            let mut binding = self.binding_parts.join(".");
+                            if !binding.is_empty() {
+                                binding.push('.');
+                            }
+                            binding.push_str(&format!("{name}[0]"));
+                            let mut group = XfaField::new(&name, binding);
+                            group.field_type = XfaFieldType::RadioGroup;
+                            let (ox, oy) = offsets.last().copied().unwrap_or((0.0, 0.0));
+                            group.x = self
+                                .get_attribute(e, "x")
+                                .and_then(|v| self.parse_dimension(&v))
+                                .map(|x| ox + x);
+                            group.y = self
+                                .get_attribute(e, "y")
+                                .and_then(|v| self.parse_dimension(&v))
+                                .map(|y| oy + y);
+                            current_group = Some(group);
                         },
                         "textEdit" | "numericEdit" | "dateTimeEdit" | "checkButton"
                         | "choiceList" | "button" | "signature" | "imageEdit" | "barcode" => {
                             if let Some(ref mut field) = current_field {
                                 field.field_type = XfaFieldType::from_xfa_name(&local_name);
+                                // A list open all the time, or open to several
+                                // choices, is a list box, not a drop-down.
+                                if local_name == "choiceList"
+                                    && matches!(
+                                        self.get_attribute(e, "open").as_deref(),
+                                        Some("always" | "multiSelect")
+                                    )
+                                {
+                                    field.field_type = XfaFieldType::ListBox;
+                                }
                             }
                         },
                         "items" => {
@@ -379,13 +453,16 @@ impl XfaParser {
                         _ => {},
                     }
 
-                    self.context_stack.push(local_name);
+                    // An empty element has no end tag to pop it.
+                    if !is_empty {
+                        self.context_stack.push(local_name);
+                    }
                 },
                 Ok(Event::Text(e)) => {
                     let text = e.xml11_content().to_string();
 
                     if let Some(parent) = self.context_stack.last() {
-                        if in_items && parent == "text" {
+                        if in_items && (parent == "text" || parent == "integer") {
                             current_option_text = text.clone();
                             current_option_value = text;
                         } else if let Some(ref mut field) = current_field {
@@ -417,19 +494,46 @@ impl XfaParser {
                     match local_name.as_str() {
                         "subform" => {
                             self.binding_parts.pop();
+                            offsets.pop();
                         },
                         "field" => {
                             if let Some(field) = current_field.take() {
-                                self.form.fields.push(field.clone());
+                                if let Some(ref mut group) = current_group {
+                                    // A button of the group is one of its
+                                    // options: its caption, and the on value
+                                    // its items give.
+                                    let value = field
+                                        .options
+                                        .first()
+                                        .map(|o| o.value.clone())
+                                        .unwrap_or_else(|| field.name.clone());
+                                    let text =
+                                        field.caption.clone().unwrap_or_else(|| value.clone());
+                                    if group.width.is_none() {
+                                        group.width = field.width;
+                                        group.height = field.height;
+                                    }
+                                    group.options.push(XfaOption { text, value });
+                                } else {
+                                    self.form.fields.push(field.clone());
+                                    if let Some(ref mut page) = current_page {
+                                        page.fields.push(field);
+                                    }
+                                }
+                            }
+                        },
+                        "exclGroup" => {
+                            if let Some(group) = current_group.take() {
+                                self.form.fields.push(group.clone());
                                 if let Some(ref mut page) = current_page {
-                                    page.fields.push(field);
+                                    page.fields.push(group);
                                 }
                             }
                         },
                         "items" => {
                             in_items = false;
                         },
-                        "text" => {
+                        "text" | "integer" => {
                             if in_items {
                                 if let Some(ref mut field) = current_field {
                                     field.options.push(XfaOption {
@@ -461,6 +565,15 @@ impl XfaParser {
             }
         }
 
+        // Every page takes the size its pageArea's medium gives; the Letter
+        // default stands only where the template gives none.
+        if let Some((w, h)) = medium {
+            for page in &mut self.form.pages {
+                page.width = w;
+                page.height = h;
+            }
+        }
+
         Ok(())
     }
 
@@ -471,6 +584,10 @@ impl XfaParser {
 
         let mut path_stack: Vec<String> = Vec::new();
         let mut current_text = String::new();
+        // XFA SOM numbers same-named siblings — `row[0]`, `row[1]` — so a
+        // repeating section keeps each row; one count map per open element.
+        let mut sibling_counts: Vec<HashMap<String, usize>> = vec![HashMap::new()];
+        let is_wrapper = |n: &str| n == "xfa" || n == "datasets" || n == "data";
 
         loop {
             match reader.read_event() {
@@ -478,8 +595,22 @@ impl XfaParser {
                     let local_name = e.local_name().as_ref().to_string();
 
                     // Skip XFA namespace elements
-                    if local_name != "xfa" && local_name != "datasets" && local_name != "data" {
-                        path_stack.push(format!("{}[0]", local_name));
+                    if !is_wrapper(&local_name) {
+                        let counts = sibling_counts.last_mut().expect("the root count map");
+                        let index = counts.entry(local_name.clone()).or_insert(0);
+                        path_stack.push(format!("{local_name}[{index}]"));
+                        *index += 1;
+                        sibling_counts.push(HashMap::new());
+                    }
+                },
+                Ok(Event::Empty(ref e)) => {
+                    // An empty row holds no value but takes its place in the
+                    // numbering of its siblings.
+                    let local_name = e.local_name().as_ref().to_string();
+                    if !is_wrapper(&local_name) {
+                        if let Some(counts) = sibling_counts.last_mut() {
+                            *counts.entry(local_name).or_insert(0) += 1;
+                        }
                     }
                 },
                 Ok(Event::Text(e)) => {
@@ -488,7 +619,7 @@ impl XfaParser {
                 Ok(Event::End(ref e)) => {
                     let local_name = e.local_name().as_ref().to_string();
 
-                    if local_name != "xfa" && local_name != "datasets" && local_name != "data" {
+                    if !is_wrapper(&local_name) {
                         // Store value if we have text
                         if !current_text.is_empty() && !path_stack.is_empty() {
                             let binding = path_stack.join(".");
@@ -498,6 +629,7 @@ impl XfaParser {
                         }
                         current_text.clear();
                         path_stack.pop();
+                        sibling_counts.pop();
                     }
                 },
                 Ok(Event::Eof) => break,
@@ -517,14 +649,11 @@ impl XfaParser {
             // Try exact binding match
             if let Some(value) = self.form.dataset_values.get(&field.binding) {
                 field.value = Some(value.clone());
-            } else {
-                // Try partial match (XFA bindings can be complex)
-                for (binding, value) in &self.form.dataset_values {
-                    if binding.ends_with(&format!(".{}[0]", field.name)) {
-                        field.value = Some(value.clone());
-                        break;
-                    }
-                }
+            } else if let Some(value) =
+                partial_binding_match(&self.form.dataset_values, &field.name)
+            {
+                // Partial match (XFA bindings can be complex)
+                field.value = Some(value.clone());
             }
         }
 
@@ -533,13 +662,10 @@ impl XfaParser {
             for field in &mut page.fields {
                 if let Some(value) = self.form.dataset_values.get(&field.binding) {
                     field.value = Some(value.clone());
-                } else {
-                    for (binding, value) in &self.form.dataset_values {
-                        if binding.ends_with(&format!(".{}[0]", field.name)) {
-                            field.value = Some(value.clone());
-                            break;
-                        }
-                    }
+                } else if let Some(value) =
+                    partial_binding_match(&self.form.dataset_values, &field.name)
+                {
+                    field.value = Some(value.clone());
                 }
             }
         }
@@ -578,15 +704,82 @@ impl XfaParser {
     }
 }
 
+/// The byte span of the first element whose local name is `local`, from its
+/// start tag to the end of its matching end tag, under any namespace prefix.
+fn element_span(xml: &str, local: &str) -> Option<std::ops::Range<usize>> {
+    let bytes = xml.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = xml[from..].find('<') {
+        let start = from + rel;
+        let name_end = xml[start + 1..]
+            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .map(|n| start + 1 + n)?;
+        let qname = &xml[start + 1..name_end];
+        let local_of = qname.rsplit(':').next().unwrap_or(qname);
+        if local_of == local && !qname.is_empty() && bytes.get(start + 1) != Some(&b'/') {
+            let close = format!("</{qname}>");
+            let end = xml[name_end..].find(&close)? + name_end + close.len();
+            return Some(start..end);
+        }
+        from = start + 1;
+    }
+    None
+}
+
 /// Check if data appears to be XFA content.
 pub fn is_xfa_data(data: &[u8]) -> bool {
     let s = String::from_utf8_lossy(data);
     s.contains("<template") || s.contains("<xfa:") || s.contains("<xdp:xdp")
 }
 
+/// The dataset value for a field whose binding has no exact entry: one whose
+/// binding ends in `.<name>[0]`. When several do, the smallest binding path
+/// wins, a fixed choice. The first one met in the map's hash order was a
+/// different one on each run, so two parses of one form could fill the field
+/// differently.
+fn partial_binding_match<'a>(
+    values: &'a HashMap<String, String>,
+    field_name: &str,
+) -> Option<&'a String> {
+    let suffix = format!(".{field_name}[0]");
+    values
+        .iter()
+        .filter(|(binding, _)| binding.ends_with(&suffix))
+        .min_by(|a, b| a.0.cmp(b.0))
+        .map(|(_, value)| value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A field with no exact binding takes the same dataset value on every
+    /// run when several dataset bindings end in its name. The partial match
+    /// took the first one met in the dataset map's hash order, so two parses
+    /// of one form could fill the field with different values.
+    #[test]
+    fn test_a_partial_binding_match_is_the_same_every_run() {
+        let fill = || {
+            let mut parser = XfaParser::new();
+            parser
+                .form
+                .fields
+                .push(XfaField::new("name", "form1.unbound[0]"));
+            for p in 1..=6 {
+                parser
+                    .form
+                    .dataset_values
+                    .insert(format!("form1.page{p}.name[0]"), format!("value {p}"));
+            }
+            parser.apply_dataset_values();
+            parser.form.fields[0].value.clone()
+        };
+        let first = fill();
+        assert!(first.is_some(), "the field takes a partially matched value");
+        for run in 1..24 {
+            assert_eq!(fill(), first, "run {run} filled the field from another binding");
+        }
+    }
 
     #[test]
     fn test_xfa_field_type_from_name() {

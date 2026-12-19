@@ -4,10 +4,10 @@
 \alias{pdf_open}
 \title{Open a PDF document for extraction.}
 \usage{
-pdf_open(path, password = NULL)
+pdf_open(path)
 }
 \arguments{
-\item{path}{Path to a PDF. @param password Optional password.}
+\item{path}{Path to a PDF.}
 }
 \value{
 A `pdfoxide_document` handle.

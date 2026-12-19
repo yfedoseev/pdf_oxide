@@ -3,7 +3,7 @@ name: "pdf_oxide CodeQL config"
 # Exclude paths that contain unavoidable PDF-spec crypto patterns
 # that CodeQL flags as security issues but are required by the
 # ISO 32000-1 PDF specification and gated at runtime by the
-# CryptoProvider trait (see issue #236).
+# CryptoProvider trait.
 paths-ignore:
   # All test code — hardcoded test vectors / fixed IVs in #[test]
   # blocks are intentional and don't reach production paths.
@@ -11,6 +11,9 @@ paths-ignore:
   - "**/*test*.rs"
   - "examples/**"
   - "benches/**"
+  # Fuzz harnesses: their assertion messages print the inputs they were
+  # handed, which is their purpose, not a log of anyone's secrets.
+  - "fuzz/**"
 
 # Suppress queries that flag PDF-spec-mandated patterns:
 #  * hardcoded zero IV — ISO 32000-1 §7.6.3.4 Algorithm 8 step (g)

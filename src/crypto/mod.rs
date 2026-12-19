@@ -14,8 +14,6 @@
 //! Downstream consumers can also implement [`CryptoProvider`] for
 //! HSM/PKCS#11 backends, sovereign-jurisdiction algorithms (GOST,
 //! SM2/3/4), or hardware-rooted Cloud KMS providers.
-//!
-//! Tracking issue: <https://github.com/yfedoseev/pdf_oxide/issues/236>.
 
 mod active;
 #[cfg(feature = "fips")]

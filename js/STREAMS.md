@@ -219,6 +219,29 @@ console.log(`Extracted ${allText.length} total characters`);
 
 ---
 
+#### Keeping the event loop free: WorkerExtractionStream
+
+`ExtractionStream` extracts each page on the calling thread, so each page's
+extraction blocks the event loop while it runs. `WorkerExtractionStream` sends
+each page to the worker pool instead. Pages still arrive in order with one page
+in flight, and the next page is requested only when the reader wants more. Name
+the document by its path or, for a document opened from a buffer, by its bytes
+(they are copied to the worker; a worker parses the same bytes once):
+
+```javascript
+import { WorkerExtractionStream } from 'pdf-oxide';
+
+const stream = new WorkerExtractionStream(pdfBytes, 0, pageCount, 'markdown');
+for await (const page of stream) {
+  console.log(page.pageIndex, page.extractedText.length);
+}
+```
+
+Options: `pool` (a `WorkerPool`; the shared pool by default) and `timeout`
+(per page, in ms).
+
+---
+
 ### 3. MetadataStream
 
 A readable stream that emits page metadata (dimensions, fonts, images, rotation).

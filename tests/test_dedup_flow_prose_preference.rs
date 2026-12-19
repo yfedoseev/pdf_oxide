@@ -1,4 +1,4 @@
-//! #318 — when deduplicating two overlapping copies of the same content,
+//! When deduplicating two overlapping copies of the same content,
 //! prefer the flow-prose rendering over the wide-spaced positioned one.
 //!
 //! JSTOR-sourced textbooks (`pdfs_slow9/[Vaclav-Smil]-Energy-and-Civilization…`)
@@ -11,7 +11,7 @@
 //!      when emitted as plain text.
 //!
 //! v0.3.23 emitted both copies (the output had each page twice). v0.3.25's
-//! #315/#316 reading-order fixes correctly dedup them but consistently
+//! An earlier report/an earlier report reading-order fixes correctly dedup them but consistently
 //! keep the positioned copy and drop the clean flow-prose one — producing
 //! unreadable wide-spaced output even though all content is preserved.
 //!

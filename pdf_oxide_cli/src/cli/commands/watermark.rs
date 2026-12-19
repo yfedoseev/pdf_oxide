@@ -1,4 +1,4 @@
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+use pdf_oxide::editor::SaveOptions;
 use pdf_oxide::geometry::Rect;
 use pdf_oxide::writer::WatermarkAnnotation;
 use std::path::Path;
@@ -15,31 +15,15 @@ pub fn run(
     output: Option<&Path>,
     password: Option<&str>,
 ) -> pdf_oxide::Result<()> {
-    let _ = password;
-
-    let doc = super::open_doc(file, None)?;
+    let doc = super::open_doc(file, password)?;
     let page_count = doc.page_count()?;
     drop(doc);
 
     let page_indices = super::resolve_pages(pages, page_count)?;
 
-    // Parse color if provided
-    let color_rgb = if let Some(c) = color {
-        let parts: Vec<f32> = c
-            .split(',')
-            .map(|s| s.trim().parse::<f32>().unwrap_or(0.0))
-            .collect();
-        if parts.len() != 3 {
-            return Err(pdf_oxide::Error::InvalidOperation(
-                "Color must be R,G,B (e.g. '0.8,0,0')".to_string(),
-            ));
-        }
-        Some((parts[0], parts[1], parts[2]))
-    } else {
-        None
-    };
+    let color_rgb = color.map(|c| super::parse_rgb("--color", c)).transpose()?;
 
-    let mut editor = DocumentEditor::open(file)?;
+    let mut editor = super::open_editor(file, password)?;
 
     for &idx in &page_indices {
         let page_info = editor.get_page_info(idx)?;
@@ -59,7 +43,7 @@ pub fn run(
             .with_rotation(rotation)
             .with_font("Helvetica", font_size);
 
-        if let Some((r, g, b)) = color_rgb {
+        if let Some([r, g, b]) = color_rgb {
             wm = wm.with_color(r, g, b);
         }
 
@@ -82,7 +66,7 @@ pub fn run(
         },
     )?;
 
-    eprintln!(
+    status!(
         "Added watermark '{}' to {} page(s) → {}",
         text,
         page_indices.len(),

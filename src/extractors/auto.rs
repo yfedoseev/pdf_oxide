@@ -1,4 +1,4 @@
-//! Comprehensive auto-extraction — public vocabulary (v0.3.51, #517).
+//! Comprehensive auto-extraction — public vocabulary.
 //!
 //! The configured-once [`AutoExtractor`] returns *all* recoverable text
 //! from a PDF — native text **and** text embedded in images,
@@ -44,8 +44,8 @@ pub enum ExtractMode {
     /// The default (README locked decision 2).
     #[default]
     Auto,
-    /// OCR everything, ignore any native text layer (the #460
-    /// "suspect text layer" forced-OCR escape hatch).
+    /// OCR everything, ignore any native text layer (the "suspect text
+    /// layer" forced-OCR escape hatch).
     ForceOcr,
 }
 
@@ -98,12 +98,87 @@ pub struct OcrModelSpec {
     pub rec_url: String,
     /// Dictionary source URL.
     pub dict_url: String,
+    /// SHA-256 of the recognition model, lowercase hex.
+    pub rec_sha256: String,
+    /// SHA-256 of the dictionary, lowercase hex.
+    pub dict_sha256: String,
 }
+
+/// `monkt/paddleocr-onnx` revision the English and Chinese packs come from.
+/// Largest model file a prefetch reads: the Chinese recognition model is
+/// about 84 MB.
+#[cfg(feature = "ocr")]
+const MAX_MODEL_BYTES: u64 = 256 * 1024 * 1024;
+
+const MONKT_REVISION: &str = "7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65";
+/// `deepghs/paddleocr` revision the detector and other languages come from.
+const DEEPGHS_REVISION: &str = "e7bd63d9c674c96bd4fdab435af0efb383919c18";
+/// PaddleOCR commit the upstream dictionaries come from.
+const PADDLEOCR_REVISION: &str = "dab3fe35379033fdcb2d0e9572fac0b36c9a9ebf";
+
+/// Pinned SHA-256 of each non-English, non-Chinese language's
+/// `(recognition model, dictionary)`, by PaddleOCR language code.
+const PADDLEOCR_V3_HASHES: &[(&str, &str, &str)] = &[
+    (
+        "chinese_cht",
+        "e9c18904f7e982bd46bb984e1113d6b0361a20a3e5d87a9942ee1f90c9d846d3",
+        "832551fee1f2fbc97508772d81ebdc8dba12c00de97a35c71c9ddf43ddac1a83",
+    ),
+    (
+        "japan",
+        "37ab0d0c32a21c09d28682235da9dd6ce0af76699121203d2c5995cab5f12935",
+        "1dcfcb41eec90576a945b3084f22ade11ced506e24f14879245b071698f308e8",
+    ),
+    (
+        "korean",
+        "a24c96b1cace57c38fdbdea4c93f4571fbba4fdbc162867aee529b64a04cc18a",
+        "aa1fdc8ae8f7cd40a0ec4edb472eb0421e11427e6ccfee9915440742c18b0a20",
+    ),
+    (
+        "arabic",
+        "1be9c242e6f4cb974ba19e75b55368eee776c8fe411a7150616f82a210b974c0",
+        "637c27c88512c22089bef927b34ada08f748dc132ac70facd68d8202384c2726",
+    ),
+    (
+        "cyrillic",
+        "befb0c18a5648d44c6e7891ea10d8ee8edd8ee98698e2b952c33474025273f31",
+        "369a82c6c8c479784a5d726448b83b1eafb5fef0a4129a5eaa3929625ddcd132",
+    ),
+    (
+        "latin",
+        "f26feb219f30a5bf6cc8e8e69e5d05dae9114f10c657245747e5629edfacd0ad",
+        "8e6d4e3629788c35c31f7e530287d6147b549bb7a265bd6708bb281134429e2c",
+    ),
+    (
+        "devanagari",
+        "5a402cae34f84c7d252afbff5d9bbeae292365fc9f8408e862ee44a1e3298c69",
+        "b5f1be6d8bbff1a19fb96c5d4ca96a423380234bb7d2ce0e07b5838adb4d18ea",
+    ),
+    (
+        "ta",
+        "0efe02168a23dec719eb4fd21e0cec3db4cfa73b2a06453123946f184c956d38",
+        "e93e694814afd9ff1e918b6f4bb4267fb4c65a9344ee5d7464f9135b90c0a270",
+    ),
+    (
+        "te",
+        "974705f1c3e4c81c385b0885e1a453f0db7a903c0ae6bbac5f7b97cda30f711a",
+        "ee9946a60d7701977474e89883694a4ca20eaa3868a23334bf7940dcd008f0f9",
+    ),
+    (
+        "ka",
+        "52a75cdf860878447a36b911299bf75419ad55b0e8e68f24904af507e19df958",
+        "fad3f765943275eec2134a6fbc9b52785426641104d4e7db3a159dc73f341dde",
+    ),
+];
 
 impl OcrLanguage {
     /// Shared, script-agnostic detector (PP-OCRv4) — one per cache dir.
-    pub const DET_URL: &'static str =
-        "https://huggingface.co/deepghs/paddleocr/resolve/main/det/ch_PP-OCRv4_det/model.onnx";
+    /// The revision is `DEEPGHS_REVISION`.
+    pub const DET_URL: &'static str = "https://huggingface.co/deepghs/paddleocr/resolve/e7bd63d9c674c96bd4fdab435af0efb383919c18/det/ch_PP-OCRv4_det/model.onnx";
+
+    /// SHA-256 of [`DET_URL`](Self::DET_URL)'s file, lowercase hex.
+    pub const DET_SHA256: &'static str =
+        "30a86f5731181461d08021402766601e4302a9b9b9666be8aff402696339cdff";
 
     /// Every supported language — for "provision everything" (the
     /// Docker/CI build case): `prefetch_models(OcrLanguage::ALL)` or
@@ -126,12 +201,48 @@ impl OcrLanguage {
 
     /// Parse a free-form language code / alias (CLI, `ocr_languages`,
     /// auto-detection). Unknown → `None` (caller decides the fallback).
+    ///
+    /// Case and the separator do not matter (`zh-Hant`, `zh_hant`), and a
+    /// tag with a region or script subtag is read the way BCP 47 reads it:
+    /// a Chinese tag names Traditional script by `hant`, `tw`, `hk` or `mo`
+    /// and Simplified otherwise; any other tag falls back to its primary
+    /// language (`ja-JP` is Japanese).
     #[must_use]
     pub fn from_code(s: &str) -> Option<Self> {
-        Some(match s.trim().to_ascii_lowercase().as_str() {
-            "" | "en" | "eng" | "english" | "latin-en" => Self::English,
-            "zh" | "ch" | "chi" | "chinese" | "cjk" | "zh-cn" | "zh_hans" => Self::Chinese,
-            "zh-tw" | "zh_hant" | "chinese_cht" | "cht" | "traditional" => Self::ChineseTraditional,
+        let code = s.trim().to_ascii_lowercase().replace('-', "_");
+        if let Some(l) = Self::from_name(&code) {
+            return Some(l);
+        }
+        let mut subtags = code.split('_');
+        let primary = subtags.next()?;
+        let rest: Vec<&str> = subtags.collect();
+        if rest.is_empty() {
+            return None;
+        }
+        if matches!(primary, "zh" | "chinese") {
+            let traditional = rest
+                .iter()
+                .any(|t| matches!(*t, "hant" | "tw" | "hk" | "mo"));
+            return Some(if traditional {
+                Self::ChineseTraditional
+            } else {
+                Self::Chinese
+            });
+        }
+        Self::from_name(primary)
+    }
+
+    /// A language by one of its names, lowercase with `_` as the separator.
+    fn from_name(code: &str) -> Option<Self> {
+        Some(match code {
+            "" | "en" | "eng" | "english" | "latin_en" => Self::English,
+            "zh" | "ch" | "chi" | "chinese" | "cjk" | "chinese_simplified"
+            | "simplified_chinese" => Self::Chinese,
+            "chinese_cht"
+            | "cht"
+            | "traditional"
+            | "chinese_traditional"
+            | "traditional_chinese" => Self::ChineseTraditional,
             "ja" | "jpn" | "japanese" | "japan" => Self::Japanese,
             "ko" | "kor" | "korean" => Self::Korean,
             "ar" | "ara" | "arabic" => Self::Arabic,
@@ -170,32 +281,55 @@ impl OcrLanguage {
     /// packs (English keeps the legacy `rec.onnx`/`en_dict.txt`
     /// names); every other language uses the broader
     /// `deepghs/paddleocr` PP-OCRv3 rec ONNX + the PaddleOCR upstream
-    /// dictionary (`rec_<code>.onnx` / `<code>_dict.txt`).
+    /// dictionary (`rec_<code>.onnx` / `<code>_dict.txt`). Every URL names
+    /// a fixed revision, and every file carries its SHA-256.
     #[must_use]
     pub fn spec(self) -> OcrModelSpec {
         let code = self.code();
+        let monkt = |language: &str, file: &str| {
+            format!(
+                "https://huggingface.co/monkt/paddleocr-onnx/resolve/{MONKT_REVISION}/languages/{language}/{file}"
+            )
+        };
         match self {
             Self::English => OcrModelSpec {
                 rec_file: "rec.onnx".into(),
                 dict_file: "en_dict.txt".into(),
-                rec_url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/rec.onnx".into(),
-                dict_url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/dict.txt".into(),
+                rec_url: monkt("english", "rec.onnx"),
+                dict_url: monkt("english", "dict.txt"),
+                rec_sha256: "4e16deb22c4da6468bdca539b2cd3c8687825538b67109177c47d359ab994cd7"
+                    .into(),
+                dict_sha256: "e025a66d31f327ba0c232e03f407ae8d105e1e709e7ccb3f408aa778c24e70d6"
+                    .into(),
             },
             Self::Chinese => OcrModelSpec {
                 rec_file: "rec_chinese.onnx".into(),
                 dict_file: "chinese_dict.txt".into(),
-                rec_url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/chinese/rec.onnx".into(),
-                dict_url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/chinese/dict.txt".into(),
+                rec_url: monkt("chinese", "rec.onnx"),
+                dict_url: monkt("chinese", "dict.txt"),
+                rec_sha256: "26fa4f47060f58e25962b9af6beaee05c8182b90e026c4ecc6db165d9dfdc38a"
+                    .into(),
+                dict_sha256: "d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b"
+                    .into(),
             },
-            _ => OcrModelSpec {
-                rec_file: format!("rec_{code}.onnx"),
-                dict_file: format!("{code}_dict.txt"),
-                rec_url: format!(
-                    "https://huggingface.co/deepghs/paddleocr/resolve/main/rec/{code}_PP-OCRv3_rec/model.onnx"
-                ),
-                dict_url: format!(
-                    "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/dict/{code}_dict.txt"
-                ),
+            _ => {
+                let (_, rec_sha256, dict_sha256) = PADDLEOCR_V3_HASHES
+                    .iter()
+                    .find(|(c, _, _)| *c == code)
+                    .copied()
+                    .expect("every OcrLanguage other than English and Chinese has pinned hashes");
+                OcrModelSpec {
+                    rec_file: format!("rec_{code}.onnx"),
+                    dict_file: format!("{code}_dict.txt"),
+                    rec_url: format!(
+                        "https://huggingface.co/deepghs/paddleocr/resolve/{DEEPGHS_REVISION}/rec/{code}_PP-OCRv3_rec/model.onnx"
+                    ),
+                    dict_url: format!(
+                        "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/{PADDLEOCR_REVISION}/ppocr/utils/dict/{code}_dict.txt"
+                    ),
+                    rec_sha256: rec_sha256.into(),
+                    dict_sha256: dict_sha256.into(),
+                }
             },
         }
     }
@@ -210,8 +344,10 @@ impl OcrLanguage {
 /// [`high_fidelity`](Self::high_fidelity)), or the
 /// [`builder`](Self::builder) (mirrors the in-repo `OcrConfigBuilder`).
 /// `serde` is the JSON config wire at the C-ABI.
+// `deny_unknown_fields`: a misspelt key in the JSON config is an error, not
+// a setting silently left at its default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "snake_case")]
+#[serde(default, rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
 pub struct AutoExtractOptions {
     /// Text-vs-OCR mode. Default [`ExtractMode::Auto`].
@@ -427,6 +563,19 @@ pub enum ReasonCode {
     OcrLowConfidenceFallback,
     /// Region/page yielded no recoverable content.
     Empty,
+    /// OCR produced the text, but its character-weighted confidence is
+    /// below 0.70: the text is likely wrong in places and worth review.
+    OcrLowConfidence,
+}
+
+/// The reason an OCR result carries: below 0.70 character-weighted
+/// confidence the text is flagged for review rather than reported clean.
+#[cfg_attr(not(feature = "ocr"), allow(dead_code))]
+fn ocr_result_reason(confidence: Option<f32>) -> ReasonCode {
+    match confidence {
+        Some(c) if c < 0.70 => ReasonCode::OcrLowConfidence,
+        _ => ReasonCode::Ok,
+    }
 }
 
 /// Where a region's text came from. `#[non_exhaustive]`.
@@ -738,6 +887,155 @@ pub fn is_cjk_dominant_text(text: &str) -> bool {
     total > 0 && (cjk as f32 / total as f32) > 0.5
 }
 
+/// The share of a page's codes past which its text layer is unusable: the
+/// limit the replacement-character check below applies to decoded text.
+const UNUSABLE_CODE_SHARE: f32 = 0.20;
+
+/// What a page's codes say about whether its text is what it shows
+/// (ISO 32000-1:2008 §9.10.2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MappingEvidence {
+    /// Every code (or all but a few) mapped through a method §9.10.2 names:
+    /// the text is the file's own, whatever its words look like.
+    Mapped,
+    /// This share of the codes has no Unicode value from any method.
+    Unmapped(f32),
+    /// Some codes were read as Unicode code points by guess, or nothing is
+    /// known about the page's codes: the text alone has to be judged.
+    Unknown,
+}
+
+/// The share of a page's words, past which a page whose codes all mapped is
+/// still judged by its text: a font whose encoding maps its codes to the
+/// wrong characters (a producer reusing a standard encoding for another
+/// script's glyphs) yields mostly words of punctuation and symbols.
+const MARK_WORD_SHARE: f32 = 0.30;
+
+/// The evidence of a page's code counts, beside its `text` (an unmapped code
+/// is dropped from the text, so it is added back to the glyphs shown).
+pub(crate) fn mapping_evidence(
+    mapping: Option<crate::extractors::text::CodeMapping>,
+    text: &str,
+) -> MappingEvidence {
+    // A code with no value is counted once: when the text keeps its U+FFFD
+    // (`set_preserve_unmapped_glyphs`) that character is not a shown glyph.
+    let shown = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '\u{FFFD}')
+        .count();
+    let Some(mapping) = mapping else {
+        return MappingEvidence::Unknown;
+    };
+    let total = shown + mapping.unmapped as usize;
+    if total == 0 {
+        return MappingEvidence::Unknown;
+    }
+    let unmapped = mapping.unmapped as f32 / total as f32;
+    if unmapped > UNUSABLE_CODE_SHARE {
+        return MappingEvidence::Unmapped(unmapped);
+    }
+    if mapping.guessed > 0 || mark_word_share(text) >= MARK_WORD_SHARE {
+        return MappingEvidence::Unknown;
+    }
+    MappingEvidence::Mapped
+}
+
+/// The share of `text`'s words with no letter or digit (of any script), a run
+/// of one word repeated (dot leaders, rules) counted once.
+fn mark_word_share(text: &str) -> f32 {
+    let mut total = 0usize;
+    let mut marks = 0usize;
+    let mut prev: Option<&str> = None;
+    for word in text.split_whitespace() {
+        if prev == Some(word) {
+            continue;
+        }
+        prev = Some(word);
+        total += 1;
+        if !word.chars().any(char::is_alphanumeric) {
+            marks += 1;
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        marks as f32 / total as f32
+    }
+}
+
+/// [`text_quality_gate`] with what the page's codes say. Unmapped codes make
+/// the layer unusable; codes that all mapped make it usable unless the text
+/// itself is replacement, control or private-use characters; and with no
+/// evidence the text alone is judged, as [`text_quality_gate`] does.
+pub(crate) fn text_quality_gate_with(text: &str, evidence: MappingEvidence) -> Option<ReasonCode> {
+    match evidence {
+        MappingEvidence::Unmapped(_) => Some(ReasonCode::GlyphMappingMissing),
+        MappingEvidence::Unknown => text_quality_gate(text),
+        MappingEvidence::Mapped => {
+            let total = text.chars().count();
+            if total < 16 {
+                return None;
+            }
+            if garbled_share(text) > UNUSABLE_CODE_SHARE {
+                return Some(ReasonCode::GlyphMappingMissing);
+            }
+            // Codes a font's encoding maps to the wrong characters read as
+            // punctuation and symbols with almost no letters or digits, in
+            // any script. A run of one mark repeated (dot leaders, rules) is
+            // one mark here, so a table of contents is not mistaken for it.
+            (letter_share_beside_marks(text) < UNUSABLE_CODE_SHARE)
+                .then_some(ReasonCode::TextLayerBelowThreshold)
+        },
+    }
+}
+
+/// The share of `text`'s characters other than white space that are letters
+/// or digits (of any script), counting a run of one repeated mark once.
+fn letter_share_beside_marks(text: &str) -> f32 {
+    let mut total = 0usize;
+    let mut letters = 0usize;
+    let mut prev_mark: Option<char> = None;
+    for c in text.chars().filter(|c| !c.is_whitespace()) {
+        if c.is_alphanumeric() {
+            letters += 1;
+            total += 1;
+            prev_mark = None;
+        } else if prev_mark != Some(c) {
+            total += 1;
+            prev_mark = Some(c);
+        }
+    }
+    if total == 0 {
+        1.0
+    } else {
+        letters as f32 / total as f32
+    }
+}
+
+/// The share of `text` that is U+FFFD, a control character other than
+/// whitespace, or a private-use character (a notdef or tofu glyph).
+fn garbled_share(text: &str) -> f32 {
+    let mut total = 0usize;
+    let mut bad = 0usize;
+    for c in text.chars() {
+        total += 1;
+        // Half-open ranges: HT, LF, VT, FF, CR and SP are whitespace and are
+        // not counted.
+        if c == '\u{FFFD}'
+            || ('\u{0}'..'\u{9}').contains(&c)
+            || ('\u{E}'..'\u{20}').contains(&c)
+            || ('\u{E000}'..='\u{F8FF}').contains(&c)
+        {
+            bad += 1;
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        bad as f32 / total as f32
+    }
+}
+
 /// T0.5 enriched text-quality gate (research §3a).
 /// Pure: operates on the native-extracted text only. Returns the
 /// degrading [`ReasonCode`] if the "born-digital" text is unusable, or
@@ -762,7 +1060,7 @@ pub fn text_quality_gate(text: &str) -> Option<ReasonCode> {
     // Half-open `..` ranges are intentional: HT(0x09) LF(0x0A) VT(0x0B)
     // FF(0x0C) CR(0x0D) and SP(0x20) are legitimate whitespace and are
     // deliberately NOT counted as garbled (the range stops *before*
-    // 0x09 and *before* 0x20) — #519 review.
+    // 0x09 and *before* 0x20) — a review finding.
     let bad = chars
         .iter()
         .filter(|&&c| {
@@ -868,20 +1166,27 @@ pub fn classify_from_signals(
         // Sparse text over a scan (case G) — the headline fix: text
         // *presence* is not enough; coverage must be relative.
         if s.text_area_ratio < sparse_text_max || !usable_text {
+            // Clean, visible native glyphs over a scan (a stamp, a Bates
+            // number, a slide headline) are content the raster does not
+            // hold: the page is mixed, and its native text is merged with
+            // the OCR of the raster rather than discarded for it. An
+            // invisible layer is an OCR sidecar, not content of its own.
+            if s.text_glyph_count > 0 && s.garbled_ratio <= 0.20 && s.invisible_text_ratio < 0.50 {
+                return (PageKind::Mixed, 0.80, ReasonCode::TextLayerBelowThreshold);
+            }
             let conf = if s.codec == ImageCodecClass::Ccitt || s.codec == ImageCodecClass::Jbig2 {
                 0.95
             } else {
                 0.85
             };
-            // A full-bleed background image with a real, usable text
-            // layer (a slide headline, a deck cover) is not "no text
-            // layer" — the text is there, mapped correctly, and
-            // extractable; it just doesn't cover enough of the page to
-            // outweigh the scan-dominant image coverage. Report the
-            // honest reason (coverage too low) rather than claiming no
-            // text layer exists at all, which would tell a caller who
-            // inspects `reason` there is nothing to extract.
-            let reason = if usable_text {
+            // A full-bleed background image with a real, extractable
+            // headline is not "no text layer" — the glyphs are there
+            // and mapped. `usable_text` requires `min_glyphs` (24), so
+            // a short slide title ("Quarterly Results") was reported as
+            // having no text layer even though `extract_text` returned
+            // it. Any clean native glyphs mean a text layer exists; it
+            // is just too sparse to outweigh the scan coverage.
+            let reason = if s.text_glyph_count > 0 && s.garbled_ratio <= 0.20 {
                 ReasonCode::TextLayerBelowThreshold
             } else {
                 ReasonCode::NoTextLayerPresent
@@ -912,7 +1217,7 @@ pub fn classify_from_signals(
         // Only genuinely garbled glyphs (broken CMap/CID) or text
         // sitting over raster route to OCR. Without this guard a tiny
         // valid text PDF was misclassified `Scanned` and wrongly
-        // listed in `pages_needing_ocr` (#519 cross-binding smoke).
+        // listed in `pages_needing_ocr` (cross-binding smoke).
         let clean = s.garbled_ratio <= 0.20 && s.fragmented_word_ratio <= 0.80;
         if clean && s.image_area_ratio < 0.05 {
             return (PageKind::TextLayer, 0.60, ReasonCode::NativeTextHighConfidence);
@@ -975,7 +1280,7 @@ pub fn summarise(pages: &[PageKind]) -> DocumentSummary {
 //
 // The configured-once, reusable object (api-design.md §3 — rejected the
 // document-bolted sketch). Construction is cheap & infallible (no I/O,
-// never downloads — #513); model provisioning is the separate
+// never downloads); model provisioning is the separate
 // build-time `prefetch_models()`. The native/markdown/html/classify
 // surface needs **no** `ocr` feature; OCR enrichment is `#[cfg(feature
 // = "ocr")]` and **always** degrades gracefully (warn + native
@@ -986,10 +1291,72 @@ use crate::converters::ConversionOptions;
 use crate::document::PdfDocument;
 
 /// Comprehensive auto-extractor — configure once, reuse across pages
-/// and documents (#517).
+/// and documents.
 #[derive(Debug, Clone)]
 pub struct AutoExtractor {
     opts: AutoExtractOptions,
+    /// The recogniser to use in place of the one built from the model
+    /// cache; see [`AutoExtractor::with_ocr_engine`].
+    #[cfg(feature = "ocr")]
+    engine: Option<SharedImageOcr>,
+}
+
+/// What OCR contributes to a page's Markdown or HTML.
+#[cfg(feature = "ocr")]
+enum OcrSpans {
+    /// Lines to add to the page's own spans (a hybrid page).
+    Add(Vec<crate::model::TextSpan>),
+    /// Lines that replace the page's own spans (a scanned page).
+    Replace(Vec<crate::model::TextSpan>),
+}
+
+/// The recognised text of a hybrid page's images.
+#[cfg(feature = "ocr")]
+struct HybridOcr {
+    /// The images with text the native layer does not already carry.
+    figures: Vec<crate::ocr::Figure>,
+    /// Character-weighted confidence of everything recognised.
+    confidence: Option<f32>,
+    /// Whether the images gave any text the native layer does not already
+    /// carry (and that could be placed): `false` when they held none, or
+    /// only what the page's own text says, so that nothing read by OCR is
+    /// reported as the page's text.
+    recovered: bool,
+}
+
+/// The extent of the page's native text; the media box when there is none.
+#[cfg(feature = "ocr")]
+fn native_extent(doc: &PdfDocument, page: usize) -> Quad {
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for s in doc.extract_visible_spans(page).unwrap_or_default() {
+        let b = s.bbox;
+        if s.text.trim().is_empty() || ![b.x, b.y, b.width, b.height].iter().all(|v| v.is_finite())
+        {
+            continue;
+        }
+        x0 = x0.min(b.x);
+        y0 = y0.min(b.y);
+        x1 = x1.max(b.x + b.width);
+        y1 = y1.max(b.y + b.height);
+    }
+    if x0 <= x1 && y0 <= y1 {
+        return Quad::from_xywh(x0, y0, x1 - x0, y1 - y0);
+    }
+    doc.get_page_media_box(page)
+        .map(|(a, b, c, d)| Quad::from_xywh(a.min(c), b.min(d), (c - a).abs(), (d - b).abs()))
+        .unwrap_or(Quad::from_xywh(0.0, 0.0, 0.0, 0.0))
+}
+
+/// A caller-supplied recogniser, shared between clones of the extractor.
+#[cfg(feature = "ocr")]
+#[derive(Clone)]
+struct SharedImageOcr(std::sync::Arc<dyn crate::ocr::ImageOcr>);
+
+#[cfg(feature = "ocr")]
+impl std::fmt::Debug for SharedImageOcr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ImageOcr")
+    }
 }
 
 impl Default for AutoExtractor {
@@ -1000,27 +1367,39 @@ impl Default for AutoExtractor {
 
 impl AutoExtractor {
     /// Default extractor (`balanced` preset, `ExtractMode::Auto`).
-    /// Infallible, no I/O, never downloads (#513).
+    /// Infallible, no I/O, never downloads.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            opts: AutoExtractOptions::balanced(),
-        }
+        Self::with(AutoExtractOptions::balanced())
     }
 
     /// Never touches OCR/models at all (`ExtractMode::TextOnly`) — the
     /// `new(DisableOcr)` shape.
     #[must_use]
     pub fn text_only() -> Self {
-        Self {
-            opts: AutoExtractOptions::fast(),
-        }
+        Self::with(AutoExtractOptions::fast())
     }
 
     /// Construct with explicit options.
     #[must_use]
     pub fn with(opts: AutoExtractOptions) -> Self {
-        Self { opts }
+        Self {
+            opts,
+            #[cfg(feature = "ocr")]
+            engine: None,
+        }
+    }
+
+    /// Recognise scanned pages and image regions with `engine` instead of
+    /// the model-backed engine built from the model cache. The extractor
+    /// then never looks for models, so any recogniser (another model, a
+    /// service, a fixed script in a test) takes part in the same routing,
+    /// placement and merging as the built-in one.
+    #[cfg(feature = "ocr")]
+    #[must_use]
+    pub fn with_ocr_engine(mut self, engine: std::sync::Arc<dyn crate::ocr::ImageOcr>) -> Self {
+        self.engine = Some(SharedImageOcr(engine));
+        self
     }
 
     /// The active options.
@@ -1034,7 +1413,7 @@ impl AutoExtractor {
     /// Windows `%LOCALAPPDATA%` (or `%USERPROFILE%`), elsewhere
     /// `$XDG_CACHE_HOME` (or `$HOME/.cache`) — joined with
     /// `pdf_oxide/models`. Falls back to a relative `.cache/...` only
-    /// when no base env var exists at all (#519 review: `HOME` is
+    /// when no base env var exists at all (review: `HOME` is
     /// typically unset on Windows).
     #[must_use]
     pub fn model_cache_dir() -> std::path::PathBuf {
@@ -1059,7 +1438,7 @@ impl AutoExtractor {
     /// the Dockerfile `RUN`). Ensures the model cache dir exists and
     /// returns it. Idempotent, **never** errors on a missing network
     /// and is a no-op without the `ocr` feature (prefetch-only, no
-    /// in-wheel bundling — #513; graceful). With `ocr` the ONNX
+    /// in-wheel bundling; graceful). With `ocr` the ONNX
     /// det+rec+dict (+ T1 SLANet/PP-DocLayout) fetch is wired by the
     /// T-models task; the build-time contract + cache layout exist now.
     pub fn prefetch_models(langs: &[OcrLanguage]) -> crate::Result<std::path::PathBuf> {
@@ -1072,19 +1451,13 @@ impl AutoExtractor {
                 want.push(OcrLanguage::English);
             }
             // Shared, script-agnostic detector (downloaded once).
-            Self::http_fetch(OcrLanguage::DET_URL, &dir.join("det.onnx"))?;
+            Self::http_fetch(OcrLanguage::DET_URL, &dir.join("det.onnx"), OcrLanguage::DET_SHA256)?;
             for l in want {
                 let s = l.spec();
-                Self::http_fetch(&s.rec_url, &dir.join(&s.rec_file))?;
-                let dp = dir.join(&s.dict_file);
-                Self::http_fetch(&s.dict_url, &dp)?;
-                // PaddleOCR emits the space class last; ensure the dict
-                // ends with a lone-space line (mirrors setup_ocr_models.sh).
-                if let Ok(c) = std::fs::read_to_string(&dp) {
-                    if c.lines().last() != Some(" ") {
-                        let _ = std::fs::write(&dp, format!("{}\n ", c.trim_end_matches('\n')));
-                    }
-                }
+                Self::http_fetch(&s.rec_url, &dir.join(&s.rec_file), &s.rec_sha256)?;
+                // Cached as served, so it keeps matching its hash; the
+                // recognizer adds PaddleOCR's trailing space class itself.
+                Self::http_fetch(&s.dict_url, &dir.join(&s.dict_file), &s.dict_sha256)?;
             }
         }
         #[cfg(not(feature = "ocr"))]
@@ -1137,33 +1510,46 @@ impl AutoExtractor {
         Self::prefetch_models(&langs)
     }
 
-    /// Idempotent HTTP GET → file (atomic via a `.part` temp). Skips
-    /// when the destination already exists. `#[cfg(feature = "ocr")]`
-    /// (download needs the `ureq` dep the `ocr` feature pulls in).
+    /// HTTP GET → file, verified against `sha256` (lowercase hex) before
+    /// it is cached (atomic via a `.part` temp). A cached file that
+    /// matches is kept; one that does not is fetched again. The body is
+    /// read up to [`MAX_MODEL_BYTES`]. `#[cfg(feature = "ocr")]` (download
+    /// needs the `ureq` dep the `ocr` feature pulls in).
     #[cfg(feature = "ocr")]
-    fn http_fetch(url: &str, dest: &std::path::Path) -> crate::Result<()> {
-        use std::io::Read;
-        if dest.is_file() {
+    fn http_fetch(url: &str, dest: &std::path::Path, sha256: &str) -> crate::Result<()> {
+        let hex = |bytes: &[u8]| -> String {
+            use sha2::Digest;
+            sha2::Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        if std::fs::read(dest).is_ok_and(|cached| hex(&cached) == sha256) {
             return Ok(());
         }
         let ioerr = |m: String| crate::error::Error::Io(std::io::Error::other(m));
+        let https = url
+            .get(..6)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https:"));
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(std::time::Duration::from_secs(180)))
+            .https_only(https)
             .build()
             .new_agent();
         let mut resp = agent
             .get(url)
             .call()
             .map_err(|e| ioerr(format!("prefetch GET {url}: {e}")))?;
-        let mut buf = Vec::new();
-        resp.body_mut()
-            .as_reader()
-            .read_to_end(&mut buf)
+        let buf = resp
+            .body_mut()
+            .with_config()
+            .limit(MAX_MODEL_BYTES)
+            .read_to_vec()
             .map_err(|e| ioerr(format!("prefetch read {url}: {e}")))?;
-        if buf.len() < 256 {
+        let got = hex(&buf);
+        if got != sha256 {
             return Err(ioerr(format!(
-                "prefetch {url}: response too small ({} bytes) — likely an error page",
-                buf.len()
+                "prefetch {url}: SHA-256 {got} does not match the pinned {sha256}"
             )));
         }
         let tmp = dest.with_extension("part");
@@ -1203,11 +1589,17 @@ impl AutoExtractor {
                     "dict_file": s.dict_file,
                     "rec_url": s.rec_url,
                     "dict_url": s.dict_url,
+                    "rec_sha256": s.rec_sha256,
+                    "dict_sha256": s.dict_sha256,
                 })
             })
             .collect();
         serde_json::json!({
-            "detector": { "file": "det.onnx", "url": OcrLanguage::DET_URL },
+            "detector": {
+                "file": "det.onnx",
+                "url": OcrLanguage::DET_URL,
+                "sha256": OcrLanguage::DET_SHA256,
+            },
             "languages": entries,
             "note": "Hebrew has no upstream PaddleOCR recognition model; \
                      the loader is ready if one is provided.",
@@ -1230,7 +1622,7 @@ impl AutoExtractor {
     pub fn extract_text(&self, doc: &PdfDocument, page: usize) -> crate::Result<String> {
         // TextOnly is the cheapest path and must NOT classify —
         // classification pulls spans/images, defeating the stated
-        // "fast" contract (#519 review). `doc.extract_text` itself
+        // "fast" contract (review). `doc.extract_text` itself
         // fails closed on an encrypted-unauthenticated PDF (case L),
         // so the security invariant holds without classifying here.
         if matches!(self.opts.mode, ExtractMode::TextOnly) {
@@ -1249,9 +1641,13 @@ impl AutoExtractor {
     /// `en_dict.txt` names (back-compat); every other language uses
     /// `rec_<lang>.onnx` / `<lang>_dict.txt` — the layout
     /// `scripts/setup_ocr_models.sh <lang>…` produces. Aliases are
-    /// normalised; unknown codes pass through verbatim.
-    #[cfg(feature = "ocr")]
-    fn ocr_lang_files(lang: &str) -> (String, String) {
+    /// normalised; an unknown code passes through as a file name only
+    /// when it is a plain identifier — letters, digits and `_` — and is
+    /// `None` otherwise. A code comes from caller configuration (JSON at the
+    /// FFI and Python surface), and `dir.join` of an absolute or `..` path
+    /// leaves the cache directory: `/tmp/evil` read `/tmp/evil_dict.txt`.
+    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
+    fn ocr_lang_files(lang: &str) -> Option<(String, String)> {
         // Single source of truth: the same [`OcrLanguage`] spec that
         // `prefetch_models` / `model_manifest` / the setup script use,
         // so the loader filenames always match what was provisioned
@@ -1260,11 +1656,15 @@ impl AutoExtractor {
         match OcrLanguage::from_code(lang) {
             Some(l) => {
                 let s = l.spec();
-                (s.rec_file, s.dict_file)
+                Some((s.rec_file, s.dict_file))
             },
             None => {
                 let other = lang.trim().to_ascii_lowercase();
-                (format!("rec_{other}.onnx"), format!("{other}_dict.txt"))
+                let plain = !other.is_empty()
+                    && other
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                plain.then(|| (format!("rec_{other}.onnx"), format!("{other}_dict.txt")))
             },
         }
     }
@@ -1283,7 +1683,7 @@ impl AutoExtractor {
     /// PaddleOCR ONNX model (e.g. Hebrew) are a provisioning limit,
     /// not a code defect — the loader is ready the moment a
     /// `rec_<lang>.onnx`/`<lang>_dict.txt` pair is dropped in.
-    /// Simple OCR-language heuristic from the source PDF (#519): when
+    /// Simple OCR-language heuristic from the source PDF: when
     /// `ocr_languages` is unset, sample the document's own native text
     /// (this page, else page 0) and pick the dominant non-Latin script
     /// — so a scanned Chinese/Arabic/Cyrillic/Devanagari PDF whose
@@ -1301,22 +1701,48 @@ impl AutoExtractor {
         if s.trim().is_empty() {
             return None;
         }
-        let (mut han, mut cyr, mut arab, mut deva, mut latin) = (0usize, 0, 0, 0, 0);
+        Self::ocr_language_for_text(&s)
+    }
+
+    /// The OCR model for text in the script `s` is mostly written in, or
+    /// `None` when no non-Latin script is clearly present.
+    ///
+    /// Kana mark Japanese even beside Han (Japanese writes both), and Hangul
+    /// marks Korean: both used to be counted as nothing, so Japanese went to
+    /// the Chinese model and Korean to English.
+    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
+    fn ocr_language_for_text(s: &str) -> Option<OcrLanguage> {
+        let (mut han, mut kana, mut hangul, mut cyr, mut arab, mut deva) = (0usize, 0, 0, 0, 0, 0);
+        let (mut tamil, mut telugu, mut kannada, mut latin) = (0usize, 0, 0, 0);
         for c in s.chars().take(8000) {
             match c {
                 '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' => han += 1,
+                '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' => kana += 1,
+                '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' => {
+                    hangul += 1
+                },
                 '\u{0400}'..='\u{04FF}' => cyr += 1,
                 '\u{0600}'..='\u{06FF}' | '\u{0750}'..='\u{077F}' => arab += 1,
                 '\u{0900}'..='\u{097F}' => deva += 1,
+                '\u{0B80}'..='\u{0BFF}' => tamil += 1,
+                '\u{0C00}'..='\u{0C7F}' => telugu += 1,
+                '\u{0C80}'..='\u{0CFF}' => kannada += 1,
                 'A'..='Z' | 'a'..='z' => latin += 1,
                 _ => {},
             }
         }
+        // Han with kana is Japanese text; the pair counts as one script.
+        let (han, japanese) = if kana > 0 { (0, han + kana) } else { (han, 0) };
         let (n, lang) = [
             (han, OcrLanguage::Chinese),
+            (japanese, OcrLanguage::Japanese),
+            (hangul, OcrLanguage::Korean),
             (cyr, OcrLanguage::Cyrillic),
             (arab, OcrLanguage::Arabic),
             (deva, OcrLanguage::Devanagari),
+            (tamil, OcrLanguage::Tamil),
+            (telugu, OcrLanguage::Telugu),
+            (kannada, OcrLanguage::Kannada),
         ]
         .into_iter()
         .max_by_key(|(n, _)| *n)?;
@@ -1333,7 +1759,14 @@ impl AutoExtractor {
     /// (DRY — no divergent language selection).
     #[cfg(feature = "ocr")]
     #[must_use]
-    fn build_ocr_engine(&self, doc: &PdfDocument, page: usize) -> Option<crate::ocr::OcrEngine> {
+    fn build_ocr_engine(
+        &self,
+        doc: &PdfDocument,
+        page: usize,
+    ) -> Option<std::sync::Arc<dyn crate::ocr::ImageOcr>> {
+        if let Some(supplied) = &self.engine {
+            return Some(std::sync::Arc::clone(&supplied.0));
+        }
         let req: Vec<String> = if !self.opts.ocr_languages.is_empty() {
             self.opts.ocr_languages.clone()
         } else {
@@ -1341,13 +1774,22 @@ impl AutoExtractor {
                 .map(|l| vec![l.code().to_string()])
                 .unwrap_or_default()
         };
-        Self::load_ocr_engine(&req)
+        Self::load_ocr_engine(&req).map(|e| std::sync::Arc::new(e) as _)
     }
 
     #[cfg(feature = "ocr")]
     #[must_use]
     fn load_ocr_engine(langs: &[String]) -> Option<crate::ocr::OcrEngine> {
-        let dir = Self::model_cache_dir();
+        Self::load_ocr_engine_in(&Self::model_cache_dir(), langs)
+    }
+
+    /// [`load_ocr_engine`](Self::load_ocr_engine) from the models in `dir`.
+    #[cfg(feature = "ocr")]
+    #[must_use]
+    fn load_ocr_engine_in(
+        dir: &std::path::Path,
+        langs: &[String],
+    ) -> Option<crate::ocr::OcrEngine> {
         let det = dir.join("det.onnx");
         if !det.is_file() {
             return None;
@@ -1359,13 +1801,36 @@ impl AutoExtractor {
             .collect();
         tries.push("english".to_string());
         for lang in tries {
-            let (recf, dictf) = Self::ocr_lang_files(&lang);
+            let Some((recf, dictf)) = Self::ocr_lang_files(&lang) else {
+                log::warn!("OCR language {lang:?} is not a language code; skipped");
+                continue;
+            };
             let rec = dir.join(&recf);
             let dict = dir.join(&dictf);
+            if !(rec.is_file() && dict.is_file()) && lang != "english" {
+                // Asked for, not provisioned: the next language's models,
+                // English last, read the page instead — said, not silent.
+                crate::extractors::warnings::push_global_warning(
+                    crate::extractors::warnings::Warning {
+                        category: crate::extractors::warnings::WarningCategory::OcrModelMissing,
+                        page: None,
+                        message: format!(
+                            "OCR language {lang:?}: {} or {} missing in {}; trying the next language",
+                            recf,
+                            dictf,
+                            dir.display()
+                        ),
+                        spec_section: None,
+                    },
+                );
+            }
             if rec.is_file() && dict.is_file() {
-                if let Ok(e) =
-                    crate::ocr::OcrEngine::new(&det, &rec, &dict, crate::ocr::OcrConfig::default())
-                {
+                if let Ok(e) = crate::ocr::OcrEngine::new(
+                    &det,
+                    &rec,
+                    &dict,
+                    crate::ocr::OcrConfig::document_scan(),
+                ) {
                     return Some(e);
                 }
             }
@@ -1378,7 +1843,7 @@ impl AutoExtractor {
     /// the *actual* `(ExtractSource, ReasonCode)`. A native fallback
     /// after a failed / empty / not-compiled OCR is reported as
     /// [`ExtractSource::Fallback`], never mislabelled as
-    /// [`ExtractSource::Ocr`] (#519 review). Always falls back to
+    /// [`ExtractSource::Ocr`] (review). Always falls back to
     /// native text with a precise `log::warn`; never crashes, never
     /// silent-empty. `cls` is the already-computed classification (the
     /// caller classifies once — no double work for the rich path).
@@ -1387,19 +1852,19 @@ impl AutoExtractor {
         doc: &PdfDocument,
         page: usize,
         cls: &PageClassification,
-    ) -> crate::Result<(String, ExtractSource, ReasonCode)> {
+    ) -> crate::Result<(String, ExtractSource, ReasonCode, Option<f32>)> {
         let force = matches!(self.opts.mode, ExtractMode::ForceOcr)
             || self.opts.force_ocr_pages.contains(&page);
         let needs_ocr =
             force || matches!(cls.kind, PageKind::Scanned | PageKind::ImageText | PageKind::Mixed);
         if !needs_ocr {
-            return Ok((doc.extract_text(page)?, ExtractSource::NativeText, cls.reason));
+            return Ok((doc.extract_text(page)?, ExtractSource::NativeText, cls.reason, None));
         }
         // Distinguish "OCR ran but produced nothing / errored" from
         // "OCR was unavailable (feature off / models absent)". Only the
         // former is `OcrLowConfidenceFallback`; the latter is
         // `OcrRequestedButUnavailable` per the `ReasonCode` docs
-        // (PR #519 review — the reason code was previously always
+        // (review — the reason code was previously always
         // `OcrRequestedButUnavailable` even when OCR was attempted).
         #[allow(unused_mut)]
         let mut ocr_attempted = false;
@@ -1425,52 +1890,55 @@ impl AutoExtractor {
             // native layer) is fully OCR-driven. `ForceOcr` keeps its
             // "ignore native" contract and never merges.
             let native_layer = doc.extract_text(page).unwrap_or_default();
-            let native_is_good =
-                !native_layer.trim().is_empty() && text_quality_gate(&native_layer).is_none();
+            let native_is_good = !native_layer.trim().is_empty()
+                && doc.native_text_gate(page, &native_layer).is_none();
             let hybrid = !force
                 && native_is_good
                 && matches!(cls.kind, PageKind::ImageText | PageKind::Mixed);
+            let options = crate::ocr::OcrExtractOptions::default();
             match self.build_ocr_engine(doc, page) {
-                Some(engine) => match crate::ocr::ocr_page(
-                    doc,
-                    page,
-                    &engine,
-                    &crate::ocr::OcrExtractOptions::default(),
-                ) {
-                    Ok(o) if !o.trim().is_empty() => {
-                        if hybrid {
-                            // Native preserved verbatim; the OCR'd image text is
-                            // positioned at the image's spatial location (so a
-                            // figure/chart caption reads in its correct place,
-                            // not appended after the page). Falls back to a plain
-                            // append-merge when the image bbox is unavailable.
-                            let placed =
-                                self.place_image_ocr_in_reading_order(doc, page, &native_layer, &o);
-                            return Ok((placed, ExtractSource::Ocr, ReasonCode::Ok));
-                        }
-                        return Ok((o, ExtractSource::Ocr, ReasonCode::Ok));
-                    },
-                    // OCR ran but yielded nothing / errored: warn
-                    // precisely (attempted — NOT "unavailable").
-                    Ok(_) => {
-                        ocr_attempted = true;
-                        log::warn!(
-                            "auto-extract: OCR produced no text for page \
-                             {page} (kind={:?}); falling back to native text",
-                            cls.kind
+                Some(engine) => {
+                    // The text of the page and its confidence; `None` when the
+                    // recogniser found no text at all.
+                    let outcome: crate::Result<Option<(String, Option<f32>)>> = if hybrid {
+                        // Native preserved verbatim; the text of each image is
+                        // placed at that image, as lines, less what the native
+                        // layer already carries.
+                        self.hybrid_text(doc, page, &*engine, &native_layer, &options)
+                    } else {
+                        crate::ocr::ocr_page_with_confidence(doc, page, &*engine, &options).map(
+                            |(text, confidence)| {
+                                (!text.trim().is_empty()).then_some((text, confidence))
+                            },
                         )
-                    },
-                    Err(e) => {
-                        ocr_attempted = true;
-                        log::warn!(
-                            "auto-extract: OCR failed for page {page}: {e}; \
-                             falling back to native text"
-                        )
-                    },
+                    };
+                    match outcome {
+                        Ok(Some((text, confidence))) => {
+                            let reason = ocr_result_reason(confidence);
+                            return Ok((text, ExtractSource::Ocr, reason, confidence));
+                        },
+                        // OCR ran but yielded nothing / errored: warn
+                        // precisely (attempted - NOT "unavailable").
+                        Ok(None) => {
+                            ocr_attempted = true;
+                            log::warn!(
+                                "auto-extract: OCR gave no text beyond the native text for page \
+                                 {page} (kind={:?}); falling back to native text",
+                                cls.kind
+                            )
+                        },
+                        Err(e) => {
+                            ocr_attempted = true;
+                            log::warn!(
+                                "auto-extract: OCR failed for page {page}: {e}; \
+                                 falling back to native text"
+                            )
+                        },
+                    }
                 },
                 None => log::warn!(
                     "auto-extract: page {page} (kind={:?}) needs OCR but \
-                     no models in {} — run scripts/setup_ocr_models.sh or \
+                     no models in {} - run scripts/setup_ocr_models.sh or \
                      set PDF_OXIDE_MODEL_DIR; falling back to native text",
                     cls.kind,
                     Self::model_cache_dir().display()
@@ -1494,10 +1962,10 @@ impl AutoExtractor {
         // *also* poor is the result truly degraded. Without this a
         // misclassified text page reported `partial_success` /
         // `ocr_requested_but_unavailable` despite a perfect extraction
-        // (#519 cross-binding smoke).
+        // (cross-binding smoke).
         let native = doc.extract_text(page)?;
-        if !native.trim().is_empty() && text_quality_gate(&native).is_none() {
-            Ok((native, ExtractSource::NativeText, ReasonCode::NativeTextHighConfidence))
+        if !native.trim().is_empty() && doc.native_text_gate(page, &native).is_none() {
+            Ok((native, ExtractSource::NativeText, ReasonCode::NativeTextHighConfidence, None))
         } else {
             let reason = if ocr_attempted {
                 // OCR genuinely ran but failed / produced no usable text.
@@ -1506,171 +1974,153 @@ impl AutoExtractor {
                 // OCR was never run: feature off, or models absent.
                 ReasonCode::OcrRequestedButUnavailable
             };
-            Ok((native, ExtractSource::Fallback, reason))
+            Ok((native, ExtractSource::Fallback, reason, None))
         }
     }
 
-    /// Build a single synthetic [`TextSpan`](crate::layout::TextSpan) carrying
-    /// the text OCR'd from a page's image region, positioned so the reading-order
-    /// pass drops it into the figure's slot. `None` when there is nothing new to
-    /// add (every OCR line already appears natively) or no image bbox to anchor
-    /// to.
-    ///
-    /// A tagged page is assembled in marked-content (MCID) order, so a span
-    /// carrying no MCID would land after the whole page; we borrow the MCID of
-    /// the native line immediately *above* the figure so the span is emitted
-    /// right after it. An untagged page is assembled geometrically, where the
-    /// span's y-centre alone places it (the borrowed MCID is `None` and
-    /// harmless). Shared by the text, Markdown and HTML auto paths so all three
-    /// position recovered image text identically.
+    /// The recognised text of a hybrid page's images, placed on the page:
+    /// one [`Figure`](crate::ocr::Figure) per image that has text the native
+    /// layer does not already carry, its lines in page space and anchored for
+    /// marked-content assembly. Shared by the text, Markdown, HTML and rich
+    /// paths so all four position recovered image text identically.
     #[cfg(feature = "ocr")]
-    fn build_image_ocr_span(
+    fn recognise_hybrid(
         &self,
         doc: &PdfDocument,
         page: usize,
-        native: &str,
-        ocr: &str,
-    ) -> Option<crate::layout::TextSpan> {
-        // Drop OCR lines already represented in the native layer (a sparse
-        // invisible-text sidecar), mirroring `merge_native_and_ocr`.
-        let norm = |s: &str| {
-            s.split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase()
-        };
-        let native_norm = norm(native);
-        let mut extra_lines: Vec<&str> = Vec::new();
-        for line in ocr.lines() {
-            let lt = line.trim();
-            if lt.is_empty() {
-                continue;
-            }
-            let ln = norm(lt);
-            if ln.is_empty()
-                || native_norm.contains(&ln)
-                || extra_lines.iter().any(|e| norm(e) == ln)
-            {
-                continue;
-            }
-            extra_lines.push(lt);
-        }
-        if extra_lines.is_empty() {
-            return None;
-        }
-        let extra_text = extra_lines.join(" ");
-
-        // Page-space bbox of the largest image (the figure carrying the text).
-        let b = doc
-            .extract_images(page)
-            .ok()
-            .and_then(|imgs| {
-                imgs.into_iter()
-                    .max_by_key(|i| (i.width() as u64) * (i.height() as u64))
-            })
-            .and_then(|img| img.bbox().copied())?;
-
-        let fig_center_y = b.y + b.height * 0.5;
-        let anchor_mcid = doc
-            .extract_spans(page)
-            .unwrap_or_default()
-            .iter()
-            .filter(|s| !s.text.trim().is_empty() && s.bbox.y > fig_center_y)
-            .min_by(|a, c| crate::utils::safe_float_cmp(a.bbox.y, c.bbox.y))
-            .and_then(|s| s.mcid);
-
-        Some(crate::layout::TextSpan {
-            text: extra_text,
-            bbox: crate::geometry::Rect::new(b.x, fig_center_y, b.width.max(1.0), 12.0),
-            font_size: 12.0,
-            mcid: anchor_mcid,
-            ..Default::default()
+        engine: &dyn crate::ocr::ImageOcr,
+        options: &crate::ocr::OcrExtractOptions,
+    ) -> crate::Result<HybridOcr> {
+        let recognition = crate::ocr::PageRecognition::run(doc, page, engine)?;
+        let native = doc.extract_visible_spans(page)?;
+        let figures = crate::ocr::new_figures(recognition.figures(options), &native);
+        Ok(HybridOcr {
+            confidence: recognition.confidence(),
+            recovered: !figures.is_empty(),
+            figures,
         })
     }
 
-    /// Merge native text with OCR'd image text, placing the recovered text at
-    /// the image's **spatial** position in the page's reading order. Degrades to
-    /// the plain append-merge when the text cannot be positioned (no image bbox),
-    /// so the recovered text is never lost.
+    /// The text of a hybrid page: the native text, with each figure's lines
+    /// put where the figure is drawn. `None` when the images gave nothing
+    /// beyond the native text (no text, or only text the page already
+    /// carries): the result is then the native text and not OCR's.
     #[cfg(feature = "ocr")]
-    fn place_image_ocr_in_reading_order(
+    fn hybrid_text(
         &self,
+        doc: &PdfDocument,
+        page: usize,
+        engine: &dyn crate::ocr::ImageOcr,
+        native: &str,
+        options: &crate::ocr::OcrExtractOptions,
+    ) -> crate::Result<Option<(String, Option<f32>)>> {
+        let found = self.recognise_hybrid(doc, page, engine, options)?;
+        if !found.recovered {
+            return Ok(None);
+        }
+        Ok(Some((
+            Self::text_with_figures(doc, page, native, &found.figures),
+            found.confidence,
+        )))
+    }
+
+    /// `native` with the lines of `figures` placed in its reading order;
+    /// `native` itself when there are none. Matches `extract_text`'s options
+    /// (tables on) so the native portion is what the plain path produces.
+    #[cfg(feature = "ocr")]
+    fn text_with_figures(
         doc: &PdfDocument,
         page: usize,
         native: &str,
-        ocr: &str,
+        figures: &[crate::ocr::Figure],
     ) -> String {
-        let Some(span) = self.build_image_ocr_span(doc, page, native, ocr) else {
-            // Nothing new to add, or no geometry to place it — append-merge
-            // (returns native verbatim when there is no extra text).
-            return crate::ocr::merge_native_and_ocr(native, ocr);
-        };
-        // Match `extract_text`'s options (tables on) so the native portion is
-        // byte-for-byte what the plain path produces.
-        let opts = ConversionOptions {
-            extract_tables: true,
-            ..Default::default()
-        };
-        match doc.extract_text_with_extra_spans(page, vec![span], &opts) {
-            Ok(t) if !t.trim().is_empty() => t,
-            // Assembler hiccup — never lose the recovered text.
-            _ => crate::ocr::merge_native_and_ocr(native, ocr),
-        }
+        let extra: Vec<crate::model::TextSpan> =
+            figures.iter().flat_map(|f| f.spans.clone()).collect();
+        // The same assembly, and the same fallback that never loses the
+        // recovered text, as `extract_text_with_ocr` uses.
+        crate::ocr::text_with_extra_spans(doc, page, native, extra)
     }
 
-    /// For a hybrid page (usable native text layer **and** an image region that
-    /// carries text), OCR the image and return a positioned synthetic span ready
-    /// to merge into any output format. `None` for non-hybrid pages, when OCR is
-    /// unavailable/empty, or when nothing new is recovered — callers then emit
-    /// pure native output. Gives the Markdown/HTML auto paths the same
-    /// native-plus-positioned-image-text behaviour as the text path.
+    /// The spans OCR contributes to `page`'s Markdown and HTML: the lines of
+    /// the images in addition to the native layer on a hybrid page, in
+    /// place of the native layer on a scanned page or under `ForceOcr`
+    /// (the contract `extract_text` keeps). `None` for any other page, when
+    /// OCR is unavailable, or when nothing is recognised.
     #[cfg(feature = "ocr")]
-    fn hybrid_image_ocr_span(
-        &self,
-        doc: &PdfDocument,
-        page: usize,
-    ) -> Option<crate::layout::TextSpan> {
+    fn ocr_spans(&self, doc: &PdfDocument, page: usize) -> Option<OcrSpans> {
         if matches!(self.opts.mode, ExtractMode::TextOnly) {
             return None;
         }
         let cls = doc.classify_page(page).ok()?;
-        if !matches!(cls.kind, PageKind::ImageText | PageKind::Mixed) {
+        let force = matches!(self.opts.mode, ExtractMode::ForceOcr)
+            || self.opts.force_ocr_pages.contains(&page);
+        if !(force || matches!(cls.kind, PageKind::Scanned | PageKind::ImageText | PageKind::Mixed))
+        {
             return None;
         }
         let native = doc.extract_text(page).ok()?;
-        if native.trim().is_empty() || text_quality_gate(&native).is_some() {
-            return None;
-        }
+        let hybrid = !force
+            && !native.trim().is_empty()
+            && doc.native_text_gate(page, &native).is_none()
+            && matches!(cls.kind, PageKind::ImageText | PageKind::Mixed);
         let engine = self.build_ocr_engine(doc, page)?;
-        let ocr =
-            crate::ocr::ocr_page(doc, page, &engine, &crate::ocr::OcrExtractOptions::default())
+        let options = crate::ocr::OcrExtractOptions::default();
+        if hybrid {
+            let found = self
+                .recognise_hybrid(doc, page, &*engine, &options)
+                .map_err(|e| log::warn!("auto-extract: OCR failed for page {page}: {e}"))
                 .ok()?;
-        if ocr.trim().is_empty() {
-            return None;
+            let spans: Vec<crate::model::TextSpan> =
+                found.figures.into_iter().flat_map(|f| f.spans).collect();
+            (!spans.is_empty()).then_some(OcrSpans::Add(spans))
+        } else {
+            let spans = crate::ocr::PageRecognition::run(doc, page, &*engine)
+                .and_then(|recognition| recognition.spans(&options))
+                .map_err(|e| log::warn!("auto-extract: OCR failed for page {page}: {e}"))
+                .ok()?;
+            (!spans.is_empty()).then_some(OcrSpans::Replace(spans))
         }
-        self.build_image_ocr_span(doc, page, &native, &ocr)
     }
 
     /// Per-page Markdown (reuses the existing converter — DRY; no
     /// forked renderer). Mirrors the CLI `markdown` subcommand.
     pub fn extract_markdown(&self, doc: &PdfDocument, page: usize) -> crate::Result<String> {
-        // Auto mode: same contract as text — native Markdown PLUS text recovered
-        // from image regions, positioned in reading order (never replacing the
-        // native layer). Non-hybrid pages and the no-`ocr` build emit pure native.
+        // Auto mode: same contract as text. A hybrid page gives its native
+        // Markdown PLUS the text recovered from its images, positioned in
+        // reading order (never replacing the native layer); a scanned page
+        // gives the recognised text; any other page, and the no-`ocr` build,
+        // gives the native Markdown.
         #[cfg(feature = "ocr")]
-        if let Some(span) = self.hybrid_image_ocr_span(doc, page) {
-            return doc.to_markdown_with_extra_spans(page, &[span], &ConversionOptions::default());
+        match self.ocr_spans(doc, page) {
+            Some(OcrSpans::Add(spans)) => {
+                return doc.to_markdown_with_extra_spans(
+                    page,
+                    &spans,
+                    &ConversionOptions::default(),
+                );
+            },
+            Some(OcrSpans::Replace(spans)) => {
+                return doc.to_markdown_replacing_spans(page, spans, &ConversionOptions::default());
+            },
+            None => {},
         }
         doc.to_markdown(page, &ConversionOptions::default())
     }
 
     /// Per-page HTML (reuses the existing converter — DRY).
     pub fn extract_html(&self, doc: &PdfDocument, page: usize) -> crate::Result<String> {
-        // Auto mode: native HTML PLUS positioned image-region OCR (see
-        // extract_markdown). Non-hybrid pages and the no-`ocr` build emit native.
+        // Auto mode: as `extract_markdown` - native HTML plus positioned
+        // image-region OCR on a hybrid page, the recognised text on a scanned
+        // one, native HTML otherwise.
         #[cfg(feature = "ocr")]
-        if let Some(span) = self.hybrid_image_ocr_span(doc, page) {
-            return doc.to_html_with_extra_spans(page, &[span], &ConversionOptions::default());
+        match self.ocr_spans(doc, page) {
+            Some(OcrSpans::Add(spans)) => {
+                return doc.to_html_with_extra_spans(page, &spans, &ConversionOptions::default());
+            },
+            Some(OcrSpans::Replace(spans)) => {
+                return doc.to_html_replacing_spans(page, spans, &ConversionOptions::default());
+            },
+            None => {},
         }
         doc.to_html(page, &ConversionOptions::default())
     }
@@ -1713,7 +2163,7 @@ impl AutoExtractor {
     pub fn extract_page(&self, doc: &PdfDocument, page: usize) -> crate::Result<PageExtraction> {
         let cls = doc.classify_page(page)?;
 
-        // Hybrid page (#517 `PageKind::ImageText`/`Mixed` = a native
+        // Hybrid page (`PageKind::ImageText`/`Mixed` = a native
         // text layer AND an image that may carry its own text): emit
         // TRUTHFUL per-source regions — a `NativeText` region for the
         // text layer plus an `Ocr` region for text recovered from the
@@ -1729,33 +2179,26 @@ impl AutoExtractor {
                 && !matches!(self.opts.mode, ExtractMode::TextOnly)
             {
                 let native = doc.extract_text(page).unwrap_or_default();
-                let ocr: Option<String> = self
+                let options = crate::ocr::OcrExtractOptions::default();
+                let found = self
                     .build_ocr_engine(doc, page)
                     .and_then(|e| {
-                        crate::ocr::ocr_page(
-                            doc,
-                            page,
-                            &e,
-                            &crate::ocr::OcrExtractOptions::default(),
-                        )
-                        .ok()
+                        self.recognise_hybrid(doc, page, &*e, &options)
+                            .map_err(|err| {
+                                log::warn!("auto-extract: OCR failed for page {page}: {err}")
+                            })
+                            .ok()
                     })
-                    .filter(|t| !t.trim().is_empty());
-                let bbox = doc
-                    .get_page_media_box(page)
-                    .map(|(x0, y0, x1, y1)| {
-                        Quad::from_xywh(x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs())
-                    })
-                    .unwrap_or(Quad::from_xywh(0.0, 0.0, 0.0, 0.0));
+                    .filter(|f| f.recovered);
                 let mut regions = Vec::new();
                 if !native.trim().is_empty() {
-                    let nr = if text_quality_gate(&native).is_none() {
+                    let nr = if doc.native_text_gate(page, &native).is_none() {
                         ReasonCode::NativeTextHighConfidence
                     } else {
                         ReasonCode::Ok
                     };
                     regions.push(Region {
-                        bbox,
+                        bbox: native_extent(doc, page),
                         kind: RegionKind::Text,
                         text: native.clone(),
                         table: None,
@@ -1764,26 +2207,32 @@ impl AutoExtractor {
                         reason: nr,
                     });
                 }
-                if let Some(o) = ocr.as_ref() {
-                    regions.push(Region {
-                        bbox,
-                        kind: RegionKind::Figure,
-                        text: o.clone(),
-                        table: None,
-                        confidence: cls.confidence,
-                        source: ExtractSource::Ocr,
-                        reason: ReasonCode::Ok,
-                    });
+                if let Some(found) = found.as_ref() {
+                    for figure in &found.figures {
+                        regions.push(Region {
+                            bbox: Quad::from_xywh(
+                                figure.bbox.x,
+                                figure.bbox.y,
+                                figure.bbox.width,
+                                figure.bbox.height,
+                            ),
+                            kind: RegionKind::Figure,
+                            text: crate::ocr::spans_text(&figure.spans),
+                            table: None,
+                            confidence: cls.confidence,
+                            source: ExtractSource::Ocr,
+                            reason: ReasonCode::Ok,
+                        });
+                    }
                 }
                 if !regions.is_empty() {
-                    let text = match ocr.as_ref() {
-                        Some(o) if !native.trim().is_empty() => {
-                            crate::ocr::merge_native_and_ocr(&native, o)
-                        },
-                        Some(o) => o.clone(),
+                    // The same text `extract_text` gives: the figures' lines
+                    // placed where the figures are drawn.
+                    let text = match found.as_ref() {
+                        Some(f) => Self::text_with_figures(doc, page, &native, &f.figures),
                         None => native.clone(),
                     };
-                    let ocr_used = ocr.is_some();
+                    let ocr_used = found.is_some();
                     let status = if text.trim().is_empty() {
                         ExtractionStatus::NoTextRecovered
                     } else {
@@ -1810,15 +2259,18 @@ impl AutoExtractor {
         // The old heuristic mislabelled an OCR-attempted-but-failed
         // native fallback as `source=Ocr, reason=Ok` and computed
         // `ocr_used` from the feature flag rather than real usage
-        // (PR #519 review). `route()` is the single source of truth and
+        // (review). `route()` is the single source of truth and
         // already returns the truthful `(text, source, reason)`;
         // `TextOnly` keeps its classify-free fast path (mirrors
         // `extract_text`). `ocr_used` is now a fact: OCR text was used.
-        let (text, source, reason) = if matches!(self.opts.mode, ExtractMode::TextOnly) {
-            (doc.extract_text(page)?, ExtractSource::NativeText, cls.reason)
-        } else {
-            self.route(doc, page, &cls)?
-        };
+        let (text, source, reason, ocr_confidence) =
+            if matches!(self.opts.mode, ExtractMode::TextOnly) {
+                (doc.extract_text(page)?, ExtractSource::NativeText, cls.reason, None)
+            } else {
+                self.route(doc, page, &cls)?
+            };
+        // OCR'd text carries the OCR's own confidence, not the classifier's.
+        let confidence = ocr_confidence.unwrap_or(cls.confidence);
         let ocr_used = source == ExtractSource::Ocr;
         let bbox = doc
             .get_page_media_box(page)
@@ -1828,7 +2280,7 @@ impl AutoExtractor {
             .unwrap_or(Quad::from_xywh(0.0, 0.0, 0.0, 0.0));
         // A high-confidence native text result is COMPLETE, not partial
         // — `NativeTextHighConfidence` is a success reason, same as `Ok`
-        // (#519: do not report `partial_success` for a full extraction).
+        // (do not report `partial_success` for a full extraction).
         let status = if text.trim().is_empty() {
             ExtractionStatus::NoTextRecovered
         } else if matches!(reason, ReasonCode::Ok | ReasonCode::NativeTextHighConfidence) {
@@ -1841,7 +2293,7 @@ impl AutoExtractor {
             kind: RegionKind::Text,
             text: text.clone(),
             table: None,
-            confidence: cls.confidence,
+            confidence,
             source,
             reason,
         };
@@ -1850,7 +2302,7 @@ impl AutoExtractor {
             kind: cls.kind,
             text,
             regions: vec![region],
-            confidence: cls.confidence,
+            confidence,
             reason,
             ocr_used,
             status,
@@ -1892,6 +2344,204 @@ impl AutoExtractor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn is_hex(s: &str, len: usize) -> bool {
+        s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    /// Model bytes reach the ONNX Runtime parser, so each source names an
+    /// immutable revision and carries the SHA-256 of the file it serves.
+    #[test]
+    fn test_every_model_source_is_pinned_to_a_revision_and_a_hash() {
+        let pinned = |url: &str| {
+            url.starts_with("https://")
+                && !url.contains("/main/")
+                && url.split('/').any(|segment| is_hex(segment, 40))
+        };
+        assert!(pinned(OcrLanguage::DET_URL), "{}", OcrLanguage::DET_URL);
+        assert!(OcrLanguage::DET_URL.contains(DEEPGHS_REVISION));
+        assert!(is_hex(OcrLanguage::DET_SHA256, 64));
+        for language in OcrLanguage::ALL {
+            let spec = language.spec();
+            assert!(pinned(&spec.rec_url), "{}", spec.rec_url);
+            assert!(pinned(&spec.dict_url), "{}", spec.dict_url);
+            assert!(is_hex(&spec.rec_sha256, 64), "{language:?}");
+            assert!(is_hex(&spec.dict_sha256, 64), "{language:?}");
+        }
+        let manifest: serde_json::Value =
+            serde_json::from_str(&AutoExtractor::model_manifest()).unwrap();
+        assert!(is_hex(manifest["detector"]["sha256"].as_str().unwrap(), 64));
+        for entry in manifest["languages"].as_array().unwrap() {
+            assert!(is_hex(entry["rec_sha256"].as_str().unwrap(), 64));
+            assert!(is_hex(entry["dict_sha256"].as_str().unwrap(), 64));
+        }
+    }
+
+    /// Serve `body` to every request on a local port; return the URL.
+    #[cfg(feature = "ocr")]
+    fn serve(body: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/model.onnx", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        url
+    }
+
+    #[cfg(feature = "ocr")]
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    #[cfg(feature = "ocr")]
+    #[test]
+    fn test_a_download_that_does_not_match_its_hash_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("rec.onnx");
+        let url = serve(vec![7u8; 4096]);
+        let err =
+            AutoExtractor::http_fetch(&url, &dest, &sha256_hex(b"the real model")).unwrap_err();
+        assert!(err.to_string().contains("SHA-256"), "{err}");
+        assert!(!dest.exists(), "a mismatched download must not be cached");
+    }
+
+    #[cfg(feature = "ocr")]
+    #[test]
+    fn test_a_cached_file_that_does_not_match_is_fetched_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("rec.onnx");
+        std::fs::write(&dest, b"a poisoned cache entry").unwrap();
+        let model = vec![9u8; 4096];
+        let url = serve(model.clone());
+        AutoExtractor::http_fetch(&url, &dest, &sha256_hex(&model)).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), model);
+    }
+
+    /// The OCR model is chosen from the document's own text: kana make it
+    /// Japanese and Hangul Korean, where both fell to Chinese and English;
+    /// Tamil, Telugu and Kannada have models of their own and are counted.
+    #[test]
+    fn test_ocr_language_follows_the_script_of_the_native_text() {
+        let pick = AutoExtractor::ocr_language_for_text;
+        assert_eq!(
+            pick(
+                "\u{65E5}\u{672C}\u{8A9E}\u{306E}\u{30C6}\u{30AD}\u{30B9}\u{30C8}\u{3067}\u{3059}"
+            ),
+            Some(OcrLanguage::Japanese)
+        );
+        assert_eq!(
+            pick("\u{D55C}\u{AD6D}\u{C5B4} \u{D14D}\u{C2A4}\u{D2B8}"),
+            Some(OcrLanguage::Korean)
+        );
+        assert_eq!(pick("\u{4E2D}\u{6587}\u{6587}\u{672C}"), Some(OcrLanguage::Chinese));
+        assert_eq!(
+            pick("\u{0BA4}\u{0BAE}\u{0BBF}\u{0BB4}\u{0BCD} \u{0BAE}\u{0BCA}\u{0BB4}\u{0BBF}"),
+            Some(OcrLanguage::Tamil)
+        );
+        assert_eq!(pick("Plain English text with no other script"), None);
+    }
+
+    /// The JSON config is the options' wire format at every binding; a
+    /// misspelt key must be refused, not leave its setting at the default.
+    #[test]
+    fn test_options_json_with_an_unknown_key_is_refused() {
+        assert!(
+            serde_json::from_str::<AutoExtractOptions>(r#"{"min_text_confidance": 0.9}"#).is_err()
+        );
+        let known: AutoExtractOptions =
+            serde_json::from_str(r#"{"emit_placeholders": false}"#).expect("a known key parses");
+        assert!(!known.emit_placeholders);
+        let all = serde_json::to_string(&AutoExtractOptions::default()).expect("serialize");
+        assert_eq!(serde_json::from_str::<AutoExtractOptions>(&all).ok(), Some(Default::default()));
+    }
+
+    /// A requested language whose models are not on disk is said, with the
+    /// files it lacks, before another language's models read the page: a
+    /// silent switch to English returned nothing for a Chinese page and
+    /// told nobody why.
+    #[cfg(feature = "ocr")]
+    #[test]
+    fn test_a_language_without_its_models_raises_a_warning() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("det.onnx"), b"not a model").expect("det placeholder");
+        let _ = crate::extractors::warnings::drain_global_warnings();
+        let engine = AutoExtractor::load_ocr_engine_in(dir.path(), &["zh-Hant".to_string()]);
+        assert!(engine.is_none(), "no recognition model at all");
+        let warnings = crate::extractors::warnings::drain_global_warnings();
+        let missing: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.category == crate::extractors::warnings::WarningCategory::OcrModelMissing)
+            .collect();
+        assert_eq!(missing.len(), 1, "{warnings:?}");
+        assert!(missing[0].message.contains("rec_chinese_cht.onnx"), "{}", missing[0].message);
+    }
+
+    /// A language is found by any of its common names, written with a hyphen
+    /// or an underscore: `chinese_traditional` and `zh-Hant` name the
+    /// Traditional Chinese pack. An unknown name read the files of a pack
+    /// that does not exist and fell back to English in silence.
+    #[test]
+    fn test_an_ocr_language_is_found_by_its_common_names() {
+        for code in [
+            "chinese_traditional",
+            "traditional_chinese",
+            "zh-Hant",
+            "zh_hant",
+            "zh-TW",
+            "zh_tw",
+            "zh-HK",
+            "cht",
+        ] {
+            assert_eq!(
+                OcrLanguage::from_code(code),
+                Some(OcrLanguage::ChineseTraditional),
+                "{code}"
+            );
+        }
+        for code in ["zh-Hans", "zh_cn", "zh-CN", "chinese_simplified"] {
+            assert_eq!(OcrLanguage::from_code(code), Some(OcrLanguage::Chinese), "{code}");
+        }
+        assert_eq!(OcrLanguage::from_code("latin_en"), Some(OcrLanguage::English));
+        assert_eq!(OcrLanguage::from_code("ja-JP"), Some(OcrLanguage::Japanese));
+    }
+
+    /// An OCR language code names model files in the cache directory, and a
+    /// code that is a path left it: `dir.join("/tmp/evil_dict.txt")` is
+    /// `/tmp/evil_dict.txt`. Only a plain identifier becomes a file name.
+    #[test]
+    fn test_an_ocr_language_code_that_is_a_path_names_no_file() {
+        for code in ["/tmp/evil", "../../etc/x", "C:\\w", "a b", "..", "x/y"] {
+            assert_eq!(AutoExtractor::ocr_lang_files(code), None, "{code:?}");
+        }
+        let dir = std::path::Path::new("/cache");
+        let (rec, dict) = AutoExtractor::ocr_lang_files("klingon_v2").expect("a plain code");
+        assert_eq!((rec.as_str(), dict.as_str()), ("rec_klingon_v2.onnx", "klingon_v2_dict.txt"));
+        assert!(dir.join(&dict).starts_with(dir));
+        // Known languages keep their provisioned names.
+        assert!(AutoExtractor::ocr_lang_files("english").is_some());
+    }
 
     #[test]
     fn extract_mode_default_is_auto() {
@@ -1986,6 +2636,149 @@ mod tests {
         }
     }
 
+    /// A page with no glyphs is classified by its images, paths and
+    /// structure alone: its text's render modes, garbling, fragmented and
+    /// repeated words change nothing, so a reader that need not gather them
+    /// may leave them at zero. Nor is such a page ever a text layer, the one
+    /// kind the text-quality gate can override.
+    #[test]
+    fn test_a_page_without_glyphs_is_classified_alike_whatever_its_text_signals() {
+        let mut seed = 0x51a7_e5c0_9d3b_11f7u64;
+        let mut next = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        let unit = |v: u64| v as f32 / 1000.0;
+        let opts = AutoExtractOptions::balanced();
+        let codecs = [
+            ImageCodecClass::None,
+            ImageCodecClass::Ccitt,
+            ImageCodecClass::Jbig2,
+            ImageCodecClass::Dct,
+            ImageCodecClass::Other,
+        ];
+        let priors = [
+            ProducerPrior::Scanner,
+            ProducerPrior::Authoring,
+            ProducerPrior::Unknown,
+        ];
+        let mut kinds = std::collections::HashSet::new();
+        for _ in 0..20_000 {
+            let mut s = sig();
+            s.image_area_ratio = if next(4) == 0 { 0.0 } else { unit(next(1001)) };
+            s.codec = codecs[next(5) as usize];
+            s.vector_path_count = [0, 1, 10, 23, 24, 25, 400][next(7) as usize];
+            s.vector_path_density = unit(next(1001));
+            s.has_reliable_structure = next(2) == 0;
+            s.producer_prior = priors[next(3) as usize];
+            s.page_is_empty = next(3) == 0;
+            // No glyph covers any of the page.
+            s.text_area_ratio = 0.0;
+            let neutral = s;
+            s.invisible_text_ratio = unit(next(1001));
+            s.garbled_ratio = unit(next(1001));
+            s.fragmented_word_ratio = unit(next(1001));
+            s.consecutive_repeat_ratio = unit(next(1001));
+            let (kind, _, _) = classify_from_signals(&s, &opts);
+            let (neutral_kind, _, _) = classify_from_signals(&neutral, &opts);
+            assert_eq!(kind, neutral_kind, "{s:?}");
+            assert_ne!(kind, PageKind::TextLayer, "{s:?}");
+            kinds.insert(format!("{kind:?}"));
+        }
+        assert!(kinds.len() >= 2, "kinds reached: {kinds:?}");
+    }
+
+    /// Text of `n` letters, in words of five.
+    fn words(n: usize) -> String {
+        "abcde ".repeat(n / 5)
+    }
+
+    #[test]
+    fn test_codes_that_map_to_words_of_punctuation_leave_the_text_to_be_judged() {
+        // A standard encoding laid over another script's glyphs: every code
+        // maps, to marks and symbols.
+        let soup = ". *( )+( ,-( ! ! \"# $%& '() y/3 = 9 / : ( / ^ .(:& #$ ! & , / ( ! 1L";
+        assert_eq!(mapping_evidence(counts(0, 0), soup), MappingEvidence::Unknown);
+        // Dot leaders repeat one word, counted once: a contents page stays mapped.
+        let contents = "Contents 1 Introduction . . . . . . . . . . 1 2 Methods . . . . . . . 3";
+        assert_eq!(mapping_evidence(counts(0, 0), contents), MappingEvidence::Mapped);
+    }
+
+    fn counts(unmapped: u32, guessed: u32) -> Option<crate::extractors::text::CodeMapping> {
+        Some(crate::extractors::text::CodeMapping { unmapped, guessed })
+    }
+
+    #[test]
+    fn test_codes_that_all_mapped_are_mapped_evidence() {
+        assert_eq!(mapping_evidence(counts(0, 0), &words(200)), MappingEvidence::Mapped);
+        // A few codes without a value among many mapped ones stay mapped.
+        assert_eq!(mapping_evidence(counts(3, 0), &words(200)), MappingEvidence::Mapped);
+    }
+
+    #[test]
+    fn test_unmapped_codes_past_the_limit_make_the_layer_unusable() {
+        // 120 codes dropped as unmapped beside 30 shown: 80% have no value.
+        assert_eq!(mapping_evidence(counts(120, 0), &words(30)), MappingEvidence::Unmapped(0.8));
+        assert_eq!(
+            text_quality_gate_with("readable looking text here", MappingEvidence::Unmapped(0.8)),
+            Some(ReasonCode::GlyphMappingMissing)
+        );
+    }
+
+    #[test]
+    fn test_a_kept_replacement_character_is_not_counted_as_shown() {
+        // 20 mapped letters and 6 unmapped codes kept as U+FFFD: 6 of 26
+        // codes have no value, past a fifth, whether or not they are kept.
+        let kept = format!("{} {}", "abcde ".repeat(4), "\u{FFFD}".repeat(6));
+        let dropped = "abcde ".repeat(4);
+        assert_eq!(mapping_evidence(counts(6, 0), &kept), mapping_evidence(counts(6, 0), &dropped));
+        assert!(matches!(mapping_evidence(counts(6, 0), &dropped), MappingEvidence::Unmapped(_)));
+    }
+
+    #[test]
+    fn test_guessed_codes_or_no_counts_leave_the_text_to_be_judged() {
+        assert_eq!(mapping_evidence(counts(0, 5), &words(200)), MappingEvidence::Unknown);
+        assert_eq!(mapping_evidence(None, &words(200)), MappingEvidence::Unknown);
+        assert_eq!(mapping_evidence(counts(0, 0), ""), MappingEvidence::Unknown);
+        let frag = "a b c d e f g h i j k l m n o p q r s t";
+        assert_eq!(
+            text_quality_gate_with(frag, MappingEvidence::Unknown),
+            text_quality_gate(frag),
+            "with no evidence the text gate decides"
+        );
+    }
+
+    #[test]
+    fn test_mapped_short_tokens_pass_but_mapped_replacement_text_does_not() {
+        let short = "a an to be is it of on at by in up so no we he me us do go";
+        assert!(text_quality_gate(short).is_some(), "the text gate alone flags it");
+        assert_eq!(text_quality_gate_with(short, MappingEvidence::Mapped), None);
+        let tofu: String = "\u{E000}".repeat(40);
+        assert_eq!(
+            text_quality_gate_with(&tofu, MappingEvidence::Mapped),
+            Some(ReasonCode::GlyphMappingMissing),
+            "codes mapped to private-use characters are still unusable"
+        );
+    }
+
+    #[test]
+    fn test_mapped_punctuation_soup_is_unusable_but_a_dotted_contents_page_is_not() {
+        let soup = ",- ./+.( ,/.0, .'.( 1.$.$$#.$.'!.$..& ?@''/ ?/&'3 ?&'@ ,-( ! ! \"# $%&";
+        assert_eq!(
+            text_quality_gate_with(soup, MappingEvidence::Mapped),
+            Some(ReasonCode::TextLayerBelowThreshold)
+        );
+        let contents = "Contents 1 Introduction . . . . . . . . . . . . . . . . . . . 1 \
+                        2 Methods . . . . . . . . . . . . . . . . . . . . . . . 3 \
+                        3 Results ...................................... 7";
+        assert_eq!(text_quality_gate_with(contents, MappingEvidence::Mapped), None);
+        // Letters of any script count as letters.
+        let other_script = "Перв. примен. Справ. № Подп. и дата Взам. инв. № Инв. № дубл.";
+        assert_eq!(text_quality_gate_with(other_script, MappingEvidence::Mapped), None);
+    }
+
     #[test]
     fn quality_gate_flags_cid_garbage_and_passes_clean() {
         let garbage: String = "\u{FFFD}".repeat(40);
@@ -2040,12 +2833,13 @@ mod tests {
         assert!(c >= 0.95);
 
         // Sparse text over a scan (case G — the headline fix): a tiny
-        // header must NOT classify as TextLayer.
+        // header must NOT classify as TextLayer. Its clean, visible glyphs
+        // are kept alongside the OCR of the scan: Mixed.
         let mut s = sig();
         s.image_area_ratio = 0.95;
         s.text_glyph_count = 60; // a Bates/header line
         s.text_area_ratio = 0.02; // but covers ~nothing
-        assert_eq!(classify_from_signals(&s, &AutoExtractOptions::balanced()).0, PageKind::Scanned);
+        assert_eq!(classify_from_signals(&s, &AutoExtractOptions::balanced()).0, PageKind::Mixed);
 
         // Hybrid: real text + sub-page image (cases D/S).
         let mut s = sig();
@@ -2066,6 +2860,43 @@ mod tests {
         assert_eq!(k, PageKind::TextLayer);
         assert_eq!(r, ReasonCode::NativeTextHighConfidence);
         assert!(c >= 0.90);
+    }
+
+    /// OCR text below 0.70 character-weighted confidence is flagged, not
+    /// reported clean; the confidence was computed and then dropped.
+    #[test]
+    fn test_low_confidence_ocr_text_is_flagged() {
+        assert_eq!(ocr_result_reason(Some(0.42)), ReasonCode::OcrLowConfidence);
+        assert_eq!(ocr_result_reason(Some(0.91)), ReasonCode::Ok);
+        assert_eq!(ocr_result_reason(None), ReasonCode::Ok);
+    }
+
+    /// A scan with a vector stamp ("PAID") is mixed: the stamp's glyphs are
+    /// kept and merged with the OCR of the raster. Mixed was never returned,
+    /// so the stamp was dropped for OCR alone. An invisible OCR layer, or
+    /// garbled glyphs, do not make a page mixed.
+    #[test]
+    fn test_a_scan_with_visible_native_glyphs_is_mixed() {
+        let mut s = sig();
+        s.image_area_ratio = 0.97;
+        s.text_glyph_count = 4; // "PAID"
+        s.text_area_ratio = 0.01;
+        let (kind, _, reason) = classify_from_signals(&s, &AutoExtractOptions::balanced());
+        assert_eq!(kind, PageKind::Mixed);
+        assert_eq!(reason, ReasonCode::TextLayerBelowThreshold);
+
+        let mut invisible = s;
+        invisible.invisible_text_ratio = 1.0;
+        assert_eq!(
+            classify_from_signals(&invisible, &AutoExtractOptions::balanced()).0,
+            PageKind::Scanned
+        );
+        let mut garbled = s;
+        garbled.garbled_ratio = 0.9;
+        assert_eq!(
+            classify_from_signals(&garbled, &AutoExtractOptions::balanced()).0,
+            PageKind::Scanned
+        );
     }
 
     #[test]
@@ -2101,7 +2932,7 @@ mod tests {
 
     #[test]
     fn auto_extractor_construction_is_cheap_and_infallible() {
-        // No I/O, never downloads (#513).
+        // No I/O, never downloads.
         assert_eq!(AutoExtractor::new().options().mode, ExtractMode::Auto);
         assert_eq!(AutoExtractor::default().options().mode, ExtractMode::Auto);
         assert_eq!(AutoExtractor::text_only().options().mode, ExtractMode::TextOnly);

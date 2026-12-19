@@ -1,4 +1,4 @@
-// Regression test for #421: pdf_barcode_get_svg was a stub returning ERR_UNSUPPORTED.
+// Regression test for an earlier report: pdf_barcode_get_svg was a stub returning ERR_UNSUPPORTED.
 // This test verifies the fix on HEAD (release/v0.3.43).
 
 #[cfg(feature = "barcodes")]

@@ -13,6 +13,7 @@
 
 import { EventEmitter } from 'events';
 import { AccessibilityException, mapFfiErrorCode } from '../errors';
+import { getNative } from '../native-loader.js';
 
 // =============================================================================
 // Type Definitions
@@ -106,11 +107,7 @@ export class AccessibilityManager extends EventEmitter {
       throw new Error('Document cannot be null or undefined');
     }
     this.document = document;
-    try {
-      this.native = require('../../index.node');
-    } catch {
-      this.native = null;
-    }
+    this.native = getNative();
   }
 
   // ===========================================================================
@@ -175,24 +172,19 @@ export class AccessibilityManager extends EventEmitter {
       throw mapFfiErrorCode(code, 'Failed to get structure tree');
     }
 
-    try {
-      const tree: StructureTree = typeof resultPtr === 'string' ? JSON.parse(resultPtr) : resultPtr;
-
-      this.emit('structure-tree-retrieved', { totalElements: tree.totalElements });
-
-      // Free native handle if needed
-      if (this.native.pdf_structure_tree_free && typeof resultPtr !== 'string') {
-        this.native.pdf_structure_tree_free(resultPtr);
-      }
-
-      return tree;
-    } catch {
-      return {
-        isTagged: false,
-        elements: [],
-        totalElements: 0,
-      };
+    if (!resultPtr) {
+      throw new AccessibilityException('The structure tree reader returned no result');
     }
+    const tree: StructureTree = typeof resultPtr === 'string' ? JSON.parse(resultPtr) : resultPtr;
+
+    this.emit('structure-tree-retrieved', { totalElements: tree.totalElements });
+
+    // Free native handle if needed
+    if (this.native.pdf_structure_tree_free && typeof resultPtr !== 'string') {
+      this.native.pdf_structure_tree_free(resultPtr);
+    }
+
+    return tree;
   }
 
   /**
@@ -224,27 +216,10 @@ export class AccessibilityManager extends EventEmitter {
       throw mapFfiErrorCode(code, 'Failed to auto-tag document');
     }
 
-    let result: AutoTagResult;
-    try {
-      result =
-        typeof resultPtr === 'string'
-          ? JSON.parse(resultPtr)
-          : (resultPtr ?? {
-              success: true,
-              elementsTagged: 0,
-              imagesFound: 0,
-              headingsDetected: 0,
-              warnings: [],
-            });
-    } catch {
-      result = {
-        success: true,
-        elementsTagged: 0,
-        imagesFound: 0,
-        headingsDetected: 0,
-        warnings: [],
-      };
+    if (!resultPtr) {
+      throw new AccessibilityException('Auto-tagging returned no result');
     }
+    const result: AutoTagResult = typeof resultPtr === 'string' ? JSON.parse(resultPtr) : resultPtr;
 
     this.emit('auto-tagged', { language, elementsTagged: result.elementsTagged });
     return result;

@@ -12,6 +12,7 @@ namespace PdfOxide\Tests\Integration;
 use PdfOxide\DocumentEditor;
 use PdfOxide\Exceptions\InvalidStateException;
 use PdfOxide\Exceptions\IoException;
+use PdfOxide\Exceptions\ParseException;
 
 /**
  * Smoke tests for {@see DocumentEditor}, mirroring
@@ -104,6 +105,31 @@ final class DocumentEditorTest extends IntegrationTestCase
             $bytes = $editor->save();
             $this->assertNotEmpty($bytes);
             $this->assertSame('%PDF-', substr($bytes, 0, 5));
+        } finally {
+            $editor->close();
+        }
+    }
+
+    public function testImportFdfAndXfdfTakeFormDataAndRefuseOtherBytes(): void
+    {
+        $editor = DocumentEditor::open($this->fixture('simple.pdf'));
+        try {
+            $fdf = "%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [ << /T (unknown) /V (x) >> ] >> >>\nendobj\n";
+            $xfdf = '<xfdf xmlns="http://ns.adobe.com/xfdf/"><fields><field name="unknown"><value>x</value></field></fields></xfdf>';
+            $this->assertSame($editor, $editor->importFdfBytes($fdf));
+            $this->assertSame($editor, $editor->importXfdfBytes($xfdf));
+            try {
+                $editor->importFdfBytes('not an fdf');
+                $this->fail('bytes that are not FDF were accepted');
+            } catch (ParseException) {
+                $this->addToAssertionCount(1);
+            }
+            try {
+                $editor->importXfdfBytes('not xml');
+                $this->fail('bytes that are not XFDF were accepted');
+            } catch (ParseException) {
+                $this->addToAssertionCount(1);
+            }
         } finally {
             $editor->close();
         }

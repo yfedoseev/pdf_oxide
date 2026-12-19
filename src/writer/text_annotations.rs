@@ -18,7 +18,7 @@
 //!  .with_color(1.0, 1.0, 0.0); // Yellow
 //! ```
 
-use crate::annotation_types::{AnnotationColor, AnnotationFlags, TextAnnotationIcon};
+use crate::annotation_types::{AnnotationColor, AnnotationFlags, ReplyType, TextAnnotationIcon};
 use crate::geometry::Rect;
 use crate::object::{Object, ObjectRef};
 use std::collections::HashMap;
@@ -29,6 +29,7 @@ use std::collections::HashMap;
 /// attached to a point in the PDF document. When closed, the annotation
 /// displays an icon; when open, it displays a pop-up window.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TextAnnotation {
     /// Bounding rectangle for the icon
     pub rect: Rect,
@@ -56,6 +57,26 @@ pub struct TextAnnotation {
     pub state: Option<String>,
     /// State model (Marked, Review)
     pub state_model: Option<String>,
+    /// The annotation this one replies to or belongs to the group of
+    /// (`/IRT` and `/RT`, §12.5.6.2, Table 170).
+    pub reply_to: Option<ReplyTo>,
+}
+
+impl ReplyTo {
+    /// A reply to, or a group member of, the annotation at index `parent`.
+    pub fn new(parent: usize, kind: ReplyType) -> Self {
+        Self { parent, kind }
+    }
+}
+
+/// The annotation a [`TextAnnotation`] answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReplyTo {
+    /// The index of that annotation among those added to the same page.
+    pub parent: usize,
+    /// How the two relate.
+    pub kind: ReplyType,
 }
 
 impl TextAnnotation {
@@ -80,6 +101,7 @@ impl TextAnnotation {
             modification_date: None,
             state: None,
             state_model: None,
+            reply_to: None,
         }
     }
 
@@ -172,6 +194,15 @@ impl TextAnnotation {
     pub fn with_state(mut self, state: impl Into<String>, model: impl Into<String>) -> Self {
         self.state = Some(state.into());
         self.state_model = Some(model.into());
+        self
+    }
+
+    /// Make this annotation a reply to, or a member of the group of, the
+    /// annotation at index `parent` among those added to the same page
+    /// (`/IRT` and `/RT`, §12.5.6.2). The writer turns the index into the
+    /// reference when it assigns the annotations their objects.
+    pub fn with_reply_to(mut self, parent: usize, kind: ReplyType) -> Self {
+        self.reply_to = Some(ReplyTo::new(parent, kind));
         self
     }
 

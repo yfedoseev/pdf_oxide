@@ -535,5 +535,5 @@ go func() { _, _ = doc.SearchAll("keyword", false) }()
 ## Version
 
 Go Bindings: match the Rust core version.
-Go Version: 1.21+ required.
+Go Version: 1.26+ required.
 Backends: CGo (default, full API) or purego (`CGO_ENABLED=0`, read-side API).

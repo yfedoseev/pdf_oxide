@@ -1,9 +1,9 @@
-//! HTML parser + DOM for the v0.3.35 HTML+CSS→PDF pipeline.
+//! HTML parser + DOM for the HTML+CSS→PDF pipeline.
 //!
-//! Phase HTML's job is small but specific: take a UTF-8 HTML source
+//! This module's job is small but specific: take a UTF-8 HTML source
 //! string, build a flat arena-allocated DOM, and expose it via a
 //! handle type that implements [`super::css::Element`] so the cascade
-//! (CSS-5) can match selectors against real elements.
+//! can match selectors against real elements.
 //!
 //! This is **not** a WHATWG-conformance HTML parser. It targets
 //! well-formed documents and the common malformed patterns that show

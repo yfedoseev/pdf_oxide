@@ -1,4 +1,4 @@
-//! Vector-path geometry primitives for destructive redaction (#231, T7).
+//! Vector-path geometry primitives for destructive redaction (T7).
 //!
 //! Path redaction (feature plan §4.2 step d / G4) drops subpaths fully
 //! inside a region and rewrites straddling subpaths to the clipped

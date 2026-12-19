@@ -7,6 +7,8 @@
  */
 
 import { EventEmitter } from 'events';
+import { nativeFunction } from './managers/unavailable.js';
+import { getNative } from './native-loader.js';
 
 /**
  * Extended properties from a search result
@@ -84,12 +86,7 @@ export class ResultAccessorsManager extends EventEmitter {
   constructor(document: any) {
     super();
     this.document = document;
-    try {
-      this.native = require('../index.node');
-    } catch {
-      // Fall back to framework defaults if native module not available
-      this.native = null;
-    }
+    this.native = getNative();
   }
 
   private setCached(key: string, value: any): void {
@@ -121,7 +118,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const context = this.native?.search_result_context?.(index, contextWidth) ?? '';
+    const context = nativeFunction(
+      this.native,
+      'search_result_context',
+      'ResultAccessorsManager.getSearchResultContext'
+    )(index, contextWidth);
     this.setCached(cacheKey, context);
     this.emit('searchContextExtracted', index);
     return context;
@@ -139,7 +140,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const lineNumber = this.native?.search_result_line_number?.(index) ?? 0;
+    const lineNumber = nativeFunction(
+      this.native,
+      'search_result_line_number',
+      'ResultAccessorsManager.getSearchResultLineNumber'
+    )(index);
     this.setCached(cacheKey, lineNumber);
     return lineNumber;
   }
@@ -156,7 +161,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const paragraphNumber = this.native?.search_result_paragraph_number?.(index) ?? 0;
+    const paragraphNumber = nativeFunction(
+      this.native,
+      'search_result_paragraph_number',
+      'ResultAccessorsManager.getSearchResultParagraphNumber'
+    )(index);
     this.setCached(cacheKey, paragraphNumber);
     return paragraphNumber;
   }
@@ -174,7 +183,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const confidence = this.native?.search_result_confidence?.(index) ?? 1.0;
+    const confidence = nativeFunction(
+      this.native,
+      'search_result_confidence',
+      'ResultAccessorsManager.getSearchResultConfidence'
+    )(index);
     this.setCached(cacheKey, confidence);
     return confidence;
   }
@@ -191,7 +204,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const highlighted = this.native?.search_result_is_highlighted?.(index) ?? false;
+    const highlighted = nativeFunction(
+      this.native,
+      'search_result_is_highlighted',
+      'ResultAccessorsManager.isSearchResultHighlighted'
+    )(index);
     this.setCached(cacheKey, highlighted);
     return highlighted;
   }
@@ -209,7 +226,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const fontInfo = this.native?.search_result_font_info?.(index) ?? '{}';
+    const fontInfo = nativeFunction(
+      this.native,
+      'search_result_font_info',
+      'ResultAccessorsManager.getSearchResultFontInfo'
+    )(index);
     this.setCached(cacheKey, fontInfo);
     return fontInfo;
   }
@@ -226,16 +247,14 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    let color: [number, number, number] = [0, 0, 0];
-    if (this.native?.search_result_color) {
-      try {
-        const colorJson = this.native.search_result_color(index);
-        const parsed = JSON.parse(colorJson);
-        color = [parsed.r ?? 0, parsed.g ?? 0, parsed.b ?? 0];
-      } catch {
-        color = [0, 0, 0];
-      }
-    }
+    const parsed = JSON.parse(
+      nativeFunction(
+        this.native,
+        'search_result_color',
+        'ResultAccessorsManager.getSearchResultColor'
+      )(index)
+    );
+    const color: [number, number, number] = [parsed.r, parsed.g, parsed.b];
     this.setCached(cacheKey, color);
     return color;
   }
@@ -252,7 +271,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const rotation = this.native?.search_result_rotation?.(index) ?? 0;
+    const rotation = nativeFunction(
+      this.native,
+      'search_result_rotation',
+      'ResultAccessorsManager.getSearchResultRotation'
+    )(index);
     this.setCached(cacheKey, rotation);
     return rotation;
   }
@@ -269,7 +292,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const objectId = this.native?.search_result_object_id?.(index) ?? 0;
+    const objectId = nativeFunction(
+      this.native,
+      'search_result_object_id',
+      'ResultAccessorsManager.getSearchResultObjectId'
+    )(index);
     this.setCached(cacheKey, objectId);
     return objectId;
   }
@@ -286,7 +313,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const streamIndex = this.native?.search_result_stream_index?.(index) ?? 0;
+    const streamIndex = nativeFunction(
+      this.native,
+      'search_result_stream_index',
+      'ResultAccessorsManager.getSearchResultStreamIndex'
+    )(index);
     this.setCached(cacheKey, streamIndex);
     return streamIndex;
   }
@@ -305,27 +336,61 @@ export class ResultAccessorsManager extends EventEmitter {
     }
 
     // Aggregate all properties by calling individual native functions
-    const context = this.native?.search_result_context?.(index, 50) ?? '';
-    const lineNumber = this.native?.search_result_line_number?.(index) ?? 0;
-    const paragraphNumber = this.native?.search_result_paragraph_number?.(index) ?? 0;
-    const confidence = this.native?.search_result_confidence?.(index) ?? 1.0;
-    const isHighlighted = this.native?.search_result_is_highlighted?.(index) ?? false;
-    const fontInfo = this.native?.search_result_font_info?.(index) ?? '{}';
+    const context = nativeFunction(
+      this.native,
+      'search_result_context',
+      'ResultAccessorsManager.getSearchResultAllProperties'
+    )(index, 50);
+    const lineNumber = nativeFunction(
+      this.native,
+      'search_result_line_number',
+      'ResultAccessorsManager.getSearchResultAllProperties'
+    )(index);
+    const paragraphNumber = nativeFunction(
+      this.native,
+      'search_result_paragraph_number',
+      'ResultAccessorsManager.getSearchResultAllProperties'
+    )(index);
+    const confidence = nativeFunction(
+      this.native,
+      'search_result_confidence',
+      'ResultAccessorsManager.getSearchResultAllProperties'
+    )(index);
+    const isHighlighted = nativeFunction(
+      this.native,
+      'search_result_is_highlighted',
+      'ResultAccessorsManager.getSearchResultAllProperties'
+    )(index);
+    const fontInfo = nativeFunction(
+      this.native,
+      'search_result_font_info',
+      'ResultAccessorsManager.getSearchResultAllProperties'
+    )(index);
 
-    let color: [number, number, number] = [0, 0, 0];
-    if (this.native?.search_result_color) {
-      try {
-        const colorJson = this.native.search_result_color(index);
-        const parsed = JSON.parse(colorJson);
-        color = [parsed.r ?? 0, parsed.g ?? 0, parsed.b ?? 0];
-      } catch {
-        color = [0, 0, 0];
-      }
-    }
+    const parsed = JSON.parse(
+      nativeFunction(
+        this.native,
+        'search_result_color',
+        'ResultAccessorsManager.getSearchResultAllProperties'
+      )(index)
+    );
+    const color: [number, number, number] = [parsed.r, parsed.g, parsed.b];
 
-    const rotation = this.native?.search_result_rotation?.(index) ?? 0;
-    const objectId = this.native?.search_result_object_id?.(index) ?? 0;
-    const streamIndex = this.native?.search_result_stream_index?.(index) ?? 0;
+    const rotation = nativeFunction(
+      this.native,
+      'search_result_rotation',
+      'ResultAccessorsManager.getSearchResultAllProperties'
+    )(index);
+    const objectId = nativeFunction(
+      this.native,
+      'search_result_object_id',
+      'ResultAccessorsManager.getSearchResultAllProperties'
+    )(index);
+    const streamIndex = nativeFunction(
+      this.native,
+      'search_result_stream_index',
+      'ResultAccessorsManager.getSearchResultAllProperties'
+    )(index);
 
     const props: SearchResultProperties = {
       context,
@@ -358,7 +423,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const name = this.native?.font_get_base_font_name?.(index) ?? '';
+    const name = nativeFunction(
+      this.native,
+      'font_get_base_font_name',
+      'ResultAccessorsManager.getFontBaseFontName'
+    )(index);
     this.setCached(cacheKey, name);
     return name;
   }
@@ -376,7 +445,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const descriptor = this.native?.font_get_descriptor?.(index) ?? '{}';
+    const descriptor = nativeFunction(
+      this.native,
+      'font_get_descriptor',
+      'ResultAccessorsManager.getFontDescriptor'
+    )(index);
     this.setCached(cacheKey, descriptor);
     return descriptor;
   }
@@ -393,7 +466,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const descendant = this.native?.font_get_descendant_font?.(index) ?? '';
+    const descendant = nativeFunction(
+      this.native,
+      'font_get_descendant_font',
+      'ResultAccessorsManager.getFontDescendantFont'
+    )(index);
     this.setCached(cacheKey, descendant);
     return descendant;
   }
@@ -410,7 +487,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const cmap = this.native?.font_get_to_unicode_cmap?.(index) ?? '';
+    const cmap = nativeFunction(
+      this.native,
+      'font_get_to_unicode_cmap',
+      'ResultAccessorsManager.getFontToUnicodeCmap'
+    )(index);
     this.setCached(cacheKey, cmap);
     return cmap;
   }
@@ -427,7 +508,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const vertical = this.native?.font_is_vertical?.(index) ?? false;
+    const vertical = nativeFunction(
+      this.native,
+      'font_is_vertical',
+      'ResultAccessorsManager.isFontVertical'
+    )(index);
     this.setCached(cacheKey, vertical);
     return vertical;
   }
@@ -444,7 +529,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const widths = this.native?.font_get_widths?.(index) ?? new Float32Array();
+    const widths = nativeFunction(
+      this.native,
+      'font_get_widths',
+      'ResultAccessorsManager.getFontWidths'
+    )(index);
     this.setCached(cacheKey, widths);
     return widths;
   }
@@ -461,7 +550,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const ascender = this.native?.font_get_ascender?.(index) ?? 0;
+    const ascender = nativeFunction(
+      this.native,
+      'font_get_ascender',
+      'ResultAccessorsManager.getFontAscender'
+    )(index);
     this.setCached(cacheKey, ascender);
     return ascender;
   }
@@ -478,7 +571,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const descender = this.native?.font_get_descender?.(index) ?? 0;
+    const descender = nativeFunction(
+      this.native,
+      'font_get_descender',
+      'ResultAccessorsManager.getFontDescender'
+    )(index);
     this.setCached(cacheKey, descender);
     return descender;
   }
@@ -497,14 +594,46 @@ export class ResultAccessorsManager extends EventEmitter {
     }
 
     // Aggregate all font properties by calling individual native functions
-    const baseFontName = this.native?.font_get_base_font_name?.(index) ?? '';
-    const descriptor = this.native?.font_get_descriptor?.(index) ?? '{}';
-    const descendantFont = this.native?.font_get_descendant_font?.(index) ?? '';
-    const toUnicodeCmap = this.native?.font_get_to_unicode_cmap?.(index) ?? '';
-    const isVertical = this.native?.font_is_vertical?.(index) ?? false;
-    const widths = this.native?.font_get_widths?.(index) ?? new Float32Array();
-    const ascender = this.native?.font_get_ascender?.(index) ?? 0;
-    const descender = this.native?.font_get_descender?.(index) ?? 0;
+    const baseFontName = nativeFunction(
+      this.native,
+      'font_get_base_font_name',
+      'ResultAccessorsManager.getFontAllProperties'
+    )(index);
+    const descriptor = nativeFunction(
+      this.native,
+      'font_get_descriptor',
+      'ResultAccessorsManager.getFontAllProperties'
+    )(index);
+    const descendantFont = nativeFunction(
+      this.native,
+      'font_get_descendant_font',
+      'ResultAccessorsManager.getFontAllProperties'
+    )(index);
+    const toUnicodeCmap = nativeFunction(
+      this.native,
+      'font_get_to_unicode_cmap',
+      'ResultAccessorsManager.getFontAllProperties'
+    )(index);
+    const isVertical = nativeFunction(
+      this.native,
+      'font_is_vertical',
+      'ResultAccessorsManager.getFontAllProperties'
+    )(index);
+    const widths = nativeFunction(
+      this.native,
+      'font_get_widths',
+      'ResultAccessorsManager.getFontAllProperties'
+    )(index);
+    const ascender = nativeFunction(
+      this.native,
+      'font_get_ascender',
+      'ResultAccessorsManager.getFontAllProperties'
+    )(index);
+    const descender = nativeFunction(
+      this.native,
+      'font_get_descender',
+      'ResultAccessorsManager.getFontAllProperties'
+    )(index);
 
     const props: FontProperties = {
       baseFontName,
@@ -535,7 +664,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const hasAlpha = this.native?.image_has_alpha_channel?.(index) ?? false;
+    const hasAlpha = nativeFunction(
+      this.native,
+      'image_has_alpha_channel',
+      'ResultAccessorsManager.hasImageAlphaChannel'
+    )(index);
     this.setCached(cacheKey, hasAlpha);
     return hasAlpha;
   }
@@ -552,7 +685,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const profile = this.native?.image_get_icc_profile?.(index) ?? new Uint8Array();
+    const profile = nativeFunction(
+      this.native,
+      'image_get_icc_profile',
+      'ResultAccessorsManager.getImageIccProfile'
+    )(index);
     this.setCached(cacheKey, profile);
     return profile;
   }
@@ -570,7 +707,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const filterChain = this.native?.image_get_filter_chain?.(index) ?? '[]';
+    const filterChain = nativeFunction(
+      this.native,
+      'image_get_filter_chain',
+      'ResultAccessorsManager.getImageFilterChain'
+    )(index);
     this.setCached(cacheKey, filterChain);
     return filterChain;
   }
@@ -587,7 +728,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const data = this.native?.image_get_decoded_data?.(index) ?? new Uint8Array();
+    const data = nativeFunction(
+      this.native,
+      'image_get_decoded_data',
+      'ResultAccessorsManager.getImageDecodedData'
+    )(index);
     this.setCached(cacheKey, data);
     return data;
   }
@@ -604,7 +749,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const width = this.native?.image_get_width?.(index) ?? 0;
+    const width = nativeFunction(
+      this.native,
+      'image_get_width',
+      'ResultAccessorsManager.getImageWidth'
+    )(index);
     this.setCached(cacheKey, width);
     return width;
   }
@@ -621,7 +770,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const height = this.native?.image_get_height?.(index) ?? 0;
+    const height = nativeFunction(
+      this.native,
+      'image_get_height',
+      'ResultAccessorsManager.getImageHeight'
+    )(index);
     this.setCached(cacheKey, height);
     return height;
   }
@@ -638,7 +791,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const colorSpace = this.native?.image_get_color_space?.(index) ?? 'RGB';
+    const colorSpace = nativeFunction(
+      this.native,
+      'image_get_color_space',
+      'ResultAccessorsManager.getImageColorSpace'
+    )(index);
     this.setCached(cacheKey, colorSpace);
     return colorSpace;
   }
@@ -657,13 +814,41 @@ export class ResultAccessorsManager extends EventEmitter {
     }
 
     // Aggregate all image properties by calling individual native functions
-    const hasAlphaChannel = this.native?.image_has_alpha_channel?.(index) ?? false;
-    const iccProfile = this.native?.image_get_icc_profile?.(index) ?? new Uint8Array();
-    const filterChain = this.native?.image_get_filter_chain?.(index) ?? '[]';
-    const decodedData = this.native?.image_get_decoded_data?.(index) ?? new Uint8Array();
-    const width = this.native?.image_get_width?.(index) ?? 0;
-    const height = this.native?.image_get_height?.(index) ?? 0;
-    const colorSpace = this.native?.image_get_color_space?.(index) ?? 'RGB';
+    const hasAlphaChannel = nativeFunction(
+      this.native,
+      'image_has_alpha_channel',
+      'ResultAccessorsManager.getImageAllProperties'
+    )(index);
+    const iccProfile = nativeFunction(
+      this.native,
+      'image_get_icc_profile',
+      'ResultAccessorsManager.getImageAllProperties'
+    )(index);
+    const filterChain = nativeFunction(
+      this.native,
+      'image_get_filter_chain',
+      'ResultAccessorsManager.getImageAllProperties'
+    )(index);
+    const decodedData = nativeFunction(
+      this.native,
+      'image_get_decoded_data',
+      'ResultAccessorsManager.getImageAllProperties'
+    )(index);
+    const width = nativeFunction(
+      this.native,
+      'image_get_width',
+      'ResultAccessorsManager.getImageAllProperties'
+    )(index);
+    const height = nativeFunction(
+      this.native,
+      'image_get_height',
+      'ResultAccessorsManager.getImageAllProperties'
+    )(index);
+    const colorSpace = nativeFunction(
+      this.native,
+      'image_get_color_space',
+      'ResultAccessorsManager.getImageAllProperties'
+    )(index);
 
     const props: ImageProperties = {
       hasAlphaChannel,
@@ -693,7 +878,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const timestamp = this.native?.annotation_get_modified_date?.(index) ?? 0;
+    const timestamp = nativeFunction(
+      this.native,
+      'annotation_get_modified_date',
+      'ResultAccessorsManager.getAnnotationModifiedDate'
+    )(index);
     this.setCached(cacheKey, timestamp);
     return timestamp;
   }
@@ -710,7 +899,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const subject = this.native?.annotation_get_subject?.(index) ?? '';
+    const subject = nativeFunction(
+      this.native,
+      'annotation_get_subject',
+      'ResultAccessorsManager.getAnnotationSubject'
+    )(index);
     this.setCached(cacheKey, subject);
     return subject;
   }
@@ -727,7 +920,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const replyToIndex = this.native?.annotation_get_reply_to?.(index) ?? -1;
+    const replyToIndex = nativeFunction(
+      this.native,
+      'annotation_get_reply_to',
+      'ResultAccessorsManager.getAnnotationReplyToIndex'
+    )(index);
     this.setCached(cacheKey, replyToIndex);
     return replyToIndex;
   }
@@ -744,7 +941,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const pageNumber = this.native?.annotation_get_page_number?.(index) ?? 0;
+    const pageNumber = nativeFunction(
+      this.native,
+      'annotation_get_page_number',
+      'ResultAccessorsManager.getAnnotationPageNumber'
+    )(index);
     this.setCached(cacheKey, pageNumber);
     return pageNumber;
   }
@@ -762,7 +963,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const icon = this.native?.annotation_get_icon_name?.(index) ?? '';
+    const icon = nativeFunction(
+      this.native,
+      'annotation_get_icon_name',
+      'ResultAccessorsManager.getAnnotationIconName'
+    )(index);
     this.setCached(cacheKey, icon);
     return icon;
   }
@@ -779,7 +984,11 @@ export class ResultAccessorsManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    const author = this.native?.annotation_get_author?.(index) ?? '';
+    const author = nativeFunction(
+      this.native,
+      'annotation_get_author',
+      'ResultAccessorsManager.getAnnotationAuthor'
+    )(index);
     this.setCached(cacheKey, author);
     return author;
   }
@@ -798,12 +1007,36 @@ export class ResultAccessorsManager extends EventEmitter {
     }
 
     // Aggregate all annotation properties by calling individual native functions
-    const modifiedDate = this.native?.annotation_get_modified_date?.(index) ?? 0;
-    const subject = this.native?.annotation_get_subject?.(index) ?? '';
-    const replyToIndex = this.native?.annotation_get_reply_to?.(index) ?? -1;
-    const pageNumber = this.native?.annotation_get_page_number?.(index) ?? 0;
-    const iconName = this.native?.annotation_get_icon_name?.(index) ?? '';
-    const author = this.native?.annotation_get_author?.(index) ?? '';
+    const modifiedDate = nativeFunction(
+      this.native,
+      'annotation_get_modified_date',
+      'ResultAccessorsManager.getAnnotationAllProperties'
+    )(index);
+    const subject = nativeFunction(
+      this.native,
+      'annotation_get_subject',
+      'ResultAccessorsManager.getAnnotationAllProperties'
+    )(index);
+    const replyToIndex = nativeFunction(
+      this.native,
+      'annotation_get_reply_to',
+      'ResultAccessorsManager.getAnnotationAllProperties'
+    )(index);
+    const pageNumber = nativeFunction(
+      this.native,
+      'annotation_get_page_number',
+      'ResultAccessorsManager.getAnnotationAllProperties'
+    )(index);
+    const iconName = nativeFunction(
+      this.native,
+      'annotation_get_icon_name',
+      'ResultAccessorsManager.getAnnotationAllProperties'
+    )(index);
+    const author = nativeFunction(
+      this.native,
+      'annotation_get_author',
+      'ResultAccessorsManager.getAnnotationAllProperties'
+    )(index);
 
     const props: AnnotationProperties = {
       modifiedDate,

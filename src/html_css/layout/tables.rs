@@ -1,13 +1,13 @@
-//! Table layout (LAYOUT-7) — closes Phase LAYOUT.
+//! Table layout — closes layout.
 //!
-//! CSS 2.1 Chapter 17 table layout, restrained to the v0.3.35
+//! CSS 2.1 Chapter 17 table layout, restrained to the current
 //! supported surface:
 //!
 //! - Automatic and fixed table layout algorithms.
 //! - `border-collapse: collapse | separate`.
-//! - `<thead>` repetition handled by the paginator (PAGINATE-2);
+//! - `<thead>` repetition handled by the paginator;
 //!   here we just record which row-group is which.
-//! - Row-level page breaks only — no mid-cell splits in v0.3.35.
+//! - Row-level page breaks only — no mid-cell splits in now.
 //!
 //! Out of scope:
 //! - colspan/rowspan beyond simple cases (deferred).
