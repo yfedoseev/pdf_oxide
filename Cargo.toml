@@ -330,7 +330,7 @@ fast_image_resize = { version = "6", optional = true } # SIMD-accelerated image 
 #   - Watched. Fixes go upstream first; if a project goes stale, the fallback is
 #     to vendor a reviewed snapshot under this crate's own fuzzing.
 # `tests/test_untrusted_codec_decoders_are_pinned.rs` holds the first three.
-hayro-jbig2 = { version = "=0.4.0", optional = true, default-features = false }    # Pure-Rust JBIG2 decoder (Apache-2.0 OR MIT)
+hayro-jbig2 = { version = "=0.5.0", optional = true, default-features = false }    # Pure-Rust JBIG2 decoder (Apache-2.0 OR MIT)
 hayro-jpeg2000 = { version = "=0.5.0", optional = true, default-features = false } # Pure-Rust JPEG 2000 decoder, no_std + WASM-safe (Apache-2.0 OR MIT)
 fontdb = { version = "0.24", optional = true }
 harfrust = { version = "0.16", optional = true }
