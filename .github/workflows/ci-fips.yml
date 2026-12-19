@@ -208,6 +208,11 @@ jobs:
           distribution: 'temurin'
           java-version: '11'
 
+      - name: Fetch Maven artifacts from a copy of Maven Central first
+        # Maven Central refuses runners by shared IP (HTTP 429); see the file.
+        shell: bash
+        run: mkdir -p ~/.m2 && cp .github/maven-ci-settings.xml ~/.m2/settings.xml
+
       - name: Cache cargo registry
         # A cache is an optimisation. When the cache service times out
         # ('The operation was aborted due to timeout') the restore step
