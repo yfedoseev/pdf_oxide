@@ -105,7 +105,7 @@ jobs:
       # are built as a few binaries (scripts/ci_test_binaries.py), and
       # nextest still runs each test in a process of its own.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest
 
