@@ -258,7 +258,7 @@ impl WatermarkAnnotation {
 
         // Calculate text position (centered in rect)
         // Approximate text width based on font size and character count
-        let approx_width = self.text.len() as f32 * self.font_size * 0.5;
+        let approx_width = self.text.chars().count() as f32 * self.font_size * 0.5;
         let text_x = (self.rect.width - approx_width) / 2.0;
         let text_y = (self.rect.height - self.font_size) / 2.0;
 
@@ -345,6 +345,8 @@ impl WatermarkAnnotation {
         f1.insert("Type".to_string(), Object::Name("Font".to_string()));
         f1.insert("Subtype".to_string(), Object::Name("Type1".to_string()));
         f1.insert("BaseFont".to_string(), Object::Name(self.font_name.clone()));
+        // The text is written as WinAnsi bytes (`escape_pdf_string`).
+        f1.insert("Encoding".to_string(), Object::Name("WinAnsiEncoding".to_string()));
         font_dict.insert("F1".to_string(), Object::Dictionary(f1));
         resources.insert("Font".to_string(), Object::Dictionary(font_dict));
 
@@ -377,18 +379,9 @@ impl WatermarkAnnotation {
     }
 }
 
-/// Escape special characters in PDF string.
+/// A literal string body for the text, in the WinAnsi encoding the font declares.
 fn escape_pdf_string(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '(' => result.push_str("\\("),
-            ')' => result.push_str("\\)"),
-            '\\' => result.push_str("\\\\"),
-            _ => result.push(c),
-        }
-    }
-    result
+    crate::fonts::encoding::winansi_literal_body(s)
 }
 
 #[cfg(test)]
@@ -484,5 +477,28 @@ mod tests {
 
         let wm2 = WatermarkAnnotation::new("TEST").with_opacity(1.5);
         assert_eq!(wm2.opacity, 1.0);
+    }
+
+    /// A watermark's text reaches the page as the bytes its font decodes.
+    ///
+    /// The appearance stream is shown with a Base-14 font through a literal
+    /// string, and the string took the text's UTF-8 bytes: `Café` became
+    /// `Caf\xC3\xA9`, which a single-byte font decodes as two characters
+    /// (`CafÃ©`), and the font dictionary named no encoding at all. The text
+    /// is now written as WinAnsi bytes — `é` is `\351` — under a font
+    /// dictionary that says WinAnsiEncoding.
+    #[test]
+    fn test_watermark_text_is_written_in_the_fonts_encoding() {
+        let wm = WatermarkAnnotation::new("Café");
+        let stream = wm.build_appearance_stream();
+        assert!(!stream.windows(2).any(|w| w == [0xC3, 0xA9]), "raw UTF-8 in the stream");
+        assert!(
+            stream.windows(9).any(|w| w == b"(Caf\\351)"),
+            "{}",
+            String::from_utf8_lossy(&stream)
+        );
+        let dict = wm.build(ObjectRef::new(1, 0));
+        let ap = format!("{dict:?}");
+        assert!(ap.contains("WinAnsiEncoding"), "{ap}");
     }
 }

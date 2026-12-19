@@ -175,6 +175,7 @@ func TestExtractChars(t *testing.T) {
 	if len(chars) == 0 {
 		t.Fatal("expected non-empty char list")
 	}
+	_ = chars[0].Synthetic
 	if chars[0].FontSize <= 0 {
 		t.Errorf("expected positive FontSize, got %v", chars[0].FontSize)
 	}

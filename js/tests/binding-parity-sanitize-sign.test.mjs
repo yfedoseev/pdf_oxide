@@ -30,9 +30,9 @@ function openDoc(dir, markdown) {
   return mod.PdfDocument.open(path);
 }
 
-// ── #230 crypto-governance ───────────────────────────────────────────────────
+// ── an earlier report crypto-governance ───────────────────────────────────────────────────
 
-test('#230 crypto-governance functions are exported and callable', { skip }, () => {
+test('crypto-governance functions are exported and callable', { skip }, () => {
   assert.equal(typeof mod.setCryptoPolicy, 'function');
   assert.equal(typeof mod.cryptoPolicy, 'function');
   assert.equal(typeof mod.cryptoInventory, 'function');
@@ -44,9 +44,9 @@ test('#230 crypto-governance functions are exported and callable', { skip }, () 
   assert.ok(cbom.includes('CycloneDX'), 'cryptoCbom() must be a CycloneDX doc');
 });
 
-// ── #235 PAdES signing + read side ───────────────────────────────────────────
+// ── an earlier report PAdES signing + read side ───────────────────────────────────────────
 
-test('#235 PAdES surface is exported and idiomatic', { skip }, () => {
+test('PAdES surface is exported and idiomatic', { skip }, () => {
   assert.equal(typeof mod.signPdfBytesPades, 'function');
   assert.ok(mod.PadesLevel, 'PadesLevel enum missing');
   assert.equal(mod.PadesLevel.B_B, 0);
@@ -55,7 +55,7 @@ test('#235 PAdES surface is exported and idiomatic', { skip }, () => {
   assert.equal(mod.PadesLevel.B_LTA, 3);
 });
 
-test('#235 document DSS reader + B-LTA signal on a plain PDF', { skip }, () => {
+test('document DSS reader + B-LTA signal on a plain PDF', { skip }, () => {
   const { dir, cleanup } = tempDir();
   try {
     const doc = openDoc(dir, '# LTA probe\n\nplain body');
@@ -68,9 +68,9 @@ test('#235 document DSS reader + B-LTA signal on a plain PDF', { skip }, () => {
   }
 });
 
-// ── #231 redaction / sanitize ────────────────────────────────────────────────
+// ── an earlier report redaction / sanitize ────────────────────────────────────────────────
 
-test('#231 EditingManager redaction + sanitize are reachable', { skip }, async () => {
+test('EditingManager redaction + sanitize are reachable', { skip }, async () => {
   const em = await import('../lib/managers/editing-manager.js').catch(() => null);
   assert.ok(em?.EditingManager, 'EditingManager not exported from managers');
   const proto = em.EditingManager.prototype;
@@ -79,9 +79,9 @@ test('#231 EditingManager redaction + sanitize are reachable', { skip }, async (
   }
 });
 
-// ── #482 split-by-bookmarks ──────────────────────────────────────────────────
+// ── an earlier report split-by-bookmarks ──────────────────────────────────────────────────
 
-test('#482 planSplitByBookmarks returns an array', { skip }, () => {
+test('planSplitByBookmarks returns an array', { skip }, () => {
   const { dir, cleanup } = tempDir();
   try {
     const doc = openDoc(dir, '# Chapter One\n\nbody\n\n# Chapter Two\n\nbody');

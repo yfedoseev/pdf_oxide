@@ -13,9 +13,9 @@ try {
 }
 const skip = !mod?.Pdf;
 
-// ── #519 OCR model provisioning ──────────────────────────────────────────────
+// ── an earlier report OCR model provisioning ──────────────────────────────────────────────
 
-test('#519 provisioning trio is exported and idiomatic', { skip }, () => {
+test('provisioning trio is exported and idiomatic', { skip }, () => {
   assert.equal(typeof mod.prefetchModels, 'function');
   assert.equal(typeof mod.modelManifest, 'function');
   assert.equal(typeof mod.prefetchAvailable, 'function');

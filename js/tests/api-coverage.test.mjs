@@ -7,10 +7,13 @@ import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
-let Pdf, PdfDocument, DocumentBuilder, DocumentEditor;
+let Pdf, PdfDocument, DocumentBuilder, DocumentEditor, MetadataManager;
 try {
-  ({ Pdf, PdfDocument, DocumentBuilder, DocumentEditor } = await import('../lib/index.js'));
+  ({ Pdf, PdfDocument, DocumentBuilder, DocumentEditor, MetadataManager } = await import(
+    '../lib/index.js'
+  ));
 } catch {
   // library not built — all tests will be skipped
 }
@@ -75,6 +78,33 @@ test('extractWords returns non-empty array with text field', { skip }, () => {
     assert.ok(Array.isArray(words) && words.length > 0, 'expected words array');
     const found = words.some((w) => (w.text || w.Text || '').includes('WORDTOKEN'));
     assert.ok(found, `WORDTOKEN not found in: ${JSON.stringify(words.slice(0, 3))}`);
+    doc.close();
+  } finally {
+    cleanup();
+  }
+});
+
+test('extractChars returns one record per character with its box, font and synthetic flag', {
+  skip,
+}, () => {
+  const { dir, cleanup } = tempDir();
+  try {
+    const path = savePdf(dir, 'chars', 'CHARTOKEN');
+    const doc = PdfDocument.open(path);
+    const chars = doc.extractChars(0);
+    assert.ok(Array.isArray(chars) && chars.length > 0, 'expected a chars array');
+    const c = chars[0];
+    assert.equal(typeof c.character, 'number');
+    for (const k of ['x', 'y', 'width', 'height', 'fontSize'])
+      assert.equal(typeof c[k], 'number', k);
+    assert.ok(c.fontName === null || typeof c.fontName === 'string');
+    assert.equal(typeof c.synthetic, 'boolean');
+    const text = chars
+      .filter((ch) => !ch.synthetic)
+      .map((ch) => String.fromCodePoint(ch.character))
+      .join('');
+    assert.ok(text.includes('CHARTOKEN'), `CHARTOKEN not found in: ${text}`);
+    assert.deepEqual(doc.page(0).chars(), chars);
     doc.close();
   } finally {
     cleanup();
@@ -479,6 +509,80 @@ test('clearSearchIndex then searchAll still returns results without throwing', {
     assert.ok(results !== undefined && results !== null);
   } finally {
     doc.close();
+  }
+});
+
+// ── Document information dictionary ─────────────────────────────────────────
+
+test('getDocumentInfo returns the eight /Info fields; MetadataManager reads them', { skip }, () => {
+  const buf = Buffer.from(Pdf.fromMarkdown('# Info').saveToBytes());
+  const doc = PdfDocument.openFromBuffer(buf);
+  try {
+    const info = doc.getDocumentInfo();
+    assert.deepEqual(Object.keys(info).sort(), [
+      'author',
+      'creationDate',
+      'creator',
+      'keywords',
+      'modificationDate',
+      'producer',
+      'subject',
+      'title',
+    ]);
+    for (const v of Object.values(info)) assert.ok(v === null || typeof v === 'string');
+    assert.deepEqual(doc.documentInfo, info);
+    assert.deepEqual(new MetadataManager(doc).getAllMetadata(), info);
+  } finally {
+    doc.close();
+  }
+});
+
+test('MetadataManager summary reports the page count as a number', { skip }, () => {
+  const buf = Buffer.from(Pdf.fromMarkdown('# Summary').saveToBytes());
+  const doc = PdfDocument.openFromBuffer(buf);
+  try {
+    const summary = new MetadataManager(doc).getMetadataSummary();
+    assert.match(summary, /Pages: \d+/, summary);
+  } finally {
+    doc.close();
+  }
+});
+
+// ── Viewer settings and the open action ─────────────────────────────────────
+
+// fileURLToPath, not the URL's pathname: on Windows that is "/C:/...".
+const viewerFixture = fileURLToPath(
+  new URL('../../tests/fixtures/viewer_settings_open_action.pdf', import.meta.url)
+);
+
+test('getViewerSettings reads the catalog entries', { skip }, () => {
+  const doc = PdfDocument.open(viewerFixture);
+  try {
+    const s = doc.getViewerSettings();
+    assert.equal(s.page_mode, 'UseOutlines');
+    assert.equal(s.page_layout, 'TwoColumnLeft');
+    assert.equal(s.preferences.hide_toolbar, true);
+    assert.equal(s.preferences.right_to_left, true);
+  } finally {
+    doc.close();
+  }
+});
+
+test('getOpenAction is the destination the document opens at, or null', { skip }, () => {
+  const doc = PdfDocument.open(viewerFixture);
+  try {
+    assert.deepEqual(doc.getOpenAction(), {
+      kind: 'destination',
+      destination: { type: 'explicit', page: 0, fit: 'Fit', params: [] },
+    });
+  } finally {
+    doc.close();
+  }
+  const plain = PdfDocument.openFromBuffer(Buffer.from(Pdf.fromMarkdown('# Plain').saveToBytes()));
+  try {
+    assert.equal(plain.getOpenAction(), null);
+  } finally {
+    plain.close();
   }
 });
 

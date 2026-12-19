@@ -1,5 +1,5 @@
 // Integration tests for the v0.3.39 DocumentBuilder table surface
-// (#393). Exercises the new PageBuilder primitives through the native
+//. Exercises the new PageBuilder primitives through the native
 // addon directly, then re-opens the produced PDFs through the read
 // side to verify header/cell text survives round-trip.
 //

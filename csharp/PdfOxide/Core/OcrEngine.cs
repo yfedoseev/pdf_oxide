@@ -18,6 +18,7 @@ namespace PdfOxide.Core
     /// </remarks>
     public sealed class OcrEngine : IDisposable
     {
+        private readonly object _gate = new();
         private IntPtr _handle;
         private bool _disposed;
 
@@ -61,7 +62,9 @@ namespace PdfOxide.Core
             // NativeHandle variant: wrap the IntPtr through the document's
             // internal NativeHandle by calling the NativeHandle-typed
             // P/Invoke directly through a lightweight scope.
-            var needsOcr = NativeMethods.OcrPageNeedsOcrByPtr(document.Handle, pageIndex, out int err);
+            int err = 0;
+            var needsOcr = document.WithExclusiveNativeHandle(
+                handle => NativeMethods.OcrPageNeedsOcrByPtr(handle, pageIndex, out err));
             ExceptionMapper.ThrowIfError(err);
             return needsOcr;
         }
@@ -72,19 +75,52 @@ namespace PdfOxide.Core
         public string ExtractText(PdfDocument document, int pageIndex)
         {
             ArgumentNullException.ThrowIfNull(document);
-            ThrowIfDisposed();
-            var ptr = NativeMethods.OcrExtractTextByPtr(document.Handle, pageIndex, _handle, out int err);
-            ExceptionMapper.ThrowIfError(err);
-            if (ptr == IntPtr.Zero) return string.Empty;
-            try { return StringMarshaler.PtrToString(ptr); }
-            finally { NativeMethods.FreeString(ptr); }
+            // The gate keeps Dispose from freeing the models under a running call; the
+            // document's own handle is held by the SafeHandle for the length of it.
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                int err = 0;
+                var ptr = document.WithExclusiveNativeHandle(
+                    handle => NativeMethods.OcrExtractTextByPtr(handle, pageIndex, _handle, out err));
+                ExceptionMapper.ThrowIfError(err);
+                if (ptr == IntPtr.Zero) return string.Empty;
+                try { return StringMarshaler.PtrToString(ptr); }
+                finally { NativeMethods.FreeString(ptr); }
+            }
         }
+
+        /// <summary>Runs OCR on a page on a thread-pool thread.</summary>
+        /// <remarks>
+        /// Offloads <see cref="ExtractText(PdfDocument, int)"/>: the call holds this engine
+        /// and the document's lock exclusively for its whole length. The token is checked
+        /// before the native call starts only; OCR that has begun runs to completion.
+        /// </remarks>
+        /// <param name="document">The document to read.</param>
+        /// <param name="pageIndex">The page index (0-based).</param>
+        /// <param name="cancellationToken">Refuses the call before it starts.</param>
+        /// <returns>The recognised text.</returns>
+        public System.Threading.Tasks.Task<string> ExtractTextAsync(
+            PdfDocument document, int pageIndex, System.Threading.CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(document);
+            return System.Threading.Tasks.Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return ExtractText(document, pageIndex);
+            }, cancellationToken);
+        }
+
+        /// <summary>Frees the models if <see cref="Dispose"/> was never called.</summary>
+        ~OcrEngine() => Dispose();
 
         /// <inheritdoc />
         public void Dispose()
         {
-            if (!_disposed)
+            GC.SuppressFinalize(this);
+            lock (_gate)
             {
+                if (_disposed) return;
                 if (_handle != IntPtr.Zero)
                 {
                     NativeMethods.pdf_ocr_engine_free(_handle);

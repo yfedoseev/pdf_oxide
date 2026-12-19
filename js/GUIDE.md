@@ -211,9 +211,10 @@ const pdf = PdfBuilder.create()
   .subject('Financial Summary')
   .keywords(['finance', 'annual', 'report'])
   .addKeyword('2024')
-  .pageSize('A4')
-  .margins(20, 20, 20, 20) // top, right, bottom, left
   .fromMarkdown(markdownContent);
+// pageSize() and margins() cannot be applied by these factories: a build
+// with either set throws UnsupportedFeatureException. Use DocumentBuilder
+// for page geometry.
 
 pdf.save('annual_report.pdf');
 

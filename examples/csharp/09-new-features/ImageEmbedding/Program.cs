@@ -5,9 +5,9 @@
 // No pixel dimensions needed — the library auto-detects them from the
 // image header. Just supply the display rectangle in PDF points (72 pt = 1 inch).
 //
-// Addresses issue #425: ImageContent::new() required explicit width/height;
+// Unlike ImageContent::new(), which needs explicit width/height,
 // PageBuilder.Image() does not.
-// Addresses issue #450: PNG images with an alpha channel previously displayed
+// PNG images with an alpha channel previously displayed
 // a diagonal stripe; fixed by adding DecodeParms to the soft-mask XObject.
 
 using System.IO;
@@ -41,7 +41,7 @@ builder.LetterPage()
     .At(72, 460).Paragraph("Image displayed 200×200 pt — pixel resolution is auto-detected.")
     .Done();
 
-// 1×1 semi-transparent red PNG (RGBA, color type 6) — #450 regression check.
+// 1×1 semi-transparent red PNG (RGBA, color type 6) — alpha-channel regression check.
 // Previously a diagonal stripe appeared due to missing DecodeParms in the SMask XObject.
 var rgbaPng = new byte[]
 {
@@ -55,7 +55,7 @@ var rgbaPng = new byte[]
 
 builder.LetterPage()
     .Font("Helvetica", 12)
-    .At(72, 420).Paragraph("Transparent PNG below — rendered without diagonal-line artifact (#450).")
+    .At(72, 420).Paragraph("Transparent PNG below — rendered without diagonal-line artifact.")
     .Image(rgbaPng, 72, 200, 200, 200)
     .Done();
 

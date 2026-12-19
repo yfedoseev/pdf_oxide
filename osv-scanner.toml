@@ -25,76 +25,6 @@
 # not exploitable or not adoptable here, and the upstream event that retires it.
 
 [[IgnoredVulns]]
-id = "RUSTSEC-2024-0436"
-# `paste` — "no longer maintained". Informational, not a CVE: no
-# remote-code-execution and no memory-safety implication. No fixed version, and
-# none is coming; the advisory exists solely to flag maintenance status.
-#
-# Not a direct dependency, and absent from the default build graph entirely
-# (`cargo tree -i paste` with default features finds nothing). It enters only
-# through optional features, three ways, all by third-party feature unification:
-#   barcodes -> barcoders (declares `image` without default-features = false,
-#               so every image format switches on) -> {ravif -> rav1e,
-#               exr -> pulp} -> paste
-# Our own `image` dependency is already minimal (png/jpeg/tiff only).
-#
-# Two further entry points existed until this change and are now gone with the
-# dead `imageproc` and `tokenizers` dependencies: `ocr` -> imageproc (whose
-# `default` includes "image/default") and `ml` -> tokenizers -> paste. Only the
-# barcoders path remains, and it is upstream's to fix.
-#
-# Pruning cannot retire this. Verified 2026-08-23: with all three entry points
-# severed and Cargo.lock regenerated from scratch,
-# `cargo tree -i paste --all-features --target all` printed nothing while
-# `cargo audit` still reported the advisory — OSV-Scanner and cargo-audit both
-# read the lockfile, not the build graph.
-#
-# RETIRES WHEN: barcoders sets `default-features = false` on `image` (a small
-# upstream change worth sending), or pulp and rav1e move off paste (the
-# ecosystem is migrating to `pastey` / plain `quote`).
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2023-0071"
-# `rsa` — Marvin-attack timing side-channel (CVE-2023-49092, CVSS 5.9). The
-# only entry here with a real CVE, and the one to watch.
-#
-# The advisory records `patched = []` with no `unaffected` range: EVERY
-# published version is affected, so no upgrade closes it. We are on
-# 0.10.0-rc.18, the release-candidate line carrying the constant-time rewrite,
-# and the version `cms` 0.3 requires.
-#
-# Not exploitable in our usage. The advisory concerns timing observable against
-# an RSA *decryption* oracle. pdf_oxide verifies PAdES signatures (public-key
-# only) and signs with a locally-held key; it never decrypts attacker-supplied
-# ciphertext, so there is no remote oracle to time. The `fips` build routes RSA
-# through `aws-lc-rs` and is unaffected either way.
-#
-# Not removable: we depend on it directly (src/crypto/rust_provider.rs, both
-# verify and sign), and `cms` 0.3 depends on it too, reaching us via
-# p12-keystore -> pkcs12 — so dropping our direct use would not clear the lock
-# while PKCS#12 keystore support exists.
-#
-# NOTE: `cargo audit` does NOT report this. With no patched range, semver will
-# not match the `0.10.0-rc.18` pre-release against the advisory's open range.
-# OSV-Scanner catches it; cargo-audit alone would call this dependency clean.
-#
-# RETIRES WHEN: rsa 0.10.0 ships final and the advisory records a patched
-# range. This is the one the weekly review job exists to catch.
-
-# RUSTSEC-2026-0173 (`proc-macro-error2` unmaintained) was ignored while the
-# crate reached the tree via env_logger -> defmt -> defmt-macros. It is no
-# longer present in Cargo.lock at all, and OSV-Scanner reported the entry as an
-# unused ignore, so the suppression is removed rather than carried forward. It
-# will be re-flagged normally if the crate ever returns.
-
-# RUSTSEC-2026-0194 and RUSTSEC-2026-0195 (quick-xml < 0.41 DoS advisories)
-# were previously ignored because office_oxide 0.1.2 pulled the vulnerable
-# quick-xml 0.40.1 transitively. As of the office_oxide 0.1.4 bump the whole
-# tree resolves to quick-xml 0.41.0 (the fixed version) — no vulnerable
-# instance remains — so both suppressions are removed. OSV-Scanner will now
-# re-flag them if a 0.40.x ever reappears in the lock.
-
-[[IgnoredVulns]]
 id = "RUSTSEC-2026-0192"
 # `ttf-parser` — "unmaintained". Informational, not a CVE; no memory-safety or
 # RCE implication. The author has stated the crate will receive no further
@@ -103,9 +33,9 @@ id = "RUSTSEC-2026-0192"
 #
 # Not removable by a version bump. As of this change it reaches the tree by
 # exactly ONE path: directly, from our own font parsing — embedded-font cmap
-# tables, glyph outlines, metrics and name records, 29 references across
-# src/fonts/{truetype_cmap,truetype_parser,font_dict}.rs and
-# src/rendering/text_rasterizer.rs.
+# tables, glyph outlines, metrics and name records in src/fonts/ and
+# src/rendering/. The weekly Advisory Review workflow lists every crate that
+# depends on it and every remaining call site.
 #
 # Two transitive paths recorded here previously are both gone:
 #   - fontdb -> ttf-parser: fontdb 0.24 no longer depends on it;
@@ -116,10 +46,9 @@ id = "RUSTSEC-2026-0192"
 # The successor stack is already in the tree: skrifa 0.42 and read-fonts, via
 # subsetter and harfrust.
 #
-# RETIRES WHEN: the 0.4.0 font-stack migration ports those direct call sites to
-# skrifa. With ab_glyph gone that migration is now the only remaining work —
-# there is no third-party consumer left to wait on. Scheduled work, not a
-# patch-release change.
+# RETIRES WHEN: the font-stack migration ports those direct call sites to
+# skrifa. With ab_glyph gone that migration is the only remaining work —
+# there is no third-party consumer left to wait on.
 
 # RUSTSEC-2026-0319 (`anymap2` unmaintained) was ignored while it reached the
 # tree via tract-onnx -> tract-nnef -> liquid -> liquid-core. tract 0.23 drops
@@ -127,16 +56,19 @@ id = "RUSTSEC-2026-0192"
 # suppression is removed rather than carried forward. It will be re-flagged
 # normally if the crate ever returns.
 
-[[IgnoredVulns]]
-id = "RUSTSEC-2026-0543"
-# `chrono` — "unmaintained". Informational, not a CVE: no remote-code-execution
-# and no memory-safety implication. All versions are covered and none is fixed;
-# the advisory exists to flag maintenance status and recommends `time` or `jiff`.
-#
-# A direct dependency, for timestamps (XMP metadata, page templates, the crypto
-# bill of materials, the benchmark binary) and the local time-zone offset.
-#
-# Retired when the crate no longer depends on `chrono`: the move to `time` or
-# `jiff` is tracked as its own task, after which this entry is removed.
-reason = "chrono is unmaintained (informational, no fixed version); replacing it is tracked separately"
+# RUSTSEC-2026-0543 (`chrono` unmaintained) was ignored while the crate used
+# it for timestamps. The library now reads the clock and writes its dates
+# itself, and takes the local UTC offset from `jiff`, so `chrono` is no longer
+# in any lockfile and the suppression is removed.
 
+[[PackageOverrides]]
+ecosystem = "Go"
+name = "stdlib"
+ignore = true
+reason = "The go directive in each go.mod is the minimum Go version, not a toolchain we ship"
+# The Go standard library. A `go 1.26.0` directive states the oldest Go the
+# binding and its examples build with; the scanner reads it as the standard
+# library's version and reports every advisory fixed in a later 1.26 patch.
+# We ship no Go binary: whoever builds the binding links the standard library
+# of the toolchain they build with, and CI builds with the newest release.
+# Retired if the scanner learns to read the directive as a floor.

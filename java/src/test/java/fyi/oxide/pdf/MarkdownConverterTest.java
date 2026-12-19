@@ -29,12 +29,14 @@ class MarkdownConverterTest {
 
     @Test
     void toMarkdownProducesHeading() {
-        Path hello = fixturesDir.resolve("hello_structure.pdf");
-        org.junit.jupiter.api.Assumptions.assumeTrue(Files.exists(hello), "hello_structure.pdf not present");
-        try (PdfDocument doc = PdfDocument.open(hello)) {
+        byte[] bytes;
+        try (Pdf pdf =
+                Pdf.fromMarkdown("# Hello World\n\nBody text under the heading, long enough to be the body size.\n")) {
+            bytes = pdf.save();
+        }
+        try (PdfDocument doc = PdfDocument.open(bytes)) {
             String md = MarkdownConverter.toMarkdown(doc, 0);
-            assertThat(md).contains("# "); // tagged heading
-            assertThat(md).containsIgnoringCase("hello");
+            assertThat(md).contains("# Hello World");
         }
     }
 

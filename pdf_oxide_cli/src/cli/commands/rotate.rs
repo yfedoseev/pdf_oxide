@@ -1,4 +1,4 @@
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+use pdf_oxide::editor::SaveOptions;
 use std::path::Path;
 
 pub fn run(
@@ -24,7 +24,7 @@ pub fn run(
 
     let page_indices = super::resolve_pages(pages, page_count)?;
 
-    let mut editor = DocumentEditor::open(file)?;
+    let mut editor = super::open_editor(file, password)?;
 
     for &idx in &page_indices {
         editor.rotate_page_by(idx, normalized)?;
@@ -43,7 +43,7 @@ pub fn run(
         },
     )?;
 
-    eprintln!("Rotated {} page(s) by {degrees}° → {}", page_indices.len(), out_path.display());
+    status!("Rotated {} page(s) by {degrees}° → {}", page_indices.len(), out_path.display());
 
     Ok(())
 }

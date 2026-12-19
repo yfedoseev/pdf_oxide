@@ -10,7 +10,8 @@ declare(strict_types=1);
  *
  *   PDF_OXIDE_NATIVE_LIB  — absolute path to the cdylib, or null.
  *                            Resolution order:
- *                              1. `PDF_OXIDE_CDYLIB_PATH` env var
+ *                              1. `PDF_OXIDE_LIB_PATH` env var, then
+ *                                 the library in `PDF_OXIDE_LIB_DIR`
  *                              2. `target/release/libpdf_oxide.{so,dylib,dll}`
  *                                 relative to the repo root
  *                              3. system locations (`/usr/local/lib/`)
@@ -66,13 +67,19 @@ ini_set('display_errors', '1');
 $repoRoot = dirname(__DIR__, 2);
 
 $nativeLib = null;
-$envOverride = getenv('PDF_OXIDE_CDYLIB_PATH');
+$envOverride = getenv('PDF_OXIDE_LIB_PATH');
 if (is_string($envOverride) && $envOverride !== '' && is_file($envOverride)) {
     $nativeLib = $envOverride;
 }
+$envDir = getenv('PDF_OXIDE_LIB_DIR');
 if ($nativeLib === null) {
     foreach (
         [
+            ...(is_string($envDir) && $envDir !== '' ? [
+                $envDir . '/libpdf_oxide.so',
+                $envDir . '/libpdf_oxide.dylib',
+                $envDir . '/pdf_oxide.dll',
+            ] : []),
             $repoRoot . '/target/release/libpdf_oxide.so',
             $repoRoot . '/target/release/libpdf_oxide.dylib',
             $repoRoot . '/target/release/pdf_oxide.dll',

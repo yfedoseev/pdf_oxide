@@ -1,0 +1,4 @@
+#!/bin/sh
+# Remove what configure wrote.
+rm -f src/Makevars src/Makevars.win
+rm -rf src/rust/lib src/rust/include src/rust/src src/rust/target src/rust/cargo-home src/rust/build.log

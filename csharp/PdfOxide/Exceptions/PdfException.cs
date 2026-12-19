@@ -37,9 +37,9 @@ namespace PdfOxide.Exceptions
     ///     {
     ///         ParseException => "PDF structure issue",
     ///         IoException => "File system issue",
-    ///         EncryptionException => "Password required",
-    ///         RenderingException => "Rendering failed",
-    ///         _ => "Unknown error"
+    ///         InvalidPassword => "Wrong password",
+    ///         UnsupportedFeatureException => "Feature not in this build",
+    ///         _ => "Other error"
     ///     };
     ///     Console.WriteLine($"[{ex.Code}] {result}: {ex.Message}");
     /// }
@@ -57,6 +57,13 @@ namespace PdfOxide.Exceptions
         /// Gets additional error context (operation name, timestamp, parameters).
         /// </summary>
         public IReadOnlyDictionary<string, object?> Details { get; private set; }
+
+        /// <summary>
+        /// Gets the name of the operation that failed (the calling API member), or null when
+        /// the exception was not raised from a native failure.
+        /// </summary>
+        public string? Operation
+            => Details.TryGetValue("operation", out var operation) ? operation as string : null;
 
         private Dictionary<string, object?> _mutableDetails;
 
@@ -79,18 +86,10 @@ namespace PdfOxide.Exceptions
         /// <returns>A human-readable error message.</returns>
         public static string GetErrorMessage(int errorCode)
         {
-            return errorCode switch
-            {
-                1 => "Invalid file path",
-                2 => "Document not found or cannot be opened",
-                3 => "Invalid PDF format",
-                4 => "Text extraction failed",
-                5 => "PDF parsing failed",
-                6 => "Invalid page index",
-                7 => "Search operation failed",
-                8 => "Internal FFI error",
-                _ => $"Unknown error code: {errorCode}"
-            };
+            // One table: the one the typed exceptions are built from.
+            return errorCode == 0
+                ? "Success"
+                : PdfOxide.Internal.ExceptionMapper.CreateException(errorCode, null).Message;
         }
 
         /// <summary>
@@ -179,6 +178,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when PDF has invalid structure.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class InvalidStructure : PdfException
     {
         /// <summary>
@@ -191,6 +191,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when PDF data is corrupted.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class CorruptedData : PdfException
     {
         /// <summary>
@@ -203,6 +204,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when PDF version is not supported.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class UnsupportedVersion : PdfException
     {
         /// <summary>
@@ -229,6 +231,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when a required file is not found.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class FileNotFound : PdfException
     {
         /// <summary>
@@ -241,6 +244,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when file permissions prevent an operation.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class PermissionDenied : PdfException
     {
         /// <summary>
@@ -253,6 +257,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when there is insufficient disk space.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class DiskFull : PdfException
     {
         /// <summary>
@@ -265,6 +270,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when network operations fail.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class NetworkError : PdfException
     {
         /// <summary>
@@ -279,6 +285,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when encryption operations fail.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class EncryptionException : PdfException
     {
         /// <summary>
@@ -303,6 +310,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when decryption fails.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class DecryptionFailed : PdfException
     {
         /// <summary>
@@ -315,6 +323,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when encryption algorithm is not supported.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class UnsupportedAlgorithm : PdfException
     {
         /// <summary>
@@ -329,6 +338,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when operation is invalid for current state.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class InvalidStateException : PdfException
     {
         /// <summary>
@@ -341,6 +351,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when trying to use a closed document.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class DocumentClosed : PdfException
     {
         /// <summary>
@@ -353,6 +364,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when operation is not allowed in current state.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class OperationNotAllowed : PdfException
     {
         /// <summary>
@@ -365,6 +377,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when operation is invalid.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class InvalidOperation : PdfException
     {
         /// <summary>
@@ -391,6 +404,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when feature is not yet implemented.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class FeatureNotImplemented : PdfException
     {
         /// <summary>
@@ -403,6 +417,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when format is not supported.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class FormatNotSupported : PdfException
     {
         /// <summary>
@@ -415,6 +430,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when encoding is not supported.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class EncodingNotSupported : PdfException
     {
         /// <summary>
@@ -429,6 +445,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when validation fails.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class ValidationException : PdfException
     {
         /// <summary>
@@ -453,6 +470,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when value is invalid.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class InvalidValue : PdfException
     {
         /// <summary>
@@ -465,6 +483,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when required field is missing.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class MissingRequired : PdfException
     {
         /// <summary>
@@ -477,6 +496,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when type doesn't match expected.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class TypeMismatch : PdfException
     {
         /// <summary>
@@ -491,6 +511,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when rendering fails.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class RenderingException : PdfException
     {
         /// <summary>
@@ -503,6 +524,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when rendering operation fails.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class RenderFailed : PdfException
     {
         /// <summary>
@@ -515,6 +537,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when render format is not supported.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class UnsupportedRenderFormat : PdfException
     {
         /// <summary>
@@ -527,6 +550,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when there's not enough memory for rendering.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class InsufficientMemory : PdfException
     {
         /// <summary>
@@ -553,6 +577,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when search operation fails.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class SearchFailed : PdfException
     {
         /// <summary>
@@ -565,6 +590,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when search pattern is invalid.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class InvalidPattern : PdfException
     {
         /// <summary>
@@ -577,6 +603,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when search index is corrupted.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class IndexCorrupted : PdfException
     {
         /// <summary>
@@ -595,6 +622,7 @@ namespace PdfOxide.Exceptions
     /// Covers certificate loading errors, signing failures, verification failures,
     /// and credential management errors from the native FFI layer (error code 8).
     /// </remarks>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class SignatureException : PdfException
     {
         /// <summary>
@@ -615,6 +643,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when content redaction or metadata scrubbing fails.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class RedactionException : PdfException
     {
         /// <summary>
@@ -635,6 +664,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when accessibility operations fail (tagging, structure tree, alt text).
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class AccessibilityException : PdfException
     {
         /// <summary>
@@ -655,6 +685,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when optimization operations fail (font subsetting, image downsampling, deduplication).
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class OptimizationException : PdfException
     {
         /// <summary>
@@ -675,6 +706,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when PDF compliance checks fail.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class ComplianceException : PdfException
     {
         /// <summary>
@@ -687,6 +719,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when PDF is not compliant.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class InvalidCompliance : PdfException
     {
         /// <summary>
@@ -699,6 +732,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when PDF compliance validation or conversion fails.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class ComplianceFailed : PdfException
     {
         /// <summary>
@@ -717,6 +751,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when validation fails.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class ValidationFailed : PdfException
     {
         /// <summary>
@@ -731,6 +766,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when OCR operations fail.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class OcrException : PdfException
     {
         /// <summary>
@@ -743,6 +779,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when text recognition fails.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class RecognitionFailed : PdfException
     {
         /// <summary>
@@ -761,6 +798,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when language is not supported.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class LanguageNotSupported : PdfException
     {
         /// <summary>
@@ -773,6 +811,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Thrown when image processing fails.
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public sealed class ImageProcessingFailed : PdfException
     {
         /// <summary>
@@ -813,6 +852,7 @@ namespace PdfOxide.Exceptions
     /// <summary>
     /// Maps Rust error type names to C# exception types.
     /// </summary>
+    [Obsolete("Nothing produces the error type names this maps; native failures are mapped from error codes. Removed in 0.4.0.")]
     public static class ErrorMapper
     {
         private static readonly Dictionary<string, Func<string, Dictionary<string, object?>?, PdfException>> ErrorMap =

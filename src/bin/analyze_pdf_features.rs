@@ -1,4 +1,3 @@
-#!/usr/bin/env rust
 //! Comprehensive PDF feature analyzer
 //!
 //! Analyzes all PDFs in test dataset to identify:

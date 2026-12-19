@@ -9,7 +9,7 @@ use crate::elements::{
 };
 use crate::error::Result;
 use crate::fonts::GlyphRemapper;
-use crate::layout::Color;
+use crate::model::Color;
 use std::collections::HashMap;
 use std::io::Write;
 
@@ -123,6 +123,8 @@ pub enum ContentStreamOp {
     ShowTextArray(Vec<TextArrayItem>),
     /// Set character spacing (Tc)
     SetCharacterSpacing(f32),
+    /// Set text rendering mode (Tr), ISO 32000-1:2008 §9.3.6 Table 106
+    SetTextRenderMode(u8),
     /// Set word spacing (Tw)
     SetWordSpacing(f32),
     /// Set text leading (TL)
@@ -181,6 +183,9 @@ pub enum ContentStreamOp {
         artifact_type: String,
         /// Optional subtype, e.g. "Header", "Footer".
         subtype: Option<String>,
+        /// `/BBox [l b r t]` in default user space. Table 330 requires it
+        /// for background artifacts.
+        bbox: Option<[f32; 4]>,
     },
     /// End an Artifact marked-content section (EMC).
     EndArtifact,
@@ -384,6 +389,15 @@ pub struct ContentStreamBuilder {
     mcid_counter: u32,
     /// Images that need to be registered as XObjects
     pending_images: Vec<PendingImage>,
+    /// Shadings painted by `paint_shading_in_rect`, as (resource name,
+    /// shading dictionary), to be registered under the page's `/Shading`.
+    pending_shadings: Vec<(String, crate::object::Object)>,
+    /// Layers (by index into the document's layer list) this content marks
+    /// into, for the writer to place under the page's `/Properties`.
+    pending_layers: Vec<usize>,
+    /// Layer combinations this content marks into, as (resource name, layer
+    /// indices, policy), for the writer to place under `/Properties`.
+    pending_memberships: Vec<(String, Vec<usize>, crate::writer::layers::VisibilityPolicy)>,
     /// Next image resource ID counter
     next_image_id: u32,
     /// Structure element records accumulated from add_element(Structure(...))
@@ -541,6 +555,12 @@ impl ContentStreamBuilder {
     /// Set line width.
     pub fn set_line_width(&mut self, width: f32) -> &mut Self {
         self.op(ContentStreamOp::SetLineWidth(width))
+    }
+
+    /// Set the text rendering mode (`Tr`, §9.3.6): 0 fills, 1 strokes,
+    /// 2 fills then strokes, …, 7 adds to the clip.
+    pub fn set_text_render_mode(&mut self, mode: u8) -> &mut Self {
+        self.op(ContentStreamOp::SetTextRenderMode(mode))
     }
 
     /// Move to a point (start a new subpath).
@@ -891,29 +911,16 @@ impl ContentStreamBuilder {
         // so Assistive Technology skips it.
         let is_artifact = text.artifact_type.is_some();
         if is_artifact {
-            use crate::extractors::text::ArtifactType;
             // End any open text object before BDC (BDC must be outside BT/ET).
             self.end_text();
-            let (artifact_type, subtype) = match &text.artifact_type {
-                Some(ArtifactType::Pagination(sub)) => {
-                    use crate::extractors::text::PaginationSubtype;
-                    let sub_str = match sub {
-                        PaginationSubtype::Header => Some("Header".to_string()),
-                        PaginationSubtype::Footer => Some("Footer".to_string()),
-                        PaginationSubtype::PageNumber => Some("PageNum".to_string()),
-                        PaginationSubtype::Watermark => Some("Watermark".to_string()),
-                        PaginationSubtype::Other => None,
-                    };
-                    ("Pagination".to_string(), sub_str)
-                },
-                Some(ArtifactType::Layout) => ("Layout".to_string(), None),
-                Some(ArtifactType::Page) => ("Page".to_string(), None),
-                Some(ArtifactType::Background) => ("Background".to_string(), None),
+            let (artifact_type, subtype, bbox) = match &text.artifact_type {
+                Some(artifact) => artifact_properties(artifact, &text.bbox, None),
                 None => unreachable!(),
             };
             self.op(ContentStreamOp::BeginArtifact {
                 artifact_type,
                 subtype,
+                bbox,
             });
         }
 
@@ -955,33 +962,20 @@ impl ContentStreamBuilder {
         // Artifact wrapping (e.g. footnote separator line).
         let is_artifact = path.artifact_type.is_some();
         if is_artifact {
-            use crate::extractors::text::ArtifactType;
-            let (artifact_type, subtype) = match &path.artifact_type {
-                Some(ArtifactType::Pagination(sub)) => {
-                    use crate::extractors::text::PaginationSubtype;
-                    let sub_str = match sub {
-                        PaginationSubtype::Header => Some("Header".to_string()),
-                        PaginationSubtype::Footer => Some("Footer".to_string()),
-                        PaginationSubtype::PageNumber => Some("PageNum".to_string()),
-                        PaginationSubtype::Watermark => Some("Watermark".to_string()),
-                        PaginationSubtype::Other => None,
-                    };
-                    ("Pagination".to_string(), sub_str)
-                },
-                Some(ArtifactType::Layout) => ("Layout".to_string(), None),
-                Some(ArtifactType::Page) => ("Page".to_string(), None),
-                Some(ArtifactType::Background) => ("Background".to_string(), None),
+            let (artifact_type, subtype, bbox) = match &path.artifact_type {
+                Some(artifact) => artifact_properties(artifact, &path.bbox, path.matrix),
                 None => unreachable!(),
             };
             self.op(ContentStreamOp::BeginArtifact {
                 artifact_type,
                 subtype,
+                bbox,
             });
         }
 
         // If the path carries a 2D affine transform, bracket it in
         // `q cm ... Q` so graphics state stays scoped to this path
-        // (#393 Bundle A-2 follow-up). The `had_matrix` flag drives
+        // (Bundle A-2 follow-up). The `had_matrix` flag drives
         // the matching `Q` after the stroke/fill op below.
         let had_matrix = if let Some(m) = path.matrix {
             self.op(ContentStreamOp::SaveState);
@@ -1034,8 +1028,10 @@ impl ContentStreamBuilder {
 
         // Apply stroke/fill
         match (path.stroke_color.is_some(), path.fill_color.is_some()) {
+            (true, true) if path.even_odd_fill => self.op(ContentStreamOp::FillStrokeEvenOdd),
             (true, true) => self.op(ContentStreamOp::FillStroke),
             (true, false) => self.op(ContentStreamOp::Stroke),
+            (false, true) if path.even_odd_fill => self.op(ContentStreamOp::FillEvenOdd),
             (false, true) => self.op(ContentStreamOp::Fill),
             (false, false) => self.op(ContentStreamOp::EndPath),
         };
@@ -1258,6 +1254,7 @@ impl ContentStreamBuilder {
             self.op(ContentStreamOp::BeginArtifact {
                 artifact_type: "Layout".to_string(),
                 subtype: None,
+                bbox: None,
             });
             None
         } else {
@@ -1265,7 +1262,7 @@ impl ContentStreamBuilder {
         };
 
         // If the image carries a 2D affine transform, bracket it in
-        // `q cm ... Q`. #393 Bundle A-2 follow-up.
+        // `q cm ... Q`. Bundle A-2 follow-up.
         let had_matrix = if let Some(m) = image.matrix {
             self.op(ContentStreamOp::SaveState);
             self.op(ContentStreamOp::Transform(m[0], m[1], m[2], m[3], m[4], m[5]));
@@ -1416,6 +1413,80 @@ impl ContentStreamBuilder {
         std::mem::take(&mut self.struct_records)
     }
 
+    /// Paint `shading` — a shading dictionary (ISO 32000-1:2008 §8.7.4.3),
+    /// such as `LinearGradientBuilder::build` produces — clipped to the
+    /// rectangle `(x, y, width, height)`: `q x y w h re W n /ShN sh Q`.
+    /// `sh` fills the current clip with the shading (§8.7.4.2), so the clip
+    /// is what bounds it. The dictionary is registered under the page's
+    /// `/Shading` resources by the writer; see [`Self::take_pending_shadings`].
+    pub fn paint_shading_in_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        shading: crate::object::Object,
+    ) -> &mut Self {
+        let name = format!("Sh{}", self.pending_shadings.len() + 1);
+        self.op(ContentStreamOp::SaveState);
+        self.op(ContentStreamOp::Rectangle(x, y, width, height));
+        self.op(ContentStreamOp::Clip);
+        self.op(ContentStreamOp::EndPath);
+        self.op(ContentStreamOp::Raw(format!("{} sh", crate::lexer::name_token(&name))));
+        self.op(ContentStreamOp::RestoreState);
+        self.pending_shadings.push((name, shading));
+        self
+    }
+
+    /// Begin marked content belonging to layer `index` of the document's
+    /// layers: `/OC /OCn BDC` (ISO 32000-1:2008 §8.11.3.2), `n` = `index + 1`,
+    /// resolved through the page's `/Properties`.
+    pub fn begin_optional_content(&mut self, index: usize) -> &mut Self {
+        self.op(ContentStreamOp::Raw(format!("/OC /OC{} BDC", index + 1)));
+        if !self.pending_layers.contains(&index) {
+            self.pending_layers.push(index);
+        }
+        self
+    }
+
+    /// Begin marked content belonging to a combination of layers:
+    /// `/OC /MCn BDC` against an optional-content membership dictionary
+    /// (§8.11.2.2) the writer builds from `layers` and `policy`.
+    pub fn begin_membership(
+        &mut self,
+        layers: Vec<usize>,
+        policy: crate::writer::layers::VisibilityPolicy,
+    ) -> &mut Self {
+        let name = format!("MC{}", self.pending_memberships.len() + 1);
+        self.op(ContentStreamOp::Raw(format!("/OC /{name} BDC")));
+        self.pending_memberships.push((name, layers, policy));
+        self
+    }
+
+    /// Take the layer combinations marked into since the last call.
+    pub fn take_pending_memberships(
+        &mut self,
+    ) -> Vec<(String, Vec<usize>, crate::writer::layers::VisibilityPolicy)> {
+        std::mem::take(&mut self.pending_memberships)
+    }
+
+    /// End the innermost optional-content section (`EMC`).
+    pub fn end_optional_content(&mut self) -> &mut Self {
+        self.op(ContentStreamOp::Raw("EMC".to_string()));
+        self
+    }
+
+    /// Take the layer indices marked into since the last call.
+    pub fn take_pending_layers(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.pending_layers)
+    }
+
+    /// Take the shadings painted since the last call, as (resource name,
+    /// shading dictionary), for the writer to place under `/Shading`.
+    pub fn take_pending_shadings(&mut self) -> Vec<(String, crate::object::Object)> {
+        std::mem::take(&mut self.pending_shadings)
+    }
+
     /// Build the content stream to bytes.
     ///
     /// Any [`ContentStreamOp::ShowEmbeddedText`] ops are serialized as-is
@@ -1442,7 +1513,47 @@ impl ContentStreamBuilder {
         let mut buf = Vec::new();
 
         for op in &self.operations {
+            let start = buf.len();
             self.write_op(&mut buf, op, remappers)?;
+            // An operand that is not a finite number is not a number in a
+            // content stream (§7.3.3): refuse it here rather than write
+            // `inf` or `NaN` for a reader to guess at. An operation with a
+            // string in it is not scanned, as the text may say anything.
+            let written = &buf[start..];
+            if !written.contains(&b'(')
+                && !written.contains(&b'<')
+                && written
+                    .split(|b| b.is_ascii_whitespace())
+                    .any(|t| matches!(t, b"inf" | b"-inf" | b"NaN" | b"-NaN"))
+            {
+                return Err(crate::error::Error::InvalidOperation(format!(
+                    "content stream operand is not a finite number: {}",
+                    String::from_utf8_lossy(written)
+                )));
+            }
+            writeln!(buf)?;
+        }
+
+        // Close an open text object here, where the bytes are produced, rather
+        // than relying on the caller to have said `finish()`.
+        //
+        // §9.4 (`pdf.md:17209`): "A text object begins with the BT operator and
+        // ends with the ET operator." Table 107 (`pdf.md:17220`) makes an
+        // unterminated one actively harmful rather than untidy: **"Text objects
+        // shall not be nested; a second BT shall not appear before an ET."** So
+        // the next BT a consumer meets — from an appended stream, or the next
+        // member of the page's /Contents array — is a nested BT, which the spec
+        // forbids outright. §14.7 (`pdf.md:35354`) says the same for every
+        // matched pair: they "shall be properly (separately) nested".
+        //
+        // `begin_text`/`end_text` maintain `in_text_object` correctly and are
+        // each idempotent; the defect was that serialisation never consulted
+        // it, so the invariant lived at the convenience layer
+        // (`FluentPageBuilder::finish`) instead of the layer that owns the
+        // bytes. `finish()` still works and still cannot double-emit, because
+        // `end_text()` no-ops when the flag is already clear.
+        if self.in_text_object {
+            self.write_op(&mut buf, &ContentStreamOp::EndText, remappers)?;
             writeln!(buf)?;
         }
 
@@ -1464,7 +1575,9 @@ impl ContentStreamBuilder {
             },
             ContentStreamOp::BeginText => write!(w, "BT"),
             ContentStreamOp::EndText => write!(w, "ET"),
-            ContentStreamOp::SetFont(name, size) => write!(w, "/{} {} Tf", name, size),
+            ContentStreamOp::SetFont(name, size) => {
+                write!(w, "{} {} Tf", crate::lexer::name_token(name), size)
+            },
             ContentStreamOp::MoveText(tx, ty) => write!(w, "{} {} Td", tx, ty),
             ContentStreamOp::SetTextMatrix(a, b, c, d, e, f) => {
                 write!(w, "{} {} {} {} {} {} Tm", a, b, c, d, e, f)
@@ -1515,6 +1628,7 @@ impl ContentStreamBuilder {
                 write!(w, "] TJ")
             },
             ContentStreamOp::SetCharacterSpacing(spacing) => write!(w, "{} Tc", spacing),
+            ContentStreamOp::SetTextRenderMode(mode) => write!(w, "{} Tr", mode),
             ContentStreamOp::SetWordSpacing(spacing) => write!(w, "{} Tw", spacing),
             ContentStreamOp::SetTextLeading(leading) => write!(w, "{} TL", leading),
             ContentStreamOp::NextLine => write!(w, "T*"),
@@ -1537,11 +1651,13 @@ impl ContentStreamBuilder {
             ContentStreamOp::FillStroke => write!(w, "B"),
             ContentStreamOp::CloseStroke => write!(w, "s"),
             ContentStreamOp::EndPath => write!(w, "n"),
-            ContentStreamOp::PaintXObject(name) => write!(w, "/{} Do", name),
+            ContentStreamOp::PaintXObject(name) => {
+                write!(w, "{} Do", crate::lexer::name_token(name))
+            },
 
             // Marked content operations
             ContentStreamOp::BeginMarkedContentDict { tag, mcid } => {
-                write!(w, "/{} <</MCID {}>> BDC", tag, mcid)
+                write!(w, "{} <</MCID {}>> BDC", crate::lexer::name_token(tag), mcid)
             },
             ContentStreamOp::EndMarkedContent => write!(w, "EMC"),
 
@@ -1549,11 +1665,19 @@ impl ContentStreamBuilder {
             ContentStreamOp::BeginArtifact {
                 artifact_type,
                 subtype,
+                bbox,
             } => {
+                // A generic artifact names no type (§14.8.2.2.2): a bare BMC.
+                if artifact_type.is_empty() {
+                    return write!(w, "/Artifact BMC");
+                }
                 write!(w, "/Artifact <<")?;
                 write!(w, "/Type /{}", artifact_type)?;
                 if let Some(sub) = subtype {
                     write!(w, " /Subtype /{}", sub)?;
+                }
+                if let Some([l, b, r, t]) = bbox {
+                    write!(w, " /BBox [{} {} {} {}]", l, b, r, t)?;
                 }
                 write!(w, ">> BDC")
             },
@@ -1564,11 +1688,17 @@ impl ContentStreamBuilder {
             ContentStreamOp::ClipEvenOdd => write!(w, "W*"),
 
             // Extended graphics state
-            ContentStreamOp::SetExtGState(name) => write!(w, "/{} gs", name),
+            ContentStreamOp::SetExtGState(name) => {
+                write!(w, "{} gs", crate::lexer::name_token(name))
+            },
 
             // Color space operations
-            ContentStreamOp::SetFillColorSpace(name) => write!(w, "/{} cs", name),
-            ContentStreamOp::SetStrokeColorSpace(name) => write!(w, "/{} CS", name),
+            ContentStreamOp::SetFillColorSpace(name) => {
+                write!(w, "{} cs", crate::lexer::name_token(name))
+            },
+            ContentStreamOp::SetStrokeColorSpace(name) => {
+                write!(w, "{} CS", crate::lexer::name_token(name))
+            },
             ContentStreamOp::SetFillColorN(components) => {
                 for c in components {
                     write!(w, "{} ", c)?;
@@ -1585,17 +1715,19 @@ impl ContentStreamBuilder {
                 for c in components {
                     write!(w, "{} ", c)?;
                 }
-                write!(w, "/{} scn", name)
+                write!(w, "{} scn", crate::lexer::name_token(name))
             },
             ContentStreamOp::SetStrokePattern(name, components) => {
                 for c in components {
                     write!(w, "{} ", c)?;
                 }
-                write!(w, "/{} SCN", name)
+                write!(w, "{} SCN", crate::lexer::name_token(name))
             },
 
             // Shading
-            ContentStreamOp::PaintShading(name) => write!(w, "/{} sh", name),
+            ContentStreamOp::PaintShading(name) => {
+                write!(w, "{} sh", crate::lexer::name_token(name))
+            },
 
             // Additional path operations
             ContentStreamOp::CurveToV(x2, y2, x3, y3) => {
@@ -1643,6 +1775,9 @@ impl ContentStreamBuilder {
     /// represented in WinAnsiEncoding and are replaced with '?'; those require an
     /// embedded font with Identity-H encoding.
     fn write_escaped_string<W: Write>(&self, w: &mut W, text: &str) -> std::io::Result<()> {
+        // Whether this string has already reported a substitution; see the
+        // `None` arm below.
+        let mut substituted = false;
         for ch in text.chars() {
             let cp = ch as u32;
             // First, collapse Mathematical Alphanumeric Symbols (U+1D400-1D7FF)
@@ -1659,6 +1794,40 @@ impl ContentStreamBuilder {
             let b = match crate::fonts::encoding::unicode_to_winansi(cp) {
                 Some(b) => b,
                 None => {
+                    // The caller's own character, replaced with a question
+                    // mark and no signal. Every other silent-loss site in this
+                    // crate loses content it FAILED TO READ; this one destroys
+                    // content it was GIVEN, and the caller cannot tell from
+                    // the returned `Ok(())` that their text is not what was
+                    // written.
+                    //
+                    // Substituting is the right behaviour — ISO 32000-1:2008
+                    // §9.6.6.4 (`docs/spec/pdf.md`:18466) ties a simple font's
+                    // codes to WinAnsiEncoding, and a code point outside it
+                    // genuinely has no encoding here; §9.7 composite fonts are
+                    // what carry the rest, and choosing one is the caller's
+                    // decision, not something a writer can make for them.
+                    // What was wrong is doing it in silence.
+                    //
+                    // Reported once per string rather than per character: a
+                    // paragraph of Greek would otherwise raise hundreds of
+                    // identical diagnostics.
+                    if !substituted {
+                        substituted = true;
+                        crate::extractors::warnings::push_global_warning(
+                            crate::extractors::warnings::Warning {
+                                category:
+                                    crate::extractors::warnings::WarningCategory::GlyphDropped,
+                                page: None,
+                                message: format!(
+                                    "character U+{cp:04X} has no WinAnsiEncoding code and was \
+                                     written as '?'; an embedded Unicode font is needed to \
+                                     carry it"
+                                ),
+                                spec_section: Some("9.6.6.4"),
+                            },
+                        );
+                    }
                     w.write_all(b"?")?;
                     continue;
                 },
@@ -1677,11 +1846,195 @@ impl ContentStreamBuilder {
     }
 }
 
+/// The `/Type`, `/Subtype` and `/BBox` of an `/Artifact` property list for
+/// `artifact` painted inside `bbox` (ISO 32000-1 Table 330).
+///
+/// `/Subtype` is limited to the registered `Header`, `Footer` and
+/// `Watermark`; a page number is a pagination artifact with no subtype,
+/// because the standard has no value for it and any other second-class name
+/// needs a registered prefix. A background artifact must carry its `/BBox`,
+/// in default user space; the marked-content bracket opens before the
+/// element's own `cm`, so `matrix` carries the box into that space.
+fn artifact_properties(
+    artifact: &crate::model::ArtifactType,
+    bbox: &crate::geometry::Rect,
+    matrix: Option<[f32; 6]>,
+) -> (String, Option<String>, Option<[f32; 4]>) {
+    use crate::model::{ArtifactType, PaginationSubtype};
+    match artifact {
+        ArtifactType::Pagination(sub) => {
+            let sub = match sub {
+                PaginationSubtype::Header => Some("Header".to_string()),
+                PaginationSubtype::Footer => Some("Footer".to_string()),
+                PaginationSubtype::Watermark => Some("Watermark".to_string()),
+                PaginationSubtype::PageNumber | PaginationSubtype::Other => None,
+            };
+            ("Pagination".to_string(), sub, None)
+        },
+        ArtifactType::Layout => ("Layout".to_string(), None, None),
+        // A generic artifact names no type; the empty type is written as a
+        // bare `/Artifact BMC`.
+        ArtifactType::Generic
+        | ArtifactType::InferredRunningLine
+        | ArtifactType::InferredOverlay => (String::new(), None, None),
+        ArtifactType::Page => ("Page".to_string(), None, None),
+        ArtifactType::Background => {
+            ("Background".to_string(), None, Some(transformed_box(bbox, matrix)))
+        },
+    }
+}
+
+/// The box `[l b r t]` that encloses `bbox` after the transform `matrix`
+/// (ISO 32000-1 §8.3.4: x' = a x + c y + e, y' = b x + d y + f).
+fn transformed_box(bbox: &crate::geometry::Rect, matrix: Option<[f32; 6]>) -> [f32; 4] {
+    let (x0, y0, x1, y1) = (bbox.x, bbox.y, bbox.x + bbox.width, bbox.y + bbox.height);
+    let Some([a, b, c, d, e, f]) = matrix else {
+        return [x0, y0, x1, y1];
+    };
+    let corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+        .map(|(x, y)| (a * x + c * y + e, b * x + d * y + f));
+    let mut out = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for (x, y) in corners {
+        out = [out[0].min(x), out[1].min(y), out[2].max(x), out[3].max(y)];
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::elements::{FontSpec, TextStyle};
     use crate::geometry::Rect;
+
+    #[test]
+    fn test_an_operand_that_is_not_finite_is_refused() {
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut b = ContentStreamBuilder::new();
+            b.op(ContentStreamOp::Transform(1.0, 0.0, 0.0, 1.0, bad, 0.0));
+            assert!(b.build().is_err(), "{bad}");
+        }
+        // Text that says `inf` is text.
+        let mut b = ContentStreamBuilder::new();
+        b.op(ContentStreamOp::ShowText("inf NaN".to_string()));
+        assert!(b.build().is_ok());
+    }
+
+    #[test]
+    fn artifact_properties_use_only_registered_entries() {
+        use crate::model::{ArtifactType, PaginationSubtype};
+        let area = Rect::new(10.0, 20.0, 30.0, 40.0);
+        let props = |a: ArtifactType| artifact_properties(&a, &area, None);
+        assert_eq!(
+            props(ArtifactType::Pagination(PaginationSubtype::PageNumber)),
+            ("Pagination".to_string(), None, None)
+        );
+        assert_eq!(
+            props(ArtifactType::Pagination(PaginationSubtype::Header)),
+            ("Pagination".to_string(), Some("Header".to_string()), None)
+        );
+        assert_eq!(
+            props(ArtifactType::Background),
+            ("Background".to_string(), None, Some([10.0, 20.0, 40.0, 60.0]))
+        );
+        assert_eq!(props(ArtifactType::Layout), ("Layout".to_string(), None, None));
+        assert_eq!(props(ArtifactType::Generic), (String::new(), None, None));
+    }
+
+    #[test]
+    fn a_generic_artifact_is_written_as_a_bare_marked_content_sequence() {
+        let mut builder = ContentStreamBuilder::new();
+        builder.op(ContentStreamOp::BeginArtifact {
+            artifact_type: String::new(),
+            subtype: None,
+            bbox: None,
+        });
+        builder.op(ContentStreamOp::EndArtifact);
+        let bytes = builder.build().unwrap();
+        let content = String::from_utf8_lossy(&bytes);
+        assert!(content.contains("/Artifact BMC"), "{content}");
+        assert!(!content.contains("/Type"), "{content}");
+    }
+
+    #[test]
+    fn transformed_box_encloses_the_moved_corners() {
+        let area = Rect::new(1.0, 2.0, 3.0, 3.0);
+        assert_eq!(transformed_box(&area, None), [1.0, 2.0, 4.0, 5.0]);
+        assert_eq!(
+            transformed_box(&area, Some([2.0, 0.0, 0.0, 3.0, 10.0, 20.0])),
+            [12.0, 26.0, 18.0, 35.0]
+        );
+        assert_eq!(
+            transformed_box(&area, Some([0.0, 1.0, -1.0, 0.0, 0.0, 0.0])),
+            [-5.0, 1.0, -2.0, 4.0]
+        );
+    }
+
+    /// Text the caller handed us that cannot be encoded is reported, not
+    /// silently replaced.
+    ///
+    /// Every other silent-loss site in this crate loses content it FAILED TO
+    /// READ. This one destroys content it was GIVEN: a code point outside
+    /// WinAnsiEncoding becomes `?` and the call returns `Ok(())`, so the
+    /// document the caller gets back is not the document they asked for and
+    /// nothing in the API says so.
+    ///
+    /// The substitution itself is correct — ISO 32000-1:2008 §9.6.6.4
+    /// (`docs/spec/pdf.md`:18466) ties a simple font's codes to
+    /// WinAnsiEncoding, and carrying the rest needs an embedded composite font
+    /// under §9.7, which is the caller's decision. Only the silence was wrong.
+    #[test]
+    fn test_unencodable_text_is_reported_not_silently_substituted() {
+        let _ = crate::extractors::warnings::drain_global_warnings();
+
+        let mut builder = ContentStreamBuilder::new();
+        builder
+            .begin_text()
+            .set_font("Helvetica", 12.0)
+            .text("Ελληνικά", 72.0, 720.0)
+            .end_text();
+        let bytes = builder.build().unwrap();
+        let content = String::from_utf8_lossy(&bytes);
+
+        // Premise: the characters really are being replaced. If they survived,
+        // there would be nothing to report and this test would prove nothing.
+        assert!(
+            content.contains('?'),
+            "premise: the Greek must actually be substituted.\nGot: {content}"
+        );
+
+        let reported = crate::extractors::warnings::drain_global_warnings();
+        assert!(
+            reported
+                .iter()
+                .any(|w| w.message.contains("WinAnsiEncoding") && w.message.contains("U+")),
+            "the caller's own text was replaced with '?' and nothing said so.\nGot: {reported:?}"
+        );
+    }
+
+    /// The counter-case: text that encodes cleanly reports nothing. Without
+    /// it, warning unconditionally would satisfy the test above and stamp every
+    /// ordinary string with a false alarm.
+    #[test]
+    fn test_encodable_text_reports_nothing() {
+        let _ = crate::extractors::warnings::drain_global_warnings();
+
+        let mut builder = ContentStreamBuilder::new();
+        builder
+            .begin_text()
+            .set_font("Helvetica", 12.0)
+            .text("Ordinary Latin text, with (parens) and a dash — too", 72.0, 720.0)
+            .end_text();
+        let _ = builder.build().unwrap();
+
+        let reported: Vec<_> = crate::extractors::warnings::drain_global_warnings()
+            .into_iter()
+            .filter(|w| w.message.contains("WinAnsiEncoding"))
+            .collect();
+        assert!(
+            reported.is_empty(),
+            "nothing was lost, so nothing may be reported.\nGot: {reported:?}"
+        );
+    }
 
     #[test]
     fn test_simple_text() {
@@ -1887,7 +2240,7 @@ mod tests {
         assert_eq!(builder.map_font_name("Courier", false), "Courier");
     }
 
-    /// Issue #525 core: an explicit Standard-14 PostScript name (with or
+    /// An earlier report core: an explicit Standard-14 PostScript name (with or
     /// without a style flag) must resolve to *itself*, not collapse to
     /// the regular family face. Also covers the oblique path that did
     /// not exist before. Symbol/ZapfDingbats are intentionally NOT
@@ -1927,7 +2280,7 @@ mod tests {
         // Symbol / ZapfDingbats are NOT routed by this function: they
         // use built-in (non-WinAnsi) encodings and aren't pre-registered
         // in the page /Font dict, so emitting their names would yield a
-        // dangling Tf (Copilot review on PR #523 caught this). They
+        // dangling Tf (Copilot review on an earlier report caught this). They
         // fall through to the Helvetica fallback; callers who actually
         // need Symbol/ZapfDingbats must use the embedded-font path.
         assert_eq!(b.map_font_name("Symbol", false), "Helvetica");
@@ -2000,6 +2353,7 @@ mod tests {
             soft_mask: None,
             matrix: None,
             is_artifact: false,
+            colour_data: None,
         };
 
         let mut builder = ContentStreamBuilder::new();
@@ -2068,6 +2422,7 @@ mod tests {
             soft_mask: None,
             matrix: None,
             is_artifact: false,
+            colour_data: None,
         };
         builder.add_element(&ContentElement::Image(image));
 
@@ -2102,6 +2457,7 @@ mod tests {
             soft_mask: None,
             matrix: None,
             is_artifact: false,
+            colour_data: None,
         };
 
         let mut builder = ContentStreamBuilder::new();
@@ -2940,7 +3296,7 @@ mod tests {
     fn test_font_mapping_serif() {
         let builder = ContentStreamBuilder::new();
         assert_eq!(builder.map_font_name("serif", false), "Times-Roman");
-        // Standard-14 bold serif is "Times-Bold" (issue #525): the old
+        // Standard-14 bold serif is "Times-Bold": the old
         // "Times-Roman-Bold" was not a real Base-14 name and selected no
         // embedded resource, so bold serif text rendered as regular.
         assert_eq!(builder.map_font_name("serif", true), "Times-Bold");
@@ -3016,10 +3372,13 @@ mod tests {
             line_cap: Default::default(),
             line_join: Default::default(),
             dash_pattern: None,
+            miter_limit: 10.0,
+            even_odd_fill: false,
             matrix: None,
             reading_order: None,
             artifact_type: None,
             layer: None,
+            clip_box: None,
         };
 
         let mut builder = ContentStreamBuilder::new();
@@ -3046,10 +3405,13 @@ mod tests {
             line_cap: Default::default(),
             line_join: Default::default(),
             dash_pattern: None,
+            miter_limit: 10.0,
+            even_odd_fill: false,
             matrix: None,
             reading_order: None,
             artifact_type: None,
             layer: None,
+            clip_box: None,
         };
 
         let mut builder = ContentStreamBuilder::new();
@@ -3077,10 +3439,13 @@ mod tests {
             line_cap: Default::default(),
             line_join: Default::default(),
             dash_pattern: None,
+            miter_limit: 10.0,
+            even_odd_fill: false,
             matrix: None,
             reading_order: None,
             artifact_type: None,
             layer: None,
+            clip_box: None,
         };
 
         let mut builder = ContentStreamBuilder::new();
@@ -3107,10 +3472,13 @@ mod tests {
             line_cap: Default::default(),
             line_join: Default::default(),
             dash_pattern: None,
+            miter_limit: 10.0,
+            even_odd_fill: false,
             matrix: None,
             reading_order: None,
             artifact_type: None,
             layer: None,
+            clip_box: None,
         };
 
         let mut builder = ContentStreamBuilder::new();

@@ -1,4 +1,4 @@
-//! Regression test for issue #407: Layer 4 font cache (`font_name_set_cache`) must not
+//! Regression test for Layer 4 font cache (`font_name_set_cache`) must not
 //! return a cached font set when pages share font key names but reference different font
 //! objects with different ToUnicode CMaps.
 //!

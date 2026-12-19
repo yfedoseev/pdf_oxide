@@ -11,7 +11,7 @@
 //! that has no valid interpretation as UTF-8 at all, so any UTF-8-based
 //! decode reliably corrupts it.
 
-use pdf_oxide::editor::{DocumentEditor, EditableDocument};
+use pdf_oxide::editor::DocumentEditor;
 
 const TITLE: &str = "Привет";
 

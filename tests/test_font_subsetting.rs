@@ -1,4 +1,4 @@
-//! Regression tests for issue #385 — real font subsetting on the
+//! Regression tests for real font subsetting on the
 //! `DocumentBuilder::register_embedded_font` path (FONT-3b).
 //!
 //! Before v0.3.38, the `subsetter` wrapper at
@@ -127,7 +127,7 @@ fn extract_text_round_trips_post_subsetting_ascii() {
 }
 
 /// Same round-trip invariant for Cyrillic + Greek — the scripts users
-/// were actually reporting #382/#385 against. DejaVuSans has cmap entries
+/// were actually reporting an earlier report/an earlier report against. DejaVuSans has cmap entries
 /// for all of these.
 #[test]
 fn extract_text_round_trips_post_subsetting_cyrillic_and_greek() {

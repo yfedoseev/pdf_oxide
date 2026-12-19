@@ -480,8 +480,175 @@ pub fn is_complex_script_mark(code: u32) -> bool {
         || is_khmer_coeng(code)
 }
 
+/// A dependent vowel sign written to the left of the consonant it follows in
+/// logical order (Unicode `Indic_Positional_Category` = Left): Devanagari,
+/// Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Malayalam, Sinhala, Myanmar and
+/// Khmer have them; the left half of a two-part vowel is one too.
+pub fn is_pre_base_vowel_sign(c: char) -> bool {
+    matches!(
+        c,
+        '\u{093F}' | '\u{094E}' | '\u{09BF}' | '\u{09C7}' | '\u{09C8}' | '\u{0A3F}' | '\u{0ABF}'
+            | '\u{0B47}' | '\u{0BC6}'..='\u{0BC8}' | '\u{0D46}'..='\u{0D48}' | '\u{0DD9}'
+            | '\u{0DDB}' | '\u{1031}' | '\u{1084}' | '\u{17C1}'..='\u{17C3}'
+    )
+}
+
+/// How many times a run's characters break the syllable grammar of the
+/// abugidas: a dependent vowel sign or virama that does not follow a
+/// consonant, its nukta or another sign of its syllable (one opening the run
+/// or following a space), or a vowel sign right after a virama. A reordering
+/// of pre-base signs is kept only when it leaves fewer than the run had, so
+/// a move that makes no syllable well formed leaves the run as drawn.
+pub fn syllable_grammar_breaks(chars: &[char]) -> usize {
+    use unicode_normalization::char::{canonical_combining_class, is_combining_mark};
+    use unicode_script::{Script, UnicodeScript};
+    let own_mark =
+        |c: char| is_combining_mark(c) && !matches!(c.script(), Script::Inherited | Script::Common);
+    chars
+        .iter()
+        .enumerate()
+        .filter(|&(k, &c)| {
+            if !own_mark(c) {
+                return false;
+            }
+            match k.checked_sub(1).map(|p| chars[p]) {
+                None => true,
+                Some(prev) if prev.is_whitespace() => true,
+                Some(prev) => {
+                    canonical_combining_class(prev) == 9 && canonical_combining_class(c) != 7
+                },
+            }
+        })
+        .count()
+}
+
+/// The logical order of a run's characters where a producer mapped a
+/// pre-base vowel sign in visual order — the sign's glyph drawn, and mapped,
+/// before the consonant it follows (`েস` for `সে`); `None` when no sign is out
+/// of place. `chars` holds each character with the x where its glyph starts.
+///
+/// The decision is the geometry's, not the sequence's: a sign is moved only
+/// when it precedes a consonant of its own script and its glyph starts left
+/// of that consonant, and not when it starts left of the letter before it,
+/// which it then follows in logical order already (`কেস`: the sign is `ক`'s).
+/// It moves past the consonant cluster: a consonant, its nukta, and each
+/// virama with the consonant after it.
+///
+/// `measured` says the x positions are the glyphs' recorded origins. Without
+/// them positions only follow the advances, rise left to right, and cannot
+/// tell `কেস` in logical order from a sign drawn first; then only a sign that
+/// opens a word is moved — in logical order a dependent vowel sign never
+/// does, since it follows its consonant.
+pub fn logical_order_of_pre_base_signs(
+    chars: &[(char, f32)],
+    measured: bool,
+) -> Option<Vec<usize>> {
+    use unicode_normalization::char::{canonical_combining_class, is_combining_mark};
+    use unicode_script::UnicodeScript;
+    let base = |c: char| c.is_alphabetic() && !is_combining_mark(c);
+    // One pass, each character written once: linear in the run's length.
+    let n = chars.len();
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    let mut moved = false;
+    // The last consonant cluster that took a moved sign: a consonant takes
+    // one pre-base sign, so a sign after it belongs to what follows.
+    let mut signed_until: Option<usize> = None;
+    let mut i = 0;
+    while i < n {
+        let (sign, x) = chars[i];
+        let out_of_place = i + 1 < n && is_pre_base_vowel_sign(sign) && {
+            let (next, next_x) = chars[i + 1];
+            let follows_its_base = i > 0 && signed_until != Some(i - 1) && {
+                let (prev, prev_x) = chars[i - 1];
+                base(prev) && prev.script() == sign.script() && (prev_x > x || !measured)
+            };
+            base(next) && next.script() == sign.script() && next_x > x && !follows_its_base
+        };
+        if !out_of_place {
+            order.push(i);
+            i += 1;
+            continue;
+        }
+        // The cluster: the consonant, a nukta, and each virama + consonant.
+        let mut end = i + 1;
+        loop {
+            match chars.get(end + 1).map(|&(c, _)| c) {
+                Some(c) if canonical_combining_class(c) == 7 => end += 1,
+                Some(c)
+                    if canonical_combining_class(c) == 9
+                        && chars.get(end + 2).is_some_and(|&(c, _)| base(c)) =>
+                {
+                    end += 2
+                },
+                _ => break,
+            }
+        }
+        order.extend(i + 1..=end);
+        order.push(i);
+        moved = true;
+        signed_until = Some(end);
+        i = end + 1;
+    }
+    moved.then_some(order)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_a_pre_base_sign_in_visual_order_moves_after_its_consonant() {
+        // `ে` drawn at 0, `স` at 6: visual order, read `সে`.
+        let visual = [('\u{09C7}', 0.0), ('\u{09B8}', 6.0)];
+        assert_eq!(logical_order_of_pre_base_signs(&visual, true), Some(vec![1, 0]));
+        // The sign moves past a conjunct: `ি` `স` `্` `ত` reads `স্তি`.
+        let conjunct = [
+            ('\u{09BF}', 0.0),
+            ('\u{09B8}', 5.0),
+            ('\u{09CD}', 11.0),
+            ('\u{09A4}', 11.0),
+        ];
+        assert_eq!(logical_order_of_pre_base_signs(&conjunct, true), Some(vec![1, 2, 3, 0]));
+        // Logical order already: `ক` (x 6) then its sign drawn left of it
+        // (x 0), then `স`: the sign is `ক`'s and stays.
+        let logical = [('\u{0995}', 6.0), ('\u{09C7}', 0.0), ('\u{09B8}', 12.0)];
+        assert_eq!(logical_order_of_pre_base_signs(&logical, true), None);
+        // A sign drawn right of the consonant after it is not out of place.
+        let after = [('\u{09BF}', 9.0), ('\u{09B8}', 3.0)];
+        assert_eq!(logical_order_of_pre_base_signs(&after, true), None);
+        // The same property in Devanagari.
+        let deva = [('\u{093F}', 0.0), ('\u{0915}', 4.0)];
+        assert_eq!(logical_order_of_pre_base_signs(&deva, true), Some(vec![1, 0]));
+        // Without recorded origins positions only rise: a sign that opens a
+        // word moves, one after a letter of its script does not.
+        let unmeasured = [('\u{0995}', 0.0), ('\u{09C7}', 6.0), ('\u{09B8}', 12.0)];
+        // Two signs in a row in visual order, `িশিখ`, read `শিখি`: the second
+        // follows a consonant that already took the first.
+        let two = [
+            ('\u{09BF}', 0.0),
+            ('\u{09B6}', 4.0),
+            ('\u{09BF}', 10.0),
+            ('\u{0996}', 14.0),
+        ];
+        assert_eq!(logical_order_of_pre_base_signs(&two, false), Some(vec![1, 0, 3, 2]));
+        assert_eq!(logical_order_of_pre_base_signs(&unmeasured, false), None);
+        assert_eq!(logical_order_of_pre_base_signs(&visual, false), Some(vec![1, 0]));
+        // A reordering is kept only when it leaves the syllables well formed.
+        assert_eq!(syllable_grammar_breaks(&['\u{09B6}', '\u{09BF}', '\u{0996}', '\u{09BF}']), 0);
+        assert_eq!(syllable_grammar_breaks(&['\u{09BF}', '\u{09B6}', '\u{09BF}', '\u{0996}']), 1);
+        assert_eq!(syllable_grammar_breaks(&['\u{09BE}', '\u{09C8}', '\u{09A8}']), 1);
+        assert_eq!(syllable_grammar_breaks(&['\u{09A8}', '\u{09CD}', '\u{09BE}']), 1);
+        // A long run of out-of-place signs is put right in one pass.
+        let long: Vec<(char, f32)> = (0..100_000)
+            .flat_map(|k| {
+                [
+                    ('\u{09C7}', k as f32 * 10.0),
+                    ('\u{09B8}', k as f32 * 10.0 + 5.0),
+                ]
+            })
+            .collect();
+        let order = logical_order_of_pre_base_signs(&long, true).unwrap();
+        assert_eq!(&order[..4], &[1, 0, 3, 2]);
+    }
+
     use super::*;
 
     // Script detection tests

@@ -7,7 +7,9 @@
 pdf_save(pdf, path)
 }
 \arguments{
-\item{pdf}{A `pdfoxide_pdf`. @param path Output path.}
+\item{pdf}{A `pdfoxide_pdf`.}
+
+\item{path}{Output path.}
 }
 \description{
 Save a built PDF to a path.

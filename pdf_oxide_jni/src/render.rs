@@ -18,10 +18,14 @@ use crate::error::throw_pdf;
 
 /// SAFETY: see [`crate::pdf_document::doc_ref`].
 #[inline]
-unsafe fn doc_ref<'h>(handle: jlong) -> &'h PdfDocument {
-    debug_assert!(handle != 0, "JNI: render handle was 0");
+unsafe fn doc_ref<'h>(handle: jlong) -> Result<&'h PdfDocument, JniError> {
+    // Checked in every build: a `debug_assert!` compiled out of the shipped
+    // release library, which then dereferenced a zero handle.
+    if handle == 0 {
+        return Err(JniError::NullPtr("render handle"));
+    }
     // SAFETY: caller upholds the unsafe fn contract — handle was checked by the JNI panic-barrier and Java's checked-handle pattern guarantees non-null + valid lifetime.
-    unsafe { &*(handle as *const PdfDocument) }
+    Ok(unsafe { &*(handle as *const PdfDocument) })
 }
 
 /// `nativeRenderPng` — render a page to PNG bytes at the supplied
@@ -42,7 +46,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfDocument_nativeRenderPng<'local>(
             return Err(JniError::JavaException);
         }
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         let mut opts = RenderOptions::default();
         if dpi > 0 {
             opts.dpi = dpi as u32;

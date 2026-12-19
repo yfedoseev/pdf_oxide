@@ -25,9 +25,11 @@ public final class RedactResult {
         return regionsApplied;
     }
     /**
-     * @return true if the extract-and-assert-absent oracle passed
+     * @return true only if an extract-and-assert-absent check passed
      *         (extracted text AND raw saved bytes contain none of the
-     *         redacted content; idempotent under re-application).
+     *         redacted content). {@link
+     *         fyi.oxide.pdf.DocumentEditor#applyRedactionsDestructive()}
+     *         runs no such check and reports {@code false}.
      */
     public boolean oracleVerified() {
         return oracleVerified;

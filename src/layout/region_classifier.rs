@@ -10,11 +10,15 @@
 //! *table* / *form* using thresholds alone. Loosen a gate to admit ragged
 //! reference columns and it swallows tables; tighten it to protect tables and it
 //! rejects the references. Prior threshold-only attempts were each reverted by
-//! the corpus sweep on `google_doc_document.pdf`'s population table.
+//! the corpus sweep on an exported word-processor document's population table.
 //!
 //! The seed of the right answer already lived in
 //! [`crate::pipeline::reading_order::xycut`]'s private `classify_region_kind`
-//! (Prose / Table / Mixed via per-line `mean_chars` + narrow/wide line shape).
+//! (Prose / Table / Mixed via each line's length in em + narrow/wide line
+//! shape). This classifier measures a line in display columns
+//! (`run_columns`) and that one in em: both count a line of ideographs as
+//! long as a Latin line of the same extent, so they agree on what a line of
+//! prose is in every script.
 //! This module promotes that idea to a **first-class, page-level, unit-tested
 //! primitive** and adds the two classes that seed was missing:
 //!
@@ -35,6 +39,30 @@
 
 use crate::layout::TextSpan;
 
+/// The mean line length, in display columns, above which a stack of lines is
+/// prose: twenty Latin letters, or ten ideographs.
+const PROSE_LINE_MIN_COLUMNS: f32 = 20.0;
+
+/// The mean line length, in display columns, below which a stack of lines is
+/// short cells.
+const TABLE_LINE_MAX_COLUMNS: f32 = 10.0;
+
+/// The mean line length, in display columns, above which numbered or
+/// hanging-indent lines are reference entries rather than cells.
+const REFERENCE_LINE_MIN_COLUMNS: f32 = 12.0;
+
+/// A run's length in display columns (Unicode East Asian Width): the glyphs
+/// that set ink, a wide glyph (an ideograph, kana, a Hangul syllable) two
+/// columns and any other one, a combining mark and white space none. A line
+/// of Chinese and a line of English set to the same measure count alike, where
+/// a count of characters made a line of a dozen ideographs half as long as a
+/// line of twenty-four Latin letters; a face's own widths do not enter it, so
+/// a line in capitals or a monospace face is as long as the same letters in
+/// lower case, and a table row padded with spaces is as long as its cells.
+fn run_columns(span: &TextSpan) -> f32 {
+    crate::text::script_class::display_columns_of(&span.text, false) as f32
+}
+
 /// Coarse structural class of a contiguous block of text spans.
 ///
 /// Reorder gates admit `Prose` / `Reference` (reorder column-major) and reject
@@ -51,7 +79,7 @@ pub enum RegionClass {
     /// column-major like prose.
     Reference,
     /// Short cells in a grid (low mean characters per line, narrow-dominant).
-    /// The canonical `google_doc_document.pdf` population table. Tight column
+    /// The canonical case: an exported word-processor document's population table. Tight column
     /// reorder here corrupts cell ordering — do NOT treat as prose.
     Table,
     /// Label / value rows (a large intra-line gap with text on both sides), e.g.
@@ -74,8 +102,9 @@ struct LineStat {
     top: f32,
     left: f32,
     right: f32,
-    /// Non-whitespace character count across all spans on the line.
-    nonws_chars: usize,
+    /// The line's length in display columns: the sum of its runs'
+    /// `run_columns`.
+    length_columns: f32,
     /// Trimmed text of the leftmost span on the line (for numbered-entry shape).
     lead_text: String,
     /// Left edges of every span on the line (sorted ascending), for intra-line
@@ -116,13 +145,13 @@ pub fn classify_region(spans: &[TextSpan], indices: &[usize]) -> RegionClass {
     }
 
     // --- per-line statistics ---
-    let mut total_chars = 0usize;
+    let mut total_columns = 0.0f32;
     let mut wide_lines = 0usize;
     let mut numbered_lines = 0usize;
     let mut form_lines = 0usize;
     let mut left_edges: Vec<f32> = Vec::with_capacity(line_count);
     for l in &lines {
-        total_chars += l.nonws_chars;
+        total_columns += l.length_columns;
         let extent = (l.right - l.left).max(0.0);
         if extent >= region_width * 0.6 {
             wide_lines += 1;
@@ -135,7 +164,7 @@ pub fn classify_region(spans: &[TextSpan], indices: &[usize]) -> RegionClass {
         }
         left_edges.push(l.left);
     }
-    let mean_chars = total_chars as f32 / line_count as f32;
+    let mean_columns = total_columns / line_count as f32;
     let mostly_wide = wide_lines * 2 > line_count;
     let numbered_frac = numbered_lines as f32 / line_count as f32;
     let form_frac = form_lines as f32 / line_count as f32;
@@ -148,10 +177,10 @@ pub fn classify_region(spans: &[TextSpan], indices: &[usize]) -> RegionClass {
 
     // TABLE: short content per line. This is the robust grid signal — a prose or
     // reference column always carries substantial text per line, so it never
-    // falls this low, whereas the google_doc_document population table's
-    // digit-only cells (≤ 7 chars) and any short-cell grid land here regardless
-    // of how wide the row spans.
-    if mean_chars < 10.0 {
+    // falls this low, whereas an exported document's population table's
+    // digit-only cells (a few columns each) and any short-cell grid land here
+    // regardless of how wide the row spans.
+    if mean_columns < TABLE_LINE_MAX_COLUMNS {
         return RegionClass::Table;
     }
 
@@ -164,17 +193,19 @@ pub fn classify_region(spans: &[TextSpan], indices: &[usize]) -> RegionClass {
 
     // REFERENCE: numbered entries, or a hanging-indent two-level left edge, with
     // enough text per line to exclude table cells. Treated like prose downstream.
-    if mean_chars > 12.0 && (numbered_frac >= 0.3 || has_hanging_indent(&left_edges, med_h)) {
+    if mean_columns > REFERENCE_LINE_MIN_COLUMNS
+        && (numbered_frac >= 0.3 || has_hanging_indent(&left_edges, med_h))
+    {
         return RegionClass::Reference;
     }
 
     // PROSE: a tall stack of wide lines with substantial content per line (the
-    // xycut `mean_chars > 20` body signal). The `mostly_narrow` half-column verse
+    // xycut body signal, here `PROSE_LINE_MIN_COLUMNS`). The `mostly_narrow` half-column verse
     // path xycut also admits is deliberately NOT reproduced here: it risks
     // pulling a wide-number table into the reorder gate, and our academic targets
     // are wide-line column bodies, not short-verse editions (those degrade to
     // Mixed = prior behaviour, which is safe).
-    if mean_chars > 20.0 && mostly_wide {
+    if mean_columns > PROSE_LINE_MIN_COLUMNS && mostly_wide {
         return RegionClass::Prose;
     }
 
@@ -191,8 +222,7 @@ fn median_height(spans: &[TextSpan], indices: &[usize]) -> f32 {
     if hs.is_empty() {
         return 1.0;
     }
-    hs.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
-    hs[hs.len() / 2]
+    crate::utils::median_upper(&mut hs)
 }
 
 /// Cluster spans into baseline lines (top→bottom), tolerant of small Y jitter.
@@ -207,12 +237,12 @@ fn cluster_lines(spans: &[TextSpan], indices: &[usize], med_h: f32) -> Vec<LineS
     let mut lines: Vec<LineStat> = Vec::new();
     for &i in &order {
         let s = &spans[i];
-        let nonws = s.text.chars().filter(|c| !c.is_whitespace()).count();
+        let columns = run_columns(s);
         match lines.last_mut() {
             Some(l) if (s.bbox.top() - l.top).abs() <= tol => {
                 l.left = l.left.min(s.bbox.left());
                 l.right = l.right.max(s.bbox.right());
-                l.nonws_chars += nonws;
+                l.length_columns += columns;
                 if s.bbox.left() < l.span_lefts[0] {
                     // New leftmost span on this line → it owns the lead text.
                     l.lead_text = s.text.trim_start().to_string();
@@ -224,7 +254,7 @@ fn cluster_lines(spans: &[TextSpan], indices: &[usize], med_h: f32) -> Vec<LineS
                 top: s.bbox.top(),
                 left: s.bbox.left(),
                 right: s.bbox.right(),
-                nonws_chars: nonws,
+                length_columns: columns,
                 lead_text: s.text.trim_start().to_string(),
                 span_lefts: vec![s.bbox.left()],
                 span_rights: vec![s.bbox.right()],
@@ -247,24 +277,24 @@ fn cluster_lines(spans: &[TextSpan], indices: &[usize], med_h: f32) -> Vec<LineS
 }
 
 /// True when a line's leading text begins a numbered/bracketed reference entry:
-/// `12.`, `12)`, `[12]`, `(12)`.
+/// `12.`, `12)`, `[12]`, `(12)`, in any script's digits (`١٢.`, `१२)`).
 fn starts_numbered_entry(lead: &str) -> bool {
-    let b = lead.as_bytes();
-    if b.is_empty() {
+    use crate::text::numerals::digit_value;
+    let chars: Vec<char> = lead.chars().take(5).collect();
+    let Some(&first) = chars.first() else {
         return false;
-    }
-    // `[12]` / `[12` / `(12`
-    if (b[0] == b'[' || b[0] == b'(') && b.get(1).is_some_and(u8::is_ascii_digit) {
+    };
+    // `[12]` / `[12` / `(12`, in any script's digits.
+    if matches!(first, '[' | '(') && chars.get(1).is_some_and(|&c| digit_value(c).is_some()) {
         return true;
     }
     // `12.` / `12)` — 1..=3 leading digits then a `.` or `)`.
-    let digits = b.iter().take(4).take_while(|c| c.is_ascii_digit()).count();
-    if (1..=3).contains(&digits) {
-        if let Some(&next) = b.get(digits) {
-            return next == b'.' || next == b')';
-        }
-    }
-    false
+    let digits = chars
+        .iter()
+        .take(4)
+        .take_while(|&&c| digit_value(c).is_some())
+        .count();
+    (1..=3).contains(&digits) && chars.get(digits).is_some_and(|&c| matches!(c, '.' | ')'))
 }
 
 /// True when a line is a label … value row: one large interior horizontal gap
@@ -314,6 +344,25 @@ fn has_hanging_indent(left_edges: &[f32], med_h: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// A reference entry's number reads in any script's digits.
+    #[test]
+    fn test_a_numbered_entry_opens_in_any_scripts_digits() {
+        for lead in [
+            "12. Title",
+            "[12] Title",
+            "(3) Title",
+            "١٢. عنوان",
+            "[١٢] عنوان",
+            "१२) शीर्षक",
+        ] {
+            assert!(starts_numbered_entry(lead), "{lead}");
+        }
+        for lead in ["Title 12.", "1234. Title", "河水. 题目", ""] {
+            assert!(!starts_numbered_entry(lead), "{lead}");
+        }
+    }
+
     use super::*;
     use crate::geometry::Rect;
 
@@ -340,7 +389,7 @@ mod tests {
 
     #[test]
     fn classify_dense_results_is_prose() {
-        // 10 wide lines, ~40 chars each → mean_chars > 20, mostly wide.
+        // 10 wide lines of 40 columns each → over the prose bar, mostly wide.
         let spans: Vec<TextSpan> = (0..10)
             .map(|i| prose_line(i as f32 * 12.0, 0.0, 40))
             .collect();
@@ -385,7 +434,7 @@ mod tests {
 
     #[test]
     fn classify_table_cells_is_table() {
-        // 12 short numeric cells across 6 rows, narrow → mean_chars < 8.
+        // 12 short numeric cells across 6 rows: 8 columns a line, under the bar.
         let mut spans = Vec::new();
         for r in 0..6 {
             spans.push(span("12.3", 0.0, r as f32 * 12.0, 18.0, 10.0));
@@ -412,6 +461,47 @@ mod tests {
             all.push(span("1,234", 200.0, i as f32 * 12.0, 30.0, 10.0));
         }
         assert_eq!(classify(&all), RegionClass::Form);
+    }
+
+    /// A run's length counts the glyphs that set ink, in columns, as the
+    /// character count it replaced did: a table row padded with spaces between
+    /// its cells is as long as its cells, and a stack of such rows is no prose.
+    #[test]
+    fn test_a_space_padded_row_is_as_long_as_its_cells() {
+        // `Item     Qty   Price`: 20 characters, 12 of them ink, in a face
+        // whose box is 120 pt wide at 10 pt.
+        let row = |top: f32| span("Item     Qty   Price", 0.0, top, 120.0, 10.0);
+        assert_eq!(run_columns(&row(0.0)), 12.0);
+        let rows: Vec<TextSpan> = (0..8).map(|i| row(i as f32 * 12.0)).collect();
+        assert_ne!(classify(&rows), RegionClass::Prose);
+    }
+
+    /// A line in capitals is as long as the same letters in lower case, as the
+    /// character count made it: a directory's label beside a name is no line
+    /// of prose because its capitals are wide.
+    #[test]
+    fn test_a_line_in_capitals_measures_its_letters_not_their_width() {
+        let rows: Vec<TextSpan> = (0..8)
+            .map(|i| span("SECTION LEAD NORTH", 0.0, i as f32 * 12.0, 140.0, 10.0))
+            .collect();
+        assert_eq!(run_columns(&rows[0]), 16.0);
+        assert_ne!(classify(&rows), RegionClass::Prose);
+    }
+
+    /// Lines of twelve ideographs are prose: twenty-four columns each, as long
+    /// as a line of twenty-four Latin letters, though they hold half as many
+    /// characters.
+    #[test]
+    fn test_lines_of_ideographs_are_prose_by_their_length_in_columns() {
+        let spans: Vec<TextSpan> = (0..10)
+            .map(|i| span(&"\u{6C34}".repeat(12), 0.0, i as f32 * 14.0, 120.0, 10.0))
+            .collect();
+        assert_eq!(classify(&spans), RegionClass::Prose);
+        // Twelve Latin letters are twelve columns a line: not prose.
+        let narrow: Vec<TextSpan> = (0..10)
+            .map(|i| span(&"x".repeat(12), 0.0, i as f32 * 14.0, 60.0, 10.0))
+            .collect();
+        assert_ne!(classify(&narrow), RegionClass::Prose);
     }
 
     #[test]

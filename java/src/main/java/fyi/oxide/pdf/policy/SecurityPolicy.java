@@ -9,7 +9,7 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * A crypto-governance policy (v0.3.50 #230). Pairs a {@link PolicyMode}
+ * A crypto-governance policy (v0.3.50). Pairs a {@link PolicyMode}
  * with optional per-algorithm overrides (allow/deny lists).
  *
  * <p>Use {@link fyi.oxide.pdf.PdfPolicy#compat()},

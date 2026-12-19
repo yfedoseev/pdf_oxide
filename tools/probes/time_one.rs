@@ -1,24 +1,27 @@
 //! Print page counts for the round-trip output PDFs.
+//!
+//! Usage: `time_one <name>:<round-trip output dir>:<source page count>...`,
+//! where each directory holds `via_docx_back_to.pdf`, `via_pptx_back_to.pdf`
+//! and `via_xlsx_back_to.pdf` for the named source document.
 use pdf_oxide::api::Pdf;
 
 fn main() {
-    let cases = [
-        (
-            "arxiv_2510.21165v1",
-            "/home/yfedoseev/projects/pdf_oxide_fixes2/output/pdf_to_office/arxiv_2510.21165v1",
-            8usize,
-        ),
-        (
-            "arxiv_2510.21368v1",
-            "/home/yfedoseev/projects/pdf_oxide_fixes2/output/pdf_to_office/arxiv_2510.21368v1",
-            134,
-        ),
-        (
-            "CFR_Title07",
-            "/home/yfedoseev/projects/pdf_oxide_fixes2/output/pdf_to_office/CFR_2024_Title07_Vol1_Agriculture",
-            660,
-        ),
-    ];
+    let cases: Vec<(String, String, usize)> = std::env::args()
+        .skip(1)
+        .map(|arg| {
+            let mut parts = arg.rsplitn(3, ':');
+            let src = parts.next().and_then(|s| s.parse().ok());
+            let dir = parts.next();
+            let name = parts.next();
+            match (name, dir, src) {
+                (Some(n), Some(d), Some(s)) => (n.to_string(), d.to_string(), s),
+                _ => {
+                    eprintln!("usage: time_one <name>:<dir>:<source pages>...");
+                    std::process::exit(2);
+                },
+            }
+        })
+        .collect();
     for (name, dir, src) in cases {
         let docx = format!("{dir}/via_docx_back_to.pdf");
         let pptx = format!("{dir}/via_pptx_back_to.pdf");

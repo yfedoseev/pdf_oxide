@@ -8,7 +8,8 @@ import 'package:pdf_oxide/pdf_oxide.dart';
 
 void main() {
   final pdf = Pdf.fromMarkdown(
-      '# Hello pdf_oxide\n\nThis is a **Dart** regression example.\n');
+    '# Hello pdf_oxide\n\nThis is a **Dart** regression example.\n',
+  );
   final doc = PdfDocument.openFromBytes(pdf.toBytes());
   try {
     final html = doc.toHtmlAll();

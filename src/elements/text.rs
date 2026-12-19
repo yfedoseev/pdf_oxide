@@ -3,9 +3,9 @@
 //! This module provides the `TextContent` type and related structures
 //! for representing text in PDFs.
 
-use crate::extractors::text::ArtifactType;
 use crate::geometry::{Point, Rect};
-use crate::layout::{Color, FontWeight, TextSpan};
+use crate::model::ArtifactType;
+use crate::model::{Color, FontWeight, TextSpan};
 
 /// Text content that can be extracted from or written to a PDF.
 ///
@@ -159,6 +159,7 @@ impl From<TextContent> for TextSpan {
             mcid: None,
             mcid_scope: None,
             sequence: content.reading_order.unwrap_or(0),
+            bdc_seq: 0,
             split_boundary_before: false,
             offset_semantic: false,
             char_spacing: 0.0,
@@ -170,11 +171,20 @@ impl From<TextContent> for TextSpan {
             char_x_offsets: Vec::new(),
             heading_level: None,
             rotation_degrees: 0.0,
+            bidi_settled: false,
             wmode: 0,
+            snap_shift: 0.0,
+            drawn_parts: Vec::new(),
             text_rise: 0.0,
             rtl_draw_logical: false,
+            visual_order: false,
             mirrored: false,
             page_rotation_applied: 0,
+            render_mode: 0,
+            replacement_text: false,
+            caps: Default::default(),
+            clipped: false,
+            font_key: 0,
         }
     }
 }
@@ -322,6 +332,8 @@ mod tests {
     fn test_text_span_conversion() {
         let span = TextSpan {
             provenance: None,
+            snap_shift: 0.0,
+            drawn_parts: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Test".to_string(),
@@ -335,6 +347,7 @@ mod tests {
             mcid: None,
             mcid_scope: None,
             sequence: 3,
+            bdc_seq: 0,
             split_boundary_before: false,
             offset_semantic: false,
             char_spacing: 0.0,
@@ -345,10 +358,17 @@ mod tests {
             char_x_offsets: Vec::new(),
             heading_level: None,
             rotation_degrees: 0.0,
+            bidi_settled: false,
             wmode: 0,
             rtl_draw_logical: false,
+            visual_order: false,
             mirrored: false,
             page_rotation_applied: 0,
+            render_mode: 0,
+            replacement_text: false,
+            caps: Default::default(),
+            clipped: false,
+            font_key: 0,
         };
 
         let content: TextContent = span.into();

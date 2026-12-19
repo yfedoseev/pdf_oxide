@@ -1,5 +1,4 @@
-//! PAdES baseline-level classification (#235, feature plan §3.3 / §5.2,
-//! TODO #13).
+//! PAdES baseline-level classification.
 //!
 //! Read-side only: inspects a signature's `/SubFilter`, its CMS
 //! `SignerInfo` **unsigned** attributes, and the document's DSS/VRI to
@@ -8,7 +7,7 @@
 //! existing signatures and independently verifiable without the EU DSS
 //! validator (the validator is the conformance oracle for the *writer*;
 //! the reader is proven by round-trip + a checked-in reference sample
-//! per the feature plan §5.5).
+//! per the EU-DSS manual release gate).
 
 use super::{DocumentSecurityStore, PadesLevel};
 use crate::crypto::{self, HashAlgorithm};
@@ -59,7 +58,7 @@ fn has_bt_timestamp(cms: &[u8]) -> bool {
 /// ETSI EN 319 142-1). SHA-1 here is a *spec-fixed naming* digest, not a
 /// security signature; obtained via the active [`crypto`] provider so a
 /// FIPS provider's policy is respected (it fails loud rather than
-/// substituting — feature plan §8). `None` if the provider refuses SHA-1
+/// substituting). `None` if the provider refuses SHA-1
 /// (caller then cannot upgrade to B-LT, which is correct fail-safe).
 pub fn vri_key(contents: &[u8]) -> Option<String> {
     let mut hasher = crypto::active().hasher(HashAlgorithm::Sha1).ok()?;
@@ -148,6 +147,7 @@ mod tests {
             valid_from: None,
             valid_to: None,
             contents,
+            ..Default::default()
         }
     }
 

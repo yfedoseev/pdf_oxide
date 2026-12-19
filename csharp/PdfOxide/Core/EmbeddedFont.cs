@@ -20,9 +20,9 @@ namespace PdfOxide.Core
     /// <see cref="ObjectDisposedException"/>.
     /// </para>
     /// <para>
-    /// Always dispose via <c>using</c>; fonts that are loaded but never
-    /// registered will otherwise leak their native allocation until GC
-    /// finalizes the SafeHandle.
+    /// Always dispose via <c>using</c>; a font that is loaded but never
+    /// registered or disposed keeps its native allocation (nothing frees it
+    /// when the wrapper is collected).
     /// </para>
     /// </remarks>
     /// <example>

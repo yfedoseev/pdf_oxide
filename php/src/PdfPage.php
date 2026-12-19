@@ -65,6 +65,17 @@ final class PdfPage
     }
 
     /** Per-page Markdown conversion. */
+    /**
+     * This page's words in reading order. Equivalent to
+     * {@see PdfDocument::words()} on the parent.
+     *
+     * @return list<PdfWord>
+     */
+    public function words(): array
+    {
+        return $this->parent->words($this->index);
+    }
+
     public function toMarkdown(): string
     {
         return MarkdownConverter::toMarkdown($this->parent, $this->index);
@@ -77,21 +88,37 @@ final class PdfPage
     }
 
     /**
-     * v0.3.55 limitation: per-page MediaBox / CropBox accessors are
-     * NOT YET exposed on the read-only {@see PdfDocument} C ABI. The
-     * {@see DocumentEditor} surface exposes them (via
-     * `document_editor_get_page_media_box`); to read a box, open the
-     * PDF with {@see DocumentEditor::open()} instead. Mirrors the
-     * Java binding's v0.3.53 `cropBox() → mediaBox()` follow-up note.
+     * This page's /MediaBox; see {@see PdfDocument::mediaBox()}.
      *
-     * Tracked: a future minor release will add `pdf_document_get_page_
-     * media_box` to the C ABI.
+     * @return array{x: float, y: float, width: float, height: float}
      */
-    public function mediaBoxNotYetSupported(): void
+    public function mediaBox(): array
     {
-        throw new \BadMethodCallException(
-            'PdfPage::mediaBox() — pdf_oxide v0.3.55 has no read-side C ABI for page boxes; use DocumentEditor instead.'
-        );
+        return $this->parent->mediaBox($this->index);
+    }
+
+    /** @return array{x: float, y: float, width: float, height: float} */
+    public function cropBox(): array
+    {
+        return $this->parent->cropBox($this->index);
+    }
+
+    /** @return array{x: float, y: float, width: float, height: float} */
+    public function artBox(): array
+    {
+        return $this->parent->artBox($this->index);
+    }
+
+    /** @return array{x: float, y: float, width: float, height: float} */
+    public function bleedBox(): array
+    {
+        return $this->parent->bleedBox($this->index);
+    }
+
+    /** @return array{x: float, y: float, width: float, height: float} */
+    public function trimBox(): array
+    {
+        return $this->parent->trimBox($this->index);
     }
 
     public function __toString(): string

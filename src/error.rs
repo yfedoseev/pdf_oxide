@@ -102,7 +102,7 @@ pub enum Error {
 
     /// OCR error. Available whenever the OCR module is compiled —
     /// `ocr` (native ONNX Runtime) or `ocr-tract` (pure-Rust tract /
-    /// wasm, which `ml` implies — issue #524).
+    /// wasm, which `ml` implies — an earlier report).
     #[cfg(any(feature = "ocr", feature = "ocr-tract"))]
     #[error("OCR error: {0}")]
     Ocr(String),
@@ -143,7 +143,7 @@ pub enum Error {
     #[error("OCR unavailable: {reason:?}")]
     OcrUnavailable {
         /// Why OCR couldn't be initialised or invoked.
-        reason: crate::extractors::status::OcrUnavailableReason,
+        reason: crate::foundation::ocr_unavailable::OcrUnavailableReason,
     },
 
     /// Runtime error during PostScript Type 4 function evaluation
@@ -156,6 +156,62 @@ pub enum Error {
     /// rather than failing the entire page.
     #[error("Type 4 runtime error: {0}")]
     Type4Runtime(String),
+
+    /// A resource a page's content depends on could not be read, and the
+    /// document was opened in strict mode.
+    ///
+    /// Without strict mode the same condition is recovered from (a form
+    /// whose `/Resources` does not resolve uses the enclosing resources, a
+    /// font that cannot be built leaves its text without widths) and
+    /// reported as a structured warning
+    /// ([`WarningCategory::ResourcesUnresolved`] and
+    /// [`WarningCategory::FontLoadFailed`]). See
+    /// [`ParserOptions::strict`](crate::parser_config::ParserOptions::strict).
+    ///
+    /// [`WarningCategory::ResourcesUnresolved`]: crate::extractors::warnings::WarningCategory::ResourcesUnresolved
+    /// [`WarningCategory::FontLoadFailed`]: crate::extractors::warnings::WarningCategory::FontLoadFailed
+    #[error("Unreadable resource on page {page}: {resource}: {reason}")]
+    ResourceUnreadable {
+        /// Zero-based index of the page being extracted.
+        page: usize,
+        /// The resource involved: a form XObject's name, or a font's
+        /// resource name (without the leading slash).
+        resource: String,
+        /// Why it could not be read.
+        reason: String,
+    },
+}
+
+// The C ABI and the WASM binding read it; a wasm32 build without the WASM
+// binding has neither.
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm"))]
+impl Error {
+    /// The C ABI error code of this error (`src/ffi.rs`): 2 for I/O, 3 for a
+    /// document that does not parse, 4 for layout analysis, 1 for an invalid
+    /// operation and for a password that does not open the document (the
+    /// argument is what is wrong), 8 for an unsupported capability, and 5
+    /// otherwise. The bindings carry it as their errors' code.
+    pub(crate) fn c_abi_code(&self) -> i32 {
+        match self {
+            Error::Io(_) => 2,
+            Error::InvalidHeader(_)
+            | Error::UnsupportedVersion(_)
+            | Error::ParseError { .. }
+            | Error::ParseWarning { .. }
+            | Error::InvalidXref
+            | Error::ObjectNotFound(_, _)
+            | Error::InvalidObjectType { .. }
+            | Error::UnexpectedEof
+            | Error::InvalidPdf(_)
+            | Error::Decode(_)
+            | Error::ResourceUnreadable { .. } => 3,
+            Error::LayoutAnalysis(_) => 4,
+            Error::InvalidOperation(_) => 1,
+            Error::EncryptedPdf => 1,
+            Error::Unsupported(_) | Error::UnsupportedFilter(_) | Error::Barcode(_) => 8,
+            _ => 5,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -219,5 +275,18 @@ mod tests {
         let msg = format!("{}", err);
         assert!(msg.contains("encrypted"));
         assert!(msg.contains("password"));
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm"))]
+    #[test]
+    fn test_each_error_kind_has_its_c_abi_code() {
+        assert_eq!(Error::Io(std::io::Error::other("x")).c_abi_code(), 2);
+        assert_eq!(Error::InvalidPdf("x".into()).c_abi_code(), 3);
+        assert_eq!(Error::UnexpectedEof.c_abi_code(), 3);
+        assert_eq!(Error::LayoutAnalysis("x".into()).c_abi_code(), 4);
+        assert_eq!(Error::InvalidOperation("x".into()).c_abi_code(), 1);
+        assert_eq!(Error::EncryptedPdf.c_abi_code(), 1);
+        assert_eq!(Error::Unsupported("x".into()).c_abi_code(), 8);
+        assert_eq!(Error::Encode("x".into()).c_abi_code(), 5);
     }
 }

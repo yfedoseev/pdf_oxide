@@ -12,17 +12,23 @@ function Write-Err($msg) { Write-Host "  error: $msg" -ForegroundColor Red; exit
 Write-Info "pdf-oxide installer"
 Write-Info ""
 
-# Get latest version
-Write-Info "Fetching latest version..."
-try {
-    $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest"
-    $Version = $Release.tag_name -replace '^v', ''
-} catch {
-    Write-Err "Could not determine latest version. Check https://github.com/$Repo/releases"
+# Where release archives are downloaded from, and which version; both for
+# mirrors and tests. The version defaults to the latest release.
+$ReleaseBase = if ($env:PDF_OXIDE_RELEASE_BASE) { $env:PDF_OXIDE_RELEASE_BASE } else { "https://github.com/$Repo/releases/download" }
+$Version = $env:PDF_OXIDE_VERSION
+
+if (-not $Version) {
+    Write-Info "Fetching latest version..."
+    try {
+        $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest"
+        $Version = $Release.tag_name -replace '^v', ''
+    } catch {
+        Write-Err "Could not determine latest version. Check https://github.com/$Repo/releases"
+    }
 }
 
 $Artifact = "pdf_oxide-windows-x86_64"
-$Url = "https://github.com/$Repo/releases/download/v$Version/$Artifact-$Version.zip"
+$Url = "$ReleaseBase/v$Version/$Artifact-$Version.zip"
 
 # Download
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) "pdf-oxide-install-$(Get-Random)"
@@ -35,6 +41,19 @@ try {
 } catch {
     Write-Err "Download failed: $_"
 }
+try {
+    $Published = (Invoke-WebRequest -Uri "$Url.sha256" -UseBasicParsing).Content
+} catch {
+    Write-Err "No published SHA-256 for this archive: $Url.sha256"
+}
+# The release publishes "<sha256>  <file>" next to each archive.
+if ($Published -is [byte[]]) { $Published = [System.Text.Encoding]::ASCII.GetString($Published) }
+$Expected = ($Published.Trim() -split '\s+')[0].ToLowerInvariant()
+$Actual = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLowerInvariant()
+if ($Expected -ne $Actual) {
+    Write-Err "SHA-256 mismatch for $Url (expected $Expected, got $Actual)"
+}
+Write-Info "Verified SHA-256 $Actual"
 
 # Extract
 Write-Info "Extracting..."

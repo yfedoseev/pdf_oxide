@@ -2,8 +2,8 @@
 //! bytes-out PDF/A conversion, wrapping
 //! `pdf_oxide::compliance::convert_to_pdf_a`.
 
+use crate::LOCAL_REFS_PER_ELEMENT;
 use jni::errors::{Error as JniError, ThrowRuntimeExAndDefault};
-use jni::jni_sig;
 use jni::objects::{JByteArray, JClass, JObject};
 use jni::strings::JNIString;
 use jni::sys::jint;
@@ -59,8 +59,10 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfAConverter_nativeConvert<'local>(
             },
         };
 
-        match convert_to_pdf_a(&mut doc, pdf_level) {
-            Ok(result) => build_conversion_result(env, &doc.source_bytes, &result, &level),
+        match convert_to_pdf_a(&mut doc, pdf_level)
+            .and_then(|result| Ok((doc.source_bytes()?, result)))
+        {
+            Ok((bytes, result)) => build_conversion_result(env, &bytes, &result, &level),
             Err(e) => {
                 throw_pdf(env, &e)?;
                 Ok(JObject::null())
@@ -70,66 +72,25 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfAConverter_nativeConvert<'local>(
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
-fn action_type_field<'local>(
-    env: &mut jni::Env<'local>,
-    class: &JClass<'local>,
-    name: &str,
-) -> Result<JObject<'local>, JniError> {
-    env.get_static_field(
-        class,
-        &JNIString::from(name),
-        jni_sig!("Lfyi/oxide/pdf/compliance/ActionType;"),
-    )?
-    .l()
-}
-
 fn build_conversion_result<'local>(
     env: &mut jni::Env<'local>,
     converted_pdf: &[u8],
     result: &ConversionResult,
     level: &JObject<'local>,
 ) -> Result<JObject<'local>, JniError> {
-    let list_class = env.find_class(&JNIString::from("java/util/ArrayList"))?;
-    let list_ctor = env.get_method_id(&list_class, &JNIString::from("<init>"), jni_sig!("(I)V"))?;
-    let list_add =
-        env.get_method_id(&list_class, &JNIString::from("add"), jni_sig!("(Ljava/lang/Object;)Z"))?;
-
-    let action_type_class =
-        env.find_class(&JNIString::from("fyi/oxide/pdf/compliance/ActionType"))?;
-    let at_added_xmp_metadata = action_type_field(env, &action_type_class, "ADDED_XMP_METADATA")?;
-    let at_added_pdfa_identification =
-        action_type_field(env, &action_type_class, "ADDED_PDFA_IDENTIFICATION")?;
-    let at_embedded_font = action_type_field(env, &action_type_class, "EMBEDDED_FONT")?;
-    let at_added_output_intent = action_type_field(env, &action_type_class, "ADDED_OUTPUT_INTENT")?;
-    let at_removed_javascript = action_type_field(env, &action_type_class, "REMOVED_JAVASCRIPT")?;
-    let at_removed_encryption = action_type_field(env, &action_type_class, "REMOVED_ENCRYPTION")?;
-    let at_flattened_transparency =
-        action_type_field(env, &action_type_class, "FLATTENED_TRANSPARENCY")?;
-    let at_removed_embedded_files =
-        action_type_field(env, &action_type_class, "REMOVED_EMBEDDED_FILES")?;
-    let at_added_structure = action_type_field(env, &action_type_class, "ADDED_STRUCTURE")?;
-    let at_fixed_annotation = action_type_field(env, &action_type_class, "FIXED_ANNOTATION")?;
-    let at_added_language = action_type_field(env, &action_type_class, "ADDED_LANGUAGE")?;
-
-    let action_class =
-        env.find_class(&JNIString::from("fyi/oxide/pdf/compliance/ConversionAction"))?;
-    let action_ctor = env.get_method_id(
-        &action_class,
-        &JNIString::from("<init>"),
-        jni_sig!("(Lfyi/oxide/pdf/compliance/ActionType;Ljava/lang/String;Ljava/lang/String;)V"),
-    )?;
-
-    let error_class =
-        env.find_class(&JNIString::from("fyi/oxide/pdf/compliance/ConversionError"))?;
-    let error_ctor = env.get_method_id(
-        &error_class,
-        &JNIString::from("<init>"),
-        jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
-    )?;
+    let array_list = crate::class_cache::ARRAY_LIST.get(env)?;
+    let (list_class, list_ctor, list_add) =
+        (&array_list.class, array_list.methods[0], array_list.methods[1]);
+    // Every ActionType constant once, in the order the match below reads.
+    let action_types = crate::class_cache::ACTION_TYPE.get(env)?.constants(env)?;
+    let action_cached = crate::class_cache::CONVERSION_ACTION.get(env)?;
+    let (action_class, action_ctor) = (&action_cached.class, action_cached.methods[0]);
+    let error_cached = crate::class_cache::CONVERSION_ERROR.get(env)?;
+    let (error_class, error_ctor) = (&error_cached.class, error_cached.methods[0]);
 
     let actions_list = unsafe {
         env.new_object_unchecked(
-            &list_class,
+            list_class,
             list_ctor,
             &[jni::sys::jvalue {
                 i: result.actions.len() as i32,
@@ -137,56 +98,64 @@ fn build_conversion_result<'local>(
         )?
     };
     for action in &result.actions {
-        let action_type_obj = match action.action_type {
-            ActionType::AddedXmpMetadata => &at_added_xmp_metadata,
-            ActionType::AddedPdfaIdentification => &at_added_pdfa_identification,
-            ActionType::EmbeddedFont => &at_embedded_font,
-            ActionType::AddedOutputIntent => &at_added_output_intent,
-            ActionType::RemovedJavaScript => &at_removed_javascript,
-            ActionType::RemovedEncryption => &at_removed_encryption,
-            ActionType::FlattenedTransparency => &at_flattened_transparency,
-            ActionType::RemovedEmbeddedFiles => &at_removed_embedded_files,
-            ActionType::AddedStructure => &at_added_structure,
-            ActionType::FixedAnnotation => &at_fixed_annotation,
-            ActionType::AddedLanguage => &at_added_language,
-        };
-        let description = env.new_string(&action.description)?;
-        let fixed_error_code: JObject = match action.fixed_error {
-            Some(code) => env.new_string(code.to_string())?.into(),
-            None => JObject::null(),
-        };
-        let action_obj = unsafe {
-            env.new_object_unchecked(
-                &action_class,
-                action_ctor,
-                &[
-                    jni::sys::jvalue {
-                        l: action_type_obj.as_raw(),
-                    },
-                    jni::sys::jvalue {
-                        l: description.as_raw(),
-                    },
-                    jni::sys::jvalue {
-                        l: fixed_error_code.as_raw(),
-                    },
-                ],
-            )?
-        };
-        unsafe {
-            env.call_method_unchecked(
-                &actions_list,
-                list_add,
-                jni::signature::ReturnType::Primitive(jni::signature::Primitive::Boolean),
-                &[jni::sys::jvalue {
-                    l: action_obj.as_raw(),
-                }],
-            )?;
-        }
+        // Each element in its own local frame, freed when it is built: the
+        // references an element creates would otherwise live until the
+        // native call returns, and a dense page overflows the JVM's table.
+        env.with_local_frame(LOCAL_REFS_PER_ELEMENT, |env| -> Result<(), JniError> {
+            let action_type_obj = &action_types[match action.action_type {
+                ActionType::AddedXmpMetadata => 0,
+                ActionType::AddedPdfaIdentification => 1,
+                ActionType::EmbeddedFont => 2,
+                ActionType::AddedOutputIntent => 3,
+                ActionType::RemovedJavaScript => 4,
+                ActionType::RemovedEncryption => 5,
+                ActionType::FlattenedTransparency => 6,
+                ActionType::RemovedEmbeddedFiles => 7,
+                ActionType::AddedStructure => 8,
+                ActionType::FixedAnnotation => 9,
+                ActionType::AddedLanguage => 10,
+                ActionType::WroteEarlierPdfVersion => 11,
+                ActionType::RemovedAlternatePresentations => 12,
+            }];
+            let description = crate::java_string(env, &action.description)?;
+            let fixed_error_code: JObject = match action.fixed_error {
+                Some(code) => crate::java_string(env, code.to_string())?.into(),
+                None => JObject::null(),
+            };
+            let action_obj = unsafe {
+                env.new_object_unchecked(
+                    action_class,
+                    action_ctor,
+                    &[
+                        jni::sys::jvalue {
+                            l: action_type_obj.as_raw(),
+                        },
+                        jni::sys::jvalue {
+                            l: description.as_raw(),
+                        },
+                        jni::sys::jvalue {
+                            l: fixed_error_code.as_raw(),
+                        },
+                    ],
+                )?
+            };
+            unsafe {
+                env.call_method_unchecked(
+                    &actions_list,
+                    list_add,
+                    jni::signature::ReturnType::Primitive(jni::signature::Primitive::Boolean),
+                    &[jni::sys::jvalue {
+                        l: action_obj.as_raw(),
+                    }],
+                )?;
+            }
+            Ok(())
+        })?;
     }
 
     let errors_list = unsafe {
         env.new_object_unchecked(
-            &list_class,
+            list_class,
             list_ctor,
             &[jni::sys::jvalue {
                 i: result.errors.len() as i32,
@@ -194,44 +163,45 @@ fn build_conversion_result<'local>(
         )?
     };
     for error in &result.errors {
-        let error_code = env.new_string(error.error_code.to_string())?;
-        let reason = env.new_string(&error.reason)?;
-        let error_obj = unsafe {
-            env.new_object_unchecked(
-                &error_class,
-                error_ctor,
-                &[
-                    jni::sys::jvalue {
-                        l: error_code.as_raw(),
-                    },
-                    jni::sys::jvalue { l: reason.as_raw() },
-                ],
-            )?
-        };
-        unsafe {
-            env.call_method_unchecked(
-                &errors_list,
-                list_add,
-                jni::signature::ReturnType::Primitive(jni::signature::Primitive::Boolean),
-                &[jni::sys::jvalue {
-                    l: error_obj.as_raw(),
-                }],
-            )?;
-        }
+        // Each element in its own local frame, freed when it is built: the
+        // references an element creates would otherwise live until the
+        // native call returns, and a dense page overflows the JVM's table.
+        env.with_local_frame(LOCAL_REFS_PER_ELEMENT, |env| -> Result<(), JniError> {
+            let error_code = crate::java_string(env, error.error_code.to_string())?;
+            let reason = crate::java_string(env, &error.reason)?;
+            let error_obj = unsafe {
+                env.new_object_unchecked(
+                    error_class,
+                    error_ctor,
+                    &[
+                        jni::sys::jvalue {
+                            l: error_code.as_raw(),
+                        },
+                        jni::sys::jvalue { l: reason.as_raw() },
+                    ],
+                )?
+            };
+            unsafe {
+                env.call_method_unchecked(
+                    &errors_list,
+                    list_add,
+                    jni::signature::ReturnType::Primitive(jni::signature::Primitive::Boolean),
+                    &[jni::sys::jvalue {
+                        l: error_obj.as_raw(),
+                    }],
+                )?;
+            }
+            Ok(())
+        })?;
     }
 
     let converted_bytes = env.byte_array_from_slice(converted_pdf)?;
 
-    let result_class =
-        env.find_class(&JNIString::from("fyi/oxide/pdf/compliance/ConversionResult"))?;
-    let result_ctor = env.get_method_id(
-        &result_class,
-        &JNIString::from("<init>"),
-        jni_sig!("(ZLfyi/oxide/pdf/compliance/PdfALevel;[BLjava/util/List;Ljava/util/List;)V"),
-    )?;
+    let result_cached = crate::class_cache::CONVERSION_RESULT.get(env)?;
+    let (result_class, result_ctor) = (&result_cached.class, result_cached.methods[0]);
     let result_obj = unsafe {
         env.new_object_unchecked(
-            &result_class,
+            result_class,
             result_ctor,
             &[
                 jni::sys::jvalue {

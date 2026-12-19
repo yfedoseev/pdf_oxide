@@ -1,4 +1,4 @@
-//! #230 — process-wide policy registry: lazy default.
+//! Process-wide policy registry: lazy default.
 //!
 //! Own integration binary (the `OnceLock` policy cell is per-process;
 //! this test must NOT call `set_policy` first — it asserts the
@@ -15,7 +15,7 @@ fn lazy_default_policy_is_compat_and_byte_stable() {
 
     // First access lazily installs the behaviour-preserving Compat
     // policy (so the default `active()` path stays byte-for-byte
-    // identical to pre-#230 behaviour).
+    // identical to earlier behaviour).
     let p = active_policy();
     assert_eq!(p.mode(), PolicyMode::Compat);
     assert!(is_policy_set(), "access lazily installs the default");

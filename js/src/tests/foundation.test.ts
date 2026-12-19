@@ -283,11 +283,6 @@ describe('Phase 1 Foundation', () => {
       expect(typeof result).toBe('boolean');
     });
 
-    it('should import form data and return boolean', () => {
-      const result = manager.importFormData('/input.fdf');
-      expect(typeof result).toBe('boolean');
-    });
-
     it('should get form fields count as non-negative integer', () => {
       const result = manager.getFormFieldsCount();
       expect(typeof result).toBe('number');

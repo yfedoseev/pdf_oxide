@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.79
+
+- Structured diagnostics: `structuredWarnings()` returns each warning as a
+  record with its category, page, message and ISO 32000 section (#1192).
+- The document information dictionary is readable (title, author, subject,
+  keywords, creator, producer, dates) (#1534).
+- Each extracted image reports its bounding box, rotation and transformation
+  matrix (#1089).
+- Unknown compliance levels are refused rather than ignored (#994); a page
+  handle whose commit fails stays owned by the caller (#2014).
+- Built on the pdf_oxide 0.3.79 core: see the main CHANGELOG for extraction,
+  markdown, HTML and rendering fixes.
+
 ## 0.3.77
 
 - `PdfDocument.prepareSearch()`/`clearSearchIndex()` — build the per-page

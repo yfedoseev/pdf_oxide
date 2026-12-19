@@ -2,7 +2,8 @@
 """Regression harness: release/v0.3.46 branch vs main.
 
 Compares dump_all_formats (text/markdown/html) for both builds
-across a curated 120-PDF corpus sampled from ~/projects/pdf_oxide_tests.
+across a curated 120-PDF corpus sampled from the private corpus at
+$PDF_OXIDE_CORPUS.
 
 Subcommands:
   collect  -- sample corpus, write scripts/regtest_corpus_v0346.txt
@@ -16,10 +17,10 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
-import os
 import random
 import re
 import subprocess
+import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
@@ -28,7 +29,11 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
-TESTS_ROOT = Path(os.path.expanduser("~/projects/pdf_oxide_tests"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from corpus_env import corpus_root  # noqa: E402
+
+
+TESTS_ROOT = corpus_root()
 
 CORPUS_FILE = SCRIPTS_DIR / "regtest_corpus_v0346.txt"
 RUN_ROOT = Path("/tmp/regtest_v0346")

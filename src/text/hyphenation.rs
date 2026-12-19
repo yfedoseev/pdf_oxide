@@ -1,9 +1,12 @@
 //! Hyphenation-aware text reconstruction for PDF extraction.
 //!
 //! This module handles the reconstruction of words that have been split across
-//! line breaks with hyphens. Per PDF Specification Section 5.3.4, soft hyphens
-//! (U+00AD) indicate optional line breaks, while hard hyphens (U+002D) are
-//! always present.
+//! line breaks with hyphens. ISO 32000-1:2008 §14.8.2.2.3, "Incidental
+//! Artifacts" (`docs/spec/pdf.md:37185`): a word divided at a line break is
+//! represented by a soft hyphen, U+00AD, "distinct from an ordinary hard
+//! hyphen, whose Unicode value is U+002D", and a producer "shall distinguish
+//! explicitly between soft and hard hyphens so that the consumer does not have
+//! to guess which type a given character represents".
 //!
 //! # Problem
 //!
@@ -34,6 +37,10 @@ pub struct HyphenationHandler {
 
     /// Whether to preserve compound words (e.g., "content-coding")
     preserve_compounds: bool,
+
+    /// The hyphenated words the document draws with the hyphen mid-line: a
+    /// line-end hyphen forming one of them is part of the word.
+    compounds: Option<std::sync::Arc<std::collections::HashSet<String>>>,
 }
 
 impl Default for HyphenationHandler {
@@ -48,6 +55,7 @@ impl HyphenationHandler {
         Self {
             min_continuation_length: 2,
             preserve_compounds: true,
+            compounds: None,
         }
     }
 
@@ -63,6 +71,16 @@ impl HyphenationHandler {
         self
     }
 
+    /// The hyphenated words the document draws with the hyphen mid-line —
+    /// the compounds whose hyphen a wrap keeps.
+    pub(crate) fn with_compounds(
+        mut self,
+        compounds: Option<std::sync::Arc<std::collections::HashSet<String>>>,
+    ) -> Self {
+        self.compounds = compounds;
+        self
+    }
+
     /// Check if a line ends with a continuation hyphen.
     ///
     /// A continuation hyphen is:
@@ -70,7 +88,14 @@ impl HyphenationHandler {
     /// - A hard hyphen (U+002D) at the end of a line with alphabetic text before
     /// - NOT a hyphen followed by whitespace (e.g., "- " is not continuation)
     ///
-    /// Per PDF Specification Section 5.3.4 and Unicode Standard:
+    /// ISO 32000-1:2008 §14.8.2.2.3, "Incidental Artifacts"
+    /// (`docs/spec/pdf.md:37185`), which is where the specification places
+    /// U+00AD: a hyphen inserted by the layout engine at a line break, and one
+    /// of the "incidental artifacts" a consumer removes to recover the text.
+    ///
+    /// This cited §5.3.4, which is Adobe's old PDF Reference numbering and
+    /// names nothing in ISO 32000-1 — where text is §9.4 and this rule is in
+    /// §14.8. Also per the Unicode Standard:
     /// - Soft hyphen (U+00AD) marks an optional line break point
     /// - When a word is broken at a soft hyphen, it should be rejoined without the hyphen
     ///
@@ -112,70 +137,19 @@ impl HyphenationHandler {
             .is_some_and(|c| c.is_alphabetic())
     }
 
-    /// Check if a word appears to be a compound word that should keep its hyphen.
+    /// Whether `first_part` + hyphen + `second_part` is a compound the
+    /// document itself draws with the hyphen mid-line.
     ///
-    /// Compound words are identified by:
-    /// - Common prefixes: non-, self-, re-, pre-, anti-, etc.
-    /// - Common technical patterns: content-type, user-agent, etc.
-    ///
-    /// # Arguments
-    ///
-    /// * `first_part` - The part before the hyphen
-    /// * `second_part` - The part after the hyphen
-    ///
-    /// # Returns
-    ///
-    /// `true` if this appears to be a compound word
-    fn is_compound_word(first_part: &str, second_part: &str) -> bool {
-        let first_lower = first_part.to_lowercase();
-
-        // Common compound prefixes that should keep their hyphens
-        let compound_prefixes = [
-            "self", "non", "anti", "pre", "post", "re", "co", "ex", "multi", "semi", "sub",
-            "super", "ultra", "under", "over", "cross", "inter", "intra", "counter", "mid", "well",
-            "ill", "all", "half", "high", "low", "full", "part", "short", "long", "hard", "soft",
-        ];
-
-        // If first part is a compound prefix, likely a compound word
-        if compound_prefixes.contains(&first_lower.as_str()) {
-            return true;
-        }
-
-        // Technical compounds (common in RFC/technical documents)
-        let technical_patterns = [
-            ("content", "type"),
-            ("content", "length"),
-            ("content", "encoding"),
-            ("content", "coding"),
-            ("user", "agent"),
-            ("cache", "control"),
-            ("product", "version"),
-            ("media", "type"),
-        ];
-
-        for (prefix, suffix) in &technical_patterns {
-            if first_lower == *prefix && second_part.to_lowercase().starts_with(suffix) {
-                return true;
-            }
-        }
-
-        // If second part starts with lowercase, likely a compound (not sentence continuation)
-        // e.g., "content-coding" vs "Govern-" + "ment"
-        if let Some(first_char) = second_part.chars().next() {
-            if first_char.is_lowercase()
-                && first_part.chars().last().is_some_and(|c| c.is_lowercase())
-            {
-                // Both parts lowercase - more likely compound
-                // But check if the combined form is a common word
-                let combined = format!("{}{}", first_part, second_part);
-                if is_common_word(&combined) {
-                    return false; // It's a regular word split across lines
-                }
-                return true;
-            }
-        }
-
-        false
+    /// The document's own spelling is the only evidence: whether a word is
+    /// "common" or begins with a familiar prefix is a guess about one language
+    /// (ISO 32000-1 §14.8.2.5 leaves word boundaries to the purpose, and this
+    /// project segments by what the file draws). A list of English words
+    /// refused `infra-structure`, `Ver-kehr` and every wrap outside its 35
+    /// entries.
+    fn is_compound_word(&self, first_part: &str, second_part: &str) -> bool {
+        self.compounds.as_ref().is_some_and(|words| {
+            words.contains(&format!("{first_part}-{second_part}").to_lowercase())
+        })
     }
 
     /// Process a single line pair to potentially join hyphenated words.
@@ -203,8 +177,15 @@ impl HyphenationHandler {
         // Get the first word of next line
         let next_word = trimmed_next.split_whitespace().next().unwrap_or("");
 
-        // Check minimum length for continuation
-        if next_word.len() < self.min_continuation_length {
+        // Check minimum length for continuation, and that it continues a
+        // word: a capital opens a name or a new word (see
+        // `continues_a_wrapped_word`).
+        if next_word.chars().count() < self.min_continuation_length
+            || !next_word
+                .chars()
+                .next()
+                .is_some_and(crate::pipeline::converters::continues_a_wrapped_word)
+        {
             return (current_line.to_string(), false);
         }
 
@@ -223,9 +204,7 @@ impl HyphenationHandler {
         // Check if this is a compound word that should keep hyphen
         // Note: Soft hyphens are NEVER compound word markers, only hard hyphens
         let is_soft_hyphen = trimmed_current.ends_with('\u{00AD}');
-        if !is_soft_hyphen
-            && self.preserve_compounds
-            && Self::is_compound_word(last_word, next_word)
+        if !is_soft_hyphen && self.preserve_compounds && self.is_compound_word(last_word, next_word)
         {
             return (current_line.to_string(), false);
         }
@@ -299,57 +278,6 @@ impl HyphenationHandler {
     }
 }
 
-/// Check if a word is a common English word (basic dictionary).
-///
-/// This is used to identify when a hyphenated word should be joined
-/// vs when it's a compound word.
-fn is_common_word(word: &str) -> bool {
-    // Common words that are often split across lines
-    let common_words = [
-        "government",
-        "department",
-        "information",
-        "administration",
-        "documentation",
-        "implementation",
-        "communication",
-        "organization",
-        "representation",
-        "transportation",
-        "investigation",
-        "determination",
-        "consideration",
-        "recommendation",
-        "responsibility",
-        "understanding",
-        "international",
-        "environmental",
-        "constitutional",
-        "congressional",
-        "agricultural",
-        "professional",
-        "manufacturing",
-        "requirements",
-        "development",
-        "management",
-        "performance",
-        "maintenance",
-        "compliance",
-        "procedures",
-        "regulations",
-        "activities",
-        "operations",
-        "provisions",
-        "conditions",
-        "limitations",
-        "applications",
-        "publications",
-    ];
-
-    let lower = word.to_lowercase();
-    common_words.contains(&lower.as_str())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,11 +312,21 @@ mod tests {
         assert!(!HyphenationHandler::is_continuation_hyphen("\u{00AD}")); // just soft hyphen
     }
 
+    fn attesting(words: &[&str]) -> HyphenationHandler {
+        HyphenationHandler::new().with_compounds(Some(std::sync::Arc::new(
+            words.iter().map(|w| w.to_string()).collect(),
+        )))
+    }
+
+    /// A compound is one the document draws with its hyphen mid-line, not
+    /// one that starts with a familiar English prefix.
     #[test]
-    fn test_is_compound_word() {
-        assert!(HyphenationHandler::is_compound_word("self", "regulation"));
-        assert!(HyphenationHandler::is_compound_word("non", "linear"));
-        assert!(HyphenationHandler::is_compound_word("content", "type"));
+    fn test_is_compound_word_reads_the_documents_own_spelling() {
+        let handler = attesting(&["self-regulation", "out-of-scope"]);
+        assert!(handler.is_compound_word("self", "regulation"));
+        assert!(handler.is_compound_word("Out", "of-scope"));
+        assert!(!handler.is_compound_word("non", "linear"));
+        assert!(!HyphenationHandler::new().is_compound_word("self", "regulation"));
     }
 
     #[test]
@@ -401,10 +339,27 @@ mod tests {
 
     #[test]
     fn test_process_line_pair_preserve_compound() {
-        let handler = HyphenationHandler::new();
+        let handler = attesting(&["self-regulation"]);
         let (result, consumed) = handler.process_line_pair("self-", "regulation");
-        assert!(!consumed); // Should NOT join compound words
+        assert!(!consumed, "the document writes self-regulation");
         assert_eq!(result, "self-");
+    }
+
+    /// Wraps outside any list of English words join: the line-end hyphen is
+    /// a wrap unless the document says otherwise.
+    #[test]
+    fn test_genuine_wraps_join_in_any_language() {
+        let handler = HyphenationHandler::new();
+        for (head, tail, joined) in [
+            ("infra-", "structure", "infrastructure"),
+            ("yester-", "day", "yesterday"),
+            ("Ver-", "kehr", "Verkehr"),
+            ("infor-", "mation", "information"),
+        ] {
+            let (result, consumed) = handler.process_line_pair(head, tail);
+            assert!(consumed, "{head}{tail}");
+            assert_eq!(result, joined);
+        }
     }
 
     #[test]

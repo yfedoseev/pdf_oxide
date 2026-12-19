@@ -4,6 +4,13 @@
 //! These predictors encode differences between adjacent pixels, which are then
 //! reversed during decoding.
 
+// Values read from the file enter here: a cast that truncates, wraps or drops
+// a sign turns an out-of-range value into a plausible wrong one.
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
 use crate::error::{Error, Result};
 
 /// PNG predictor algorithms.
@@ -65,6 +72,25 @@ impl DecodeParams {
     pub fn pixel_bytes_per_row(&self) -> usize {
         (self.columns * self.colors * self.bits_per_component).div_ceil(8)
     }
+
+    /// The bytes of sample data in one row, checked: `/Columns`, `/Colors` and
+    /// `/BitsPerComponent` are integers from the file, and their product sizes
+    /// the rows the predictor allocates. A product that overflows, or a row
+    /// wider than the crate's sample budget, is refused — no real image has a
+    /// 256 MiB row, and a hostile `/Columns` asked for a petabyte.
+    fn checked_pixel_bytes_per_row(&self) -> Result<usize> {
+        let bits = self
+            .columns
+            .checked_mul(self.colors)
+            .and_then(|n| n.checked_mul(self.bits_per_component));
+        match bits.map(|b| b.div_ceil(8)) {
+            Some(n) if n < crate::limits::MAX_SAMPLE_BUFFER_BYTES => Ok(n),
+            _ => Err(Error::Decode(format!(
+                "Predictor row of {} columns x {} colours x {} bits is over the decode limit",
+                self.columns, self.colors, self.bits_per_component
+            ))),
+        }
+    }
 }
 
 /// CCITT Group 3/4 Fax decode parameters.
@@ -93,6 +119,9 @@ pub struct CcittParams {
     /// true = RTC code at end (default)
     /// false = no RTC code
     pub end_of_block: bool,
+    /// Damaged rows tolerated before an error (`/DamagedRowsBeforeError`,
+    /// Table 11); applies only with `end_of_line` and `k >= 0`
+    pub damaged_rows_before_error: u32,
 }
 
 impl Default for CcittParams {
@@ -105,6 +134,7 @@ impl Default for CcittParams {
             end_of_line: false,
             encoded_byte_align: false,
             end_of_block: true, // PDF default: RTC code present
+            damaged_rows_before_error: 0,
         }
     }
 }
@@ -154,31 +184,88 @@ pub fn decode_predictor(data: &[u8], params: &DecodeParams) -> Result<Vec<u8>> {
 
 /// Decode TIFF Predictor 2.
 ///
-/// TIFF Predictor 2 encodes the difference between adjacent samples in the same row.
+/// §7.4.4.4: each colour component is predicted from the same component of
+/// the pixel to its left, "taking into account the number of bits per
+/// component": the sum is taken in `/BitsPerComponent`-bit arithmetic, on
+/// 16-bit big-endian components or on components packed several to a byte.
 fn decode_tiff_predictor(data: &[u8], params: &DecodeParams) -> Result<Vec<u8>> {
-    let bytes_per_row = params.pixel_bytes_per_row();
+    let bytes_per_row = params.checked_pixel_bytes_per_row()?;
     let colors = params.colors;
-
-    if !data.len().is_multiple_of(bytes_per_row) {
+    let bpc = params.bits_per_component;
+    if bytes_per_row == 0 {
+        return Err(Error::Decode("Predictor row size is zero".to_string()));
+    }
+    if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
         return Err(Error::Decode(format!(
-            "Data length {} is not a multiple of row size {}",
-            data.len(),
-            bytes_per_row
+            "TIFF predictor with /BitsPerComponent {bpc}; Table 8 allows 1, 2, 4, 8 and 16"
         )));
     }
 
+    // A trailing partial row is decoded with the bytes it has (see
+    // `decode_png_predictor`); `chunks` yields it short and the loops below
+    // read only what is there.
+    if !data.len().is_multiple_of(bytes_per_row) {
+        log::debug!(
+            "TIFF predictor data of {} bytes ends in a partial row (row size {}); decoding it short",
+            data.len(),
+            bytes_per_row
+        );
+    }
+
     let mut output = Vec::with_capacity(data.len());
-
-    for row_data in data.chunks(bytes_per_row) {
-        // First pixel in row is unchanged
-        for i in 0..colors {
-            output.push(row_data[i]);
-        }
-
-        // Subsequent pixels: add left neighbor
-        for i in colors..row_data.len() {
-            let left = output[output.len() - colors];
-            output.push(row_data[i].wrapping_add(left));
+    for row in data.chunks(bytes_per_row) {
+        match bpc {
+            8 => {
+                let start = output.len();
+                for (i, &byte) in row.iter().enumerate() {
+                    let left = if i >= colors {
+                        output[start + i - colors]
+                    } else {
+                        0
+                    };
+                    output.push(byte.wrapping_add(left));
+                }
+            },
+            16 => {
+                // Component k is the big-endian pair at 2k; a trailing odd
+                // byte of a short row is kept as it is.
+                let start = output.len();
+                let pairs = row.len() / 2;
+                for k in 0..pairs {
+                    let value = u16::from_be_bytes([row[2 * k], row[2 * k + 1]]);
+                    let left = if k >= colors {
+                        let at = start + 2 * (k - colors);
+                        u16::from_be_bytes([output[at], output[at + 1]])
+                    } else {
+                        0
+                    };
+                    output.extend_from_slice(&value.wrapping_add(left).to_be_bytes());
+                }
+                output.extend_from_slice(&row[2 * pairs..]);
+            },
+            _ => {
+                // 1, 2 or 4 bits: unpack the row's components, add modulo
+                // 2^bpc, and pack them back; the bits that pad the row's last
+                // byte are kept as they are.
+                let per_byte = 8 / bpc;
+                // `bpc` is 1, 2 or 4 here, so the shift stays inside a byte.
+                let mask: u8 = (1u8 << bpc) - 1;
+                let count = (params.columns * colors).min(row.len() * per_byte);
+                let mut samples: Vec<u8> = Vec::with_capacity(count);
+                for k in 0..count {
+                    let shift = 8 - bpc * (k % per_byte + 1);
+                    let value = (row[k / per_byte] >> shift) & mask;
+                    let left = if k >= colors { samples[k - colors] } else { 0 };
+                    samples.push(value.wrapping_add(left) & mask);
+                }
+                let mut packed = row.to_vec();
+                for (k, value) in samples.iter().enumerate() {
+                    let shift = 8 - bpc * (k % per_byte + 1);
+                    let byte = &mut packed[k / per_byte];
+                    *byte = (*byte & !(mask << shift)) | (value << shift);
+                }
+                output.extend_from_slice(&packed);
+            },
         }
     }
 
@@ -190,24 +277,53 @@ fn decode_tiff_predictor(data: &[u8], params: &DecodeParams) -> Result<Vec<u8>> 
 /// PNG predictors can vary per row (when using predictor 15).
 /// Each row starts with a predictor tag byte indicating which algorithm to use.
 fn decode_png_predictor(data: &[u8], params: &DecodeParams) -> Result<Vec<u8>> {
-    let bytes_per_row = params.bytes_per_row(); // Includes predictor tag byte
-    let pixel_bytes = params.pixel_bytes_per_row();
-
-    if !data.len().is_multiple_of(bytes_per_row) {
-        return Err(Error::Decode(format!(
-            "Data length {} is not a multiple of row size {}",
-            data.len(),
-            bytes_per_row
-        )));
+    let pixel_bytes = params.checked_pixel_bytes_per_row()?;
+    let bytes_per_row = pixel_bytes + 1; // Includes predictor tag byte
+    if pixel_bytes == 0 {
+        return Err(Error::Decode("Predictor row size is zero".to_string()));
     }
 
-    let row_count = data.len() / bytes_per_row;
+    // §7.4.4.4 lays the data out in rows of `Columns` samples behind a tag
+    // byte. A producer that writes one byte too few leaves a partial final
+    // row; refusing the whole stream for it threw away fifteen pdfium
+    // encryption test files' cross-reference streams (twelve rows of eight
+    // and a row of seven) and with them their /Encrypt entries. pdfium and
+    // pdf.js decode the full rows and then the short one with the bytes it
+    // has, and so does this: the short row is zero-padded for the predictor
+    // arithmetic and only the bytes present reach the output.
+    let full_rows = data.len() / bytes_per_row;
+    let tail = data.len() % bytes_per_row;
+    if tail != 0 {
+        log::debug!(
+            "PNG predictor data of {} bytes ends in a partial row of {} (row size {}); decoding it short",
+            data.len(),
+            tail,
+            bytes_per_row
+        );
+    }
+    // A lone tag byte carries no sample.
+    let row_count = full_rows + usize::from(tail > 1);
     let mut output = Vec::with_capacity(row_count * pixel_bytes);
-    let bpp = params.colors; // Bytes per pixel
+    // §7.4.4.4: the PNG predictors work on the corresponding byte of the
+    // previous pixel, ceil(Colors × BitsPerComponent / 8) bytes back (at
+    // least one byte for sub-byte pixels). The product cannot overflow: the
+    // row size above was checked with it.
+    let bpp = (params.colors * params.bits_per_component)
+        .div_ceil(8)
+        .max(1);
+    let mut padded_row = Vec::new();
 
+    let mut unknown_tag_reported = false;
     for row_idx in 0..row_count {
         let row_start = row_idx * bytes_per_row;
-        let row_data = &data[row_start..row_start + bytes_per_row];
+        let row_data: &[u8] = if row_start + bytes_per_row <= data.len() {
+            &data[row_start..row_start + bytes_per_row]
+        } else {
+            padded_row.clear();
+            padded_row.extend_from_slice(&data[row_start..]);
+            padded_row.resize(bytes_per_row, 0);
+            &padded_row
+        };
 
         // PDF 32000-1:2008 §7.4.4.4: when PNG predictors (10-15) are used on
         // encoding, every row of the filtered data carries an explicit tag
@@ -244,9 +360,34 @@ fn decode_png_predictor(data: &[u8], params: &DecodeParams) -> Result<Vec<u8>> {
                 decode_png_paeth(encoded_pixels, &mut output, row_idx, pixel_bytes, bpp);
             },
             _ => {
-                return Err(Error::Decode(format!("Invalid PNG predictor tag: {}", predictor_tag)));
+                // §7.4.4.4 names tags 0-4. An unknown one is read as None,
+                // as the per-row tag is read elsewhere, and reported once:
+                // one bad tag byte no longer discards the whole image.
+                if !unknown_tag_reported {
+                    unknown_tag_reported = true;
+                    let message = format!(
+                        "PNG predictor row tag {predictor_tag} is not one of 0-4; the row is \
+                         read as None"
+                    );
+                    log::warn!("{message}");
+                    crate::extractors::warnings::push_global_warning(
+                        crate::extractors::warnings::Warning {
+                            category: crate::extractors::warnings::WarningCategory::SpecViolation,
+                            page: None,
+                            message,
+                            spec_section: Some("7.4.4.4"),
+                        },
+                    );
+                }
+                output.extend_from_slice(encoded_pixels);
             },
         }
+    }
+
+    // The padding of a short final row was for the predictor arithmetic
+    // only; it is not data.
+    if tail > 1 {
+        output.truncate(full_rows * pixel_bytes + (tail - 1));
     }
 
     Ok(output)
@@ -301,7 +442,8 @@ fn decode_png_average(
             0
         };
 
-        let avg = ((left + up) / 2) as u8;
+        // The mean of two bytes is a byte.
+        let avg = u8::try_from((left + up) / 2).unwrap_or(u8::MAX);
         output.push(byte.wrapping_add(avg));
     }
 }
@@ -335,7 +477,8 @@ fn decode_png_paeth(
             0
         };
 
-        let paeth = paeth_predictor(left, up, up_left) as u8;
+        // Paeth picks one of three bytes.
+        let paeth = u8::try_from(paeth_predictor(left, up, up_left)).unwrap_or(u8::MAX);
         output.push(byte.wrapping_add(paeth));
     }
 }
@@ -358,6 +501,18 @@ fn paeth_predictor(a: i16, b: i16, c: i16) -> i16 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn test_an_unknown_png_row_tag_is_read_as_none() {
+        let params = DecodeParams {
+            predictor: 12,
+            columns: 3,
+            colors: 1,
+            bits_per_component: 8,
+        };
+        let encoded = [9u8, 10, 20, 30, 2, 1, 1, 1];
+        assert_eq!(decode_predictor(&encoded, &params).unwrap(), vec![10, 20, 30, 11, 21, 31]);
+    }
     use super::*;
 
     #[test]
@@ -396,6 +551,100 @@ mod tests {
         // Row 0: [10, 20, 30, 40, 50]
         // Row 1: [15, 25, 35, 45, 55]
         assert_eq!(result, vec![10, 20, 30, 40, 50, 15, 25, 35, 45, 55]);
+    }
+
+    /// §7.4.4.4: PNG Sub at 16 bits per component and three colours steps
+    /// back six bytes, a whole pixel.
+    #[test]
+    fn test_png_sub_steps_back_one_pixel_of_16_bit_components() {
+        let params = DecodeParams {
+            predictor: 11,
+            columns: 2,
+            colors: 3,
+            bits_per_component: 16,
+        };
+        let pixels = [1u8, 2, 3, 4, 5, 6, 11, 22, 33, 44, 55, 66];
+        let mut encoded = vec![1u8];
+        for i in 0..pixels.len() {
+            let left = if i >= 6 { pixels[i - 6] } else { 0 };
+            encoded.push(pixels[i].wrapping_sub(left));
+        }
+        assert_eq!(decode_predictor(&encoded, &params).unwrap(), pixels);
+    }
+
+    /// Sub-byte pixels: three 4-bit colours are 12 bits, so the predictor
+    /// steps back ceil(12 / 8) = 2 bytes.
+    #[test]
+    fn test_png_sub_steps_back_two_bytes_for_12_bit_pixels() {
+        let params = DecodeParams {
+            predictor: 11,
+            columns: 4,
+            colors: 3,
+            bits_per_component: 4,
+        };
+        let row = [0x12u8, 0x34, 0x56, 0x78, 0x9A, 0xBC];
+        let mut encoded = vec![1u8];
+        for i in 0..row.len() {
+            let left = if i >= 2 { row[i - 2] } else { 0 };
+            encoded.push(row[i].wrapping_sub(left));
+        }
+        assert_eq!(decode_predictor(&encoded, &params).unwrap(), row);
+    }
+
+    /// TIFF Predictor 2 adds 16-bit components with their carry.
+    #[test]
+    fn test_tiff_predictor_adds_16_bit_components_with_carry() {
+        let params = DecodeParams {
+            predictor: 2,
+            columns: 2,
+            colors: 1,
+            bits_per_component: 16,
+        };
+        // 0x00FF then 0x0101: the difference 0x0002 carries into the high byte.
+        let encoded = [0x00u8, 0xFF, 0x00, 0x02];
+        assert_eq!(decode_predictor(&encoded, &params).unwrap(), [0x00, 0xFF, 0x01, 0x01]);
+    }
+
+    /// TIFF Predictor 2 adds 4-bit components modulo 16, component by
+    /// component, two to a byte.
+    #[test]
+    fn test_tiff_predictor_adds_4_bit_components() {
+        let params = DecodeParams {
+            predictor: 2,
+            columns: 4,
+            colors: 1,
+            bits_per_component: 4,
+        };
+        // Samples 3, 5, 15, 2 stored as differences 3, 2, 10, 3 (mod 16).
+        let encoded = [0x32u8, 0xA3];
+        assert_eq!(decode_predictor(&encoded, &params).unwrap(), [0x35, 0xF2]);
+    }
+
+    /// TIFF Predictor 2 at one bit per component: each bit is the XOR of the
+    /// stored bit and the one before it in the same colour.
+    #[test]
+    fn test_tiff_predictor_adds_1_bit_components() {
+        let params = DecodeParams {
+            predictor: 2,
+            columns: 8,
+            colors: 1,
+            bits_per_component: 1,
+        };
+        // Samples 1 1 1 0 0 0 1 1 are stored as differences 1 0 0 1 0 0 1 0.
+        assert_eq!(decode_predictor(&[0b1001_0010], &params).unwrap(), [0b1110_0011]);
+    }
+
+    /// Table 8 allows 1, 2, 4, 8 and 16 bits per component; another value is
+    /// refused rather than decoded as whole bytes.
+    #[test]
+    fn test_tiff_predictor_refuses_other_bit_depths() {
+        let params = DecodeParams {
+            predictor: 2,
+            columns: 2,
+            colors: 1,
+            bits_per_component: 12,
+        };
+        assert!(decode_predictor(&[0, 1, 2], &params).is_err());
     }
 
     #[test]

@@ -9,9 +9,8 @@
 //! the article that `extract_spans` correctly withheld, and the two APIs
 //! disagreed about what was on the page.
 //!
-//! The clip deliberately spares forms that cover most of the page: those are
-//! content-frame wrappers rather than figures, and their body text is often
-//! the page's only copy. Both behaviours are pinned here, in both layers.
+//! The clip applies to a form of any size (Table 95); the read options can
+//! keep clipped text, flagged. Both are pinned here, in both layers.
 
 use pdf_oxide::PdfDocument;
 
@@ -94,7 +93,7 @@ fn pdf_with_form(
 }
 
 fn char_text(doc: &PdfDocument) -> String {
-    doc.extract_chars(0)
+    doc.extract_visible_chars(0)
         .expect("extract_chars")
         .iter()
         .map(|c| c.char)
@@ -103,7 +102,7 @@ fn char_text(doc: &PdfDocument) -> String {
 }
 
 fn span_text(doc: &PdfDocument) -> String {
-    doc.extract_spans(0)
+    doc.extract_visible_spans(0)
         .expect("extract_spans")
         .iter()
         .flat_map(|s| s.text.chars())
@@ -149,32 +148,33 @@ fn char_layer_clips_figure_form_text_outside_its_bbox() {
 }
 
 #[test]
-fn both_layers_keep_text_outside_a_page_wrapper_bbox() {
-    // 512 x 630 — ~67% of the page, over the threshold at which a form counts
-    // as a content-frame wrapper rather than a figure. Its body may be the
-    // page's only copy, so the clip spares it and both layers keep the
-    // out-of-BBox run.
+fn test_both_layers_clip_text_outside_a_page_covering_form_and_keep_it_when_asked() {
+    // 512 x 630 — about 67% of the page. Table 95 clips a form to its /BBox
+    // whatever share of the page it covers, so the out-of-box run is hidden
+    // from both layers as it is from a viewer, and kept, flagged, when the
+    // read options keep clipped text.
     let pdf = pdf_with_form(
         [50.0, 50.0, 562.0, 680.0],
         "WRAPPER INNER TEXT",
         "WRAPPER OUTER TEXT",
         "PUBLISHED BODY TEXT",
     );
-    let doc = PdfDocument::from_bytes(pdf).expect("parse");
-
-    let chars = char_text(&doc);
-    let spans = span_text(&doc);
-
-    for layer in [&chars, &spans] {
+    let doc = PdfDocument::from_bytes(pdf.clone()).expect("parse");
+    for layer in [&char_text(&doc), &span_text(&doc)] {
+        assert!(layer.contains(&squash("WRAPPER INNER TEXT")), "in-BBox text lost: {layer:?}");
         assert!(
-            layer.contains(&squash("WRAPPER INNER TEXT")),
-            "wrapper in-BBox text lost: {layer:?}"
+            !layer.contains(&squash("WRAPPER OUTER TEXT")),
+            "text outside a form's /BBox, which no viewer shows, was read: {layer:?}"
         );
-        assert!(
-            layer.contains(&squash("WRAPPER OUTER TEXT")),
-            "wrapper text outside its /BBox must be kept — a page-covering form \
-             is a content frame, not a figure: {layer:?}"
+    }
+    let kept = PdfDocument::from_bytes(pdf)
+        .expect("parse")
+        .with_page_read_options(
+            pdf_oxide::page_read_options::PageReadOptions::default()
+                .with_clipped_text(pdf_oxide::page_read_options::ClippedText::Keep),
         );
+    for layer in [&char_text(&kept), &span_text(&kept)] {
+        assert!(layer.contains(&squash("WRAPPER OUTER TEXT")), "kept text missing: {layer:?}");
     }
 }
 

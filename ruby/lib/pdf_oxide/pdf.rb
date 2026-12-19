@@ -43,22 +43,26 @@ module PdfOxide
     def self.from_images(images, &block)
       raise ::PdfOxide::ArgumentError, 'images cannot be empty' if images.nil? || images.empty?
 
-      # The cdylib exposes pdf_from_image_bytes per single image; we
-      # build sequentially by binding only the first image as a
-      # single-page PDF.  Multi-image support requires per-binding
-      # plumbing the cdylib doesn't yet expose; mirror Java's
-      # IllegalArgumentException on empty + happy-path on a single image.
-      first = images.first
-      raise ::PdfOxide::ArgumentError, 'image cannot be empty' if first.nil? || first.empty?
+      # One page per image, in order: every image goes to the library, which
+      # refuses the whole call if any of them cannot be read.
+      blobs = images.each_with_index.map do |image, i|
+        raise ::PdfOxide::ArgumentError, "image #{i} cannot be empty" if image.nil? || image.empty?
 
-      binary = first.dup.force_encoding(Encoding::BINARY)
-      buf = ::FFI::MemoryPointer.new(:uint8, binary.bytesize)
-      buf.write_bytes(binary, 0, binary.bytesize)
+        image.b
+      end
+      buffers = blobs.map do |binary|
+        ::FFI::MemoryPointer.new(:uint8, binary.bytesize).tap { |b| b.write_bytes(binary, 0, binary.bytesize) }
+      end
+      pointers = ::FFI::MemoryPointer.new(:pointer, buffers.length)
+      pointers.write_array_of_pointer(buffers)
+      lengths = ::FFI::MemoryPointer.new(:size_t, blobs.length)
+      size_t = ::FFI.type_size(:size_t)
+      blobs.each_with_index { |binary, i| lengths.put(:size_t, i * size_t, binary.bytesize) }
       err = ::FFI::MemoryPointer.new(:int32)
-      handle = Bindings.pdf_from_image_bytes(buf, binary.bytesize, err)
+      handle = Bindings.pdf_from_images_bytes(pointers, lengths, blobs.length, err)
       code = err.read_int32
-      raise ParseError, "pdf_from_image_bytes failed (#{code})" if code != 0
-      raise ParseError, 'pdf_from_image_bytes returned null' if handle.nil? || handle.null?
+      raise ParseError.new("pdf_from_images_bytes failed (#{code})", code: code, op: 'pdf_from_images_bytes') if code != 0
+      raise ParseError, 'pdf_from_images_bytes returned null' if handle.nil? || handle.null?
 
       pdf = new(handle)
       return pdf unless block_given?
@@ -89,7 +93,7 @@ module PdfOxide
       err = ::FFI::MemoryPointer.new(:int32)
       ptr = Bindings.pdf_oxide_prefetch_models(csv, err)
       code = err.read_int32
-      raise InternalError, "prefetch_models failed (#{code})" if code != 0
+      raise InternalError.new("prefetch_models failed (#{code})", code: code, op: 'prefetch_models') if code != 0
 
       StringMarshaller.from_c_string(ptr) || ''
     end
@@ -104,7 +108,7 @@ module PdfOxide
       err = ::FFI::MemoryPointer.new(:int32)
       handle = Bindings.send(symbol, content, err)
       code = err.read_int32
-      raise ParseError, "#{symbol} failed (#{code})" if code != 0
+      raise ParseError.new("#{symbol} failed (#{code})", code: code, op: symbol.to_s) if code != 0
       raise ParseError, "#{symbol} returned null" if handle.nil? || handle.null?
 
       pdf = new(handle)
@@ -136,7 +140,7 @@ module PdfOxide
       err     = ::FFI::MemoryPointer.new(:int32)
       buf     = Bindings.pdf_save_to_bytes(@handle, len_ptr, err)
       code = err.read_int32
-      raise InternalError, "pdf_save_to_bytes failed (#{code})" if code != 0
+      raise InternalError.new("pdf_save_to_bytes failed (#{code})", code: code, op: 'pdf_save_to_bytes') if code != 0
       raise InternalError, 'pdf_save_to_bytes returned null' if buf.nil? || buf.null?
 
       len = len_ptr.read_int32
@@ -154,7 +158,7 @@ module PdfOxide
       err = ::FFI::MemoryPointer.new(:int32)
       rc = Bindings.pdf_save(@handle, path, err)
       code = err.read_int32
-      raise IoError, "pdf_save failed (#{code})" if code != 0 || rc != 0
+      raise IoError.new("pdf_save failed (#{code})", code: code, op: 'pdf_save') if code != 0 || rc != 0
 
       File.absolute_path(path)
     end
@@ -190,17 +194,25 @@ module PdfOxide
         require 'json'
         err = ::FFI::MemoryPointer.new(:int32)
         opts = JSON.generate(level: level)
-        ptr = Bindings.pdf_document_plan_split_by_bookmarks(doc.handle, opts, err)
+        ptr = doc.with_shared_handle { |h| Bindings.pdf_document_plan_split_by_bookmarks(h, opts, err) }
         code = err.read_int32
-        raise InternalError, "plan_split_by_bookmarks failed (#{code})" if code != 0
+        raise InternalError.new("plan_split_by_bookmarks failed (#{code})", code: code, op: 'plan_split_by_bookmarks') if code != 0
 
-        json = StringMarshaller.from_c_string(ptr) || '[]'
-        arr = begin
+        json = StringMarshaller.from_c_string(ptr)
+        raise InternalError.new('plan_split_by_bookmarks returned no plan', op: 'plan_split_by_bookmarks') if json.nil?
+
+        plan = begin
           JSON.parse(json)
-        rescue JSON::ParserError
-          []
+        rescue JSON::ParserError => e
+          raise InternalError.new("plan_split_by_bookmarks returned unreadable JSON: #{e.message}",
+                                  op: 'plan_split_by_bookmarks')
         end
-        Array(arr).length
+        unless plan.is_a?(Array)
+          raise InternalError.new('plan_split_by_bookmarks returned a plan that is not a list',
+                                  op: 'plan_split_by_bookmarks')
+        end
+
+        plan.length
       end
     end
 

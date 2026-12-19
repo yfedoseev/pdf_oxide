@@ -28,9 +28,10 @@
 
 #![cfg(feature = "rendering")]
 
+mod common;
+
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::rendering::{render_page, ImageFormat, RenderOptions};
-use std::time::Instant;
 
 // ---------------------------------------------------------------------------
 // PDF construction helpers — self-contained so a fix-pass to the wave-1 QA
@@ -479,36 +480,35 @@ fn qa_text_tr0_fill_only_paints_red() {
 /// painted page is blank; the invariant is no-panic plus a full pixmap
 /// (no spurious paint introduced by the pipeline path).
 #[test]
-fn qa_text_tr1_stroke_only_no_panic() {
-    // Tr=1 stroke-only: the current text rasteriser doesn't emit
-    // per-glyph strokes, so the painted page is blank. Pin no-panic
-    // + full-pixmap (the pipeline's stroke-side resolve is exercised
-    // and must not produce spurious paint).
-    let content = "BT 1 0 0 RG /F1 40 Tf 1 Tr 10 30 Td (M) Tj ET\n";
+fn qa_text_tr1_paints_the_stroke_colour() {
+    // Table 106: Tr=1 is "Stroke text". The glyph outline is stroked in the
+    // stroke colour and nothing is filled, so the ink is the stroke colour.
+    let content = "BT 0 0 1 RG /F1 40 Tf 1 Tr 10 30 Td (M) Tj ET\n";
     let bytes = build_pdf_text(content, "");
     let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
     let on = render_with_pipeline(&doc, true);
     assert_eq!(on.len(), 100 * 100 * 4, "Tr=1 must produce a full pixmap");
+    let (r, g, b) = average_ink_rgb(&on, 0, 0, 100, 100).expect("Tr=1 must stroke the glyph");
+    assert!(
+        b > 180.0 && b > r + 60.0 && b > g + 60.0,
+        "Tr=1 ink must be the STROKE colour, got ({r:.1}, {g:.1}, {b:.1})"
+    );
 }
 
-/// Probe 5c — Tr=2 (fill+stroke). Pipeline resolves BOTH sides; the
-/// rasteriser today only paints the fill side. Painted ink must be the
-/// FILL colour.
+/// Probe 5c — Tr=2, "Fill, then stroke text" (Table 106). BOTH sides are
+/// painted, so the ink carries the fill colour AND the stroke colour.
 #[test]
-fn qa_text_tr2_fill_and_stroke_paints_fill_color() {
-    // Tr=2 fill+stroke: pipeline resolves BOTH sides but the
-    // rasteriser paints fill only. The painted ink must be the FILL
-    // colour (red), not the stroke colour (blue).
+fn qa_text_tr2_paints_fill_and_stroke() {
+    // Red fill, blue stroke. The glyph body is red and its outline blue, so
+    // averaged ink has red and blue both well above green — neither side may
+    // be missing.
     let content = "BT 1 0 0 rg 0 0 1 RG /F1 40 Tf 2 Tr 10 30 Td (M) Tj ET\n";
     let bytes = build_pdf_text(content, "");
     let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
     let on = render_with_pipeline(&doc, true);
-    let avg = average_ink_rgb(&on, 0, 0, 100, 100);
-    let (r, g, b) = avg.expect("Tr=2 must paint glyph ink");
-    assert!(
-        r > 180.0 && r > g + 60.0 && r > b + 60.0,
-        "Tr=2 ink must be FILL red, not stroke blue, got ({r:.1}, {g:.1}, {b:.1})"
-    );
+    let (r, g, b) = average_ink_rgb(&on, 0, 0, 100, 100).expect("Tr=2 must paint glyph ink");
+    assert!(r > g + 60.0, "Tr=2 must paint the FILL side, got ({r:.1}, {g:.1}, {b:.1})");
+    assert!(b > g + 60.0, "Tr=2 must paint the STROKE side, got ({r:.1}, {g:.1}, {b:.1})");
 }
 
 /// Probe 5d — Tr=3 (invisible). Pipeline short-circuits to None — no
@@ -554,37 +554,34 @@ fn qa_text_tr4_fill_plus_clip_paints_fill_side() {
 /// stroke side. Rasteriser doesn't paint strokes for text; the page
 /// must render as a full pixmap with no spurious paint.
 #[test]
-fn qa_text_tr5_stroke_plus_clip_renders_without_panic() {
-    // Tr=5 (stroke + clip-from-text). The text rasteriser today
-    // paints the glyph outline as a side effect of the dispatch
-    // even though the rendered colour is not the stroke fill —
-    // clip-from-text and per-glyph stroke colour are documented
-    // capability gaps in the rasteriser. Pin the no-panic / full
-    // pixmap invariant.
-    let content = "BT 1 0 0 RG /F1 40 Tf 5 Tr 10 30 Td (M) Tj ET\n";
+fn qa_text_tr5_paints_the_stroke_colour() {
+    // Table 106: Tr=5 is "Stroke text and add to path for clipping". The
+    // stroke is painted in the stroke colour; the clip side remains a
+    // documented capability gap, which is why only the paint is asserted.
+    let content = "BT 0 0 1 RG /F1 40 Tf 5 Tr 10 30 Td (M) Tj ET\n";
     let bytes = build_pdf_text(content, "");
     let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
     let on = render_with_pipeline(&doc, true);
     assert_eq!(on.len(), 100 * 100 * 4, "Tr=5 must produce a full pixmap");
+    let (r, g, b) = average_ink_rgb(&on, 0, 0, 100, 100).expect("Tr=5 must stroke the glyph");
+    assert!(
+        b > 180.0 && b > r + 60.0 && b > g + 60.0,
+        "Tr=5 ink must be the STROKE colour, got ({r:.1}, {g:.1}, {b:.1})"
+    );
 }
 
-/// Probe 5g — Tr=6 (fill + stroke + add to clip path). Pipeline resolves
-/// BOTH sides; rasteriser paints fill only. Painted ink must be the
-/// fill colour, not the stroke colour.
+/// Probe 5g — Tr=6, "Fill, then stroke text and add to path for clipping"
+/// (Table 106). Both paint sides are applied; the clip side remains a
+/// documented capability gap.
 #[test]
-fn qa_text_tr6_fill_stroke_plus_clip_paints_fill_color() {
+fn qa_text_tr6_paints_fill_and_stroke() {
     let content = "BT 1 0 0 rg 0 0 1 RG /F1 40 Tf 6 Tr 10 30 Td (M) Tj ET\n";
     let bytes = build_pdf_text(content, "");
     let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
     let on = render_with_pipeline(&doc, true);
-    // Tr=6 (fill+stroke+clip): both sides resolved; rasteriser
-    // paints fill only. Ink must be FILL red, not stroke blue.
-    let avg = average_ink_rgb(&on, 0, 0, 100, 100);
-    let (r, g, b) = avg.expect("Tr=6 must paint the fill side");
-    assert!(
-        r > 180.0 && r > g + 60.0 && r > b + 60.0,
-        "Tr=6 painted ink must be FILL red, not stroke blue, got ({r:.1}, {g:.1}, {b:.1})"
-    );
+    let (r, g, b) = average_ink_rgb(&on, 0, 0, 100, 100).expect("Tr=6 must paint glyph ink");
+    assert!(r > g + 60.0, "Tr=6 must paint the FILL side, got ({r:.1}, {g:.1}, {b:.1})");
+    assert!(b > g + 60.0, "Tr=6 must paint the STROKE side, got ({r:.1}, {g:.1}, {b:.1})");
 }
 
 /// Probe 5h — Tr=7 (add to clip path only). Per the spec Tr=7 is a
@@ -610,7 +607,7 @@ fn qa_text_tr7_clip_only_renders_without_panic() {
 /// Each call gets its own pipeline-resolve; the previous call's spliced
 /// GS clone must not leak into the next call's borrowed `gs`.
 #[test]
-fn qa_text_tr_change_mid_stream_no_leak_paints_red() {
+fn qa_text_tr_change_mid_stream_does_not_leak() {
     let content = "BT 1 0 0 rg 0 0 1 RG /F1 20 Tf 5 60 Td \
                    0 Tr (A) Tj \
                    2 Tr (B) Tj \
@@ -618,14 +615,22 @@ fn qa_text_tr_change_mid_stream_no_leak_paints_red() {
     let bytes = build_pdf_text(content, "");
     let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
     let on = render_with_pipeline(&doc, true);
-    // Tr changes don't leak GS state between Tj calls — every Tj
-    // resolves cleanly. Painted ink must be the fill (red), not the
-    // stroke (blue), across all three glyphs.
+    // Two of the three glyphs are Tr=0 (fill only) and one is Tr=2 (fill then
+    // stroke), so red — carried by all three — must dominate blue, which only
+    // the middle glyph contributes. If the Tr=2 state leaked forward into the
+    // final `0 Tr` glyph, blue would rise to meet red; if it leaked backwards
+    // there would be no blue at all.
     let avg = average_ink_rgb(&on, 0, 0, 100, 100);
     let (r, g, b) = avg.expect("Tr change mid-stream must paint glyph ink");
     assert!(
-        r > 180.0 && r > g + 60.0 && r > b + 60.0,
-        "Tr change mid-stream must paint red fill across all glyphs, got ({r:.1}, {g:.1}, {b:.1})"
+        r > g + 60.0 && r > b,
+        "the fill colour must dominate: two of three glyphs are fill-only, \
+         got ({r:.1}, {g:.1}, {b:.1})"
+    );
+    assert!(
+        b > g + 30.0,
+        "the middle glyph is Tr=2 and must contribute its stroke, \
+         got ({r:.1}, {g:.1}, {b:.1})"
     );
 }
 
@@ -1396,9 +1401,9 @@ fn qa_text_perf_thousand_glyphs_completes_within_budget() {
     content.push_str("ET\n");
     let bytes = build_pdf_text(&content, "");
     let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let t = Instant::now();
+    let t = common::cost::thread_cpu();
     let _ = render_with_pipeline(&doc, true);
-    let dt = t.elapsed();
+    let dt = common::cost::thread_cpu().saturating_sub(t);
     assert!(
         dt.as_secs_f64() < 30.0,
         "1000-glyph pipeline render must complete within 30 s, took {:.3} s",

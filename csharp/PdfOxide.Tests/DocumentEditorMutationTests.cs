@@ -11,10 +11,6 @@ namespace PdfOxide.Tests
     /// C# API. Each method has an existing P/Invoke in <c>NativeMethods.cs</c>
     /// (<c>document_editor_*</c>); these tests lock down the public wrappers
     /// and argument validation.
-    ///
-    /// Cross-link: Reddit user u/Raccoon12 (2026-04-21) explicitly asked
-    /// "When is DocumentEditor::merge_from going to get added to the .NET
-    /// bindings?" — MergeFrom is the headline of this commit.
     /// </summary>
     public class DocumentEditorMutationTests
     {
@@ -49,7 +45,7 @@ namespace PdfOxide.Tests
         }
 
         // ---------------------------------------------------------------
-        // MergeFrom — requested by u/Raccoon12 on Reddit.
+        // MergeFrom
         // ---------------------------------------------------------------
         [Fact]
         public void MergeFrom_AppendsPages()

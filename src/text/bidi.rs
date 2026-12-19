@@ -5,7 +5,7 @@
 //! *visual order* (typical of older Acrobat outputs and a few
 //! tagged-PDF flows) or *logical order* (the common case for tools
 //! that explicitly post-process to Unicode logical order, including
-//! the pdfium `hebrew_mirrored.pdf` test fixture). The PDF
+//! a Hebrew reference file drawn right to left). The PDF
 //! specification does not constrain which order a producer chooses;
 //! callers must know which case they have before reordering.
 //!
@@ -23,7 +23,7 @@
 //! - `paragraph_is_rtl(text)` — dominant paragraph direction per UAX
 //!   #9 §3.3.1 (level of the first strong character).
 //!
-//! Issue #377 D7 background: the `right_to_left_02` fixture is an
+//! An earlier report D7 background: the `right_to_left_02` fixture is an
 //! Arabic government document where pdf_oxide previously inserted
 //! spurious `**bold**` markers around individual letters because
 //! contextual glyph forms (initial / medial / final shapes) flipped
@@ -107,17 +107,173 @@ fn is_bidi_digit(c: char) -> bool {
         || (0x06F0..=0x06F9).contains(&cp) // Extended Arabic-Indic
 }
 
-/// Is `c` a Latin letter (the other source of an embedded LTR sub-run
-/// inside an RTL line)? ASCII fast path plus the Latin-1 / Latin
-/// Extended ranges that cover accented Latin (e.g. `é`, `ï`).
-fn is_latin_letter(c: char) -> bool {
-    if c.is_ascii_alphabetic() {
-        return true;
+/// Is `c` a letter of a left-to-right script (Unicode `Bidi_Class` L):
+/// Latin, Cyrillic, Greek, CJK, Indic and the rest — the other source of an
+/// embedded LTR sub-run inside an RTL line.
+pub(crate) fn is_strong_ltr(c: char) -> bool {
+    // ASCII: the letters, and no other character, are class L.
+    if c.is_ascii() {
+        return c.is_ascii_alphabetic();
     }
-    let cp = c as u32;
-    c.is_alphabetic()
-        && ((0x00C0..=0x024F).contains(&cp) // Latin-1 Supp + Latin Extended-A/B
-            || (0x1E00..=0x1EFF).contains(&cp)) // Latin Extended Additional
+    c.is_alphabetic() && matches!(unicode_bidi::bidi_class(c), unicode_bidi::BidiClass::L)
+}
+
+/// Is `c` a letter of a right-to-left script (Unicode `Bidi_Class` R or
+/// AL): Hebrew, Arabic, Syriac, Thaana, NKo and the rest.
+pub(crate) fn is_strong_rtl(c: char) -> bool {
+    // Hebrew, the first right-to-left script, begins at U+0590: nothing
+    // before it is class R or AL.
+    if (c as u32) < 0x0590 {
+        return false;
+    }
+    matches!(
+        unicode_bidi::bidi_class(c),
+        unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL
+    )
+}
+
+fn is_latin_letter(c: char) -> bool {
+    is_strong_ltr(c)
+}
+
+/// The logical order of a line's runs, given in visual order (left to right
+/// as they stand on the page), for a line whose right-to-left letters
+/// outnumber its left-to-right ones; `None` for any other line.
+///
+/// The line's paragraph is right to left, and the runs it holds are at two
+/// levels (UAX #9 §3.3): right-to-left runs and neutrals at the paragraph's
+/// level, left-to-right words and numbers one above it. Taking the visual
+/// order back to the logical one is §3.4 L2 undone: the line reversed, then
+/// each maximal stretch of left-to-right runs — with the neutrals between
+/// them — turned back round.
+#[cfg(test)]
+pub(crate) fn logical_order_of_line(visual: &[&str]) -> Option<Vec<usize>> {
+    logical_order_of_line_on_page(visual, None)
+}
+
+/// Whether a page reads right to left: its right-to-left letters outnumber
+/// its left-to-right ones (the page's primary direction, an L-versus-R
+/// count over the page).
+pub(crate) fn page_reads_right_to_left<'a>(texts: impl IntoIterator<Item = &'a str>) -> bool {
+    let (mut rtl, mut ltr) = (0usize, 0usize);
+    for t in texts {
+        if t.is_ascii() {
+            ltr += t.bytes().filter(u8::is_ascii_alphabetic).count();
+            continue;
+        }
+        for c in t.chars() {
+            rtl += usize::from(is_strong_rtl(c));
+            ltr += usize::from(is_strong_ltr(c));
+        }
+    }
+    rtl > ltr
+}
+
+/// [`logical_order_of_line`] on a page whose direction is known: a line's
+/// paragraph takes the page's direction, so on a left-to-right page — an
+/// English paper quoting a Persian phrase — no line is reordered, and on a
+/// right-to-left page every line holding right-to-left letters is.
+pub(crate) fn logical_order_of_line_on_page(
+    visual: &[&str],
+    page_rtl: Option<bool>,
+) -> Option<Vec<usize>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Rtl,
+        Ltr,
+        Number,
+        Neutral,
+    }
+    let kind = |t: &str| {
+        if t.chars().any(is_strong_rtl) {
+            Kind::Rtl
+        } else if t.chars().any(is_strong_ltr) {
+            Kind::Ltr
+        } else if t.chars().any(char::is_numeric) {
+            Kind::Number
+        } else {
+            Kind::Neutral
+        }
+    };
+    let rtl: usize = visual
+        .iter()
+        .map(|t| t.chars().filter(|&c| is_strong_rtl(c)).count())
+        .sum();
+    let ltr: usize = visual
+        .iter()
+        .map(|t| t.chars().filter(|&c| is_strong_ltr(c)).count())
+        .sum();
+    if rtl == 0 || visual.len() < 2 {
+        return None;
+    }
+    // The paragraph's direction is its first strong character (UAX #9 P2,
+    // P3), which the visual order puts at the left end of a left-to-right
+    // paragraph and at the right end of a right-to-left one. Where only one
+    // of the two readings fits — an English line holding one Arabic word
+    // has a strong L at both ends — the line decides; where both fit or
+    // neither does, the page's direction breaks the tie, and on a page of
+    // no known direction the line's majority does.
+    let strong = |c: &char| is_strong_rtl(*c) || is_strong_ltr(*c);
+    let leftmost = visual.iter().flat_map(|t| t.chars()).find(strong);
+    let rightmost = visual
+        .iter()
+        .rev()
+        .flat_map(|t| t.chars().rev())
+        .find(strong);
+    let ltr_fits = leftmost.is_some_and(is_strong_ltr);
+    let rtl_fits = rightmost.is_some_and(is_strong_rtl);
+    let paragraph_rtl = match (ltr_fits, rtl_fits) {
+        (true, false) => false,
+        (false, true) => true,
+        _ => page_rtl.unwrap_or(rtl >= ltr),
+    };
+    let kinds: Vec<Kind> = visual.iter().map(|t| kind(t)).collect();
+    let mut order: Vec<usize> = if paragraph_rtl {
+        (0..visual.len()).rev().collect()
+    } else {
+        (0..visual.len()).collect()
+    };
+    // The runs one level above the paragraph's are turned round in place.
+    // In a right-to-left paragraph that is left-to-right text (L2 after the
+    // line itself is turned): its words, with the spaces and numbers among
+    // them — a number beside a left-to-right word is part of that text
+    // (W7) — while numbers with no such word, a row of figures in a
+    // right-to-left table, each stand alone (N1 takes a number for right to
+    // left beside the spaces between them), so the row reads cell by cell
+    // from the right. In a left-to-right paragraph it is right-to-left words
+    // with the spaces between them; a number there stays where it stands —
+    // a citation `[1]` between two phrases belongs to neither.
+    let member = |k: Kind| {
+        if paragraph_rtl {
+            k != Kind::Rtl
+        } else {
+            matches!(k, Kind::Rtl | Kind::Neutral)
+        }
+    };
+    let anchor = if paragraph_rtl { Kind::Ltr } else { Kind::Rtl };
+    let mut changed = paragraph_rtl;
+    let mut i = 0;
+    while i < order.len() {
+        if !member(kinds[order[i]]) || kinds[order[i]] == Kind::Neutral {
+            i += 1;
+            continue;
+        }
+        // The stretch of members from here, trimmed of neutrals at its end.
+        let mut j = i;
+        let mut last = i;
+        while j < order.len() && member(kinds[order[j]]) {
+            if kinds[order[j]] != Kind::Neutral {
+                last = j;
+            }
+            j += 1;
+        }
+        if last > i && order[i..=last].iter().any(|&k| kinds[k] == anchor) {
+            order[i..=last].reverse();
+            changed = true;
+        }
+        i = last + 1;
+    }
+    changed.then_some(order)
 }
 
 /// Whole-line UAX #9 §3.3.4 pass for a *confidently RTL* line that
@@ -214,7 +370,7 @@ pub(crate) fn reorder_mixed_rtl_line(line: &str) -> String {
     out
 }
 
-/// Verdict of the geometric visual-vs-logical detector (#537).
+/// Verdict of the geometric visual-vs-logical detector.
 ///
 /// Returned by [`detect_visual_order_run`] for a contiguous RTL run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,8 +387,8 @@ pub(crate) enum RunOrder {
     /// producer ran its own bidi pass before drawing), so the
     /// extracted codepoint sequence already matches reading order.
     /// The caller must NOT reorder — doing so would invert the run
-    /// and break previously-correct output. The pdfium
-    /// `hebrew_mirrored.pdf` test fixture is the canonical example.
+    /// and break previously-correct output. A Hebrew reference file drawn
+    /// right to left is the canonical example.
     Logical,
     /// Insufficient signal to decide — sparse positions, ties,
     /// mixed direction, or the run is too short. The caller's safe
@@ -240,7 +396,7 @@ pub(crate) enum RunOrder {
     Ambiguous,
 }
 
-/// Geometric visual-vs-logical detector for a single RTL run (#537).
+/// Geometric visual-vs-logical detector for a single RTL run.
 ///
 /// Closes the long-standing Hebrew gap captured in
 /// `pipeline/converters/markdown.rs:1798-1812`: the bidi machinery
@@ -292,25 +448,26 @@ pub(crate) enum RunOrder {
 /// PDF content streams emit glyphs in the order they're drawn, with
 /// absolute positions from `Tm` * `CTM` + offset. A visual-order
 /// producer (legacy Acrobat, hand-shaped Arabic, the Magic Palace
-/// Eilat hotel PDF from issue #537) draws Hebrew left-to-right in
+/// Eilat hotel PDF from an earlier report) draws Hebrew left-to-right in
 /// user space even though the script reads right-to-left — so the
 /// first codepoint in the stream has the smallest x. A logical-order
-/// producer (modern Word with bidi pass, the pdfium
-/// `hebrew_mirrored.pdf` test fixture) draws Hebrew right-to-left,
+/// producer (modern Word with a bidi pass, or a Hebrew reference file)
+/// draws Hebrew right-to-left,
 /// so the first codepoint has the largest x. The geometric direction
 /// is observable and unambiguous — see
 /// `docs/releases/plans/v0.3.54/research-bidi-visual-logical-detection.md`
 /// for the W3C / PDFuzz / library-by-library survey.
 pub(crate) fn detect_visual_order_run(chars_with_x: &[(char, f32)]) -> RunOrder {
-    // Arabic Presentation Forms presence → Pass 0 owns this run.
-    // Check against the *original* input so PF chars block us even
-    // when the letter filter below would strip them.
-    if chars_with_x.iter().any(|(c, _)| {
-        let cp = *c as u32;
-        (0xFB50..=0xFDFF).contains(&cp) || (0xFE70..=0xFEFF).contains(&cp)
-    }) {
-        return RunOrder::Ambiguous;
-    }
+    // Arabic Presentation Forms are letters here too. This used to
+    // return `Ambiguous` for any run carrying one, so that the assembler's
+    // code-point pass ("pre-shaped means visual order") could own it. That
+    // pass is right for a producer that draws a shaped string left to right
+    // — an Arabic CID-keyed TrueType test file — and wrong for one that places
+    // shaped glyphs right to left, as Word does on a Farsi form: those runs
+    // are already logical, and the pass reversed them. Geometry tells the
+    // two apart exactly as it does for base-form Arabic, so the decision is
+    // made here and recorded on the span; the code-point pass then keeps to
+    // runs too short to decide.
 
     // Filter: keep RTL **letters** only. `is_rtl_text` matches the
     // whole Arabic/Hebrew script range and so would let diacritics and
@@ -318,26 +475,44 @@ pub(crate) fn detect_visual_order_run(chars_with_x: &[(char, f32)]) -> RunOrder 
     // monotonicity numerator — neither is direction signal. Explicit
     // letter checks match the documented algorithm.
     use crate::text::rtl_detector::{is_arabic_letter, is_hebrew_letter};
+    let is_presentation_form = crate::text::rtl_detector::is_arabic_presentation_form;
     let rtl: Vec<(char, f32)> = chars_with_x
         .iter()
         .copied()
         .filter(|(c, _)| {
             let cp = *c as u32;
-            is_arabic_letter(cp) || is_hebrew_letter(cp)
+            is_arabic_letter(cp) || is_hebrew_letter(cp) || is_presentation_form(cp)
         })
         .collect();
 
-    if rtl.len() < 4 {
+    let xs: Vec<f32> = rtl.iter().map(|(_, x)| *x).collect();
+    detect_visual_order_positions(&xs)
+}
+
+/// The direction of a run of RTL letters from their x positions alone.
+///
+/// [`detect_visual_order_run`] pairs each character with its glyph's x and
+/// keeps the RTL letters; this is the judgement it then makes. It is also
+/// the whole judgement for a run in which every letter is RTL and one glyph
+/// decodes to two characters — a lam-alef ligature, `ﻻ` → `لا` — so that
+/// the characters and the glyph positions cannot be paired one to one
+///. The characters add nothing there: the glyphs' order along x is
+/// the signal, and a caller that has checked the run holds no Latin letter
+/// may hand over the glyph positions directly.
+///
+/// Fewer than four positions, all ties, or a mixed signal are
+/// [`RunOrder::Ambiguous`]; otherwise 90 % monotonic ascending is
+/// [`RunOrder::Visual`] and 90 % descending [`RunOrder::Logical`].
+pub(crate) fn detect_visual_order_positions(xs: &[f32]) -> RunOrder {
+    if xs.len() < 4 {
         return RunOrder::Ambiguous;
     }
 
     const KERN_TOL: f32 = 0.5; // points
     let mut asc: usize = 0;
     let mut desc: usize = 0;
-    for w in rtl.windows(2) {
-        let (_, x0) = w[0];
-        let (_, x1) = w[1];
-        let dx = x1 - x0;
+    for w in xs.windows(2) {
+        let dx = w[1] - w[0];
         if dx > KERN_TOL {
             asc += 1;
         } else if dx < -KERN_TOL {
@@ -362,6 +537,32 @@ pub(crate) fn detect_visual_order_run(chars_with_x: &[(char, f32)]) -> RunOrder 
     RunOrder::Ambiguous
 }
 
+/// Whether a run's letters are all right-to-left — Arabic or Hebrew letters,
+/// or Arabic presentation forms — with at least four of them and no Latin
+/// letter, so that its direction can be read from glyph positions alone
+/// (see [`detect_visual_order_positions`]).
+pub(crate) fn is_pure_rtl_letter_run(text: &str) -> bool {
+    use crate::text::rtl_detector::{is_arabic_letter, is_hebrew_letter};
+    let mut letters = 0usize;
+    for c in text.chars() {
+        let cp = c as u32;
+        if c.is_alphabetic()
+            && !is_arabic_letter(cp)
+            && !is_hebrew_letter(cp)
+            && !crate::text::rtl_detector::is_arabic_presentation_form(cp)
+        {
+            return false;
+        }
+        if is_arabic_letter(cp)
+            || is_hebrew_letter(cp)
+            || crate::text::rtl_detector::is_arabic_presentation_form(cp)
+        {
+            letters += 1;
+        }
+    }
+    letters >= 4
+}
+
 /// Single decision point for "given this [`RunOrder`] verdict (from
 /// [`detect_visual_order_run`]), should this flushed RTL run be reversed
 /// to logical order?" — shared by every `Tj`/`TJ` buffer-flush site
@@ -376,7 +577,7 @@ pub(crate) fn detect_visual_order_run(chars_with_x: &[(char, f32)]) -> RunOrder 
 /// glyph advance widths — TJ kerning offsets never subtract from it) is
 /// true for nearly every non-empty RTL buffer, so that site was
 /// unconditionally reversing every RTL run it flushed rather than
-/// detecting direction at all (issue #826: an already-logical-order OCR
+/// detecting direction at all (an already-logical-order OCR
 /// word got wrongly flipped, and the flipped-but-still-pure-Hebrew word
 /// then had its span order *also* reversed by
 /// `document::PdfDocument::reverse_rtl_visual_order_runs`, compounding
@@ -405,7 +606,7 @@ pub(crate) fn detect_visual_order_run(chars_with_x: &[(char, f32)]) -> RunOrder 
 /// reason to also mirror the invisible glyph *positions*, so it places
 /// them at plain ascending x — geometrically identical to genuinely
 /// visual-order content. Neither `verdict` nor the coarse fallback can
-/// tell the two apart in that case (issue #826: this was exactly why
+/// tell the two apart in that case (this was exactly why
 /// wiring the geometric detector into every flush site alone didn't fix
 /// the bug — an already-correct OCR word was still being flipped). When
 /// `true`, skip both signals entirely and trust the extracted content
@@ -421,7 +622,7 @@ pub(crate) fn detect_visual_order_run(chars_with_x: &[(char, f32)]) -> RunOrder 
 /// Known accepted trade-off: an invisible OCR layer from a genuinely
 /// non-language-aware/legacy engine that emits *visual*-order Unicode
 /// will no longer get auto-reversed — today it coincidentally does, for
-/// the same ascending-x-is-uninformative reason #826 mis-fires. This is
+/// the same ascending-x-is-uninformative reason an earlier report mis-fires. This is
 /// a deliberate choice favoring the now-dominant case.
 pub(crate) fn apply_rtl_verdict(
     text: &str,
@@ -433,15 +634,97 @@ pub(crate) fn apply_rtl_verdict(
         return text.to_string();
     }
     match verdict {
-        RunOrder::Visual => reverse_rtl_keep_numbers(text),
+        RunOrder::Visual => visual_to_logical(text),
         RunOrder::Logical => text.to_string(),
         RunOrder::Ambiguous => {
             if coarse_visual_order_heuristic {
-                reverse_rtl_keep_numbers(text)
+                visual_to_logical(text)
             } else {
                 text.to_string()
             }
         },
+    }
+}
+
+/// A visual-order line put back in logical order (UAX #9 rule L2, run in
+/// reverse).
+///
+/// L2 reverses a line's right-to-left runs and leaves each left-to-right run
+/// in its own order, so undoing it is the same operation on the visual
+/// string. The paragraph's direction decides which runs those are: a line
+/// whose strong letters are at least 30 % right-to-left (pdf.js's measure; a
+/// majority, poppler's) is a right-to-left paragraph, and the whole line is
+/// reversed with each left-to-right run — Latin words and the neutrals
+/// between them — and each number kept forward; otherwise it is a
+/// left-to-right paragraph, and only its right-to-left runs are reversed.
+/// Reversing every character turned `PDF` into `FDP` inside a Persian line
+/// and reversed an English line around its one Persian word.
+pub(crate) fn visual_to_logical(text: &str) -> String {
+    use crate::text::rtl_detector::is_rtl_text;
+    let chars: Vec<char> = text.chars().collect();
+    let is_r = |c: char| is_rtl_text(c as u32);
+    let is_l = |c: char| c.is_alphabetic() && !is_r(c);
+    let r = chars.iter().filter(|&&c| is_r(c)).count();
+    let l = chars.iter().filter(|&&c| is_l(c)).count();
+    if r == 0 {
+        return text.to_string();
+    }
+    if r * 10 >= (r + l) * 3 {
+        // Right-to-left paragraph: reverse the line, keeping each run from a
+        // left-to-right letter to the last one before the next right-to-left
+        // letter forward.
+        let mut segments: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            if is_l(chars[i]) {
+                let mut end = i;
+                let mut j = i;
+                while j < chars.len() && !is_r(chars[j]) {
+                    if is_l(chars[j]) || chars[j].is_ascii_digit() {
+                        end = j;
+                    }
+                    j += 1;
+                }
+                segments.push(chars[i..=end].iter().collect());
+                i = end + 1;
+            } else {
+                let mut j = i;
+                while j < chars.len() && !is_l(chars[j]) {
+                    j += 1;
+                }
+                // What lies between left-to-right runs reverses as before,
+                // its numbers kept forward.
+                let part: String = chars[i..j].iter().collect();
+                segments.push(reverse_rtl_keep_numbers(&part));
+                i = j;
+            }
+        }
+        // The segments in reverse order, each read as it now stands.
+        segments.reverse();
+        segments.concat()
+    } else {
+        // Left-to-right paragraph: reverse each right-to-left run only.
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        while i < chars.len() {
+            if is_r(chars[i]) {
+                let mut end = i;
+                let mut j = i;
+                while j < chars.len() && !is_l(chars[j]) {
+                    if is_r(chars[j]) || chars[j].is_ascii_digit() {
+                        end = j;
+                    }
+                    j += 1;
+                }
+                let run: String = chars[i..=end].iter().collect();
+                out.push_str(&reverse_rtl_keep_numbers(&run));
+                i = end + 1;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+        out
     }
 }
 
@@ -612,6 +895,86 @@ pub fn wrap_rtl_isolates(text: &str, block_is_rtl: bool) -> String {
     out
 }
 
+/// Which of `chars` belong to a number: digits joined by single separators (UAX
+/// #9 rule W4), with the terminators beside them (rule W5). Such a run keeps its
+/// order when a right-to-left line is put in logical order.
+pub(crate) fn number_runs(chars: &[char]) -> Vec<bool> {
+    let n = chars.len();
+    let is_digit = |c: char| {
+        c.is_ascii_digit()
+            || ('\u{0660}'..='\u{0669}').contains(&c) // Arabic-Indic
+            || ('\u{06F0}'..='\u{06F9}').contains(&c) // Extended Arabic-Indic
+    };
+    let is_sep = |c: char| matches!(c, '.' | ',' | ':' | '\u{060C}' | '\u{066B}' | '\u{066C}');
+    // W4 joins two numbers of one type: Arabic-Indic digits have the class AN, the
+    // others EN.
+    let arabic_number = |c: char| ('\u{0660}'..='\u{0669}').contains(&c);
+    // European Terminators — a sign that belongs to the number it touches.
+    //
+    // UAX #9 rule W5: "A sequence of European terminators adjacent to European
+    // numbers changes to all European numbers." So a `%` or `$` beside the
+    // digits is part of the number and keeps the side it was drawn on; it is
+    // not a neutral to be reversed.
+    //
+    // Without this a visual-order `50%` in a right-to-left paragraph comes back
+    // as `%50` — the sign leaves the number it belongs to.
+    //
+    // Separators above are a different rule and deliberately stricter: they
+    // join a number only *between* two digits, so `1,000` and `3.14` stay
+    // intact while a trailing comma still reverses as a neutral. Terminators
+    // attach on either side, which is what W5 says and what distinguishes
+    // `50%` from `1,000,`.
+    // NOT `+` or `-`. Those are European SEPARATORS (ES) under UAX #9 Table 4,
+    // governed by W4 — "a single European separator between two European
+    // numbers changes to a European number" — so they join only BETWEEN
+    // digits, exactly as `.` and `,` do above. Treating them as terminators
+    // moved the hyphen in `ל-2009,` to `ל2009-,`, which two existing tests
+    // caught (`reverse_keep_numbers_preserves_year`,
+    // `reverse_keep_numbers_keeps_internal_separators`).
+    let is_terminator = |c: char| {
+        matches!(c, '%' | '$' | '£' | '€' | '¥' | '¢' | '°' | '#')
+            || matches!(c, '\u{066A}' | '\u{FDFC}' | '\u{20AA}' | '\u{060B}')
+    };
+    // Mark which positions belong to a maximal number run (digit (sep digit)*).
+    let mut in_num = vec![false; n];
+    let mut i = 0;
+    while i < n {
+        if is_digit(chars[i]) {
+            let start = i;
+            let mut j = i + 1;
+            loop {
+                if j < n && is_digit(chars[j]) {
+                    j += 1;
+                } else if j + 1 < n
+                    && is_sep(chars[j])
+                    && is_digit(chars[j + 1])
+                    && arabic_number(chars[j - 1]) == arabic_number(chars[j + 1])
+                {
+                    j += 2;
+                } else {
+                    break;
+                }
+            }
+            // W5: absorb terminators on both sides of the digit run.
+            let mut lo = start;
+            while lo > 0 && is_terminator(chars[lo - 1]) {
+                lo -= 1;
+            }
+            let mut hi = j;
+            while hi < n && is_terminator(chars[hi]) {
+                hi += 1;
+            }
+            for slot in in_num.iter_mut().take(hi).skip(lo) {
+                *slot = true;
+            }
+            i = hi;
+        } else {
+            i += 1;
+        }
+    }
+    in_num
+}
+
 /// Reverse a visual-order RTL run to logical order while keeping embedded
 /// number sequences in their natural left-to-right order — UAX #9 rule L2: a
 /// run of digits forms an even (LTR) embedding level inside RTL text and is
@@ -627,36 +990,7 @@ pub fn wrap_rtl_isolates(text: &str, block_is_rtl: bool) -> String {
 pub fn reverse_rtl_keep_numbers(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let n = chars.len();
-    let is_digit = |c: char| {
-        c.is_ascii_digit()
-            || ('\u{0660}'..='\u{0669}').contains(&c) // Arabic-Indic
-            || ('\u{06F0}'..='\u{06F9}').contains(&c) // Extended Arabic-Indic
-    };
-    let is_sep = |c: char| matches!(c, '.' | ',' | ':' | '\u{066B}' | '\u{066C}');
-    // Mark which positions belong to a maximal number run (digit (sep digit)*).
-    let mut in_num = vec![false; n];
-    let mut i = 0;
-    while i < n {
-        if is_digit(chars[i]) {
-            let start = i;
-            let mut j = i + 1;
-            loop {
-                if j < n && is_digit(chars[j]) {
-                    j += 1;
-                } else if j + 1 < n && is_sep(chars[j]) && is_digit(chars[j + 1]) {
-                    j += 2;
-                } else {
-                    break;
-                }
-            }
-            for slot in in_num.iter_mut().take(j).skip(start) {
-                *slot = true;
-            }
-            i = j;
-        } else {
-            i += 1;
-        }
-    }
+    let in_num = number_runs(&chars);
     // Walk right-to-left, emitting number runs forward and every other char
     // reversed (identical to a plain reversal when no number run is present).
     let mut out: Vec<char> = Vec::with_capacity(n);
@@ -678,9 +1012,234 @@ pub fn reverse_rtl_keep_numbers(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+
+    /// The ASCII and sub-Hebrew shortcuts answer as the class table does for
+    /// every character.
+    #[test]
+    fn test_the_character_class_shortcuts_agree_with_the_class_table() {
+        for cp in 0..=0x10FFFFu32 {
+            let Some(c) = char::from_u32(cp) else {
+                continue;
+            };
+            let class = unicode_bidi::bidi_class(c);
+            let rtl = matches!(class, unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL);
+            let ltr = c.is_alphabetic() && matches!(class, unicode_bidi::BidiClass::L);
+            assert_eq!(is_strong_rtl(c), rtl, "{cp:#x}");
+            assert_eq!(is_strong_ltr(c), ltr, "{cp:#x}");
+        }
+    }
 
     #[test]
+    fn test_an_ascii_page_counts_its_letters_as_left_to_right() {
+        assert!(!page_reads_right_to_left(["Hello, world 123"]));
+        assert!(page_reads_right_to_left(["a \u{05D0}\u{05D1}\u{05D2}"]));
+    }
+
+    /// A right-to-left line's runs come back in logical order: its words
+    /// right to left, an embedded left-to-right word or number of any
+    /// script kept whole and in place.
+    #[test]
+    fn test_a_right_to_left_line_takes_its_logical_order() {
+        // Visual: the last logical word stands leftmost.
+        let visual = ["والنهر", " ", "Москва", " ", "المدينة"];
+        let order = logical_order_of_line(&visual).unwrap();
+        let logical: Vec<&str> = order.iter().map(|&i| visual[i]).collect();
+        assert_eq!(logical, ["المدينة", " ", "Москва", " ", "والنهر"]);
+        // Figures in a right-to-left row read cell by cell from the right.
+        let visual = ["49", " ", "36", " ", "23", " ", "הגן"];
+        let order = logical_order_of_line_on_page(&visual, Some(true)).unwrap();
+        let logical: Vec<&str> = order.iter().map(|&i| visual[i]).collect();
+        assert_eq!(logical, ["הגן", " ", "23", " ", "36", " ", "49"]);
+        // A number beside a left-to-right word goes with it (W7).
+        let visual = ["העיר", " ", "PDF", " ", "2023", " ", "הנהר"];
+        let order = logical_order_of_line_on_page(&visual, Some(true)).unwrap();
+        let logical: Vec<&str> = order.iter().map(|&i| visual[i]).collect();
+        assert_eq!(logical, ["הנהר", " ", "PDF", " ", "2023", " ", "העיר"]);
+        // Two left-to-right words keep their own order.
+        let visual = ["והנהר", " ", "New", " ", "York", " ", "העיר"];
+        let order = logical_order_of_line(&visual).unwrap();
+        let logical: Vec<&str> = order.iter().map(|&i| visual[i]).collect();
+        assert_eq!(logical, ["העיר", " ", "New", " ", "York", " ", "והנהר"]);
+        // A left-to-right line is left alone.
+        assert!(logical_order_of_line(&["the", " ", "river", " ", "הנהר"]).is_none());
+        // On a left-to-right page a quoted right-to-left phrase is turned
+        // round in its place; on a right-to-left page the whole line is.
+        let quote = ["what", " ", "is", " ", "והנהר", " ", "העיר"];
+        let order = logical_order_of_line_on_page(&quote, Some(false)).unwrap();
+        let logical: Vec<&str> = order.iter().map(|&i| quote[i]).collect();
+        assert_eq!(logical, ["what", " ", "is", " ", "העיר", " ", "והנהר"]);
+        assert!(logical_order_of_line_on_page(&quote, Some(true)).is_some());
+    }
+
+    /// A line's own ends say its direction where only one reading fits
+    /// (UAX #9 P2, P3); the page's only breaks a tie.
+    #[test]
+    fn test_a_line_takes_its_direction_from_its_ends() {
+        // An English line holding one Arabic word, on a right-to-left page.
+        let visual = [
+            "The word ",
+            "\u{0633}\u{0644}\u{0627}\u{0645}",
+            " means peace.",
+        ];
+        let logical: Vec<&str> = logical_order_of_line_on_page(&visual, Some(true))
+            .map_or(visual.to_vec(), |o| o.iter().map(|&i| visual[i]).collect());
+        assert_eq!(logical, visual);
+        // An Arabic line beginning (at its right) with Arabic and ending (at
+        // its left) with an English phrase: both readings fit; the page's
+        // direction decides.
+        let visual = [
+            "New",
+            " ",
+            "York",
+            " ",
+            "\u{0645}\u{062F}\u{064A}\u{0646}\u{0629}",
+        ];
+        let order = logical_order_of_line_on_page(&visual, Some(true)).unwrap();
+        let logical: Vec<&str> = order.iter().map(|&i| visual[i]).collect();
+        assert_eq!(
+            logical,
+            [
+                "\u{0645}\u{062F}\u{064A}\u{0646}\u{0629}",
+                " ",
+                "New",
+                " ",
+                "York"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_direction_is_read_from_the_bidi_class() {
+        for c in ['a', 'я', 'α', '河', 'ก', 'क'] {
+            assert!(is_strong_ltr(c) && !is_strong_rtl(c), "{c}");
+        }
+        for c in ['א', 'ب', 'ܐ'] {
+            assert!(is_strong_rtl(c) && !is_strong_ltr(c), "{c}");
+        }
+        for c in ['1', '٣', ' ', '.'] {
+            assert!(!is_strong_ltr(c) && !is_strong_rtl(c), "{c}");
+        }
+    }
+
+    use super::*;
+
+    /// L2 undone: a right-to-left line's left-to-right runs keep their order;
+    /// a left-to-right line reverses only its right-to-left runs.
+    #[test]
+    fn test_visual_to_logical_keeps_ltr_runs() {
+        // Right-to-left paragraph with a Latin word and a number.
+        assert_eq!(
+            visual_to_logical("\u{062F}\u{0634} PDF \u{0645}\u{0627}\u{0644}\u{0633} 2009"),
+            "2009 \u{0633}\u{0644}\u{0627}\u{0645} PDF \u{0634}\u{062F}"
+        );
+        // Two Latin words in one run keep their order and the space between.
+        assert_eq!(
+            visual_to_logical(
+                "\u{06CC}\u{0627}\u{0631}\u{0628} Open Source \u{0632}\u{0627} \
+                 \u{0631}\u{06A9}\u{0634}\u{062A}"
+            ),
+            "\u{062A}\u{0634}\u{06A9}\u{0631} \u{0627}\u{0632} Open Source \
+             \u{0628}\u{0631}\u{0627}\u{06CC}"
+        );
+        // A line mostly Latin is a left-to-right paragraph: its Persian words
+        // are reversed in place.
+        assert_eq!(
+            visual_to_logical("\u{0628}\u{0631} Open Source \u{0627}\u{0632}"),
+            "\u{0631}\u{0628} Open Source \u{0632}\u{0627}"
+        );
+        // Left-to-right paragraph: only the Persian word reverses.
+        assert_eq!(
+            visual_to_logical("Problem of \"\u{0647}\u{0698}\u{06CC}\u{0648}\" fix too."),
+            "Problem of \"\u{0648}\u{06CC}\u{0698}\u{0647}\" fix too."
+        );
+        // Nothing right-to-left: unchanged.
+        assert_eq!(visual_to_logical("plain text 42"), "plain text 42");
+        // All right-to-left: as the plain reversal.
+        assert_eq!(
+            visual_to_logical("\u{05D0}\u{05D1} 12"),
+            reverse_rtl_keep_numbers("\u{05D0}\u{05D1} 12")
+        );
+    }
+
+    /// UAX #9 W5: a terminator touching a number belongs to it.
+    ///
+    /// "A sequence of European terminators adjacent to European numbers changes
+    /// to all European numbers." So the sign keeps the side of the digits it
+    /// was drawn on. Without this a visual-order `50%` in a right-to-left
+    /// paragraph came back as `%50` — the sign left its number.
+    #[test]
+    fn test_a_terminator_stays_with_its_number() {
+        for (input, want) in [
+            ("50%", "50%"),
+            ("$50", "$50"),
+            ("50°", "50°"),
+            ("€99", "€99"),
+        ] {
+            assert_eq!(
+                reverse_rtl_keep_numbers(input),
+                want,
+                "{input:?}: the sign must keep the side of the digits it was drawn on"
+            );
+        }
+    }
+
+    /// **The counter-case, and the one the fix could most easily break.**
+    ///
+    /// Separators follow a DIFFERENT rule from terminators: they join a number
+    /// only *between* two digits. So the grouping comma in `1,000` is part of
+    /// the number, and a TRAILING comma is an ordinary neutral that still
+    /// reverses. Absorbing separators the way W5 absorbs terminators would fix
+    /// nothing and corrupt text that is correct today.
+    #[test]
+    fn test_separators_still_follow_their_own_rule() {
+        assert_eq!(reverse_rtl_keep_numbers("1,000"), "1,000", "internal comma stays");
+        assert_eq!(reverse_rtl_keep_numbers("3.14"), "3.14", "internal point stays");
+        // A trailing separator is a neutral: it moves to the front on reversal.
+        assert_eq!(
+            reverse_rtl_keep_numbers("1,000,"),
+            ",1,000",
+            "a trailing comma is not part of the number and still reverses"
+        );
+    }
+
+    /// W4 joins two numbers of one type: a separator between digits of two types is
+    /// a neutral, so the two numbers change places around it.
+    #[test]
+    fn test_a_separator_between_digits_of_two_types_joins_no_number() {
+        assert_eq!(
+            reverse_rtl_keep_numbers("12\u{060C}\u{0661}\u{0662}"),
+            "\u{0661}\u{0662}\u{060C}12"
+        );
+        assert_eq!(reverse_rtl_keep_numbers("12,\u{06F1}\u{06F2}"), "12,\u{06F1}\u{06F2}");
+    }
+
+    /// U+060C has the class CS: W4 keeps it inside a number when digits stand
+    /// on both its sides, and elsewhere it is a neutral like any other.
+    #[test]
+    fn test_the_arabic_comma_joins_digits_as_the_other_common_separators_do() {
+        let number = "\u{0664}\u{060C}\u{0661}\u{0667}\u{0666}";
+        assert_eq!(reverse_rtl_keep_numbers(number), number);
+        assert_eq!(reverse_rtl_keep_numbers("4\u{060C}176"), "4\u{060C}176");
+        assert_eq!(
+            reverse_rtl_keep_numbers("\u{0661}\u{0662}\u{060C}"),
+            "\u{060C}\u{0661}\u{0662}",
+            "after the last digit it is a neutral and reverses"
+        );
+        assert_eq!(
+            reverse_rtl_keep_numbers("\u{0628}\u{060C}\u{0627}"),
+            "\u{0627}\u{060C}\u{0628}",
+            "between letters it is a neutral and reverses"
+        );
+    }
+
+    /// Plain text with no number run reverses exactly as before.
+    #[test]
+    fn test_text_without_numbers_is_untouched_by_the_change() {
+        assert_eq!(reverse_rtl_keep_numbers("abc"), "cba");
+        assert_eq!(reverse_rtl_keep_numbers(""), "");
+        assert_eq!(reverse_rtl_keep_numbers("%"), "%", "a lone terminator is just a char");
+    }
+
     fn looks_rtl_pure_ascii_is_false() {
         assert!(!looks_rtl("hello world"));
         assert!(!looks_rtl(""));
@@ -732,7 +1291,7 @@ mod tests {
     /// input is in *visual* order and converts to logical. PDFs vary:
     /// some store visual order (Arabic news papers, certain Acrobat
     /// outputs) and some store logical order (most modern publishers,
-    /// the pdfium hebrew_mirrored.pdf test fixture). Callers MUST
+    /// a Hebrew reference file drawn right to left). Callers MUST
     /// know which case they are in. The default markdown converter
     /// no longer invokes this function for that reason — see
     /// pipeline::converters::markdown.rs RTL emphasis-cleanup block.
@@ -837,7 +1396,7 @@ mod tests {
             (0xFB50, "Arabic Presentation Forms-A start"),
             (0xFDFF, "Arabic Presentation Forms-A end"),
             (0xFE70, "Arabic Presentation Forms-B start"),
-            (0xFEFF, "Arabic Presentation Forms-B end"),
+            (0xFEFC, "Arabic Presentation Forms-B last letter"),
         ];
         for (cp, name) in cases {
             if let Some(c) = char::from_u32(*cp) {
@@ -845,6 +1404,21 @@ mod tests {
                 assert!(looks_rtl(&s), "looks_rtl({:?} {}) should be true", s, name);
             }
         }
+    }
+
+    /// U+FEFF ends the Arabic Presentation Forms-B block but is not one of
+    /// its letters: its bidirectional class is BN (UAX #9), so it neither
+    /// starts a right-to-left run nor makes a line right-to-left.
+    #[test]
+    fn zero_width_no_break_space_has_no_direction() {
+        use crate::text::rtl_detector::{is_arabic_presentation_form, is_rtl_text};
+        assert!(!is_rtl_text(0xFEFF));
+        assert!(is_rtl_text(0xFEFC), "the last Forms-B letter");
+        assert!(!is_arabic_presentation_form(0xFEFF));
+        assert!(matches!(classify('\u{FEFF}'), CharDir::Neutral));
+        assert!(!looks_rtl("| \u{FEFF} | x |"));
+        assert_eq!(wrap_rtl_isolates("| \u{FEFF} |  |", false), "| \u{FEFF} |  |");
+        assert_eq!(wrap_rtl_isolates("AB12\u{FEFF}", false), "AB12\u{FEFF}");
     }
 
     /// D7 negative coverage — characters that LOOK like they could be
@@ -1013,7 +1587,7 @@ mod tests {
     }
 
     // ==========================================================================
-    // detect_visual_order_run — geometric visual-vs-logical detector (#537)
+    // detect_visual_order_run — geometric visual-vs-logical detector
     // ==========================================================================
 
     #[test]
@@ -1060,17 +1634,29 @@ mod tests {
         assert_eq!(detect_visual_order_run(&visual), RunOrder::Visual);
     }
 
+    /// Arabic Presentation Forms are judged by their positions like any
+    /// other RTL letter. This test used to assert the opposite —
+    /// that a run carrying one returns `Ambiguous` so the assembler's
+    /// code-point pass could own it. That left the decision to a heuristic
+    /// that reverses every pre-shaped run, which is wrong for a producer
+    /// that has already placed the shaped glyphs right to left; the
+    /// positions are the signal, and the range of the code points is not.
     #[test]
-    fn detect_visual_run_presentation_forms_bails_out() {
-        // Arabic Presentation Forms-B in the run — Pass 0 owns this.
-        // The geometric detector must bail rather than double-process.
-        let with_pfs = [
+    fn detect_visual_run_presentation_forms_are_judged_by_position() {
+        let ascending = [
             ('\u{FE80}', 0.0), // Hamza isolated form
             ('\u{FE91}', 7.0), // Beh initial form
             ('\u{FE9A}', 14.0),
             ('\u{FEAB}', 21.0),
         ];
-        assert_eq!(detect_visual_order_run(&with_pfs), RunOrder::Ambiguous);
+        assert_eq!(detect_visual_order_run(&ascending), RunOrder::Visual);
+        let descending = [
+            ('\u{FE80}', 21.0),
+            ('\u{FE91}', 14.0),
+            ('\u{FE9A}', 7.0),
+            ('\u{FEAB}', 0.0),
+        ];
+        assert_eq!(detect_visual_order_run(&descending), RunOrder::Logical);
     }
 
     #[test]
@@ -1114,7 +1700,7 @@ mod tests {
     }
 
     // ==========================================================================
-    // wrap_rtl_isolates — UAX #9 §2.4 bidi-isolation markers (#537 follow-up).
+    // wrap_rtl_isolates — UAX #9 §2.4 bidi-isolation markers (follow-up).
     // ==========================================================================
 
     #[test]

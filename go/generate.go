@@ -6,7 +6,7 @@
 //
 // In practice, users run the installer directly (see README) rather than
 // via `go generate` on the module cache (which is read-only). This
-// directive is here for parity with the Kreuzberg-style flow and for the
+// directive is here for an installer run through `go generate` and for the
 // `//go:generate go run ...@latest --write-flags=.` pattern in consumer
 // projects.
 

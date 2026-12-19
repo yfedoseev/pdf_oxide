@@ -19,12 +19,12 @@ module PdfOxide
       err = ::FFI::MemoryPointer.new(:int32)
       ptr =
         if page_index.nil?
-          Bindings.pdf_document_to_markdown_all(doc.handle, err)
+          doc.with_shared_handle { |h| Bindings.pdf_document_to_markdown_all(h, err) }
         else
-          Bindings.pdf_document_to_markdown(doc.handle, page_index, err)
+          doc.with_shared_handle { |h| Bindings.pdf_document_to_markdown(h, page_index, err) }
         end
       code = err.read_int32
-      raise InternalError, "to_markdown failed (#{code})" if code != 0
+      raise InternalError.new("to_markdown failed (#{code})", code: code, op: 'to_markdown') if code != 0
 
       StringMarshaller.from_c_string(ptr) || ''
     end
@@ -39,12 +39,12 @@ module PdfOxide
       err = ::FFI::MemoryPointer.new(:int32)
       ptr =
         if page_index.nil?
-          Bindings.pdf_document_to_html_all(doc.handle, err)
+          doc.with_shared_handle { |h| Bindings.pdf_document_to_html_all(h, err) }
         else
-          Bindings.pdf_document_to_html(doc.handle, page_index, err)
+          doc.with_shared_handle { |h| Bindings.pdf_document_to_html(h, page_index, err) }
         end
       code = err.read_int32
-      raise InternalError, "to_html failed (#{code})" if code != 0
+      raise InternalError.new("to_html failed (#{code})", code: code, op: 'to_html') if code != 0
 
       StringMarshaller.from_c_string(ptr) || ''
     end

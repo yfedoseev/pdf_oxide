@@ -123,3 +123,38 @@ fn test_shading_pattern_fill_actually_varies_across_the_page() {
         right[0]
     );
 }
+
+/// A pattern fill covering the whole page must not produce a uniform page.
+///
+/// This is the assertion a report says "would have caught the original":
+/// a page-sized fill through a pattern colour space rendered completely
+/// black, against reference engines that all agreed on a gradient.
+///
+/// Stated over the whole raster rather than over two sampled pixels, because
+/// a flat fill and a gradient can agree at any two points that happen to share
+/// a colour, and the failure being guarded is uniformity itself.
+#[test]
+fn test_page_sized_pattern_fill_does_not_produce_a_uniform_page() {
+    let px = render(shading_pattern_page());
+    let mut seen = std::collections::HashSet::new();
+    for p in px.pixels() {
+        // Quantise so antialiasing does not manufacture variety.
+        seen.insert([p[0] / 16, p[1] / 16, p[2] / 16]);
+    }
+    assert!(
+        seen.len() >= 3,
+        "a page-sized shading-pattern fill produced {} distinct colours; a \
+         gradient is not a uniform page",
+        seen.len()
+    );
+    // And it must not be the specific uniformity that was reported: a page
+    // flooded with the stale initial black.
+    let dark = px
+        .pixels()
+        .filter(|p| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]) < 120)
+        .count();
+    assert_eq!(
+        dark, 0,
+        "the fill flooded the page with the stale initial black on {dark} pixels"
+    );
+}

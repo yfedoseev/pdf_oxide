@@ -1,4 +1,4 @@
-//! Integration coverage for #748: destructive redaction of Type0 text encoded
+//! Integration coverage for an earlier report: destructive redaction of Type0 text encoded
 //! with the horizontal identity CMap (Identity-H).
 //!
 //! Before the fix the engine refused every composite/Type0 font, so a CJK (or

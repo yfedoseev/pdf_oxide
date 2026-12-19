@@ -1,4 +1,4 @@
-//! Standalone document sanitization integration test (#231 T10,
+//! Standalone document sanitization integration test (T10,
 //! feature plan §4.6 / §7 G5+G6): build a real PDF carrying secrets in
 //! the `/Info` dictionary and an embedded file, run `sanitize_document`
 //! through the public `DocumentEditor` API, save via the default

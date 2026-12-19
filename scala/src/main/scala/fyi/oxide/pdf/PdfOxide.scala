@@ -20,7 +20,8 @@ import fyi.oxide.pdf.compliance.{
   ValidationViolation
 }
 import fyi.oxide.pdf.form.FormField
-import fyi.oxide.pdf.image.ExtractedImage
+import fyi.oxide.pdf.image.{ExtractedImage, ImageHandle}
+import fyi.oxide.pdf.metadata.DocumentInfo
 import fyi.oxide.pdf.search.SearchMatch
 import fyi.oxide.pdf.table.Table
 import fyi.oxide.pdf.text.{TextChar, TextLine, TextWord}
@@ -35,6 +36,7 @@ extension [T](o: Optional[T]) def toOption: Option[T] = if o.isPresent then Some
 extension (doc: PdfDocument)
   def producerOption: Option[String] = doc.producer.toOption
   def creatorOption: Option[String] = doc.creator.toOption
+  def openActionJsonOption: Option[String] = doc.openActionJson.toOption
   def formFieldsSeq: Seq[FormField] = doc.formFields.asScala.toSeq
   def pagesSeq: Seq[PdfPage] = doc.pages.asScala.toSeq
   def searchSeq(query: String): Seq[SearchMatch] = doc.search(query).asScala.toSeq
@@ -46,6 +48,7 @@ extension (page: PdfPage)
   def charsSeq: Seq[TextChar] = page.chars.asScala.toSeq
   def tablesSeq: Seq[Table] = page.tables.asScala.toSeq
   def imagesSeq: Seq[ExtractedImage] = page.images.asScala.toSeq
+  def imageHandlesSeq: Seq[ImageHandle] = page.imageHandles.asScala.toSeq
   def annotationsSeq: Seq[Annotation] = page.annotations.asScala.toSeq
 
 /** FormField: nullable accessors as `Option`. */
@@ -77,7 +80,13 @@ extension (r: ConversionResult)
   def actionsSeq: Seq[ConversionAction] = r.actions.asScala.toSeq
   def errorsSeq: Seq[ConversionError] = r.errors.asScala.toSeq
 
-// NB: the Java binding also defines DocumentInfo / XmpMetadata / SearchOptions
-// value types, but no API method currently produces or consumes them, so this
-// facade adds no sugar for them (it would be dead, untestable code). Add the
-// extensions here if/when the Java surface starts returning them.
+/** DocumentInfo: the information dictionary's entries as `Option`. */
+extension (i: DocumentInfo)
+  def titleOption: Option[String] = i.title.toOption
+  def authorOption: Option[String] = i.author.toOption
+  def subjectOption: Option[String] = i.subject.toOption
+  def keywordsOption: Option[String] = i.keywords.toOption
+  def creatorOption: Option[String] = i.creator.toOption
+  def producerOption: Option[String] = i.producer.toOption
+  def creationDateOption: Option[String] = i.creationDate.toOption
+  def modificationDateOption: Option[String] = i.modificationDate.toOption

@@ -2,7 +2,7 @@
 
 module PdfOxide
   # Write-side counterpart to {PdfDocument}: form-fill, destructive
-  # redaction (v0.3.50 #231), metadata scrubbing, and incremental save.
+  # redaction (v0.3.50), metadata scrubbing, and incremental save.
   #
   # Mirrors `fyi.oxide.pdf.DocumentEditor`.  Lifecycle: holds a native
   # `DocumentEditor*` handle; **must** be closed via {#close} or a
@@ -37,25 +37,30 @@ module PdfOxide
     def initialize(source)
       raise ::PdfOxide::ArgumentError, 'source cannot be nil' if source.nil?
 
+      source = Source.normalize(source)
+
       err = ::FFI::MemoryPointer.new(:int32)
       @handle =
-        if source.is_a?(String) && File.exist?(source)
-          Bindings.document_editor_open(File.absolute_path(source), err)
-        elsif source.is_a?(String) && !source.empty?
-          binary = source.dup.force_encoding(Encoding::BINARY)
+        # Bytes first: a PDF's bytes contain NUL bytes, on which File.exist?
+        # raises Ruby's own ArgumentError.
+        if Source.pdf_bytes?(source)
+          binary = source.b
           buf = ::FFI::MemoryPointer.new(:uint8, binary.bytesize)
           buf.write_bytes(binary, 0, binary.bytesize)
           Bindings.document_editor_open_from_bytes(buf, binary.bytesize, err)
+        elsif source.is_a?(String) && Source.file?(source)
+          Bindings.document_editor_open(File.absolute_path(source), err)
         else
-          raise FileNotFoundError, "file not found: #{source}"
+          raise FileNotFoundError, Source.not_found_message(source)
         end
 
       code = err.read_int32
-      raise IoError, "document_editor_open failed (#{code})" if code != 0
+      raise IoError.new("document_editor_open failed (#{code})", code: code, op: 'document_editor_open') if code != 0
       raise IoError, 'document_editor_open returned null' if @handle.nil? || @handle.null?
 
       @closed  = false
       @applied = false
+      @needs_apply = false
       @tracker = [@handle]
       ObjectSpace.define_finalizer(self, self.class.finalizer(@tracker))
     end
@@ -63,7 +68,7 @@ module PdfOxide
     # @api private
     attr_reader :handle
 
-    # ─────────────── destructive redaction (#231) ───────────────
+    # ─────────────── destructive redaction ───────────────
 
     # Queue a redaction rectangle for the given page.  The redaction
     # is not applied until {#apply_redactions!} runs.
@@ -80,6 +85,10 @@ module PdfOxide
       err = ::FFI::MemoryPointer.new(:int32)
       rc = Bindings.pdf_redaction_add(@handle, Integer(page), x1, y1, x2, y2, r, g, b, err)
       fail_closed!(rc, err.read_int32, 'pdf_redaction_add')
+      # A queued redaction must be applied before the document is saved:
+      # saved unapplied, the redacted text would still be in the file.
+      @needs_apply = true
+      @applied = false
       self
     end
 
@@ -111,6 +120,7 @@ module PdfOxide
         fail_closed!(rc2, err2.read_int32, 'pdf_redaction_scrub_metadata')
       end
       @applied = true
+      @needs_apply = false
       self
     end
 
@@ -121,7 +131,9 @@ module PdfOxide
       err = ::FFI::MemoryPointer.new(:int32)
       rc = Bindings.pdf_redaction_scrub_metadata(@handle, err)
       fail_closed!(rc, err.read_int32, 'pdf_redaction_scrub_metadata')
-      @applied = true
+      # Scrubbing removes metadata only: a redaction still queued stays
+      # unapplied, and a save still refuses it.
+      @applied = true unless @needs_apply
       self
     end
 
@@ -136,20 +148,35 @@ module PdfOxide
       raise ::PdfOxide::ArgumentError, 'name cannot be nil' if name.nil?
 
       err = ::FFI::MemoryPointer.new(:int32)
-      ok = if [true, false].include?(value)
-             Bindings.pdf_form_field_set_value_by_name_boolean(@handle, name, value, err)
+      rc = if [true, false].include?(value)
+             Bindings.document_editor_set_form_field_checked(@handle, name, value, err)
            else
-             Bindings.pdf_form_field_set_value_by_name_string(@handle, name, value.to_s, err)
+             Bindings.document_editor_set_form_field_value(@handle, name, value.to_s, err)
            end
       code = err.read_int32
-      raise InternalError, "set_form_field failed (#{code})" if code != 0
-      raise InternalError, 'set_form_field rejected by cdylib (field missing?)' unless ok
+      if rc != 0 || code != 0
+        raise InternalError.new("set_form_field(#{name.inspect}) failed (#{code})", code: code,
+                                                                                    op: "set_form_field(#{name.inspect})")
+      end
 
       self
-    rescue ::FFI::NotFoundError
-      # phantom in this cdylib build — leave the field-write a no-op
-      # and surface a clear error rather than crashing.
-      raise UnsupportedFeatureError, 'form-fill not supported by this cdylib build'
+    end
+
+    # Fill the form fields an FDF file names. A name the form lacks is skipped;
+    # a value a field refuses stops the import with the earlier entries applied.
+    # @param data [String] FDF bytes.
+    # @return [self]
+    # @raise [ParseError] the bytes are not FDF.
+    def import_fdf(data)
+      import_form_data(data, :pdf_editor_import_fdf_bytes)
+    end
+
+    # Fill the form fields an XFDF file (the XML form of FDF) names; see {#import_fdf}.
+    # @param data [String] XFDF bytes.
+    # @return [self]
+    # @raise [ParseError] the bytes are not XFDF.
+    def import_xfdf(data)
+      import_form_data(data, :pdf_editor_import_xfdf_bytes)
     end
 
     # ─────────────── save ───────────────
@@ -170,6 +197,7 @@ module PdfOxide
     # @return [String] BINARY-encoded PDF bytes.
     def to_bytes
       check_open!
+      check_applied! if @needs_apply
       len_ptr = ::FFI::MemoryPointer.new(:size_t)
       err     = ::FFI::MemoryPointer.new(:int32)
       buf     = Bindings.document_editor_save_to_bytes(@handle, len_ptr, err)
@@ -212,6 +240,21 @@ module PdfOxide
 
     private
 
+    def import_form_data(data, symbol)
+      check_open!
+      raise ::PdfOxide::ArgumentError, 'data cannot be nil or empty' if data.nil? || data.empty?
+
+      bytes = data.b
+      buf = ::FFI::MemoryPointer.new(:uint8, bytes.bytesize)
+      buf.put_bytes(0, bytes)
+      err = ::FFI::MemoryPointer.new(:int32)
+      rc = Bindings.public_send(symbol, @handle, buf, bytes.bytesize, err)
+      code = err.read_int32
+      raise ParseError.new("#{symbol} failed (#{code})", code: code, op: symbol.to_s) if rc != 0 || code != 0
+
+      self
+    end
+
     def check_open!
       raise InvalidStateError, 'DocumentEditor has been closed' if @closed || @handle.nil?
     end
@@ -225,7 +268,8 @@ module PdfOxide
     # Security-op fail-closed contract: any non-zero rc OR error_code raises.
     def fail_closed!(rc, error_code, operation)
       if error_code != 0
-        raise RedactionError, "#{operation} failed (error code #{error_code}); security op fails closed"
+        raise RedactionError.new("#{operation} failed (error code #{error_code}); security op fails closed", code: error_code,
+                                                                                                             op: operation)
       end
       return unless rc.is_a?(Integer) && rc.negative?
 

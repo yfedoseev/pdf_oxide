@@ -7,11 +7,14 @@
 //
 // API surface mirrors the other language bindings; coverage is asserted by
 // test/api_coverage_test.dart (one test per public method).
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+
+import 'src/native_install.dart' as install;
 
 /// Thrown on any non-success C-ABI error code.
 class PdfOxideError implements Exception {
@@ -24,18 +27,18 @@ class PdfOxideError implements Exception {
 
 // ── native signatures ────────────────────────────────────────────────────────
 typedef _OpenC = Pointer<Void> Function(Pointer<Utf8>, Pointer<Int32>);
-typedef _OpenBytesC = Pointer<Void> Function(
-    Pointer<Uint8>, IntPtr, Pointer<Int32>);
-typedef _OpenPwC = Pointer<Void> Function(
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
+typedef _OpenBytesC =
+    Pointer<Void> Function(Pointer<Uint8>, IntPtr, Pointer<Int32>);
+typedef _OpenPwC =
+    Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
 typedef _FreeC = Void Function(Pointer<Void>);
 typedef _FreeD = void Function(Pointer<Void>);
 typedef _PageCountC = Int32 Function(Pointer<Void>, Pointer<Int32>);
 typedef _PageCountD = int Function(Pointer<Void>, Pointer<Int32>);
-typedef _VersionC = Void Function(
-    Pointer<Void>, Pointer<Uint8>, Pointer<Uint8>);
-typedef _VersionD = void Function(
-    Pointer<Void>, Pointer<Uint8>, Pointer<Uint8>);
+typedef _VersionC =
+    Void Function(Pointer<Void>, Pointer<Uint8>, Pointer<Uint8>);
+typedef _VersionD =
+    void Function(Pointer<Void>, Pointer<Uint8>, Pointer<Uint8>);
 typedef _BoolC = Bool Function(Pointer<Void>);
 typedef _BoolD = bool Function(Pointer<Void>);
 typedef _TextC = Pointer<Utf8> Function(Pointer<Void>, Int32, Pointer<Int32>);
@@ -47,10 +50,10 @@ typedef _AuthD = bool Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
 typedef _FromStrC = Pointer<Void> Function(Pointer<Utf8>, Pointer<Int32>);
 typedef _SaveC = Int32 Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
 typedef _SaveD = int Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
-typedef _SaveBytesC = Pointer<Uint8> Function(
-    Pointer<Void>, Pointer<Int32>, Pointer<Int32>);
-typedef _SaveBytesD = Pointer<Uint8> Function(
-    Pointer<Void>, Pointer<Int32>, Pointer<Int32>);
+typedef _SaveBytesC =
+    Pointer<Uint8> Function(Pointer<Void>, Pointer<Int32>, Pointer<Int32>);
+typedef _SaveBytesD =
+    Pointer<Uint8> Function(Pointer<Void>, Pointer<Int32>, Pointer<Int32>);
 typedef _FreeStringC = Void Function(Pointer<Utf8>);
 typedef _FreeStringD = void Function(Pointer<Utf8>);
 typedef _FreeBytesC = Void Function(Pointer<Uint8>);
@@ -58,13 +61,13 @@ typedef _FreeBytesD = void Function(Pointer<Uint8>);
 
 // element-extraction (Phase 1): each list is opened on a document handle, read
 // element-by-element, then freed once with its `*_list_free`.
-typedef _ExtractC = Pointer<Void> Function(
-    Pointer<Void>, Int32, Pointer<Int32>);
+typedef _ExtractC =
+    Pointer<Void> Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _ExtractD = Pointer<Void> Function(Pointer<Void>, int, Pointer<Int32>);
 typedef _ListCountC = Int32 Function(Pointer<Void>);
 typedef _ListCountD = int Function(Pointer<Void>);
-typedef _ListStrC = Pointer<Utf8> Function(
-    Pointer<Void>, Int32, Pointer<Int32>);
+typedef _ListStrC =
+    Pointer<Utf8> Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _ListStrD = Pointer<Utf8> Function(Pointer<Void>, int, Pointer<Int32>);
 typedef _ListF32C = Float Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _ListF32D = double Function(Pointer<Void>, int, Pointer<Int32>);
@@ -72,37 +75,113 @@ typedef _ListI32C = Int32 Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _ListI32D = int Function(Pointer<Void>, int, Pointer<Int32>);
 typedef _ListI64C = Int64 Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _ListI64D = int Function(Pointer<Void>, int, Pointer<Int32>);
-typedef _ListU32C = Uint32 Function(Pointer<Void>, Int32, Pointer<Int32>);
-typedef _ListU32D = int Function(Pointer<Void>, int, Pointer<Int32>);
 typedef _ListBoolC = Bool Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _ListBoolD = bool Function(Pointer<Void>, int, Pointer<Int32>);
-typedef _ListBboxC = Void Function(Pointer<Void>, Int32, Pointer<Float>,
-    Pointer<Float>, Pointer<Float>, Pointer<Float>, Pointer<Int32>);
-typedef _ListBboxD = void Function(Pointer<Void>, int, Pointer<Float>,
-    Pointer<Float>, Pointer<Float>, Pointer<Float>, Pointer<Int32>);
+typedef _ListBboxC =
+    Void Function(
+      Pointer<Void>,
+      Int32,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Int32>,
+    );
+typedef _ListBboxD =
+    void Function(
+      Pointer<Void>,
+      int,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Int32>,
+    );
+// `pdf_oxide_search_result_get_span_box`: result index, then box index.
+typedef _SpanBoxC =
+    Void Function(
+      Pointer<Void>,
+      Int32,
+      Int32,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Int32>,
+    );
+typedef _SpanBoxD =
+    void Function(
+      Pointer<Void>,
+      int,
+      int,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Int32>,
+    );
+// `pdf_oxide_image_get_bbox` returns false with code 0 when the image has no
+// placement; `pdf_oxide_image_get_matrix` writes six floats.
+typedef _ListOptBboxC =
+    Bool Function(
+      Pointer<Void>,
+      Int32,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Int32>,
+    );
+typedef _ListOptBboxD =
+    bool Function(
+      Pointer<Void>,
+      int,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Int32>,
+    );
+typedef _ListMatrixC =
+    Void Function(Pointer<Void>, Int32, Pointer<Float>, Pointer<Int32>);
+typedef _ListMatrixD =
+    void Function(Pointer<Void>, int, Pointer<Float>, Pointer<Int32>);
 typedef _ListFreeC = Void Function(Pointer<Void>);
 typedef _ListFreeD = void Function(Pointer<Void>);
-typedef _CellC = Pointer<Utf8> Function(
-    Pointer<Void>, Int32, Int32, Int32, Pointer<Int32>);
-typedef _CellD = Pointer<Utf8> Function(
-    Pointer<Void>, int, int, int, Pointer<Int32>);
 
 // element-extraction (Phase 2). `font_is_embedded`/`is_subset` return int32 in
 // the C ABI (0/1); image data uses an int32 data_len out-param + free_bytes;
 // search lists open with a term string (+ case-sensitive bool) and free with
 // `pdf_oxide_search_result_free` (NOT a `*_list_free`).
-typedef _ListBytesC = Pointer<Uint8> Function(
-    Pointer<Void>, Int32, Pointer<Int32>, Pointer<Int32>);
-typedef _ListBytesD = Pointer<Uint8> Function(
-    Pointer<Void>, int, Pointer<Int32>, Pointer<Int32>);
-typedef _SearchPageC = Pointer<Void> Function(
-    Pointer<Void>, Int32, Pointer<Utf8>, Bool, Pointer<Int32>);
-typedef _SearchPageD = Pointer<Void> Function(
-    Pointer<Void>, int, Pointer<Utf8>, bool, Pointer<Int32>);
-typedef _SearchAllC = Pointer<Void> Function(
-    Pointer<Void>, Pointer<Utf8>, Bool, Pointer<Int32>);
-typedef _SearchAllD = Pointer<Void> Function(
-    Pointer<Void>, Pointer<Utf8>, bool, Pointer<Int32>);
+typedef _ListBytesC =
+    Pointer<Uint8> Function(
+      Pointer<Void>,
+      Int32,
+      Pointer<Int32>,
+      Pointer<Int32>,
+    );
+typedef _ListBytesD =
+    Pointer<Uint8> Function(Pointer<Void>, int, Pointer<Int32>, Pointer<Int32>);
+typedef _SearchPageC =
+    Pointer<Void> Function(
+      Pointer<Void>,
+      Int32,
+      Pointer<Utf8>,
+      Bool,
+      Pointer<Int32>,
+    );
+typedef _SearchPageD =
+    Pointer<Void> Function(
+      Pointer<Void>,
+      int,
+      Pointer<Utf8>,
+      bool,
+      Pointer<Int32>,
+    );
+typedef _SearchAllC =
+    Pointer<Void> Function(Pointer<Void>, Pointer<Utf8>, Bool, Pointer<Int32>);
+typedef _SearchAllD =
+    Pointer<Void> Function(Pointer<Void>, Pointer<Utf8>, bool, Pointer<Int32>);
 typedef _PrepareSearchC = Int32 Function(Pointer<Void>, Pointer<Int32>);
 typedef _PrepareSearchD = int Function(Pointer<Void>, Pointer<Int32>);
 typedef _ClearSearchIndexC = Int32 Function(Pointer<Void>, Pointer<Int32>);
@@ -112,28 +191,28 @@ typedef _ClearSearchIndexD = int Function(Pointer<Void>, Pointer<Int32>);
 // (NULL on error); accessors read width/height/data; `pdf_save_rendered_image`
 // writes the encoded bytes to disk; the handle is freed via
 // `pdf_rendered_image_free` (NOT free_bytes — only the data buffer is).
-typedef _RenderPageC = Pointer<Void> Function(
-    Pointer<Void>, Int32, Int32, Pointer<Int32>);
-typedef _RenderPageD = Pointer<Void> Function(
-    Pointer<Void>, int, int, Pointer<Int32>);
-typedef _RenderZoomC = Pointer<Void> Function(
-    Pointer<Void>, Int32, Float, Int32, Pointer<Int32>);
-typedef _RenderZoomD = Pointer<Void> Function(
-    Pointer<Void>, int, double, int, Pointer<Int32>);
-typedef _RenderThumbC = Pointer<Void> Function(
-    Pointer<Void>, Int32, Int32, Int32, Pointer<Int32>);
-typedef _RenderThumbD = Pointer<Void> Function(
-    Pointer<Void>, int, int, int, Pointer<Int32>);
+typedef _RenderPageC =
+    Pointer<Void> Function(Pointer<Void>, Int32, Int32, Pointer<Int32>);
+typedef _RenderPageD =
+    Pointer<Void> Function(Pointer<Void>, int, int, Pointer<Int32>);
+typedef _RenderZoomC =
+    Pointer<Void> Function(Pointer<Void>, Int32, Float, Int32, Pointer<Int32>);
+typedef _RenderZoomD =
+    Pointer<Void> Function(Pointer<Void>, int, double, int, Pointer<Int32>);
+typedef _RenderThumbC =
+    Pointer<Void> Function(Pointer<Void>, Int32, Int32, Int32, Pointer<Int32>);
+typedef _RenderThumbD =
+    Pointer<Void> Function(Pointer<Void>, int, int, int, Pointer<Int32>);
 typedef _RenderedDimC = Int32 Function(Pointer<Void>, Pointer<Int32>);
 typedef _RenderedDimD = int Function(Pointer<Void>, Pointer<Int32>);
-typedef _RenderedDataC = Pointer<Uint8> Function(
-    Pointer<Void>, Pointer<Int32>, Pointer<Int32>);
-typedef _RenderedDataD = Pointer<Uint8> Function(
-    Pointer<Void>, Pointer<Int32>, Pointer<Int32>);
-typedef _RenderedSaveC = Int32 Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
-typedef _RenderedSaveD = int Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
+typedef _RenderedDataC =
+    Pointer<Uint8> Function(Pointer<Void>, Pointer<Int32>, Pointer<Int32>);
+typedef _RenderedDataD =
+    Pointer<Uint8> Function(Pointer<Void>, Pointer<Int32>, Pointer<Int32>);
+typedef _RenderedSaveC =
+    Int32 Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
+typedef _RenderedSaveD =
+    int Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
 typedef _RenderedFreeC = Void Function(Pointer<Void>);
 typedef _RenderedFreeD = void Function(Pointer<Void>);
 
@@ -144,97 +223,233 @@ typedef _RenderedFreeD = void Function(Pointer<Void>);
 // (-> free_bytes). int32 status returns are 0 = success.
 typedef _DeOpenC = Pointer<Void> Function(Pointer<Utf8>, Pointer<Int32>);
 typedef _DeOpenD = Pointer<Void> Function(Pointer<Utf8>, Pointer<Int32>);
-typedef _DeOpenBytesC = Pointer<Void> Function(
-    Pointer<Uint8>, IntPtr, Pointer<Int32>);
-typedef _DeOpenBytesD = Pointer<Void> Function(
-    Pointer<Uint8>, int, Pointer<Int32>);
+typedef _DeOpenBytesC =
+    Pointer<Void> Function(Pointer<Uint8>, IntPtr, Pointer<Int32>);
+typedef _DeOpenBytesD =
+    Pointer<Void> Function(Pointer<Uint8>, int, Pointer<Int32>);
 typedef _DeFreeC = Void Function(Pointer<Void>);
 typedef _DeFreeD = void Function(Pointer<Void>);
 typedef _DeBoolC = Bool Function(Pointer<Void>);
 typedef _DeBoolD = bool Function(Pointer<Void>);
 typedef _DeStrC = Pointer<Utf8> Function(Pointer<Void>, Pointer<Int32>);
 typedef _DeStrD = Pointer<Utf8> Function(Pointer<Void>, Pointer<Int32>);
-typedef _DeVersionC = Void Function(
-    Pointer<Void>, Pointer<Uint8>, Pointer<Uint8>);
-typedef _DeVersionD = void Function(
-    Pointer<Void>, Pointer<Uint8>, Pointer<Uint8>);
+typedef _DeVersionC =
+    Void Function(Pointer<Void>, Pointer<Uint8>, Pointer<Uint8>);
+typedef _DeVersionD =
+    void Function(Pointer<Void>, Pointer<Uint8>, Pointer<Uint8>);
 typedef _DeI32C = Int32 Function(Pointer<Void>, Pointer<Int32>);
 typedef _DeI32D = int Function(Pointer<Void>, Pointer<Int32>);
-typedef _DeSetStrC = Int32 Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
+typedef _DeSetStrC =
+    Int32 Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
 typedef _DeSetStrD = int Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
 typedef _DeSaveC = Int32 Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
 typedef _DeSaveD = int Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
-typedef _DeSaveBytesC = Pointer<Uint8> Function(
-    Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>);
-typedef _DeSaveBytesD = Pointer<Uint8> Function(
-    Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>);
-typedef _DeSaveBytesOptsC = Pointer<Uint8> Function(
-    Pointer<Void>, Bool, Bool, Bool, Pointer<IntPtr>, Pointer<Int32>);
-typedef _DeSaveBytesOptsD = Pointer<Uint8> Function(
-    Pointer<Void>, bool, bool, bool, Pointer<IntPtr>, Pointer<Int32>);
-typedef _DeExtractPagesC = Pointer<Uint8> Function(
-    Pointer<Void>, Pointer<Int32>, IntPtr, Pointer<IntPtr>, Pointer<Int32>);
-typedef _DeExtractPagesD = Pointer<Uint8> Function(
-    Pointer<Void>, Pointer<Int32>, int, Pointer<IntPtr>, Pointer<Int32>);
+typedef _DeSaveBytesC =
+    Pointer<Uint8> Function(Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>);
+typedef _DeSaveBytesD =
+    Pointer<Uint8> Function(Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>);
+typedef _DeSaveBytesOptsC =
+    Pointer<Uint8> Function(
+      Pointer<Void>,
+      Bool,
+      Bool,
+      Bool,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _DeSaveBytesOptsD =
+    Pointer<Uint8> Function(
+      Pointer<Void>,
+      bool,
+      bool,
+      bool,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _DeExtractPagesC =
+    Pointer<Uint8> Function(
+      Pointer<Void>,
+      Pointer<Int32>,
+      IntPtr,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _DeExtractPagesD =
+    Pointer<Uint8> Function(
+      Pointer<Void>,
+      Pointer<Int32>,
+      int,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
 typedef _DeConvertPdfAC = Int32 Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _DeConvertPdfAD = int Function(Pointer<Void>, int, Pointer<Int32>);
-typedef _DeSaveEncBytesC = Pointer<Uint8> Function(Pointer<Void>, Pointer<Utf8>,
-    Pointer<Utf8>, Pointer<IntPtr>, Pointer<Int32>);
-typedef _DeSaveEncBytesD = Pointer<Uint8> Function(Pointer<Void>, Pointer<Utf8>,
-    Pointer<Utf8>, Pointer<IntPtr>, Pointer<Int32>);
-typedef _DeMergeBytesC = Int32 Function(
-    Pointer<Void>, Pointer<Uint8>, IntPtr, Pointer<Int32>);
-typedef _DeMergeBytesD = int Function(
-    Pointer<Void>, Pointer<Uint8>, int, Pointer<Int32>);
-typedef _DeEmbedFileC = Int32 Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Uint8>, IntPtr, Pointer<Int32>);
-typedef _DeEmbedFileD = int Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Uint8>, int, Pointer<Int32>);
+typedef _DeSaveEncBytesC =
+    Pointer<Uint8> Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _DeSaveEncBytesD =
+    Pointer<Uint8> Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _DeMergeBytesC =
+    Int32 Function(Pointer<Void>, Pointer<Uint8>, IntPtr, Pointer<Int32>);
+typedef _DeMergeBytesD =
+    int Function(Pointer<Void>, Pointer<Uint8>, int, Pointer<Int32>);
+typedef _DeEmbedFileC =
+    Int32 Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Uint8>,
+      IntPtr,
+      Pointer<Int32>,
+    );
+typedef _DeEmbedFileD =
+    int Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Uint8>,
+      int,
+      Pointer<Int32>,
+    );
 typedef _DeUsizeI32C = Int32 Function(Pointer<Void>, IntPtr, Pointer<Int32>);
 typedef _DeUsizeI32D = int Function(Pointer<Void>, int, Pointer<Int32>);
 typedef _DeI32I32C = Int32 Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _DeI32I32D = int Function(Pointer<Void>, int, Pointer<Int32>);
-typedef _DeI32I32I32C = Int32 Function(
-    Pointer<Void>, Int32, Int32, Pointer<Int32>);
+typedef _DeI32I32I32C =
+    Int32 Function(Pointer<Void>, Int32, Int32, Pointer<Int32>);
 typedef _DeI32I32I32D = int Function(Pointer<Void>, int, int, Pointer<Int32>);
-typedef _DeRotateByC = Int32 Function(
-    Pointer<Void>, IntPtr, Int32, Pointer<Int32>);
+typedef _DeRotateByC =
+    Int32 Function(Pointer<Void>, IntPtr, Int32, Pointer<Int32>);
 typedef _DeRotateByD = int Function(Pointer<Void>, int, int, Pointer<Int32>);
-typedef _DeGetBoxC = Int32 Function(Pointer<Void>, IntPtr, Pointer<Double>,
-    Pointer<Double>, Pointer<Double>, Pointer<Double>, Pointer<Int32>);
-typedef _DeGetBoxD = int Function(Pointer<Void>, int, Pointer<Double>,
-    Pointer<Double>, Pointer<Double>, Pointer<Double>, Pointer<Int32>);
-typedef _DeSetBoxC = Int32 Function(
-    Pointer<Void>, IntPtr, Double, Double, Double, Double, Pointer<Int32>);
-typedef _DeSetBoxD = int Function(
-    Pointer<Void>, int, double, double, double, double, Pointer<Int32>);
-typedef _DeEraseRegionsC = Int32 Function(
-    Pointer<Void>, IntPtr, Pointer<Double>, IntPtr, Pointer<Int32>);
-typedef _DeEraseRegionsD = int Function(
-    Pointer<Void>, int, Pointer<Double>, int, Pointer<Int32>);
-typedef _DeEraseRegionC = Int32 Function(
-    Pointer<Void>, Int32, Float, Float, Float, Float, Pointer<Int32>);
-typedef _DeEraseRegionD = int Function(
-    Pointer<Void>, int, double, double, double, double, Pointer<Int32>);
+typedef _PageBoxC =
+    Void Function(
+      Pointer<Void>,
+      Int32,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Int32>,
+    );
+typedef _PageBoxD =
+    void Function(
+      Pointer<Void>,
+      int,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Int32>,
+    );
+typedef _DeGetBoxC =
+    Int32 Function(
+      Pointer<Void>,
+      IntPtr,
+      Pointer<Double>,
+      Pointer<Double>,
+      Pointer<Double>,
+      Pointer<Double>,
+      Pointer<Int32>,
+    );
+typedef _DeGetBoxD =
+    int Function(
+      Pointer<Void>,
+      int,
+      Pointer<Double>,
+      Pointer<Double>,
+      Pointer<Double>,
+      Pointer<Double>,
+      Pointer<Int32>,
+    );
+typedef _DeSetBoxC =
+    Int32 Function(
+      Pointer<Void>,
+      IntPtr,
+      Double,
+      Double,
+      Double,
+      Double,
+      Pointer<Int32>,
+    );
+typedef _DeSetBoxD =
+    int Function(
+      Pointer<Void>,
+      int,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Int32>,
+    );
+typedef _DeEraseRegionsC =
+    Int32 Function(
+      Pointer<Void>,
+      IntPtr,
+      Pointer<Double>,
+      IntPtr,
+      Pointer<Int32>,
+    );
+typedef _DeEraseRegionsD =
+    int Function(Pointer<Void>, int, Pointer<Double>, int, Pointer<Int32>);
+typedef _DeEraseRegionC =
+    Int32 Function(
+      Pointer<Void>,
+      Int32,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Int32>,
+    );
+typedef _DeEraseRegionD =
+    int Function(
+      Pointer<Void>,
+      int,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Int32>,
+    );
 typedef _DeIsMarkedC = Int32 Function(Pointer<Void>, IntPtr);
 typedef _DeIsMarkedD = int Function(Pointer<Void>, int);
-typedef _DeCropMarginsC = Int32 Function(
-    Pointer<Void>, Float, Float, Float, Float, Pointer<Int32>);
-typedef _DeCropMarginsD = int Function(
-    Pointer<Void>, double, double, double, double, Pointer<Int32>);
-typedef _DeMergeFromC = Int32 Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
-typedef _DeMergeFromD = int Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
-typedef _DeSaveEncC = Int32 Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
-typedef _DeSaveEncD = int Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
-typedef _DeSetFormC = Int32 Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
-typedef _DeSetFormD = int Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
+typedef _DeCropMarginsC =
+    Int32 Function(Pointer<Void>, Float, Float, Float, Float, Pointer<Int32>);
+typedef _DeCropMarginsD =
+    int Function(Pointer<Void>, double, double, double, double, Pointer<Int32>);
+typedef _DeMergeFromC =
+    Int32 Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
+typedef _DeMergeFromD =
+    int Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
+typedef _DeSaveEncC =
+    Int32 Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _DeSaveEncD =
+    int Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _DeSetFormC =
+    Int32 Function(Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
+typedef _DeSetFormD =
+    int Function(Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
 typedef _DeWarnCountC = Int32 Function(Pointer<Void>);
 typedef _DeWarnCountD = int Function(Pointer<Void>);
 typedef _DeWarnC = Pointer<Utf8> Function(Pointer<Void>, Int32, Pointer<Int32>);
@@ -257,10 +472,15 @@ typedef _DeWarnD = Pointer<Utf8> Function(Pointer<Void>, int, Pointer<Int32>);
 // EmbeddedFont
 typedef _EfFromFileC = Pointer<Void> Function(Pointer<Utf8>, Pointer<Int32>);
 typedef _EfFromFileD = Pointer<Void> Function(Pointer<Utf8>, Pointer<Int32>);
-typedef _EfFromBytesC = Pointer<Void> Function(
-    Pointer<Uint8>, IntPtr, Pointer<Utf8>, Pointer<Int32>);
-typedef _EfFromBytesD = Pointer<Void> Function(
-    Pointer<Uint8>, int, Pointer<Utf8>, Pointer<Int32>);
+typedef _EfFromBytesC =
+    Pointer<Void> Function(
+      Pointer<Uint8>,
+      IntPtr,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _EfFromBytesD =
+    Pointer<Void> Function(Pointer<Uint8>, int, Pointer<Utf8>, Pointer<Int32>);
 typedef _EfFreeC = Void Function(Pointer<Void>);
 typedef _EfFreeD = void Function(Pointer<Void>);
 
@@ -269,39 +489,67 @@ typedef _DbCreateC = Pointer<Void> Function(Pointer<Int32>);
 typedef _DbCreateD = Pointer<Void> Function(Pointer<Int32>);
 typedef _DbFreeC = Void Function(Pointer<Void>);
 typedef _DbFreeD = void Function(Pointer<Void>);
-typedef _DbSetStrC = Int32 Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
+typedef _DbSetStrC =
+    Int32 Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
 typedef _DbSetStrD = int Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
 typedef _DbStatus0C = Int32 Function(Pointer<Void>, Pointer<Int32>);
 typedef _DbStatus0D = int Function(Pointer<Void>, Pointer<Int32>);
-typedef _DbRoleMapC = Int32 Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
-typedef _DbRoleMapD = int Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
-typedef _DbRegisterFontC = Int32 Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Void>, Pointer<Int32>);
-typedef _DbRegisterFontD = int Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Void>, Pointer<Int32>);
+typedef _DbNamedDestC =
+    Int32 Function(Pointer<Void>, Pointer<Utf8>, Size, Pointer<Int32>);
+typedef _DbNamedDestD =
+    int Function(Pointer<Void>, Pointer<Utf8>, int, Pointer<Int32>);
+typedef _DbRoleMapC =
+    Int32 Function(Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
+typedef _DbRoleMapD =
+    int Function(Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
+typedef _DbRegisterFontC =
+    Int32 Function(Pointer<Void>, Pointer<Utf8>, Pointer<Void>, Pointer<Int32>);
+typedef _DbRegisterFontD =
+    int Function(Pointer<Void>, Pointer<Utf8>, Pointer<Void>, Pointer<Int32>);
 typedef _DbPageC = Pointer<Void> Function(Pointer<Void>, Pointer<Int32>);
 typedef _DbPageD = Pointer<Void> Function(Pointer<Void>, Pointer<Int32>);
-typedef _DbPageSizeC = Pointer<Void> Function(
-    Pointer<Void>, Float, Float, Pointer<Int32>);
-typedef _DbPageSizeD = Pointer<Void> Function(
-    Pointer<Void>, double, double, Pointer<Int32>);
-typedef _DbBuildC = Pointer<Uint8> Function(
-    Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>);
-typedef _DbBuildD = Pointer<Uint8> Function(
-    Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>);
+typedef _DbPageSizeC =
+    Pointer<Void> Function(Pointer<Void>, Float, Float, Pointer<Int32>);
+typedef _DbPageSizeD =
+    Pointer<Void> Function(Pointer<Void>, double, double, Pointer<Int32>);
+typedef _DbBuildC =
+    Pointer<Uint8> Function(Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>);
+typedef _DbBuildD =
+    Pointer<Uint8> Function(Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>);
 typedef _DbSaveC = Int32 Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
 typedef _DbSaveD = int Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
-typedef _DbSaveEncC = Int32 Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
-typedef _DbSaveEncD = int Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
-typedef _DbToBytesEncC = Pointer<Uint8> Function(Pointer<Void>, Pointer<Utf8>,
-    Pointer<Utf8>, Pointer<IntPtr>, Pointer<Int32>);
-typedef _DbToBytesEncD = Pointer<Uint8> Function(Pointer<Void>, Pointer<Utf8>,
-    Pointer<Utf8>, Pointer<IntPtr>, Pointer<Int32>);
+typedef _DbSaveEncC =
+    Int32 Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _DbSaveEncD =
+    int Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _DbToBytesEncC =
+    Pointer<Uint8> Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _DbToBytesEncD =
+    Pointer<Uint8> Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
 
 // PageBuilder — grouped by C signature shape.
 typedef _PbFreeC = Void Function(Pointer<Void>);
@@ -310,1073 +558,1759 @@ typedef _PbStatus0C = Int32 Function(Pointer<Void>, Pointer<Int32>);
 typedef _PbStatus0D = int Function(Pointer<Void>, Pointer<Int32>);
 typedef _PbStrC = Int32 Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
 typedef _PbStrD = int Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbFontC = Int32 Function(
-    Pointer<Void>, Pointer<Utf8>, Float, Pointer<Int32>);
-typedef _PbFontD = int Function(
-    Pointer<Void>, Pointer<Utf8>, double, Pointer<Int32>);
+typedef _PbFontC =
+    Int32 Function(Pointer<Void>, Pointer<Utf8>, Float, Pointer<Int32>);
+typedef _PbFontD =
+    int Function(Pointer<Void>, Pointer<Utf8>, double, Pointer<Int32>);
 typedef _PbAtC = Int32 Function(Pointer<Void>, Float, Float, Pointer<Int32>);
 typedef _PbAtD = int Function(Pointer<Void>, double, double, Pointer<Int32>);
-typedef _PbHeadingC = Int32 Function(
-    Pointer<Void>, Uint8, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbHeadingD = int Function(
-    Pointer<Void>, int, Pointer<Utf8>, Pointer<Int32>);
+typedef _PbHeadingC =
+    Int32 Function(Pointer<Void>, Uint8, Pointer<Utf8>, Pointer<Int32>);
+typedef _PbHeadingD =
+    int Function(Pointer<Void>, int, Pointer<Utf8>, Pointer<Int32>);
 typedef _PbSpaceC = Int32 Function(Pointer<Void>, Float, Pointer<Int32>);
 typedef _PbSpaceD = int Function(Pointer<Void>, double, Pointer<Int32>);
 typedef _PbLinkPageC = Int32 Function(Pointer<Void>, IntPtr, Pointer<Int32>);
 typedef _PbLinkPageD = int Function(Pointer<Void>, int, Pointer<Int32>);
-typedef _PbRgbC = Int32 Function(
-    Pointer<Void>, Float, Float, Float, Pointer<Int32>);
-typedef _PbRgbD = int Function(
-    Pointer<Void>, double, double, double, Pointer<Int32>);
-typedef _PbStickyAtC = Int32 Function(
-    Pointer<Void>, Float, Float, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbStickyAtD = int Function(
-    Pointer<Void>, double, double, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbFreetextC = Int32 Function(
-    Pointer<Void>, Float, Float, Float, Float, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbFreetextD = int Function(Pointer<Void>, double, double, double,
-    double, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbImageC = Int32 Function(Pointer<Void>, Pointer<Uint8>, IntPtr, Float,
-    Float, Float, Float, Pointer<Int32>);
-typedef _PbImageD = int Function(Pointer<Void>, Pointer<Uint8>, int, double,
-    double, double, double, Pointer<Int32>);
-typedef _PbImageAltC = Int32 Function(Pointer<Void>, Pointer<Uint8>, IntPtr,
-    Float, Float, Float, Float, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbImageAltD = int Function(Pointer<Void>, Pointer<Uint8>, int, double,
-    double, double, double, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbRectC = Int32 Function(
-    Pointer<Void>, Float, Float, Float, Float, Pointer<Int32>);
-typedef _PbRectD = int Function(
-    Pointer<Void>, double, double, double, double, Pointer<Int32>);
-typedef _PbFilledRectC = Int32 Function(Pointer<Void>, Float, Float, Float,
-    Float, Float, Float, Float, Pointer<Int32>);
-typedef _PbFilledRectD = int Function(Pointer<Void>, double, double, double,
-    double, double, double, double, Pointer<Int32>);
-typedef _PbLineC = Int32 Function(
-    Pointer<Void>, Float, Float, Float, Float, Pointer<Int32>);
-typedef _PbLineD = int Function(
-    Pointer<Void>, double, double, double, double, Pointer<Int32>);
-typedef _PbStrokeRectC = Int32 Function(Pointer<Void>, Float, Float, Float,
-    Float, Float, Float, Float, Float, Pointer<Int32>);
-typedef _PbStrokeRectD = int Function(Pointer<Void>, double, double, double,
-    double, double, double, double, double, Pointer<Int32>);
-typedef _PbStrokeLineC = Int32 Function(Pointer<Void>, Float, Float, Float,
-    Float, Float, Float, Float, Float, Pointer<Int32>);
-typedef _PbStrokeLineD = int Function(Pointer<Void>, double, double, double,
-    double, double, double, double, double, Pointer<Int32>);
-typedef _PbStrokeRectDashedC = Int32 Function(
-    Pointer<Void>,
-    Float,
-    Float,
-    Float,
-    Float,
-    Float,
-    Float,
-    Float,
-    Float,
-    Pointer<Float>,
-    IntPtr,
-    Float,
-    Pointer<Int32>);
-typedef _PbStrokeRectDashedD = int Function(
-    Pointer<Void>,
-    double,
-    double,
-    double,
-    double,
-    double,
-    double,
-    double,
-    double,
-    Pointer<Float>,
-    int,
-    double,
-    Pointer<Int32>);
-typedef _PbTextInRectC = Int32 Function(Pointer<Void>, Float, Float, Float,
-    Float, Pointer<Utf8>, Int32, Pointer<Int32>);
-typedef _PbTextInRectD = int Function(Pointer<Void>, double, double, double,
-    double, Pointer<Utf8>, int, Pointer<Int32>);
-typedef _PbFootnoteC = Int32 Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbFootnoteD = int Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbColumnsC = Int32 Function(
-    Pointer<Void>, Uint32, Float, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbColumnsD = int Function(
-    Pointer<Void>, int, double, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbInlineColorC = Int32 Function(
-    Pointer<Void>, Float, Float, Float, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbInlineColorD = int Function(
-    Pointer<Void>, double, double, double, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbBarcode1dC = Int32 Function(Pointer<Void>, Int32, Pointer<Utf8>,
-    Float, Float, Float, Float, Pointer<Int32>);
-typedef _PbBarcode1dD = int Function(Pointer<Void>, int, Pointer<Utf8>, double,
-    double, double, double, Pointer<Int32>);
-typedef _PbBarcodeQrC = Int32 Function(
-    Pointer<Void>, Pointer<Utf8>, Float, Float, Float, Pointer<Int32>);
-typedef _PbBarcodeQrD = int Function(
-    Pointer<Void>, Pointer<Utf8>, double, double, double, Pointer<Int32>);
-typedef _PbTextFieldC = Int32 Function(Pointer<Void>, Pointer<Utf8>, Float,
-    Float, Float, Float, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbTextFieldD = int Function(Pointer<Void>, Pointer<Utf8>, double,
-    double, double, double, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbCheckboxC = Int32 Function(Pointer<Void>, Pointer<Utf8>, Float,
-    Float, Float, Float, Int32, Pointer<Int32>);
-typedef _PbCheckboxD = int Function(Pointer<Void>, Pointer<Utf8>, double,
-    double, double, double, int, Pointer<Int32>);
-typedef _PbSigFieldC = Int32 Function(
-    Pointer<Void>, Pointer<Utf8>, Float, Float, Float, Float, Pointer<Int32>);
-typedef _PbSigFieldD = int Function(Pointer<Void>, Pointer<Utf8>, double,
-    double, double, double, Pointer<Int32>);
-typedef _PbPushButtonC = Int32 Function(Pointer<Void>, Pointer<Utf8>, Float,
-    Float, Float, Float, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbPushButtonD = int Function(Pointer<Void>, Pointer<Utf8>, double,
-    double, double, double, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbComboBoxC = Int32 Function(
-    Pointer<Void>,
-    Pointer<Utf8>,
-    Float,
-    Float,
-    Float,
-    Float,
-    Pointer<Pointer<Utf8>>,
-    IntPtr,
-    Pointer<Utf8>,
-    Pointer<Int32>);
-typedef _PbComboBoxD = int Function(
-    Pointer<Void>,
-    Pointer<Utf8>,
-    double,
-    double,
-    double,
-    double,
-    Pointer<Pointer<Utf8>>,
-    int,
-    Pointer<Utf8>,
-    Pointer<Int32>);
-typedef _PbRadioGroupC = Int32 Function(
-    Pointer<Void>,
-    Pointer<Utf8>,
-    Pointer<Pointer<Utf8>>,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Float>,
-    IntPtr,
-    Pointer<Utf8>,
-    Pointer<Int32>);
-typedef _PbRadioGroupD = int Function(
-    Pointer<Void>,
-    Pointer<Utf8>,
-    Pointer<Pointer<Utf8>>,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Float>,
-    int,
-    Pointer<Utf8>,
-    Pointer<Int32>);
-typedef _PbStampC = Int32 Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
+typedef _PbRgbC =
+    Int32 Function(Pointer<Void>, Float, Float, Float, Pointer<Int32>);
+typedef _PbRgbD =
+    int Function(Pointer<Void>, double, double, double, Pointer<Int32>);
+typedef _PbStickyAtC =
+    Int32 Function(Pointer<Void>, Float, Float, Pointer<Utf8>, Pointer<Int32>);
+typedef _PbStickyAtD =
+    int Function(Pointer<Void>, double, double, Pointer<Utf8>, Pointer<Int32>);
+typedef _PbFreetextC =
+    Int32 Function(
+      Pointer<Void>,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _PbFreetextD =
+    int Function(
+      Pointer<Void>,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _PbImageC =
+    Int32 Function(
+      Pointer<Void>,
+      Pointer<Uint8>,
+      IntPtr,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Int32>,
+    );
+typedef _PbImageD =
+    int Function(
+      Pointer<Void>,
+      Pointer<Uint8>,
+      int,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Int32>,
+    );
+typedef _PbImageAltC =
+    Int32 Function(
+      Pointer<Void>,
+      Pointer<Uint8>,
+      IntPtr,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _PbImageAltD =
+    int Function(
+      Pointer<Void>,
+      Pointer<Uint8>,
+      int,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _PbRectC =
+    Int32 Function(Pointer<Void>, Float, Float, Float, Float, Pointer<Int32>);
+typedef _PbRectD =
+    int Function(Pointer<Void>, double, double, double, double, Pointer<Int32>);
+typedef _PbFilledRectC =
+    Int32 Function(
+      Pointer<Void>,
+      Float,
+      Float,
+      Float,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Int32>,
+    );
+typedef _PbFilledRectD =
+    int Function(
+      Pointer<Void>,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Int32>,
+    );
+typedef _PbLineC =
+    Int32 Function(Pointer<Void>, Float, Float, Float, Float, Pointer<Int32>);
+typedef _PbLineD =
+    int Function(Pointer<Void>, double, double, double, double, Pointer<Int32>);
+typedef _PbStrokeRectC =
+    Int32 Function(
+      Pointer<Void>,
+      Float,
+      Float,
+      Float,
+      Float,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Int32>,
+    );
+typedef _PbStrokeRectD =
+    int Function(
+      Pointer<Void>,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Int32>,
+    );
+typedef _PbStrokeLineC =
+    Int32 Function(
+      Pointer<Void>,
+      Float,
+      Float,
+      Float,
+      Float,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Int32>,
+    );
+typedef _PbStrokeLineD =
+    int Function(
+      Pointer<Void>,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Int32>,
+    );
+typedef _PbStrokeRectDashedC =
+    Int32 Function(
+      Pointer<Void>,
+      Float,
+      Float,
+      Float,
+      Float,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Float>,
+      IntPtr,
+      Float,
+      Pointer<Int32>,
+    );
+typedef _PbStrokeRectDashedD =
+    int Function(
+      Pointer<Void>,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Float>,
+      int,
+      double,
+      Pointer<Int32>,
+    );
+typedef _PbTextInRectC =
+    Int32 Function(
+      Pointer<Void>,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Utf8>,
+      Int32,
+      Pointer<Int32>,
+    );
+typedef _PbTextInRectD =
+    int Function(
+      Pointer<Void>,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Utf8>,
+      int,
+      Pointer<Int32>,
+    );
+typedef _PbFootnoteC =
+    Int32 Function(Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
+typedef _PbFootnoteD =
+    int Function(Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
+typedef _PbColumnsC =
+    Int32 Function(Pointer<Void>, Uint32, Float, Pointer<Utf8>, Pointer<Int32>);
+typedef _PbColumnsD =
+    int Function(Pointer<Void>, int, double, Pointer<Utf8>, Pointer<Int32>);
+typedef _PbInlineColorC =
+    Int32 Function(
+      Pointer<Void>,
+      Float,
+      Float,
+      Float,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _PbInlineColorD =
+    int Function(
+      Pointer<Void>,
+      double,
+      double,
+      double,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _PbBarcode1dC =
+    Int32 Function(
+      Pointer<Void>,
+      Int32,
+      Pointer<Utf8>,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Int32>,
+    );
+typedef _PbBarcode1dD =
+    int Function(
+      Pointer<Void>,
+      int,
+      Pointer<Utf8>,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Int32>,
+    );
+typedef _PbBarcodeQrC =
+    Int32 Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Float,
+      Float,
+      Float,
+      Pointer<Int32>,
+    );
+typedef _PbBarcodeQrD =
+    int Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      double,
+      double,
+      double,
+      Pointer<Int32>,
+    );
+typedef _PbTextFieldC =
+    Int32 Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _PbTextFieldD =
+    int Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _PbCheckboxC =
+    Int32 Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Float,
+      Float,
+      Float,
+      Float,
+      Int32,
+      Pointer<Int32>,
+    );
+typedef _PbCheckboxD =
+    int Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      double,
+      double,
+      double,
+      double,
+      int,
+      Pointer<Int32>,
+    );
+typedef _PbSigFieldC =
+    Int32 Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Int32>,
+    );
+typedef _PbSigFieldD =
+    int Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Int32>,
+    );
+typedef _PbPushButtonC =
+    Int32 Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _PbPushButtonD =
+    int Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _PbComboBoxC =
+    Int32 Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Pointer<Utf8>>,
+      IntPtr,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _PbComboBoxD =
+    int Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Pointer<Utf8>>,
+      int,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _PbRadioGroupC =
+    Int32 Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Pointer<Utf8>>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      IntPtr,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _PbRadioGroupD =
+    int Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Pointer<Utf8>>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      int,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _PbStampC =
+    Int32 Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
 typedef _PbStampD = int Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
-typedef _PbTableC = Int32 Function(Pointer<Void>, IntPtr, Pointer<Float>,
-    Pointer<Int32>, IntPtr, Pointer<Pointer<Utf8>>, Int32, Pointer<Int32>);
-typedef _PbTableD = int Function(Pointer<Void>, int, Pointer<Float>,
-    Pointer<Int32>, int, Pointer<Pointer<Utf8>>, int, Pointer<Int32>);
+typedef _PbTableC =
+    Int32 Function(
+      Pointer<Void>,
+      IntPtr,
+      Pointer<Float>,
+      Pointer<Int32>,
+      IntPtr,
+      Pointer<Pointer<Utf8>>,
+      Int32,
+      Pointer<Int32>,
+    );
+typedef _PbTableD =
+    int Function(
+      Pointer<Void>,
+      int,
+      Pointer<Float>,
+      Pointer<Int32>,
+      int,
+      Pointer<Pointer<Utf8>>,
+      int,
+      Pointer<Int32>,
+    );
 
 /// Resolved native library + bound functions (loaded once).
 class _Native {
   _Native(this.lib)
-      : open = lib.lookupFunction<_OpenC, _OpenD>('pdf_document_open'),
-        openBytes = lib.lookupFunction<_OpenBytesC, _OpenBytesD>(
-            'pdf_document_open_from_bytes'),
-        openPw = lib.lookupFunction<_OpenPwC, _OpenPwD>(
-            'pdf_document_open_with_password'),
-        docFree = lib.lookupFunction<_FreeC, _FreeD>('pdf_document_free'),
-        pageCount = lib.lookupFunction<_PageCountC, _PageCountD>(
-            'pdf_document_get_page_count'),
-        version = lib
-            .lookupFunction<_VersionC, _VersionD>('pdf_document_get_version'),
-        isEncrypted =
-            lib.lookupFunction<_BoolC, _BoolD>('pdf_document_is_encrypted'),
-        hasTree = lib
-            .lookupFunction<_BoolC, _BoolD>('pdf_document_has_structure_tree'),
-        extractText =
-            lib.lookupFunction<_TextC, _TextD>('pdf_document_extract_text'),
-        toPlain =
-            lib.lookupFunction<_TextC, _TextD>('pdf_document_to_plain_text'),
-        toMd = lib.lookupFunction<_TextC, _TextD>('pdf_document_to_markdown'),
-        toHtml = lib.lookupFunction<_TextC, _TextD>('pdf_document_to_html'),
-        toMdAll = lib.lookupFunction<_TextAllC, _TextAllD>(
-            'pdf_document_to_markdown_all'),
-        toHtmlAll = lib
-            .lookupFunction<_TextAllC, _TextAllD>('pdf_document_to_html_all'),
-        toPlainAll = lib.lookupFunction<_TextAllC, _TextAllD>(
-            'pdf_document_to_plain_text_all'),
-        authenticate =
-            lib.lookupFunction<_AuthC, _AuthD>('pdf_document_authenticate'),
-        structJson = lib.lookupFunction<_TextC, _TextD>(
-            'pdf_document_extract_structured_to_json'),
-        fromMarkdown =
-            lib.lookupFunction<_FromStrC, _OpenD>('pdf_from_markdown'),
-        fromHtml = lib.lookupFunction<_FromStrC, _OpenD>('pdf_from_html'),
-        fromText = lib.lookupFunction<_FromStrC, _OpenD>('pdf_from_text'),
-        pdfFree = lib.lookupFunction<_FreeC, _FreeD>('pdf_free'),
-        save = lib.lookupFunction<_SaveC, _SaveD>('pdf_save'),
-        saveBytes =
-            lib.lookupFunction<_SaveBytesC, _SaveBytesD>('pdf_save_to_bytes'),
-        freeString =
-            lib.lookupFunction<_FreeStringC, _FreeStringD>('free_string'),
-        freeBytes = lib.lookupFunction<_FreeBytesC, _FreeBytesD>('free_bytes'),
-        // chars
-        extractChars = lib
-            .lookupFunction<_ExtractC, _ExtractD>('pdf_document_extract_chars'),
-        charCount = lib
-            .lookupFunction<_ListCountC, _ListCountD>('pdf_oxide_char_count'),
-        charGetChar =
-            lib.lookupFunction<_ListU32C, _ListU32D>('pdf_oxide_char_get_char'),
-        charGetBbox = lib
-            .lookupFunction<_ListBboxC, _ListBboxD>('pdf_oxide_char_get_bbox'),
-        charGetFontName = lib.lookupFunction<_ListStrC, _ListStrD>(
-            'pdf_oxide_char_get_font_name'),
-        charGetFontSize = lib.lookupFunction<_ListF32C, _ListF32D>(
-            'pdf_oxide_char_get_font_size'),
-        charListFree = lib
-            .lookupFunction<_ListFreeC, _ListFreeD>('pdf_oxide_char_list_free'),
-        // words
-        extractWords = lib
-            .lookupFunction<_ExtractC, _ExtractD>('pdf_document_extract_words'),
-        wordCount = lib
-            .lookupFunction<_ListCountC, _ListCountD>('pdf_oxide_word_count'),
-        wordGetText =
-            lib.lookupFunction<_ListStrC, _ListStrD>('pdf_oxide_word_get_text'),
-        wordGetBbox = lib
-            .lookupFunction<_ListBboxC, _ListBboxD>('pdf_oxide_word_get_bbox'),
-        wordGetFontName = lib.lookupFunction<_ListStrC, _ListStrD>(
-            'pdf_oxide_word_get_font_name'),
-        wordGetFontSize = lib.lookupFunction<_ListF32C, _ListF32D>(
-            'pdf_oxide_word_get_font_size'),
-        wordIsBold = lib
-            .lookupFunction<_ListBoolC, _ListBoolD>('pdf_oxide_word_is_bold'),
-        wordGetSequence = lib.lookupFunction<_ListI64C, _ListI64D>(
-            'pdf_oxide_word_get_sequence'),
-        wordGetRotation = lib.lookupFunction<_ListF32C, _ListF32D>(
-            'pdf_oxide_word_get_rotation'),
-        wordListFree = lib
-            .lookupFunction<_ListFreeC, _ListFreeD>('pdf_oxide_word_list_free'),
-        // text lines
-        extractLines = lib.lookupFunction<_ExtractC, _ExtractD>(
-            'pdf_document_extract_text_lines'),
-        lineCount = lib
-            .lookupFunction<_ListCountC, _ListCountD>('pdf_oxide_line_count'),
-        lineGetText =
-            lib.lookupFunction<_ListStrC, _ListStrD>('pdf_oxide_line_get_text'),
-        lineGetBbox = lib
-            .lookupFunction<_ListBboxC, _ListBboxD>('pdf_oxide_line_get_bbox'),
-        lineGetWordCount = lib.lookupFunction<_ListI32C, _ListI32D>(
-            'pdf_oxide_line_get_word_count'),
-        lineListFree = lib
-            .lookupFunction<_ListFreeC, _ListFreeD>('pdf_oxide_line_list_free'),
-        // tables
-        extractTables = lib.lookupFunction<_ExtractC, _ExtractD>(
-            'pdf_document_extract_tables'),
-        tableCount = lib
-            .lookupFunction<_ListCountC, _ListCountD>('pdf_oxide_table_count'),
-        tableGetRowCount = lib.lookupFunction<_ListI32C, _ListI32D>(
-            'pdf_oxide_table_get_row_count'),
-        tableGetColCount = lib.lookupFunction<_ListI32C, _ListI32D>(
-            'pdf_oxide_table_get_col_count'),
-        tableGetCellText =
-            lib.lookupFunction<_CellC, _CellD>('pdf_oxide_table_get_cell_text'),
-        tableHasHeader = lib.lookupFunction<_ListBoolC, _ListBoolD>(
-            'pdf_oxide_table_has_header'),
-        tableListFree = lib.lookupFunction<_ListFreeC, _ListFreeD>(
-            'pdf_oxide_table_list_free'),
-        // fonts
-        extractFonts = lib.lookupFunction<_ExtractC, _ExtractD>(
-            'pdf_document_get_embedded_fonts'),
-        fontCount = lib
-            .lookupFunction<_ListCountC, _ListCountD>('pdf_oxide_font_count'),
-        fontGetName =
-            lib.lookupFunction<_ListStrC, _ListStrD>('pdf_oxide_font_get_name'),
-        fontGetType =
-            lib.lookupFunction<_ListStrC, _ListStrD>('pdf_oxide_font_get_type'),
-        fontGetEncoding = lib.lookupFunction<_ListStrC, _ListStrD>(
-            'pdf_oxide_font_get_encoding'),
-        fontIsEmbedded = lib
-            .lookupFunction<_ListI32C, _ListI32D>('pdf_oxide_font_is_embedded'),
-        fontIsSubset = lib
-            .lookupFunction<_ListI32C, _ListI32D>('pdf_oxide_font_is_subset'),
-        fontListFree = lib
-            .lookupFunction<_ListFreeC, _ListFreeD>('pdf_oxide_font_list_free'),
-        // images
-        extractImages = lib.lookupFunction<_ExtractC, _ExtractD>(
-            'pdf_document_get_embedded_images'),
-        imageCount = lib
-            .lookupFunction<_ListCountC, _ListCountD>('pdf_oxide_image_count'),
-        imageGetWidth = lib
-            .lookupFunction<_ListI32C, _ListI32D>('pdf_oxide_image_get_width'),
-        imageGetHeight = lib
-            .lookupFunction<_ListI32C, _ListI32D>('pdf_oxide_image_get_height'),
-        imageGetBitsPerComponent = lib.lookupFunction<_ListI32C, _ListI32D>(
-            'pdf_oxide_image_get_bits_per_component'),
-        imageGetFormat = lib
-            .lookupFunction<_ListStrC, _ListStrD>('pdf_oxide_image_get_format'),
-        imageGetColorspace = lib.lookupFunction<_ListStrC, _ListStrD>(
-            'pdf_oxide_image_get_colorspace'),
-        imageGetData = lib.lookupFunction<_ListBytesC, _ListBytesD>(
-            'pdf_oxide_image_get_data'),
-        imageListFree = lib.lookupFunction<_ListFreeC, _ListFreeD>(
-            'pdf_oxide_image_list_free'),
-        // annotations
-        extractAnnotations = lib.lookupFunction<_ExtractC, _ExtractD>(
-            'pdf_document_get_page_annotations'),
-        annotationCount = lib.lookupFunction<_ListCountC, _ListCountD>(
-            'pdf_oxide_annotation_count'),
-        annotationGetType = lib.lookupFunction<_ListStrC, _ListStrD>(
-            'pdf_oxide_annotation_get_type'),
-        annotationGetSubtype = lib.lookupFunction<_ListStrC, _ListStrD>(
-            'pdf_oxide_annotation_get_subtype'),
-        annotationGetContent = lib.lookupFunction<_ListStrC, _ListStrD>(
-            'pdf_oxide_annotation_get_content'),
-        annotationGetAuthor = lib.lookupFunction<_ListStrC, _ListStrD>(
-            'pdf_oxide_annotation_get_author'),
-        annotationGetRect = lib.lookupFunction<_ListBboxC, _ListBboxD>(
-            'pdf_oxide_annotation_get_rect'),
-        annotationGetBorderWidth = lib.lookupFunction<_ListF32C, _ListF32D>(
-            'pdf_oxide_annotation_get_border_width'),
-        annotationListFree = lib.lookupFunction<_ListFreeC, _ListFreeD>(
-            'pdf_oxide_annotation_list_free'),
-        // paths
-        extractPaths = lib
-            .lookupFunction<_ExtractC, _ExtractD>('pdf_document_extract_paths'),
-        pathCount = lib
-            .lookupFunction<_ListCountC, _ListCountD>('pdf_oxide_path_count'),
-        pathGetBbox = lib
-            .lookupFunction<_ListBboxC, _ListBboxD>('pdf_oxide_path_get_bbox'),
-        pathGetRenderedBbox = lib.lookupFunction<_ListBboxC, _ListBboxD>(
-            'pdf_oxide_path_get_rendered_bbox'),
-        pathGetStrokeWidth = lib.lookupFunction<_ListF32C, _ListF32D>(
-            'pdf_oxide_path_get_stroke_width'),
-        pathHasStroke = lib.lookupFunction<_ListBoolC, _ListBoolD>(
-            'pdf_oxide_path_has_stroke'),
-        pathHasFill = lib
-            .lookupFunction<_ListBoolC, _ListBoolD>('pdf_oxide_path_has_fill'),
-        pathGetOperationCount = lib.lookupFunction<_ListI32C, _ListI32D>(
-            'pdf_oxide_path_get_operation_count'),
-        pathListFree = lib
-            .lookupFunction<_ListFreeC, _ListFreeD>('pdf_oxide_path_list_free'),
-        // search
-        searchPage = lib.lookupFunction<_SearchPageC, _SearchPageD>(
-            'pdf_document_search_page'),
-        searchAll = lib.lookupFunction<_SearchAllC, _SearchAllD>(
-            'pdf_document_search_all'),
-        prepareSearch = lib.lookupFunction<_PrepareSearchC, _PrepareSearchD>(
-            'pdf_document_prepare_search'),
-        clearSearchIndex =
-            lib.lookupFunction<_ClearSearchIndexC, _ClearSearchIndexD>(
-                'pdf_document_clear_search_index'),
-        searchResultCount = lib.lookupFunction<_ListCountC, _ListCountD>(
-            'pdf_oxide_search_result_count'),
-        searchResultGetText = lib.lookupFunction<_ListStrC, _ListStrD>(
-            'pdf_oxide_search_result_get_text'),
-        searchResultGetPage = lib.lookupFunction<_ListI32C, _ListI32D>(
-            'pdf_oxide_search_result_get_page'),
-        searchResultGetBbox = lib.lookupFunction<_ListBboxC, _ListBboxD>(
-            'pdf_oxide_search_result_get_bbox'),
-        searchResultFree = lib.lookupFunction<_ListFreeC, _ListFreeD>(
-            'pdf_oxide_search_result_free'),
-        // page rendering (Phase 3)
-        renderPage =
-            lib.lookupFunction<_RenderPageC, _RenderPageD>('pdf_render_page'),
-        renderPageZoom = lib
-            .lookupFunction<_RenderZoomC, _RenderZoomD>('pdf_render_page_zoom'),
-        renderPageThumbnail = lib.lookupFunction<_RenderThumbC, _RenderThumbD>(
-            'pdf_render_page_thumbnail'),
-        renderedImageWidth = lib.lookupFunction<_RenderedDimC, _RenderedDimD>(
-            'pdf_get_rendered_image_width'),
-        renderedImageHeight = lib.lookupFunction<_RenderedDimC, _RenderedDimD>(
-            'pdf_get_rendered_image_height'),
-        renderedImageData = lib.lookupFunction<_RenderedDataC, _RenderedDataD>(
-            'pdf_get_rendered_image_data'),
-        renderedImageSave = lib.lookupFunction<_RenderedSaveC, _RenderedSaveD>(
-            'pdf_save_rendered_image'),
-        renderedImageFree = lib.lookupFunction<_RenderedFreeC, _RenderedFreeD>(
-            'pdf_rendered_image_free'),
-        // document editing
-        deOpen = lib.lookupFunction<_DeOpenC, _DeOpenD>('document_editor_open'),
-        deOpenBytes = lib.lookupFunction<_DeOpenBytesC, _DeOpenBytesD>(
-            'document_editor_open_from_bytes'),
-        deFree = lib.lookupFunction<_DeFreeC, _DeFreeD>('document_editor_free'),
-        deIsModified = lib
-            .lookupFunction<_DeBoolC, _DeBoolD>('document_editor_is_modified'),
-        deGetSourcePath = lib.lookupFunction<_DeStrC, _DeStrD>(
-            'document_editor_get_source_path'),
-        deGetVersion = lib.lookupFunction<_DeVersionC, _DeVersionD>(
-            'document_editor_get_version'),
-        dePageCount = lib
-            .lookupFunction<_DeI32C, _DeI32D>('document_editor_get_page_count'),
-        deGetProducer = lib
-            .lookupFunction<_DeStrC, _DeStrD>('document_editor_get_producer'),
-        deSetProducer = lib.lookupFunction<_DeSetStrC, _DeSetStrD>(
-            'document_editor_set_producer'),
-        deGetCreationDate = lib.lookupFunction<_DeStrC, _DeStrD>(
-            'document_editor_get_creation_date'),
-        deSetCreationDate = lib.lookupFunction<_DeSetStrC, _DeSetStrD>(
-            'document_editor_set_creation_date'),
-        deSave = lib.lookupFunction<_DeSaveC, _DeSaveD>('document_editor_save'),
-        deSaveToBytes = lib.lookupFunction<_DeSaveBytesC, _DeSaveBytesD>(
-            'document_editor_save_to_bytes'),
-        deSaveToBytesWithOptions =
-            lib.lookupFunction<_DeSaveBytesOptsC, _DeSaveBytesOptsD>(
-                'document_editor_save_to_bytes_with_options'),
-        deExtractPagesToBytes =
-            lib.lookupFunction<_DeExtractPagesC, _DeExtractPagesD>(
-                'document_editor_extract_pages_to_bytes'),
-        deConvertToPdfA = lib.lookupFunction<_DeConvertPdfAC, _DeConvertPdfAD>(
-            'document_editor_convert_to_pdf_a'),
-        deSaveEncryptedToBytes =
-            lib.lookupFunction<_DeSaveEncBytesC, _DeSaveEncBytesD>(
-                'document_editor_save_encrypted_to_bytes'),
-        deMergeFromBytes = lib.lookupFunction<_DeMergeBytesC, _DeMergeBytesD>(
-            'document_editor_merge_from_bytes'),
-        deEmbedFile = lib.lookupFunction<_DeEmbedFileC, _DeEmbedFileD>(
-            'document_editor_embed_file'),
-        deApplyPageRedactions = lib.lookupFunction<_DeUsizeI32C, _DeUsizeI32D>(
-            'document_editor_apply_page_redactions'),
-        deApplyAllRedactions = lib.lookupFunction<_DeI32C, _DeI32D>(
-            'document_editor_apply_all_redactions'),
-        deRotateAllPages = lib.lookupFunction<_DeI32I32C, _DeI32I32D>(
-            'document_editor_rotate_all_pages'),
-        deRotatePageBy = lib.lookupFunction<_DeRotateByC, _DeRotateByD>(
-            'document_editor_rotate_page_by'),
-        deGetPageMediaBox = lib.lookupFunction<_DeGetBoxC, _DeGetBoxD>(
-            'document_editor_get_page_media_box'),
-        deSetPageMediaBox = lib.lookupFunction<_DeSetBoxC, _DeSetBoxD>(
-            'document_editor_set_page_media_box'),
-        deGetPageCropBox = lib.lookupFunction<_DeGetBoxC, _DeGetBoxD>(
-            'document_editor_get_page_crop_box'),
-        deSetPageCropBox = lib.lookupFunction<_DeSetBoxC, _DeSetBoxD>(
-            'document_editor_set_page_crop_box'),
-        deEraseRegions = lib.lookupFunction<_DeEraseRegionsC, _DeEraseRegionsD>(
-            'document_editor_erase_regions'),
-        deClearEraseRegions = lib.lookupFunction<_DeUsizeI32C, _DeUsizeI32D>(
-            'document_editor_clear_erase_regions'),
-        deIsPageMarkedForFlatten =
-            lib.lookupFunction<_DeIsMarkedC, _DeIsMarkedD>(
-                'document_editor_is_page_marked_for_flatten'),
-        deUnmarkPageForFlatten = lib.lookupFunction<_DeUsizeI32C, _DeUsizeI32D>(
-            'document_editor_unmark_page_for_flatten'),
-        deIsPageMarkedForRedaction =
-            lib.lookupFunction<_DeIsMarkedC, _DeIsMarkedD>(
-                'document_editor_is_page_marked_for_redaction'),
-        deUnmarkPageForRedaction =
-            lib.lookupFunction<_DeUsizeI32C, _DeUsizeI32D>(
-                'document_editor_unmark_page_for_redaction'),
-        deDeletePage = lib.lookupFunction<_DeI32I32C, _DeI32I32D>(
-            'document_editor_delete_page'),
-        deMovePage = lib.lookupFunction<_DeI32I32I32C, _DeI32I32I32D>(
-            'document_editor_move_page'),
-        deGetPageRotation = lib.lookupFunction<_DeI32I32C, _DeI32I32D>(
-            'document_editor_get_page_rotation'),
-        deSetPageRotation = lib.lookupFunction<_DeI32I32I32C, _DeI32I32I32D>(
-            'document_editor_set_page_rotation'),
-        deEraseRegion = lib.lookupFunction<_DeEraseRegionC, _DeEraseRegionD>(
-            'document_editor_erase_region'),
-        deFlattenAnnotations = lib.lookupFunction<_DeI32I32C, _DeI32I32D>(
-            'document_editor_flatten_annotations'),
-        deFlattenAllAnnotations = lib.lookupFunction<_DeI32C, _DeI32D>(
-            'document_editor_flatten_all_annotations'),
-        deCropMargins = lib.lookupFunction<_DeCropMarginsC, _DeCropMarginsD>(
-            'document_editor_crop_margins'),
-        deMergeFrom = lib.lookupFunction<_DeMergeFromC, _DeMergeFromD>(
-            'document_editor_merge_from'),
-        deSaveEncrypted = lib.lookupFunction<_DeSaveEncC, _DeSaveEncD>(
-            'document_editor_save_encrypted'),
-        deSetFormFieldValue = lib.lookupFunction<_DeSetFormC, _DeSetFormD>(
-            'document_editor_set_form_field_value'),
-        deFlattenForms = lib
-            .lookupFunction<_DeI32C, _DeI32D>('document_editor_flatten_forms'),
-        deFlattenFormsOnPage = lib.lookupFunction<_DeI32I32C, _DeI32I32D>(
-            'document_editor_flatten_forms_on_page'),
-        deFlattenWarningsCount =
-            lib.lookupFunction<_DeWarnCountC, _DeWarnCountD>(
-                'document_editor_flatten_warnings_count'),
-        deFlattenWarning = lib.lookupFunction<_DeWarnC, _DeWarnD>(
-            'document_editor_flatten_warning'),
-        // PDF creation — EmbeddedFont
-        efFromFile = lib.lookupFunction<_EfFromFileC, _EfFromFileD>(
-            'pdf_embedded_font_from_file'),
-        efFromBytes = lib.lookupFunction<_EfFromBytesC, _EfFromBytesD>(
-            'pdf_embedded_font_from_bytes'),
-        efFree =
-            lib.lookupFunction<_EfFreeC, _EfFreeD>('pdf_embedded_font_free'),
-        // PDF creation — DocumentBuilder
-        dbCreate = lib.lookupFunction<_DbCreateC, _DbCreateD>(
-            'pdf_document_builder_create'),
-        dbFree =
-            lib.lookupFunction<_DbFreeC, _DbFreeD>('pdf_document_builder_free'),
-        dbSetTitle = lib.lookupFunction<_DbSetStrC, _DbSetStrD>(
-            'pdf_document_builder_set_title'),
-        dbSetAuthor = lib.lookupFunction<_DbSetStrC, _DbSetStrD>(
-            'pdf_document_builder_set_author'),
-        dbSetSubject = lib.lookupFunction<_DbSetStrC, _DbSetStrD>(
-            'pdf_document_builder_set_subject'),
-        dbSetKeywords = lib.lookupFunction<_DbSetStrC, _DbSetStrD>(
-            'pdf_document_builder_set_keywords'),
-        dbSetCreator = lib.lookupFunction<_DbSetStrC, _DbSetStrD>(
-            'pdf_document_builder_set_creator'),
-        dbOnOpen = lib.lookupFunction<_DbSetStrC, _DbSetStrD>(
-            'pdf_document_builder_on_open'),
-        dbTaggedPdfUa1 = lib.lookupFunction<_DbStatus0C, _DbStatus0D>(
-            'pdf_document_builder_tagged_pdf_ua1'),
-        dbLanguage = lib.lookupFunction<_DbSetStrC, _DbSetStrD>(
-            'pdf_document_builder_language'),
-        dbRoleMap = lib.lookupFunction<_DbRoleMapC, _DbRoleMapD>(
-            'pdf_document_builder_role_map'),
-        dbRegisterFont = lib.lookupFunction<_DbRegisterFontC, _DbRegisterFontD>(
-            'pdf_document_builder_register_embedded_font'),
-        dbA4Page = lib
-            .lookupFunction<_DbPageC, _DbPageD>('pdf_document_builder_a4_page'),
-        dbLetterPage = lib.lookupFunction<_DbPageC, _DbPageD>(
-            'pdf_document_builder_letter_page'),
-        dbPage = lib.lookupFunction<_DbPageSizeC, _DbPageSizeD>(
-            'pdf_document_builder_page'),
-        dbBuild = lib
-            .lookupFunction<_DbBuildC, _DbBuildD>('pdf_document_builder_build'),
-        dbSave =
-            lib.lookupFunction<_DbSaveC, _DbSaveD>('pdf_document_builder_save'),
-        dbSaveEncrypted = lib.lookupFunction<_DbSaveEncC, _DbSaveEncD>(
-            'pdf_document_builder_save_encrypted'),
-        dbToBytesEncrypted = lib.lookupFunction<_DbToBytesEncC, _DbToBytesEncD>(
-            'pdf_document_builder_to_bytes_encrypted'),
-        // PDF creation — PageBuilder
-        pbFree =
-            lib.lookupFunction<_PbFreeC, _PbFreeD>('pdf_page_builder_free'),
-        pbDone = lib
-            .lookupFunction<_PbStatus0C, _PbStatus0D>('pdf_page_builder_done'),
-        pbFont =
-            lib.lookupFunction<_PbFontC, _PbFontD>('pdf_page_builder_font'),
-        pbAt = lib.lookupFunction<_PbAtC, _PbAtD>('pdf_page_builder_at'),
-        pbText = lib.lookupFunction<_PbStrC, _PbStrD>('pdf_page_builder_text'),
-        pbHeading = lib.lookupFunction<_PbHeadingC, _PbHeadingD>(
-            'pdf_page_builder_heading'),
-        pbParagraph =
-            lib.lookupFunction<_PbStrC, _PbStrD>('pdf_page_builder_paragraph'),
-        pbSpace =
-            lib.lookupFunction<_PbSpaceC, _PbSpaceD>('pdf_page_builder_space'),
-        pbHorizontalRule = lib.lookupFunction<_PbStatus0C, _PbStatus0D>(
-            'pdf_page_builder_horizontal_rule'),
-        pbLinkUrl =
-            lib.lookupFunction<_PbStrC, _PbStrD>('pdf_page_builder_link_url'),
-        pbLinkPage = lib.lookupFunction<_PbLinkPageC, _PbLinkPageD>(
-            'pdf_page_builder_link_page'),
-        pbLinkNamed =
-            lib.lookupFunction<_PbStrC, _PbStrD>('pdf_page_builder_link_named'),
-        pbLinkJavascript = lib.lookupFunction<_PbStrC, _PbStrD>(
-            'pdf_page_builder_link_javascript'),
-        pbOnOpen =
-            lib.lookupFunction<_PbStrC, _PbStrD>('pdf_page_builder_on_open'),
-        pbOnClose =
-            lib.lookupFunction<_PbStrC, _PbStrD>('pdf_page_builder_on_close'),
-        pbFieldKeystroke = lib.lookupFunction<_PbStrC, _PbStrD>(
-            'pdf_page_builder_field_keystroke'),
-        pbFieldFormat = lib
-            .lookupFunction<_PbStrC, _PbStrD>('pdf_page_builder_field_format'),
-        pbFieldValidate = lib.lookupFunction<_PbStrC, _PbStrD>(
-            'pdf_page_builder_field_validate'),
-        pbFieldCalculate = lib.lookupFunction<_PbStrC, _PbStrD>(
-            'pdf_page_builder_field_calculate'),
-        pbHighlight =
-            lib.lookupFunction<_PbRgbC, _PbRgbD>('pdf_page_builder_highlight'),
-        pbUnderline =
-            lib.lookupFunction<_PbRgbC, _PbRgbD>('pdf_page_builder_underline'),
-        pbStrikeout =
-            lib.lookupFunction<_PbRgbC, _PbRgbD>('pdf_page_builder_strikeout'),
-        pbSquiggly =
-            lib.lookupFunction<_PbRgbC, _PbRgbD>('pdf_page_builder_squiggly'),
-        pbStickyNote = lib
-            .lookupFunction<_PbStrC, _PbStrD>('pdf_page_builder_sticky_note'),
-        pbStickyNoteAt = lib.lookupFunction<_PbStickyAtC, _PbStickyAtD>(
-            'pdf_page_builder_sticky_note_at'),
-        pbWatermark =
-            lib.lookupFunction<_PbStrC, _PbStrD>('pdf_page_builder_watermark'),
-        pbWatermarkConfidential = lib.lookupFunction<_PbStatus0C, _PbStatus0D>(
-            'pdf_page_builder_watermark_confidential'),
-        pbWatermarkDraft = lib.lookupFunction<_PbStatus0C, _PbStatus0D>(
-            'pdf_page_builder_watermark_draft'),
-        pbStamp =
-            lib.lookupFunction<_PbStampC, _PbStampD>('pdf_page_builder_stamp'),
-        pbFreetext = lib.lookupFunction<_PbFreetextC, _PbFreetextD>(
-            'pdf_page_builder_freetext'),
-        pbTextField = lib.lookupFunction<_PbTextFieldC, _PbTextFieldD>(
-            'pdf_page_builder_text_field'),
-        pbCheckbox = lib.lookupFunction<_PbCheckboxC, _PbCheckboxD>(
-            'pdf_page_builder_checkbox'),
-        pbComboBox = lib.lookupFunction<_PbComboBoxC, _PbComboBoxD>(
-            'pdf_page_builder_combo_box'),
-        pbRadioGroup = lib.lookupFunction<_PbRadioGroupC, _PbRadioGroupD>(
-            'pdf_page_builder_radio_group'),
-        pbPushButton = lib.lookupFunction<_PbPushButtonC, _PbPushButtonD>(
-            'pdf_page_builder_push_button'),
-        pbSignatureField = lib.lookupFunction<_PbSigFieldC, _PbSigFieldD>(
-            'pdf_page_builder_signature_field'),
-        pbFootnote = lib.lookupFunction<_PbFootnoteC, _PbFootnoteD>(
-            'pdf_page_builder_footnote'),
-        pbColumns = lib.lookupFunction<_PbColumnsC, _PbColumnsD>(
-            'pdf_page_builder_columns'),
-        pbInline =
-            lib.lookupFunction<_PbStrC, _PbStrD>('pdf_page_builder_inline'),
-        pbInlineBold = lib
-            .lookupFunction<_PbStrC, _PbStrD>('pdf_page_builder_inline_bold'),
-        pbInlineItalic = lib
-            .lookupFunction<_PbStrC, _PbStrD>('pdf_page_builder_inline_italic'),
-        pbInlineColor = lib.lookupFunction<_PbInlineColorC, _PbInlineColorD>(
-            'pdf_page_builder_inline_color'),
-        pbNewline = lib.lookupFunction<_PbStatus0C, _PbStatus0D>(
-            'pdf_page_builder_newline'),
-        pbBarcode1d = lib.lookupFunction<_PbBarcode1dC, _PbBarcode1dD>(
-            'pdf_page_builder_barcode_1d'),
-        pbBarcodeQr = lib.lookupFunction<_PbBarcodeQrC, _PbBarcodeQrD>(
-            'pdf_page_builder_barcode_qr'),
-        pbImage =
-            lib.lookupFunction<_PbImageC, _PbImageD>('pdf_page_builder_image'),
-        pbImageWithAlt = lib.lookupFunction<_PbImageAltC, _PbImageAltD>(
-            'pdf_page_builder_image_with_alt'),
-        pbImageArtifact = lib.lookupFunction<_PbImageC, _PbImageD>(
-            'pdf_page_builder_image_artifact'),
-        pbRect =
-            lib.lookupFunction<_PbRectC, _PbRectD>('pdf_page_builder_rect'),
-        pbFilledRect = lib.lookupFunction<_PbFilledRectC, _PbFilledRectD>(
-            'pdf_page_builder_filled_rect'),
-        pbLine =
-            lib.lookupFunction<_PbLineC, _PbLineD>('pdf_page_builder_line'),
-        pbStrokeRect = lib.lookupFunction<_PbStrokeRectC, _PbStrokeRectD>(
-            'pdf_page_builder_stroke_rect'),
-        pbStrokeLine = lib.lookupFunction<_PbStrokeLineC, _PbStrokeLineD>(
-            'pdf_page_builder_stroke_line'),
-        pbStrokeRectDashed =
-            lib.lookupFunction<_PbStrokeRectDashedC, _PbStrokeRectDashedD>(
-                'pdf_page_builder_stroke_rect_dashed'),
-        pbStrokeLineDashed =
-            lib.lookupFunction<_PbStrokeRectDashedC, _PbStrokeRectDashedD>(
-                'pdf_page_builder_stroke_line_dashed'),
-        pbTextInRect = lib.lookupFunction<_PbTextInRectC, _PbTextInRectD>(
-            'pdf_page_builder_text_in_rect'),
-        pbNewPageSameSize = lib.lookupFunction<_PbStatus0C, _PbStatus0D>(
-            'pdf_page_builder_new_page_same_size'),
-        pbTable =
-            lib.lookupFunction<_PbTableC, _PbTableD>('pdf_page_builder_table'),
-        // ── Phase 6: signatures / PKI / timestamps / TSA / DSS / validation ──
-        certLoadFromBytes =
-            lib.lookupFunction<_CertLoadBytesC, _CertLoadBytesD>(
-                'pdf_certificate_load_from_bytes'),
-        certLoadFromPem = lib.lookupFunction<_CertLoadPemC, _CertLoadPemD>(
-            'pdf_certificate_load_from_pem'),
-        certGetSubject = lib.lookupFunction<_CertStrC, _CertStrD>(
-            'pdf_certificate_get_subject'),
-        certGetIssuer = lib
-            .lookupFunction<_CertStrC, _CertStrD>('pdf_certificate_get_issuer'),
-        certGetSerial = lib
-            .lookupFunction<_CertStrC, _CertStrD>('pdf_certificate_get_serial'),
-        certGetValidity = lib.lookupFunction<_CertValidityC, _CertValidityD>(
-            'pdf_certificate_get_validity'),
-        certIsValid = lib
-            .lookupFunction<_CertI32C, _CertI32D>('pdf_certificate_is_valid'),
-        certFree =
-            lib.lookupFunction<_PtrFreeC, _PtrFreeD>('pdf_certificate_free'),
-        signBytes =
-            lib.lookupFunction<_SignBytesC, _SignBytesD>('pdf_sign_bytes'),
-        signBytesPades = lib
-            .lookupFunction<_SignPadesC, _SignPadesD>('pdf_sign_bytes_pades'),
-        signBytesPadesOpts =
-            lib.lookupFunction<_SignPadesOptsC, _SignPadesOptsD>(
-                'pdf_sign_bytes_pades_opts'),
-        sigGetSignerName = lib.lookupFunction<_SigStrC, _SigStrD>(
-            'pdf_signature_get_signer_name'),
-        sigGetSigningReason = lib.lookupFunction<_SigStrC, _SigStrD>(
-            'pdf_signature_get_signing_reason'),
-        sigGetSigningLocation = lib.lookupFunction<_SigStrC, _SigStrD>(
-            'pdf_signature_get_signing_location'),
-        sigGetSigningTime = lib.lookupFunction<_SigI64C, _SigI64D>(
-            'pdf_signature_get_signing_time'),
-        sigGetCertificate = lib.lookupFunction<_SigPtrC, _SigPtrD>(
-            'pdf_signature_get_certificate'),
-        sigGetPadesLevel = lib.lookupFunction<_SigI32C, _SigI32D>(
-            'pdf_signature_get_pades_level'),
-        sigHasTimestamp = lib.lookupFunction<_SigBoolC, _SigBoolD>(
-            'pdf_signature_has_timestamp'),
-        sigGetTimestamp = lib
-            .lookupFunction<_SigPtrC, _SigPtrD>('pdf_signature_get_timestamp'),
-        sigAddTimestamp = lib.lookupFunction<_SigAddTsC, _SigAddTsD>(
-            'pdf_signature_add_timestamp'),
-        sigVerify =
-            lib.lookupFunction<_SigI32C, _SigI32D>('pdf_signature_verify'),
-        sigVerifyDetached =
-            lib.lookupFunction<_SigVerifyDetachedC, _SigVerifyDetachedD>(
-                'pdf_signature_verify_detached'),
-        sigFree =
-            lib.lookupFunction<_PtrFreeC, _PtrFreeD>('pdf_signature_free'),
-        tsParse =
-            lib.lookupFunction<_TsParseC, _TsParseD>('pdf_timestamp_parse'),
-        tsGetToken = lib.lookupFunction<_TsConstBytesC, _TsConstBytesD>(
-            'pdf_timestamp_get_token'),
-        tsGetMessageImprint =
-            lib.lookupFunction<_TsConstBytesC, _TsConstBytesD>(
-                'pdf_timestamp_get_message_imprint'),
-        tsGetTime =
-            lib.lookupFunction<_TsI64C, _TsI64D>('pdf_timestamp_get_time'),
-        tsGetSerial =
-            lib.lookupFunction<_TsStrC, _TsStrD>('pdf_timestamp_get_serial'),
-        tsGetTsaName =
-            lib.lookupFunction<_TsStrC, _TsStrD>('pdf_timestamp_get_tsa_name'),
-        tsGetPolicyOid = lib
-            .lookupFunction<_TsStrC, _TsStrD>('pdf_timestamp_get_policy_oid'),
-        tsGetHashAlgorithm = lib.lookupFunction<_TsI32C, _TsI32D>(
-            'pdf_timestamp_get_hash_algorithm'),
-        tsVerify =
-            lib.lookupFunction<_TsBoolC, _TsBoolD>('pdf_timestamp_verify'),
-        tsFree = lib.lookupFunction<_PtrFreeC, _PtrFreeD>('pdf_timestamp_free'),
-        tsaClientCreate = lib
-            .lookupFunction<_TsaCreateC, _TsaCreateD>('pdf_tsa_client_create'),
-        tsaRequestTimestamp =
-            lib.lookupFunction<_TsaReqC, _TsaReqD>('pdf_tsa_request_timestamp'),
-        tsaRequestTimestampHash =
-            lib.lookupFunction<_TsaReqHashC, _TsaReqHashD>(
-                'pdf_tsa_request_timestamp_hash'),
-        tsaClientFree =
-            lib.lookupFunction<_PtrFreeC, _PtrFreeD>('pdf_tsa_client_free'),
-        dssCertCount =
-            lib.lookupFunction<_DssCountC, _DssCountD>('pdf_dss_cert_count'),
-        dssCrlCount =
-            lib.lookupFunction<_DssCountC, _DssCountD>('pdf_dss_crl_count'),
-        dssOcspCount =
-            lib.lookupFunction<_DssCountC, _DssCountD>('pdf_dss_ocsp_count'),
-        dssVriCount =
-            lib.lookupFunction<_DssCountC, _DssCountD>('pdf_dss_vri_count'),
-        dssGetCert = lib.lookupFunction<_DssGetC, _DssGetD>('pdf_dss_get_cert'),
-        dssGetCrl = lib.lookupFunction<_DssGetC, _DssGetD>('pdf_dss_get_crl'),
-        dssGetOcsp = lib.lookupFunction<_DssGetC, _DssGetD>('pdf_dss_get_ocsp'),
-        dssFree = lib.lookupFunction<_PtrFreeC, _PtrFreeD>('pdf_dss_free'),
-        validatePdfALevel = lib
-            .lookupFunction<_ValidateC, _ValidateD>('pdf_validate_pdf_a_level'),
-        validatePdfUa =
-            lib.lookupFunction<_ValidateC, _ValidateD>('pdf_validate_pdf_ua'),
-        validatePdfXLevel = lib
-            .lookupFunction<_ValidateC, _ValidateD>('pdf_validate_pdf_x_level'),
-        pdfAIsCompliant =
-            lib.lookupFunction<_ValBoolC, _ValBoolD>('pdf_pdf_a_is_compliant'),
-        pdfAErrorCount =
-            lib.lookupFunction<_ValCountC, _ValCountD>('pdf_pdf_a_error_count'),
-        pdfAWarningCount = lib
-            .lookupFunction<_ValCountC, _ValCountD>('pdf_pdf_a_warning_count'),
-        pdfAGetError =
-            lib.lookupFunction<_ValGetC, _ValGetD>('pdf_pdf_a_get_error'),
-        pdfAResultsFree =
-            lib.lookupFunction<_ValFreeC, _ValFreeD>('pdf_pdf_a_results_free'),
-        pdfUaIsAccessible = lib
-            .lookupFunction<_ValBoolC, _ValBoolD>('pdf_pdf_ua_is_accessible'),
-        pdfUaErrorCount = lib
-            .lookupFunction<_ValCountC, _ValCountD>('pdf_pdf_ua_error_count'),
-        pdfUaWarningCount = lib
-            .lookupFunction<_ValCountC, _ValCountD>('pdf_pdf_ua_warning_count'),
-        pdfUaGetError =
-            lib.lookupFunction<_ValGetC, _ValGetD>('pdf_pdf_ua_get_error'),
-        pdfUaGetWarning =
-            lib.lookupFunction<_ValGetC, _ValGetD>('pdf_pdf_ua_get_warning'),
-        pdfUaGetStats =
-            lib.lookupFunction<_UaStatsC, _UaStatsD>('pdf_pdf_ua_get_stats'),
-        pdfUaResultsFree =
-            lib.lookupFunction<_ValFreeC, _ValFreeD>('pdf_pdf_ua_results_free'),
-        pdfXIsCompliant =
-            lib.lookupFunction<_ValBoolC, _ValBoolD>('pdf_pdf_x_is_compliant'),
-        pdfXErrorCount =
-            lib.lookupFunction<_ValCountC, _ValCountD>('pdf_pdf_x_error_count'),
-        pdfXGetError =
-            lib.lookupFunction<_ValGetC, _ValGetD>('pdf_pdf_x_get_error'),
-        pdfXResultsFree =
-            lib.lookupFunction<_ValFreeC, _ValFreeD>('pdf_pdf_x_results_free'),
-        setLogLevel =
-            lib.lookupFunction<_SetLogC, _SetLogD>('pdf_oxide_set_log_level'),
-        getLogLevel =
-            lib.lookupFunction<_GetLogC, _GetLogD>('pdf_oxide_get_log_level'),
-        // ── Phase 7: barcodes / OCR / render variants / redaction / from_* ──
-        generateQrCode =
-            lib.lookupFunction<_GenQrC, _GenQrD>('pdf_generate_qr_code'),
-        generateBarcode = lib
-            .lookupFunction<_GenBarcodeC, _GenBarcodeD>('pdf_generate_barcode'),
-        barcodeGetData =
-            lib.lookupFunction<_BcStrC, _BcStrD>('pdf_barcode_get_data'),
-        barcodeGetFormat =
-            lib.lookupFunction<_BcI32C, _BcI32D>('pdf_barcode_get_format'),
-        barcodeGetConfidence =
-            lib.lookupFunction<_BcF32C, _BcF32D>('pdf_barcode_get_confidence'),
-        barcodeGetImagePng =
-            lib.lookupFunction<_BcPngC, _BcPngD>('pdf_barcode_get_image_png'),
-        barcodeGetSvg =
-            lib.lookupFunction<_BcSvgC, _BcSvgD>('pdf_barcode_get_svg'),
-        barcodeFree =
-            lib.lookupFunction<_PtrFreeC, _PtrFreeD>('pdf_barcode_free'),
-        addBarcodeToPage = lib.lookupFunction<_AddBarcodeC, _AddBarcodeD>(
-            'pdf_add_barcode_to_page'),
-        ocrEngineCreate = lib
-            .lookupFunction<_OcrCreateC, _OcrCreateD>('pdf_ocr_engine_create'),
-        ocrEngineFree =
-            lib.lookupFunction<_PtrFreeC, _PtrFreeD>('pdf_ocr_engine_free'),
-        ocrPageNeedsOcr = lib
-            .lookupFunction<_OcrNeedsC, _OcrNeedsD>('pdf_ocr_page_needs_ocr'),
-        ocrExtractText = lib
-            .lookupFunction<_OcrExtractC, _OcrExtractD>('pdf_ocr_extract_text'),
-        renderPageWithOptions = lib.lookupFunction<_RenderOptsC, _RenderOptsD>(
-            'pdf_render_page_with_options'),
-        renderPageWithOptionsEx =
-            lib.lookupFunction<_RenderOptsExC, _RenderOptsExD>(
-                'pdf_render_page_with_options_ex'),
-        renderPageRegion = lib.lookupFunction<_RenderRegionC, _RenderRegionD>(
-            'pdf_render_page_region'),
-        renderPageFit =
-            lib.lookupFunction<_RenderFitC, _RenderFitD>('pdf_render_page_fit'),
-        renderPageRaw =
-            lib.lookupFunction<_RenderRawC, _RenderRawD>('pdf_render_page_raw'),
-        createRenderer = lib.lookupFunction<_CreateRendererC, _CreateRendererD>(
-            'pdf_create_renderer'),
-        rendererFree =
-            lib.lookupFunction<_PtrFreeC, _PtrFreeD>('pdf_renderer_free'),
-        estimateRenderTime =
-            lib.lookupFunction<_EstimateRenderC, _EstimateRenderD>(
-                'pdf_estimate_render_time'),
-        redactionAdd = lib.lookupFunction<_RedactionAddC, _RedactionAddD>(
-            'pdf_redaction_add'),
-        redactionCount = lib.lookupFunction<_RedactionCountC, _RedactionCountD>(
-            'pdf_redaction_count'),
-        redactionApply = lib.lookupFunction<_RedactionApplyC, _RedactionApplyD>(
-            'pdf_redaction_apply'),
-        redactionScrubMetadata =
-            lib.lookupFunction<_RedactionScrubC, _RedactionScrubD>(
-                'pdf_redaction_scrub_metadata'),
-        fromImage =
-            lib.lookupFunction<_FromImageC, _FromImageD>('pdf_from_image'),
-        fromImageBytes = lib.lookupFunction<_FromImageBytesC, _FromImageBytesD>(
-            'pdf_from_image_bytes'),
-        fromHtmlCss = lib
-            .lookupFunction<_FromHtmlCssC, _FromHtmlCssD>('pdf_from_html_css'),
-        fromHtmlCssWithFonts =
-            lib.lookupFunction<_FromHtmlCssFontsC, _FromHtmlCssFontsD>(
-                'pdf_from_html_css_with_fonts'),
-        merge = lib.lookupFunction<_MergeC, _MergeD>('pdf_merge'),
-        pageGetWidth =
-            lib.lookupFunction<_PageF32C, _PageF32D>('pdf_page_get_width'),
-        pageGetHeight =
-            lib.lookupFunction<_PageF32C, _PageF32D>('pdf_page_get_height'),
-        pageGetRotation =
-            lib.lookupFunction<_PageI32C, _PageI32D>('pdf_page_get_rotation'),
-        pageGetElements = lib.lookupFunction<_PageElementsC, _PageElementsD>(
-            'pdf_page_get_elements'),
-        elementCount = lib.lookupFunction<_ElemCountC, _ElemCountD>(
-            'pdf_oxide_element_count'),
-        elementGetType = lib
-            .lookupFunction<_ListStrC, _ListStrD>('pdf_oxide_element_get_type'),
-        elementGetText = lib
-            .lookupFunction<_ListStrC, _ListStrD>('pdf_oxide_element_get_text'),
-        elementGetProvenance = lib.lookupFunction<_ListStrC, _ListStrD>(
-            'pdf_oxide_element_get_provenance'),
-        elementGetRect = lib.lookupFunction<_ElemRectC, _ElemRectD>(
-            'pdf_oxide_element_get_rect'),
-        elementGetPageRect = lib.lookupFunction<_ElemRectC, _ElemRectD>(
-            'pdf_oxide_element_get_page_rect'),
-        elementsFree = lib
-            .lookupFunction<_ListFreeC, _ListFreeD>('pdf_oxide_elements_free'),
-        elementsToJson = lib.lookupFunction<_ElemJsonC, _ElemJsonD>(
-            'pdf_oxide_elements_to_json'),
-        addTimestamp = lib.lookupFunction<_AddTimestampC, _AddTimestampD>(
-            'pdf_add_timestamp'),
-        // ── Phase 8 ───────────────────────────────────────────────────────────
-        // office I/O
-        openFromDocx = lib.lookupFunction<_OpenBytesC, _OpenBytesD>(
-            'pdf_document_open_from_docx_bytes'),
-        openFromPptx = lib.lookupFunction<_OpenBytesC, _OpenBytesD>(
-            'pdf_document_open_from_pptx_bytes'),
-        openFromXlsx = lib.lookupFunction<_OpenBytesC, _OpenBytesD>(
-            'pdf_document_open_from_xlsx_bytes'),
-        toDocx =
-            lib.lookupFunction<_DocBytesC, _DocBytesD>('pdf_document_to_docx'),
-        toPptx =
-            lib.lookupFunction<_DocBytesC, _DocBytesD>('pdf_document_to_pptx'),
-        toXlsx =
-            lib.lookupFunction<_DocBytesC, _DocBytesD>('pdf_document_to_xlsx'),
-        // in-rect extractors
-        extractTextInRect = lib.lookupFunction<_RectStrC, _RectStrD>(
-            'pdf_document_extract_text_in_rect'),
-        extractWordsInRect = lib.lookupFunction<_RectListC, _RectListD>(
-            'pdf_document_extract_words_in_rect'),
-        extractLinesInRect = lib.lookupFunction<_RectListC, _RectListD>(
-            'pdf_document_extract_lines_in_rect'),
-        extractTablesInRect = lib.lookupFunction<_RectListC, _RectListD>(
-            'pdf_document_extract_tables_in_rect'),
-        extractImagesInRect = lib.lookupFunction<_RectListC, _RectListD>(
-            'pdf_document_extract_images_in_rect'),
-        // auto / classify
-        extractTextAuto = lib
-            .lookupFunction<_TextC, _TextD>('pdf_document_extract_text_auto'),
-        extractAllText = lib.lookupFunction<_TextAllC, _TextAllD>(
-            'pdf_document_extract_all_text'),
-        extractPageAuto = lib.lookupFunction<_PageAutoC, _PageAutoD>(
-            'pdf_document_extract_page_auto'),
-        classifyPage =
-            lib.lookupFunction<_TextC, _TextD>('pdf_document_classify_page'),
-        classifyDocument = lib.lookupFunction<_TextAllC, _TextAllD>(
-            'pdf_document_classify_document'),
-        structuredWarnings = lib.lookupFunction<_TextAllC, _TextAllD>(
-            'pdf_document_structured_warnings'),
-        takeStructuredWarnings = lib.lookupFunction<_TextAllC, _TextAllD>(
-            'pdf_document_take_structured_warnings'),
-        // furniture
-        eraseHeader = lib.lookupFunction<_DeI32I32C, _DeI32I32D>(
-            'pdf_document_erase_header'),
-        eraseFooter = lib.lookupFunction<_DeI32I32C, _DeI32I32D>(
-            'pdf_document_erase_footer'),
-        eraseArtifacts = lib.lookupFunction<_DeI32I32C, _DeI32I32D>(
-            'pdf_document_erase_artifacts'),
-        removeHeaders = lib
-            .lookupFunction<_RemoveC, _RemoveD>('pdf_document_remove_headers'),
-        removeFooters = lib
-            .lookupFunction<_RemoveC, _RemoveD>('pdf_document_remove_footers'),
-        removeArtifacts = lib.lookupFunction<_RemoveC, _RemoveD>(
-            'pdf_document_remove_artifacts'),
-        // forms
-        getFormFields = lib.lookupFunction<_FormFieldsC, _FormFieldsD>(
-            'pdf_document_get_form_fields'),
-        formFieldCount = lib
-            .lookupFunction<_FfCountC, _FfCountD>('pdf_oxide_form_field_count'),
-        formFieldGetName = lib
-            .lookupFunction<_FfStrC, _FfStrD>('pdf_oxide_form_field_get_name'),
-        formFieldGetValue = lib
-            .lookupFunction<_FfStrC, _FfStrD>('pdf_oxide_form_field_get_value'),
-        formFieldGetType = lib
-            .lookupFunction<_FfStrC, _FfStrD>('pdf_oxide_form_field_get_type'),
-        formFieldIsReadonly = lib.lookupFunction<_FfBoolC, _FfBoolD>(
-            'pdf_oxide_form_field_is_readonly'),
-        formFieldIsRequired = lib.lookupFunction<_FfBoolC, _FfBoolD>(
-            'pdf_oxide_form_field_is_required'),
-        formFieldListFree = lib.lookupFunction<_FfFreeC, _FfFreeD>(
-            'pdf_oxide_form_field_list_free'),
-        exportFormData = lib.lookupFunction<_ExportFormC, _ExportFormD>(
-            'pdf_document_export_form_data_to_bytes'),
-        importFormData = lib.lookupFunction<_ImportFormC, _ImportFormD>(
-            'pdf_document_import_form_data'),
-        importFdfBytes = lib.lookupFunction<_ImportFdfC, _ImportFdfD>(
-            'pdf_editor_import_fdf_bytes'),
-        importXfdfBytes = lib.lookupFunction<_ImportFdfC, _ImportFdfD>(
-            'pdf_editor_import_xfdf_bytes'),
-        formImportFromFile =
-            lib.lookupFunction<_FormImportFileC, _FormImportFileD>(
-                'pdf_form_import_from_file'),
-        // doc structure / metadata
-        getOutline = lib
-            .lookupFunction<_TextAllC, _TextAllD>('pdf_document_get_outline'),
-        getPageLabels = lib.lookupFunction<_TextAllC, _TextAllD>(
-            'pdf_document_get_page_labels'),
-        getXmpMetadata = lib.lookupFunction<_TextAllC, _TextAllD>(
-            'pdf_document_get_xmp_metadata'),
-        getSourceBytes = lib.lookupFunction<_DocBytesC, _DocBytesD>(
-            'pdf_document_get_source_bytes'),
-        hasXfa = lib.lookupFunction<_BoolC, _BoolD>('pdf_document_has_xfa'),
-        pdfGetPageCount =
-            lib.lookupFunction<_PageCountC, _PageCountD>('pdf_get_page_count'),
-        planSplitByBookmarks = lib.lookupFunction<_PlanSplitC, _PlanSplitD>(
-            'pdf_document_plan_split_by_bookmarks'),
-        // doc-level signatures
-        docSign = lib.lookupFunction<_DocSignC, _DocSignD>('pdf_document_sign'),
-        docGetSignature = lib.lookupFunction<_DocGetSigC, _DocGetSigD>(
-            'pdf_document_get_signature'),
-        docGetSignatureCount = lib.lookupFunction<_DocSigCountC, _DocSigCountD>(
-            'pdf_document_get_signature_count'),
-        docVerifyAllSignatures =
-            lib.lookupFunction<_DocSigCountC, _DocSigCountD>(
-                'pdf_document_verify_all_signatures'),
-        docHasTimestamp = lib.lookupFunction<_DocSigCountC, _DocSigCountD>(
-            'pdf_document_has_timestamp'),
-        docGetDss = lib
-            .lookupFunction<_DocGetDssC, _DocGetDssD>('pdf_document_get_dss'),
-        // annotation extras
-        annGetColor = lib.lookupFunction<_AnnU32C, _AnnU32D>(
-            'pdf_oxide_annotation_get_color'),
-        annGetCreationDate = lib.lookupFunction<_AnnI64C, _AnnI64D>(
-            'pdf_oxide_annotation_get_creation_date'),
-        annGetModificationDate = lib.lookupFunction<_AnnI64C, _AnnI64D>(
-            'pdf_oxide_annotation_get_modification_date'),
-        annIsHidden = lib.lookupFunction<_AnnBoolC, _AnnBoolD>(
-            'pdf_oxide_annotation_is_hidden'),
-        annIsMarkedDeleted = lib.lookupFunction<_AnnBoolC, _AnnBoolD>(
-            'pdf_oxide_annotation_is_marked_deleted'),
-        annIsPrintable = lib.lookupFunction<_AnnBoolC, _AnnBoolD>(
-            'pdf_oxide_annotation_is_printable'),
-        annIsReadOnly = lib.lookupFunction<_AnnBoolC, _AnnBoolD>(
-            'pdf_oxide_annotation_is_read_only'),
-        annotationsToJson = lib.lookupFunction<_AnnJsonC, _AnnJsonD>(
-            'pdf_oxide_annotations_to_json'),
-        highlightQuadCount = lib.lookupFunction<_QuadCountC, _QuadCountD>(
-            'pdf_oxide_highlight_annotation_get_quad_points_count'),
-        highlightQuadPoint = lib.lookupFunction<_QuadPointC, _QuadPointD>(
-            'pdf_oxide_highlight_annotation_get_quad_point'),
-        linkGetUri = lib.lookupFunction<_AnnStrC, _AnnStrD>(
-            'pdf_oxide_link_annotation_get_uri'),
-        textAnnotGetIcon = lib.lookupFunction<_AnnStrC, _AnnStrD>(
-            'pdf_oxide_text_annotation_get_icon_name'),
-        // list -> json / font size
-        fontsToJson = lib
-            .lookupFunction<_ListJsonC, _ListJsonD>('pdf_oxide_fonts_to_json'),
-        searchResultsToJson = lib.lookupFunction<_ListJsonC, _ListJsonD>(
-            'pdf_oxide_search_results_to_json'),
-        fontGetSize = lib
-            .lookupFunction<_FontSizeC, _FontSizeD>('pdf_oxide_font_get_size'),
-        // crypto / FIPS
-        cryptoActiveProvider = lib.lookupFunction<_NullStrC, _NullStrD>(
-            'pdf_oxide_crypto_active_provider'),
-        cryptoCbom =
-            lib.lookupFunction<_NullStrC, _NullStrD>('pdf_oxide_crypto_cbom'),
-        cryptoInventory = lib
-            .lookupFunction<_NullStrC, _NullStrD>('pdf_oxide_crypto_inventory'),
-        cryptoPolicy =
-            lib.lookupFunction<_NullStrC, _NullStrD>('pdf_oxide_crypto_policy'),
-        cryptoFipsAvailable = lib.lookupFunction<_NullI32C, _NullI32D>(
-            'pdf_oxide_crypto_fips_available'),
-        cryptoUseFips = lib
-            .lookupFunction<_NullI32C, _NullI32D>('pdf_oxide_crypto_use_fips'),
-        cryptoSetPolicy = lib.lookupFunction<_StrArgI32C, _StrArgI32D>(
-            'pdf_oxide_crypto_set_policy'),
-        // models / config
-        modelManifest = lib
-            .lookupFunction<_NullStrC, _NullStrD>('pdf_oxide_model_manifest'),
-        prefetchAvailable = lib.lookupFunction<_NullI32C, _NullI32D>(
-            'pdf_oxide_prefetch_available'),
-        prefetchModels = lib.lookupFunction<_PrefetchC, _PrefetchD>(
-            'pdf_oxide_prefetch_models'),
-        setMaxOpsPerStream = lib.lookupFunction<_SetI64C, _SetI64D>(
-            'pdf_oxide_set_max_ops_per_stream'),
-        setPreserveUnmappedGlyphs = lib.lookupFunction<_SetI32C, _SetI32D>(
-            'pdf_oxide_set_preserve_unmapped_glyphs'),
-        convertToPdfA =
-            lib.lookupFunction<_ConvPdfAC, _ConvPdfAD>('pdf_convert_to_pdf_a'),
-        // streaming tables
-        stBegin = lib.lookupFunction<_StBeginC, _StBeginD>(
-            'pdf_page_builder_streaming_table_begin'),
-        stBeginV2 = lib.lookupFunction<_StBeginV2C, _StBeginV2D>(
-            'pdf_page_builder_streaming_table_begin_v2'),
-        stPushRow = lib.lookupFunction<_StPushRowC, _StPushRowD>(
-            'pdf_page_builder_streaming_table_push_row'),
-        stPushRowV2 = lib.lookupFunction<_StPushRowV2C, _StPushRowV2D>(
-            'pdf_page_builder_streaming_table_push_row_v2'),
-        stFlush = lib.lookupFunction<_StStatusC, _StStatusD>(
-            'pdf_page_builder_streaming_table_flush'),
-        stFinish = lib.lookupFunction<_StStatusC, _StStatusD>(
-            'pdf_page_builder_streaming_table_finish'),
-        stSetBatchSize = lib.lookupFunction<_StSetBatchC, _StSetBatchD>(
-            'pdf_page_builder_streaming_table_set_batch_size'),
-        stBatchCount = lib.lookupFunction<_StUsizeC, _StUsizeD>(
-            'pdf_page_builder_streaming_table_batch_count'),
-        stPendingRowCount = lib.lookupFunction<_StUsizeC, _StUsizeD>(
-            'pdf_page_builder_streaming_table_pending_row_count');
+    : open = lib.lookupFunction<_OpenC, _OpenD>('pdf_document_open'),
+      openBytes = lib.lookupFunction<_OpenBytesC, _OpenBytesD>(
+        'pdf_document_open_from_bytes',
+      ),
+      openPw = lib.lookupFunction<_OpenPwC, _OpenPwD>(
+        'pdf_document_open_with_password',
+      ),
+      docFree = lib.lookupFunction<_FreeC, _FreeD>('pdf_document_free'),
+      pageCount = lib.lookupFunction<_PageCountC, _PageCountD>(
+        'pdf_document_get_page_count',
+      ),
+      version = lib.lookupFunction<_VersionC, _VersionD>(
+        'pdf_document_get_version',
+      ),
+      isEncrypted = lib.lookupFunction<_BoolC, _BoolD>(
+        'pdf_document_is_encrypted',
+      ),
+      hasTree = lib.lookupFunction<_BoolC, _BoolD>(
+        'pdf_document_has_structure_tree',
+      ),
+      extractText = lib.lookupFunction<_TextC, _TextD>(
+        'pdf_document_extract_text',
+      ),
+      toPlain = lib.lookupFunction<_TextC, _TextD>(
+        'pdf_document_to_plain_text',
+      ),
+      toMd = lib.lookupFunction<_TextC, _TextD>('pdf_document_to_markdown'),
+      toHtml = lib.lookupFunction<_TextC, _TextD>('pdf_document_to_html'),
+      toMdAll = lib.lookupFunction<_TextAllC, _TextAllD>(
+        'pdf_document_to_markdown_all',
+      ),
+      toHtmlAll = lib.lookupFunction<_TextAllC, _TextAllD>(
+        'pdf_document_to_html_all',
+      ),
+      toPlainAll = lib.lookupFunction<_TextAllC, _TextAllD>(
+        'pdf_document_to_plain_text_all',
+      ),
+      authenticate = lib.lookupFunction<_AuthC, _AuthD>(
+        'pdf_document_authenticate',
+      ),
+      structJson = lib.lookupFunction<_TextC, _TextD>(
+        'pdf_document_extract_structured_to_json',
+      ),
+      fromMarkdown = lib.lookupFunction<_FromStrC, _OpenD>('pdf_from_markdown'),
+      fromHtml = lib.lookupFunction<_FromStrC, _OpenD>('pdf_from_html'),
+      fromText = lib.lookupFunction<_FromStrC, _OpenD>('pdf_from_text'),
+      pdfFree = lib.lookupFunction<_FreeC, _FreeD>('pdf_free'),
+      save = lib.lookupFunction<_SaveC, _SaveD>('pdf_save'),
+      saveBytes = lib.lookupFunction<_SaveBytesC, _SaveBytesD>(
+        'pdf_save_to_bytes',
+      ),
+      freeString = lib.lookupFunction<_FreeStringC, _FreeStringD>(
+        'free_string',
+      ),
+      freeBytes = lib.lookupFunction<_FreeBytesC, _FreeBytesD>('free_bytes'),
+      // chars
+      charListFree = lib.lookupFunction<_ListFreeC, _ListFreeD>(
+        'pdf_oxide_char_list_free',
+      ),
+      // words
+      extractWords = lib.lookupFunction<_ExtractC, _ExtractD>(
+        'pdf_document_extract_words',
+      ),
+      wordListFree = lib.lookupFunction<_ListFreeC, _ListFreeD>(
+        'pdf_oxide_word_list_free',
+      ),
+      // text lines
+      extractLines = lib.lookupFunction<_ExtractC, _ExtractD>(
+        'pdf_document_extract_text_lines',
+      ),
+      lineListFree = lib.lookupFunction<_ListFreeC, _ListFreeD>(
+        'pdf_oxide_line_list_free',
+      ),
+      // tables
+      extractTables = lib.lookupFunction<_ExtractC, _ExtractD>(
+        'pdf_document_extract_tables',
+      ),
+      tableListFree = lib.lookupFunction<_ListFreeC, _ListFreeD>(
+        'pdf_oxide_table_list_free',
+      ),
+      // fonts
+      extractFonts = lib.lookupFunction<_ExtractC, _ExtractD>(
+        'pdf_document_get_embedded_fonts',
+      ),
+      fontCount = lib.lookupFunction<_ListCountC, _ListCountD>(
+        'pdf_oxide_font_count',
+      ),
+      fontGetName = lib.lookupFunction<_ListStrC, _ListStrD>(
+        'pdf_oxide_font_get_name',
+      ),
+      fontGetType = lib.lookupFunction<_ListStrC, _ListStrD>(
+        'pdf_oxide_font_get_type',
+      ),
+      fontGetEncoding = lib.lookupFunction<_ListStrC, _ListStrD>(
+        'pdf_oxide_font_get_encoding',
+      ),
+      fontIsEmbedded = lib.lookupFunction<_ListI32C, _ListI32D>(
+        'pdf_oxide_font_is_embedded',
+      ),
+      fontIsSubset = lib.lookupFunction<_ListI32C, _ListI32D>(
+        'pdf_oxide_font_is_subset',
+      ),
+      fontListFree = lib.lookupFunction<_ListFreeC, _ListFreeD>(
+        'pdf_oxide_font_list_free',
+      ),
+      // images
+      extractImages = lib.lookupFunction<_ExtractC, _ExtractD>(
+        'pdf_document_get_embedded_images',
+      ),
+      imageCount = lib.lookupFunction<_ListCountC, _ListCountD>(
+        'pdf_oxide_image_count',
+      ),
+      imageGetWidth = lib.lookupFunction<_ListI32C, _ListI32D>(
+        'pdf_oxide_image_get_width',
+      ),
+      imageGetHeight = lib.lookupFunction<_ListI32C, _ListI32D>(
+        'pdf_oxide_image_get_height',
+      ),
+      imageGetBitsPerComponent = lib.lookupFunction<_ListI32C, _ListI32D>(
+        'pdf_oxide_image_get_bits_per_component',
+      ),
+      imageGetFormat = lib.lookupFunction<_ListStrC, _ListStrD>(
+        'pdf_oxide_image_get_format',
+      ),
+      imageGetColorspace = lib.lookupFunction<_ListStrC, _ListStrD>(
+        'pdf_oxide_image_get_colorspace',
+      ),
+      imageGetData = lib.lookupFunction<_ListBytesC, _ListBytesD>(
+        'pdf_oxide_image_get_data',
+      ),
+      imageGetBbox = lib.lookupFunction<_ListOptBboxC, _ListOptBboxD>(
+        'pdf_oxide_image_get_bbox',
+      ),
+      imageGetRotation = lib.lookupFunction<_ListI32C, _ListI32D>(
+        'pdf_oxide_image_get_rotation',
+      ),
+      imageGetMatrix = lib.lookupFunction<_ListMatrixC, _ListMatrixD>(
+        'pdf_oxide_image_get_matrix',
+      ),
+      imageListFree = lib.lookupFunction<_ListFreeC, _ListFreeD>(
+        'pdf_oxide_image_list_free',
+      ),
+      imageHandles = lib.lookupFunction<_ExtractC, _ExtractD>(
+        'pdf_document_get_image_handles',
+      ),
+      imageHandleCount = lib.lookupFunction<_ListCountC, _ListCountD>(
+        'pdf_oxide_image_handle_count',
+      ),
+      imageHandleGetWidth = lib.lookupFunction<_ListI32C, _ListI32D>(
+        'pdf_oxide_image_handle_get_width',
+      ),
+      imageHandleGetHeight = lib.lookupFunction<_ListI32C, _ListI32D>(
+        'pdf_oxide_image_handle_get_height',
+      ),
+      imageHandleGetColorspace = lib.lookupFunction<_ListStrC, _ListStrD>(
+        'pdf_oxide_image_handle_get_colorspace',
+      ),
+      imageHandleGetBitsPerComponent = lib.lookupFunction<_ListI32C, _ListI32D>(
+        'pdf_oxide_image_handle_get_bits_per_component',
+      ),
+      imageHandleGetBbox = lib.lookupFunction<_ListOptBboxC, _ListOptBboxD>(
+        'pdf_oxide_image_handle_get_bbox',
+      ),
+      imageHandleGetRotation = lib.lookupFunction<_ListI32C, _ListI32D>(
+        'pdf_oxide_image_handle_get_rotation',
+      ),
+      imageHandleGetMatrix = lib.lookupFunction<_ListMatrixC, _ListMatrixD>(
+        'pdf_oxide_image_handle_get_matrix',
+      ),
+      imageHandleIsInline = lib.lookupFunction<_ListBoolC, _ListBoolD>(
+        'pdf_oxide_image_handle_is_inline',
+      ),
+      imageHandleListFree = lib.lookupFunction<_ListFreeC, _ListFreeD>(
+        'pdf_oxide_image_handle_list_free',
+      ),
+      // annotations
+      extractAnnotations = lib.lookupFunction<_ExtractC, _ExtractD>(
+        'pdf_document_get_page_annotations',
+      ),
+      annotationCount = lib.lookupFunction<_ListCountC, _ListCountD>(
+        'pdf_oxide_annotation_count',
+      ),
+      annotationGetType = lib.lookupFunction<_ListStrC, _ListStrD>(
+        'pdf_oxide_annotation_get_type',
+      ),
+      annotationGetSubtype = lib.lookupFunction<_ListStrC, _ListStrD>(
+        'pdf_oxide_annotation_get_subtype',
+      ),
+      annotationGetContent = lib.lookupFunction<_ListStrC, _ListStrD>(
+        'pdf_oxide_annotation_get_content',
+      ),
+      annotationGetAuthor = lib.lookupFunction<_ListStrC, _ListStrD>(
+        'pdf_oxide_annotation_get_author',
+      ),
+      annotationGetRect = lib.lookupFunction<_ListBboxC, _ListBboxD>(
+        'pdf_oxide_annotation_get_rect',
+      ),
+      annotationGetBorderWidth = lib.lookupFunction<_ListF32C, _ListF32D>(
+        'pdf_oxide_annotation_get_border_width',
+      ),
+      annotationListFree = lib.lookupFunction<_ListFreeC, _ListFreeD>(
+        'pdf_oxide_annotation_list_free',
+      ),
+      // paths
+      extractPaths = lib.lookupFunction<_ExtractC, _ExtractD>(
+        'pdf_document_extract_paths',
+      ),
+      pathCount = lib.lookupFunction<_ListCountC, _ListCountD>(
+        'pdf_oxide_path_count',
+      ),
+      pathGetBbox = lib.lookupFunction<_ListBboxC, _ListBboxD>(
+        'pdf_oxide_path_get_bbox',
+      ),
+      pathGetRenderedBbox = lib.lookupFunction<_ListBboxC, _ListBboxD>(
+        'pdf_oxide_path_get_rendered_bbox',
+      ),
+      pathGetStrokeWidth = lib.lookupFunction<_ListF32C, _ListF32D>(
+        'pdf_oxide_path_get_stroke_width',
+      ),
+      pathHasStroke = lib.lookupFunction<_ListBoolC, _ListBoolD>(
+        'pdf_oxide_path_has_stroke',
+      ),
+      pathHasFill = lib.lookupFunction<_ListBoolC, _ListBoolD>(
+        'pdf_oxide_path_has_fill',
+      ),
+      pathGetOperationCount = lib.lookupFunction<_ListI32C, _ListI32D>(
+        'pdf_oxide_path_get_operation_count',
+      ),
+      pathListFree = lib.lookupFunction<_ListFreeC, _ListFreeD>(
+        'pdf_oxide_path_list_free',
+      ),
+      // search
+      searchPage = lib.lookupFunction<_SearchPageC, _SearchPageD>(
+        'pdf_document_search_page',
+      ),
+      searchAll = lib.lookupFunction<_SearchAllC, _SearchAllD>(
+        'pdf_document_search_all',
+      ),
+      prepareSearch = lib.lookupFunction<_PrepareSearchC, _PrepareSearchD>(
+        'pdf_document_prepare_search',
+      ),
+      clearSearchIndex = lib
+          .lookupFunction<_ClearSearchIndexC, _ClearSearchIndexD>(
+            'pdf_document_clear_search_index',
+          ),
+      searchResultCount = lib.lookupFunction<_ListCountC, _ListCountD>(
+        'pdf_oxide_search_result_count',
+      ),
+      searchResultGetText = lib.lookupFunction<_ListStrC, _ListStrD>(
+        'pdf_oxide_search_result_get_text',
+      ),
+      searchResultGetPage = lib.lookupFunction<_ListI32C, _ListI32D>(
+        'pdf_oxide_search_result_get_page',
+      ),
+      searchResultGetBbox = lib.lookupFunction<_ListBboxC, _ListBboxD>(
+        'pdf_oxide_search_result_get_bbox',
+      ),
+      searchResultGetSpanBoxCount = lib.lookupFunction<_ListI32C, _ListI32D>(
+        'pdf_oxide_search_result_get_span_box_count',
+      ),
+      searchResultGetSpanBox = lib.lookupFunction<_SpanBoxC, _SpanBoxD>(
+        'pdf_oxide_search_result_get_span_box',
+      ),
+      searchResultGetBboxFromGlyphs = lib
+          .lookupFunction<_ListBoolC, _ListBoolD>(
+            'pdf_oxide_search_result_get_bbox_from_glyphs',
+          ),
+      searchResultFree = lib.lookupFunction<_ListFreeC, _ListFreeD>(
+        'pdf_oxide_search_result_free',
+      ),
+      // page rendering (Phase 3)
+      renderPage = lib.lookupFunction<_RenderPageC, _RenderPageD>(
+        'pdf_render_page',
+      ),
+      renderPageZoom = lib.lookupFunction<_RenderZoomC, _RenderZoomD>(
+        'pdf_render_page_zoom',
+      ),
+      renderPageThumbnail = lib.lookupFunction<_RenderThumbC, _RenderThumbD>(
+        'pdf_render_page_thumbnail',
+      ),
+      renderedImageWidth = lib.lookupFunction<_RenderedDimC, _RenderedDimD>(
+        'pdf_get_rendered_image_width',
+      ),
+      renderedImageHeight = lib.lookupFunction<_RenderedDimC, _RenderedDimD>(
+        'pdf_get_rendered_image_height',
+      ),
+      renderedImageData = lib.lookupFunction<_RenderedDataC, _RenderedDataD>(
+        'pdf_get_rendered_image_data',
+      ),
+      renderedImageSave = lib.lookupFunction<_RenderedSaveC, _RenderedSaveD>(
+        'pdf_save_rendered_image',
+      ),
+      renderedImageFree = lib.lookupFunction<_RenderedFreeC, _RenderedFreeD>(
+        'pdf_rendered_image_free',
+      ),
+      // document editing
+      deOpen = lib.lookupFunction<_DeOpenC, _DeOpenD>('document_editor_open'),
+      deOpenBytes = lib.lookupFunction<_DeOpenBytesC, _DeOpenBytesD>(
+        'document_editor_open_from_bytes',
+      ),
+      deFree = lib.lookupFunction<_DeFreeC, _DeFreeD>('document_editor_free'),
+      deIsModified = lib.lookupFunction<_DeBoolC, _DeBoolD>(
+        'document_editor_is_modified',
+      ),
+      deGetSourcePath = lib.lookupFunction<_DeStrC, _DeStrD>(
+        'document_editor_get_source_path',
+      ),
+      deGetVersion = lib.lookupFunction<_DeVersionC, _DeVersionD>(
+        'document_editor_get_version',
+      ),
+      dePageCount = lib.lookupFunction<_DeI32C, _DeI32D>(
+        'document_editor_get_page_count',
+      ),
+      deGetProducer = lib.lookupFunction<_DeStrC, _DeStrD>(
+        'document_editor_get_producer',
+      ),
+      deSetProducer = lib.lookupFunction<_DeSetStrC, _DeSetStrD>(
+        'document_editor_set_producer',
+      ),
+      deGetCreationDate = lib.lookupFunction<_DeStrC, _DeStrD>(
+        'document_editor_get_creation_date',
+      ),
+      deSetCreationDate = lib.lookupFunction<_DeSetStrC, _DeSetStrD>(
+        'document_editor_set_creation_date',
+      ),
+      deSave = lib.lookupFunction<_DeSaveC, _DeSaveD>('document_editor_save'),
+      deSaveToBytes = lib.lookupFunction<_DeSaveBytesC, _DeSaveBytesD>(
+        'document_editor_save_to_bytes',
+      ),
+      deSaveToBytesWithOptions = lib
+          .lookupFunction<_DeSaveBytesOptsC, _DeSaveBytesOptsD>(
+            'document_editor_save_to_bytes_with_options',
+          ),
+      deExtractPagesToBytes = lib
+          .lookupFunction<_DeExtractPagesC, _DeExtractPagesD>(
+            'document_editor_extract_pages_to_bytes',
+          ),
+      deConvertToPdfA = lib.lookupFunction<_DeConvertPdfAC, _DeConvertPdfAD>(
+        'document_editor_convert_to_pdf_a',
+      ),
+      deSaveEncryptedToBytes = lib
+          .lookupFunction<_DeSaveEncBytesC, _DeSaveEncBytesD>(
+            'document_editor_save_encrypted_to_bytes',
+          ),
+      deMergeFromBytes = lib.lookupFunction<_DeMergeBytesC, _DeMergeBytesD>(
+        'document_editor_merge_from_bytes',
+      ),
+      deEmbedFile = lib.lookupFunction<_DeEmbedFileC, _DeEmbedFileD>(
+        'document_editor_embed_file',
+      ),
+      deApplyPageRedactions = lib.lookupFunction<_DeUsizeI32C, _DeUsizeI32D>(
+        'document_editor_apply_page_redactions',
+      ),
+      deApplyAllRedactions = lib.lookupFunction<_DeI32C, _DeI32D>(
+        'document_editor_apply_all_redactions',
+      ),
+      deRotateAllPages = lib.lookupFunction<_DeI32I32C, _DeI32I32D>(
+        'document_editor_rotate_all_pages',
+      ),
+      deRotatePageBy = lib.lookupFunction<_DeRotateByC, _DeRotateByD>(
+        'document_editor_rotate_page_by',
+      ),
+      deGetPageMediaBox = lib.lookupFunction<_DeGetBoxC, _DeGetBoxD>(
+        'document_editor_get_page_media_box',
+      ),
+      deSetPageMediaBox = lib.lookupFunction<_DeSetBoxC, _DeSetBoxD>(
+        'document_editor_set_page_media_box',
+      ),
+      deGetPageCropBox = lib.lookupFunction<_DeGetBoxC, _DeGetBoxD>(
+        'document_editor_get_page_crop_box',
+      ),
+      deSetPageCropBox = lib.lookupFunction<_DeSetBoxC, _DeSetBoxD>(
+        'document_editor_set_page_crop_box',
+      ),
+      deEraseRegions = lib.lookupFunction<_DeEraseRegionsC, _DeEraseRegionsD>(
+        'document_editor_erase_regions',
+      ),
+      deClearEraseRegions = lib.lookupFunction<_DeUsizeI32C, _DeUsizeI32D>(
+        'document_editor_clear_erase_regions',
+      ),
+      deIsPageMarkedForFlatten = lib.lookupFunction<_DeIsMarkedC, _DeIsMarkedD>(
+        'document_editor_is_page_marked_for_flatten',
+      ),
+      deUnmarkPageForFlatten = lib.lookupFunction<_DeUsizeI32C, _DeUsizeI32D>(
+        'document_editor_unmark_page_for_flatten',
+      ),
+      deIsPageMarkedForRedaction = lib
+          .lookupFunction<_DeIsMarkedC, _DeIsMarkedD>(
+            'document_editor_is_page_marked_for_redaction',
+          ),
+      deUnmarkPageForRedaction = lib.lookupFunction<_DeUsizeI32C, _DeUsizeI32D>(
+        'document_editor_unmark_page_for_redaction',
+      ),
+      deDeletePage = lib.lookupFunction<_DeI32I32C, _DeI32I32D>(
+        'document_editor_delete_page',
+      ),
+      deMovePage = lib.lookupFunction<_DeI32I32I32C, _DeI32I32I32D>(
+        'document_editor_move_page',
+      ),
+      deGetPageRotation = lib.lookupFunction<_DeI32I32C, _DeI32I32D>(
+        'document_editor_get_page_rotation',
+      ),
+      deSetPageRotation = lib.lookupFunction<_DeI32I32I32C, _DeI32I32I32D>(
+        'document_editor_set_page_rotation',
+      ),
+      deEraseRegion = lib.lookupFunction<_DeEraseRegionC, _DeEraseRegionD>(
+        'document_editor_erase_region',
+      ),
+      deFlattenAnnotations = lib.lookupFunction<_DeI32I32C, _DeI32I32D>(
+        'document_editor_flatten_annotations',
+      ),
+      deFlattenAllAnnotations = lib.lookupFunction<_DeI32C, _DeI32D>(
+        'document_editor_flatten_all_annotations',
+      ),
+      deCropMargins = lib.lookupFunction<_DeCropMarginsC, _DeCropMarginsD>(
+        'document_editor_crop_margins',
+      ),
+      deMergeFrom = lib.lookupFunction<_DeMergeFromC, _DeMergeFromD>(
+        'document_editor_merge_from',
+      ),
+      deSaveEncrypted = lib.lookupFunction<_DeSaveEncC, _DeSaveEncD>(
+        'document_editor_save_encrypted',
+      ),
+      deSetFormFieldValue = lib.lookupFunction<_DeSetFormC, _DeSetFormD>(
+        'document_editor_set_form_field_value',
+      ),
+      deFlattenForms = lib.lookupFunction<_DeI32C, _DeI32D>(
+        'document_editor_flatten_forms',
+      ),
+      deFlattenFormsOnPage = lib.lookupFunction<_DeI32I32C, _DeI32I32D>(
+        'document_editor_flatten_forms_on_page',
+      ),
+      deFlattenWarningsCount = lib.lookupFunction<_DeWarnCountC, _DeWarnCountD>(
+        'document_editor_flatten_warnings_count',
+      ),
+      deFlattenWarning = lib.lookupFunction<_DeWarnC, _DeWarnD>(
+        'document_editor_flatten_warning',
+      ),
+      // PDF creation — EmbeddedFont
+      efFromFile = lib.lookupFunction<_EfFromFileC, _EfFromFileD>(
+        'pdf_embedded_font_from_file',
+      ),
+      efFromBytes = lib.lookupFunction<_EfFromBytesC, _EfFromBytesD>(
+        'pdf_embedded_font_from_bytes',
+      ),
+      efFree = lib.lookupFunction<_EfFreeC, _EfFreeD>('pdf_embedded_font_free'),
+      // PDF creation — DocumentBuilder
+      dbCreate = lib.lookupFunction<_DbCreateC, _DbCreateD>(
+        'pdf_document_builder_create',
+      ),
+      dbFree = lib.lookupFunction<_DbFreeC, _DbFreeD>(
+        'pdf_document_builder_free',
+      ),
+      dbSetTitle = lib.lookupFunction<_DbSetStrC, _DbSetStrD>(
+        'pdf_document_builder_set_title',
+      ),
+      dbSetAuthor = lib.lookupFunction<_DbSetStrC, _DbSetStrD>(
+        'pdf_document_builder_set_author',
+      ),
+      dbSetSubject = lib.lookupFunction<_DbSetStrC, _DbSetStrD>(
+        'pdf_document_builder_set_subject',
+      ),
+      dbSetKeywords = lib.lookupFunction<_DbSetStrC, _DbSetStrD>(
+        'pdf_document_builder_set_keywords',
+      ),
+      dbSetCreator = lib.lookupFunction<_DbSetStrC, _DbSetStrD>(
+        'pdf_document_builder_set_creator',
+      ),
+      dbOnOpen = lib.lookupFunction<_DbSetStrC, _DbSetStrD>(
+        'pdf_document_builder_on_open',
+      ),
+      dbTaggedPdfUa1 = lib.lookupFunction<_DbStatus0C, _DbStatus0D>(
+        'pdf_document_builder_tagged_pdf_ua1',
+      ),
+      dbLanguage = lib.lookupFunction<_DbSetStrC, _DbSetStrD>(
+        'pdf_document_builder_language',
+      ),
+      dbRoleMap = lib.lookupFunction<_DbRoleMapC, _DbRoleMapD>(
+        'pdf_document_builder_role_map',
+      ),
+      dbNamedDestination = lib.lookupFunction<_DbNamedDestC, _DbNamedDestD>(
+        'pdf_document_builder_named_destination',
+      ),
+      dbRegisterFont = lib.lookupFunction<_DbRegisterFontC, _DbRegisterFontD>(
+        'pdf_document_builder_register_embedded_font',
+      ),
+      dbA4Page = lib.lookupFunction<_DbPageC, _DbPageD>(
+        'pdf_document_builder_a4_page',
+      ),
+      dbLetterPage = lib.lookupFunction<_DbPageC, _DbPageD>(
+        'pdf_document_builder_letter_page',
+      ),
+      dbPage = lib.lookupFunction<_DbPageSizeC, _DbPageSizeD>(
+        'pdf_document_builder_page',
+      ),
+      dbBuild = lib.lookupFunction<_DbBuildC, _DbBuildD>(
+        'pdf_document_builder_build',
+      ),
+      dbSave = lib.lookupFunction<_DbSaveC, _DbSaveD>(
+        'pdf_document_builder_save',
+      ),
+      dbSaveEncrypted = lib.lookupFunction<_DbSaveEncC, _DbSaveEncD>(
+        'pdf_document_builder_save_encrypted',
+      ),
+      dbToBytesEncrypted = lib.lookupFunction<_DbToBytesEncC, _DbToBytesEncD>(
+        'pdf_document_builder_to_bytes_encrypted',
+      ),
+      // PDF creation — PageBuilder
+      pbFree = lib.lookupFunction<_PbFreeC, _PbFreeD>('pdf_page_builder_free'),
+      pbDone = lib.lookupFunction<_PbStatus0C, _PbStatus0D>(
+        'pdf_page_builder_done',
+      ),
+      pbFont = lib.lookupFunction<_PbFontC, _PbFontD>('pdf_page_builder_font'),
+      pbAt = lib.lookupFunction<_PbAtC, _PbAtD>('pdf_page_builder_at'),
+      pbText = lib.lookupFunction<_PbStrC, _PbStrD>('pdf_page_builder_text'),
+      pbHeading = lib.lookupFunction<_PbHeadingC, _PbHeadingD>(
+        'pdf_page_builder_heading',
+      ),
+      pbParagraph = lib.lookupFunction<_PbStrC, _PbStrD>(
+        'pdf_page_builder_paragraph',
+      ),
+      pbSpace = lib.lookupFunction<_PbSpaceC, _PbSpaceD>(
+        'pdf_page_builder_space',
+      ),
+      pbHorizontalRule = lib.lookupFunction<_PbStatus0C, _PbStatus0D>(
+        'pdf_page_builder_horizontal_rule',
+      ),
+      pbLinkUrl = lib.lookupFunction<_PbStrC, _PbStrD>(
+        'pdf_page_builder_link_url',
+      ),
+      pbLinkPage = lib.lookupFunction<_PbLinkPageC, _PbLinkPageD>(
+        'pdf_page_builder_link_page',
+      ),
+      pbLinkNamed = lib.lookupFunction<_PbStrC, _PbStrD>(
+        'pdf_page_builder_link_named',
+      ),
+      pbLinkJavascript = lib.lookupFunction<_PbStrC, _PbStrD>(
+        'pdf_page_builder_link_javascript',
+      ),
+      pbOnOpen = lib.lookupFunction<_PbStrC, _PbStrD>(
+        'pdf_page_builder_on_open',
+      ),
+      pbOnClose = lib.lookupFunction<_PbStrC, _PbStrD>(
+        'pdf_page_builder_on_close',
+      ),
+      pbFieldKeystroke = lib.lookupFunction<_PbStrC, _PbStrD>(
+        'pdf_page_builder_field_keystroke',
+      ),
+      pbFieldFormat = lib.lookupFunction<_PbStrC, _PbStrD>(
+        'pdf_page_builder_field_format',
+      ),
+      pbFieldValidate = lib.lookupFunction<_PbStrC, _PbStrD>(
+        'pdf_page_builder_field_validate',
+      ),
+      pbFieldCalculate = lib.lookupFunction<_PbStrC, _PbStrD>(
+        'pdf_page_builder_field_calculate',
+      ),
+      pbHighlight = lib.lookupFunction<_PbRgbC, _PbRgbD>(
+        'pdf_page_builder_highlight',
+      ),
+      pbUnderline = lib.lookupFunction<_PbRgbC, _PbRgbD>(
+        'pdf_page_builder_underline',
+      ),
+      pbStrikeout = lib.lookupFunction<_PbRgbC, _PbRgbD>(
+        'pdf_page_builder_strikeout',
+      ),
+      pbSquiggly = lib.lookupFunction<_PbRgbC, _PbRgbD>(
+        'pdf_page_builder_squiggly',
+      ),
+      pbStickyNote = lib.lookupFunction<_PbStrC, _PbStrD>(
+        'pdf_page_builder_sticky_note',
+      ),
+      pbStickyNoteAt = lib.lookupFunction<_PbStickyAtC, _PbStickyAtD>(
+        'pdf_page_builder_sticky_note_at',
+      ),
+      pbWatermark = lib.lookupFunction<_PbStrC, _PbStrD>(
+        'pdf_page_builder_watermark',
+      ),
+      pbWatermarkConfidential = lib.lookupFunction<_PbStatus0C, _PbStatus0D>(
+        'pdf_page_builder_watermark_confidential',
+      ),
+      pbWatermarkDraft = lib.lookupFunction<_PbStatus0C, _PbStatus0D>(
+        'pdf_page_builder_watermark_draft',
+      ),
+      pbStamp = lib.lookupFunction<_PbStampC, _PbStampD>(
+        'pdf_page_builder_stamp',
+      ),
+      pbFreetext = lib.lookupFunction<_PbFreetextC, _PbFreetextD>(
+        'pdf_page_builder_freetext',
+      ),
+      pbTextField = lib.lookupFunction<_PbTextFieldC, _PbTextFieldD>(
+        'pdf_page_builder_text_field',
+      ),
+      pbCheckbox = lib.lookupFunction<_PbCheckboxC, _PbCheckboxD>(
+        'pdf_page_builder_checkbox',
+      ),
+      pbComboBox = lib.lookupFunction<_PbComboBoxC, _PbComboBoxD>(
+        'pdf_page_builder_combo_box',
+      ),
+      pbRadioGroup = lib.lookupFunction<_PbRadioGroupC, _PbRadioGroupD>(
+        'pdf_page_builder_radio_group',
+      ),
+      pbPushButton = lib.lookupFunction<_PbPushButtonC, _PbPushButtonD>(
+        'pdf_page_builder_push_button',
+      ),
+      pbSignatureField = lib.lookupFunction<_PbSigFieldC, _PbSigFieldD>(
+        'pdf_page_builder_signature_field',
+      ),
+      pbFootnote = lib.lookupFunction<_PbFootnoteC, _PbFootnoteD>(
+        'pdf_page_builder_footnote',
+      ),
+      pbColumns = lib.lookupFunction<_PbColumnsC, _PbColumnsD>(
+        'pdf_page_builder_columns',
+      ),
+      pbInline = lib.lookupFunction<_PbStrC, _PbStrD>(
+        'pdf_page_builder_inline',
+      ),
+      pbInlineBold = lib.lookupFunction<_PbStrC, _PbStrD>(
+        'pdf_page_builder_inline_bold',
+      ),
+      pbInlineItalic = lib.lookupFunction<_PbStrC, _PbStrD>(
+        'pdf_page_builder_inline_italic',
+      ),
+      pbInlineColor = lib.lookupFunction<_PbInlineColorC, _PbInlineColorD>(
+        'pdf_page_builder_inline_color',
+      ),
+      pbNewline = lib.lookupFunction<_PbStatus0C, _PbStatus0D>(
+        'pdf_page_builder_newline',
+      ),
+      pbBarcode1d = lib.lookupFunction<_PbBarcode1dC, _PbBarcode1dD>(
+        'pdf_page_builder_barcode_1d',
+      ),
+      pbBarcodeQr = lib.lookupFunction<_PbBarcodeQrC, _PbBarcodeQrD>(
+        'pdf_page_builder_barcode_qr',
+      ),
+      pbImage = lib.lookupFunction<_PbImageC, _PbImageD>(
+        'pdf_page_builder_image',
+      ),
+      pbImageWithAlt = lib.lookupFunction<_PbImageAltC, _PbImageAltD>(
+        'pdf_page_builder_image_with_alt',
+      ),
+      pbImageArtifact = lib.lookupFunction<_PbImageC, _PbImageD>(
+        'pdf_page_builder_image_artifact',
+      ),
+      pbRect = lib.lookupFunction<_PbRectC, _PbRectD>('pdf_page_builder_rect'),
+      pbFilledRect = lib.lookupFunction<_PbFilledRectC, _PbFilledRectD>(
+        'pdf_page_builder_filled_rect',
+      ),
+      pbLine = lib.lookupFunction<_PbLineC, _PbLineD>('pdf_page_builder_line'),
+      pbStrokeRect = lib.lookupFunction<_PbStrokeRectC, _PbStrokeRectD>(
+        'pdf_page_builder_stroke_rect',
+      ),
+      pbStrokeLine = lib.lookupFunction<_PbStrokeLineC, _PbStrokeLineD>(
+        'pdf_page_builder_stroke_line',
+      ),
+      pbStrokeRectDashed = lib
+          .lookupFunction<_PbStrokeRectDashedC, _PbStrokeRectDashedD>(
+            'pdf_page_builder_stroke_rect_dashed',
+          ),
+      pbStrokeLineDashed = lib
+          .lookupFunction<_PbStrokeRectDashedC, _PbStrokeRectDashedD>(
+            'pdf_page_builder_stroke_line_dashed',
+          ),
+      pbTextInRect = lib.lookupFunction<_PbTextInRectC, _PbTextInRectD>(
+        'pdf_page_builder_text_in_rect',
+      ),
+      pbNewPageSameSize = lib.lookupFunction<_PbStatus0C, _PbStatus0D>(
+        'pdf_page_builder_new_page_same_size',
+      ),
+      pbTable = lib.lookupFunction<_PbTableC, _PbTableD>(
+        'pdf_page_builder_table',
+      ),
+      // ── Phase 6: signatures / PKI / timestamps / TSA / DSS / validation ──
+      certLoadFromBytes = lib.lookupFunction<_CertLoadBytesC, _CertLoadBytesD>(
+        'pdf_certificate_load_from_bytes',
+      ),
+      certLoadFromPem = lib.lookupFunction<_CertLoadPemC, _CertLoadPemD>(
+        'pdf_certificate_load_from_pem',
+      ),
+      certGetSubject = lib.lookupFunction<_CertStrC, _CertStrD>(
+        'pdf_certificate_get_subject',
+      ),
+      certGetIssuer = lib.lookupFunction<_CertStrC, _CertStrD>(
+        'pdf_certificate_get_issuer',
+      ),
+      certGetSerial = lib.lookupFunction<_CertStrC, _CertStrD>(
+        'pdf_certificate_get_serial',
+      ),
+      certGetValidity = lib.lookupFunction<_CertValidityC, _CertValidityD>(
+        'pdf_certificate_get_validity',
+      ),
+      certIsValid = lib.lookupFunction<_CertI32C, _CertI32D>(
+        'pdf_certificate_is_valid',
+      ),
+      certFree = lib.lookupFunction<_PtrFreeC, _PtrFreeD>(
+        'pdf_certificate_free',
+      ),
+      signBytes = lib.lookupFunction<_SignBytesC, _SignBytesD>(
+        'pdf_sign_bytes',
+      ),
+      signBytesIntoField = lib.lookupFunction<_SignIntoFieldC, _SignIntoFieldD>(
+        'pdf_sign_bytes_into_field',
+      ),
+      signBytesPades = lib.lookupFunction<_SignPadesC, _SignPadesD>(
+        'pdf_sign_bytes_pades',
+      ),
+      signBytesPadesOpts = lib.lookupFunction<_SignPadesOptsC, _SignPadesOptsD>(
+        'pdf_sign_bytes_pades_opts',
+      ),
+      sigGetSignerName = lib.lookupFunction<_SigStrC, _SigStrD>(
+        'pdf_signature_get_signer_name',
+      ),
+      sigGetSigningReason = lib.lookupFunction<_SigStrC, _SigStrD>(
+        'pdf_signature_get_signing_reason',
+      ),
+      sigGetSigningLocation = lib.lookupFunction<_SigStrC, _SigStrD>(
+        'pdf_signature_get_signing_location',
+      ),
+      sigGetSigningTime = lib.lookupFunction<_SigI64C, _SigI64D>(
+        'pdf_signature_get_signing_time',
+      ),
+      sigGetCertificate = lib.lookupFunction<_SigPtrC, _SigPtrD>(
+        'pdf_signature_get_certificate',
+      ),
+      sigGetPadesLevel = lib.lookupFunction<_SigI32C, _SigI32D>(
+        'pdf_signature_get_pades_level',
+      ),
+      sigHasTimestamp = lib.lookupFunction<_SigBoolC, _SigBoolD>(
+        'pdf_signature_has_timestamp',
+      ),
+      sigGetTimestamp = lib.lookupFunction<_SigPtrC, _SigPtrD>(
+        'pdf_signature_get_timestamp',
+      ),
+      sigAddTimestamp = lib.lookupFunction<_SigAddTsC, _SigAddTsD>(
+        'pdf_signature_add_timestamp',
+      ),
+      sigVerify = lib.lookupFunction<_SigI32C, _SigI32D>(
+        'pdf_signature_verify',
+      ),
+      sigVerifyDetached = lib
+          .lookupFunction<_SigVerifyDetachedC, _SigVerifyDetachedD>(
+            'pdf_signature_verify_detached',
+          ),
+      sigFree = lib.lookupFunction<_PtrFreeC, _PtrFreeD>('pdf_signature_free'),
+      tsParse = lib.lookupFunction<_TsParseC, _TsParseD>('pdf_timestamp_parse'),
+      tsGetToken = lib.lookupFunction<_TsConstBytesC, _TsConstBytesD>(
+        'pdf_timestamp_get_token',
+      ),
+      tsGetMessageImprint = lib.lookupFunction<_TsConstBytesC, _TsConstBytesD>(
+        'pdf_timestamp_get_message_imprint',
+      ),
+      tsGetTime = lib.lookupFunction<_TsI64C, _TsI64D>(
+        'pdf_timestamp_get_time',
+      ),
+      tsGetSerial = lib.lookupFunction<_TsStrC, _TsStrD>(
+        'pdf_timestamp_get_serial',
+      ),
+      tsGetTsaName = lib.lookupFunction<_TsStrC, _TsStrD>(
+        'pdf_timestamp_get_tsa_name',
+      ),
+      tsGetPolicyOid = lib.lookupFunction<_TsStrC, _TsStrD>(
+        'pdf_timestamp_get_policy_oid',
+      ),
+      tsGetHashAlgorithm = lib.lookupFunction<_TsI32C, _TsI32D>(
+        'pdf_timestamp_get_hash_algorithm',
+      ),
+      tsVerify = lib.lookupFunction<_TsBoolC, _TsBoolD>('pdf_timestamp_verify'),
+      tsFree = lib.lookupFunction<_PtrFreeC, _PtrFreeD>('pdf_timestamp_free'),
+      tsaClientCreate = lib.lookupFunction<_TsaCreateC, _TsaCreateD>(
+        'pdf_tsa_client_create',
+      ),
+      tsaRequestTimestamp = lib.lookupFunction<_TsaReqC, _TsaReqD>(
+        'pdf_tsa_request_timestamp',
+      ),
+      tsaRequestTimestampHash = lib.lookupFunction<_TsaReqHashC, _TsaReqHashD>(
+        'pdf_tsa_request_timestamp_hash',
+      ),
+      tsaClientFree = lib.lookupFunction<_PtrFreeC, _PtrFreeD>(
+        'pdf_tsa_client_free',
+      ),
+      dssCertCount = lib.lookupFunction<_DssCountC, _DssCountD>(
+        'pdf_dss_cert_count',
+      ),
+      dssCrlCount = lib.lookupFunction<_DssCountC, _DssCountD>(
+        'pdf_dss_crl_count',
+      ),
+      dssOcspCount = lib.lookupFunction<_DssCountC, _DssCountD>(
+        'pdf_dss_ocsp_count',
+      ),
+      dssVriCount = lib.lookupFunction<_DssCountC, _DssCountD>(
+        'pdf_dss_vri_count',
+      ),
+      dssGetCert = lib.lookupFunction<_DssGetC, _DssGetD>('pdf_dss_get_cert'),
+      dssGetCrl = lib.lookupFunction<_DssGetC, _DssGetD>('pdf_dss_get_crl'),
+      dssGetOcsp = lib.lookupFunction<_DssGetC, _DssGetD>('pdf_dss_get_ocsp'),
+      dssFree = lib.lookupFunction<_PtrFreeC, _PtrFreeD>('pdf_dss_free'),
+      validatePdfALevel = lib.lookupFunction<_ValidateC, _ValidateD>(
+        'pdf_validate_pdf_a_level',
+      ),
+      validatePdfUa = lib.lookupFunction<_ValidateC, _ValidateD>(
+        'pdf_validate_pdf_ua',
+      ),
+      validatePdfXLevel = lib.lookupFunction<_ValidateC, _ValidateD>(
+        'pdf_validate_pdf_x_level',
+      ),
+      pdfAIsCompliant = lib.lookupFunction<_ValBoolC, _ValBoolD>(
+        'pdf_pdf_a_is_compliant',
+      ),
+      pdfAErrorCount = lib.lookupFunction<_ValCountC, _ValCountD>(
+        'pdf_pdf_a_error_count',
+      ),
+      pdfAWarningCount = lib.lookupFunction<_ValCountC, _ValCountD>(
+        'pdf_pdf_a_warning_count',
+      ),
+      pdfAGetError = lib.lookupFunction<_ValGetC, _ValGetD>(
+        'pdf_pdf_a_get_error',
+      ),
+      pdfAGetWarning = lib.lookupFunction<_ValGetC, _ValGetD>(
+        'pdf_pdf_a_get_warning',
+      ),
+      pdfAResultsFree = lib.lookupFunction<_ValFreeC, _ValFreeD>(
+        'pdf_pdf_a_results_free',
+      ),
+      pdfUaIsAccessible = lib.lookupFunction<_ValBoolC, _ValBoolD>(
+        'pdf_pdf_ua_is_accessible',
+      ),
+      pdfUaErrorCount = lib.lookupFunction<_ValCountC, _ValCountD>(
+        'pdf_pdf_ua_error_count',
+      ),
+      pdfUaWarningCount = lib.lookupFunction<_ValCountC, _ValCountD>(
+        'pdf_pdf_ua_warning_count',
+      ),
+      pdfUaGetError = lib.lookupFunction<_ValGetC, _ValGetD>(
+        'pdf_pdf_ua_get_error',
+      ),
+      pdfUaGetWarning = lib.lookupFunction<_ValGetC, _ValGetD>(
+        'pdf_pdf_ua_get_warning',
+      ),
+      pdfUaGetStats = lib.lookupFunction<_UaStatsC, _UaStatsD>(
+        'pdf_pdf_ua_get_stats',
+      ),
+      pdfUaResultsFree = lib.lookupFunction<_ValFreeC, _ValFreeD>(
+        'pdf_pdf_ua_results_free',
+      ),
+      pdfXIsCompliant = lib.lookupFunction<_ValBoolC, _ValBoolD>(
+        'pdf_pdf_x_is_compliant',
+      ),
+      pdfXErrorCount = lib.lookupFunction<_ValCountC, _ValCountD>(
+        'pdf_pdf_x_error_count',
+      ),
+      pdfXGetError = lib.lookupFunction<_ValGetC, _ValGetD>(
+        'pdf_pdf_x_get_error',
+      ),
+      pdfXWarningCount = lib.lookupFunction<_ValCountC, _ValCountD>(
+        'pdf_pdf_x_warning_count',
+      ),
+      pdfXGetWarning = lib.lookupFunction<_ValGetC, _ValGetD>(
+        'pdf_pdf_x_get_warning',
+      ),
+      pdfXUncheckedRuleCount = lib.lookupFunction<_ValCountC, _ValCountD>(
+        'pdf_pdf_x_unchecked_rule_count',
+      ),
+      pdfXGetUncheckedRule = lib.lookupFunction<_ValGetC, _ValGetD>(
+        'pdf_pdf_x_get_unchecked_rule',
+      ),
+      pdfXResultsFree = lib.lookupFunction<_ValFreeC, _ValFreeD>(
+        'pdf_pdf_x_results_free',
+      ),
+      setLogLevel = lib.lookupFunction<_SetLogC, _SetLogD>(
+        'pdf_oxide_set_log_level',
+      ),
+      getLogLevel = lib.lookupFunction<_GetLogC, _GetLogD>(
+        'pdf_oxide_get_log_level',
+      ),
+      // ── Phase 7: barcodes / OCR / render variants / redaction / from_* ──
+      generateQrCode = lib.lookupFunction<_GenQrC, _GenQrD>(
+        'pdf_generate_qr_code',
+      ),
+      generateBarcode = lib.lookupFunction<_GenBarcodeC, _GenBarcodeD>(
+        'pdf_generate_barcode',
+      ),
+      barcodeGetData = lib.lookupFunction<_BcStrC, _BcStrD>(
+        'pdf_barcode_get_data',
+      ),
+      barcodeGetFormat = lib.lookupFunction<_BcI32C, _BcI32D>(
+        'pdf_barcode_get_format',
+      ),
+      barcodeGetConfidence = lib.lookupFunction<_BcF32C, _BcF32D>(
+        'pdf_barcode_get_confidence',
+      ),
+      barcodeGetImagePng = lib.lookupFunction<_BcPngC, _BcPngD>(
+        'pdf_barcode_get_image_png',
+      ),
+      barcodeGetSvg = lib.lookupFunction<_BcSvgC, _BcSvgD>(
+        'pdf_barcode_get_svg',
+      ),
+      barcodeFree = lib.lookupFunction<_PtrFreeC, _PtrFreeD>(
+        'pdf_barcode_free',
+      ),
+      addBarcodeToPage = lib.lookupFunction<_AddBarcodeC, _AddBarcodeD>(
+        'pdf_add_barcode_to_page',
+      ),
+      ocrEngineCreate = lib.lookupFunction<_OcrCreateC, _OcrCreateD>(
+        'pdf_ocr_engine_create',
+      ),
+      ocrEngineFree = lib.lookupFunction<_PtrFreeC, _PtrFreeD>(
+        'pdf_ocr_engine_free',
+      ),
+      ocrPageNeedsOcr = lib.lookupFunction<_OcrNeedsC, _OcrNeedsD>(
+        'pdf_ocr_page_needs_ocr',
+      ),
+      ocrExtractText = lib.lookupFunction<_OcrExtractC, _OcrExtractD>(
+        'pdf_ocr_extract_text',
+      ),
+      renderPageWithOptions = lib.lookupFunction<_RenderOptsC, _RenderOptsD>(
+        'pdf_render_page_with_options',
+      ),
+      renderPageWithOptionsEx = lib
+          .lookupFunction<_RenderOptsExC, _RenderOptsExD>(
+            'pdf_render_page_with_options_ex',
+          ),
+      renderPageRegion = lib.lookupFunction<_RenderRegionC, _RenderRegionD>(
+        'pdf_render_page_region',
+      ),
+      renderPageFit = lib.lookupFunction<_RenderFitC, _RenderFitD>(
+        'pdf_render_page_fit',
+      ),
+      renderPageRaw = lib.lookupFunction<_RenderRawC, _RenderRawD>(
+        'pdf_render_page_raw',
+      ),
+      createRenderer = lib.lookupFunction<_CreateRendererC, _CreateRendererD>(
+        'pdf_create_renderer',
+      ),
+      rendererFree = lib.lookupFunction<_PtrFreeC, _PtrFreeD>(
+        'pdf_renderer_free',
+      ),
+      estimateRenderTime = lib
+          .lookupFunction<_EstimateRenderC, _EstimateRenderD>(
+            'pdf_estimate_render_time',
+          ),
+      redactionAdd = lib.lookupFunction<_RedactionAddC, _RedactionAddD>(
+        'pdf_redaction_add',
+      ),
+      redactionCount = lib.lookupFunction<_RedactionCountC, _RedactionCountD>(
+        'pdf_redaction_count',
+      ),
+      redactionApply = lib.lookupFunction<_RedactionApplyC, _RedactionApplyD>(
+        'pdf_redaction_apply',
+      ),
+      redactionScrubMetadata = lib
+          .lookupFunction<_RedactionScrubC, _RedactionScrubD>(
+            'pdf_redaction_scrub_metadata',
+          ),
+      fromImage = lib.lookupFunction<_FromImageC, _FromImageD>(
+        'pdf_from_image',
+      ),
+      fromImageBytes = lib.lookupFunction<_FromImageBytesC, _FromImageBytesD>(
+        'pdf_from_image_bytes',
+      ),
+      fromHtmlCss = lib.lookupFunction<_FromHtmlCssC, _FromHtmlCssD>(
+        'pdf_from_html_css',
+      ),
+      fromHtmlCssWithFonts = lib
+          .lookupFunction<_FromHtmlCssFontsC, _FromHtmlCssFontsD>(
+            'pdf_from_html_css_with_fonts',
+          ),
+      merge = lib.lookupFunction<_MergeC, _MergeD>('pdf_merge'),
+      pageGetMediaBox = lib.lookupFunction<_PageBoxC, _PageBoxD>(
+        'pdf_page_get_media_box',
+      ),
+      pageGetCropBox = lib.lookupFunction<_PageBoxC, _PageBoxD>(
+        'pdf_page_get_crop_box',
+      ),
+      pageGetArtBox = lib.lookupFunction<_PageBoxC, _PageBoxD>(
+        'pdf_page_get_art_box',
+      ),
+      pageGetBleedBox = lib.lookupFunction<_PageBoxC, _PageBoxD>(
+        'pdf_page_get_bleed_box',
+      ),
+      pageGetTrimBox = lib.lookupFunction<_PageBoxC, _PageBoxD>(
+        'pdf_page_get_trim_box',
+      ),
+      pageGetWidth = lib.lookupFunction<_PageF32C, _PageF32D>(
+        'pdf_page_get_width',
+      ),
+      pageGetHeight = lib.lookupFunction<_PageF32C, _PageF32D>(
+        'pdf_page_get_height',
+      ),
+      pageGetRotation = lib.lookupFunction<_PageI32C, _PageI32D>(
+        'pdf_page_get_rotation',
+      ),
+      pageGetElements = lib.lookupFunction<_PageElementsC, _PageElementsD>(
+        'pdf_page_get_elements',
+      ),
+      elementCount = lib.lookupFunction<_ElemCountC, _ElemCountD>(
+        'pdf_oxide_element_count',
+      ),
+      elementGetType = lib.lookupFunction<_ListStrC, _ListStrD>(
+        'pdf_oxide_element_get_type',
+      ),
+      elementGetText = lib.lookupFunction<_ListStrC, _ListStrD>(
+        'pdf_oxide_element_get_text',
+      ),
+      elementGetProvenance = lib.lookupFunction<_ListStrC, _ListStrD>(
+        'pdf_oxide_element_get_provenance',
+      ),
+      elementGetRect = lib.lookupFunction<_ElemRectC, _ElemRectD>(
+        'pdf_oxide_element_get_rect',
+      ),
+      elementGetPageRect = lib.lookupFunction<_ElemRectC, _ElemRectD>(
+        'pdf_oxide_element_get_page_rect',
+      ),
+      elementsFree = lib.lookupFunction<_ListFreeC, _ListFreeD>(
+        'pdf_oxide_elements_free',
+      ),
+      elementsToJson = lib.lookupFunction<_ElemJsonC, _ElemJsonD>(
+        'pdf_oxide_elements_to_json',
+      ),
+      addTimestamp = lib.lookupFunction<_AddTimestampC, _AddTimestampD>(
+        'pdf_add_timestamp',
+      ),
+      // ── Phase 8 ───────────────────────────────────────────────────────────
+      // office I/O
+      openFromDocx = lib.lookupFunction<_OpenBytesC, _OpenBytesD>(
+        'pdf_document_open_from_docx_bytes',
+      ),
+      openFromPptx = lib.lookupFunction<_OpenBytesC, _OpenBytesD>(
+        'pdf_document_open_from_pptx_bytes',
+      ),
+      openFromXlsx = lib.lookupFunction<_OpenBytesC, _OpenBytesD>(
+        'pdf_document_open_from_xlsx_bytes',
+      ),
+      toDocx = lib.lookupFunction<_DocBytesC, _DocBytesD>(
+        'pdf_document_to_docx',
+      ),
+      toPptx = lib.lookupFunction<_DocBytesC, _DocBytesD>(
+        'pdf_document_to_pptx',
+      ),
+      toXlsx = lib.lookupFunction<_DocBytesC, _DocBytesD>(
+        'pdf_document_to_xlsx',
+      ),
+      // in-rect extractors
+      extractTextInRect = lib.lookupFunction<_RectStrC, _RectStrD>(
+        'pdf_document_extract_text_in_rect',
+      ),
+      extractWordsInRect = lib.lookupFunction<_RectListC, _RectListD>(
+        'pdf_document_extract_words_in_rect',
+      ),
+      extractLinesInRect = lib.lookupFunction<_RectListC, _RectListD>(
+        'pdf_document_extract_lines_in_rect',
+      ),
+      extractTablesInRect = lib.lookupFunction<_RectListC, _RectListD>(
+        'pdf_document_extract_tables_in_rect',
+      ),
+      extractImagesInRect = lib.lookupFunction<_RectListC, _RectListD>(
+        'pdf_document_extract_images_in_rect',
+      ),
+      // auto / classify
+      extractTextAuto = lib.lookupFunction<_TextC, _TextD>(
+        'pdf_document_extract_text_auto',
+      ),
+      extractAllText = lib.lookupFunction<_TextAllC, _TextAllD>(
+        'pdf_document_extract_all_text',
+      ),
+      extractPageAuto = lib.lookupFunction<_PageAutoC, _PageAutoD>(
+        'pdf_document_extract_page_auto',
+      ),
+      classifyPage = lib.lookupFunction<_TextC, _TextD>(
+        'pdf_document_classify_page',
+      ),
+      classifyDocument = lib.lookupFunction<_TextAllC, _TextAllD>(
+        'pdf_document_classify_document',
+      ),
+      structuredWarnings = lib.lookupFunction<_TextAllC, _TextAllD>(
+        'pdf_document_structured_warnings',
+      ),
+      takeStructuredWarnings = lib.lookupFunction<_TextAllC, _TextAllD>(
+        'pdf_document_take_structured_warnings',
+      ),
+      // furniture
+      eraseHeader = lib.lookupFunction<_DeI32I32C, _DeI32I32D>(
+        'pdf_document_erase_header',
+      ),
+      eraseFooter = lib.lookupFunction<_DeI32I32C, _DeI32I32D>(
+        'pdf_document_erase_footer',
+      ),
+      eraseArtifacts = lib.lookupFunction<_DeI32I32C, _DeI32I32D>(
+        'pdf_document_erase_artifacts',
+      ),
+      removeHeaders = lib.lookupFunction<_RemoveC, _RemoveD>(
+        'pdf_document_remove_headers',
+      ),
+      removeFooters = lib.lookupFunction<_RemoveC, _RemoveD>(
+        'pdf_document_remove_footers',
+      ),
+      removeArtifacts = lib.lookupFunction<_RemoveC, _RemoveD>(
+        'pdf_document_remove_artifacts',
+      ),
+      // forms
+      getFormFields = lib.lookupFunction<_FormFieldsC, _FormFieldsD>(
+        'pdf_document_get_form_fields',
+      ),
+      formFieldCount = lib.lookupFunction<_FfCountC, _FfCountD>(
+        'pdf_oxide_form_field_count',
+      ),
+      formFieldGetName = lib.lookupFunction<_FfStrC, _FfStrD>(
+        'pdf_oxide_form_field_get_name',
+      ),
+      formFieldGetValue = lib.lookupFunction<_FfStrC, _FfStrD>(
+        'pdf_oxide_form_field_get_value',
+      ),
+      formFieldGetType = lib.lookupFunction<_FfStrC, _FfStrD>(
+        'pdf_oxide_form_field_get_type',
+      ),
+      formFieldIsReadonly = lib.lookupFunction<_FfBoolC, _FfBoolD>(
+        'pdf_oxide_form_field_is_readonly',
+      ),
+      formFieldIsRequired = lib.lookupFunction<_FfBoolC, _FfBoolD>(
+        'pdf_oxide_form_field_is_required',
+      ),
+      formFieldListFree = lib.lookupFunction<_FfFreeC, _FfFreeD>(
+        'pdf_oxide_form_field_list_free',
+      ),
+      exportFormData = lib.lookupFunction<_ExportFormC, _ExportFormD>(
+        'pdf_document_export_form_data_to_bytes',
+      ),
+      importFdfBytes = lib.lookupFunction<_ImportFdfC, _ImportFdfD>(
+        'pdf_editor_import_fdf_bytes',
+      ),
+      importXfdfBytes = lib.lookupFunction<_ImportFdfC, _ImportFdfD>(
+        'pdf_editor_import_xfdf_bytes',
+      ),
+      // doc structure / metadata
+      getOutline = lib.lookupFunction<_TextAllC, _TextAllD>(
+        'pdf_document_get_outline',
+      ),
+      getPageLabels = lib.lookupFunction<_TextAllC, _TextAllD>(
+        'pdf_document_get_page_labels',
+      ),
+      getXmpMetadata = lib.lookupFunction<_TextAllC, _TextAllD>(
+        'pdf_document_get_xmp_metadata',
+      ),
+      getInfoJson = lib.lookupFunction<_TextAllC, _TextAllD>(
+        'pdf_document_get_info_json',
+      ),
+      getViewerSettings = lib.lookupFunction<_TextAllC, _TextAllD>(
+        'pdf_document_get_viewer_settings',
+      ),
+      getOpenAction = lib.lookupFunction<_TextAllC, _TextAllD>(
+        'pdf_document_get_open_action',
+      ),
+      getSourceBytes = lib.lookupFunction<_DocBytesC, _DocBytesD>(
+        'pdf_document_get_source_bytes',
+      ),
+      hasXfa = lib.lookupFunction<_BoolC, _BoolD>('pdf_document_has_xfa'),
+      pdfGetPageCount = lib.lookupFunction<_PageCountC, _PageCountD>(
+        'pdf_get_page_count',
+      ),
+      planSplitByBookmarks = lib.lookupFunction<_PlanSplitC, _PlanSplitD>(
+        'pdf_document_plan_split_by_bookmarks',
+      ),
+      // doc-level signatures
+      docSign = lib.lookupFunction<_DocSignC, _DocSignD>('pdf_document_sign'),
+      docGetSignature = lib.lookupFunction<_DocGetSigC, _DocGetSigD>(
+        'pdf_document_get_signature',
+      ),
+      docGetSignatureCount = lib.lookupFunction<_DocSigCountC, _DocSigCountD>(
+        'pdf_document_get_signature_count',
+      ),
+      docVerifyAllSignatures = lib.lookupFunction<_DocSigCountC, _DocSigCountD>(
+        'pdf_document_verify_all_signatures',
+      ),
+      docHasTimestamp = lib.lookupFunction<_DocSigCountC, _DocSigCountD>(
+        'pdf_document_has_timestamp',
+      ),
+      docGetDss = lib.lookupFunction<_DocGetDssC, _DocGetDssD>(
+        'pdf_document_get_dss',
+      ),
+      // annotation extras
+      annGetColor = lib.lookupFunction<_AnnU32C, _AnnU32D>(
+        'pdf_oxide_annotation_get_color',
+      ),
+      annGetCreationDate = lib.lookupFunction<_AnnI64C, _AnnI64D>(
+        'pdf_oxide_annotation_get_creation_date',
+      ),
+      annGetModificationDate = lib.lookupFunction<_AnnI64C, _AnnI64D>(
+        'pdf_oxide_annotation_get_modification_date',
+      ),
+      annIsHidden = lib.lookupFunction<_AnnBoolC, _AnnBoolD>(
+        'pdf_oxide_annotation_is_hidden',
+      ),
+      annIsMarkedDeleted = lib.lookupFunction<_AnnBoolC, _AnnBoolD>(
+        'pdf_oxide_annotation_is_marked_deleted',
+      ),
+      annIsPrintable = lib.lookupFunction<_AnnBoolC, _AnnBoolD>(
+        'pdf_oxide_annotation_is_printable',
+      ),
+      annIsReadOnly = lib.lookupFunction<_AnnBoolC, _AnnBoolD>(
+        'pdf_oxide_annotation_is_read_only',
+      ),
+      annotationsToJson = lib.lookupFunction<_AnnJsonC, _AnnJsonD>(
+        'pdf_oxide_annotations_to_json',
+      ),
+      highlightQuadCount = lib.lookupFunction<_QuadCountC, _QuadCountD>(
+        'pdf_oxide_highlight_annotation_get_quad_points_count',
+      ),
+      highlightQuadPoint = lib.lookupFunction<_QuadPointC, _QuadPointD>(
+        'pdf_oxide_highlight_annotation_get_quad_point',
+      ),
+      linkGetUri = lib.lookupFunction<_AnnStrC, _AnnStrD>(
+        'pdf_oxide_link_annotation_get_uri',
+      ),
+      textAnnotGetIcon = lib.lookupFunction<_AnnStrC, _AnnStrD>(
+        'pdf_oxide_text_annotation_get_icon_name',
+      ),
+      // list -> json / font size
+      fontsToJson = lib.lookupFunction<_ListJsonC, _ListJsonD>(
+        'pdf_oxide_fonts_to_json',
+      ),
+      searchResultsToJson = lib.lookupFunction<_ListJsonC, _ListJsonD>(
+        'pdf_oxide_search_results_to_json',
+      ),
+      fontGetSize = lib.lookupFunction<_FontSizeC, _FontSizeD>(
+        'pdf_oxide_font_get_size',
+      ),
+      // crypto / FIPS
+      cryptoActiveProvider = lib.lookupFunction<_NullStrC, _NullStrD>(
+        'pdf_oxide_crypto_active_provider',
+      ),
+      cryptoCbom = lib.lookupFunction<_NullStrC, _NullStrD>(
+        'pdf_oxide_crypto_cbom',
+      ),
+      cryptoInventory = lib.lookupFunction<_NullStrC, _NullStrD>(
+        'pdf_oxide_crypto_inventory',
+      ),
+      cryptoPolicy = lib.lookupFunction<_NullStrC, _NullStrD>(
+        'pdf_oxide_crypto_policy',
+      ),
+      cryptoFipsAvailable = lib.lookupFunction<_NullI32C, _NullI32D>(
+        'pdf_oxide_crypto_fips_available',
+      ),
+      cryptoUseFips = lib.lookupFunction<_NullI32C, _NullI32D>(
+        'pdf_oxide_crypto_use_fips',
+      ),
+      cryptoSetPolicy = lib.lookupFunction<_StrArgI32C, _StrArgI32D>(
+        'pdf_oxide_crypto_set_policy',
+      ),
+      // models / config
+      modelManifest = lib.lookupFunction<_NullStrC, _NullStrD>(
+        'pdf_oxide_model_manifest',
+      ),
+      prefetchAvailable = lib.lookupFunction<_NullI32C, _NullI32D>(
+        'pdf_oxide_prefetch_available',
+      ),
+      prefetchModels = lib.lookupFunction<_PrefetchC, _PrefetchD>(
+        'pdf_oxide_prefetch_models',
+      ),
+      setMaxOpsPerStream = lib.lookupFunction<_SetI64C, _SetI64D>(
+        'pdf_oxide_set_max_ops_per_stream',
+      ),
+      setPreserveUnmappedGlyphs = lib.lookupFunction<_SetI32C, _SetI32D>(
+        'pdf_oxide_set_preserve_unmapped_glyphs',
+      ),
+      convertToPdfA = lib.lookupFunction<_ConvPdfAC, _ConvPdfAD>(
+        'pdf_convert_to_pdf_a',
+      ),
+      // streaming tables
+      stBegin = lib.lookupFunction<_StBeginC, _StBeginD>(
+        'pdf_page_builder_streaming_table_begin',
+      ),
+      stBeginV2 = lib.lookupFunction<_StBeginV2C, _StBeginV2D>(
+        'pdf_page_builder_streaming_table_begin_v2',
+      ),
+      stPushRow = lib.lookupFunction<_StPushRowC, _StPushRowD>(
+        'pdf_page_builder_streaming_table_push_row',
+      ),
+      stPushRowV2 = lib.lookupFunction<_StPushRowV2C, _StPushRowV2D>(
+        'pdf_page_builder_streaming_table_push_row_v2',
+      ),
+      stFlush = lib.lookupFunction<_StStatusC, _StStatusD>(
+        'pdf_page_builder_streaming_table_flush',
+      ),
+      stFinish = lib.lookupFunction<_StStatusC, _StStatusD>(
+        'pdf_page_builder_streaming_table_finish',
+      ),
+      stSetBatchSize = lib.lookupFunction<_StSetBatchC, _StSetBatchD>(
+        'pdf_page_builder_streaming_table_set_batch_size',
+      ),
+      stBatchCount = lib.lookupFunction<_StUsizeC, _StUsizeD>(
+        'pdf_page_builder_streaming_table_batch_count',
+      ),
+      stPendingRowCount = lib.lookupFunction<_StUsizeC, _StUsizeD>(
+        'pdf_page_builder_streaming_table_pending_row_count',
+      );
 
   final DynamicLibrary lib;
   final _OpenD open;
@@ -1397,38 +2331,15 @@ class _Native {
   final _FreeStringD freeString;
   final _FreeBytesD freeBytes;
   // chars
-  final _ExtractD extractChars;
-  final _ListCountD charCount;
-  final _ListU32D charGetChar;
-  final _ListBboxD charGetBbox;
-  final _ListStrD charGetFontName;
-  final _ListF32D charGetFontSize;
   final _ListFreeD charListFree;
   // words
   final _ExtractD extractWords;
-  final _ListCountD wordCount;
-  final _ListStrD wordGetText;
-  final _ListBboxD wordGetBbox;
-  final _ListStrD wordGetFontName;
-  final _ListF32D wordGetFontSize;
-  final _ListBoolD wordIsBold;
-  final _ListI64D wordGetSequence;
-  final _ListF32D wordGetRotation;
   final _ListFreeD wordListFree;
   // text lines
   final _ExtractD extractLines;
-  final _ListCountD lineCount;
-  final _ListStrD lineGetText;
-  final _ListBboxD lineGetBbox;
-  final _ListI32D lineGetWordCount;
   final _ListFreeD lineListFree;
   // tables
   final _ExtractD extractTables;
-  final _ListCountD tableCount;
-  final _ListI32D tableGetRowCount;
-  final _ListI32D tableGetColCount;
-  final _CellD tableGetCellText;
-  final _ListBoolD tableHasHeader;
   final _ListFreeD tableListFree;
   // fonts
   final _ExtractD extractFonts;
@@ -1448,7 +2359,21 @@ class _Native {
   final _ListStrD imageGetFormat;
   final _ListStrD imageGetColorspace;
   final _ListBytesD imageGetData;
+  final _ListOptBboxD imageGetBbox;
+  final _ListI32D imageGetRotation;
+  final _ListMatrixD imageGetMatrix;
   final _ListFreeD imageListFree;
+  final _ExtractD imageHandles;
+  final _ListCountD imageHandleCount;
+  final _ListI32D imageHandleGetWidth;
+  final _ListI32D imageHandleGetHeight;
+  final _ListStrD imageHandleGetColorspace;
+  final _ListI32D imageHandleGetBitsPerComponent;
+  final _ListOptBboxD imageHandleGetBbox;
+  final _ListI32D imageHandleGetRotation;
+  final _ListMatrixD imageHandleGetMatrix;
+  final _ListBoolD imageHandleIsInline;
+  final _ListFreeD imageHandleListFree;
   // annotations
   final _ExtractD extractAnnotations;
   final _ListCountD annotationCount;
@@ -1478,6 +2403,9 @@ class _Native {
   final _ListStrD searchResultGetText;
   final _ListI32D searchResultGetPage;
   final _ListBboxD searchResultGetBbox;
+  final _ListI32D searchResultGetSpanBoxCount;
+  final _SpanBoxD searchResultGetSpanBox;
+  final _ListBoolD searchResultGetBboxFromGlyphs;
   final _ListFreeD searchResultFree;
   // page rendering (Phase 3)
   final _RenderPageD renderPage;
@@ -1553,6 +2481,7 @@ class _Native {
   final _DbStatus0D dbTaggedPdfUa1;
   final _DbSetStrD dbLanguage;
   final _DbRoleMapD dbRoleMap;
+  final _DbNamedDestD dbNamedDestination;
   final _DbRegisterFontD dbRegisterFont;
   final _DbPageD dbA4Page;
   final _DbPageD dbLetterPage;
@@ -1628,6 +2557,7 @@ class _Native {
   final _CertI32D certIsValid;
   final _PtrFreeD certFree;
   final _SignBytesD signBytes;
+  final _SignIntoFieldD signBytesIntoField;
   final _SignPadesD signBytesPades;
   final _SignPadesOptsD signBytesPadesOpts;
   final _SigStrD sigGetSignerName, sigGetSigningReason, sigGetSigningLocation;
@@ -1656,7 +2586,14 @@ class _Native {
   final _ValBoolD pdfAIsCompliant, pdfUaIsAccessible, pdfXIsCompliant;
   final _ValCountD pdfAErrorCount, pdfAWarningCount;
   final _ValCountD pdfUaErrorCount, pdfUaWarningCount, pdfXErrorCount;
-  final _ValGetD pdfAGetError, pdfUaGetError, pdfUaGetWarning, pdfXGetError;
+  final _ValCountD pdfXWarningCount, pdfXUncheckedRuleCount;
+  final _ValGetD pdfAGetError,
+      pdfAGetWarning,
+      pdfUaGetError,
+      pdfUaGetWarning,
+      pdfXGetError,
+      pdfXGetWarning,
+      pdfXGetUncheckedRule;
   final _UaStatsD pdfUaGetStats;
   final _ValFreeD pdfAResultsFree, pdfUaResultsFree, pdfXResultsFree;
   final _SetLogD setLogLevel;
@@ -1692,6 +2629,11 @@ class _Native {
   final _FromHtmlCssD fromHtmlCss;
   final _FromHtmlCssFontsD fromHtmlCssWithFonts;
   final _MergeD merge;
+  final _PageBoxD pageGetMediaBox,
+      pageGetCropBox,
+      pageGetArtBox,
+      pageGetBleedBox,
+      pageGetTrimBox;
   final _PageF32D pageGetWidth;
   final _PageF32D pageGetHeight;
   final _PageI32D pageGetRotation;
@@ -1720,7 +2662,10 @@ class _Native {
       takeStructuredWarnings,
       getOutline,
       getPageLabels,
-      getXmpMetadata;
+      getXmpMetadata,
+      getInfoJson,
+      getViewerSettings,
+      getOpenAction;
   final _PageAutoD extractPageAuto;
   final _DeI32I32D eraseHeader, eraseFooter, eraseArtifacts;
   final _RemoveD removeHeaders, removeFooters, removeArtifacts;
@@ -1730,9 +2675,7 @@ class _Native {
   final _FfBoolD formFieldIsReadonly, formFieldIsRequired;
   final _FfFreeD formFieldListFree;
   final _ExportFormD exportFormData;
-  final _ImportFormD importFormData;
   final _ImportFdfD importFdfBytes, importXfdfBytes;
-  final _FormImportFileD formImportFromFile;
   final _BoolD hasXfa;
   final _PageCountD pdfGetPageCount;
   final _PlanSplitD planSplitByBookmarks;
@@ -1775,10 +2718,10 @@ class _Native {
 }
 
 typedef _OpenD = Pointer<Void> Function(Pointer<Utf8>, Pointer<Int32>);
-typedef _OpenBytesD = Pointer<Void> Function(
-    Pointer<Uint8>, int, Pointer<Int32>);
-typedef _OpenPwD = Pointer<Void> Function(
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
+typedef _OpenBytesD =
+    Pointer<Void> Function(Pointer<Uint8>, int, Pointer<Int32>);
+typedef _OpenPwD =
+    Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
 
 // ── Phase 7: barcodes / QR / OCR / render variants / redaction / from_* ──────
 // Conventions match earlier phases: opaque handles are `Pointer<Void>` freed via
@@ -1789,167 +2732,349 @@ typedef _OpenPwD = Pointer<Void> Function(
 // 0 = success. String / parallel-array params are marshalled C-side (copied).
 
 // barcodes / QR
-typedef _GenQrC = Pointer<Void> Function(
-    Pointer<Utf8>, Int32, Int32, Pointer<Int32>);
-typedef _GenQrD = Pointer<Void> Function(
-    Pointer<Utf8>, int, int, Pointer<Int32>);
-typedef _GenBarcodeC = Pointer<Void> Function(
-    Pointer<Utf8>, Int32, Int32, Pointer<Int32>);
-typedef _GenBarcodeD = Pointer<Void> Function(
-    Pointer<Utf8>, int, int, Pointer<Int32>);
+typedef _GenQrC =
+    Pointer<Void> Function(Pointer<Utf8>, Int32, Int32, Pointer<Int32>);
+typedef _GenQrD =
+    Pointer<Void> Function(Pointer<Utf8>, int, int, Pointer<Int32>);
+typedef _GenBarcodeC =
+    Pointer<Void> Function(Pointer<Utf8>, Int32, Int32, Pointer<Int32>);
+typedef _GenBarcodeD =
+    Pointer<Void> Function(Pointer<Utf8>, int, int, Pointer<Int32>);
 typedef _BcStrC = Pointer<Utf8> Function(Pointer<Void>, Pointer<Int32>);
 typedef _BcStrD = Pointer<Utf8> Function(Pointer<Void>, Pointer<Int32>);
 typedef _BcI32C = Int32 Function(Pointer<Void>, Pointer<Int32>);
 typedef _BcI32D = int Function(Pointer<Void>, Pointer<Int32>);
 typedef _BcF32C = Float Function(Pointer<Void>, Pointer<Int32>);
 typedef _BcF32D = double Function(Pointer<Void>, Pointer<Int32>);
-typedef _BcPngC = Pointer<Uint8> Function(
-    Pointer<Void>, Int32, Pointer<Int32>, Pointer<Int32>);
-typedef _BcPngD = Pointer<Uint8> Function(
-    Pointer<Void>, int, Pointer<Int32>, Pointer<Int32>);
+typedef _BcPngC =
+    Pointer<Uint8> Function(
+      Pointer<Void>,
+      Int32,
+      Pointer<Int32>,
+      Pointer<Int32>,
+    );
+typedef _BcPngD =
+    Pointer<Uint8> Function(Pointer<Void>, int, Pointer<Int32>, Pointer<Int32>);
 typedef _BcSvgC = Pointer<Utf8> Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _BcSvgD = Pointer<Utf8> Function(Pointer<Void>, int, Pointer<Int32>);
-typedef _AddBarcodeC = Int32 Function(Pointer<Void>, Int32, Pointer<Void>,
-    Float, Float, Float, Float, Pointer<Int32>);
-typedef _AddBarcodeD = int Function(Pointer<Void>, int, Pointer<Void>, double,
-    double, double, double, Pointer<Int32>);
+typedef _AddBarcodeC =
+    Int32 Function(
+      Pointer<Void>,
+      Int32,
+      Pointer<Void>,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Int32>,
+    );
+typedef _AddBarcodeD =
+    int Function(
+      Pointer<Void>,
+      int,
+      Pointer<Void>,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Int32>,
+    );
 
 // OCR
-typedef _OcrCreateC = Pointer<Void> Function(
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
-typedef _OcrCreateD = Pointer<Void> Function(
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
+typedef _OcrCreateC =
+    Pointer<Void> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _OcrCreateD =
+    Pointer<Void> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
 typedef _OcrNeedsC = Bool Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _OcrNeedsD = bool Function(Pointer<Void>, int, Pointer<Int32>);
-typedef _OcrExtractC = Pointer<Utf8> Function(
-    Pointer<Void>, Int32, Pointer<Void>, Pointer<Int32>);
-typedef _OcrExtractD = Pointer<Utf8> Function(
-    Pointer<Void>, int, Pointer<Void>, Pointer<Int32>);
+typedef _OcrExtractC =
+    Pointer<Utf8> Function(Pointer<Void>, Int32, Pointer<Void>, Pointer<Int32>);
+typedef _OcrExtractD =
+    Pointer<Utf8> Function(Pointer<Void>, int, Pointer<Void>, Pointer<Int32>);
 
 // render variants (all return FfiRenderedImage*)
-typedef _RenderOptsC = Pointer<Void> Function(Pointer<Void>, Int32, Int32,
-    Int32, Float, Float, Float, Float, Int32, Int32, Int32, Pointer<Int32>);
-typedef _RenderOptsD = Pointer<Void> Function(Pointer<Void>, int, int, int,
-    double, double, double, double, int, int, int, Pointer<Int32>);
-typedef _RenderOptsExC = Pointer<Void> Function(
-    Pointer<Void>,
-    Int32,
-    Int32,
-    Int32,
-    Float,
-    Float,
-    Float,
-    Float,
-    Int32,
-    Int32,
-    Int32,
-    Pointer<Pointer<Utf8>>,
-    IntPtr,
-    Pointer<Int32>);
-typedef _RenderOptsExD = Pointer<Void> Function(
-    Pointer<Void>,
-    int,
-    int,
-    int,
-    double,
-    double,
-    double,
-    double,
-    int,
-    int,
-    int,
-    Pointer<Pointer<Utf8>>,
-    int,
-    Pointer<Int32>);
-typedef _RenderRegionC = Pointer<Void> Function(
-    Pointer<Void>, Int32, Float, Float, Float, Float, Int32, Pointer<Int32>);
-typedef _RenderRegionD = Pointer<Void> Function(
-    Pointer<Void>, int, double, double, double, double, int, Pointer<Int32>);
-typedef _RenderFitC = Pointer<Void> Function(
-    Pointer<Void>, Int32, Int32, Int32, Int32, Pointer<Int32>);
-typedef _RenderFitD = Pointer<Void> Function(
-    Pointer<Void>, int, int, int, int, Pointer<Int32>);
-typedef _RenderRawC = Pointer<Void> Function(Pointer<Void>, Int32, Int32,
-    Pointer<Int32>, Pointer<Int32>, Pointer<Int32>);
-typedef _RenderRawD = Pointer<Void> Function(
-    Pointer<Void>, int, int, Pointer<Int32>, Pointer<Int32>, Pointer<Int32>);
-typedef _CreateRendererC = Pointer<Void> Function(
-    Int32, Int32, Int32, Bool, Pointer<Int32>);
-typedef _CreateRendererD = Pointer<Void> Function(
-    int, int, int, bool, Pointer<Int32>);
+typedef _RenderOptsC =
+    Pointer<Void> Function(
+      Pointer<Void>,
+      Int32,
+      Int32,
+      Int32,
+      Float,
+      Float,
+      Float,
+      Float,
+      Int32,
+      Int32,
+      Int32,
+      Pointer<Int32>,
+    );
+typedef _RenderOptsD =
+    Pointer<Void> Function(
+      Pointer<Void>,
+      int,
+      int,
+      int,
+      double,
+      double,
+      double,
+      double,
+      int,
+      int,
+      int,
+      Pointer<Int32>,
+    );
+typedef _RenderOptsExC =
+    Pointer<Void> Function(
+      Pointer<Void>,
+      Int32,
+      Int32,
+      Int32,
+      Float,
+      Float,
+      Float,
+      Float,
+      Int32,
+      Int32,
+      Int32,
+      Pointer<Pointer<Utf8>>,
+      IntPtr,
+      Pointer<Int32>,
+    );
+typedef _RenderOptsExD =
+    Pointer<Void> Function(
+      Pointer<Void>,
+      int,
+      int,
+      int,
+      double,
+      double,
+      double,
+      double,
+      int,
+      int,
+      int,
+      Pointer<Pointer<Utf8>>,
+      int,
+      Pointer<Int32>,
+    );
+typedef _RenderRegionC =
+    Pointer<Void> Function(
+      Pointer<Void>,
+      Int32,
+      Float,
+      Float,
+      Float,
+      Float,
+      Int32,
+      Pointer<Int32>,
+    );
+typedef _RenderRegionD =
+    Pointer<Void> Function(
+      Pointer<Void>,
+      int,
+      double,
+      double,
+      double,
+      double,
+      int,
+      Pointer<Int32>,
+    );
+typedef _RenderFitC =
+    Pointer<Void> Function(
+      Pointer<Void>,
+      Int32,
+      Int32,
+      Int32,
+      Int32,
+      Pointer<Int32>,
+    );
+typedef _RenderFitD =
+    Pointer<Void> Function(Pointer<Void>, int, int, int, int, Pointer<Int32>);
+typedef _RenderRawC =
+    Pointer<Void> Function(
+      Pointer<Void>,
+      Int32,
+      Int32,
+      Pointer<Int32>,
+      Pointer<Int32>,
+      Pointer<Int32>,
+    );
+typedef _RenderRawD =
+    Pointer<Void> Function(
+      Pointer<Void>,
+      int,
+      int,
+      Pointer<Int32>,
+      Pointer<Int32>,
+      Pointer<Int32>,
+    );
+typedef _CreateRendererC =
+    Pointer<Void> Function(Int32, Int32, Int32, Bool, Pointer<Int32>);
+typedef _CreateRendererD =
+    Pointer<Void> Function(int, int, int, bool, Pointer<Int32>);
 typedef _EstimateRenderC = Int32 Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _EstimateRenderD = int Function(Pointer<Void>, int, Pointer<Int32>);
 
 // redaction (on DocumentEditor)
-typedef _RedactionAddC = Int32 Function(Pointer<Void>, IntPtr, Double, Double,
-    Double, Double, Double, Double, Double, Pointer<Int32>);
-typedef _RedactionAddD = int Function(Pointer<Void>, int, double, double,
-    double, double, double, double, double, Pointer<Int32>);
-typedef _RedactionCountC = Int32 Function(
-    Pointer<Void>, IntPtr, Pointer<Int32>);
+typedef _RedactionAddC =
+    Int32 Function(
+      Pointer<Void>,
+      IntPtr,
+      Double,
+      Double,
+      Double,
+      Double,
+      Double,
+      Double,
+      Double,
+      Pointer<Int32>,
+    );
+typedef _RedactionAddD =
+    int Function(
+      Pointer<Void>,
+      int,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Int32>,
+    );
+typedef _RedactionCountC =
+    Int32 Function(Pointer<Void>, IntPtr, Pointer<Int32>);
 typedef _RedactionCountD = int Function(Pointer<Void>, int, Pointer<Int32>);
-typedef _RedactionApplyC = Int32 Function(
-    Pointer<Void>, Bool, Double, Double, Double, Pointer<Int32>);
-typedef _RedactionApplyD = int Function(
-    Pointer<Void>, bool, double, double, double, Pointer<Int32>);
+typedef _RedactionApplyC =
+    Int32 Function(Pointer<Void>, Bool, Double, Double, Double, Pointer<Int32>);
+typedef _RedactionApplyD =
+    int Function(Pointer<Void>, bool, double, double, double, Pointer<Int32>);
 typedef _RedactionScrubC = Int32 Function(Pointer<Void>, Pointer<Int32>);
 typedef _RedactionScrubD = int Function(Pointer<Void>, Pointer<Int32>);
 
 // constructors (return Pdf*)
 typedef _FromImageC = Pointer<Void> Function(Pointer<Utf8>, Pointer<Int32>);
 typedef _FromImageD = Pointer<Void> Function(Pointer<Utf8>, Pointer<Int32>);
-typedef _FromImageBytesC = Pointer<Void> Function(
-    Pointer<Uint8>, Int32, Pointer<Int32>);
-typedef _FromImageBytesD = Pointer<Void> Function(
-    Pointer<Uint8>, int, Pointer<Int32>);
-typedef _FromHtmlCssC = Pointer<Void> Function(
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<Uint8>, IntPtr, Pointer<Int32>);
-typedef _FromHtmlCssD = Pointer<Void> Function(
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<Uint8>, int, Pointer<Int32>);
-typedef _FromHtmlCssFontsC = Pointer<Void> Function(
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    Pointer<Pointer<Utf8>>,
-    Pointer<Pointer<Uint8>>,
-    Pointer<IntPtr>,
-    IntPtr,
-    Pointer<Int32>);
-typedef _FromHtmlCssFontsD = Pointer<Void> Function(
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    Pointer<Pointer<Utf8>>,
-    Pointer<Pointer<Uint8>>,
-    Pointer<IntPtr>,
-    int,
-    Pointer<Int32>);
-typedef _MergeC = Pointer<Uint8> Function(
-    Pointer<Pointer<Utf8>>, Int32, Pointer<Int32>, Pointer<Int32>);
-typedef _MergeD = Pointer<Uint8> Function(
-    Pointer<Pointer<Utf8>>, int, Pointer<Int32>, Pointer<Int32>);
+typedef _FromImageBytesC =
+    Pointer<Void> Function(Pointer<Uint8>, Int32, Pointer<Int32>);
+typedef _FromImageBytesD =
+    Pointer<Void> Function(Pointer<Uint8>, int, Pointer<Int32>);
+typedef _FromHtmlCssC =
+    Pointer<Void> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Uint8>,
+      IntPtr,
+      Pointer<Int32>,
+    );
+typedef _FromHtmlCssD =
+    Pointer<Void> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Uint8>,
+      int,
+      Pointer<Int32>,
+    );
+typedef _FromHtmlCssFontsC =
+    Pointer<Void> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Pointer<Utf8>>,
+      Pointer<Pointer<Uint8>>,
+      Pointer<IntPtr>,
+      IntPtr,
+      Pointer<Int32>,
+    );
+typedef _FromHtmlCssFontsD =
+    Pointer<Void> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Pointer<Utf8>>,
+      Pointer<Pointer<Uint8>>,
+      Pointer<IntPtr>,
+      int,
+      Pointer<Int32>,
+    );
+typedef _MergeC =
+    Pointer<Uint8> Function(
+      Pointer<Pointer<Utf8>>,
+      Int32,
+      Pointer<Int32>,
+      Pointer<Int32>,
+    );
+typedef _MergeD =
+    Pointer<Uint8> Function(
+      Pointer<Pointer<Utf8>>,
+      int,
+      Pointer<Int32>,
+      Pointer<Int32>,
+    );
 
 // page getters + element list (on PdfDocument)
 typedef _PageF32C = Float Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _PageF32D = double Function(Pointer<Void>, int, Pointer<Int32>);
 typedef _PageI32C = Int32 Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _PageI32D = int Function(Pointer<Void>, int, Pointer<Int32>);
-typedef _PageElementsC = Pointer<Void> Function(
-    Pointer<Void>, Int32, Pointer<Int32>);
-typedef _PageElementsD = Pointer<Void> Function(
-    Pointer<Void>, int, Pointer<Int32>);
+typedef _PageElementsC =
+    Pointer<Void> Function(Pointer<Void>, Int32, Pointer<Int32>);
+typedef _PageElementsD =
+    Pointer<Void> Function(Pointer<Void>, int, Pointer<Int32>);
 typedef _ElemCountC = Int32 Function(Pointer<Void>);
 typedef _ElemCountD = int Function(Pointer<Void>);
-typedef _ElemRectC = Void Function(Pointer<Void>, Int32, Pointer<Float>,
-    Pointer<Float>, Pointer<Float>, Pointer<Float>, Pointer<Int32>);
-typedef _ElemRectD = void Function(Pointer<Void>, int, Pointer<Float>,
-    Pointer<Float>, Pointer<Float>, Pointer<Float>, Pointer<Int32>);
+typedef _ElemRectC =
+    Void Function(
+      Pointer<Void>,
+      Int32,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Int32>,
+    );
+typedef _ElemRectD =
+    void Function(
+      Pointer<Void>,
+      int,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Int32>,
+    );
 typedef _ElemJsonC = Pointer<Utf8> Function(Pointer<Void>, Pointer<Int32>);
 typedef _ElemJsonD = Pointer<Utf8> Function(Pointer<Void>, Pointer<Int32>);
 
 // timestamp (top-level)
-typedef _AddTimestampC = Bool Function(Pointer<Uint8>, IntPtr, Int32,
-    Pointer<Utf8>, Pointer<Pointer<Uint8>>, Pointer<IntPtr>, Pointer<Int32>);
-typedef _AddTimestampD = bool Function(Pointer<Uint8>, int, int, Pointer<Utf8>,
-    Pointer<Pointer<Uint8>>, Pointer<IntPtr>, Pointer<Int32>);
+typedef _AddTimestampC =
+    Bool Function(
+      Pointer<Uint8>,
+      IntPtr,
+      Int32,
+      Pointer<Utf8>,
+      Pointer<Pointer<Uint8>>,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _AddTimestampD =
+    bool Function(
+      Pointer<Uint8>,
+      int,
+      int,
+      Pointer<Utf8>,
+      Pointer<Pointer<Uint8>>,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
 
 // ── Phase 6: digital signatures / PKI / timestamps / TSA / PDF-A,X,UA ─────────
 // Conventions match earlier phases: opaque handles are `Pointer<Void>` freed via
@@ -1983,83 +3108,140 @@ final class _PadesSignOptionsC extends Struct {
 }
 
 // certificate / signing
-typedef _CertLoadBytesC = Pointer<Void> Function(
-    Pointer<Uint8>, Int32, Pointer<Utf8>, Pointer<Int32>);
-typedef _CertLoadBytesD = Pointer<Void> Function(
-    Pointer<Uint8>, int, Pointer<Utf8>, Pointer<Int32>);
-typedef _CertLoadPemC = Pointer<Void> Function(
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
-typedef _CertLoadPemD = Pointer<Void> Function(
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
+typedef _CertLoadBytesC =
+    Pointer<Void> Function(
+      Pointer<Uint8>,
+      Int32,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _CertLoadBytesD =
+    Pointer<Void> Function(Pointer<Uint8>, int, Pointer<Utf8>, Pointer<Int32>);
+typedef _CertLoadPemC =
+    Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
+typedef _CertLoadPemD =
+    Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
 typedef _CertStrC = Pointer<Utf8> Function(Pointer<Void>, Pointer<Int32>);
 typedef _CertStrD = Pointer<Utf8> Function(Pointer<Void>, Pointer<Int32>);
-typedef _CertValidityC = Void Function(
-    Pointer<Void>, Pointer<Int64>, Pointer<Int64>, Pointer<Int32>);
-typedef _CertValidityD = void Function(
-    Pointer<Void>, Pointer<Int64>, Pointer<Int64>, Pointer<Int32>);
+typedef _CertValidityC =
+    Void Function(
+      Pointer<Void>,
+      Pointer<Int64>,
+      Pointer<Int64>,
+      Pointer<Int32>,
+    );
+typedef _CertValidityD =
+    void Function(
+      Pointer<Void>,
+      Pointer<Int64>,
+      Pointer<Int64>,
+      Pointer<Int32>,
+    );
 typedef _CertI32C = Int32 Function(Pointer<Void>, Pointer<Int32>);
 typedef _CertI32D = int Function(Pointer<Void>, Pointer<Int32>);
 typedef _PtrFreeC = Void Function(Pointer<Void>);
 typedef _PtrFreeD = void Function(Pointer<Void>);
 
-typedef _SignBytesC = Pointer<Uint8> Function(
-    Pointer<Uint8>,
-    IntPtr,
-    Pointer<Void>,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    Pointer<IntPtr>,
-    Pointer<Int32>);
-typedef _SignBytesD = Pointer<Uint8> Function(
-    Pointer<Uint8>,
-    int,
-    Pointer<Void>,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    Pointer<IntPtr>,
-    Pointer<Int32>);
-typedef _SignPadesC = Pointer<Uint8> Function(
-    Pointer<Uint8>,
-    IntPtr,
-    Pointer<Void>,
-    Int32,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    Pointer<Pointer<Uint8>>,
-    Pointer<IntPtr>,
-    IntPtr,
-    Pointer<Pointer<Uint8>>,
-    Pointer<IntPtr>,
-    IntPtr,
-    Pointer<Pointer<Uint8>>,
-    Pointer<IntPtr>,
-    IntPtr,
-    Pointer<IntPtr>,
-    Pointer<Int32>);
-typedef _SignPadesD = Pointer<Uint8> Function(
-    Pointer<Uint8>,
-    int,
-    Pointer<Void>,
-    int,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    Pointer<Pointer<Uint8>>,
-    Pointer<IntPtr>,
-    int,
-    Pointer<Pointer<Uint8>>,
-    Pointer<IntPtr>,
-    int,
-    Pointer<Pointer<Uint8>>,
-    Pointer<IntPtr>,
-    int,
-    Pointer<IntPtr>,
-    Pointer<Int32>);
-typedef _SignPadesOptsC = Pointer<Uint8> Function(Pointer<Uint8>, IntPtr,
-    Pointer<_PadesSignOptionsC>, Pointer<IntPtr>, Pointer<Int32>);
-typedef _SignPadesOptsD = Pointer<Uint8> Function(Pointer<Uint8>, int,
-    Pointer<_PadesSignOptionsC>, Pointer<IntPtr>, Pointer<Int32>);
+typedef _SignBytesC =
+    Pointer<Uint8> Function(
+      Pointer<Uint8>,
+      IntPtr,
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _SignBytesD =
+    Pointer<Uint8> Function(
+      Pointer<Uint8>,
+      int,
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _SignIntoFieldC =
+    Pointer<Uint8> Function(
+      Pointer<Uint8>,
+      IntPtr,
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _SignIntoFieldD =
+    Pointer<Uint8> Function(
+      Pointer<Uint8>,
+      int,
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _SignPadesC =
+    Pointer<Uint8> Function(
+      Pointer<Uint8>,
+      IntPtr,
+      Pointer<Void>,
+      Int32,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Pointer<Uint8>>,
+      Pointer<IntPtr>,
+      IntPtr,
+      Pointer<Pointer<Uint8>>,
+      Pointer<IntPtr>,
+      IntPtr,
+      Pointer<Pointer<Uint8>>,
+      Pointer<IntPtr>,
+      IntPtr,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _SignPadesD =
+    Pointer<Uint8> Function(
+      Pointer<Uint8>,
+      int,
+      Pointer<Void>,
+      int,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Pointer<Uint8>>,
+      Pointer<IntPtr>,
+      int,
+      Pointer<Pointer<Uint8>>,
+      Pointer<IntPtr>,
+      int,
+      Pointer<Pointer<Uint8>>,
+      Pointer<IntPtr>,
+      int,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _SignPadesOptsC =
+    Pointer<Uint8> Function(
+      Pointer<Uint8>,
+      IntPtr,
+      Pointer<_PadesSignOptionsC>,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _SignPadesOptsD =
+    Pointer<Uint8> Function(
+      Pointer<Uint8>,
+      int,
+      Pointer<_PadesSignOptionsC>,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
 
 // signature info
 typedef _SigStrC = Pointer<Utf8> Function(Pointer<Void>, Pointer<Int32>);
@@ -2072,23 +3254,23 @@ typedef _SigI32C = Int32 Function(Pointer<Void>, Pointer<Int32>);
 typedef _SigI32D = int Function(Pointer<Void>, Pointer<Int32>);
 typedef _SigBoolC = Bool Function(Pointer<Void>, Pointer<Int32>);
 typedef _SigBoolD = bool Function(Pointer<Void>, Pointer<Int32>);
-typedef _SigAddTsC = Bool Function(
-    Pointer<Void>, Pointer<Void>, Pointer<Int32>);
-typedef _SigAddTsD = bool Function(
-    Pointer<Void>, Pointer<Void>, Pointer<Int32>);
-typedef _SigVerifyDetachedC = Int32 Function(
-    Pointer<Void>, Pointer<Uint8>, IntPtr, Pointer<Int32>);
-typedef _SigVerifyDetachedD = int Function(
-    Pointer<Void>, Pointer<Uint8>, int, Pointer<Int32>);
+typedef _SigAddTsC =
+    Bool Function(Pointer<Void>, Pointer<Void>, Pointer<Int32>);
+typedef _SigAddTsD =
+    bool Function(Pointer<Void>, Pointer<Void>, Pointer<Int32>);
+typedef _SigVerifyDetachedC =
+    Int32 Function(Pointer<Void>, Pointer<Uint8>, IntPtr, Pointer<Int32>);
+typedef _SigVerifyDetachedD =
+    int Function(Pointer<Void>, Pointer<Uint8>, int, Pointer<Int32>);
 
 // timestamp
-typedef _TsParseC = Pointer<Void> Function(
-    Pointer<Uint8>, IntPtr, Pointer<Int32>);
+typedef _TsParseC =
+    Pointer<Void> Function(Pointer<Uint8>, IntPtr, Pointer<Int32>);
 typedef _TsParseD = Pointer<Void> Function(Pointer<Uint8>, int, Pointer<Int32>);
-typedef _TsConstBytesC = Pointer<Uint8> Function(
-    Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>);
-typedef _TsConstBytesD = Pointer<Uint8> Function(
-    Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>);
+typedef _TsConstBytesC =
+    Pointer<Uint8> Function(Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>);
+typedef _TsConstBytesD =
+    Pointer<Uint8> Function(Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>);
 typedef _TsI64C = Int64 Function(Pointer<Void>, Pointer<Int32>);
 typedef _TsI64D = int Function(Pointer<Void>, Pointer<Int32>);
 typedef _TsStrC = Pointer<Utf8> Function(Pointer<Void>, Pointer<Int32>);
@@ -2099,30 +3281,75 @@ typedef _TsBoolC = Bool Function(Pointer<Void>, Pointer<Int32>);
 typedef _TsBoolD = bool Function(Pointer<Void>, Pointer<Int32>);
 
 // TSA client
-typedef _TsaCreateC = Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>,
-    Pointer<Utf8>, Int32, Int32, Bool, Bool, Pointer<Int32>);
-typedef _TsaCreateD = Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>,
-    Pointer<Utf8>, int, int, bool, bool, Pointer<Int32>);
-typedef _TsaReqC = Pointer<Void> Function(
-    Pointer<Void>, Pointer<Uint8>, IntPtr, Pointer<Int32>);
-typedef _TsaReqD = Pointer<Void> Function(
-    Pointer<Void>, Pointer<Uint8>, int, Pointer<Int32>);
-typedef _TsaReqHashC = Pointer<Void> Function(
-    Pointer<Void>, Pointer<Uint8>, IntPtr, Int32, Pointer<Int32>);
-typedef _TsaReqHashD = Pointer<Void> Function(
-    Pointer<Void>, Pointer<Uint8>, int, int, Pointer<Int32>);
+typedef _TsaCreateC =
+    Pointer<Void> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Int32,
+      Int32,
+      Bool,
+      Bool,
+      Pointer<Int32>,
+    );
+typedef _TsaCreateD =
+    Pointer<Void> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      int,
+      int,
+      bool,
+      bool,
+      Pointer<Int32>,
+    );
+typedef _TsaReqC =
+    Pointer<Void> Function(
+      Pointer<Void>,
+      Pointer<Uint8>,
+      IntPtr,
+      Pointer<Int32>,
+    );
+typedef _TsaReqD =
+    Pointer<Void> Function(Pointer<Void>, Pointer<Uint8>, int, Pointer<Int32>);
+typedef _TsaReqHashC =
+    Pointer<Void> Function(
+      Pointer<Void>,
+      Pointer<Uint8>,
+      IntPtr,
+      Int32,
+      Pointer<Int32>,
+    );
+typedef _TsaReqHashD =
+    Pointer<Void> Function(
+      Pointer<Void>,
+      Pointer<Uint8>,
+      int,
+      int,
+      Pointer<Int32>,
+    );
 
 // DSS
 typedef _DssCountC = Int32 Function(Pointer<Void>);
 typedef _DssCountD = int Function(Pointer<Void>);
-typedef _DssGetC = Pointer<Uint8> Function(
-    Pointer<Void>, Int32, Pointer<IntPtr>, Pointer<Int32>);
-typedef _DssGetD = Pointer<Uint8> Function(
-    Pointer<Void>, int, Pointer<IntPtr>, Pointer<Int32>);
+typedef _DssGetC =
+    Pointer<Uint8> Function(
+      Pointer<Void>,
+      Int32,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _DssGetD =
+    Pointer<Uint8> Function(
+      Pointer<Void>,
+      int,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
 
 // validation
-typedef _ValidateC = Pointer<Void> Function(
-    Pointer<Void>, Int32, Pointer<Int32>);
+typedef _ValidateC =
+    Pointer<Void> Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _ValidateD = Pointer<Void> Function(Pointer<Void>, int, Pointer<Int32>);
 typedef _ValBoolC = Bool Function(Pointer<Void>, Pointer<Int32>);
 typedef _ValBoolD = bool Function(Pointer<Void>, Pointer<Int32>);
@@ -2132,24 +3359,28 @@ typedef _ValGetC = Pointer<Utf8> Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _ValGetD = Pointer<Utf8> Function(Pointer<Void>, int, Pointer<Int32>);
 typedef _ValFreeC = Void Function(Pointer<Void>);
 typedef _ValFreeD = void Function(Pointer<Void>);
-typedef _UaStatsC = Bool Function(
-    Pointer<Void>,
-    Pointer<Int32>,
-    Pointer<Int32>,
-    Pointer<Int32>,
-    Pointer<Int32>,
-    Pointer<Int32>,
-    Pointer<Int32>,
-    Pointer<Int32>);
-typedef _UaStatsD = bool Function(
-    Pointer<Void>,
-    Pointer<Int32>,
-    Pointer<Int32>,
-    Pointer<Int32>,
-    Pointer<Int32>,
-    Pointer<Int32>,
-    Pointer<Int32>,
-    Pointer<Int32>);
+typedef _UaStatsC =
+    Bool Function(
+      Pointer<Void>,
+      Pointer<Int32>,
+      Pointer<Int32>,
+      Pointer<Int32>,
+      Pointer<Int32>,
+      Pointer<Int32>,
+      Pointer<Int32>,
+      Pointer<Int32>,
+    );
+typedef _UaStatsD =
+    bool Function(
+      Pointer<Void>,
+      Pointer<Int32>,
+      Pointer<Int32>,
+      Pointer<Int32>,
+      Pointer<Int32>,
+      Pointer<Int32>,
+      Pointer<Int32>,
+      Pointer<Int32>,
+    );
 
 // log level
 typedef _SetLogC = Void Function(Int32);
@@ -2159,35 +3390,442 @@ typedef _GetLogD = int Function();
 
 _Native? _cached;
 
-/// Locate and load the native library. Override the path with the
-/// `PDF_OXIDE_LIB_PATH` environment variable, else search common build dirs.
+/// Locate and load the native library, in this order:
+///
+/// 1. `PDF_OXIDE_LIB_PATH` (a full path; an error if it is set to a file that
+///    does not exist);
+/// 2. `PDF_OXIDE_LIB_DIR`;
+/// 3. the library `dart run pdf_oxide:install` installed for this version;
+/// 4. `../target/release` and `target/release` (a source checkout);
+/// 5. the system loader's search path.
+///
+/// When none of them yields a library this throws a [StateError] naming the
+/// paths searched and the install command, instead of the loader's bare
+/// "failed to load" error.
 DynamicLibrary _load() {
-  final env = Platform.environment['PDF_OXIDE_LIB_PATH'];
-  if (env != null && File(env).existsSync()) return DynamicLibrary.open(env);
-  final name = Platform.isMacOS
-      ? 'libpdf_oxide.dylib'
-      : Platform.isWindows
-          ? 'pdf_oxide.dll'
-          : 'libpdf_oxide.so';
-  for (final dir in [
-    Platform.environment['PDF_OXIDE_LIB_DIR'],
-    '../target/release',
-    'target/release',
-  ]) {
-    if (dir == null) continue;
-    final p = '$dir/$name';
-    if (File(p).existsSync()) return DynamicLibrary.open(p);
+  final env = Platform.environment;
+  final name = install.nativeLibraryName();
+  final libPath = env['PDF_OXIDE_LIB_PATH'];
+  if (libPath != null && libPath.isNotEmpty) {
+    if (!File(libPath).existsSync()) {
+      throw StateError(
+        'PDF_OXIDE_LIB_PATH is set to $libPath, which does not exist.',
+      );
+    }
+    return _opened(libPath);
   }
-  return DynamicLibrary.open(name); // fall back to system loader path
+  final searched = <String>[];
+  for (final candidate in [
+    if (env['PDF_OXIDE_LIB_DIR'] case final dir? when dir.isNotEmpty)
+      '$dir/$name',
+    ?install.installedLibraryPath(),
+    '../target/release/$name',
+    'target/release/$name',
+  ]) {
+    searched.add(candidate);
+    if (File(candidate).existsSync()) return _opened(candidate);
+  }
+  try {
+    return _opened(name); // system loader path
+  } on ArgumentError catch (e) {
+    throw StateError(
+      'The pdf_oxide native library ($name) was not found. Install it for '
+      'this package version with:\n\n    dart run pdf_oxide:install\n\n'
+      'or set PDF_OXIDE_LIB_PATH to a library you built. Searched: '
+      '${searched.join(', ')}, then the system loader ($e).',
+    );
+  }
+}
+
+/// Open the library at [path] and refuse it when its `pdf_oxide_version()` is
+/// not this package's version.
+DynamicLibrary _opened(String path) {
+  final lib = DynamicLibrary.open(path);
+  final version = lib
+      .lookupFunction<Pointer<Utf8> Function(), Pointer<Utf8> Function()>(
+        'pdf_oxide_version',
+      );
+  final free = lib.lookupFunction<_FreeStringC, _FreeStringD>('free_string');
+  final ptr = version();
+  final loaded = ptr == nullptr ? '(unknown)' : ptr.toDartString();
+  if (ptr != nullptr) free(ptr.cast());
+  final mismatch = install.nativeVersionMismatch(loaded, path);
+  if (mismatch != null) throw StateError(mismatch);
+  return lib;
 }
 
 _Native get _n => _cached ??= _Native(_load());
+
+/// The order of a page's characters and spans (the C ABI's
+/// `PDF_READING_ORDER_*` values, by [index]).
+enum ReadingOrder {
+  /// Top to bottom, left to right.
+  topToBottom,
+
+  /// Columns found by an XY-cut, each top to bottom. Spans only.
+  columnAware,
+
+  /// The tagged structure tree's order for table cells. Spans only.
+  structure,
+
+  /// The order the page draws in: one span per text run, unmerged;
+  /// characters by sequence.
+  contentStream,
+}
+
+typedef _OrderedListC =
+    Pointer<Void> Function(Pointer<Void>, Int32, Int32, Pointer<Int32>);
+typedef _OrderedListD =
+    Pointer<Void> Function(Pointer<Void>, int, int, Pointer<Int32>);
+typedef _ReadJsonC =
+    Pointer<Utf8> Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Int32,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _ReadJsonD =
+    Pointer<Utf8> Function(
+      Pointer<Void>,
+      Pointer<Utf8>,
+      int,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _OptsPageC =
+    Pointer<Utf8> Function(Pointer<Void>, Int32, Pointer<Utf8>, Pointer<Int32>);
+typedef _OptsPageD =
+    Pointer<Utf8> Function(Pointer<Void>, int, Pointer<Utf8>, Pointer<Int32>);
+typedef _OptsAllC =
+    Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
+typedef _OptsAllD =
+    Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
+
+/// The C ABI calls for the document and page reads, the conversions with
+/// options, and characters and spans in a reading order.
+class _ReadNative {
+  _ReadNative(DynamicLibrary lib)
+    : extractCharsWithOrder = lib.lookupFunction<_OrderedListC, _OrderedListD>(
+        'pdf_document_extract_chars_with_reading_order',
+      ),
+      pageGetElementsWithOrder = lib
+          .lookupFunction<_OrderedListC, _OrderedListD>(
+            'pdf_page_get_elements_with_reading_order',
+          ),
+      elementGetSequence = lib.lookupFunction<_ListI64C, _ListI64D>(
+        'pdf_oxide_element_get_sequence',
+      ),
+      readJson = lib.lookupFunction<_ReadJsonC, _ReadJsonD>(
+        'pdf_document_read_json',
+      ),
+      toMdOpts = lib.lookupFunction<_OptsPageC, _OptsPageD>(
+        'pdf_document_to_markdown_with_options',
+      ),
+      toHtmlOpts = lib.lookupFunction<_OptsPageC, _OptsPageD>(
+        'pdf_document_to_html_with_options',
+      ),
+      toPlainOpts = lib.lookupFunction<_OptsPageC, _OptsPageD>(
+        'pdf_document_to_plain_text_with_options',
+      ),
+      toMdAllOpts = lib.lookupFunction<_OptsAllC, _OptsAllD>(
+        'pdf_document_to_markdown_all_with_options',
+      ),
+      toHtmlAllOpts = lib.lookupFunction<_OptsAllC, _OptsAllD>(
+        'pdf_document_to_html_all_with_options',
+      ),
+      toPlainAllOpts = lib.lookupFunction<_OptsAllC, _OptsAllD>(
+        'pdf_document_to_plain_text_all_with_options',
+      );
+
+  final _OrderedListD extractCharsWithOrder, pageGetElementsWithOrder;
+  final _ListI64D elementGetSequence;
+  final _ReadJsonD readJson;
+  final _OptsPageD toMdOpts, toHtmlOpts, toPlainOpts;
+  final _OptsAllD toMdAllOpts, toHtmlAllOpts, toPlainAllOpts;
+}
+
+_ReadNative? _readCached;
+_ReadNative get _w => _readCached ??= _ReadNative(_n.lib);
+
+// ── whole-list records ───────────────────────────────────────────────────────
+//
+// `pdf_oxide_*_list_records` answer a whole word, character, line or table
+// list in one call: an array of plain structs whose strings are borrowed
+// from the list (pointer and length, no NUL) until the list is freed. They
+// replace a call per field and a freed C string per text.
+
+/// `PdfOxideStr`: `len` UTF-8 bytes at `ptr`; `ptr` null for an absent
+/// string.
+final class _StrRec extends Struct {
+  external Pointer<Uint8> ptr;
+  @Size()
+  external int len;
+}
+
+/// `PdfOxideWordRecord`.
+final class _WordRec extends Struct {
+  @Int64()
+  external int sequence;
+  external _StrRec text;
+  external _StrRec fontName;
+  @Float()
+  external double x;
+  @Float()
+  external double y;
+  @Float()
+  external double width;
+  @Float()
+  external double height;
+  @Float()
+  external double fontSize;
+  @Float()
+  external double rotationDegrees;
+  @Uint8()
+  external int isBold;
+}
+
+/// `PdfOxideCharRecord`.
+final class _CharRec extends Struct {
+  @Uint64()
+  external int sequence;
+  external _StrRec fontName;
+  @Uint32()
+  external int character;
+  @Float()
+  external double x;
+  @Float()
+  external double y;
+  @Float()
+  external double width;
+  @Float()
+  external double height;
+  @Float()
+  external double fontSize;
+  @Float()
+  external double ascent;
+  @Float()
+  external double descent;
+  @Float()
+  external double renderedAdvance;
+  @Array(6)
+  external Array<Float> matrix;
+  @Float()
+  external double fontAscent;
+  @Float()
+  external double fontDescent;
+  @Uint8()
+  external int synthetic;
+  @Uint8()
+  external int hasMatrix;
+  @Uint8()
+  external int hasFontAscent;
+  @Uint8()
+  external int hasFontDescent;
+  @Array(3)
+  external Array<Float> color;
+  @Array(3)
+  external Array<Float> strokeColor;
+  @Uint8()
+  external int renderMode;
+  @Uint8()
+  external int hasStrokeColor;
+}
+
+/// `PdfOxideLineRecord`.
+final class _LineRec extends Struct {
+  external _StrRec text;
+  @Float()
+  external double x;
+  @Float()
+  external double y;
+  @Float()
+  external double width;
+  @Float()
+  external double height;
+  @Int32()
+  external int wordCount;
+}
+
+/// `PdfOxideTableRecord`: `rowCount × colCount` cells, row by row.
+final class _TableRec extends Struct {
+  external Pointer<_StrRec> cells;
+  @Int32()
+  external int rowCount;
+  @Int32()
+  external int colCount;
+  @Uint8()
+  external int hasHeader;
+}
+
+typedef _RecordsC<R extends NativeType> =
+    Pointer<R> Function(Pointer<Void>, Pointer<Int32>, Pointer<Int32>);
+typedef _RecordsD<R extends NativeType> =
+    Pointer<R> Function(Pointer<Void>, Pointer<Int32>, Pointer<Int32>);
+
+/// The C ABI calls that read a whole list in one call.
+class _RecordNative {
+  _RecordNative(DynamicLibrary lib)
+    : words = lib.lookupFunction<_RecordsC<_WordRec>, _RecordsD<_WordRec>>(
+        'pdf_oxide_word_list_records',
+      ),
+      chars = lib.lookupFunction<_RecordsC<_CharRec>, _RecordsD<_CharRec>>(
+        'pdf_oxide_char_list_records',
+      ),
+      lines = lib.lookupFunction<_RecordsC<_LineRec>, _RecordsD<_LineRec>>(
+        'pdf_oxide_line_list_records',
+      ),
+      tables = lib.lookupFunction<_RecordsC<_TableRec>, _RecordsD<_TableRec>>(
+        'pdf_oxide_table_list_records',
+      );
+
+  final _RecordsD<_WordRec> words;
+  final _RecordsD<_CharRec> chars;
+  final _RecordsD<_LineRec> lines;
+  final _RecordsD<_TableRec> tables;
+}
+
+_RecordNative? _recordCached;
+_RecordNative get _rec => _recordCached ??= _RecordNative(_n.lib);
+
+/// Every record of [list] read by [fn], as a pointer and a count (the
+/// pointer is not read when the count is 0); throws on error.
+(Pointer<R>, int) _records<R extends NativeType>(
+  _RecordsD<R> fn,
+  Pointer<Void> list,
+  String op,
+) {
+  final count = calloc<Int32>();
+  final code = calloc<Int32>();
+  try {
+    final p = fn(list, count, code);
+    if (code.value != 0) throw PdfOxideError(code.value, op);
+    return (p, count.value);
+  } finally {
+    calloc.free(count);
+    calloc.free(code);
+  }
+}
+
+/// A borrowed string's text, or null when it is absent. The bytes are
+/// decoded as `toDartString` decodes a C string's.
+String? _borrowedString(_StrRec s) =>
+    s.ptr == nullptr ? null : utf8.decode(s.ptr.asTypedList(s.len));
+
+/// [s]'s text, or the error a per-cell getter raised for an absent cell.
+String _presentString(_StrRec s, String op) =>
+    _borrowedString(s) ?? (throw PdfOxideError(6, op));
+
+/// The words of a word list, read in one call.
+List<Word> _readWords(Pointer<Void> list, String op) {
+  final (p, n) = _records(_rec.words, list, op);
+  final out = <Word>[];
+  for (var i = 0; i < n; i++) {
+    final r = p[i];
+    out.add(
+      Word(
+        _presentString(r.text, op),
+        Bbox(r.x, r.y, r.width, r.height),
+        _presentString(r.fontName, op),
+        r.fontSize,
+        r.isBold != 0,
+        r.sequence,
+        r.rotationDegrees,
+      ),
+    );
+  }
+  return out;
+}
+
+/// The lines of a text-line list, read in one call.
+List<TextLine> _readLines(Pointer<Void> list, String op) {
+  final (p, n) = _records(_rec.lines, list, op);
+  final out = <TextLine>[];
+  for (var i = 0; i < n; i++) {
+    final r = p[i];
+    out.add(
+      TextLine(
+        _presentString(r.text, op),
+        Bbox(r.x, r.y, r.width, r.height),
+        r.wordCount,
+      ),
+    );
+  }
+  return out;
+}
+
+/// The tables of a table list, cells included, read in one call.
+List<Table> _readTables(Pointer<Void> list, String op) {
+  final (p, n) = _records(_rec.tables, list, op);
+  final out = <Table>[];
+  for (var i = 0; i < n; i++) {
+    final r = p[i];
+    final rowCount = r.rowCount;
+    final colCount = r.colCount;
+    final cells = <String>[];
+    for (var k = 0; k < rowCount * colCount; k++) {
+      // A cell past the end of its row reads as empty, in every binding.
+      cells.add(_borrowedString(r.cells[k]) ?? '');
+    }
+    out.add(
+      Table(
+        rowCount,
+        colCount,
+        r.hasHeader != 0,
+        (row, col) => cells[row * colCount + col],
+      ),
+    );
+  }
+  return out;
+}
+
+/// The characters of a character list, read in one call.
+List<Char> _readChars(Pointer<Void> list, String op) {
+  final (p, n) = _records(_rec.chars, list, op);
+  final out = <Char>[];
+  for (var i = 0; i < n; i++) {
+    final r = p[i];
+    List<double> floats(Array<Float> a, int len) =>
+        List<double>.unmodifiable([for (var k = 0; k < len; k++) a[k]]);
+    out.add(
+      Char(
+        r.character,
+        Bbox(r.x, r.y, r.width, r.height),
+        _presentString(r.fontName, op),
+        r.fontSize,
+        r.synthetic != 0,
+        ascent: r.ascent,
+        descent: r.descent,
+        renderedAdvance: r.renderedAdvance,
+        matrix: r.hasMatrix != 0 ? floats(r.matrix, 6) : null,
+        sequence: r.sequence,
+        fontAscent: r.hasFontAscent != 0 ? r.fontAscent : null,
+        fontDescent: r.hasFontDescent != 0 ? r.fontDescent : null,
+        color: floats(r.color, 3),
+        strokeColor: r.hasStrokeColor != 0 ? floats(r.strokeColor, 3) : null,
+        renderMode: r.renderMode,
+      ),
+    );
+  }
+  return out;
+}
 
 String _takeString(Pointer<Utf8> p, int code, String op) {
   if (p == nullptr) throw PdfOxideError(code, op);
   final s = p.toDartString();
   _n.freeString(p);
   return s;
+}
+
+/// A C string return that may be absent: the C ABI signals "no value" with a
+/// null return and code 0, and a failure with a null return and a non-zero
+/// code. Absent gives null; a failure throws.
+String? _takeOptionalString(Pointer<Utf8> p, int code, String op) {
+  if (p == nullptr) {
+    if (code != 0) throw PdfOxideError(code, op);
+    return null;
+  }
+  return _takeString(p, code, op);
 }
 
 /// PDF version (e.g. 1.7).
@@ -2212,19 +3850,84 @@ class Bbox {
 
 /// A single extracted glyph. [character] is the Unicode codepoint.
 class Char {
-  const Char(this.character, this.bbox, this.fontName, this.fontSize);
+  const Char(
+    this.character,
+    this.bbox,
+    this.fontName,
+    this.fontSize,
+    this.synthetic, {
+    this.ascent = 0,
+    this.descent = 0,
+    this.renderedAdvance = 0,
+    this.matrix,
+    this.sequence = 0,
+    this.fontAscent,
+    this.fontDescent,
+    this.color = const [0.0, 0.0, 0.0],
+    this.strokeColor,
+    this.renderMode = 0,
+  });
+
+  /// Distance from the baseline to the top of the glyph box, in points.
+  final double ascent;
+
+  /// Distance from the baseline to the bottom of the glyph box (negative), in
+  /// points.
+  final double descent;
+
+  /// Advance to the next glyph's origin with character and word spacing, in
+  /// points.
+  final double renderedAdvance;
+
+  /// The text rendering matrix `[a, b, c, d, e, f]`, or `null`.
+  final List<double>? matrix;
+
+  /// The character's place in the content stream.
+  final int sequence;
+
+  /// The font's own ascent in em (descriptor `/Ascent` / 1000, or a standard
+  /// 14 font's metric), or `null` when the font declares none.
+  final double? fontAscent;
+
+  /// The font's own descent in em, or `null` when the font declares none.
+  final double? fontDescent;
+
+  /// The fill colour as `[r, g, b]`, each in 0..1.
+  final List<double> color;
+
+  /// The stroke colour as `[r, g, b]`, each in 0..1, or `null` when the
+  /// character does not record one.
+  final List<double>? strokeColor;
+
+  /// The text rendering mode `Tr`, 0..7 (3 is invisible, 7 is clip only).
+  final int renderMode;
+
+  /// Whether the character paints: its render mode is neither 3 (invisible)
+  /// nor 7 (clip only).
+  bool get isVisible => renderMode != 3 && renderMode != 7;
 
   /// The Unicode codepoint of this glyph.
   final int character;
   final Bbox bbox;
   final String fontName;
   final double fontSize;
+
+  /// True for a character the library inserted (the space at a `TJ` word gap),
+  /// false for every character the content stream shows.
+  final bool synthetic;
 }
 
 /// A single extracted word.
 class Word {
-  const Word(this.text, this.bbox, this.fontName, this.fontSize, this.bold,
-      this.sequence, this.rotationDegrees);
+  const Word(
+    this.text,
+    this.bbox,
+    this.fontName,
+    this.fontSize,
+    this.bold,
+    this.sequence,
+    this.rotationDegrees,
+  );
   final String text;
   final Bbox bbox;
   final String fontName;
@@ -2280,32 +3983,104 @@ class Font {
 
 /// An embedded image. [data] holds the raw image bytes.
 class Image {
-  const Image(this.width, this.height, this.bitsPerComponent, this.format,
-      this.colorspace, this.data);
+  const Image(
+    this.width,
+    this.height,
+    this.bitsPerComponent,
+    this.format,
+    this.colorspace,
+    this.data, {
+    this.bbox,
+    this.rotation = 0,
+    this.matrix = const <double>[],
+  });
   final int width;
   final int height;
   final int bitsPerComponent;
   final String format;
   final String colorspace;
   final Uint8List data;
+
+  /// Where the image is drawn on the page, in PDF user space; `null` when the
+  /// image has no placement.
+  final Bbox? bbox;
+
+  /// Rotation in degrees taken from the placement matrix; 0 when upright.
+  final int rotation;
+
+  /// The transformation matrix `[a, b, c, d, e, f]` in force when the image
+  /// was painted.
+  final List<double> matrix;
+}
+
+/// An image a page paints, read without decoding it
+/// ([PdfDocument.pageImageHandles]).
+class ImageHandle {
+  const ImageHandle(
+    this.width,
+    this.height,
+    this.bitsPerComponent,
+    this.colorspace,
+    this.bbox,
+    this.rotation,
+    this.matrix,
+    this.isInline,
+  );
+
+  /// The image's `/Width` in samples.
+  final int width;
+
+  /// The image's `/Height` in samples.
+  final int height;
+  final int bitsPerComponent;
+  final String colorspace;
+
+  /// Where the image is drawn on the page, in PDF user space.
+  final Bbox bbox;
+
+  /// Rotation in degrees taken from the matrix; 0 when upright.
+  final int rotation;
+
+  /// The transformation matrix `[a, b, c, d, e, f]` the image is painted
+  /// under.
+  final List<double> matrix;
+
+  /// Whether the image is an inline image (`BI` ... `EI`).
+  final bool isInline;
 }
 
 /// A page annotation.
 class Annotation {
-  const Annotation(this.type, this.subtype, this.content, this.author,
-      this.rect, this.borderWidth);
+  const Annotation(
+    this.type,
+    this.subtype,
+    this.content,
+    this.author,
+    this.rect,
+    this.borderWidth,
+  );
   final String type;
   final String subtype;
-  final String content;
-  final String author;
+
+  /// `/Contents`; null when the annotation has none.
+  final String? content;
+
+  /// `/T`; null when the annotation has none.
+  final String? author;
   final Bbox rect;
   final double borderWidth;
 }
 
 /// A vector path (graphics) element on a page.
 class Path {
-  const Path(this.bbox, this.renderedBbox, this.strokeWidth, this.hasStroke,
-      this.hasFill, this.operationCount);
+  const Path(
+    this.bbox,
+    this.renderedBbox,
+    this.strokeWidth,
+    this.hasStroke,
+    this.hasFill,
+    this.operationCount,
+  );
   final Bbox bbox;
 
   /// Rendered extents of the path: [bbox] inflated by the stroke (half the
@@ -2323,17 +4098,80 @@ class Path {
 
 /// A single search hit.
 class SearchResult {
-  const SearchResult(this.text, this.page, this.bbox);
+  const SearchResult(
+    this.text,
+    this.page,
+    this.bbox, [
+    this.spanBoxes = const <Bbox>[],
+    this.bboxFromGlyphs = false,
+  ]);
   final String text;
   final int page;
+
+  /// The union of [spanBoxes].
   final Bbox bbox;
+
+  /// One box per text run the match touches, so one per line: highlight or
+  /// redact these, not [bbox], which also covers the text between lines.
+  final List<Bbox> spanBoxes;
+
+  /// False when a run kept its whole box because its glyph positions were
+  /// not recorded (or it is right-to-left, rotated, vertical or mirrored).
+  final bool bboxFromGlyphs;
+}
+
+/// The document information dictionary (`/Info`) as returned by
+/// [PdfDocument.getDocumentInfo]. A field is `null` when the document does
+/// not carry that entry. Dates are raw PDF date strings
+/// (e.g. `D:20090401163925-07'00'`).
+class DocumentInfo {
+  const DocumentInfo(
+    this.title,
+    this.author,
+    this.subject,
+    this.keywords,
+    this.creator,
+    this.producer,
+    this.creationDate,
+    this.modificationDate,
+  );
+
+  DocumentInfo._fromJson(Map<String, dynamic> j)
+    : this(
+        j['title'] as String?,
+        j['author'] as String?,
+        j['subject'] as String?,
+        j['keywords'] as String?,
+        j['creator'] as String?,
+        j['producer'] as String?,
+        j['creation_date'] as String?,
+        j['mod_date'] as String?,
+      );
+
+  final String? title;
+  final String? author;
+  final String? subject;
+  final String? keywords;
+  final String? creator;
+  final String? producer;
+
+  /// Creation date as a raw PDF date string.
+  final String? creationDate;
+
+  /// Modification date as a raw PDF date string.
+  final String? modificationDate;
 }
 
 /// An interactive form field (AcroForm) as returned by
 /// [PdfDocument.getFormFields].
 class FormField {
   const FormField(
-      this.name, this.value, this.type, this.readonly, this.required);
+    this.name,
+    this.value,
+    this.type,
+    this.readonly,
+    this.required,
+  );
 
   /// The fully-qualified field name.
   final String name;
@@ -2354,7 +4192,15 @@ class FormField {
 /// A single highlight-annotation quad (four corner points, in PDF user space).
 class QuadPoint {
   const QuadPoint(
-      this.x1, this.y1, this.x2, this.y2, this.x3, this.y3, this.x4, this.y4);
+    this.x1,
+    this.y1,
+    this.x2,
+    this.y2,
+    this.x3,
+    this.y3,
+    this.x4,
+    this.y4,
+  );
   final double x1, y1, x2, y2, x3, y3, x4, y4;
 }
 
@@ -2362,24 +4208,27 @@ class QuadPoint {
 /// subtype-specific data) as returned by [PdfDocument.pageAnnotationDetails].
 class AnnotationDetails {
   const AnnotationDetails(
-      this.type,
-      this.subtype,
-      this.content,
-      this.rect,
-      this.color,
-      this.creationDate,
-      this.modificationDate,
-      this.hidden,
-      this.markedDeleted,
-      this.printable,
-      this.readOnly,
-      this.linkUri,
-      this.iconName,
-      this.quadPoints);
+    this.type,
+    this.subtype,
+    this.content,
+    this.rect,
+    this.color,
+    this.creationDate,
+    this.modificationDate,
+    this.hidden,
+    this.markedDeleted,
+    this.printable,
+    this.readOnly,
+    this.linkUri,
+    this.iconName,
+    this.quadPoints,
+  );
 
   final String type;
   final String subtype;
-  final String content;
+
+  /// `/Contents`; null when the annotation has none.
+  final String? content;
   final Bbox rect;
 
   /// Packed ARGB colour value.
@@ -2395,11 +4244,11 @@ class AnnotationDetails {
   final bool printable;
   final bool readOnly;
 
-  /// The target URI for link annotations (empty otherwise).
-  final String linkUri;
+  /// The target URI for link annotations (null otherwise).
+  final String? linkUri;
 
-  /// The icon name for text annotations (empty otherwise).
-  final String iconName;
+  /// The icon name for text annotations (null otherwise).
+  final String? iconName;
 
   /// Quad points for highlight annotations (empty otherwise).
   final List<QuadPoint> quadPoints;
@@ -2418,7 +4267,8 @@ class RenderedImage implements Finalizable {
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_RenderedFreeC>>('pdf_rendered_image_free'));
+    _n.lib.lookup<NativeFunction<_RenderedFreeC>>('pdf_rendered_image_free'),
+  );
   Pointer<Void> _handle;
 
   void _check() {
@@ -2463,8 +4313,9 @@ class RenderedImage implements Finalizable {
     try {
       final p = _n.renderedImageData(_handle, len, code);
       if (p == nullptr) throw PdfOxideError(code.value, 'renderedImageData');
-      final out =
-          Uint8List.fromList(p.asTypedList(len.value < 0 ? 0 : len.value));
+      final out = Uint8List.fromList(
+        p.asTypedList(len.value < 0 ? 0 : len.value),
+      );
       _n.freeBytes(p);
       return out;
     } finally {
@@ -2506,7 +4357,8 @@ class PdfDocument implements Finalizable {
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_FreeC>>('pdf_document_free'));
+    _n.lib.lookup<NativeFunction<_FreeC>>('pdf_document_free'),
+  );
   Pointer<Void> _handle;
 
   /// Open a PDF from a filesystem path.
@@ -2525,8 +4377,8 @@ class PdfDocument implements Finalizable {
 
   /// Open a PDF from in-memory bytes.
   static PdfDocument openFromBytes(Uint8List data) {
-    final buf = calloc<Uint8>(data.length);
-    buf.asTypedList(data.length).setAll(0, data);
+    final buf = calloc<Uint8>(data.isEmpty ? 1 : data.length);
+    if (data.isNotEmpty) buf.asTypedList(data.length).setAll(0, data);
     final code = calloc<Int32>();
     try {
       final h = _n.openBytes(buf, data.length, code);
@@ -2658,6 +4510,40 @@ class PdfDocument implements Finalizable {
     }
   }
 
+  /// The placement box of image [i] in [list], or `null` when it has none.
+  Bbox? _imageBbox(Pointer<Void> list, int i, String op) {
+    final x = calloc<Float>();
+    final y = calloc<Float>();
+    final w = calloc<Float>();
+    final h = calloc<Float>();
+    final code = calloc<Int32>();
+    try {
+      final has = _n.imageGetBbox(list, i, x, y, w, h, code);
+      if (code.value != 0) throw PdfOxideError(code.value, op);
+      return has ? Bbox(x.value, y.value, w.value, h.value) : null;
+    } finally {
+      calloc.free(x);
+      calloc.free(y);
+      calloc.free(w);
+      calloc.free(h);
+      calloc.free(code);
+    }
+  }
+
+  /// The placement matrix `[a, b, c, d, e, f]` of image [i] in [list].
+  List<double> _imageMatrix(Pointer<Void> list, int i, String op) {
+    final m = calloc<Float>(6);
+    final code = calloc<Int32>();
+    try {
+      _n.imageGetMatrix(list, i, m, code);
+      if (code.value != 0) throw PdfOxideError(code.value, op);
+      return List<double>.unmodifiable(m.asTypedList(6));
+    } finally {
+      calloc.free(m);
+      calloc.free(code);
+    }
+  }
+
   /// Open an element list on this document for [page], or throw on error.
   Pointer<Void> _openList(_ExtractD fn, int page, String op) {
     _check();
@@ -2671,81 +4557,59 @@ class PdfDocument implements Finalizable {
     }
   }
 
-  /// Extract individual glyphs from 0-based [page].
-  List<Char> extractChars(int page) {
-    final list = _openList(_n.extractChars, page, 'extractChars');
-    final code = calloc<Int32>();
+  /// Extract individual glyphs from 0-based [page], in [readingOrder]:
+  /// [ReadingOrder.topToBottom] or [ReadingOrder.contentStream] (sorted by
+  /// [Char.sequence]); another order throws.
+  List<Char> extractChars(
+    int page, {
+    ReadingOrder readingOrder = ReadingOrder.topToBottom,
+  }) {
+    if (readingOrder == ReadingOrder.columnAware ||
+        readingOrder == ReadingOrder.structure) {
+      throw ArgumentError.value(
+        readingOrder,
+        'readingOrder',
+        'characters have no such order',
+      );
+    }
+    _check();
+    final opened = calloc<Int32>();
+    final Pointer<Void> list;
     try {
-      final n = _n.charCount(list);
-      final out = <Char>[];
-      for (var i = 0; i < n; i++) {
-        final cp = _n.charGetChar(list, i, code);
-        if (code.value != 0) throw PdfOxideError(code.value, 'extractChars');
-        final bbox = _bbox(_n.charGetBbox, list, i, 'extractChars');
-        final fontName = _takeString(
-            _n.charGetFontName(list, i, code), code.value, 'extractChars');
-        final fontSize = _n.charGetFontSize(list, i, code);
-        if (code.value != 0) throw PdfOxideError(code.value, 'extractChars');
-        out.add(Char(cp, bbox, fontName, fontSize));
-      }
-      return out;
+      list = _w.extractCharsWithOrder(
+        _handle,
+        page,
+        readingOrder.index,
+        opened,
+      );
+      if (list == nullptr) throw PdfOxideError(opened.value, 'extractChars');
+    } finally {
+      calloc.free(opened);
+    }
+    try {
+      return _readChars(list, 'extractChars');
     } finally {
       _n.charListFree(list);
-      calloc.free(code);
     }
   }
 
   /// Extract words from 0-based [page].
   List<Word> extractWords(int page) {
     final list = _openList(_n.extractWords, page, 'extractWords');
-    final code = calloc<Int32>();
     try {
-      final n = _n.wordCount(list);
-      final out = <Word>[];
-      for (var i = 0; i < n; i++) {
-        final text = _takeString(
-            _n.wordGetText(list, i, code), code.value, 'extractWords');
-        final bbox = _bbox(_n.wordGetBbox, list, i, 'extractWords');
-        final fontName = _takeString(
-            _n.wordGetFontName(list, i, code), code.value, 'extractWords');
-        final fontSize = _n.wordGetFontSize(list, i, code);
-        if (code.value != 0) throw PdfOxideError(code.value, 'extractWords');
-        final bold = _n.wordIsBold(list, i, code);
-        if (code.value != 0) throw PdfOxideError(code.value, 'extractWords');
-        final sequence = _n.wordGetSequence(list, i, code);
-        if (code.value != 0) throw PdfOxideError(code.value, 'extractWords');
-        final rotation = _n.wordGetRotation(list, i, code);
-        if (code.value != 0) throw PdfOxideError(code.value, 'extractWords');
-        out.add(Word(text, bbox, fontName, fontSize, bold, sequence, rotation));
-      }
-      return out;
+      return _readWords(list, 'extractWords');
     } finally {
       _n.wordListFree(list);
-      calloc.free(code);
     }
   }
 
   /// Extract text lines from 0-based [page].
   List<TextLine> extractTextLines(int page) {
     final list = _openList(_n.extractLines, page, 'extractTextLines');
-    final code = calloc<Int32>();
     try {
-      final n = _n.lineCount(list);
-      final out = <TextLine>[];
-      for (var i = 0; i < n; i++) {
-        final text = _takeString(
-            _n.lineGetText(list, i, code), code.value, 'extractTextLines');
-        final bbox = _bbox(_n.lineGetBbox, list, i, 'extractTextLines');
-        final wordCount = _n.lineGetWordCount(list, i, code);
-        if (code.value != 0) {
-          throw PdfOxideError(code.value, 'extractTextLines');
-        }
-        out.add(TextLine(text, bbox, wordCount));
-      }
-      return out;
+      return _readLines(list, 'extractTextLines');
     } finally {
       _n.lineListFree(list);
-      calloc.free(code);
     }
   }
 
@@ -2753,32 +4617,10 @@ class PdfDocument implements Finalizable {
   /// via [Table.cell]; the underlying list is copied/closed before returning.
   List<Table> extractTables(int page) {
     final list = _openList(_n.extractTables, page, 'extractTables');
-    final code = calloc<Int32>();
     try {
-      final n = _n.tableCount(list);
-      final out = <Table>[];
-      for (var i = 0; i < n; i++) {
-        final rowCount = _n.tableGetRowCount(list, i, code);
-        if (code.value != 0) throw PdfOxideError(code.value, 'extractTables');
-        final colCount = _n.tableGetColCount(list, i, code);
-        if (code.value != 0) throw PdfOxideError(code.value, 'extractTables');
-        final hasHeader = _n.tableHasHeader(list, i, code);
-        if (code.value != 0) throw PdfOxideError(code.value, 'extractTables');
-        // Eagerly read all cells so the table outlives the freed list.
-        final cells = <String>[];
-        for (var r = 0; r < rowCount; r++) {
-          for (var c = 0; c < colCount; c++) {
-            cells.add(_takeString(_n.tableGetCellText(list, i, r, c, code),
-                code.value, 'extractTables'));
-          }
-        }
-        out.add(Table(
-            rowCount, colCount, hasHeader, (r, c) => cells[r * colCount + c]));
-      }
-      return out;
+      return _readTables(list, 'extractTables');
     } finally {
       _n.tableListFree(list);
-      calloc.free(code);
     }
   }
 
@@ -2793,11 +4635,20 @@ class PdfDocument implements Finalizable {
       final out = <Font>[];
       for (var i = 0; i < n; i++) {
         final name = _takeString(
-            _n.fontGetName(list, i, code), code.value, 'embeddedFonts');
+          _n.fontGetName(list, i, code),
+          code.value,
+          'embeddedFonts',
+        );
         final type = _takeString(
-            _n.fontGetType(list, i, code), code.value, 'embeddedFonts');
+          _n.fontGetType(list, i, code),
+          code.value,
+          'embeddedFonts',
+        );
         final encoding = _takeString(
-            _n.fontGetEncoding(list, i, code), code.value, 'embeddedFonts');
+          _n.fontGetEncoding(list, i, code),
+          code.value,
+          'embeddedFonts',
+        );
         final embedded = _n.fontIsEmbedded(list, i, code);
         if (code.value != 0) throw PdfOxideError(code.value, 'embeddedFonts');
         final subset = _n.fontIsSubset(list, i, code);
@@ -2817,7 +4668,10 @@ class PdfDocument implements Finalizable {
     final code = calloc<Int32>();
     try {
       return _takeString(
-          _n.fontsToJson(list, code), code.value, 'embeddedFontsJson');
+        _n.fontsToJson(list, code),
+        code.value,
+        'embeddedFontsJson',
+      );
     } finally {
       _n.fontListFree(list);
       calloc.free(code);
@@ -2861,21 +4715,106 @@ class PdfDocument implements Finalizable {
         final bpc = _n.imageGetBitsPerComponent(list, i, code);
         if (code.value != 0) throw PdfOxideError(code.value, 'embeddedImages');
         final format = _takeString(
-            _n.imageGetFormat(list, i, code), code.value, 'embeddedImages');
+          _n.imageGetFormat(list, i, code),
+          code.value,
+          'embeddedImages',
+        );
         final colorspace = _takeString(
-            _n.imageGetColorspace(list, i, code), code.value, 'embeddedImages');
+          _n.imageGetColorspace(list, i, code),
+          code.value,
+          'embeddedImages',
+        );
         final p = _n.imageGetData(list, i, len, code);
         if (p == nullptr) throw PdfOxideError(code.value, 'embeddedImages');
-        final data =
-            Uint8List.fromList(p.asTypedList(len.value < 0 ? 0 : len.value));
+        final data = Uint8List.fromList(
+          p.asTypedList(len.value < 0 ? 0 : len.value),
+        );
         _n.freeBytes(p);
-        out.add(Image(width, height, bpc, format, colorspace, data));
+        final bbox = _imageBbox(list, i, 'embeddedImages');
+        final rotation = _n.imageGetRotation(list, i, code);
+        if (code.value != 0) throw PdfOxideError(code.value, 'embeddedImages');
+        final matrix = _imageMatrix(list, i, 'embeddedImages');
+        out.add(
+          Image(
+            width,
+            height,
+            bpc,
+            format,
+            colorspace,
+            data,
+            bbox: bbox,
+            rotation: rotation,
+            matrix: matrix,
+          ),
+        );
       }
       return out;
     } finally {
       _n.imageListFree(list);
       calloc.free(code);
       calloc.free(len);
+    }
+  }
+
+  /// The images 0-based [page] paints, in paint order, read without
+  /// decoding any of them: the size, colour space and depth each image
+  /// dictionary declares and where the page paints it, as [embeddedImages]
+  /// reports them, without format or data. An Indexed image reports the
+  /// colour space `Indexed`.
+  List<ImageHandle> pageImageHandles(int page) {
+    const op = 'pageImageHandles';
+    final list = _openList(_n.imageHandles, page, op);
+    final code = calloc<Int32>();
+    final x = calloc<Float>();
+    final y = calloc<Float>();
+    final w = calloc<Float>();
+    final h = calloc<Float>();
+    final m = calloc<Float>(6);
+    try {
+      final n = _n.imageHandleCount(list);
+      final out = <ImageHandle>[];
+      for (var i = 0; i < n; i++) {
+        final width = _n.imageHandleGetWidth(list, i, code);
+        if (code.value != 0) throw PdfOxideError(code.value, op);
+        final height = _n.imageHandleGetHeight(list, i, code);
+        if (code.value != 0) throw PdfOxideError(code.value, op);
+        final colorspace = _takeString(
+          _n.imageHandleGetColorspace(list, i, code),
+          code.value,
+          op,
+        );
+        final bpc = _n.imageHandleGetBitsPerComponent(list, i, code);
+        if (code.value != 0) throw PdfOxideError(code.value, op);
+        _n.imageHandleGetBbox(list, i, x, y, w, h, code);
+        if (code.value != 0) throw PdfOxideError(code.value, op);
+        final rotation = _n.imageHandleGetRotation(list, i, code);
+        if (code.value != 0) throw PdfOxideError(code.value, op);
+        _n.imageHandleGetMatrix(list, i, m, code);
+        if (code.value != 0) throw PdfOxideError(code.value, op);
+        final inline = _n.imageHandleIsInline(list, i, code);
+        if (code.value != 0) throw PdfOxideError(code.value, op);
+        out.add(
+          ImageHandle(
+            width,
+            height,
+            bpc,
+            colorspace,
+            Bbox(x.value, y.value, w.value, h.value),
+            rotation,
+            List<double>.unmodifiable(m.asTypedList(6)),
+            inline,
+          ),
+        );
+      }
+      return out;
+    } finally {
+      _n.imageHandleListFree(list);
+      calloc.free(code);
+      calloc.free(x);
+      calloc.free(y);
+      calloc.free(w);
+      calloc.free(h);
+      calloc.free(m);
     }
   }
 
@@ -2888,13 +4827,27 @@ class PdfDocument implements Finalizable {
       final out = <Annotation>[];
       for (var i = 0; i < n; i++) {
         final type = _takeString(
-            _n.annotationGetType(list, i, code), code.value, 'pageAnnotations');
-        final subtype = _takeString(_n.annotationGetSubtype(list, i, code),
-            code.value, 'pageAnnotations');
-        final content = _takeString(_n.annotationGetContent(list, i, code),
-            code.value, 'pageAnnotations');
-        final author = _takeString(_n.annotationGetAuthor(list, i, code),
-            code.value, 'pageAnnotations');
+          _n.annotationGetType(list, i, code),
+          code.value,
+          'pageAnnotations',
+        );
+        final subtype = _takeString(
+          _n.annotationGetSubtype(list, i, code),
+          code.value,
+          'pageAnnotations',
+        );
+        code.value = 0;
+        final content = _takeOptionalString(
+          _n.annotationGetContent(list, i, code),
+          code.value,
+          'pageAnnotations',
+        );
+        code.value = 0;
+        final author = _takeOptionalString(
+          _n.annotationGetAuthor(list, i, code),
+          code.value,
+          'pageAnnotations',
+        );
         final rect = _bbox(_n.annotationGetRect, list, i, 'pageAnnotations');
         final borderWidth = _n.annotationGetBorderWidth(list, i, code);
         if (code.value != 0) {
@@ -2922,10 +4875,30 @@ class PdfDocument implements Finalizable {
     final code = calloc<Int32>();
     try {
       _n.highlightQuadPoint(
-          list, i, quadIndex, x1, y1, x2, y2, x3, y3, x4, y4, code);
+        list,
+        i,
+        quadIndex,
+        x1,
+        y1,
+        x2,
+        y2,
+        x3,
+        y3,
+        x4,
+        y4,
+        code,
+      );
       if (code.value != 0) throw PdfOxideError(code.value, op);
-      return QuadPoint(x1.value, y1.value, x2.value, y2.value, x3.value,
-          y3.value, x4.value, y4.value);
+      return QuadPoint(
+        x1.value,
+        y1.value,
+        x2.value,
+        y2.value,
+        x3.value,
+        y3.value,
+        x4.value,
+        y4.value,
+      );
     } finally {
       calloc.free(x1);
       calloc.free(y1);
@@ -2942,20 +4915,33 @@ class PdfDocument implements Finalizable {
   /// Extended annotation attributes on 0-based [page] (flags, dates, colour,
   /// link URIs, icon names and highlight quad points).
   List<AnnotationDetails> pageAnnotationDetails(int page) {
-    final list =
-        _openList(_n.extractAnnotations, page, 'pageAnnotationDetails');
+    final list = _openList(
+      _n.extractAnnotations,
+      page,
+      'pageAnnotationDetails',
+    );
     const op = 'pageAnnotationDetails';
     final code = calloc<Int32>();
     try {
       final n = _n.annotationCount(list);
       final out = <AnnotationDetails>[];
       for (var i = 0; i < n; i++) {
-        final type =
-            _takeString(_n.annotationGetType(list, i, code), code.value, op);
-        final subtype =
-            _takeString(_n.annotationGetSubtype(list, i, code), code.value, op);
-        final content =
-            _takeString(_n.annotationGetContent(list, i, code), code.value, op);
+        final type = _takeString(
+          _n.annotationGetType(list, i, code),
+          code.value,
+          op,
+        );
+        final subtype = _takeString(
+          _n.annotationGetSubtype(list, i, code),
+          code.value,
+          op,
+        );
+        code.value = 0;
+        final content = _takeOptionalString(
+          _n.annotationGetContent(list, i, code),
+          code.value,
+          op,
+        );
         final rect = _bbox(_n.annotationGetRect, list, i, op);
         final color = _n.annGetColor(list, i, code);
         if (code.value != 0) throw PdfOxideError(code.value, op);
@@ -2971,17 +4957,26 @@ class PdfDocument implements Finalizable {
         if (code.value != 0) throw PdfOxideError(code.value, op);
         final readOnly = _n.annIsReadOnly(list, i, code);
         if (code.value != 0) throw PdfOxideError(code.value, op);
-        final linkUri =
-            _takeString(_n.linkGetUri(list, i, code), code.value, op);
-        final iconName =
-            _takeString(_n.textAnnotGetIcon(list, i, code), code.value, op);
+        code.value = 0;
+        final linkUri = _takeOptionalString(
+          _n.linkGetUri(list, i, code),
+          code.value,
+          op,
+        );
+        code.value = 0;
+        final iconName = _takeOptionalString(
+          _n.textAnnotGetIcon(list, i, code),
+          code.value,
+          op,
+        );
         final quadCount = _n.highlightQuadCount(list, i, code);
         if (code.value != 0) throw PdfOxideError(code.value, op);
         final quads = <QuadPoint>[];
         for (var q = 0; q < quadCount; q++) {
           quads.add(_quadPoint(list, i, q, op));
         }
-        out.add(AnnotationDetails(
+        out.add(
+          AnnotationDetails(
             type,
             subtype,
             content,
@@ -2995,7 +4990,9 @@ class PdfDocument implements Finalizable {
             readOnly,
             linkUri,
             iconName,
-            quads));
+            quads,
+          ),
+        );
       }
       return out;
     } finally {
@@ -3010,7 +5007,10 @@ class PdfDocument implements Finalizable {
     final code = calloc<Int32>();
     try {
       return _takeString(
-          _n.annotationsToJson(list, code), code.value, 'annotationsToJson');
+        _n.annotationsToJson(list, code),
+        code.value,
+        'annotationsToJson',
+      );
     } finally {
       _n.annotationListFree(list);
       calloc.free(code);
@@ -3026,8 +5026,12 @@ class PdfDocument implements Finalizable {
       final out = <Path>[];
       for (var i = 0; i < n; i++) {
         final bbox = _bbox(_n.pathGetBbox, list, i, 'extractPaths');
-        final renderedBbox =
-            _bbox(_n.pathGetRenderedBbox, list, i, 'extractPaths');
+        final renderedBbox = _bbox(
+          _n.pathGetRenderedBbox,
+          list,
+          i,
+          'extractPaths',
+        );
         final strokeWidth = _n.pathGetStrokeWidth(list, i, code);
         if (code.value != 0) throw PdfOxideError(code.value, 'extractPaths');
         final hasStroke = _n.pathHasStroke(list, i, code);
@@ -3036,8 +5040,16 @@ class PdfDocument implements Finalizable {
         if (code.value != 0) throw PdfOxideError(code.value, 'extractPaths');
         final operationCount = _n.pathGetOperationCount(list, i, code);
         if (code.value != 0) throw PdfOxideError(code.value, 'extractPaths');
-        out.add(Path(bbox, renderedBbox, strokeWidth, hasStroke, hasFill,
-            operationCount));
+        out.add(
+          Path(
+            bbox,
+            renderedBbox,
+            strokeWidth,
+            hasStroke,
+            hasFill,
+            operationCount,
+          ),
+        );
       }
       return out;
     } finally {
@@ -3054,12 +5066,31 @@ class PdfDocument implements Finalizable {
       final n = _n.searchResultCount(list);
       final out = <SearchResult>[];
       for (var i = 0; i < n; i++) {
-        final text =
-            _takeString(_n.searchResultGetText(list, i, code), code.value, op);
+        final text = _takeString(
+          _n.searchResultGetText(list, i, code),
+          code.value,
+          op,
+        );
         final hitPage = _n.searchResultGetPage(list, i, code);
         if (code.value != 0) throw PdfOxideError(code.value, op);
         final bbox = _bbox(_n.searchResultGetBbox, list, i, op);
-        out.add(SearchResult(text, hitPage, bbox));
+        final boxCount = _n.searchResultGetSpanBoxCount(list, i, code);
+        if (code.value != 0) throw PdfOxideError(code.value, op);
+        final spanBoxes = <Bbox>[];
+        for (var b = 0; b < boxCount; b++) {
+          spanBoxes.add(
+            _bbox(
+              (h, idx, x, y, w, hh, c) =>
+                  _n.searchResultGetSpanBox(h, idx, b, x, y, w, hh, c),
+              list,
+              i,
+              op,
+            ),
+          );
+        }
+        final measured = _n.searchResultGetBboxFromGlyphs(list, i, code);
+        if (code.value != 0) throw PdfOxideError(code.value, op);
+        out.add(SearchResult(text, hitPage, bbox, spanBoxes, measured));
       }
       return out;
     } finally {
@@ -3134,8 +5165,11 @@ class PdfDocument implements Finalizable {
       list = _n.searchPage(_handle, page, cTerm, caseSensitive, code);
       if (list == nullptr)
         throw PdfOxideError(code.value, 'searchResultsToJson');
-      return _takeString(_n.searchResultsToJson(list, code), code.value,
-          'searchResultsToJson');
+      return _takeString(
+        _n.searchResultsToJson(list, code),
+        code.value,
+        'searchResultsToJson',
+      );
     } finally {
       if (list != nullptr) _n.searchResultFree(list);
       calloc.free(cTerm);
@@ -3143,12 +5177,203 @@ class PdfDocument implements Finalizable {
     }
   }
 
+  /// One read of the C ABI's `pdf_document_read_json`, decoded (byte strings
+  /// as base64 text).
+  dynamic _readJson(String name, int pageIndex, String? arg) {
+    _check();
+    final code = calloc<Int32>();
+    final n = name.toNativeUtf8();
+    final a = arg == null ? nullptr : arg.toNativeUtf8();
+    try {
+      return jsonDecode(
+        _takeString(
+          _w.readJson(_handle, n, pageIndex, a.cast<Utf8>(), code),
+          code.value,
+          name,
+        ),
+      );
+    } finally {
+      calloc.free(code);
+      calloc.free(n);
+      if (a != nullptr) calloc.free(a);
+    }
+  }
+
+  /// The document information with the XMP metadata's precedence applied.
+  dynamic getEffectiveMetadata() => _readJson('effective_metadata', -1, null);
+
+  /// The trailer /ID pair as two base64 strings, or null.
+  dynamic getFileIdentifier() => _readJson('file_identifier', -1, null);
+
+  /// The optional content properties (/OCProperties), or null.
+  dynamic getOptionalContent() => _readJson('optional_content', -1, null);
+
+  /// The catalog's additional actions (/AA) as [{event, action}].
+  dynamic getDocumentAdditionalActions() =>
+      _readJson('document_actions', -1, null);
+
+  /// The /Lock and /SV entries of each signature field.
+  dynamic getSignatureFieldConstraints() =>
+      _readJson('signature_field_constraints', -1, null);
+
+  /// The developer extensions the catalog declares (/Extensions).
+  dynamic getPdfExtensions() => _readJson('extensions', -1, null);
+
+  /// The items of a portable collection.
+  dynamic getCollectionItems() => _readJson('collection_items', -1, null);
+
+  /// The alternate presentations (slide shows).
+  dynamic getAlternatePresentations() =>
+      _readJson('alternate_presentations', -1, null);
+
+  /// The related-files arrays (/RF) of the embedded files.
+  dynamic getRelatedFiles() => _readJson('related_files', -1, null);
+
+  /// The document-level JavaScript as [{name, script}].
+  dynamic getDocumentJavascript() => _readJson('document_javascript', -1, null);
+
+  /// The web capture information, or null.
+  dynamic getWebCapture() => _readJson('web_capture', -1, null);
+
+  /// The entries of one name tree, by its key (Dests, AP, JavaScript, Pages, Templates, IDS, URLS, EmbeddedFiles, AlternatePresentations, Renditions).
+  dynamic getNameTree(String tree) => _readJson('name_tree', -1, tree);
+
+  /// The structure element with this /ID, or null.
+  dynamic getStructureElementById(String id) =>
+      _readJson('structure_element', -1, id);
+
+  /// The associated files (/AF) of a page, or of the document when no page is given.
+  dynamic getAssociatedFiles([int? pageIndex]) =>
+      _readJson('associated_files', pageIndex ?? -1, null);
+
+  /// The page-piece data (/PieceInfo) of a page, or of the document when no page is given.
+  dynamic getPieceInfo([int? pageIndex]) =>
+      _readJson('piece_info', pageIndex ?? -1, null);
+
+  /// The page's own XMP metadata, or null.
+  dynamic getPageXmpMetadata(int pageIndex) =>
+      _readJson('xmp_metadata', pageIndex, null);
+
+  /// The page's thumbnail as {width, height, png}, or null.
+  dynamic getPageThumbnail(int pageIndex) =>
+      _readJson('thumbnail', pageIndex, null);
+
+  /// The page's transition (/Trans), or null.
+  dynamic getPageTransition(int pageIndex) =>
+      _readJson('transition', pageIndex, null);
+
+  /// The page's user unit (/UserUnit, 1 when absent).
+  dynamic getPageUserUnit(int pageIndex) =>
+      _readJson('user_unit', pageIndex, null);
+
+  /// The page's tab order (/Tabs), or null.
+  dynamic getPageTabOrder(int pageIndex) =>
+      _readJson('tab_order', pageIndex, null);
+
+  /// The page's display duration in seconds (/Dur), or null.
+  dynamic getPageDisplayDuration(int pageIndex) =>
+      _readJson('display_duration', pageIndex, null);
+
+  /// The page's modification date (/LastModified), or null.
+  dynamic getPageLastModified(int pageIndex) =>
+      _readJson('last_modified', pageIndex, null);
+
+  /// The font descriptors of the page's fonts.
+  dynamic getPageFontDescriptors(int pageIndex) =>
+      _readJson('font_descriptors', pageIndex, null);
+
+  /// The page's viewports (/VP) and their measures.
+  dynamic getPageViewports(int pageIndex) =>
+      _readJson('viewports', pageIndex, null);
+
+  /// The page's separation information, or null.
+  dynamic getSeparationInfo(int pageIndex) =>
+      _readJson('separation_info', pageIndex, null);
+
+  /// The page's box colour information, or null.
+  dynamic getPageBoxColorInfo(int pageIndex) =>
+      _readJson('box_color_info', pageIndex, null);
+
+  /// The page's additional actions (/AA) as [{event, action}].
+  dynamic getPageAdditionalActions(int pageIndex) =>
+      _readJson('page_actions', pageIndex, null);
+
+  /// The page's 3D annotations.
+  dynamic getThreeD(int pageIndex) => _readJson('three_d', pageIndex, null);
+
+  /// The page's rich media annotations.
+  dynamic getRichMedia(int pageIndex) =>
+      _readJson('rich_media', pageIndex, null);
+
+  /// One `_with_options` conversion: [kind] 0 Markdown, 1 HTML, 2 plain text;
+  /// a `null` [page] converts every page.
+  String _convert(
+    int kind,
+    int? page,
+    Map<String, Object?> options,
+    String op,
+  ) {
+    _check();
+    final code = calloc<Int32>();
+    final o = jsonEncode(options).toNativeUtf8();
+    try {
+      final Pointer<Utf8> p;
+      if (page == null) {
+        p = [_w.toMdAllOpts, _w.toHtmlAllOpts, _w.toPlainAllOpts][kind](
+          _handle,
+          o,
+          code,
+        );
+      } else {
+        p = [_w.toMdOpts, _w.toHtmlOpts, _w.toPlainOpts][kind](
+          _handle,
+          page,
+          o,
+          code,
+        );
+      }
+      return _takeString(p, code.value, op);
+    } finally {
+      calloc.free(code);
+      calloc.free(o);
+    }
+  }
+
+  /// Convert 0-based [page] to Markdown with [options], the
+  /// `ConversionOptions` fields by their Rust names (e.g.
+  /// `{'include_artifacts': false}`); an unknown key throws.
+  String toMarkdownWithOptions(int page, Map<String, Object?> options) =>
+      _convert(0, page, options, 'toMarkdownWithOptions');
+
+  /// Convert 0-based [page] to HTML with [options].
+  String toHtmlWithOptions(int page, Map<String, Object?> options) =>
+      _convert(1, page, options, 'toHtmlWithOptions');
+
+  /// Convert 0-based [page] to plain text with [options].
+  String toPlainTextWithOptions(int page, Map<String, Object?> options) =>
+      _convert(2, page, options, 'toPlainTextWithOptions');
+
+  /// Convert every page to Markdown with [options].
+  String toMarkdownAllWithOptions(Map<String, Object?> options) =>
+      _convert(0, null, options, 'toMarkdownAllWithOptions');
+
+  /// Convert every page to HTML with [options].
+  String toHtmlAllWithOptions(Map<String, Object?> options) =>
+      _convert(1, null, options, 'toHtmlAllWithOptions');
+
+  /// Convert every page to plain text with [options].
+  String toPlainTextAllWithOptions(Map<String, Object?> options) =>
+      _convert(2, null, options, 'toPlainTextAllWithOptions');
+
   String toMarkdownAll() {
     _check();
     final code = calloc<Int32>();
     try {
       return _takeString(
-          _n.toMdAll(_handle, code), code.value, 'toMarkdownAll');
+        _n.toMdAll(_handle, code),
+        code.value,
+        'toMarkdownAll',
+      );
     } finally {
       calloc.free(code);
     }
@@ -3169,7 +5394,10 @@ class PdfDocument implements Finalizable {
     final code = calloc<Int32>();
     try {
       return _takeString(
-          _n.toPlainAll(_handle, code), code.value, 'toPlainTextAll');
+        _n.toPlainAll(_handle, code),
+        code.value,
+        'toPlainTextAll',
+      );
     } finally {
       calloc.free(code);
     }
@@ -3345,8 +5573,16 @@ class PdfDocument implements Finalizable {
     _check();
     final code = calloc<Int32>();
     try {
-      final h = _n.renderPageRegion(_handle, pageIndex, cropX, cropY, cropWidth,
-          cropHeight, format, code);
+      final h = _n.renderPageRegion(
+        _handle,
+        pageIndex,
+        cropX,
+        cropY,
+        cropWidth,
+        cropHeight,
+        format,
+        code,
+      );
       if (h == nullptr) throw PdfOxideError(code.value, 'renderPageRegion');
       return RenderedImage._(h);
     } finally {
@@ -3356,13 +5592,23 @@ class PdfDocument implements Finalizable {
 
   /// Render 0-based [pageIndex] to fit inside [width]×[height] pixels,
   /// preserving aspect ratio. [format] 0=PNG 1=JPEG.
-  RenderedImage renderPageFit(int pageIndex, int width, int height,
-      [int format = 0]) {
+  RenderedImage renderPageFit(
+    int pageIndex,
+    int width,
+    int height, [
+    int format = 0,
+  ]) {
     _check();
     final code = calloc<Int32>();
     try {
-      final h =
-          _n.renderPageFit(_handle, pageIndex, width, height, format, code);
+      final h = _n.renderPageFit(
+        _handle,
+        pageIndex,
+        width,
+        height,
+        format,
+        code,
+      );
       if (h == nullptr) throw PdfOxideError(code.value, 'renderPageFit');
       return RenderedImage._(h);
     } finally {
@@ -3405,6 +5651,43 @@ class PdfDocument implements Finalizable {
 
   // ── Phase 7: page getters ──────────────────────────────────────────────────
 
+  Bbox _pageBox(_PageBoxD f, int pageIndex, String op) {
+    _check();
+    final out = calloc<Float>(4);
+    final code = calloc<Int32>();
+    try {
+      f(_handle, pageIndex, out, out + 1, out + 2, out + 3, code);
+      if (code.value != 0) throw PdfOxideError(code.value, op);
+      return Bbox(out[0], out[1], out[2], out[3]);
+    } finally {
+      calloc.free(out);
+      calloc.free(code);
+    }
+  }
+
+  /// The `/MediaBox` of 0-based [pageIndex]: the physical medium.
+  Bbox mediaBox(int pageIndex) =>
+      _pageBox(_n.pageGetMediaBox, pageIndex, 'mediaBox');
+
+  /// The `/CropBox` of [pageIndex] (default: the media box), clipped to the
+  /// media box.
+  Bbox cropBox(int pageIndex) =>
+      _pageBox(_n.pageGetCropBox, pageIndex, 'cropBox');
+
+  /// The `/ArtBox` of [pageIndex] (default: the crop box), clipped to the
+  /// media box.
+  Bbox artBox(int pageIndex) => _pageBox(_n.pageGetArtBox, pageIndex, 'artBox');
+
+  /// The `/BleedBox` of [pageIndex] (default: the crop box), clipped to the
+  /// media box.
+  Bbox bleedBox(int pageIndex) =>
+      _pageBox(_n.pageGetBleedBox, pageIndex, 'bleedBox');
+
+  /// The `/TrimBox` of [pageIndex] (default: the crop box), clipped to the
+  /// media box.
+  Bbox trimBox(int pageIndex) =>
+      _pageBox(_n.pageGetTrimBox, pageIndex, 'trimBox');
+
   /// Width of 0-based [pageIndex] in PDF user-space points.
   double pageWidth(int pageIndex) {
     _check();
@@ -3446,11 +5729,22 @@ class PdfDocument implements Finalizable {
 
   /// Extract the layout elements of 0-based [pageIndex] as an [ElementList].
   /// Call [ElementList.close] when done (or rely on the finalizer).
-  ElementList pageElements(int pageIndex) {
+  ///
+  /// [readingOrder] [ReadingOrder.contentStream] gives one span per text run,
+  /// unmerged, in drawing order ([ElementList.sequenceAt]).
+  ElementList pageElements(
+    int pageIndex, {
+    ReadingOrder readingOrder = ReadingOrder.topToBottom,
+  }) {
     _check();
     final code = calloc<Int32>();
     try {
-      final h = _n.pageGetElements(_handle, pageIndex, code);
+      final h = _w.pageGetElementsWithOrder(
+        _handle,
+        pageIndex,
+        readingOrder.index,
+        code,
+      );
       if (h == nullptr) throw PdfOxideError(code.value, 'pageElements');
       return ElementList._(h);
     } finally {
@@ -3480,8 +5774,11 @@ class PdfDocument implements Finalizable {
     final code = calloc<Int32>();
     try {
       final enginePtr = engine?._handlePtr ?? nullptr;
-      return _takeString(_n.ocrExtractText(_handle, pageIndex, enginePtr, code),
-          code.value, 'ocrExtractText');
+      return _takeString(
+        _n.ocrExtractText(_handle, pageIndex, enginePtr, code),
+        code.value,
+        'ocrExtractText',
+      );
     } finally {
       calloc.free(code);
     }
@@ -3577,8 +5874,15 @@ class PdfDocument implements Finalizable {
 
   // ── Phase 8: in-rect extraction ────────────────────────────────────────────
 
-  String _strRect(_RectStrD fn, int page, double x, double y, double w,
-      double h, String op) {
+  String _strRect(
+    _RectStrD fn,
+    int page,
+    double x,
+    double y,
+    double w,
+    double h,
+    String op,
+  ) {
     _check();
     final code = calloc<Int32>();
     try {
@@ -3588,8 +5892,15 @@ class PdfDocument implements Finalizable {
     }
   }
 
-  Pointer<Void> _openRectList(_RectListD fn, int page, double x, double y,
-      double w, double h, String op) {
+  Pointer<Void> _openRectList(
+    _RectListD fn,
+    int page,
+    double x,
+    double y,
+    double w,
+    double h,
+    String op,
+  ) {
     _check();
     final code = calloc<Int32>();
     try {
@@ -3607,114 +5918,93 @@ class PdfDocument implements Finalizable {
 
   /// Extract [Word]s within rectangle [x],[y],[w],[h] on 0-based [page].
   List<Word> extractWordsInRect(
-      int page, double x, double y, double w, double h) {
+    int page,
+    double x,
+    double y,
+    double w,
+    double h,
+  ) {
     final list = _openRectList(
-        _n.extractWordsInRect, page, x, y, w, h, 'extractWordsInRect');
-    final code = calloc<Int32>();
+      _n.extractWordsInRect,
+      page,
+      x,
+      y,
+      w,
+      h,
+      'extractWordsInRect',
+    );
     try {
-      final n = _n.wordCount(list);
-      final out = <Word>[];
-      for (var i = 0; i < n; i++) {
-        final text = _takeString(
-            _n.wordGetText(list, i, code), code.value, 'extractWordsInRect');
-        final bbox = _bbox(_n.wordGetBbox, list, i, 'extractWordsInRect');
-        final fontName = _takeString(_n.wordGetFontName(list, i, code),
-            code.value, 'extractWordsInRect');
-        final fontSize = _n.wordGetFontSize(list, i, code);
-        if (code.value != 0) {
-          throw PdfOxideError(code.value, 'extractWordsInRect');
-        }
-        final bold = _n.wordIsBold(list, i, code);
-        if (code.value != 0) {
-          throw PdfOxideError(code.value, 'extractWordsInRect');
-        }
-        final sequence = _n.wordGetSequence(list, i, code);
-        if (code.value != 0) {
-          throw PdfOxideError(code.value, 'extractWordsInRect');
-        }
-        final rotation = _n.wordGetRotation(list, i, code);
-        if (code.value != 0) {
-          throw PdfOxideError(code.value, 'extractWordsInRect');
-        }
-        out.add(Word(text, bbox, fontName, fontSize, bold, sequence, rotation));
-      }
-      return out;
+      return _readWords(list, 'extractWordsInRect');
     } finally {
       _n.wordListFree(list);
-      calloc.free(code);
     }
   }
 
   /// Extract [TextLine]s within rectangle [x],[y],[w],[h] on 0-based [page].
   List<TextLine> extractLinesInRect(
-      int page, double x, double y, double w, double h) {
+    int page,
+    double x,
+    double y,
+    double w,
+    double h,
+  ) {
     final list = _openRectList(
-        _n.extractLinesInRect, page, x, y, w, h, 'extractLinesInRect');
-    final code = calloc<Int32>();
+      _n.extractLinesInRect,
+      page,
+      x,
+      y,
+      w,
+      h,
+      'extractLinesInRect',
+    );
     try {
-      final n = _n.lineCount(list);
-      final out = <TextLine>[];
-      for (var i = 0; i < n; i++) {
-        final text = _takeString(
-            _n.lineGetText(list, i, code), code.value, 'extractLinesInRect');
-        final bbox = _bbox(_n.lineGetBbox, list, i, 'extractLinesInRect');
-        final wordCount = _n.lineGetWordCount(list, i, code);
-        if (code.value != 0) {
-          throw PdfOxideError(code.value, 'extractLinesInRect');
-        }
-        out.add(TextLine(text, bbox, wordCount));
-      }
-      return out;
+      return _readLines(list, 'extractLinesInRect');
     } finally {
       _n.lineListFree(list);
-      calloc.free(code);
     }
   }
 
   /// Extract [Table]s within rectangle [x],[y],[w],[h] on 0-based [page].
   List<Table> extractTablesInRect(
-      int page, double x, double y, double w, double h) {
+    int page,
+    double x,
+    double y,
+    double w,
+    double h,
+  ) {
     final list = _openRectList(
-        _n.extractTablesInRect, page, x, y, w, h, 'extractTablesInRect');
-    final code = calloc<Int32>();
+      _n.extractTablesInRect,
+      page,
+      x,
+      y,
+      w,
+      h,
+      'extractTablesInRect',
+    );
     try {
-      final n = _n.tableCount(list);
-      final out = <Table>[];
-      for (var i = 0; i < n; i++) {
-        final rowCount = _n.tableGetRowCount(list, i, code);
-        if (code.value != 0) {
-          throw PdfOxideError(code.value, 'extractTablesInRect');
-        }
-        final colCount = _n.tableGetColCount(list, i, code);
-        if (code.value != 0) {
-          throw PdfOxideError(code.value, 'extractTablesInRect');
-        }
-        final hasHeader = _n.tableHasHeader(list, i, code);
-        if (code.value != 0) {
-          throw PdfOxideError(code.value, 'extractTablesInRect');
-        }
-        final cells = <String>[];
-        for (var r = 0; r < rowCount; r++) {
-          for (var c = 0; c < colCount; c++) {
-            cells.add(_takeString(_n.tableGetCellText(list, i, r, c, code),
-                code.value, 'extractTablesInRect'));
-          }
-        }
-        out.add(Table(
-            rowCount, colCount, hasHeader, (r, c) => cells[r * colCount + c]));
-      }
-      return out;
+      return _readTables(list, 'extractTablesInRect');
     } finally {
       _n.tableListFree(list);
-      calloc.free(code);
     }
   }
 
   /// Extract [Image]s within rectangle [x],[y],[w],[h] on 0-based [page].
   List<Image> extractImagesInRect(
-      int page, double x, double y, double w, double h) {
+    int page,
+    double x,
+    double y,
+    double w,
+    double h,
+  ) {
     final list = _openRectList(
-        _n.extractImagesInRect, page, x, y, w, h, 'extractImagesInRect');
+      _n.extractImagesInRect,
+      page,
+      x,
+      y,
+      w,
+      h,
+      'extractImagesInRect',
+    );
     final code = calloc<Int32>();
     final len = calloc<Int32>();
     try {
@@ -3733,17 +6023,42 @@ class PdfDocument implements Finalizable {
         if (code.value != 0) {
           throw PdfOxideError(code.value, 'extractImagesInRect');
         }
-        final format = _takeString(_n.imageGetFormat(list, i, code), code.value,
-            'extractImagesInRect');
-        final colorspace = _takeString(_n.imageGetColorspace(list, i, code),
-            code.value, 'extractImagesInRect');
+        final format = _takeString(
+          _n.imageGetFormat(list, i, code),
+          code.value,
+          'extractImagesInRect',
+        );
+        final colorspace = _takeString(
+          _n.imageGetColorspace(list, i, code),
+          code.value,
+          'extractImagesInRect',
+        );
         final p = _n.imageGetData(list, i, len, code);
         if (p == nullptr)
           throw PdfOxideError(code.value, 'extractImagesInRect');
-        final data =
-            Uint8List.fromList(p.asTypedList(len.value < 0 ? 0 : len.value));
+        final data = Uint8List.fromList(
+          p.asTypedList(len.value < 0 ? 0 : len.value),
+        );
         _n.freeBytes(p);
-        out.add(Image(width, height, bpc, format, colorspace, data));
+        final bbox = _imageBbox(list, i, 'extractImagesInRect');
+        final rotation = _n.imageGetRotation(list, i, code);
+        if (code.value != 0) {
+          throw PdfOxideError(code.value, 'extractImagesInRect');
+        }
+        final matrix = _imageMatrix(list, i, 'extractImagesInRect');
+        out.add(
+          Image(
+            width,
+            height,
+            bpc,
+            format,
+            colorspace,
+            data,
+            bbox: bbox,
+            rotation: rotation,
+            matrix: matrix,
+          ),
+        );
       }
       return out;
     } finally {
@@ -3765,8 +6080,11 @@ class PdfDocument implements Finalizable {
     final c = optionsJson.toNativeUtf8();
     final code = calloc<Int32>();
     try {
-      return _takeString(_n.extractPageAuto(_handle, page, c, code), code.value,
-          'extractPageAuto');
+      return _takeString(
+        _n.extractPageAuto(_handle, page, c, code),
+        code.value,
+        'extractPageAuto',
+      );
     } finally {
       calloc.free(c);
       calloc.free(code);
@@ -3779,7 +6097,10 @@ class PdfDocument implements Finalizable {
     final code = calloc<Int32>();
     try {
       return _takeString(
-          _n.extractAllText(_handle, code), code.value, 'extractAllText');
+        _n.extractAllText(_handle, code),
+        code.value,
+        'extractAllText',
+      );
     } finally {
       calloc.free(code);
     }
@@ -3795,38 +6116,65 @@ class PdfDocument implements Finalizable {
     final code = calloc<Int32>();
     try {
       return _takeString(
-          _n.classifyDocument(_handle, code), code.value, 'classifyDocument');
+        _n.classifyDocument(_handle, code),
+        code.value,
+        'classifyDocument',
+      );
     } finally {
       calloc.free(code);
     }
   }
 
-  /// The document's structured diagnostics as a raw JSON array (`'[]'` when
-  /// there are none). Non-destructive: a later call returns the same entries
-  /// plus any raised since. Each entry's `category` is an open-ended
-  /// snake_case token — tolerate tokens you do not know.
-  String structuredWarnings() {
+  /// The document's structured diagnostics as the raw C ABI JSON array
+  /// (`'[]'` when there are none). Prefer [structuredWarnings], which returns
+  /// records; this is for callers forwarding the wire format verbatim.
+  /// Non-destructive: a later call returns the same entries plus any raised
+  /// since.
+  String structuredWarningsJson() {
     _check();
     final code = calloc<Int32>();
     try {
-      return _takeString(_n.structuredWarnings(_handle, code), code.value,
-          'structuredWarnings');
+      return _takeString(
+        _n.structuredWarnings(_handle, code),
+        code.value,
+        'structuredWarningsJson',
+      );
     } finally {
       calloc.free(code);
     }
   }
 
-  /// As [structuredWarnings], but drains: the returned entries are removed.
-  String takeStructuredWarnings() {
+  /// As [structuredWarningsJson], but drains: the returned entries are
+  /// removed.
+  String takeStructuredWarningsJson() {
     _check();
     final code = calloc<Int32>();
     try {
-      return _takeString(_n.takeStructuredWarnings(_handle, code), code.value,
-          'takeStructuredWarnings');
+      return _takeString(
+        _n.takeStructuredWarnings(_handle, code),
+        code.value,
+        'takeStructuredWarningsJson',
+      );
     } finally {
       calloc.free(code);
     }
   }
+
+  /// The document's structured diagnostics as [PdfWarning] records.
+  /// Non-destructive: a later call returns the same entries plus any raised
+  /// since.
+  ///
+  /// Each `category` is an open [String], never an `enum`: the underlying set
+  /// gains variants in minor releases, and an unrecognised token is returned
+  /// verbatim rather than rejected.
+  List<PdfWarning> structuredWarnings() =>
+      PdfWarning.parseList(structuredWarningsJson());
+
+  /// As [structuredWarnings], but drains: the returned entries are removed, so
+  /// a batch pipeline can read per document without the sink growing across
+  /// the run.
+  List<PdfWarning> takeStructuredWarnings() =>
+      PdfWarning.parseList(takeStructuredWarningsJson());
 
   // ── Phase 8: header / footer / artifact removal ────────────────────────────
 
@@ -3889,11 +6237,20 @@ class PdfDocument implements Finalizable {
       final out = <FormField>[];
       for (var i = 0; i < n; i++) {
         final name = _takeString(
-            _n.formFieldGetName(list, i, code), code.value, 'getFormFields');
+          _n.formFieldGetName(list, i, code),
+          code.value,
+          'getFormFields',
+        );
         final value = _takeString(
-            _n.formFieldGetValue(list, i, code), code.value, 'getFormFields');
+          _n.formFieldGetValue(list, i, code),
+          code.value,
+          'getFormFields',
+        );
         final type = _takeString(
-            _n.formFieldGetType(list, i, code), code.value, 'getFormFields');
+          _n.formFieldGetType(list, i, code),
+          code.value,
+          'getFormFields',
+        );
         final readonly = _n.formFieldIsReadonly(list, i, code);
         if (code.value != 0) throw PdfOxideError(code.value, 'getFormFields');
         final required = _n.formFieldIsRequired(list, i, code);
@@ -3921,38 +6278,6 @@ class PdfDocument implements Finalizable {
     }
   }
 
-  /// Import AcroForm data from the FDF/XFDF/JSON file at [dataPath].
-  void importFormData(String dataPath) {
-    _check();
-    final c = dataPath.toNativeUtf8();
-    final code = calloc<Int32>();
-    try {
-      if (_n.importFormData(_handle, c, code) != 0 || code.value != 0) {
-        throw PdfOxideError(code.value, 'importFormData');
-      }
-    } finally {
-      calloc.free(c);
-      calloc.free(code);
-    }
-  }
-
-  /// Import AcroForm field values from a file (FDF/XFDF) at [filename].
-  /// Returns whether anything was imported.
-  bool importFormFromFile(String filename) {
-    _check();
-    final c = filename.toNativeUtf8();
-    final code = calloc<Int32>();
-    try {
-      final ok = _n.formImportFromFile(_handle, c, code);
-      if (code.value != 0)
-        throw PdfOxideError(code.value, 'importFormFromFile');
-      return ok;
-    } finally {
-      calloc.free(c);
-      calloc.free(code);
-    }
-  }
-
   // ── Phase 8: document structure / metadata ─────────────────────────────────
 
   String _docStr(_TextAllD fn, String op) {
@@ -3974,6 +6299,31 @@ class PdfDocument implements Finalizable {
   /// The document XMP metadata (XML), if present.
   String getXmpMetadata() => _docStr(_n.getXmpMetadata, 'getXmpMetadata');
 
+  /// The document information dictionary (`/Info`). Entries the document
+  /// does not carry are `null`.
+  DocumentInfo getDocumentInfo() => DocumentInfo._fromJson(
+    jsonDecode(_docStr(_n.getInfoJson, 'getDocumentInfo'))
+        as Map<String, dynamic>,
+  );
+
+  /// The catalog's viewer settings (ISO 32000-1 §7.7.2 Table 28, §12.2
+  /// Table 150): `page_mode`, `page_layout`, `preferences` (`hide_toolbar`,
+  /// `fit_window`, `right_to_left`, ...), `uri_base`, `needs_rendering`,
+  /// `requirements`, `permissions`, `legal` and `collection`. An entry the
+  /// document leaves out reads as its default.
+  Map<String, dynamic> getViewerSettings() =>
+      jsonDecode(_docStr(_n.getViewerSettings, 'getViewerSettings'))
+          as Map<String, dynamic>;
+
+  /// What the document does when opened (the catalog's `/OpenAction`), or
+  /// `null` when it has none: `kind` is `destination` (with a `destination`
+  /// whose `type` is `explicit`, with a 0-based `page`, `fit` and `params`,
+  /// or `named`, with a `name`) or `action` (with an `action` whose `type`
+  /// is the PDF action name, e.g. `URI`).
+  Map<String, dynamic>? getOpenAction() =>
+      jsonDecode(_docStr(_n.getOpenAction, 'getOpenAction'))
+          as Map<String, dynamic>?;
+
   /// Whether this document contains an XFA form.
   bool hasXfa() {
     _check();
@@ -3987,8 +6337,11 @@ class PdfDocument implements Finalizable {
     final c = optionsJson.toNativeUtf8();
     final code = calloc<Int32>();
     try {
-      return _takeString(_n.planSplitByBookmarks(_handle, c, code), code.value,
-          'planSplitByBookmarks');
+      return _takeString(
+        _n.planSplitByBookmarks(_handle, c, code),
+        code.value,
+        'planSplitByBookmarks',
+      );
     } finally {
       calloc.free(c);
       calloc.free(code);
@@ -3999,14 +6352,17 @@ class PdfDocument implements Finalizable {
 
   /// Digitally sign this document with [certificate], embedding [reason] and
   /// [location]. Returns the C-ABI status code.
-  int sign(Certificate certificate,
-      {String reason = '', String location = ''}) {
+  int sign(
+    Certificate certificate, {
+    String reason = '',
+    String location = '',
+  }) {
     _check();
     final cReason = reason.toNativeUtf8();
     final cLoc = location.toNativeUtf8();
     final code = calloc<Int32>();
     try {
-      final rc = _n.docSign(_handle, certificate.handle, cReason, cLoc, code);
+      final rc = _n.docSign(_handle, certificate._handle, cReason, cLoc, code);
       if (code.value != 0) throw PdfOxideError(code.value, 'sign');
       return rc;
     } finally {
@@ -4036,7 +6392,7 @@ class PdfDocument implements Finalizable {
     try {
       final h = _n.docGetSignature(_handle, index, code);
       if (h == nullptr) throw PdfOxideError(code.value, 'getSignature');
-      return SignatureInfo.fromHandle(h);
+      return SignatureInfo._(h);
     } finally {
       calloc.free(code);
     }
@@ -4070,14 +6426,18 @@ class PdfDocument implements Finalizable {
     }
   }
 
-  /// The document's [Dss] (document security store).
-  Dss getDss() {
+  /// The document's [Dss] (document security store), or `null` when the
+  /// document has none.
+  Dss? getDss() {
     _check();
     final code = calloc<Int32>();
     try {
       final h = _n.docGetDss(_handle, code);
-      if (h == nullptr) throw PdfOxideError(code.value, 'getDss');
-      return Dss.fromHandle(h);
+      if (h == nullptr) {
+        if (code.value == 0) return null;
+        throw PdfOxideError(code.value, 'getDss');
+      }
+      return Dss._(h);
     } finally {
       calloc.free(code);
     }
@@ -4116,8 +6476,9 @@ class Pdf implements Finalizable {
     _finalizer.attach(this, _handle, detach: this);
   }
 
-  static final _finalizer =
-      NativeFinalizer(_n.lib.lookup<NativeFunction<_FreeC>>('pdf_free'));
+  static final _finalizer = NativeFinalizer(
+    _n.lib.lookup<NativeFunction<_FreeC>>('pdf_free'),
+  );
   Pointer<Void> _handle;
 
   static Pdf _from(_OpenD fn, String input, String op) {
@@ -4201,7 +6562,14 @@ class Pdf implements Finalizable {
     final code = calloc<Int32>();
     try {
       final h = _n.fromHtmlCssWithFonts(
-          cHtml, cCss, famArr, fontArr.ptrs, fontArr.lens, n, code);
+        cHtml,
+        cCss,
+        famArr,
+        fontArr.ptrs,
+        fontArr.lens,
+        n,
+        code,
+      );
       if (h == nullptr) {
         throw PdfOxideError(code.value, 'fromHtmlCssWithFonts');
       }
@@ -4257,8 +6625,9 @@ class Pdf implements Finalizable {
     try {
       final p = _n.saveBytes(_handle, len, code);
       if (p == nullptr) throw PdfOxideError(code.value, 'toBytes');
-      final out =
-          Uint8List.fromList(p.asTypedList(len.value < 0 ? 0 : len.value));
+      final out = Uint8List.fromList(
+        p.asTypedList(len.value < 0 ? 0 : len.value),
+      );
       _n.freeBytes(p);
       return out;
     } finally {
@@ -4290,7 +6659,8 @@ class DocumentEditor implements Finalizable {
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_DeFreeC>>('document_editor_free'));
+    _n.lib.lookup<NativeFunction<_DeFreeC>>('document_editor_free'),
+  );
   Pointer<Void> _handle;
 
   /// Open a PDF for editing from a filesystem path.
@@ -4309,8 +6679,8 @@ class DocumentEditor implements Finalizable {
 
   /// Open a PDF for editing from in-memory bytes.
   static DocumentEditor openFromBytes(Uint8List data) {
-    final buf = calloc<Uint8>(data.length);
-    buf.asTypedList(data.length).setAll(0, data);
+    final buf = calloc<Uint8>(data.isEmpty ? 1 : data.length);
+    if (data.isNotEmpty) buf.asTypedList(data.length).setAll(0, data);
     final code = calloc<Int32>();
     try {
       final h = _n.deOpenBytes(buf, data.length, code);
@@ -4334,6 +6704,17 @@ class DocumentEditor implements Finalizable {
     final code = calloc<Int32>();
     try {
       return _takeString(fn(_handle, code), code.value, op);
+    } finally {
+      calloc.free(code);
+    }
+  }
+
+  /// A string-valued field the document may lack (null when absent).
+  String? _optStr(_DeStrD fn, String op) {
+    _check();
+    final code = calloc<Int32>();
+    try {
+      return _takeOptionalString(fn(_handle, code), code.value, op);
     } finally {
       calloc.free(code);
     }
@@ -4432,15 +6813,17 @@ class DocumentEditor implements Finalizable {
   /// Read an owned uint8* byte buffer with a `uintptr_t` out-len, copy into
   /// Dart, and free via `free_bytes`.
   Uint8List _bytesOut(
-      Pointer<Uint8> Function(Pointer<IntPtr>, Pointer<Int32>) call,
-      String op) {
+    Pointer<Uint8> Function(Pointer<IntPtr>, Pointer<Int32>) call,
+    String op,
+  ) {
     final len = calloc<IntPtr>();
     final code = calloc<Int32>();
     try {
       final p = call(len, code);
       if (p == nullptr) throw PdfOxideError(code.value, op);
-      final out =
-          Uint8List.fromList(p.asTypedList(len.value < 0 ? 0 : len.value));
+      final out = Uint8List.fromList(
+        p.asTypedList(len.value < 0 ? 0 : len.value),
+      );
       _n.freeBytes(p);
       return out;
     } finally {
@@ -4486,11 +6869,13 @@ class DocumentEditor implements Finalizable {
   /// Source path the editor was opened from (empty/absent allowed).
   String getSourcePath() => _str(_n.deGetSourcePath, 'getSourcePath');
 
-  String getProducer() => _str(_n.deGetProducer, 'getProducer');
+  /// `/Info.Producer`, or null when the document has none.
+  String? getProducer() => _optStr(_n.deGetProducer, 'getProducer');
   void setProducer(String value) =>
       _setStr(_n.deSetProducer, value, 'setProducer');
 
-  String getCreationDate() => _str(_n.deGetCreationDate, 'getCreationDate');
+  /// `/Info.CreationDate` (raw PDF date string), or null when absent.
+  String? getCreationDate() => _optStr(_n.deGetCreationDate, 'getCreationDate');
   void setCreationDate(String dateStr) =>
       _setStr(_n.deSetCreationDate, dateStr, 'setCreationDate');
 
@@ -4659,8 +7044,11 @@ class DocumentEditor implements Finalizable {
     _check();
     final code = calloc<Int32>();
     try {
-      return _takeString(_n.deFlattenWarning(_handle, index, code), code.value,
-          'flattenWarning');
+      return _takeString(
+        _n.deFlattenWarning(_handle, index, code),
+        code.value,
+        'flattenWarning',
+      );
     } finally {
       calloc.free(code);
     }
@@ -4716,8 +7104,8 @@ class DocumentEditor implements Finalizable {
   /// Merge pages from an in-memory PDF into this document.
   void mergeFromBytes(Uint8List data) {
     _check();
-    final buf = calloc<Uint8>(data.length);
-    buf.asTypedList(data.length).setAll(0, data);
+    final buf = calloc<Uint8>(data.isEmpty ? 1 : data.length);
+    if (data.isNotEmpty) buf.asTypedList(data.length).setAll(0, data);
     final code = calloc<Int32>();
     try {
       if (_n.deMergeFromBytes(_handle, buf, data.length, code) != 0 ||
@@ -4748,8 +7136,8 @@ class DocumentEditor implements Finalizable {
   void embedFile(String name, Uint8List data) {
     _check();
     final cName = name.toNativeUtf8();
-    final buf = calloc<Uint8>(data.length);
-    buf.asTypedList(data.length).setAll(0, data);
+    final buf = calloc<Uint8>(data.isEmpty ? 1 : data.length);
+    if (data.isNotEmpty) buf.asTypedList(data.length).setAll(0, data);
     final code = calloc<Int32>();
     try {
       if (_n.deEmbedFile(_handle, cName, buf, data.length, code) != 0 ||
@@ -4772,9 +7160,10 @@ class DocumentEditor implements Finalizable {
     }
     try {
       return _bytesOut(
-          (len, code) =>
-              _n.deExtractPagesToBytes(_handle, buf, pages.length, len, code),
-          'extractPagesToBytes');
+        (len, code) =>
+            _n.deExtractPagesToBytes(_handle, buf, pages.length, len, code),
+        'extractPagesToBytes',
+      );
     } finally {
       calloc.free(buf);
     }
@@ -4801,17 +7190,29 @@ class DocumentEditor implements Finalizable {
   Uint8List saveToBytes() {
     _check();
     return _bytesOut(
-        (len, code) => _n.deSaveToBytes(_handle, len, code), 'saveToBytes');
+      (len, code) => _n.deSaveToBytes(_handle, len, code),
+      'saveToBytes',
+    );
   }
 
   /// Save to bytes with explicit compression / GC / linearize options.
   Uint8List saveToBytesWithOptions(
-      bool compress, bool garbageCollect, bool linearize) {
+    bool compress,
+    bool garbageCollect,
+    bool linearize,
+  ) {
     _check();
     return _bytesOut(
-        (len, code) => _n.deSaveToBytesWithOptions(
-            _handle, compress, garbageCollect, linearize, len, code),
-        'saveToBytesWithOptions');
+      (len, code) => _n.deSaveToBytesWithOptions(
+        _handle,
+        compress,
+        garbageCollect,
+        linearize,
+        len,
+        code,
+      ),
+      'saveToBytesWithOptions',
+    );
   }
 
   /// Save with AES-256 encryption to a filesystem [path].
@@ -4841,9 +7242,10 @@ class DocumentEditor implements Finalizable {
     final cOwner = ownerPassword.toNativeUtf8();
     try {
       return _bytesOut(
-          (len, code) =>
-              _n.deSaveEncryptedToBytes(_handle, cUser, cOwner, len, code),
-          'saveEncryptedToBytes');
+        (len, code) =>
+            _n.deSaveEncryptedToBytes(_handle, cUser, cOwner, len, code),
+        'saveEncryptedToBytes',
+      );
     } finally {
       calloc.free(cUser);
       calloc.free(cOwner);
@@ -4942,8 +7344,16 @@ class DocumentEditor implements Finalizable {
     barcode._check();
     final code = calloc<Int32>();
     try {
-      if (_n.addBarcodeToPage(_handle, pageIndex, barcode._handle, x, y, width,
-                  height, code) !=
+      if (_n.addBarcodeToPage(
+                _handle,
+                pageIndex,
+                barcode._handle,
+                x,
+                y,
+                width,
+                height,
+                code,
+              ) !=
               0 ||
           code.value != 0) {
         throw PdfOxideError(code.value, 'addBarcodeToPage');
@@ -5002,7 +7412,8 @@ class EmbeddedFont implements Finalizable {
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_EfFreeC>>('pdf_embedded_font_free'));
+    _n.lib.lookup<NativeFunction<_EfFreeC>>('pdf_embedded_font_free'),
+  );
   Pointer<Void> _handle;
 
   /// Load a TTF/OTF font from a filesystem [path].
@@ -5022,8 +7433,8 @@ class EmbeddedFont implements Finalizable {
   /// Load a font from in-memory [data]. [name] may be null to use the
   /// PostScript name from the font face.
   static EmbeddedFont fromBytes(Uint8List data, [String? name]) {
-    final buf = calloc<Uint8>(data.length);
-    buf.asTypedList(data.length).setAll(0, data);
+    final buf = calloc<Uint8>(data.isEmpty ? 1 : data.length);
+    if (data.isNotEmpty) buf.asTypedList(data.length).setAll(0, data);
     final cName = name == null ? nullptr : name.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -5076,7 +7487,8 @@ class PageBuilder implements Finalizable {
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_PbFreeC>>('pdf_page_builder_free'));
+    _n.lib.lookup<NativeFunction<_PbFreeC>>('pdf_page_builder_free'),
+  );
   Pointer<Void> _handle;
 
   void _check() {
@@ -5249,7 +7661,13 @@ class PageBuilder implements Finalizable {
   }
 
   PageBuilder textInRect(
-      double x, double y, double w, double h, String value, int align) {
+    double x,
+    double y,
+    double w,
+    double h,
+    String value,
+    int align,
+  ) {
     _check();
     final c = value.toNativeUtf8();
     final code = calloc<Int32>();
@@ -5360,11 +7778,18 @@ class PageBuilder implements Finalizable {
 
   // ── images ─────────────────────────────────────────────────────────────────
 
-  PageBuilder _imageCall(_PbImageD fn, Uint8List bytes, double x, double y,
-      double w, double h, String op) {
+  PageBuilder _imageCall(
+    _PbImageD fn,
+    Uint8List bytes,
+    double x,
+    double y,
+    double w,
+    double h,
+    String op,
+  ) {
     _check();
-    final buf = calloc<Uint8>(bytes.length);
-    buf.asTypedList(bytes.length).setAll(0, bytes);
+    final buf = calloc<Uint8>(bytes.isEmpty ? 1 : bytes.length);
+    if (bytes.isNotEmpty) buf.asTypedList(bytes.length).setAll(0, bytes);
     final code = calloc<Int32>();
     try {
       if (fn(_handle, buf, bytes.length, x, y, w, h, code) != 0 ||
@@ -5382,19 +7807,38 @@ class PageBuilder implements Finalizable {
       _imageCall(_n.pbImage, bytes, x, y, w, h, 'image');
 
   PageBuilder imageArtifact(
-          Uint8List bytes, double x, double y, double w, double h) =>
-      _imageCall(_n.pbImageArtifact, bytes, x, y, w, h, 'imageArtifact');
+    Uint8List bytes,
+    double x,
+    double y,
+    double w,
+    double h,
+  ) => _imageCall(_n.pbImageArtifact, bytes, x, y, w, h, 'imageArtifact');
 
   PageBuilder imageWithAlt(
-      Uint8List bytes, double x, double y, double w, double h, String altText) {
+    Uint8List bytes,
+    double x,
+    double y,
+    double w,
+    double h,
+    String altText,
+  ) {
     _check();
-    final buf = calloc<Uint8>(bytes.length);
-    buf.asTypedList(bytes.length).setAll(0, bytes);
+    final buf = calloc<Uint8>(bytes.isEmpty ? 1 : bytes.length);
+    if (bytes.isNotEmpty) buf.asTypedList(bytes.length).setAll(0, bytes);
     final cAlt = altText.toNativeUtf8();
     final code = calloc<Int32>();
     try {
       if (_n.pbImageWithAlt(
-                  _handle, buf, bytes.length, x, y, w, h, cAlt, code) !=
+                _handle,
+                buf,
+                bytes.length,
+                x,
+                y,
+                w,
+                h,
+                cAlt,
+                code,
+              ) !=
               0 ||
           code.value != 0) {
         throw PdfOxideError(code.value, 'imageWithAlt');
@@ -5408,7 +7852,13 @@ class PageBuilder implements Finalizable {
   }
 
   PageBuilder barcode1d(
-      int barcodeType, String data, double x, double y, double w, double h) {
+    int barcodeType,
+    String data,
+    double x,
+    double y,
+    double w,
+    double h,
+  ) {
     _check();
     final c = data.toNativeUtf8();
     final code = calloc<Int32>();
@@ -5456,7 +7906,14 @@ class PageBuilder implements Finalizable {
   }
 
   PageBuilder filledRect(
-      double x, double y, double w, double h, double r, double g, double b) {
+    double x,
+    double y,
+    double w,
+    double h,
+    double r,
+    double g,
+    double b,
+  ) {
     _check();
     final code = calloc<Int32>();
     try {
@@ -5483,8 +7940,16 @@ class PageBuilder implements Finalizable {
     }
   }
 
-  PageBuilder strokeRect(double x, double y, double w, double h, double width,
-      double r, double g, double b) {
+  PageBuilder strokeRect(
+    double x,
+    double y,
+    double w,
+    double h,
+    double width,
+    double r,
+    double g,
+    double b,
+  ) {
     _check();
     final code = calloc<Int32>();
     try {
@@ -5498,8 +7963,16 @@ class PageBuilder implements Finalizable {
     }
   }
 
-  PageBuilder strokeLine(double x1, double y1, double x2, double y2,
-      double width, double r, double g, double b) {
+  PageBuilder strokeLine(
+    double x1,
+    double y1,
+    double x2,
+    double y2,
+    double width,
+    double r,
+    double g,
+    double b,
+  ) {
     _check();
     final code = calloc<Int32>();
     try {
@@ -5514,18 +7987,19 @@ class PageBuilder implements Finalizable {
   }
 
   PageBuilder _strokeDashed(
-      _PbStrokeRectDashedD fn,
-      double a,
-      double b,
-      double c,
-      double d,
-      double width,
-      double r,
-      double g,
-      double bl,
-      List<double> dashArray,
-      double phase,
-      String op) {
+    _PbStrokeRectDashedD fn,
+    double a,
+    double b,
+    double c,
+    double d,
+    double width,
+    double r,
+    double g,
+    double bl,
+    List<double> dashArray,
+    double phase,
+    String op,
+  ) {
     _check();
     final n = dashArray.length;
     final dash = n == 0 ? nullptr : calloc<Float>(n);
@@ -5534,8 +8008,21 @@ class PageBuilder implements Finalizable {
       for (var i = 0; i < n; i++) {
         dash[i] = dashArray[i];
       }
-      if (fn(_handle, a, b, c, d, width, r, g, bl, dash.cast(), n, phase,
-                  code) !=
+      if (fn(
+                _handle,
+                a,
+                b,
+                c,
+                d,
+                width,
+                r,
+                g,
+                bl,
+                dash.cast(),
+                n,
+                phase,
+                code,
+              ) !=
               0 ||
           code.value != 0) {
         throw PdfOxideError(code.value, op);
@@ -5547,22 +8034,68 @@ class PageBuilder implements Finalizable {
     }
   }
 
-  PageBuilder strokeRectDashed(double x, double y, double w, double h,
-          double width, double r, double g, double b, List<double> dashArray,
-          [double phase = 0]) =>
-      _strokeDashed(_n.pbStrokeRectDashed, x, y, w, h, width, r, g, b,
-          dashArray, phase, 'strokeRectDashed');
+  PageBuilder strokeRectDashed(
+    double x,
+    double y,
+    double w,
+    double h,
+    double width,
+    double r,
+    double g,
+    double b,
+    List<double> dashArray, [
+    double phase = 0,
+  ]) => _strokeDashed(
+    _n.pbStrokeRectDashed,
+    x,
+    y,
+    w,
+    h,
+    width,
+    r,
+    g,
+    b,
+    dashArray,
+    phase,
+    'strokeRectDashed',
+  );
 
-  PageBuilder strokeLineDashed(double x1, double y1, double x2, double y2,
-          double width, double r, double g, double b, List<double> dashArray,
-          [double phase = 0]) =>
-      _strokeDashed(_n.pbStrokeLineDashed, x1, y1, x2, y2, width, r, g, b,
-          dashArray, phase, 'strokeLineDashed');
+  PageBuilder strokeLineDashed(
+    double x1,
+    double y1,
+    double x2,
+    double y2,
+    double width,
+    double r,
+    double g,
+    double b,
+    List<double> dashArray, [
+    double phase = 0,
+  ]) => _strokeDashed(
+    _n.pbStrokeLineDashed,
+    x1,
+    y1,
+    x2,
+    y2,
+    width,
+    r,
+    g,
+    b,
+    dashArray,
+    phase,
+    'strokeLineDashed',
+  );
 
   // ── form fields ────────────────────────────────────────────────────────────
 
-  PageBuilder textField(String name, double x, double y, double w, double h,
-      [String? defaultValue]) {
+  PageBuilder textField(
+    String name,
+    double x,
+    double y,
+    double w,
+    double h, [
+    String? defaultValue,
+  ]) {
     _check();
     final cName = name.toNativeUtf8();
     final cDef = defaultValue == null ? nullptr : defaultValue.toNativeUtf8();
@@ -5581,7 +8114,13 @@ class PageBuilder implements Finalizable {
   }
 
   PageBuilder checkbox(
-      String name, double x, double y, double w, double h, bool checked) {
+    String name,
+    double x,
+    double y,
+    double w,
+    double h,
+    bool checked,
+  ) {
     _check();
     final cName = name.toNativeUtf8();
     final code = calloc<Int32>();
@@ -5598,9 +8137,16 @@ class PageBuilder implements Finalizable {
     }
   }
 
-  PageBuilder comboBox(String name, double x, double y, double w, double h,
-      List<String> options, int count,
-      [String? selected]) {
+  PageBuilder comboBox(
+    String name,
+    double x,
+    double y,
+    double w,
+    double h,
+    List<String> options,
+    int count, [
+    String? selected,
+  ]) {
     _check();
     final cName = name.toNativeUtf8();
     final cSel = selected == null ? nullptr : selected.toNativeUtf8();
@@ -5614,7 +8160,17 @@ class PageBuilder implements Finalizable {
         opts[i] = s;
       }
       if (_n.pbComboBox(
-                  _handle, cName, x, y, w, h, opts, count, cSel.cast(), code) !=
+                _handle,
+                cName,
+                x,
+                y,
+                w,
+                h,
+                opts,
+                count,
+                cSel.cast(),
+                code,
+              ) !=
               0 ||
           code.value != 0) {
         throw PdfOxideError(code.value, 'comboBox');
@@ -5631,9 +8187,16 @@ class PageBuilder implements Finalizable {
     }
   }
 
-  PageBuilder radioGroup(String name, List<String> values, List<double> xs,
-      List<double> ys, List<double> ws, List<double> hs, int count,
-      [String? selected]) {
+  PageBuilder radioGroup(
+    String name,
+    List<String> values,
+    List<double> xs,
+    List<double> ys,
+    List<double> ws,
+    List<double> hs,
+    int count, [
+    String? selected,
+  ]) {
     _check();
     final cName = name.toNativeUtf8();
     final cSel = selected == null ? nullptr : selected.toNativeUtf8();
@@ -5654,8 +8217,18 @@ class PageBuilder implements Finalizable {
         pws[i] = ws[i];
         phs[i] = hs[i];
       }
-      if (_n.pbRadioGroup(_handle, cName, vals, pxs, pys, pws, phs, count,
-                  cSel.cast(), code) !=
+      if (_n.pbRadioGroup(
+                _handle,
+                cName,
+                vals,
+                pxs,
+                pys,
+                pws,
+                phs,
+                count,
+                cSel.cast(),
+                code,
+              ) !=
               0 ||
           code.value != 0) {
         throw PdfOxideError(code.value, 'radioGroup');
@@ -5677,7 +8250,13 @@ class PageBuilder implements Finalizable {
   }
 
   PageBuilder pushButton(
-      String name, double x, double y, double w, double h, String caption) {
+    String name,
+    double x,
+    double y,
+    double w,
+    double h,
+    String caption,
+  ) {
     _check();
     final cName = name.toNativeUtf8();
     final cCap = caption.toNativeUtf8();
@@ -5696,7 +8275,12 @@ class PageBuilder implements Finalizable {
   }
 
   PageBuilder signatureField(
-      String name, double x, double y, double w, double h) {
+    String name,
+    double x,
+    double y,
+    double w,
+    double h,
+  ) {
     _check();
     final cName = name.toNativeUtf8();
     final code = calloc<Int32>();
@@ -5717,8 +8301,14 @@ class PageBuilder implements Finalizable {
   /// Buffer a static table. [widths]/[aligns] are length [nCols]; [cellStrings]
   /// is row-major (`cellStrings[row * nCols + col]`) of length `nCols * nRows`.
   /// [aligns] encodes 0=Left, 1=Center, 2=Right.
-  PageBuilder table(int nCols, List<double> widths, List<int> aligns, int nRows,
-      List<String> cellStrings, bool hasHeader) {
+  PageBuilder table(
+    int nCols,
+    List<double> widths,
+    List<int> aligns,
+    int nRows,
+    List<String> cellStrings,
+    bool hasHeader,
+  ) {
     _check();
     final pw = calloc<Float>(nCols);
     final pa = calloc<Int32>(nCols);
@@ -5735,8 +8325,16 @@ class PageBuilder implements Finalizable {
         cStrings.add(s);
         cells[i] = s;
       }
-      if (_n.pbTable(_handle, nCols, pw, pa, nRows, cells, hasHeader ? 1 : 0,
-                  code) !=
+      if (_n.pbTable(
+                _handle,
+                nCols,
+                pw,
+                pa,
+                nRows,
+                cells,
+                hasHeader ? 1 : 0,
+                code,
+              ) !=
               0 ||
           code.value != 0) {
         throw PdfOxideError(code.value, 'table');
@@ -5758,8 +8356,12 @@ class PageBuilder implements Finalizable {
   /// Begin a streaming table with [headers] (one per column), per-column
   /// [widths] and [aligns], repeating the header row across page breaks when
   /// [repeatHeader] is set.
-  PageBuilder streamingTableBegin(List<String> headers, List<double> widths,
-      List<int> aligns, bool repeatHeader) {
+  PageBuilder streamingTableBegin(
+    List<String> headers,
+    List<double> widths,
+    List<int> aligns,
+    bool repeatHeader,
+  ) {
     _check();
     final n = headers.length;
     final hdrs = calloc<Pointer<Utf8>>(n == 0 ? 1 : n);
@@ -5795,13 +8397,17 @@ class PageBuilder implements Finalizable {
   /// Begin a streaming table (v2) with layout tuning: column-width [mode],
   /// [sampleRows] to auto-size from, [minColWidthPt]/[maxColWidthPt] bounds and
   /// [maxRowspan].
-  PageBuilder streamingTableBeginV2(List<String> headers, List<double> widths,
-      List<int> aligns, bool repeatHeader,
-      {int mode = 0,
-      int sampleRows = 0,
-      double minColWidthPt = 0,
-      double maxColWidthPt = 0,
-      int maxRowspan = 1}) {
+  PageBuilder streamingTableBeginV2(
+    List<String> headers,
+    List<double> widths,
+    List<int> aligns,
+    bool repeatHeader, {
+    int mode = 0,
+    int sampleRows = 0,
+    double minColWidthPt = 0,
+    double maxColWidthPt = 0,
+    int maxRowspan = 1,
+  }) {
     _check();
     final n = headers.length;
     final hdrs = calloc<Pointer<Utf8>>(n == 0 ? 1 : n);
@@ -5817,8 +8423,20 @@ class PageBuilder implements Finalizable {
         pw[i] = widths[i];
         pa[i] = aligns[i];
       }
-      if (_n.stBeginV2(_handle, n, hdrs, pw, pa, repeatHeader ? 1 : 0, mode,
-                  sampleRows, minColWidthPt, maxColWidthPt, maxRowspan, code) !=
+      if (_n.stBeginV2(
+                _handle,
+                n,
+                hdrs,
+                pw,
+                pa,
+                repeatHeader ? 1 : 0,
+                mode,
+                sampleRows,
+                minColWidthPt,
+                maxColWidthPt,
+                maxRowspan,
+                code,
+              ) !=
               0 ||
           code.value != 0) {
         throw PdfOxideError(code.value, 'streamingTableBeginV2');
@@ -5934,8 +8552,12 @@ class PageBuilder implements Finalizable {
     final code = calloc<Int32>();
     try {
       final rc = _n.pbDone(_handle, code);
-      // _done consumes the native handle regardless of success; detach the
-      // finalizer and null our field so we never call _free on it.
+      // _done consumes the native handle when it succeeds; a commit that
+      // fails leaves it ours to free. Either way, detach the finalizer and
+      // null our field so _free is never called on it again.
+      if (rc != 0) {
+        _n.pbFree(_handle);
+      }
       _finalizer.detach(this);
       _handle = nullptr;
       if (rc != 0 || code.value != 0) {
@@ -5969,7 +8591,8 @@ class DocumentBuilder implements Finalizable {
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_DbFreeC>>('pdf_document_builder_free'));
+    _n.lib.lookup<NativeFunction<_DbFreeC>>('pdf_document_builder_free'),
+  );
   Pointer<Void> _handle;
 
   /// Create a fresh document builder.
@@ -6030,6 +8653,28 @@ class DocumentBuilder implements Finalizable {
       }
       return this;
     } finally {
+      calloc.free(code);
+    }
+  }
+
+  /// Register a named destination: [name] goes to page [pageIndex]
+  /// (0-based). A [PageBuilder.linkNamed] link must name a registered
+  /// destination, or [build] fails rather than write a dead link.
+  DocumentBuilder namedDestination(String name, int pageIndex) {
+    _check();
+    if (pageIndex < 0) {
+      throw ArgumentError.value(pageIndex, 'pageIndex', 'must not be negative');
+    }
+    final c = name.toNativeUtf8();
+    final code = calloc<Int32>();
+    try {
+      if (_n.dbNamedDestination(_handle, c, pageIndex, code) != 0 ||
+          code.value != 0) {
+        throw PdfOxideError(code.value, 'namedDestination');
+      }
+      return this;
+    } finally {
+      calloc.free(c);
       calloc.free(code);
     }
   }
@@ -6114,8 +8759,9 @@ class DocumentBuilder implements Finalizable {
     try {
       final p = _n.dbBuild(_handle, len, code);
       if (p == nullptr) throw PdfOxideError(code.value, 'build');
-      final out =
-          Uint8List.fromList(p.asTypedList(len.value < 0 ? 0 : len.value));
+      final out = Uint8List.fromList(
+        p.asTypedList(len.value < 0 ? 0 : len.value),
+      );
       _n.freeBytes(p);
       return out;
     } finally {
@@ -6169,8 +8815,9 @@ class DocumentBuilder implements Finalizable {
     try {
       final p = _n.dbToBytesEncrypted(_handle, cUser, cOwner, len, code);
       if (p == nullptr) throw PdfOxideError(code.value, 'toBytesEncrypted');
-      final out =
-          Uint8List.fromList(p.asTypedList(len.value < 0 ? 0 : len.value));
+      final out = Uint8List.fromList(
+        p.asTypedList(len.value < 0 ? 0 : len.value),
+      );
       _n.freeBytes(p);
       return out;
     } finally {
@@ -6217,9 +8864,9 @@ Uint8List _takeBytes(Pointer<Uint8> p, int len, int code, String op) {
 /// buffer so the caller can [calloc.free] them after the call returns.
 class _ByteArrayArray {
   _ByteArrayArray(List<Uint8List> items)
-      : count = items.length,
-        ptrs = items.isEmpty ? nullptr : calloc<Pointer<Uint8>>(items.length),
-        lens = items.isEmpty ? nullptr : calloc<IntPtr>(items.length) {
+    : count = items.length,
+      ptrs = items.isEmpty ? nullptr : calloc<Pointer<Uint8>>(items.length),
+      lens = items.isEmpty ? nullptr : calloc<IntPtr>(items.length) {
     for (var i = 0; i < items.length; i++) {
       final item = items[i];
       final buf = calloc<Uint8>(item.isEmpty ? 1 : item.length);
@@ -6261,11 +8908,9 @@ class Certificate implements Finalizable {
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_PtrFreeC>>('pdf_certificate_free'));
+    _n.lib.lookup<NativeFunction<_PtrFreeC>>('pdf_certificate_free'),
+  );
   Pointer<Void> _handle;
-
-  /// The raw native handle (advanced/interop use).
-  Pointer<Void> get handle => _handle;
 
   void _check() {
     if (_handle == nullptr) throw StateError('Certificate is closed');
@@ -6378,7 +9023,8 @@ class Timestamp implements Finalizable {
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_PtrFreeC>>('pdf_timestamp_free'));
+    _n.lib.lookup<NativeFunction<_PtrFreeC>>('pdf_timestamp_free'),
+  );
   Pointer<Void> _handle;
 
   void _check() {
@@ -6470,7 +9116,11 @@ class Timestamp implements Finalizable {
     }
   }
 
-  /// Cryptographically verify the timestamp token.
+  /// Cryptographically verify the timestamp token: the TSA's signature and the
+  /// token's messageDigest. Returns false when a check fails (a tampered token
+  /// or the wrong key); throws when no verdict can be reached (a bare TSTInfo
+  /// with no CMS wrapper, a token whose signed content is not a TSTInfo, or a
+  /// signer algorithm the library cannot judge).
   bool verify() {
     _check();
     final code = calloc<Int32>();
@@ -6501,7 +9151,8 @@ class TsaClient implements Finalizable {
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_PtrFreeC>>('pdf_tsa_client_free'));
+    _n.lib.lookup<NativeFunction<_PtrFreeC>>('pdf_tsa_client_free'),
+  );
   Pointer<Void> _handle;
 
   void _check() {
@@ -6525,7 +9176,15 @@ class TsaClient implements Finalizable {
     final code = calloc<Int32>();
     try {
       final h = _n.tsaClientCreate(
-          cUrl, cUser, cPw, timeout, hashAlgo, useNonce, certReq, code);
+        cUrl,
+        cUser,
+        cPw,
+        timeout,
+        hashAlgo,
+        useNonce,
+        certReq,
+        code,
+      );
       if (h == nullptr) throw PdfOxideError(code.value, 'tsaClientCreate');
       return TsaClient._(h);
     } finally {
@@ -6559,8 +9218,13 @@ class TsaClient implements Finalizable {
     if (hash.isNotEmpty) buf.asTypedList(hash.length).setAll(0, hash);
     final code = calloc<Int32>();
     try {
-      final h =
-          _n.tsaRequestTimestampHash(_handle, buf, hash.length, hashAlgo, code);
+      final h = _n.tsaRequestTimestampHash(
+        _handle,
+        buf,
+        hash.length,
+        hashAlgo,
+        code,
+      );
       if (h == nullptr) {
         throw PdfOxideError(code.value, 'tsaRequestTimestampHash');
       }
@@ -6585,42 +9249,42 @@ class TsaClient implements Finalizable {
 /// `FfiSignatureInfo*` handle (e.g. from `pdf_signature_get_timestamp`'s peers);
 /// freed via [close].
 class SignatureInfo implements Finalizable {
-  /// Adopt a raw `FfiSignatureInfo*` handle (advanced/interop use).
-  SignatureInfo.fromHandle(this._handle) {
+  // Takes ownership of a handle the library returned; frees it on [close] or
+  // when collected. Private: a native handle must not reach two isolates.
+  SignatureInfo._(this._handle) {
     _finalizer.attach(this, _handle, detach: this);
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_PtrFreeC>>('pdf_signature_free'));
+    _n.lib.lookup<NativeFunction<_PtrFreeC>>('pdf_signature_free'),
+  );
   Pointer<Void> _handle;
-
-  /// The raw native handle (advanced/interop use).
-  Pointer<Void> get handle => _handle;
 
   void _check() {
     if (_handle == nullptr) throw StateError('SignatureInfo is closed');
   }
 
-  String _str(_SigStrD fn, String op) {
+  String? _optStr(_SigStrD fn, String op) {
     _check();
     final code = calloc<Int32>();
     try {
-      return _takeString(fn(_handle, code), code.value, op);
+      return _takeOptionalString(fn(_handle, code), code.value, op);
     } finally {
       calloc.free(code);
     }
   }
 
   /// The signer name.
-  String get signerName => _str(_n.sigGetSignerName, 'signatureGetSignerName');
+  String? get signerName =>
+      _optStr(_n.sigGetSignerName, 'signatureGetSignerName');
 
   /// The signing reason.
-  String get signingReason =>
-      _str(_n.sigGetSigningReason, 'signatureGetSigningReason');
+  String? get signingReason =>
+      _optStr(_n.sigGetSigningReason, 'signatureGetSigningReason');
 
   /// The signing location.
-  String get signingLocation =>
-      _str(_n.sigGetSigningLocation, 'signatureGetSigningLocation');
+  String? get signingLocation =>
+      _optStr(_n.sigGetSigningLocation, 'signatureGetSigningLocation');
 
   /// The signing time (Unix epoch seconds).
   int get signingTime {
@@ -6652,12 +9316,25 @@ class SignatureInfo implements Finalizable {
     }
   }
 
-  /// The PAdES baseline level code (B-B/B-T/...), or `-1` if not PAdES.
+  /// A verdict, read only when the call succeeded. Any error code, the
+  /// unsupported one (8) included, means no verdict was reached and throws:
+  /// a `-1` beside an error code is not an answer.
+  static int _verdict(int result, int code, String op) {
+    if (code != 0) throw PdfOxideError(code, op);
+    return result;
+  }
+
+  /// The PAdES baseline level code (B-B/B-T/...). Throws [PdfOxideError] when
+  /// the level cannot be read.
   int get padesLevel {
     _check();
     final code = calloc<Int32>();
     try {
-      return _n.sigGetPadesLevel(_handle, code);
+      return _verdict(
+        _n.sigGetPadesLevel(_handle, code),
+        code.value,
+        'padesLevel',
+      );
     } finally {
       calloc.free(code);
     }
@@ -6709,27 +9386,35 @@ class SignatureInfo implements Finalizable {
     }
   }
 
-  /// Run the signer-attributes crypto check. Returns 1 valid / 0 invalid /
-  /// -1 unknown-or-unsupported.
+  /// Run the signer-attributes crypto check. Returns 1 valid / 0 invalid.
+  /// Throws [PdfOxideError] when no verdict can be reached (a CMS blob that
+  /// does not parse, an algorithm the library cannot judge, or a build
+  /// without signatures).
   int verify() {
     _check();
     final code = calloc<Int32>();
     try {
-      return _n.sigVerify(_handle, code);
+      return _verdict(_n.sigVerify(_handle, code), code.value, 'verify');
     } finally {
       calloc.free(code);
     }
   }
 
   /// Verify end-to-end against the full [pdf] file bytes. Returns 1 valid /
-  /// 0 invalid / -1 unknown-or-unsupported.
+  /// 2 valid for the signed revision but the file was updated after it /
+  /// 0 invalid. Throws [PdfOxideError] when no verdict can be reached, as
+  /// [verify] does.
   int verifyDetached(Uint8List pdf) {
     _check();
     final buf = calloc<Uint8>(pdf.isEmpty ? 1 : pdf.length);
     if (pdf.isNotEmpty) buf.asTypedList(pdf.length).setAll(0, pdf);
     final code = calloc<Int32>();
     try {
-      return _n.sigVerifyDetached(_handle, buf, pdf.length, code);
+      return _verdict(
+        _n.sigVerifyDetached(_handle, buf, pdf.length, code),
+        code.value,
+        'verifyDetached',
+      );
     } finally {
       calloc.free(buf);
       calloc.free(code);
@@ -6748,13 +9433,15 @@ class SignatureInfo implements Finalizable {
 
 /// A document `/DSS` (document security store). Freed via [close].
 class Dss implements Finalizable {
-  /// Adopt a raw DSS handle (advanced/interop use).
-  Dss.fromHandle(this._handle) {
+  // Takes ownership of a handle the library returned. Private, as for
+  // [SignatureInfo].
+  Dss._(this._handle) {
     _finalizer.attach(this, _handle, detach: this);
   }
 
-  static final _finalizer =
-      NativeFinalizer(_n.lib.lookup<NativeFunction<_PtrFreeC>>('pdf_dss_free'));
+  static final _finalizer = NativeFinalizer(
+    _n.lib.lookup<NativeFunction<_PtrFreeC>>('pdf_dss_free'),
+  );
   Pointer<Void> _handle;
 
   void _check() {
@@ -6819,8 +9506,14 @@ class Dss implements Finalizable {
 
 /// PDF/UA accessibility element statistics.
 class UaStats {
-  const UaStats(this.structElements, this.images, this.tables, this.forms,
-      this.annotations, this.pages);
+  const UaStats(
+    this.structElements,
+    this.images,
+    this.tables,
+    this.forms,
+    this.annotations,
+    this.pages,
+  );
   final int structElements;
   final int images;
   final int tables;
@@ -6840,7 +9533,8 @@ class PdfAResults implements Finalizable {
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_ValFreeC>>('pdf_pdf_a_results_free'));
+    _n.lib.lookup<NativeFunction<_ValFreeC>>('pdf_pdf_a_results_free'),
+  );
   Pointer<Void> _handle;
 
   void _check() {
@@ -6868,8 +9562,13 @@ class PdfAResults implements Finalizable {
     final code = calloc<Int32>();
     try {
       for (var i = 0; i < n; i++) {
-        out.add(_takeString(
-            _n.pdfAGetError(_handle, i, code), code.value, 'pdfAGetError'));
+        out.add(
+          _takeString(
+            _n.pdfAGetError(_handle, i, code),
+            code.value,
+            'pdfAGetError',
+          ),
+        );
       }
       return out;
     } finally {
@@ -6877,13 +9576,32 @@ class PdfAResults implements Finalizable {
     }
   }
 
-  /// The validation warning messages (PDF/A exposes warning counts only).
+  /// The number of validation warnings.
+  int warningCount() {
+    _check();
+    return _n.pdfAWarningCount(_handle);
+  }
+
+  /// The validation warning messages.
   List<String> warnings() {
     _check();
-    // The C ABI exposes a warning count for PDF/A but no per-warning getter;
-    // surface placeholder entries so warnings() stays a List like the others.
     final n = _n.pdfAWarningCount(_handle);
-    return List<String>.generate(n, (i) => 'warning $i');
+    final out = <String>[];
+    final code = calloc<Int32>();
+    try {
+      for (var i = 0; i < n; i++) {
+        out.add(
+          _takeString(
+            _n.pdfAGetWarning(_handle, i, code),
+            code.value,
+            'pdfAGetWarning',
+          ),
+        );
+      }
+      return out;
+    } finally {
+      calloc.free(code);
+    }
   }
 
   /// Free the native handle now (idempotent).
@@ -6903,7 +9621,8 @@ class UaResults implements Finalizable {
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_ValFreeC>>('pdf_pdf_ua_results_free'));
+    _n.lib.lookup<NativeFunction<_ValFreeC>>('pdf_pdf_ua_results_free'),
+  );
   Pointer<Void> _handle;
 
   void _check() {
@@ -6933,8 +9652,13 @@ class UaResults implements Finalizable {
     final code = calloc<Int32>();
     try {
       for (var i = 0; i < n; i++) {
-        out.add(_takeString(
-            _n.pdfUaGetError(_handle, i, code), code.value, 'pdfUaGetError'));
+        out.add(
+          _takeString(
+            _n.pdfUaGetError(_handle, i, code),
+            code.value,
+            'pdfUaGetError',
+          ),
+        );
       }
       return out;
     } finally {
@@ -6950,8 +9674,13 @@ class UaResults implements Finalizable {
     final code = calloc<Int32>();
     try {
       for (var i = 0; i < n; i++) {
-        out.add(_takeString(_n.pdfUaGetWarning(_handle, i, code), code.value,
-            'pdfUaGetWarning'));
+        out.add(
+          _takeString(
+            _n.pdfUaGetWarning(_handle, i, code),
+            code.value,
+            'pdfUaGetWarning',
+          ),
+        );
       }
       return out;
     } finally {
@@ -7003,7 +9732,8 @@ class PdfXResults implements Finalizable {
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_ValFreeC>>('pdf_pdf_x_results_free'));
+    _n.lib.lookup<NativeFunction<_ValFreeC>>('pdf_pdf_x_results_free'),
+  );
   Pointer<Void> _handle;
 
   void _check() {
@@ -7031,8 +9761,58 @@ class PdfXResults implements Finalizable {
     final code = calloc<Int32>();
     try {
       for (var i = 0; i < n; i++) {
-        out.add(_takeString(
-            _n.pdfXGetError(_handle, i, code), code.value, 'pdfXGetError'));
+        out.add(
+          _takeString(
+            _n.pdfXGetError(_handle, i, code),
+            code.value,
+            'pdfXGetError',
+          ),
+        );
+      }
+      return out;
+    } finally {
+      calloc.free(code);
+    }
+  }
+
+  /// The validation warnings.
+  List<String> warnings() {
+    _check();
+    final n = _n.pdfXWarningCount(_handle);
+    final out = <String>[];
+    final code = calloc<Int32>();
+    try {
+      for (var i = 0; i < n; i++) {
+        out.add(
+          _takeString(
+            _n.pdfXGetWarning(_handle, i, code),
+            code.value,
+            'pdfXGetWarning',
+          ),
+        );
+      }
+      return out;
+    } finally {
+      calloc.free(code);
+    }
+  }
+
+  /// The rules the validator did not check: their absence from [errors] is
+  /// no pass.
+  List<String> uncheckedRules() {
+    _check();
+    final n = _n.pdfXUncheckedRuleCount(_handle);
+    final out = <String>[];
+    final code = calloc<Int32>();
+    try {
+      for (var i = 0; i < n; i++) {
+        out.add(
+          _takeString(
+            _n.pdfXGetUncheckedRule(_handle, i, code),
+            code.value,
+            'pdfXGetUncheckedRule',
+          ),
+        );
       }
       return out;
     } finally {
@@ -7068,12 +9848,62 @@ Uint8List signBytes(
   final code = calloc<Int32>();
   try {
     final p = _n.signBytes(
-        buf, pdf.length, cert._handle, cReason, cLocation, len, code);
+      buf,
+      pdf.length,
+      cert._handle,
+      cReason,
+      cLocation,
+      len,
+      code,
+    );
     return _takeBytes(p, len.value, code.value, 'signBytes');
   } finally {
     calloc.free(buf);
     calloc.free(cReason);
     calloc.free(cLocation);
+    calloc.free(len);
+    calloc.free(code);
+  }
+}
+
+/// Sign raw PDF [pdf] bytes into the document's existing, empty signature
+/// field named [fieldName] (its fully qualified name: its ancestors' names and
+/// its own, joined by periods). The field's seed values (/SV) are checked and
+/// its lock (/Lock) recorded. A field the document does not have, one that is
+/// not a signature field or one already signed throws [PdfOxideError]; the
+/// signature never goes into a new field instead. Returns the signed bytes.
+Uint8List signBytesIntoField(
+  Uint8List pdf,
+  Certificate cert,
+  String fieldName, {
+  String? reason,
+  String? location,
+}) {
+  cert._check();
+  final buf = calloc<Uint8>(pdf.isEmpty ? 1 : pdf.length);
+  if (pdf.isNotEmpty) buf.asTypedList(pdf.length).setAll(0, pdf);
+  final cField = fieldName.toNativeUtf8();
+  final cReason = reason == null ? nullptr : reason.toNativeUtf8();
+  final cLocation = location == null ? nullptr : location.toNativeUtf8();
+  final len = calloc<IntPtr>();
+  final code = calloc<Int32>();
+  try {
+    final p = _n.signBytesIntoField(
+      buf,
+      pdf.length,
+      cert._handle,
+      cField,
+      cReason.cast(),
+      cLocation.cast(),
+      len,
+      code,
+    );
+    return _takeBytes(p, len.value, code.value, 'signBytesIntoField');
+  } finally {
+    calloc.free(buf);
+    calloc.free(cField);
+    if (cReason != nullptr) calloc.free(cReason);
+    if (cLocation != nullptr) calloc.free(cLocation);
     calloc.free(len);
     calloc.free(code);
   }
@@ -7224,7 +10054,8 @@ class BarcodeImage implements Finalizable {
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_PtrFreeC>>('pdf_barcode_free'));
+    _n.lib.lookup<NativeFunction<_PtrFreeC>>('pdf_barcode_free'),
+  );
   Pointer<Void> _handle;
 
   void _check() {
@@ -7233,8 +10064,11 @@ class BarcodeImage implements Finalizable {
 
   /// Generate a QR code encoding [data]. [errorCorrection] is the EC level code;
   /// [sizePx] the target pixel size.
-  static BarcodeImage qr(String data,
-      {int errorCorrection = 0, int sizePx = 256}) {
+  static BarcodeImage qr(
+    String data, {
+    int errorCorrection = 0,
+    int sizePx = 256,
+  }) {
     final c = data.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -7268,7 +10102,10 @@ class BarcodeImage implements Finalizable {
     final code = calloc<Int32>();
     try {
       return _takeString(
-          _n.barcodeGetData(_handle, code), code.value, 'barcodeGetData');
+        _n.barcodeGetData(_handle, code),
+        code.value,
+        'barcodeGetData',
+      );
     } finally {
       calloc.free(code);
     }
@@ -7322,7 +10159,10 @@ class BarcodeImage implements Finalizable {
     final code = calloc<Int32>();
     try {
       return _takeString(
-          _n.barcodeGetSvg(_handle, sizePx, code), code.value, 'barcodeGetSvg');
+        _n.barcodeGetSvg(_handle, sizePx, code),
+        code.value,
+        'barcodeGetSvg',
+      );
     } finally {
       calloc.free(code);
     }
@@ -7347,7 +10187,8 @@ class OcrEngine implements Finalizable {
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_PtrFreeC>>('pdf_ocr_engine_free'));
+    _n.lib.lookup<NativeFunction<_PtrFreeC>>('pdf_ocr_engine_free'),
+  );
   Pointer<Void> _handle;
 
   Pointer<Void> get _handlePtr {
@@ -7358,7 +10199,10 @@ class OcrEngine implements Finalizable {
   /// Create an OCR engine from the detection model, recognition model and
   /// dictionary file paths. Throws [PdfOxideError] if the models cannot load.
   static OcrEngine create(
-      String detModelPath, String recModelPath, String dictPath) {
+    String detModelPath,
+    String recModelPath,
+    String dictPath,
+  ) {
     final cDet = detModelPath.toNativeUtf8();
     final cRec = recModelPath.toNativeUtf8();
     final cDict = dictPath.toNativeUtf8();
@@ -7387,8 +10231,13 @@ class OcrEngine implements Finalizable {
 
 /// A single layout element read from an [ElementList].
 class Element {
-  const Element(this.type, this.text, this.rect, this.pageRect,
-      [this.provenance = '']);
+  const Element(
+    this.type,
+    this.text,
+    this.rect,
+    this.pageRect, [
+    this.provenance = '',
+  ]);
 
   /// The element type label (e.g. `Text`, `Image`, `Table`).
   final String type;
@@ -7427,7 +10276,8 @@ class ElementList implements Finalizable {
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_ListFreeC>>('pdf_oxide_elements_free'));
+    _n.lib.lookup<NativeFunction<_ListFreeC>>('pdf_oxide_elements_free'),
+  );
   Pointer<Void> _handle;
 
   void _check() {
@@ -7457,13 +10307,29 @@ class ElementList implements Finalizable {
     }
   }
 
+  /// The place of the element at [index] in the content stream.
+  int sequenceAt(int index) {
+    _check();
+    final code = calloc<Int32>();
+    try {
+      final s = _w.elementGetSequence(_handle, index, code);
+      if (code.value != 0) throw PdfOxideError(code.value, 'sequenceAt');
+      return s;
+    } finally {
+      calloc.free(code);
+    }
+  }
+
   /// Read the element at [index].
   Element operator [](int index) {
     _check();
     final type = _str(_n.elementGetType, index, 'elementGetType');
     final text = _str(_n.elementGetText, index, 'elementGetText');
-    final provenance =
-        _str(_n.elementGetProvenance, index, 'elementGetProvenance');
+    final provenance = _str(
+      _n.elementGetProvenance,
+      index,
+      'elementGetProvenance',
+    );
     final x = calloc<Float>();
     final y = calloc<Float>();
     final w = calloc<Float>();
@@ -7497,7 +10363,10 @@ class ElementList implements Finalizable {
     final code = calloc<Int32>();
     try {
       return _takeString(
-          _n.elementsToJson(_handle, code), code.value, 'elementsToJson');
+        _n.elementsToJson(_handle, code),
+        code.value,
+        'elementsToJson',
+      );
     } finally {
       calloc.free(code);
     }
@@ -7521,16 +10390,18 @@ class Renderer implements Finalizable {
   }
 
   static final _finalizer = NativeFinalizer(
-      _n.lib.lookup<NativeFunction<_PtrFreeC>>('pdf_renderer_free'));
+    _n.lib.lookup<NativeFunction<_PtrFreeC>>('pdf_renderer_free'),
+  );
   Pointer<Void> _handle;
 
   /// Create a renderer with the given [dpi], [format] (0=PNG 1=JPEG),
   /// [quality] (1..100) and [antiAlias] flag.
-  static Renderer create(
-      {int dpi = 150,
-      int format = 0,
-      int quality = 90,
-      bool antiAlias = true}) {
+  static Renderer create({
+    int dpi = 150,
+    int format = 0,
+    int quality = 90,
+    bool antiAlias = true,
+  }) {
     final code = calloc<Int32>();
     try {
       final h = _n.createRenderer(dpi, format, quality, antiAlias, code);
@@ -7560,49 +10431,83 @@ class Renderer implements Finalizable {
 // `*_list_free` symbol; out-params are `calloc`'d and freed in `finally`.
 
 // office: open_from_{docx,pptx,xlsx}_bytes reuse _OpenBytesD; export reuse below.
-typedef _DocBytesC = Pointer<Uint8> Function(
-    Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>);
-typedef _DocBytesD = Pointer<Uint8> Function(
-    Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>);
+typedef _DocBytesC =
+    Pointer<Uint8> Function(Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>);
+typedef _DocBytesD =
+    Pointer<Uint8> Function(Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>);
 
 // in-rect: text returns char*, lists return a list handle.
-typedef _RectStrC = Pointer<Utf8> Function(
-    Pointer<Void>, Int32, Float, Float, Float, Float, Pointer<Int32>);
-typedef _RectStrD = Pointer<Utf8> Function(
-    Pointer<Void>, int, double, double, double, double, Pointer<Int32>);
-typedef _RectListC = Pointer<Void> Function(
-    Pointer<Void>, Int32, Float, Float, Float, Float, Pointer<Int32>);
-typedef _RectListD = Pointer<Void> Function(
-    Pointer<Void>, int, double, double, double, double, Pointer<Int32>);
+typedef _RectStrC =
+    Pointer<Utf8> Function(
+      Pointer<Void>,
+      Int32,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Int32>,
+    );
+typedef _RectStrD =
+    Pointer<Utf8> Function(
+      Pointer<Void>,
+      int,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Int32>,
+    );
+typedef _RectListC =
+    Pointer<Void> Function(
+      Pointer<Void>,
+      Int32,
+      Float,
+      Float,
+      Float,
+      Float,
+      Pointer<Int32>,
+    );
+typedef _RectListD =
+    Pointer<Void> Function(
+      Pointer<Void>,
+      int,
+      double,
+      double,
+      double,
+      double,
+      Pointer<Int32>,
+    );
 
 // auto / classify: text_auto reuses _TextD; all_text / classify_document /
 // outline / page_labels / xmp reuse _TextAllD; extract_page_auto needs options.
-typedef _PageAutoC = Pointer<Utf8> Function(
-    Pointer<Void>, Int32, Pointer<Utf8>, Pointer<Int32>);
-typedef _PageAutoD = Pointer<Utf8> Function(
-    Pointer<Void>, int, Pointer<Utf8>, Pointer<Int32>);
+typedef _PageAutoC =
+    Pointer<Utf8> Function(Pointer<Void>, Int32, Pointer<Utf8>, Pointer<Int32>);
+typedef _PageAutoD =
+    Pointer<Utf8> Function(Pointer<Void>, int, Pointer<Utf8>, Pointer<Int32>);
 
 // furniture: erase_{header,footer,artifacts} reuse _DeI32I32D (handle,page,err).
 typedef _RemoveC = Int32 Function(Pointer<Void>, Float, Pointer<Int32>);
 typedef _RemoveD = int Function(Pointer<Void>, double, Pointer<Int32>);
 
 // forms.
-typedef _ExportFormC = Pointer<Uint8> Function(
-    Pointer<Void>, Int32, Pointer<IntPtr>, Pointer<Int32>);
-typedef _ExportFormD = Pointer<Uint8> Function(
-    Pointer<Void>, int, Pointer<IntPtr>, Pointer<Int32>);
-typedef _ImportFormC = Int32 Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
-typedef _ImportFormD = int Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
-typedef _ImportFdfC = Int32 Function(
-    Pointer<Void>, Pointer<Uint8>, IntPtr, Pointer<Int32>);
-typedef _ImportFdfD = int Function(
-    Pointer<Void>, Pointer<Uint8>, int, Pointer<Int32>);
-typedef _FormImportFileC = Bool Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
-typedef _FormImportFileD = bool Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
+typedef _ExportFormC =
+    Pointer<Uint8> Function(
+      Pointer<Void>,
+      Int32,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _ExportFormD =
+    Pointer<Uint8> Function(
+      Pointer<Void>,
+      int,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _ImportFdfC =
+    Int32 Function(Pointer<Void>, Pointer<Uint8>, IntPtr, Pointer<Int32>);
+typedef _ImportFdfD =
+    int Function(Pointer<Void>, Pointer<Uint8>, int, Pointer<Int32>);
 typedef _FormFieldsC = Pointer<Void> Function(Pointer<Void>, Pointer<Int32>);
 typedef _FormFieldsD = Pointer<Void> Function(Pointer<Void>, Pointer<Int32>);
 typedef _FfCountC = Int32 Function(Pointer<Void>);
@@ -7616,20 +10521,32 @@ typedef _FfFreeD = void Function(Pointer<Void>);
 
 // doc structure: outline/page_labels/xmp reuse _TextAllD; source_bytes reuse
 // _DocBytesD; has_xfa reuse _BoolD; plan_split_by_bookmarks needs options.
-typedef _PlanSplitC = Pointer<Utf8> Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
-typedef _PlanSplitD = Pointer<Utf8> Function(
-    Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
+typedef _PlanSplitC =
+    Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
+typedef _PlanSplitD =
+    Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>, Pointer<Int32>);
 
 // doc-level signatures.
-typedef _DocSignC = Int32 Function(
-    Pointer<Void>, Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
-typedef _DocSignD = int Function(
-    Pointer<Void>, Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Int32>);
-typedef _DocGetSigC = Pointer<Void> Function(
-    Pointer<Void>, Int32, Pointer<Int32>);
-typedef _DocGetSigD = Pointer<Void> Function(
-    Pointer<Void>, int, Pointer<Int32>);
+typedef _DocSignC =
+    Int32 Function(
+      Pointer<Void>,
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _DocSignD =
+    int Function(
+      Pointer<Void>,
+      Pointer<Void>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Int32>,
+    );
+typedef _DocGetSigC =
+    Pointer<Void> Function(Pointer<Void>, Int32, Pointer<Int32>);
+typedef _DocGetSigD =
+    Pointer<Void> Function(Pointer<Void>, int, Pointer<Int32>);
 typedef _DocSigCountC = Int32 Function(Pointer<Void>, Pointer<Int32>);
 typedef _DocSigCountD = int Function(Pointer<Void>, Pointer<Int32>);
 typedef _DocGetDssC = Pointer<Void> Function(Pointer<Void>, Pointer<Int32>);
@@ -7648,32 +10565,36 @@ typedef _AnnJsonC = Pointer<Utf8> Function(Pointer<Void>, Pointer<Int32>);
 typedef _AnnJsonD = Pointer<Utf8> Function(Pointer<Void>, Pointer<Int32>);
 typedef _QuadCountC = Int32 Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _QuadCountD = int Function(Pointer<Void>, int, Pointer<Int32>);
-typedef _QuadPointC = Void Function(
-    Pointer<Void>,
-    Int32,
-    Int32,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Int32>);
-typedef _QuadPointD = void Function(
-    Pointer<Void>,
-    int,
-    int,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Float>,
-    Pointer<Int32>);
+typedef _QuadPointC =
+    Void Function(
+      Pointer<Void>,
+      Int32,
+      Int32,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Int32>,
+    );
+typedef _QuadPointD =
+    void Function(
+      Pointer<Void>,
+      int,
+      int,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Float>,
+      Pointer<Int32>,
+    );
 
 // list -> json + font size.
 typedef _ListJsonC = Pointer<Utf8> Function(Pointer<Void>, Pointer<Int32>);
@@ -7698,50 +10619,81 @@ typedef _ConvPdfAC = Bool Function(Pointer<Void>, Int32, Pointer<Int32>);
 typedef _ConvPdfAD = bool Function(Pointer<Void>, int, Pointer<Int32>);
 
 // streaming tables (on FfiPageBuilder).
-typedef _StBeginC = Int32 Function(
-    Pointer<Void>,
-    IntPtr,
-    Pointer<Pointer<Utf8>>,
-    Pointer<Float>,
-    Pointer<Int32>,
-    Int32,
-    Pointer<Int32>);
-typedef _StBeginD = int Function(Pointer<Void>, int, Pointer<Pointer<Utf8>>,
-    Pointer<Float>, Pointer<Int32>, int, Pointer<Int32>);
-typedef _StBeginV2C = Int32 Function(
-    Pointer<Void>,
-    IntPtr,
-    Pointer<Pointer<Utf8>>,
-    Pointer<Float>,
-    Pointer<Int32>,
-    Int32,
-    Int32,
-    IntPtr,
-    Float,
-    Float,
-    IntPtr,
-    Pointer<Int32>);
-typedef _StBeginV2D = int Function(
-    Pointer<Void>,
-    int,
-    Pointer<Pointer<Utf8>>,
-    Pointer<Float>,
-    Pointer<Int32>,
-    int,
-    int,
-    int,
-    double,
-    double,
-    int,
-    Pointer<Int32>);
-typedef _StPushRowC = Int32 Function(
-    Pointer<Void>, IntPtr, Pointer<Pointer<Utf8>>, Pointer<Int32>);
-typedef _StPushRowD = int Function(
-    Pointer<Void>, int, Pointer<Pointer<Utf8>>, Pointer<Int32>);
-typedef _StPushRowV2C = Int32 Function(Pointer<Void>, IntPtr,
-    Pointer<Pointer<Utf8>>, Pointer<IntPtr>, Pointer<Int32>);
-typedef _StPushRowV2D = int Function(Pointer<Void>, int, Pointer<Pointer<Utf8>>,
-    Pointer<IntPtr>, Pointer<Int32>);
+typedef _StBeginC =
+    Int32 Function(
+      Pointer<Void>,
+      IntPtr,
+      Pointer<Pointer<Utf8>>,
+      Pointer<Float>,
+      Pointer<Int32>,
+      Int32,
+      Pointer<Int32>,
+    );
+typedef _StBeginD =
+    int Function(
+      Pointer<Void>,
+      int,
+      Pointer<Pointer<Utf8>>,
+      Pointer<Float>,
+      Pointer<Int32>,
+      int,
+      Pointer<Int32>,
+    );
+typedef _StBeginV2C =
+    Int32 Function(
+      Pointer<Void>,
+      IntPtr,
+      Pointer<Pointer<Utf8>>,
+      Pointer<Float>,
+      Pointer<Int32>,
+      Int32,
+      Int32,
+      IntPtr,
+      Float,
+      Float,
+      IntPtr,
+      Pointer<Int32>,
+    );
+typedef _StBeginV2D =
+    int Function(
+      Pointer<Void>,
+      int,
+      Pointer<Pointer<Utf8>>,
+      Pointer<Float>,
+      Pointer<Int32>,
+      int,
+      int,
+      int,
+      double,
+      double,
+      int,
+      Pointer<Int32>,
+    );
+typedef _StPushRowC =
+    Int32 Function(
+      Pointer<Void>,
+      IntPtr,
+      Pointer<Pointer<Utf8>>,
+      Pointer<Int32>,
+    );
+typedef _StPushRowD =
+    int Function(Pointer<Void>, int, Pointer<Pointer<Utf8>>, Pointer<Int32>);
+typedef _StPushRowV2C =
+    Int32 Function(
+      Pointer<Void>,
+      IntPtr,
+      Pointer<Pointer<Utf8>>,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
+typedef _StPushRowV2D =
+    int Function(
+      Pointer<Void>,
+      int,
+      Pointer<Pointer<Utf8>>,
+      Pointer<IntPtr>,
+      Pointer<Int32>,
+    );
 typedef _StStatusC = Int32 Function(Pointer<Void>, Pointer<Int32>);
 typedef _StStatusD = int Function(Pointer<Void>, Pointer<Int32>);
 typedef _StSetBatchC = Int32 Function(Pointer<Void>, IntPtr, Pointer<Int32>);
@@ -7783,13 +10735,21 @@ Uint8List addTimestamp(Uint8List pdf, int sigIndex, String tsaUrl) {
   final outLen = calloc<IntPtr>();
   final code = calloc<Int32>();
   try {
-    final ok =
-        _n.addTimestamp(buf, pdf.length, sigIndex, cUrl, outData, outLen, code);
+    final ok = _n.addTimestamp(
+      buf,
+      pdf.length,
+      sigIndex,
+      cUrl,
+      outData,
+      outLen,
+      code,
+    );
     if (!ok || outData.value == nullptr) {
       throw PdfOxideError(code.value, 'addTimestamp');
     }
     final out = Uint8List.fromList(
-        outData.value.asTypedList(outLen.value < 0 ? 0 : outLen.value));
+      outData.value.asTypedList(outLen.value < 0 ? 0 : outLen.value),
+    );
     _n.freeBytes(outData.value);
     return out;
   } finally {
@@ -7853,7 +10813,10 @@ String prefetchModels(String languagesCsv) {
   final code = calloc<Int32>();
   try {
     return _takeString(
-        _n.prefetchModels(c, code), code.value, 'prefetchModels');
+      _n.prefetchModels(c, code),
+      code.value,
+      'prefetchModels',
+    );
   } finally {
     calloc.free(c);
     calloc.free(code);
@@ -7867,3 +10830,116 @@ int setMaxOpsPerStream(int limit) => _n.setMaxOpsPerStream(limit);
 /// returns the prior value.
 int setPreserveUnmappedGlyphs(int preserve) =>
     _n.setPreserveUnmappedGlyphs(preserve);
+
+/// One structured diagnostic raised while a document was parsed.
+///
+/// The C ABI hands warnings across as a JSON array because JSON is the right
+/// *wire* format — it is the frozen contract, and fields can be added without
+/// touching a C signature. It is the wrong API format, so the parse happens
+/// here rather than in every application.
+///
+/// [category] is a [String] and deliberately NOT an `enum`. The Rust
+/// `WarningCategory` it mirrors is `#[non_exhaustive]` and gains variants in
+/// minor releases; a Dart `enum` would have no member to decode an unseen token
+/// into, turning a routine minor release into a failure for every caller.
+/// Compare against [WarningCategory] when you recognise a token, and pass
+/// anything else through.
+class PdfWarning {
+  /// The snake_case category token, e.g. `'spec_violation'`. An OPEN set —
+  /// never switch over it exhaustively.
+  final String category;
+
+  /// The 0-based page index, or `null` for a document-scoped warning (xref
+  /// recovery, trailer parse, and so on). `null` and `0` are different
+  /// answers.
+  final int? page;
+
+  /// Free-form message, matching the library's log output.
+  final String message;
+
+  /// The ISO 32000-1 clause, e.g. `'7.3.8.1'`, or `null` when the warning
+  /// references none.
+  final String? specSection;
+
+  const PdfWarning({
+    required this.category,
+    required this.page,
+    required this.message,
+    required this.specSection,
+  });
+
+  /// True when the warning belongs to the document rather than to a page.
+  bool get isDocumentScoped => page == null;
+
+  /// Parse the C ABI's JSON array into records.
+  ///
+  /// Every "nothing to report" shape is an empty list and not a throw: a clean
+  /// document is the common case, and a caller who learns to wrap this in a
+  /// `try` stops noticing the real failures.
+  ///
+  /// Throws [FormatException] on a malformed payload or a non-array.
+  static List<PdfWarning> parseList(String raw) {
+    if (raw.isEmpty || raw == '[]' || raw == 'null')
+      return const <PdfWarning>[];
+    final decoded = jsonDecode(raw);
+    if (decoded is! List) {
+      throw FormatException('structured warnings: expected a JSON array', raw);
+    }
+    return decoded
+        .map(
+          (e) => PdfWarning(
+            category: e['category'] is String ? e['category'] as String : '',
+            page: e['page'] is int ? e['page'] as int : null,
+            message: e['message'] is String ? e['message'] as String : '',
+            specSection: e['spec_section'] is String
+                ? e['spec_section'] as String
+                : null,
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  @override
+  String toString() => isDocumentScoped
+      ? '[$category] $message'
+      : '[$category] p$page: $message';
+
+  @override
+  bool operator ==(Object other) =>
+      other is PdfWarning &&
+      other.category == category &&
+      other.page == page &&
+      other.message == message &&
+      other.specSection == specSection;
+
+  @override
+  int get hashCode => Object.hash(category, page, message, specSection);
+}
+
+/// The category tokens known when this binding was generated. The set is open:
+/// treat an unlisted token as valid and pass it through.
+abstract final class WarningCategory {
+  /// PDF spec violations during xref / stream / content-stream parsing.
+  static const String specViolation = 'spec_violation';
+
+  /// Font has no `ToUnicode`; falling back to the AGL / CID chain.
+  static const String toUnicodeMissing = 'to_unicode_missing';
+
+  /// Xref table corrupt; reconstructed by scan.
+  static const String xrefRecovery = 'xref_recovery';
+
+  /// Content stream exceeded the operator cap; truncated.
+  static const String operatorCapExceeded = 'operator_cap_exceeded';
+
+  /// Type 3 font detected.
+  static const String type3Font = 'type3_font';
+
+  /// Unexpected EOF while reading an object.
+  static const String eofPremature = 'eof_premature';
+
+  /// Encryption / decryption related warning.
+  static const String encryption = 'encryption';
+
+  /// Other font warnings.
+  static const String font = 'font';
+}

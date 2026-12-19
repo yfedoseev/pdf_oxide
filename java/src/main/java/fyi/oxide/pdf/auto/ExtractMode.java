@@ -8,8 +8,8 @@ package fyi.oxide.pdf.auto;
  * The single-mode enum that drives {@link AutoExtractor}.
  *
  * <p>From v0.3.51's design ({@code docs/releases/plans/v0.3.51/api-design.md}):
- * one enum, not boolean soup (which is the Docling / PyMuPDF4LLM
- * anti-pattern that produced silent-no-op bugs like Docling #2312).
+ * one enum, not boolean soup: independent switches let a caller set a
+ * combination that silently does nothing.
  * Default is {@link #AUTO}.
  */
 public enum ExtractMode {

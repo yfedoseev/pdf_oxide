@@ -40,6 +40,9 @@ Closes #
 - [ ] `cargo test` passes, **and** the affected feature tiers:
       `rendering` / `fips,icc` / `ml` / binding (list which): ____
 - [ ] `cargo fmt --check` and `cargo clippy -- -D warnings` are clean.
+- [ ] Binding wrappers I added or changed propagate the library's error code
+      (no `?? default`, discarded `errorCode`, or catch-and-return-a-default);
+      any default returned on failure carries a comment that justifies it.
 
 ## Regression on real PDFs
 

@@ -23,10 +23,76 @@ libfuzzer-sys = "0.4"
 
 [dependencies.pdf_oxide]
 path = ".."
+default-features = false
+# The rendering feature is not in the default set, so without naming it here
+# `src/rendering/` is not compiled into the target at all and no amount of
+# fuzzing can reach it. The zero-dimension soft-mask abort, the array
+# colour-space index panic, the unguarded form-XObject and tiling-pattern
+# recursion and the self-referential function nesting all live behind it.
+# `signatures` is not a default feature either; it brings the BER, CMS,
+# certificate, timestamp and /ByteRange parsers into `fuzz_signatures`.
+#
+# The library's default features are named one by one (`icc` and `office`
+# here, `legacy-crypto` through this crate's own default) so that the `fips`
+# variant below can leave the legacy algorithms out.
+features = ["rendering", "signatures", "icc", "office"]
+
+# Two cryptographic builds, which are mutually exclusive in the library: the
+# default one reads R2-R4 encryption with MD5 and RC4, and the `fips` one
+# (`--no-default-features --features fips`) swaps in the FIPS provider, which
+# refuses those and runs every hash, cipher and signature check through
+# AWS-LC. The signature, CMS and encryption parsers take different paths in
+# each, so the nightly workflow fuzzes both.
+[features]
+default = ["legacy-crypto"]
+legacy-crypto = ["pdf_oxide/legacy-crypto"]
+fips = ["pdf_oxide/fips"]
 
 [[bin]]
 name = "fuzz_parse"
 path = "fuzz_targets/fuzz_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_render"
+path = "fuzz_targets/fuzz_render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_signatures"
+path = "fuzz_targets/fuzz_signatures.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_roundtrip"
+path = "fuzz_targets/fuzz_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_image_decoders"
+path = "fuzz_targets/fuzz_image_decoders.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_icc_press"
+path = "fuzz_targets/fuzz_icc_press.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_encryption"
+path = "fuzz_targets/fuzz_encryption.rs"
 test = false
 doc = false
 bench = false

@@ -649,7 +649,7 @@ mod image_dedup_tests {
     use pdf_oxide::geometry::Rect;
     use pdf_oxide::writer::DocumentBuilder;
 
-    /// Build a small PDF that places the same PNG bytes twice (issue #443).
+    /// Build a small PDF that places the same PNG bytes twice.
     /// With deduplication the two placements share one XObject stream;
     /// without it, the PDF embeds the image data twice and is roughly
     /// `image_size` bytes larger than it needs to be.
@@ -669,24 +669,23 @@ mod image_dedup_tests {
 
         let pdf_bytes = builder.build().expect("build");
 
-        // The XObject data should appear only once in the output.
-        // A simple proxy: the total PDF size should be less than
-        // (2 × png_size + 2.5 KB overhead), meaning the image was not
-        // doubled. The 2.5 KB ceiling covers the always-on Standard-14
-        // Latin font dicts (twelve faces × ~33 B = ~400 B) plus
-        // catalog/pages/xref/trailer structure. A doubled PNG would
-        // push the total well over `2 × png_size`, so this still
-        // catches the regression the test was written for — see
-        // `src/writer/pdf_writer.rs::PdfWriter::finish` for why the
-        // Standard-14 set is unconditional.
-        let threshold = png_size + 2560; // one copy + Std-14 + generous overhead
+        // The same page with the image placed once. With deduplication the
+        // second placement adds a drawing operator and nothing more; without
+        // it, it adds a second copy of the image data. Measured against the
+        // one-placement file rather than a fixed overhead budget, so what the
+        // writer adds to every file does not move the line.
+        let mut single = DocumentBuilder::new();
+        single
+            .a4_page()
+            .image_from_bytes(&png, Rect::new(50.0, 450.0, 100.0, 100.0))
+            .expect("the image")
+            .done();
+        let single_bytes = single.build().expect("build");
+        let added = pdf_bytes.len().saturating_sub(single_bytes.len());
         assert!(
-            pdf_bytes.len() < threshold,
-            "PDF ({} B) looks like it contains two copies of the image ({} B each); \
-             expected deduplication to keep it under {} B",
-            pdf_bytes.len(),
-            png_size,
-            threshold,
+            added < png_size / 2,
+            "the second placement added {added} B — a second copy of the image \
+             ({png_size} B) rather than a reference to the first",
         );
     }
 
@@ -713,9 +712,95 @@ mod image_dedup_tests {
             "PDF should contain both distinct images"
         );
     }
+
+    /// The distinct image XObjects the first page names, each with the
+    /// soft mask it points at.
+    fn first_page_images(
+        pdf: Vec<u8>,
+    ) -> Vec<(pdf_oxide::object::ObjectRef, Option<pdf_oxide::object::ObjectRef>)> {
+        use pdf_oxide::object::ObjectRef;
+        let doc = pdf_oxide::PdfDocument::from_bytes(pdf).expect("parse");
+        let page = doc.get_page(0).expect("page 0");
+        let resources = doc
+            .resolve_object(page.as_dict().unwrap().get("Resources").unwrap())
+            .unwrap();
+        let xobjects = doc
+            .resolve_object(resources.as_dict().unwrap().get("XObject").unwrap())
+            .unwrap();
+        let ids: std::collections::BTreeSet<(u32, u16)> = xobjects
+            .as_dict()
+            .unwrap()
+            .values()
+            .filter_map(|o| o.as_reference())
+            .map(|r| (r.id, r.gen))
+            .collect();
+        ids.into_iter()
+            .map(|(id, gen)| {
+                let r = ObjectRef::new(id, gen);
+                let image = doc.load_object(r).expect("image XObject");
+                let mask = image
+                    .as_dict()
+                    .and_then(|d| d.get("SMask"))
+                    .and_then(|o| o.as_reference());
+                (r, mask)
+            })
+            .collect()
+    }
+
+    /// An 8 x 8 black RGBA PNG whose only content is its alpha channel.
+    fn black_png_with_alpha(alpha: impl Fn(u32, u32) -> u8) -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(8, 8, |x, y| image::Rgba([0, 0, 0, alpha(x, y)]));
+        let mut buf = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .expect("encode PNG");
+        buf
+    }
+
+    /// Two black icons whose shape is only in the alpha channel share their
+    /// colour bytes; each must still get its own image XObject and soft mask.
+    #[test]
+    fn test_images_with_same_colour_and_different_alpha_keep_separate_masks() {
+        let left_half = black_png_with_alpha(|x, _| if x < 4 { 255 } else { 0 });
+        let top_half = black_png_with_alpha(|_, y| if y < 4 { 255 } else { 0 });
+
+        let mut builder = DocumentBuilder::new();
+        builder
+            .a4_page()
+            .image_from_bytes(&left_half, Rect::new(50.0, 450.0, 100.0, 100.0))
+            .expect("first icon")
+            .image_from_bytes(&top_half, Rect::new(300.0, 450.0, 100.0, 100.0))
+            .expect("second icon")
+            .done();
+        let images = first_page_images(builder.build().expect("build"));
+
+        assert_eq!(images.len(), 2, "two icons, two image XObjects: {images:?}");
+        let first = images[0].1.expect("first icon has a soft mask");
+        let second = images[1].1.expect("second icon has a soft mask");
+        assert_ne!(first, second, "each icon keeps its own soft mask");
+    }
+
+    /// The same image with an alpha channel placed twice is written once,
+    /// with its soft mask.
+    #[test]
+    fn test_identical_images_with_alpha_share_one_xobject_and_mask() {
+        let icon = black_png_with_alpha(|x, y| if x == y { 255 } else { 0 });
+
+        let mut builder = DocumentBuilder::new();
+        builder
+            .a4_page()
+            .image_from_bytes(&icon, Rect::new(50.0, 450.0, 100.0, 100.0))
+            .expect("first placement")
+            .image_from_bytes(&icon, Rect::new(300.0, 450.0, 100.0, 100.0))
+            .expect("second placement")
+            .done();
+        let images = first_page_images(builder.build().expect("build"));
+
+        assert_eq!(images.len(), 1, "one image placed twice: {images:?}");
+        assert!(images[0].1.is_some(), "the shared image keeps its soft mask");
+    }
 }
 
-/// Regression tests for #450: diagonal-line artifact in images with transparency.
+/// Regression tests for an earlier report: diagonal-line artifact in images with transparency.
 ///
 /// Root cause: `build_soft_mask_dict()` omitted `DecodeParms`, so viewers
 /// mistook the PNG None-filter bytes for alpha pixels, shifting every row by

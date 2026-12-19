@@ -771,12 +771,13 @@ fn probe14_two_mc_scope_actualtext_sequences_each_emit() {
 
 // =============================================================
 // Probe 15: nested MC-scope ActualText — outer has /ActualText
-//          "outer", inner has /ActualText "inner", inner wins
-//          (innermost is the most-specific).
+//          "ou", inner has /ActualText "in": the outer replacement
+//          stands for the whole sequence, its children included
+//          (ISO 32000-1:2008 §14.9.4), so the inner one is not read.
 // =============================================================
 
 #[test]
-fn probe15_nested_mc_scope_actualtext_inner_wins() {
+fn test_probe15_nested_mc_scope_actualtext_outer_covers_the_inner() {
     let content = b"BT\n/F1 12 Tf\n50 700 Td\n\
                     /Span << /ActualText <FEFF006F0075> >> BDC\n\
                     /Span << /MCID 0 /ActualText <FEFF0069006E> >> BDC\n\
@@ -790,13 +791,13 @@ fn probe15_nested_mc_scope_actualtext_inner_wins() {
     let doc = PdfDocument::from_bytes(pdf).expect("open");
     let extracted = doc.extract_text(0).expect("extract_text");
     assert!(
-        extracted.contains("in"),
-        "inner MC-scope replacement 'in' must appear, got {:?}",
+        extracted.contains("ou"),
+        "outer MC-scope replacement 'ou' must appear, got {:?}",
         extracted
     );
     assert!(
-        !extracted.contains("ou"),
-        "outer MC-scope replacement 'ou' must NOT appear (inner wins), got {:?}",
+        !extracted.contains("in"),
+        "inner MC-scope replacement 'in' must NOT appear (the outer covers it), got {:?}",
         extracted
     );
 }

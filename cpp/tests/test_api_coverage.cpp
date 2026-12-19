@@ -2,13 +2,42 @@
 // Mirrors the api_coverage_test.go / ApiCoverageTests.cs convention so every
 // language binding has the same verification. Self-contained: builds its own
 // PDF from Markdown, no external fixture. Returns non-zero on any failure.
+#include <pdf_oxide/document_info.hpp>
 #include <pdf_oxide/pdf_oxide.hpp>
 
+#include <array>
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <optional>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
+// A path for a file the test creates: unique per call, in the temp directory.
+// (std::tmpnam is deprecated and racy: the name can be taken before it is used.)
+static std::string temp_path(const char* suffix) {
+    static int counter = 0;
+    auto dir = std::filesystem::temp_directory_path();
+    auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    return (dir / ("pdf_oxide_cpp_test_" + std::to_string(stamp) + "_" +
+                   std::to_string(counter++) + suffix))
+        .string();
+}
+
 static int g_failures = 0;
+#define CHECK_NOTHROW(...)                                                             \
+    do {                                                                               \
+        try {                                                                          \
+            __VA_ARGS__;                                                               \
+        } catch (const Error& e) {                                                     \
+            std::fprintf(stderr, "FAIL %s:%d  threw: %s\n", __FILE__, __LINE__,        \
+                         e.what());                                                    \
+            ++g_failures;                                                              \
+        }                                                                              \
+    } while (0)
+
 #define CHECK(cond)                                                                    \
     do {                                                                               \
         if (!(cond)) {                                                                 \
@@ -30,6 +59,46 @@ static std::vector<std::uint8_t> sample_pdf() {
         .to_bytes();
 }
 
+// Surface only: every extracted image carries its placement (bbox, rotation,
+// matrix) with the right shape. The values are covered by the Rust C-ABI tests.
+static void test_image_placement_fields() {
+    // An 8x8 RGB PNG (extraction skips images smaller than that), built in
+    // code so the check needs no fixture file.
+    const std::vector<std::uint8_t> png = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49,
+        0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08, 0x08, 0x02,
+        0x00, 0x00, 0x00, 0x4b, 0x6d, 0x29, 0xdc, 0x00, 0x00, 0x00, 0x11, 0x49, 0x44,
+        0x41, 0x54, 0x78, 0xda, 0x63, 0xf8, 0xcf, 0xc0, 0x80, 0x15, 0x31, 0x0c, 0x2d,
+        0x09, 0x00, 0x28, 0xff, 0x3f, 0xc1, 0xce, 0x77, 0xc8, 0x4f, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+    auto doc =
+        Document::open_from_bytes(pdf_oxide::Pdf::from_image_bytes(png).to_bytes());
+    auto images = doc.embedded_images(0);
+    CHECK(!images.empty());
+    for (const auto& im : images) {
+        const std::optional<pdf_oxide::Bbox>& bbox = im.bbox;
+        if (bbox) {
+            CHECK(bbox->width > 0.0f && bbox->height > 0.0f);
+        }
+        const int rotation = im.rotation;
+        CHECK(rotation >= -360 && rotation <= 360);
+        const std::array<float, 6>& matrix = im.matrix;
+        CHECK(matrix.size() == 6);
+    }
+}
+
+// A Page views the Document it was taken from, so taking one from a temporary
+// Document must not compile: the temporary is gone before the Page is used.
+template <class T, class = void> struct can_take_a_page : std::false_type {};
+template <class T>
+struct can_take_a_page<T, std::void_t<decltype(std::declval<T>().page(0))>>
+    : std::true_type {};
+static_assert(can_take_a_page<Document&>::value, "a page can be taken from a Document");
+static_assert(can_take_a_page<const Document&>::value,
+              "a page can be taken from a const Document");
+static_assert(!can_take_a_page<Document>::value,
+              "a page must not be taken from a temporary Document");
+
 int main() {
     // ── Pdf builder ──────────────────────────────────────────────────────
     {
@@ -40,7 +109,7 @@ int main() {
         auto c = pdf_oxide::Pdf::from_text("plain text body");
         CHECK(c.to_bytes().size() > 100);
         // save to a temp path
-        std::string path = std::string(std::tmpnam(nullptr)) + ".pdf";
+        std::string path = temp_path(".pdf");
         a.save(path); // save
         std::FILE* f = std::fopen(path.c_str(), "rb");
         CHECK(f != nullptr);
@@ -54,7 +123,7 @@ int main() {
     auto doc = Document::open_from_bytes(bytes); // open_from_bytes
     {
         // open(path)
-        std::string path = std::string(std::tmpnam(nullptr)) + ".pdf";
+        std::string path = temp_path(".pdf");
         pdf_oxide::Pdf::from_markdown("# f\n\nx\n").save(path);
         auto d2 = Document::open(path);
         CHECK(d2.page_count() >= 1);
@@ -89,7 +158,7 @@ int main() {
             (void)words[0].font_size;
             (void)words[0].bold;
             // content-stream emission order of the originating span
-            CHECK(words[0].sequence >= 0);
+            CHECK(words[0].sequence == 0);
             // horizontal prose on an unrotated page reads left-to-right
             CHECK(words[0].rotation_degrees == 0.0f);
         }
@@ -101,6 +170,7 @@ int main() {
             (void)chars[0].bbox;
             (void)chars[0].font_name;
             (void)chars[0].font_size;
+            (void)chars[0].synthetic;
         }
 
         auto lines = doc.extract_text_lines(0); // extract_text_lines
@@ -113,7 +183,7 @@ int main() {
 
         // tables may be empty on this doc; just assert the call succeeds.
         auto tables = doc.extract_tables(0); // extract_tables
-        CHECK(tables.size() >= 0);
+        CHECK(tables.empty());               // the sample has no table
         for (const auto& t : tables) {
             if (t.row_count > 0 && t.col_count > 0) {
                 (void)t.cell(0, 0);
@@ -127,7 +197,7 @@ int main() {
         // fonts/images/paths/annotations may be empty on this doc; just
         // assert each call succeeds and returns a list.
         auto fonts = doc.embedded_fonts(0); // embedded_fonts
-        CHECK(fonts.size() >= 0);
+        CHECK(!fonts.empty());
         for (const auto& f : fonts) {
             (void)f.name;
             (void)f.type;
@@ -137,7 +207,7 @@ int main() {
         }
 
         auto images = doc.embedded_images(0); // embedded_images
-        CHECK(images.size() >= 0);
+        CHECK(images.empty());                // the sample has no image
         for (const auto& im : images) {
             (void)im.width;
             (void)im.height;
@@ -146,9 +216,10 @@ int main() {
             (void)im.colorspace;
             (void)im.data;
         }
+        test_image_placement_fields(); // image bbox / rotation / matrix
 
         auto annots = doc.page_annotations(0); // page_annotations
-        CHECK(annots.size() >= 0);
+        CHECK(annots.empty());                 // the sample has no annotation
         for (const auto& a : annots) {
             (void)a.type;
             (void)a.subtype;
@@ -159,7 +230,7 @@ int main() {
         }
 
         auto paths = doc.extract_paths(0); // extract_paths
-        CHECK(paths.size() >= 0);
+        CHECK(paths.empty());              // the sample draws no vector path
         for (const auto& p : paths) {
             (void)p.bbox;
             // stroke-inflated extents never shrink below the geometric bbox
@@ -175,7 +246,7 @@ int main() {
         CHECK(!hits.empty());
         if (!hits.empty()) {
             CHECK(hits[0].text.find("Alpha") != std::string::npos);
-            CHECK(hits[0].page >= 0);
+            CHECK(hits[0].page == 0);
             (void)hits[0].bbox;
         }
 
@@ -183,7 +254,7 @@ int main() {
         CHECK(!allHits.empty());
         if (!allHits.empty()) {
             CHECK(allHits[0].text.find("Alpha") != std::string::npos);
-            CHECK(allHits[0].page >= 0);
+            CHECK(allHits[0].page == 0);
             (void)allHits[0].bbox;
         }
 
@@ -210,7 +281,7 @@ int main() {
         CHECK(thumb.height() > 0);
 
         // save the rendered image to a temp path.
-        std::string path = std::string(std::tmpnam(nullptr)) + ".png";
+        std::string path = temp_path(".png");
         img.save(path); // RenderedImage::save
         std::FILE* f = std::fopen(path.c_str(), "rb");
         CHECK(f != nullptr);
@@ -280,6 +351,42 @@ int main() {
         db.close();
     }
 
+    // ── Named destinations, viewer settings and the open action ──────────
+    {
+        auto db = pdf_oxide::DocumentBuilder::create();
+        db.on_open("app.alert('opened');");
+        auto pg = db.page(595.0f, 842.0f);
+        pg.font("Helvetica", 12.0f).text("Go to the start").link_named("start").done();
+        db.named_destination("start", 0); // named_destination
+        auto built = db.build();
+        const std::string raw(built.begin(), built.end());
+        CHECK(raw.find("/Dests") != std::string::npos);
+        CHECK(raw.find("(start)") != std::string::npos);
+        db.close();
+
+        auto opened = Document::open_from_bytes(built);
+        const std::string settings =
+            opened.viewer_settings_json(); // viewer_settings_json
+        CHECK(settings.find("\"page_mode\":\"UseNone\"") != std::string::npos);
+        const std::optional<std::string> action =
+            opened.open_action_json(); // open_action_json
+        CHECK(action.has_value());
+        CHECK(action && action->find("\"kind\":\"action\"") != std::string::npos);
+        CHECK(action && action->find("\"type\":\"JavaScript\"") != std::string::npos);
+        CHECK(!doc.open_action_json().has_value());
+
+        auto dangling = pdf_oxide::DocumentBuilder::create();
+        auto dp = dangling.page(595.0f, 842.0f);
+        dp.font("Helvetica", 12.0f).text("Dangling").link_named("missing").done();
+        bool failed = false;
+        try {
+            (void)dangling.build();
+        } catch (const Error&) {
+            failed = true;
+        }
+        CHECK(failed);
+    }
+
     // ── DocumentEditor (in-place editing handle) ─────────────────────────
     {
         auto ed = pdf_oxide::DocumentEditor::open_from_bytes(bytes); // open_from_bytes
@@ -318,27 +425,27 @@ int main() {
         bool compliant = res.is_compliant();
         (void)compliant; // is_compliant -> bool
         auto errs = res.errors();
-        CHECK(errs.size() >= 0); // errors -> list
-        CHECK(res.warning_count() >= 0);
+        CHECK(!errs.empty()); // an untagged document violates PDF/UA
+        CHECK(res.warning_count() >= 1);
         res.close();
     }
 
     // PDF/UA validation + stats.
     {
-        auto res = doc.validate_pdf_ua(0); // validate_pdf_ua
+        auto res = doc.validate_pdf_ua(1); // validate_pdf_ua
         bool accessible = res.is_accessible();
         (void)accessible; // is_accessible -> bool
         auto errs = res.errors();
-        CHECK(errs.size() >= 0); // errors -> list
+        CHECK(!errs.empty()); // an untagged document violates PDF/UA
         auto warns = res.warnings();
-        CHECK(warns.size() >= 0); // warnings -> list
+        CHECK(warns.empty());
         auto stats = res.stats(); // uaStats
-        CHECK(stats.pages >= 0);
-        CHECK(stats.structure >= 0);
-        CHECK(stats.images >= 0);
-        CHECK(stats.tables >= 0);
-        CHECK(stats.forms >= 0);
-        CHECK(stats.annotations >= 0);
+        CHECK(stats.pages == 1);
+        CHECK(stats.structure == 0);   // the sample has none
+        CHECK(stats.images == 0);      // the sample has none
+        CHECK(stats.tables == 0);      // the sample has none
+        CHECK(stats.forms == 0);       // the sample has none
+        CHECK(stats.annotations == 0); // the sample has none
         res.close();
     }
 
@@ -348,25 +455,20 @@ int main() {
         bool compliant = res.is_compliant();
         (void)compliant; // is_compliant -> bool
         auto errs = res.errors();
-        CHECK(errs.size() >= 0); // errors -> list
+        CHECK(!errs.empty());
         res.close();
     }
 
-    // DSS: the sample doc has no /DSS, so get_dss should raise Error.
+    // DSS: the sample doc has no /DSS, so get_dss gives no value.
     {
-        bool dssExercised = false;
-        try {
-            auto dss = doc.get_dss(); // get_dss (Dss handle)
-            // If somehow present, exercise every accessor.
-            (void)dss.cert_count();
-            (void)dss.crl_count();
-            (void)dss.ocsp_count();
-            (void)dss.vri_count();
-            dssExercised = true;
-        } catch (const Error&) {
-            dssExercised = true; // no DSS → Error is the expected outcome
+        auto dss = doc.get_dss(); // get_dss (Dss handle)
+        CHECK(!dss.has_value());
+        if (dss) {
+            (void)dss->cert_count();
+            (void)dss->crl_count();
+            (void)dss->ocsp_count();
+            (void)dss->vri_count();
         }
-        CHECK(dssExercised);
     }
 
     // Certificate: empty bytes / blank PEM cannot load → Error.
@@ -586,9 +688,9 @@ int main() {
         CHECK(doc.page_get_width(0) > 0.0f);  // page_get_width
         CHECK(doc.page_get_height(0) > 0.0f); // page_get_height
         int rot = doc.page_get_rotation(0);   // page_get_rotation
-        CHECK(rot >= 0);
+        CHECK(rot == 0);
         auto elems = doc.page_get_elements(0); // page_get_elements
-        CHECK(elems.size() >= 0);
+        CHECK(!elems.empty());
         for (const auto& e : elems) {
             (void)e.type;
             (void)e.text;
@@ -670,8 +772,8 @@ int main() {
         CHECK(imgExercised);
 
         // merge: write two temp PDFs, merge them, assert bytes.
-        std::string p1 = std::string(std::tmpnam(nullptr)) + ".pdf";
-        std::string p2 = std::string(std::tmpnam(nullptr)) + ".pdf";
+        std::string p1 = temp_path(".pdf");
+        std::string p2 = temp_path(".pdf");
         pdf_oxide::Pdf::from_markdown("# one\n\na\n").save(p1);
         pdf_oxide::Pdf::from_markdown("# two\n\nb\n").save(p2);
         bool mergeExercised = false;
@@ -772,19 +874,19 @@ int main() {
         });
         EXERCISE({
             auto w = doc.extract_words_in_rect(0, 0, 0, pw, ph); // words_in_rect
-            CHECK(w.size() >= 0);
+            CHECK(!w.empty());
         });
         EXERCISE({
             auto l = doc.extract_lines_in_rect(0, 0, 0, pw, ph); // lines_in_rect
-            CHECK(l.size() >= 0);
+            CHECK(!l.empty());
         });
         EXERCISE({
             auto tb = doc.extract_tables_in_rect(0, 0, 0, pw, ph); // tables_in_rect
-            CHECK(tb.size() >= 0);
+            CHECK(tb.empty());
         });
         EXERCISE({
             auto im = doc.extract_images_in_rect(0, 0, 0, pw, ph); // images_in_rect
-            CHECK(im.size() >= 0);
+            CHECK(im.empty());
         });
     }
 
@@ -813,6 +915,19 @@ int main() {
         std::string c = doc.classify_document(); // classify_document
         (void)c;
     });
+    EXERCISE({
+        std::string w = doc.structured_warnings_json(); // structured_warnings_json
+        (void)w;
+    });
+    EXERCISE({
+        std::string w =
+            doc.take_structured_warnings_json(); // take_structured_warnings_json
+        (void)w;
+    });
+    // The record API lives in pdf_oxide/warnings.hpp, which this file does not
+    // include — it pulls in the vendored JSON parser, and the point of keeping
+    // it separate is that consumers who do not need records do not compile it.
+    // `tests/test_structured_warnings.cpp` covers it.
 
     // Header / footer / artifact removal (mutate an editable copy of the doc).
     {
@@ -829,7 +944,7 @@ int main() {
     {
         EXERCISE({
             auto fields = doc.get_form_fields(); // get_form_fields
-            CHECK(fields.size() >= 0);
+            CHECK(fields.empty());
             for (const auto& f : fields) {
                 (void)f.name;
                 (void)f.value;
@@ -842,17 +957,37 @@ int main() {
             auto data = doc.export_form_data_to_bytes(0); // export_form_data_to_bytes
             (void)data;
         });
-        EXERCISE(
-            (void)doc.import_form_data("/nonexistent/form.fdf")); // import_form_data
-        EXERCISE((void)doc.form_import_from_file(
-            "/nonexistent/form.fdf")); // form_import_from_file
-        // editor-side FDF/XFDF import.
-        std::string ep = std::string(std::tmpnam(nullptr)) + ".pdf";
+        // FDF/XFDF import belongs to the editor: a document is read-only.
+        std::string ep = temp_path(".pdf");
         pdf_oxide::Pdf::from_markdown("# e\n\nx\n").save(ep);
         auto ed = pdf_oxide::DocumentEditor::open(ep);
-        std::vector<std::uint8_t> empty;
-        EXERCISE((void)ed.import_fdf_bytes(empty));  // import_fdf_bytes
-        EXERCISE((void)ed.import_xfdf_bytes(empty)); // import_xfdf_bytes
+        const std::string fdf_text = "%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [ << /T "
+                                     "(unknown) /V (x) >> ] >> >>\nendobj\n";
+        const std::string xfdf_text =
+            "<xfdf xmlns=\"http://ns.adobe.com/xfdf/\"><fields><field name=\"unknown\">"
+            "<value>x</value></field></fields></xfdf>";
+        std::vector<std::uint8_t> fdf(fdf_text.begin(), fdf_text.end());
+        std::vector<std::uint8_t> xfdf(xfdf_text.begin(), xfdf_text.end());
+        // Form data the form has no field for is accepted (a name it lacks is
+        // skipped)...
+        CHECK_NOTHROW((void)ed.import_fdf_bytes(fdf));   // import_fdf_bytes
+        CHECK_NOTHROW((void)ed.import_xfdf_bytes(xfdf)); // import_xfdf_bytes
+        // ...and bytes that are not form data are an error.
+        std::vector<std::uint8_t> junk = {'n', 'o', 't', ' ', 'f', 'd', 'f'};
+        bool fdf_rejected = false;
+        try {
+            (void)ed.import_fdf_bytes(junk);
+        } catch (const Error&) {
+            fdf_rejected = true;
+        }
+        CHECK(fdf_rejected);
+        bool xfdf_rejected = false;
+        try {
+            (void)ed.import_xfdf_bytes(junk);
+        } catch (const Error&) {
+            xfdf_rejected = true;
+        }
+        CHECK(xfdf_rejected);
         ed.close();
         std::remove(ep.c_str());
     }
@@ -870,6 +1005,17 @@ int main() {
         std::string x = doc.get_xmp_metadata(); // get_xmp_metadata
         (void)x;
     });
+    {
+        // document_info_json / document_info: all eight entries, each a
+        // string or nullopt.
+        CHECK(!doc.document_info_json().empty()); // document_info_json
+        const pdf_oxide::DocumentInfo info =
+            pdf_oxide::document_info(doc); // document_info
+        const std::optional<std::string> fields[] = {
+            info.title,   info.author,   info.subject,       info.keywords,
+            info.creator, info.producer, info.creation_date, info.modification_date};
+        (void)fields;
+    }
     EXERCISE({
         auto sb = doc.get_source_bytes(); // get_source_bytes
         (void)sb;

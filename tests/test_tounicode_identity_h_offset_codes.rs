@@ -7,7 +7,7 @@
 //! `Unicode − 29`, so `Z` (U+005A) is drawn as code 0x3D, `E` (U+0045) as
 //! 0x28, `K` (U+004B) as 0x2E, and so on. A reader that ignores the ToUnicode
 //! CMap and falls through to a base text encoding emits the raw low bytes as
-//! Latin-1, producing constant-offset mojibake (`ZEKAT…` → `=(.$7…`).
+//! Latin-1, producing constant-offset mojibake (`TAKVIM…` → `7$.9,0…`).
 //!
 //! ISO 32000-1:2008 §9.10.2 ("Mapping Character Codes to Unicode Values") gives
 //! the ToUnicode CMap as the **first**, highest-priority method, and §9.10.2
@@ -27,7 +27,7 @@ use pdf_oxide::PdfDocument;
 /// Heading text exercised by the fixture. Uppercase Latin + spaces keep every
 /// `Unicode − 29` code in the printable-ASCII range, so the would-be garble is
 /// itself printable and unambiguous to assert against.
-const HEADING: &str = "ZEKAT VE FITIR SADAKASI";
+const HEADING: &str = "TAKVIM VE DEFTER KAPAGI";
 
 /// Per-character code offset below the Unicode scalar value. 29 reproduces the
 /// observed signature exactly: Z→'=', E→'(', K→'.', A→'$', T→'7'.

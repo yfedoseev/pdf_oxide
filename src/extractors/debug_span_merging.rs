@@ -5,7 +5,7 @@
 //!
 //! Phase 7 Debugging
 
-use crate::layout::TextSpan;
+use crate::model::TextSpan;
 use std::fmt::Write as FmtWrite;
 
 /// Decision record for a single span gap evaluation.

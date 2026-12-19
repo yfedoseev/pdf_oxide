@@ -23,7 +23,7 @@ namespace PdfOxide.Tests
         ///   openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
         ///     -subj '/CN=pdfoxide-test/O=pdf_oxide/C=US' -outform DER
         /// </summary>
-        private static byte[] TestCertificateDer() => Convert.FromBase64String(
+        internal static byte[] TestCertificateDer() => Convert.FromBase64String(
             "MIIDUzCCAjugAwIBAgIUfhkj31z+E/QK7A7iLG6rE4xCOl8wDQYJKoZIhvcNAQEL" +
             "BQAwOTEWMBQGA1UEAwwNcGRmb3hpZGUtdGVzdDESMBAGA1UECgwJcGRmX294aWRl" +
             "MQswCQYDVQQGEwJVUzAeFw0yNjA0MjIwMTM0MTRaFw0yNzA0MjIwMTM0MTRaMDkx" +

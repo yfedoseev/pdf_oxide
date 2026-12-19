@@ -14,9 +14,15 @@ pub struct AsciiHexDecoder;
 impl StreamDecoder for AsciiHexDecoder {
     fn decode(&self, input: &[u8]) -> Result<Vec<u8>> {
         let mut output = Vec::new();
-        let mut chars = input
+        // §7.4.2: white space is ignored, and `>` is the end-of-data marker:
+        // nothing after it is data.
+        let data = input
             .iter()
-            .filter(|&&c| !c.is_ascii_whitespace() && c != b'>')
+            .position(|&c| c == b'>')
+            .map_or(input, |eod| &input[..eod]);
+        let mut chars = data
+            .iter()
+            .filter(|&&c| !crate::lexer::is_pdf_whitespace(c))
             .peekable();
 
         while let Some(&high) = chars.next() {
@@ -24,13 +30,16 @@ impl StreamDecoder for AsciiHexDecoder {
             let low = chars.next().copied().unwrap_or(b'0');
 
             // Convert hex digits to byte
-            let high_nibble = hex_digit_to_value(high).ok_or_else(|| {
-                Error::Decode(format!("ASCIIHexDecode: invalid hex digit '{}'", high as char))
-            })?;
-
-            let low_nibble = hex_digit_to_value(low).ok_or_else(|| {
-                Error::Decode(format!("ASCIIHexDecode: invalid hex digit '{}'", low as char))
-            })?;
+            let (Some(high_nibble), Some(low_nibble)) =
+                (hex_digit_to_value(high), hex_digit_to_value(low))
+            else {
+                let bad = if hex_digit_to_value(high).is_none() {
+                    high
+                } else {
+                    low
+                };
+                return recovered_prefix(output, bad);
+            };
 
             let byte = (high_nibble << 4) | low_nibble;
             output.push(byte);
@@ -42,6 +51,29 @@ impl StreamDecoder for AsciiHexDecoder {
     fn name(&self) -> &str {
         "ASCIIHexDecode"
     }
+}
+
+/// A bad digit (§7.4.2 says nothing of recovery): the bytes decoded before
+/// it are the stream, as LZWDecode keeps its prefix, and the loss is
+/// reported. Nothing decoded is still an error.
+fn recovered_prefix(output: Vec<u8>, bad: u8) -> Result<Vec<u8>> {
+    if output.is_empty() {
+        return Err(Error::Decode(format!("ASCIIHexDecode: invalid hex digit '{}'", bad as char)));
+    }
+    let message = format!(
+        "ASCIIHexDecode stream recovered only in part, the rest is lost: {} bytes decoded \
+         before the invalid digit '{}'",
+        output.len(),
+        bad.escape_ascii()
+    );
+    log::warn!("{message}");
+    crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
+        category: crate::extractors::warnings::WarningCategory::ContentSkipped,
+        page: None,
+        message,
+        spec_section: Some("7.4.2"),
+    });
+    Ok(output)
 }
 
 /// Convert a hexadecimal ASCII character to its numeric value.
@@ -56,7 +88,31 @@ fn hex_digit_to_value(digit: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn test_a_bad_digit_keeps_the_bytes_before_it() {
+        assert_eq!(AsciiHexDecoder.decode(b"41 4Z 42>").unwrap(), b"A");
+    }
+
+    #[test]
+    fn test_a_bad_first_digit_is_still_an_error() {
+        assert!(AsciiHexDecoder.decode(b"Z1>").is_err());
+    }
     use super::*;
+
+    /// §7.4.2: `>` ends the data; what follows it is not decoded.
+    #[test]
+    fn test_ascii_hex_decode_stops_at_the_end_of_data_marker() {
+        let output = AsciiHexDecoder.decode(b"4142>4344").unwrap();
+        assert_eq!(output, b"AB");
+    }
+
+    /// Table 1: NUL is white space, ignored like the others.
+    #[test]
+    fn test_ascii_hex_decode_skips_nul() {
+        let output = AsciiHexDecoder.decode(b"41\x004\x002>").unwrap();
+        assert_eq!(output, b"AB");
+    }
 
     #[test]
     fn test_ascii_hex_decode_simple() {

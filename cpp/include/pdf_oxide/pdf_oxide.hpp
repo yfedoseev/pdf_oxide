@@ -13,8 +13,12 @@ extern "C" {
 #include <pdf_oxide_c/pdf_oxide.h>
 }
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <iterator>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -22,17 +26,36 @@ extern "C" {
 
 namespace pdf_oxide {
 
-/// Thrown on any non-success C-ABI error code.
+/// Thrown on any non-success C-ABI error code. Build it right after the failing
+/// call: for a nonzero code it reads the reason the core gave for that failure
+/// on this thread. Code 0 marks a failure the binding detected itself, which
+/// has no core reason.
 class Error : public std::runtime_error {
   public:
     explicit Error(int32_t code, const std::string& op)
-        : std::runtime_error("pdf_oxide: " + op + " failed (error code " +
-                             std::to_string(code) + ")"),
-          code_(code) {}
+        : Error(code, op, code == 0 ? std::string() : last_reason()) {}
     int32_t code() const noexcept { return code_; }
+    /// The core's explanation of the failure, or empty when it gave none.
+    const std::string& reason() const noexcept { return reason_; }
 
   private:
+    Error(int32_t code, const std::string& op, std::string reason)
+        : std::runtime_error("pdf_oxide: " + op + " failed (error code " +
+                             std::to_string(code) + ")" +
+                             (reason.empty() ? std::string() : ": " + reason)),
+          code_(code), reason_(std::move(reason)) {}
+
+    static std::string last_reason() {
+        char* reason = pdf_oxide_last_error_message();
+        if (reason == nullptr)
+            return std::string();
+        std::string out(reason);
+        free_string(reason);
+        return out;
+    }
+
     int32_t code_;
+    std::string reason_;
 };
 
 namespace detail {
@@ -42,6 +65,22 @@ namespace detail {
 inline std::string take_string(char* s, int32_t code, const char* op) {
     if (s == nullptr) {
         throw Error(code, op);
+    }
+    std::string out(s);
+    free_string(s);
+    return out;
+}
+
+/// Take a C string return that may be absent: the C ABI signals "no value"
+/// with a null return and code 0, and a failure with a null return and a
+/// non-zero code. Absent gives `std::nullopt`; a failure throws.
+inline std::optional<std::string> take_optional_string(char* s, int32_t code,
+                                                       const char* op) {
+    if (s == nullptr) {
+        if (code != 0) {
+            throw Error(code, op);
+        }
+        return std::nullopt;
     }
     std::string out(s);
     free_string(s);
@@ -82,6 +121,44 @@ struct Char {
     Bbox bbox;
     std::string font_name;
     float font_size;
+    /// True for a character the library inserted (the space at a `TJ` word
+    /// gap), false for every character the content stream shows.
+    bool synthetic = false;
+    /// Distance from the baseline to the top of the glyph box, in points.
+    float ascent = 0;
+    /// Distance from the baseline to the bottom of the glyph box (negative).
+    float descent = 0;
+    /// Advance to the next glyph's origin with character and word spacing.
+    float rendered_advance = 0;
+    /// The text rendering matrix `[a b c d e f]`, or `nullopt`.
+    std::optional<std::array<float, 6>> matrix;
+    /// The character's place in the content stream.
+    std::uint64_t sequence = 0;
+    /// The font's own ascent in em (descriptor `/Ascent` / 1000, or a
+    /// standard 14 font's metric), or `nullopt` when it declares none.
+    std::optional<float> font_ascent;
+    /// The font's own descent in em, or `nullopt` when it declares none.
+    std::optional<float> font_descent;
+    /// The fill colour as `{r, g, b}`, each in 0..1.
+    std::array<float, 3> color{};
+    /// The stroke colour as `{r, g, b}`, each in 0..1, or `nullopt` when the
+    /// character does not record one.
+    std::optional<std::array<float, 3>> stroke_color;
+    /// The text rendering mode `Tr`, 0..7 (3 is invisible, 7 is clip only).
+    std::uint8_t render_mode = 0;
+    /// Whether the character paints: its render mode is neither 3
+    /// (invisible) nor 7 (clip only).
+    bool is_visible() const { return render_mode != 3 && render_mode != 7; }
+};
+
+/// The order of a page's characters and spans (the C ABI's
+/// `PDF_READING_ORDER_*` values). Its base type is the C ABI's `int32_t`, the
+/// type the reads take it as, not the smallest that holds its values.
+enum class ReadingOrder : int32_t { // NOLINT(performance-enum-size)
+    TopToBottom = PDF_READING_ORDER_TOP_TO_BOTTOM,
+    ColumnAware = PDF_READING_ORDER_COLUMN_AWARE,
+    Structure = PDF_READING_ORDER_STRUCTURE,
+    ContentStream = PDF_READING_ORDER_CONTENT_STREAM,
 };
 
 /// A single extracted word.
@@ -139,14 +216,41 @@ struct Image {
     std::string format;
     std::string colorspace;
     std::vector<std::uint8_t> data;
+    /// Where the image is drawn on the page, in PDF user space; empty when the
+    /// image has no placement.
+    std::optional<Bbox> bbox;
+    /// Rotation on the page in degrees, from the placement matrix; 0 when the
+    /// image is drawn upright.
+    int rotation = 0;
+    /// Transformation matrix [a b c d e f] in force when the image was painted.
+    std::array<float, 6> matrix{};
+};
+
+/// An image a page paints, read without decoding it
+/// (`Document::page_image_handles`).
+struct ImageHandle {
+    int width = 0;
+    int height = 0;
+    int bits_per_component = 0;
+    std::string colorspace;
+    /// Where the image is drawn on the page, in PDF user space.
+    Bbox bbox{};
+    /// Rotation on the page in degrees, from the matrix; 0 when upright.
+    int rotation = 0;
+    /// Transformation matrix [a b c d e f] the image is painted under.
+    std::array<float, 6> matrix{};
+    /// Whether the image is an inline image (BI ... EI).
+    bool is_inline = false;
 };
 
 /// A single page annotation.
 struct Annotation {
     std::string type;
     std::string subtype;
-    std::string content;
-    std::string author;
+    /// `/Contents`; absent when the annotation has none.
+    std::optional<std::string> content;
+    /// `/T`; absent when the annotation has none.
+    std::optional<std::string> author;
     Bbox rect;
     float border_width;
 };
@@ -168,7 +272,14 @@ struct Path {
 struct SearchResult {
     std::string text;
     int page;
+    /// The union of `span_boxes`.
     Bbox bbox;
+    /// One box per text run the match touches, so one per line: highlight or
+    /// redact these, not `bbox`, which also covers the text between lines.
+    std::vector<Bbox> span_boxes;
+    /// False when a run kept its whole box because its glyph positions were
+    /// not recorded (or it is right-to-left, rotated, vertical or mirrored).
+    bool bbox_from_glyphs = false;
 };
 
 /// A single laid-out page element (PHASE-7 page getters).
@@ -271,6 +382,14 @@ class RenderedImage {
 };
 
 /// An opened PDF for extraction/inspection. Move-only; frees on destruction.
+///
+/// Threading: every call is synchronous and blocks the calling thread. Read
+/// calls (page count, text, markdown, html, search, render, ...) may run
+/// concurrently on one Document from several threads; the first load of a page's
+/// objects is serialized inside the library. The wrapper adds no locking, so the
+/// calls that mutate the handle, and destroying or moving the Document, must not
+/// overlap any other call on it. Distinct Documents are independent. See the
+/// README, "Threads and concurrency".
 class Document {
   public:
     /// Open a PDF from a filesystem path.
@@ -356,6 +475,196 @@ class Document {
                                    "Document::to_html");
     }
 
+    /// One read of `pdf_document_read_json` as JSON text (byte strings as
+    /// base64).
+    std::string read_json(const char* name, int page_index, const char* arg) const {
+        int32_t code = 0;
+        return detail::take_string(
+            pdf_document_read_json(ptr(), name, page_index, arg, &code), code,
+            "Document::read_json");
+    }
+
+    /// The document information with the XMP metadata's precedence applied. (JSON
+    /// text).
+    std::string effective_metadata_json() const {
+        return read_json("effective_metadata", -1, nullptr);
+    }
+    /// The trailer /ID pair as two base64 strings, or null. (JSON text).
+    std::string file_identifier_json() const {
+        return read_json("file_identifier", -1, nullptr);
+    }
+    /// The optional content properties (/OCProperties), or null. (JSON text).
+    std::string optional_content_json() const {
+        return read_json("optional_content", -1, nullptr);
+    }
+    /// The catalog's additional actions (/AA) as [{event, action}]. (JSON text).
+    std::string document_additional_actions_json() const {
+        return read_json("document_actions", -1, nullptr);
+    }
+    /// The /Lock and /SV entries of each signature field. (JSON text).
+    std::string signature_field_constraints_json() const {
+        return read_json("signature_field_constraints", -1, nullptr);
+    }
+    /// The developer extensions the catalog declares (/Extensions). (JSON text).
+    std::string extensions_json() const { return read_json("extensions", -1, nullptr); }
+    /// The items of a portable collection. (JSON text).
+    std::string collection_items_json() const {
+        return read_json("collection_items", -1, nullptr);
+    }
+    /// The alternate presentations (slide shows). (JSON text).
+    std::string alternate_presentations_json() const {
+        return read_json("alternate_presentations", -1, nullptr);
+    }
+    /// The related-files arrays (/RF) of the embedded files. (JSON text).
+    std::string related_files_json() const {
+        return read_json("related_files", -1, nullptr);
+    }
+    /// The document-level JavaScript as [{name, script}]. (JSON text).
+    std::string document_javascript_json() const {
+        return read_json("document_javascript", -1, nullptr);
+    }
+    /// The web capture information, or null. (JSON text).
+    std::string web_capture_json() const {
+        return read_json("web_capture", -1, nullptr);
+    }
+    /// The entries of one name tree, by its key (Dests, AP, JavaScript, Pages,
+    /// Templates, IDS, URLS, EmbeddedFiles, AlternatePresentations, Renditions). (JSON
+    /// text).
+    std::string name_tree_json(const std::string& tree) const {
+        return read_json("name_tree", -1, tree.c_str());
+    }
+    /// The structure element with this /ID, or null. (JSON text).
+    std::string structure_element_by_id_json(const std::string& id) const {
+        return read_json("structure_element", -1, id.c_str());
+    }
+    /// The associated files (/AF) of a page, or of the document when no page is given.
+    /// (JSON text; -1 for the document).
+    std::string associated_files_json(int page_index = -1) const {
+        return read_json("associated_files", page_index, nullptr);
+    }
+    /// The page-piece data (/PieceInfo) of a page, or of the document when no page is
+    /// given. (JSON text; -1 for the document).
+    std::string piece_info_json(int page_index = -1) const {
+        return read_json("piece_info", page_index, nullptr);
+    }
+    /// The page's own XMP metadata, or null. (JSON text).
+    std::string page_xmp_metadata_json(int page_index) const {
+        return read_json("xmp_metadata", page_index, nullptr);
+    }
+    /// The page's thumbnail as {width, height, png}, or null. (JSON text).
+    std::string page_thumbnail_json(int page_index) const {
+        return read_json("thumbnail", page_index, nullptr);
+    }
+    /// The page's transition (/Trans), or null. (JSON text).
+    std::string page_transition_json(int page_index) const {
+        return read_json("transition", page_index, nullptr);
+    }
+    /// The page's user unit (/UserUnit, 1 when absent). (JSON text).
+    std::string page_user_unit_json(int page_index) const {
+        return read_json("user_unit", page_index, nullptr);
+    }
+    /// The page's tab order (/Tabs), or null. (JSON text).
+    std::string page_tab_order_json(int page_index) const {
+        return read_json("tab_order", page_index, nullptr);
+    }
+    /// The page's display duration in seconds (/Dur), or null. (JSON text).
+    std::string page_display_duration_json(int page_index) const {
+        return read_json("display_duration", page_index, nullptr);
+    }
+    /// The page's modification date (/LastModified), or null. (JSON text).
+    std::string page_last_modified_json(int page_index) const {
+        return read_json("last_modified", page_index, nullptr);
+    }
+    /// The font descriptors of the page's fonts. (JSON text).
+    std::string page_font_descriptors_json(int page_index) const {
+        return read_json("font_descriptors", page_index, nullptr);
+    }
+    /// The page's viewports (/VP) and their measures. (JSON text).
+    std::string page_viewports_json(int page_index) const {
+        return read_json("viewports", page_index, nullptr);
+    }
+    /// The page's separation information, or null. (JSON text).
+    std::string separation_info_json(int page_index) const {
+        return read_json("separation_info", page_index, nullptr);
+    }
+    /// The page's box colour information, or null. (JSON text).
+    std::string page_box_color_info_json(int page_index) const {
+        return read_json("box_color_info", page_index, nullptr);
+    }
+    /// The page's additional actions (/AA) as [{event, action}]. (JSON text).
+    std::string page_additional_actions_json(int page_index) const {
+        return read_json("page_actions", page_index, nullptr);
+    }
+    /// The page's 3D annotations. (JSON text).
+    std::string three_d_json(int page_index) const {
+        return read_json("three_d", page_index, nullptr);
+    }
+    /// The page's rich media annotations. (JSON text).
+    std::string rich_media_json(int page_index) const {
+        return read_json("rich_media", page_index, nullptr);
+    }
+
+    /// Markdown for one page with `options_json`, a JSON object of
+    /// `ConversionOptions` fields by their Rust names (e.g.
+    /// `{"include_artifacts": false}`); an unknown key throws.
+    std::string to_markdown(int page_index, const std::string& options_json) const {
+        int32_t code = 0;
+        return detail::take_string(pdf_document_to_markdown_with_options(
+                                       ptr(), page_index, options_json.c_str(), &code),
+                                   code, "Document::to_markdown");
+    }
+    /// HTML for one page with `options_json`.
+    std::string to_html(int page_index, const std::string& options_json) const {
+        int32_t code = 0;
+        return detail::take_string(pdf_document_to_html_with_options(
+                                       ptr(), page_index, options_json.c_str(), &code),
+                                   code, "Document::to_html");
+    }
+    /// Plain text for one page with `options_json`.
+    std::string to_plain_text(int page_index, const std::string& options_json) const {
+        int32_t code = 0;
+        return detail::take_string(pdf_document_to_plain_text_with_options(
+                                       ptr(), page_index, options_json.c_str(), &code),
+                                   code, "Document::to_plain_text");
+    }
+    /// Markdown for the whole document with `options_json`.
+    std::string to_markdown_all(const std::string& options_json) const {
+        int32_t code = 0;
+        return detail::take_string(pdf_document_to_markdown_all_with_options(
+                                       ptr(), options_json.c_str(), &code),
+                                   code, "Document::to_markdown_all");
+    }
+    /// HTML for the whole document with `options_json`.
+    std::string to_html_all(const std::string& options_json) const {
+        int32_t code = 0;
+        return detail::take_string(
+            pdf_document_to_html_all_with_options(ptr(), options_json.c_str(), &code),
+            code, "Document::to_html_all");
+    }
+    /// Plain text for the whole document with `options_json`.
+    std::string to_plain_text_all(const std::string& options_json) const {
+        int32_t code = 0;
+        return detail::take_string(pdf_document_to_plain_text_all_with_options(
+                                       ptr(), options_json.c_str(), &code),
+                                   code, "Document::to_plain_text_all");
+    }
+
+    /// The text spans of one page in `order` as the C ABI's elements JSON
+    /// (`text`, its boxes and `sequence`); `ContentStream` gives one span per
+    /// text run, unmerged, in drawing order.
+    std::string spans_json(int page_index,
+                           ReadingOrder order = ReadingOrder::TopToBottom) const {
+        int32_t code = 0;
+        FfiElementList* list = pdf_page_get_elements_with_reading_order(
+            ptr(), page_index, static_cast<int32_t>(order), &code);
+        if (list == nullptr)
+            throw Error(code, "Document::spans_json");
+        code = 0;
+        char* json = pdf_oxide_elements_to_json(list, &code);
+        pdf_oxide_elements_free(list);
+        return detail::take_string(json, code, "Document::spans_json");
+    }
+
     /// Markdown for the whole document.
     std::string to_markdown_all() const {
         int32_t code = 0;
@@ -390,9 +699,13 @@ class Document {
     }
 
     /// A lightweight, 0-based page view bound to this Document. The returned
-    /// Page must not outlive the Document it was obtained from.
+    /// Page must not outlive the Document it was obtained from, and a Document
+    /// that is moved from invalidates the Pages taken from it. A Page cannot be
+    /// taken from a temporary Document (`Document::open(path).page(0)` does not
+    /// compile): the temporary would be gone before the Page is used.
     class Page;
-    Page page(int index) const;
+    Page page(int index) const&;
+    Page page(int index) && = delete;
 
     // ── PHASE-6 validation (defined out-of-line after the result types) ──────
     /// Validate PDF/A conformance at `level` (0=A1b 1=A1a 2=A2b 3=A2a 4=A2u
@@ -402,8 +715,9 @@ class Document {
     class UaResults validate_pdf_ua(int level) const;
     /// Validate PDF/X conformance at `level`.
     class PdfXResults validate_pdf_x(int level) const;
-    /// Read the document's DSS (Document Security Store), if present.
-    class Dss get_dss() const;
+    /// The document security store, or `std::nullopt` when the document has
+    /// none (a failure to read it throws).
+    std::optional<class Dss> get_dss() const;
 
     /// Structured content as a JSON string.
     std::string extract_structured_json(int page_index) const {
@@ -413,37 +727,19 @@ class Document {
             "Document::extract_structured_json");
     }
 
-    /// Extract individual characters for one page (0-based).
-    std::vector<Char> extract_chars(int page_index) const {
+    /// Extract individual characters for one page (0-based), in `order`:
+    /// `TopToBottom` (default) or `ContentStream` (sorted by `sequence`); any
+    /// other order throws.
+    std::vector<Char>
+    extract_chars(int page_index,
+                  ReadingOrder order = ReadingOrder::TopToBottom) const {
         int32_t code = 0;
-        FfiCharList* list = pdf_document_extract_chars(ptr(), page_index, &code);
+        FfiCharList* list = pdf_document_extract_chars_with_reading_order(
+            ptr(), page_index, static_cast<int32_t>(order), &code);
         if (list == nullptr) {
             throw Error(code, "Document::extract_chars");
         }
-        std::vector<Char> out;
-        int32_t n = pdf_oxide_char_count(list);
-        out.reserve(n < 0 ? 0 : static_cast<std::size_t>(n));
-        try {
-            for (int32_t i = 0; i < n; ++i) {
-                Char c;
-                code = 0;
-                c.character = pdf_oxide_char_get_char(list, i, &code);
-                Bbox b{0, 0, 0, 0};
-                pdf_oxide_char_get_bbox(list, i, &b.x, &b.y, &b.width, &b.height,
-                                        &code);
-                c.bbox = b;
-                c.font_name =
-                    detail::take_string(pdf_oxide_char_get_font_name(list, i, &code),
-                                        code, "Document::extract_chars");
-                c.font_size = pdf_oxide_char_get_font_size(list, i, &code);
-                out.push_back(std::move(c));
-            }
-        } catch (...) {
-            pdf_oxide_char_list_free(list);
-            throw;
-        }
-        pdf_oxide_char_list_free(list);
-        return out;
+        return collect_chars(list, "Document::extract_chars");
     }
 
     /// Extract words for one page (0-based).
@@ -453,34 +749,7 @@ class Document {
         if (list == nullptr) {
             throw Error(code, "Document::extract_words");
         }
-        std::vector<Word> out;
-        int32_t n = pdf_oxide_word_count(list);
-        out.reserve(n < 0 ? 0 : static_cast<std::size_t>(n));
-        try {
-            for (int32_t i = 0; i < n; ++i) {
-                Word w;
-                code = 0;
-                w.text = detail::take_string(pdf_oxide_word_get_text(list, i, &code),
-                                             code, "Document::extract_words");
-                Bbox b{0, 0, 0, 0};
-                pdf_oxide_word_get_bbox(list, i, &b.x, &b.y, &b.width, &b.height,
-                                        &code);
-                w.bbox = b;
-                w.font_name =
-                    detail::take_string(pdf_oxide_word_get_font_name(list, i, &code),
-                                        code, "Document::extract_words");
-                w.font_size = pdf_oxide_word_get_font_size(list, i, &code);
-                w.bold = pdf_oxide_word_is_bold(list, i, &code);
-                w.sequence = pdf_oxide_word_get_sequence(list, i, &code);
-                w.rotation_degrees = pdf_oxide_word_get_rotation(list, i, &code);
-                out.push_back(std::move(w));
-            }
-        } catch (...) {
-            pdf_oxide_word_list_free(list);
-            throw;
-        }
-        pdf_oxide_word_list_free(list);
-        return out;
+        return collect_words(list, "Document::extract_words");
     }
 
     /// Extract text lines for one page (0-based).
@@ -491,28 +760,7 @@ class Document {
         if (list == nullptr) {
             throw Error(code, "Document::extract_text_lines");
         }
-        std::vector<TextLine> out;
-        int32_t n = pdf_oxide_line_count(list);
-        out.reserve(n < 0 ? 0 : static_cast<std::size_t>(n));
-        try {
-            for (int32_t i = 0; i < n; ++i) {
-                TextLine l;
-                code = 0;
-                l.text = detail::take_string(pdf_oxide_line_get_text(list, i, &code),
-                                             code, "Document::extract_text_lines");
-                Bbox b{0, 0, 0, 0};
-                pdf_oxide_line_get_bbox(list, i, &b.x, &b.y, &b.width, &b.height,
-                                        &code);
-                l.bbox = b;
-                l.word_count = pdf_oxide_line_get_word_count(list, i, &code);
-                out.push_back(std::move(l));
-            }
-        } catch (...) {
-            pdf_oxide_line_list_free(list);
-            throw;
-        }
-        pdf_oxide_line_list_free(list);
-        return out;
+        return collect_lines(list, "Document::extract_text_lines");
     }
 
     /// Extract tables for one page (0-based).
@@ -522,35 +770,7 @@ class Document {
         if (list == nullptr) {
             throw Error(code, "Document::extract_tables");
         }
-        std::vector<Table> out;
-        int32_t n = pdf_oxide_table_count(list);
-        out.reserve(n < 0 ? 0 : static_cast<std::size_t>(n));
-        try {
-            for (int32_t i = 0; i < n; ++i) {
-                Table t;
-                code = 0;
-                t.row_count = pdf_oxide_table_get_row_count(list, i, &code);
-                t.col_count = pdf_oxide_table_get_col_count(list, i, &code);
-                t.has_header = pdf_oxide_table_has_header(list, i, &code);
-                int32_t rows = t.row_count < 0 ? 0 : t.row_count;
-                int32_t cols = t.col_count < 0 ? 0 : t.col_count;
-                t.cells.reserve(static_cast<std::size_t>(rows) * cols);
-                for (int32_t r = 0; r < rows; ++r) {
-                    for (int32_t c = 0; c < cols; ++c) {
-                        code = 0;
-                        t.cells.push_back(detail::take_string(
-                            pdf_oxide_table_get_cell_text(list, i, r, c, &code), code,
-                            "Document::extract_tables"));
-                    }
-                }
-                out.push_back(std::move(t));
-            }
-        } catch (...) {
-            pdf_oxide_table_list_free(list);
-            throw;
-        }
-        pdf_oxide_table_list_free(list);
-        return out;
+        return collect_tables(list, "Document::extract_tables");
     }
 
     /// Extract embedded fonts for one page (0-based).
@@ -615,6 +835,7 @@ class Document {
                 img.data = detail::take_bytes(
                     p, static_cast<std::size_t>(data_len < 0 ? 0 : data_len), code,
                     "Document::embedded_images");
+                read_image_placement(list, i, img, "Document::embedded_images");
                 out.push_back(std::move(img));
             }
         } catch (...) {
@@ -622,6 +843,57 @@ class Document {
             throw;
         }
         pdf_oxide_image_list_free(list);
+        return out;
+    }
+
+    /// The images one page (0-based) paints, in paint order, read without
+    /// decoding any of them: the size, colour space and depth each image
+    /// dictionary declares and where the page paints it. An Indexed image
+    /// reports the colour space "Indexed".
+    std::vector<ImageHandle> page_image_handles(int page_index) const {
+        const char* op = "Document::page_image_handles";
+        int32_t code = 0;
+        FfiImageHandleList* list =
+            pdf_document_get_image_handles(ptr(), page_index, &code);
+        if (list == nullptr) {
+            throw Error(code, op);
+        }
+        std::vector<ImageHandle> out;
+        int32_t n = pdf_oxide_image_handle_count(list);
+        out.reserve(n < 0 ? 0 : static_cast<std::size_t>(n));
+        auto check = [&](int32_t c) {
+            if (c != 0) {
+                throw Error(c, op);
+            }
+        };
+        try {
+            for (int32_t i = 0; i < n; ++i) {
+                ImageHandle h;
+                h.width = pdf_oxide_image_handle_get_width(list, i, &code);
+                check(code);
+                h.height = pdf_oxide_image_handle_get_height(list, i, &code);
+                check(code);
+                h.bits_per_component =
+                    pdf_oxide_image_handle_get_bits_per_component(list, i, &code);
+                check(code);
+                h.colorspace = detail::take_string(
+                    pdf_oxide_image_handle_get_colorspace(list, i, &code), code, op);
+                pdf_oxide_image_handle_get_bbox(list, i, &h.bbox.x, &h.bbox.y,
+                                                &h.bbox.width, &h.bbox.height, &code);
+                check(code);
+                h.rotation = pdf_oxide_image_handle_get_rotation(list, i, &code);
+                check(code);
+                pdf_oxide_image_handle_get_matrix(list, i, h.matrix.data(), &code);
+                check(code);
+                h.is_inline = pdf_oxide_image_handle_is_inline(list, i, &code);
+                check(code);
+                out.push_back(std::move(h));
+            }
+        } catch (...) {
+            pdf_oxide_image_handle_list_free(list);
+            throw;
+        }
+        pdf_oxide_image_handle_list_free(list);
         return out;
     }
 
@@ -646,12 +918,14 @@ class Document {
                 a.subtype = detail::take_string(
                     pdf_oxide_annotation_get_subtype(list, i, &code), code,
                     "Document::page_annotations");
-                a.content = detail::take_string(
+                code = 0;
+                a.content = detail::take_optional_string(
                     pdf_oxide_annotation_get_content(list, i, &code), code,
                     "Document::page_annotations");
-                a.author =
-                    detail::take_string(pdf_oxide_annotation_get_author(list, i, &code),
-                                        code, "Document::page_annotations");
+                code = 0;
+                a.author = detail::take_optional_string(
+                    pdf_oxide_annotation_get_author(list, i, &code), code,
+                    "Document::page_annotations");
                 Bbox b{0, 0, 0, 0};
                 pdf_oxide_annotation_get_rect(list, i, &b.x, &b.y, &b.width, &b.height,
                                               &code);
@@ -899,6 +1173,66 @@ class Document {
         return h;
     }
 
+    /// The page's /MediaBox (ISO 32000-1 §14.11.2).
+    Bbox page_get_media_box(int page_index) const {
+        int32_t code = 0;
+        Bbox box{};
+        pdf_page_get_media_box(ptr(), page_index, &box.x, &box.y, &box.width,
+                               &box.height, &code);
+        if (code != 0) {
+            throw Error(code, "Document::page_get_media_box");
+        }
+        return box;
+    }
+
+    /// The page's /CropBox (default: the media box), clipped to the media box.
+    Bbox page_get_crop_box(int page_index) const {
+        int32_t code = 0;
+        Bbox box{};
+        pdf_page_get_crop_box(ptr(), page_index, &box.x, &box.y, &box.width,
+                              &box.height, &code);
+        if (code != 0) {
+            throw Error(code, "Document::page_get_crop_box");
+        }
+        return box;
+    }
+
+    /// The page's /ArtBox (default: the crop box), clipped to the media box.
+    Bbox page_get_art_box(int page_index) const {
+        int32_t code = 0;
+        Bbox box{};
+        pdf_page_get_art_box(ptr(), page_index, &box.x, &box.y, &box.width, &box.height,
+                             &code);
+        if (code != 0) {
+            throw Error(code, "Document::page_get_art_box");
+        }
+        return box;
+    }
+
+    /// The page's /BleedBox (default: the crop box), clipped to the media box.
+    Bbox page_get_bleed_box(int page_index) const {
+        int32_t code = 0;
+        Bbox box{};
+        pdf_page_get_bleed_box(ptr(), page_index, &box.x, &box.y, &box.width,
+                               &box.height, &code);
+        if (code != 0) {
+            throw Error(code, "Document::page_get_bleed_box");
+        }
+        return box;
+    }
+
+    /// The page's /TrimBox (default: the crop box), clipped to the media box.
+    Bbox page_get_trim_box(int page_index) const {
+        int32_t code = 0;
+        Bbox box{};
+        pdf_page_get_trim_box(ptr(), page_index, &box.x, &box.y, &box.width,
+                              &box.height, &code);
+        if (code != 0) {
+            throw Error(code, "Document::page_get_trim_box");
+        }
+        return box;
+    }
+
     /// Page rotation in degrees.
     int page_get_rotation(int page_index) const {
         int32_t code = 0;
@@ -1068,20 +1402,26 @@ class Document {
                                    "Document::classify_document");
     }
 
-    /// The document's structured diagnostics as a raw JSON array ("[]" when
-    /// there are none). Non-destructive. Each entry's `category` is an
-    /// open-ended snake_case token — tolerate tokens you do not know.
-    std::string structured_warnings() const {
+    /// The document's structured diagnostics as the raw C ABI JSON array ("[]"
+    /// when there are none). Non-destructive.
+    ///
+    /// For records rather than a string, include `pdf_oxide/warnings.hpp` and
+    /// call `pdf_oxide::structured_warnings(doc)`. That header is kept separate
+    /// because it pulls in a ~920 KB JSON parser, and this binding is
+    /// header-only — every translation unit including THIS header would
+    /// otherwise pay for it whether or not it reads warnings.
+    std::string structured_warnings_json() const {
         int32_t code = 0;
         return detail::take_string(pdf_document_structured_warnings(ptr(), &code), code,
-                                   "Document::structured_warnings");
+                                   "Document::structured_warnings_json");
     }
 
-    /// As `structured_warnings`, but drains: the returned entries are removed.
-    std::string take_structured_warnings() const {
+    /// As `structured_warnings_json`, but drains: the returned entries are
+    /// removed.
+    std::string take_structured_warnings_json() const {
         int32_t code = 0;
         return detail::take_string(pdf_document_take_structured_warnings(ptr(), &code),
-                                   code, "Document::take_structured_warnings");
+                                   code, "Document::take_structured_warnings_json");
     }
 
     // ── PHASE-8: header / footer / artifact removal ──────────────────────────
@@ -1189,27 +1529,6 @@ class Document {
                                   "Document::export_form_data_to_bytes");
     }
 
-    /// Import AcroForm field values from the file at `data_path`. Returns status.
-    int import_form_data(const std::string& data_path) const {
-        int32_t code = 0;
-        int32_t r = pdf_document_import_form_data(ptr(), data_path.c_str(), &code);
-        if (code != 0) {
-            throw Error(code, "Document::import_form_data");
-        }
-        return r;
-    }
-
-    /// Import AcroForm field values from the file at `filename` (alternate entry
-    /// point). Returns true on success.
-    bool form_import_from_file(const std::string& filename) const {
-        int32_t code = 0;
-        bool ok = pdf_form_import_from_file(ptr(), filename.c_str(), &code);
-        if (!ok && code != 0) {
-            throw Error(code, "Document::form_import_from_file");
-        }
-        return ok;
-    }
-
     // ── PHASE-8: document structure / metadata ───────────────────────────────
 
     /// The document outline (bookmarks) as JSON.
@@ -1229,6 +1548,39 @@ class Document {
         int32_t code = 0;
         return detail::take_string(pdf_document_get_xmp_metadata(ptr(), &code), code,
                                    "Document::get_xmp_metadata");
+    }
+    /// The document information dictionary (/Info) as the raw C ABI JSON
+    /// object; absent entries are `null`.
+    ///
+    /// For a struct rather than a string, include `pdf_oxide/document_info.hpp`
+    /// and call `pdf_oxide::document_info(doc)` (kept separate for the same
+    /// reason as `warnings.hpp`: it pulls in the JSON parser).
+    std::string document_info_json() const {
+        int32_t code = 0;
+        return detail::take_string(pdf_document_get_info_json(ptr(), &code), code,
+                                   "Document::document_info_json");
+    }
+    /// The catalog's viewer settings (ISO 32000-1 §7.7.2 Table 28, §12.2
+    /// Table 150) as the C ABI JSON object: `page_mode`, `page_layout`,
+    /// `preferences`, `uri_base`, `needs_rendering`, `requirements`,
+    /// `permissions`, `legal` and `collection`. An entry the document leaves
+    /// out reads as its default.
+    std::string viewer_settings_json() const {
+        int32_t code = 0;
+        return detail::take_string(pdf_document_get_viewer_settings(ptr(), &code), code,
+                                   "Document::viewer_settings_json");
+    }
+    /// What the document does when opened (the catalog's /OpenAction) as the
+    /// C ABI JSON object (`kind` `destination` or `action`), or `nullopt`
+    /// when it has none.
+    std::optional<std::string> open_action_json() const {
+        int32_t code = 0;
+        std::string json =
+            detail::take_string(pdf_document_get_open_action(ptr(), &code), code,
+                                "Document::open_action_json");
+        if (json == "null")
+            return std::nullopt;
+        return json;
     }
     /// The original source bytes the document was opened from.
     std::vector<std::uint8_t> get_source_bytes() const {
@@ -1255,8 +1607,10 @@ class Document {
 
     /// Sign the document in place with `cert`. Returns the C status. Defined
     /// out-of-line below (needs the Certificate class).
+    // Signing replaces the document: no other call on it may run at the
+    // same time (it is not `const` for that reason).
     int sign(const class Certificate& cert, const std::string& reason = "",
-             const std::string& location = "") const;
+             const std::string& location = "");
 
     /// Number of signatures present in the document.
     int get_signature_count() const {
@@ -1377,8 +1731,10 @@ class Document {
                 return q;
             });
     }
-    /// The destination URI of link annotation `ann_index`.
-    std::string link_annotation_get_uri(int page_index, int ann_index) const {
+    /// The destination URI of link annotation `ann_index`; `std::nullopt` when
+    /// it has none.
+    std::optional<std::string> link_annotation_get_uri(int page_index,
+                                                       int ann_index) const {
         int32_t code = 0;
         FfiAnnotationList* list =
             pdf_document_get_page_annotations(ptr(), page_index, &code);
@@ -1386,7 +1742,8 @@ class Document {
             throw Error(code, "Document::link_annotation_get_uri");
         }
         try {
-            std::string out = detail::take_string(
+            code = 0;
+            std::optional<std::string> out = detail::take_optional_string(
                 pdf_oxide_link_annotation_get_uri(list, ann_index, &code), code,
                 "Document::link_annotation_get_uri");
             pdf_oxide_annotation_list_free(list);
@@ -1396,8 +1753,10 @@ class Document {
             throw;
         }
     }
-    /// The icon name of text/note annotation `ann_index`.
-    std::string text_annotation_get_icon_name(int page_index, int ann_index) const {
+    /// The icon name of text/note annotation `ann_index`; `std::nullopt` when
+    /// it has none.
+    std::optional<std::string> text_annotation_get_icon_name(int page_index,
+                                                             int ann_index) const {
         int32_t code = 0;
         FfiAnnotationList* list =
             pdf_document_get_page_annotations(ptr(), page_index, &code);
@@ -1405,7 +1764,8 @@ class Document {
             throw Error(code, "Document::text_annotation_get_icon_name");
         }
         try {
-            std::string out = detail::take_string(
+            code = 0;
+            std::optional<std::string> out = detail::take_optional_string(
                 pdf_oxide_text_annotation_get_icon_name(list, ann_index, &code), code,
                 "Document::text_annotation_get_icon_name");
             pdf_oxide_annotation_list_free(list);
@@ -1533,8 +1893,9 @@ class Document {
     }
 
     /// Convert the document to PDF/A in place at `level`. Returns true on
-    /// success.
-    bool convert_to_pdf_a(int level) const {
+    /// success. It replaces the document: no other call on it may run at the
+    /// same time (it is not `const` for that reason).
+    bool convert_to_pdf_a(int level) {
         int32_t code = 0;
         bool ok = pdf_convert_to_pdf_a(ptr(), level, &code);
         if (!ok && code != 0) {
@@ -1607,6 +1968,25 @@ class Document {
                 pdf_oxide_search_result_get_bbox(list, i, &b.x, &b.y, &b.width,
                                                  &b.height, &code);
                 r.bbox = b;
+                int32_t boxes =
+                    pdf_oxide_search_result_get_span_box_count(list, i, &code);
+                if (code != 0) {
+                    throw Error(code, op);
+                }
+                for (int32_t k = 0; k < boxes; ++k) {
+                    Bbox s{0, 0, 0, 0};
+                    pdf_oxide_search_result_get_span_box(list, i, k, &s.x, &s.y,
+                                                         &s.width, &s.height, &code);
+                    if (code != 0) {
+                        throw Error(code, op);
+                    }
+                    r.span_boxes.push_back(s);
+                }
+                r.bbox_from_glyphs =
+                    pdf_oxide_search_result_get_bbox_from_glyphs(list, i, &code);
+                if (code != 0) {
+                    throw Error(code, op);
+                }
                 out.push_back(std::move(r));
             }
         } catch (...) {
@@ -1617,30 +1997,92 @@ class Document {
         return out;
     }
 
-    // ── PHASE-8 shared list marshallers (consume + free the passed handle) ────
-    // Mirror the inline marshalling of extract_words/lines/tables/images so the
-    // in-rect variants reuse the exact same Word/TextLine/Table/Image shapes.
+    // ── shared list marshallers (consume + free the passed handle) ──────────
+    // Each reads its whole list in one call (`pdf_oxide_*_list_records`): an
+    // array of plain structs whose strings are borrowed from the list
+    // (pointer and length, no NUL) until it is freed.
+
+    /// A borrowed string; an absent one (a table cell past the end of its
+    /// row) reads as empty, in every binding.
+    static std::string borrowed_string(PdfOxideStr s, const char* /*op*/) {
+        if (s.ptr == nullptr) {
+            return std::string();
+        }
+        return std::string(s.ptr, s.len);
+    }
+    /// Throws the error a `*_list_records` call reported in `code`, and
+    /// clamps its count `n`.
+    static void check_records(int32_t& n, int32_t code, const char* op) {
+        if (code != 0) {
+            throw Error(code, op);
+        }
+        if (n < 0)
+            n = 0;
+    }
+    static std::vector<Char> collect_chars(FfiCharList* list, const char* op) {
+        std::vector<Char> out;
+        try {
+            int32_t n = 0, code = 0;
+            const PdfOxideCharRecord* recs =
+                pdf_oxide_char_list_records(list, &n, &code);
+            check_records(n, code, op);
+            out.reserve(static_cast<std::size_t>(n));
+            for (int32_t i = 0; i < n; ++i) {
+                const PdfOxideCharRecord& r = recs[i];
+                Char c;
+                c.character = r.character;
+                c.bbox = Bbox{r.x, r.y, r.width, r.height};
+                c.font_name = borrowed_string(r.font_name, op);
+                c.font_size = r.font_size;
+                c.synthetic = r.synthetic != 0;
+                c.ascent = r.ascent;
+                c.descent = r.descent;
+                c.rendered_advance = r.rendered_advance;
+                c.sequence = r.sequence;
+                if (r.has_matrix) {
+                    std::array<float, 6> m{};
+                    std::copy(std::begin(r.matrix), std::end(r.matrix), m.begin());
+                    c.matrix = m;
+                }
+                if (r.has_font_ascent)
+                    c.font_ascent = r.font_ascent;
+                if (r.has_font_descent)
+                    c.font_descent = r.font_descent;
+                std::copy(std::begin(r.color), std::end(r.color), c.color.begin());
+                if (r.has_stroke_color) {
+                    std::array<float, 3> k{};
+                    std::copy(std::begin(r.stroke_color), std::end(r.stroke_color),
+                              k.begin());
+                    c.stroke_color = k;
+                }
+                c.render_mode = r.render_mode;
+                out.push_back(std::move(c));
+            }
+        } catch (...) {
+            pdf_oxide_char_list_free(list);
+            throw;
+        }
+        pdf_oxide_char_list_free(list);
+        return out;
+    }
     static std::vector<Word> collect_words(FfiWordList* list, const char* op) {
         std::vector<Word> out;
-        int32_t code = 0;
-        int32_t n = pdf_oxide_word_count(list);
-        out.reserve(n < 0 ? 0 : static_cast<std::size_t>(n));
         try {
+            int32_t n = 0, code = 0;
+            const PdfOxideWordRecord* recs =
+                pdf_oxide_word_list_records(list, &n, &code);
+            check_records(n, code, op);
+            out.reserve(static_cast<std::size_t>(n));
             for (int32_t i = 0; i < n; ++i) {
+                const PdfOxideWordRecord& r = recs[i];
                 Word w;
-                code = 0;
-                w.text = detail::take_string(pdf_oxide_word_get_text(list, i, &code),
-                                             code, op);
-                Bbox b{0, 0, 0, 0};
-                pdf_oxide_word_get_bbox(list, i, &b.x, &b.y, &b.width, &b.height,
-                                        &code);
-                w.bbox = b;
-                w.font_name = detail::take_string(
-                    pdf_oxide_word_get_font_name(list, i, &code), code, op);
-                w.font_size = pdf_oxide_word_get_font_size(list, i, &code);
-                w.bold = pdf_oxide_word_is_bold(list, i, &code);
-                w.sequence = pdf_oxide_word_get_sequence(list, i, &code);
-                w.rotation_degrees = pdf_oxide_word_get_rotation(list, i, &code);
+                w.text = borrowed_string(r.text, op);
+                w.bbox = Bbox{r.x, r.y, r.width, r.height};
+                w.font_name = borrowed_string(r.font_name, op);
+                w.font_size = r.font_size;
+                w.bold = r.is_bold != 0;
+                w.sequence = r.sequence;
+                w.rotation_degrees = r.rotation_degrees;
                 out.push_back(std::move(w));
             }
         } catch (...) {
@@ -1652,20 +2094,18 @@ class Document {
     }
     static std::vector<TextLine> collect_lines(FfiTextLineList* list, const char* op) {
         std::vector<TextLine> out;
-        int32_t code = 0;
-        int32_t n = pdf_oxide_line_count(list);
-        out.reserve(n < 0 ? 0 : static_cast<std::size_t>(n));
         try {
+            int32_t n = 0, code = 0;
+            const PdfOxideLineRecord* recs =
+                pdf_oxide_line_list_records(list, &n, &code);
+            check_records(n, code, op);
+            out.reserve(static_cast<std::size_t>(n));
             for (int32_t i = 0; i < n; ++i) {
+                const PdfOxideLineRecord& r = recs[i];
                 TextLine l;
-                code = 0;
-                l.text = detail::take_string(pdf_oxide_line_get_text(list, i, &code),
-                                             code, op);
-                Bbox b{0, 0, 0, 0};
-                pdf_oxide_line_get_bbox(list, i, &b.x, &b.y, &b.width, &b.height,
-                                        &code);
-                l.bbox = b;
-                l.word_count = pdf_oxide_line_get_word_count(list, i, &code);
+                l.text = borrowed_string(r.text, op);
+                l.bbox = Bbox{r.x, r.y, r.width, r.height};
+                l.word_count = r.word_count;
                 out.push_back(std::move(l));
             }
         } catch (...) {
@@ -1677,25 +2117,24 @@ class Document {
     }
     static std::vector<Table> collect_tables(FfiTableList* list, const char* op) {
         std::vector<Table> out;
-        int32_t code = 0;
-        int32_t n = pdf_oxide_table_count(list);
-        out.reserve(n < 0 ? 0 : static_cast<std::size_t>(n));
         try {
+            int32_t n = 0, code = 0;
+            const PdfOxideTableRecord* recs =
+                pdf_oxide_table_list_records(list, &n, &code);
+            check_records(n, code, op);
+            out.reserve(static_cast<std::size_t>(n));
             for (int32_t i = 0; i < n; ++i) {
+                const PdfOxideTableRecord& r = recs[i];
                 Table t;
-                code = 0;
-                t.row_count = pdf_oxide_table_get_row_count(list, i, &code);
-                t.col_count = pdf_oxide_table_get_col_count(list, i, &code);
-                t.has_header = pdf_oxide_table_has_header(list, i, &code);
-                t.cells.reserve(
-                    static_cast<std::size_t>(t.row_count < 0 ? 0 : t.row_count) *
-                    static_cast<std::size_t>(t.col_count < 0 ? 0 : t.col_count));
-                for (int r = 0; r < t.row_count; ++r) {
-                    for (int c = 0; c < t.col_count; ++c) {
-                        t.cells.push_back(detail::take_string(
-                            pdf_oxide_table_get_cell_text(list, i, r, c, &code), code,
-                            op));
-                    }
+                t.row_count = r.row_count;
+                t.col_count = r.col_count;
+                t.has_header = r.has_header != 0;
+                std::size_t cells =
+                    static_cast<std::size_t>(r.row_count < 0 ? 0 : r.row_count) *
+                    static_cast<std::size_t>(r.col_count < 0 ? 0 : r.col_count);
+                t.cells.reserve(cells);
+                for (std::size_t k = 0; k < cells; ++k) {
+                    t.cells.push_back(borrowed_string(r.cells[k], op));
                 }
                 out.push_back(std::move(t));
             }
@@ -1705,6 +2144,28 @@ class Document {
         }
         pdf_oxide_table_list_free(list);
         return out;
+    }
+    /// Fill `img`'s placement (bbox, rotation, matrix); throws Error on a
+    /// non-zero code. A false bbox return with code 0 means no placement.
+    static void read_image_placement(FfiImageList* list, int32_t i, Image& img,
+                                     const char* op) {
+        int32_t code = 0;
+        Bbox box{};
+        if (pdf_oxide_image_get_bbox(list, i, &box.x, &box.y, &box.width, &box.height,
+                                     &code)) {
+            img.bbox = box;
+        }
+        if (code != 0) {
+            throw Error(code, op);
+        }
+        img.rotation = pdf_oxide_image_get_rotation(list, i, &code);
+        if (code != 0) {
+            throw Error(code, op);
+        }
+        pdf_oxide_image_get_matrix(list, i, img.matrix.data(), &code);
+        if (code != 0) {
+            throw Error(code, op);
+        }
     }
     static std::vector<Image> collect_images(FfiImageList* list, const char* op) {
         std::vector<Image> out;
@@ -1727,6 +2188,7 @@ class Document {
                 std::uint8_t* p = pdf_oxide_image_get_data(list, i, &data_len, &code);
                 img.data = detail::take_bytes(
                     p, static_cast<std::size_t>(data_len < 0 ? 0 : data_len), code, op);
+                read_image_placement(list, i, img, op);
                 out.push_back(std::move(img));
             }
         } catch (...) {
@@ -1796,7 +2258,7 @@ class Document::Page {
     int index_;
 };
 
-inline Document::Page Document::page(int index) const {
+inline Document::Page Document::page(int index) const& {
     return Document::Page(this, index);
 }
 
@@ -1847,6 +2309,10 @@ class Pdf {
 
     /// Build a single-page PDF wrapping in-memory image `data`.
     static Pdf from_image_bytes(const std::vector<std::uint8_t>& data) {
+        // The C interface takes a 32-bit length: a longer input is refused.
+        if (data.size() > static_cast<std::size_t>(INT32_MAX)) {
+            throw Error(1, "Pdf::from_image_bytes");
+        }
         int32_t code = 0;
         ::Pdf* h =
             pdf_from_image_bytes(data.data(), static_cast<int32_t>(data.size()), &code);
@@ -1956,6 +2422,10 @@ struct EraseRect {
 };
 
 /// An open PDF for in-place editing (rotate/crop/redact/flatten/merge/save).
+///
+/// Threading: not shareable. Every call mutates the native handle, so calls on
+/// one DocumentEditor must be serialized by the caller; distinct editors are
+/// independent. See the README, "Threads and concurrency".
 /// Move-only; owns the native DocumentEditor handle and frees it on destruction.
 /// int32 status returns are treated as 0 = success; a non-zero status (or a set
 /// error_code) raises Error. The is_* query functions are exposed as bool
@@ -2010,11 +2480,11 @@ class DocumentEditor {
                                    "DocumentEditor::get_source_path");
     }
 
-    /// Producer (`/Info.Producer`).
-    std::string get_producer() const {
+    /// Producer (`/Info.Producer`); `std::nullopt` when the document has none.
+    std::optional<std::string> get_producer() const {
         int32_t code = 0;
-        return detail::take_string(document_editor_get_producer(ptr(), &code), code,
-                                   "DocumentEditor::get_producer");
+        return detail::take_optional_string(document_editor_get_producer(ptr(), &code),
+                                            code, "DocumentEditor::get_producer");
     }
 
     /// Set the producer (`/Info.Producer`).
@@ -2025,11 +2495,13 @@ class DocumentEditor {
         }
     }
 
-    /// Creation date (`/Info.CreationDate`, raw PDF date string).
-    std::string get_creation_date() const {
+    /// Creation date (`/Info.CreationDate`, raw PDF date string);
+    /// `std::nullopt` when the document has none.
+    std::optional<std::string> get_creation_date() const {
         int32_t code = 0;
-        return detail::take_string(document_editor_get_creation_date(ptr(), &code),
-                                   code, "DocumentEditor::get_creation_date");
+        return detail::take_optional_string(
+            document_editor_get_creation_date(ptr(), &code), code,
+            "DocumentEditor::get_creation_date");
     }
 
     /// Set the creation date (raw PDF date string, e.g. `D:20260421120000Z`).
@@ -3018,6 +3490,15 @@ class DocumentBuilder {
         return op1(pdf_document_builder_language(ptr(), lang.c_str(), &c()),
                    "language");
     }
+    /// Register a named destination: `name` goes to page `page_index`
+    /// (0-based). A `PageBuilder::link_named` link must name a registered
+    /// destination, or `build()` fails rather than write a dead link.
+    DocumentBuilder& named_destination(const std::string& name,
+                                       std::size_t page_index) {
+        return op1(pdf_document_builder_named_destination(ptr(), name.c_str(),
+                                                          page_index, &c()),
+                   "named_destination");
+    }
     DocumentBuilder& role_map(const std::string& custom, const std::string& standard) {
         return op1(pdf_document_builder_role_map(ptr(), custom.c_str(),
                                                  standard.c_str(), &c()),
@@ -3187,6 +3668,10 @@ class Certificate {
     /// unlocking it with `password`.
     static Certificate load_from_bytes(const std::vector<std::uint8_t>& data,
                                        const std::string& password = "") {
+        // The C interface takes a 32-bit length: a longer input is refused.
+        if (data.size() > static_cast<std::size_t>(INT32_MAX)) {
+            throw Error(1, "Certificate::load_from_bytes");
+        }
         int32_t code = 0;
         void* h = pdf_certificate_load_from_bytes(
             data.data(), static_cast<int32_t>(data.size()),
@@ -3245,7 +3730,7 @@ class Certificate {
     bool is_valid() const {
         int32_t code = 0;
         int32_t r = pdf_certificate_is_valid(ptr(), &code);
-        if (r < 0) {
+        if (code != 0) {
             throw Error(code, "Certificate::is_valid");
         }
         return r == 1;
@@ -3355,7 +3840,11 @@ class Timestamp {
         return a;
     }
 
-    /// Verify the timestamp token's internal consistency.
+    /// Verify the timestamp token: the TSA's signature and the token's
+    /// messageDigest. Returns false when a check fails (a tampered token or the
+    /// wrong key); throws when no verdict can be reached (a bare TSTInfo with no
+    /// CMS wrapper, a token whose signed content is not a TSTInfo, or a signer
+    /// algorithm the library cannot judge).
     bool verify() const {
         int32_t code = 0;
         bool ok = pdf_timestamp_verify(ptr(), &code);
@@ -3399,25 +3888,27 @@ class SignatureInfo {
         return SignatureInfo(h);
     }
 
-    /// Signer common name.
-    std::string signer_name() const {
+    /// Signer common name; `std::nullopt` when the signature has none.
+    std::optional<std::string> signer_name() const {
         int32_t code = 0;
-        return detail::take_string(pdf_signature_get_signer_name(ptr(), &code), code,
-                                   "SignatureInfo::signer_name");
+        return detail::take_optional_string(pdf_signature_get_signer_name(ptr(), &code),
+                                            code, "SignatureInfo::signer_name");
     }
 
-    /// Stated signing reason.
-    std::string signing_reason() const {
+    /// Stated signing reason; `std::nullopt` when the signature has none.
+    std::optional<std::string> signing_reason() const {
         int32_t code = 0;
-        return detail::take_string(pdf_signature_get_signing_reason(ptr(), &code), code,
-                                   "SignatureInfo::signing_reason");
+        return detail::take_optional_string(
+            pdf_signature_get_signing_reason(ptr(), &code), code,
+            "SignatureInfo::signing_reason");
     }
 
-    /// Stated signing location.
-    std::string signing_location() const {
+    /// Stated signing location; `std::nullopt` when the signature has none.
+    std::optional<std::string> signing_location() const {
         int32_t code = 0;
-        return detail::take_string(pdf_signature_get_signing_location(ptr(), &code),
-                                   code, "SignatureInfo::signing_location");
+        return detail::take_optional_string(
+            pdf_signature_get_signing_location(ptr(), &code), code,
+            "SignatureInfo::signing_location");
     }
 
     /// Signing time as Unix epoch seconds.
@@ -3480,20 +3971,30 @@ class SignatureInfo {
         return ok;
     }
 
-    /// Run the signer-attributes crypto check. Returns the raw tri-state code
-    /// (1 = valid, 0 = invalid, -1 = unknown/unsupported).
+    /// Run the signer-attributes crypto check: 1 = valid, 0 = invalid. Throws
+    /// Error when no verdict can be reached (a CMS blob that does not parse, an
+    /// algorithm the library cannot judge, or a build without signatures).
     int verify() const {
         int32_t code = 0;
-        return pdf_signature_verify(ptr(), &code);
+        int verdict = pdf_signature_verify(ptr(), &code);
+        if (code != 0) {
+            throw Error(code, "SignatureInfo::verify");
+        }
+        return verdict;
     }
 
-    /// End-to-end detached verification against the full PDF bytes. Returns the
-    /// raw tri-state code (1 = valid, 0 = invalid, -1 = unknown/unsupported).
+    /// End-to-end detached verification against the full PDF bytes: 1 = valid,
+    /// 2 = valid for the signed revision but the file was updated after it,
+    /// 0 = invalid. Throws Error when no verdict can be reached, as verify() does.
     int verify_detached(const std::vector<std::uint8_t>& pdf_data) const {
         int32_t code = 0;
-        return pdf_signature_verify_detached(
+        int verdict = pdf_signature_verify_detached(
             ptr(), pdf_data.data(), static_cast<std::uintptr_t>(pdf_data.size()),
             &code);
+        if (code != 0) {
+            throw Error(code, "SignatureInfo::verify_detached");
+        }
+        return verdict;
     }
 
     /// Free the native handle now (idempotent). RAII also frees at scope exit.
@@ -3819,6 +4320,30 @@ class PdfXResults {
         }
         return out;
     }
+    /// Conformance warnings.
+    std::vector<std::string> warnings() const {
+        std::vector<std::string> out;
+        int32_t n = pdf_pdf_x_warning_count(ptr());
+        for (int32_t i = 0; i < n; ++i) {
+            int32_t code = 0;
+            out.push_back(detail::take_string(pdf_pdf_x_get_warning(ptr(), i, &code),
+                                              code, "PdfXResults::warnings"));
+        }
+        return out;
+    }
+    /// The rules the validator did not check: their absence from errors() is
+    /// no pass.
+    std::vector<std::string> unchecked_rules() const {
+        std::vector<std::string> out;
+        int32_t n = pdf_pdf_x_unchecked_rule_count(ptr());
+        for (int32_t i = 0; i < n; ++i) {
+            int32_t code = 0;
+            out.push_back(
+                detail::take_string(pdf_pdf_x_get_unchecked_rule(ptr(), i, &code), code,
+                                    "PdfXResults::unchecked_rules"));
+        }
+        return out;
+    }
 
     void close() { handle_.reset(); }
 
@@ -3869,17 +4394,20 @@ inline PdfXResults Document::validate_pdf_x(int level) const {
     return PdfXResults::from_handle(h);
 }
 
-inline Dss Document::get_dss() const {
+inline std::optional<Dss> Document::get_dss() const {
     int32_t code = 0;
     void* h = pdf_document_get_dss(ptr(), &code);
     if (h == nullptr) {
-        throw Error(code, "Document::get_dss");
+        if (code != 0) {
+            throw Error(code, "Document::get_dss");
+        }
+        return std::nullopt;
     }
     return Dss::from_handle(h);
 }
 
 inline int Document::sign(const Certificate& cert, const std::string& reason,
-                          const std::string& location) const {
+                          const std::string& location) {
     int32_t code = 0;
     int32_t r = pdf_document_sign(ptr(), cert.handle_get(),
                                   reason.empty() ? nullptr : reason.c_str(),
@@ -3922,6 +4450,28 @@ inline std::vector<std::uint8_t> sign_bytes(const std::vector<std::uint8_t>& pdf
                        cert.handle_get(), reason.empty() ? nullptr : reason.c_str(),
                        location.empty() ? nullptr : location.c_str(), &out_len, &code);
     return detail::take_bytes(p, static_cast<std::size_t>(out_len), code, "sign_bytes");
+}
+
+/// Sign raw PDF bytes into the document's existing, empty signature field
+/// named `field_name` (its fully qualified name: its ancestors' names and its
+/// own, joined by periods), returning the signed PDF. The field's seed values
+/// (/SV) are checked and its lock (/Lock) recorded. A field the document does
+/// not have, one that is not a signature field or one already signed throws
+/// `Error`; the signature never goes into a new field instead.
+inline std::vector<std::uint8_t>
+sign_bytes_into_field(const std::vector<std::uint8_t>& pdf_data,
+                      const Certificate& cert, const std::string& field_name,
+                      const std::string& reason = "",
+                      const std::string& location = "") {
+    int32_t code = 0;
+    std::uintptr_t out_len = 0;
+    std::uint8_t* p = pdf_sign_bytes_into_field(
+        pdf_data.data(), static_cast<std::uintptr_t>(pdf_data.size()),
+        cert.handle_get(), field_name.c_str(),
+        reason.empty() ? nullptr : reason.c_str(),
+        location.empty() ? nullptr : location.c_str(), &out_len, &code);
+    return detail::take_bytes(p, static_cast<std::size_t>(out_len), code,
+                              "sign_bytes_into_field");
 }
 
 /// Sign raw PDF bytes at a PAdES baseline `level` (0=B-B 1=B-T 2=B-LT). `tsa_url`

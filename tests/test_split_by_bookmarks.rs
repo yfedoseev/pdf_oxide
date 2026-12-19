@@ -1,4 +1,4 @@
-//! Integration: end-to-end #482 doc-bound split on a real fixture.
+//! Integration: end-to-end an earlier report doc-bound split on a real fixture.
 //!
 //! The pure stages (flatten/collect/build) are exhaustively unit-tested
 //! in `src/split_bookmarks.rs`. This proves the *glue* — outline parse →

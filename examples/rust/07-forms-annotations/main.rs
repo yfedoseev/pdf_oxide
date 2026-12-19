@@ -1,7 +1,7 @@
-// Extract annotations from a PDF page.
-// (Form fields are accessible via DocumentEditor — see the editor examples.)
-// Run: cargo run --example tutorial_forms_annotations -- tests/fixtures/simple.pdf
+// List the form fields of a PDF and the annotations of each page.
+// Run: cargo run --example tutorial_forms_annotations -- tests/fixtures/forms_annotations.pdf
 
+use pdf_oxide::extractors::forms::{FieldValue, FormExtractor};
 use pdf_oxide::PdfDocument;
 use std::env;
 
@@ -11,6 +11,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .expect("Usage: tutorial_forms_annotations <file.pdf>");
     let doc = PdfDocument::open(&path)?;
     println!("Opened: {}", path);
+
+    // Form fields belong to the document, not to a page.
+    let fields = FormExtractor::extract_fields(&doc)?;
+    println!("\n--- Form Fields ({}) ---", fields.len());
+    for f in &fields {
+        let value = match &f.value {
+            FieldValue::Text(s) | FieldValue::Name(s) => s.clone(),
+            FieldValue::Boolean(b) => b.to_string(),
+            FieldValue::Array(v) => v.join(", "),
+            FieldValue::None => String::new(),
+        };
+        println!("  Name: {:<20} Value: \"{}\"", f.full_name, value);
+    }
 
     let pages = doc.page_count()?;
     for page in 0..pages {

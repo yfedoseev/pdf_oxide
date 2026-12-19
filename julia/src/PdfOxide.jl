@@ -8,6 +8,10 @@
 # test/runtests.jl (one test per public method).
 module PdfOxide
 
+# The warning array crosses the C ABI as JSON and is parsed here.
+using JSON
+import Libdl
+
 export PdfDocument, PdfPage, Pdf, PdfOxideError, PdfVersion
 export open_document, open_from_bytes, open_with_password
 export page_count, version, is_encrypted, has_structure_tree
@@ -15,10 +19,11 @@ export extract_text,
     to_plain_text, to_markdown, to_html, to_markdown_all, extract_structured_json
 export to_html_all, to_plain_text_all, authenticate, page, text, markdown, html, plain_text
 export from_markdown, from_html, from_text, save, to_bytes, close!
-export Bbox, Char, Word, TextLine, Table
+export Bbox, TextChar, Word, TextLine, Table
 export extract_chars, extract_words, extract_text_lines, extract_tables, cell
-export Font, Image, Annotation, Path, SearchResult
-export embedded_fonts, embedded_images, page_annotations, extract_paths, search, search_all
+export Font, Image, ImageHandle, Annotation, Path, SearchResult
+export embedded_fonts,
+    embedded_images, page_image_handles, page_annotations, extract_paths, search, search_all
 export prepare_search, clear_search_index
 export RenderedImage,
     render_page,
@@ -48,6 +53,7 @@ export DocumentBuilder, PageBuilder, EmbeddedFont
 export embedded_font_from_file, embedded_font_from_bytes
 export set_title, set_author, set_subject, set_keywords, set_creator
 export on_open, language, role_map, register_embedded_font, tagged_pdf_ua1
+export named_destination
 export a4_page, letter_page, build, save_encrypted_builder, to_bytes_encrypted
 export font, at, heading, paragraph, space, horizontal_rule
 export link_url, link_page, link_named, link_javascript, on_close
@@ -69,7 +75,8 @@ export set_log_level, get_log_level
 export Certificate, certificate_load_from_bytes, certificate_load_from_pem
 export certificate_get_subject, certificate_get_issuer, certificate_get_serial
 export certificate_get_validity, certificate_is_valid
-export sign_bytes, sign_bytes_pades, sign_bytes_pades_opts, PadesSignOptionsC
+export sign_bytes,
+    sign_bytes_into_field, sign_bytes_pades, sign_bytes_pades_opts, PadesSignOptionsC
 export SignatureInfo
 export signature_get_signer_name, signature_get_signing_reason
 export signature_get_signing_location, signature_get_signing_time
@@ -86,7 +93,7 @@ export dss_get_cert, dss_get_crl, dss_get_ocsp
 export PdfAResults, UaResults, PdfXResults
 export validate_pdf_a, validate_pdf_ua, validate_pdf_x
 export validatePdfA, validatePdfUa, validatePdfX
-export is_compliant, is_accessible, errors, warnings, ua_stats
+export is_compliant, is_accessible, errors, warnings, ua_stats, unchecked_rules
 export pdf_a_error_count, pdf_a_warning_count, pdf_ua_error_count
 export pdf_ua_warning_count, pdf_x_error_count
 # Phase-7: barcodes/QR, OCR, render variants, redaction, image/HTML-CSS/merge
@@ -101,6 +108,8 @@ export Renderer, create_renderer, estimate_render_time
 export redaction_add, redaction_count, redaction_apply, redaction_scrub_metadata
 export from_image, from_image_bytes, from_html_css, from_html_css_with_fonts, merge_pdfs
 export page_get_width, page_get_height, page_get_rotation
+export page_get_media_box, page_get_crop_box, page_get_art_box, page_get_bleed_box
+export page_get_trim_box
 export ElementList, page_get_elements, element_count
 export add_timestamp
 # Phase-8 (final coverage): office I/O, in-rect extractors, auto extraction,
@@ -113,14 +122,18 @@ export extract_tables_in_rect, extract_images_in_rect
 export extract_text_auto, extract_all_text, extract_page_auto
 export classify_page, classify_document
 export structured_warnings, take_structured_warnings
+export structured_warnings_json, take_structured_warnings_json
+export Warning, WARNING_CATEGORIES, is_document_scoped, parse_warnings
 export erase_header, erase_footer, erase_artifacts
 export remove_headers, remove_footers, remove_artifacts
 export FormField, get_form_fields, form_field_count
 export form_field_name, form_field_value, form_field_type
 export form_field_is_readonly, form_field_is_required
-export export_form_data_to_bytes, import_form_data
-export import_fdf_bytes, import_xfdf_bytes, form_import_from_file
+export export_form_data_to_bytes
+export import_fdf_bytes, import_xfdf_bytes
 export get_outline, get_page_labels, get_xmp_metadata, get_source_bytes
+export DocumentInfo, get_document_info
+export get_viewer_settings, get_open_action
 export has_xfa, get_page_count, plan_split_by_bookmarks
 export sign, get_signature, get_signature_count, verify_all_signatures
 export has_timestamp, document_convert_to_pdf_a
@@ -129,30 +142,77 @@ export annotation_is_hidden, annotation_is_marked_deleted, annotation_is_printab
 export annotation_is_read_only
 export highlight_quad_points_count, highlight_quad_point
 export link_annotation_uri, text_annotation_icon_name, annotations_to_json
-export element_type, element_text, element_rect, element_page_rect, elements_to_json
+export element_type,
+    element_text, element_provenance, element_rect, element_page_rect, elements_to_json
 export fonts_to_json, font_size, search_results_to_json
 export crypto_active_provider, crypto_cbom, crypto_fips_available, crypto_inventory
 export crypto_policy, crypto_set_policy, crypto_use_fips
 export model_manifest, prefetch_available, prefetch_models
 export set_max_ops_per_stream, set_preserve_unmapped_glyphs
 
-# Native library resolution: PDF_OXIDE_LIB_PATH (full path) -> PDF_OXIDE_LIB_DIR
-# -> common build dirs -> bare name (system loader).
+include("install.jl")
+
+# Native library resolution, in order: PDF_OXIDE_LIB_PATH (full path; an error
+# if it is set to a missing file) -> PDF_OXIDE_LIB_DIR -> the library
+# deps/build.jl installed for this version -> common build dirs -> the system
+# loader. When none yields a library, loading the package fails with the
+# command that installs it, instead of the first ccall failing.
 function _libpath()
     p = get(ENV, "PDF_OXIDE_LIB_PATH", "")
-    !isempty(p) && isfile(p) && return p
-    name =
-        Sys.isapple() ? "libpdf_oxide.dylib" :
-        Sys.iswindows() ? "pdf_oxide.dll" : "libpdf_oxide.so"
-    for dir in (get(ENV, "PDF_OXIDE_LIB_DIR", ""), "../target/release", "target/release")
-        isempty(dir) && continue
-        cand = joinpath(dir, name)
+    if !isempty(p)
+        isfile(p) || error("PDF_OXIDE_LIB_PATH is set to $p, which does not exist.")
+        return p
+    end
+    name = _lib_name()
+    searched = String[]
+    installed = installed_library_path()
+    for cand in (
+        isempty(get(ENV, "PDF_OXIDE_LIB_DIR", "")) ? nothing :
+        joinpath(ENV["PDF_OXIDE_LIB_DIR"], name),
+        installed,
+        joinpath("..", "target", "release", name),
+        joinpath("target", "release", name),
+    )
+        cand === nothing && continue
+        push!(searched, cand)
         isfile(cand) && return cand
     end
-    return name  # let the system loader find it
+    isempty(Libdl.find_library(name)) || return name  # the system loader finds it
+    error(
+        "The pdf_oxide native library ($name) was not found. Install it for this " *
+        "package version with:\n\n    import Pkg; Pkg.build(\"PdfOxide\")\n\n" *
+        "or set PDF_OXIDE_LIB_PATH to a library you built. Searched: " *
+        join(searched, ", ") *
+        ", then the system loader.",
+    )
 end
 
-const LIB = _libpath()
+# The library path is resolved when the package is loaded, not when it is
+# precompiled: a `const` here baked in whatever `PDF_OXIDE_LIB_PATH` /
+# `PDF_OXIDE_LIB_DIR` held at the first load, and later changes were ignored
+# until the package was recompiled.
+LIB = ""
+
+function __init__()
+    global LIB = _libpath()
+    ptr = ccall((:pdf_oxide_version, LIB), Ptr{UInt8}, ())
+    loaded = ptr == C_NULL ? "(unknown)" : unsafe_string(ptr)
+    ptr == C_NULL || ccall((:free_string, LIB), Cvoid, (Ptr{UInt8},), ptr)
+    msg = _version_mismatch(loaded, LIB)
+    msg === nothing || error(msg)
+end
+
+# Why the library at `path` cannot be used with this package, or `nothing`. A
+# library of another version (an exported development build in
+# PDF_OXIDE_LIB_PATH or PDF_OXIDE_LIB_DIR, a stale system copy) does not match
+# the functions this package binds, so it is refused rather than called.
+function _version_mismatch(loaded::AbstractString, path::AbstractString)
+    expected = string(_package_version())
+    loaded == expected && return nothing
+    return "The pdf_oxide native library at $path is version $loaded, but this package is " *
+           "version $expected. Point PDF_OXIDE_LIB_PATH or PDF_OXIDE_LIB_DIR at a $expected " *
+           "library, or unset them to use the one the package installed."
+end
 
 """Thrown on any non-success C-ABI error code."""
 struct PdfOxideError <: Exception
@@ -177,6 +237,17 @@ function _take_string(ptr::Ptr{UInt8}, code::Int32, op::String)
     return s
 end
 
+# A C string return that may be absent: the C ABI signals "no value" with a
+# null return and code 0, and a failure with a null return and a non-zero
+# code. Absent gives `nothing`; a failure throws.
+function _take_optional_string(ptr::Ptr{UInt8}, code::Int32, op::String)
+    if ptr == C_NULL
+        code != 0 && throw(PdfOxideError(code, op))
+        return nothing
+    end
+    return _take_string(ptr, code, op)
+end
+
 # ── Document ──────────────────────────────────────────────────────────────────
 mutable struct PdfDocument
     handle::Ptr{Cvoid}
@@ -196,7 +267,31 @@ function close!(d::PdfDocument)
     return nothing
 end
 
-_doc(d::PdfDocument) = (d.handle == C_NULL && error("PdfDocument is closed"); d.handle)
+# A `ccall` that is handed the document itself, not its raw pointer, keeps the
+# document reachable for the whole call (`cconvert`), so the finalizer cannot run
+# `close!` while the library is still using the handle.
+Base.cconvert(::Type{Ptr{Cvoid}}, d::PdfDocument) = d
+Base.unsafe_convert(::Type{Ptr{Cvoid}}, d::PdfDocument) = d.handle
+
+# NUL-terminated copies of `strings` and the C pointers into them. A string
+# that is not a `String` (a `SubString`, say) is copied, and that copy is
+# referenced only from `rooted`: the caller must `GC.@preserve rooted` for the
+# whole `ccall`, or the collector may free the copy under the pointer.
+function _cstring_array(strings)
+    rooted = [Base.cconvert(Cstring, s) for s in strings]
+    pointers = Cstring[Base.unsafe_convert(Cstring, r) for r in rooted]
+    return rooted, pointers
+end
+
+# Throw an ArgumentError unless `values` holds `want` elements: the library
+# reads exactly that many from the array it is given.
+function _require_length(values, want::Integer, what::AbstractString)
+    length(values) == want ||
+        throw(ArgumentError("$what has $(length(values)) elements, expected $want"))
+    return nothing
+end
+
+_doc(d::PdfDocument) = (d.handle == C_NULL && error("PdfDocument is closed"); d)
 
 """Open a PDF from a filesystem path (optionally password-protected)."""
 function open_document(
@@ -362,12 +457,15 @@ struct Bbox
     height::Float64
 end
 
-"""A single extracted glyph: its `character` (codepoint), `bbox`, `font_name`, `font_size`."""
-struct Char
+"""A single extracted glyph: its `character` (codepoint), `bbox`, `font_name`, `font_size`,
+and `synthetic`, true for a character the library inserted (the space at a `TJ` word gap)
+and false for every character the content stream shows."""
+struct TextChar
     character::UInt32
     bbox::Bbox
     font_name::String
     font_size::Float64
+    synthetic::Bool
 end
 
 """
@@ -412,45 +510,6 @@ end
 """Cell text at (0-based) `row`, `col`."""
 cell(t::Table, row::Integer, col::Integer) = t.cells[Int(row)+1, Int(col)+1]
 
-# Read a list bbox out-param into a Bbox value.
-# bbox readers — one per C function, generated with @eval so each ccall uses a
-# LITERAL symbol (ccall forbids a variable function name).
-for (jl_fn, c_fn) in (
-    (:_bbox_char, :pdf_oxide_char_get_bbox),
-    (:_bbox_word, :pdf_oxide_word_get_bbox),
-    (:_bbox_line, :pdf_oxide_line_get_bbox),
-)
-    @eval function $jl_fn(list::Ptr{Cvoid}, index::Integer, op::String)
-        x = Ref{Float32}(0)
-        y = Ref{Float32}(0)
-        w = Ref{Float32}(0)
-        h = Ref{Float32}(0)
-        code = Ref{Int32}(0)
-        ccall(
-            ($(QuoteNode(c_fn)), LIB),
-            Cvoid,
-            (
-                Ptr{Cvoid},
-                Int32,
-                Ref{Float32},
-                Ref{Float32},
-                Ref{Float32},
-                Ref{Float32},
-                Ref{Int32},
-            ),
-            list,
-            Int32(index),
-            x,
-            y,
-            w,
-            h,
-            code,
-        )
-        code[] != 0 && throw(PdfOxideError(code[], op))
-        return Bbox(Float64(x[]), Float64(y[]), Float64(w[]), Float64(h[]))
-    end
-end
-
 # Element-list openers — one per entry point (NULL on error -> throw).
 for (jl_fn, c_fn) in (
     (:_open_chars, :pdf_document_extract_chars),
@@ -473,224 +532,145 @@ for (jl_fn, c_fn) in (
     end
 end
 
-"""Extract glyphs from a (0-based) page as a `Vector{Char}`."""
-function extract_chars(d::PdfDocument, page::Integer)
-    list = _open_chars(d, page, "extract_chars")
+# ── Whole-list records ──────────────────────────────────────────────────────────
+# `pdf_oxide_*_list_records` answer every word, character, line or table of a list
+# in one call: an array of plain structs whose strings are borrowed from the list
+# (pointer and length, no NUL) until it is freed. These mirror the C structs.
+
+"""`PdfOxideStr`: `len` UTF-8 bytes at `ptr`; `ptr` null when absent."""
+struct _StrRec
+    ptr::Ptr{UInt8}
+    len::Csize_t
+end
+
+"""`PdfOxideWordRecord`."""
+struct _WordRec
+    sequence::Int64
+    text::_StrRec
+    font_name::_StrRec
+    x::Float32
+    y::Float32
+    width::Float32
+    height::Float32
+    font_size::Float32
+    rotation_degrees::Float32
+    is_bold::UInt8
+end
+
+"""`PdfOxideCharRecord`."""
+struct _CharRec
+    sequence::UInt64
+    font_name::_StrRec
+    character::UInt32
+    x::Float32
+    y::Float32
+    width::Float32
+    height::Float32
+    font_size::Float32
+    ascent::Float32
+    descent::Float32
+    rendered_advance::Float32
+    matrix::NTuple{6,Float32}
+    font_ascent::Float32
+    font_descent::Float32
+    synthetic::UInt8
+    has_matrix::UInt8
+    has_font_ascent::UInt8
+    has_font_descent::UInt8
+    color::NTuple{3,Float32}
+    stroke_color::NTuple{3,Float32}
+    render_mode::UInt8
+    has_stroke_color::UInt8
+end
+
+"""`PdfOxideLineRecord`."""
+struct _LineRec
+    text::_StrRec
+    x::Float32
+    y::Float32
+    width::Float32
+    height::Float32
+    word_count::Int32
+end
+
+"""`PdfOxideTableRecord`: `row_count × col_count` cells, row by row."""
+struct _TableRec
+    cells::Ptr{_StrRec}
+    row_count::Int32
+    col_count::Int32
+    has_header::UInt8
+end
+
+# Every record of an open list, read in one call.
+for (jl_fn, c_fn, R) in (
+    (:_word_records, :pdf_oxide_word_list_records, :_WordRec),
+    (:_char_records, :pdf_oxide_char_list_records, :_CharRec),
+    (:_line_records, :pdf_oxide_line_list_records, :_LineRec),
+    (:_table_records, :pdf_oxide_table_list_records, :_TableRec),
+)
+    @eval function $jl_fn(list::Ptr{Cvoid}, op::String)
+        n = Ref{Int32}(0)
+        code = Ref{Int32}(0)
+        p = ccall(
+            ($(QuoteNode(c_fn)), LIB),
+            Ptr{$R},
+            (Ptr{Cvoid}, Ref{Int32}, Ref{Int32}),
+            list,
+            n,
+            code,
+        )
+        code[] != 0 && throw(PdfOxideError(code[], op))
+        return [unsafe_load(p, k) for k = 1:max(Int(n[]), 0)]
+    end
+end
+
+# A string borrowed from a list. An absent one (a table cell past the end of its
+# row) reads as empty, in every binding.
+function _borrowed_string(s::_StrRec, op::String)
+    s.ptr == C_NULL && return ""
+    return unsafe_string(s.ptr, s.len)
+end
+
+_record_bbox(r) = Bbox(Float64(r.x), Float64(r.y), Float64(r.width), Float64(r.height))
+
+# A character list as `TextChar`s; frees the list.
+function _chars_from_list(list::Ptr{Cvoid}, op::String)
     try
-        n = ccall((:pdf_oxide_char_count, LIB), Int32, (Ptr{Cvoid},), list)
-        out = Vector{Char}(undef, n < 0 ? 0 : Int(n))
-        for i = 0:(Int(n)-1)
-            code = Ref{Int32}(0)
-            cp = ccall(
-                (:pdf_oxide_char_get_char, LIB),
-                UInt32,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                code,
-            )
-            code[] != 0 && throw(PdfOxideError(code[], "extract_chars"))
-            bb = _bbox_char(list, i, "extract_chars")
-            fcode = Ref{Int32}(0)
-            fptr = ccall(
-                (:pdf_oxide_char_get_font_name, LIB),
-                Ptr{UInt8},
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                fcode,
-            )
-            font = _take_string(fptr, fcode[], "extract_chars")
-            scode = Ref{Int32}(0)
-            fs = ccall(
-                (:pdf_oxide_char_get_font_size, LIB),
-                Float32,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                scode,
-            )
-            scode[] != 0 && throw(PdfOxideError(scode[], "extract_chars"))
-            out[i+1] = Char(cp, bb, font, Float64(fs))
-        end
-        return out
+        return [
+            TextChar(
+                r.character,
+                _record_bbox(r),
+                _borrowed_string(r.font_name, op),
+                Float64(r.font_size),
+                r.synthetic != 0,
+            ) for r in _char_records(list, op)
+        ]
     finally
         ccall((:pdf_oxide_char_list_free, LIB), Cvoid, (Ptr{Cvoid},), list)
     end
 end
 
+"""Extract glyphs from a (0-based) page as a `Vector{TextChar}`."""
+function extract_chars(d::PdfDocument, page::Integer)
+    return _chars_from_list(_open_chars(d, page, "extract_chars"), "extract_chars")
+end
+
 """Extract words from a (0-based) page as a `Vector{Word}`."""
 function extract_words(d::PdfDocument, page::Integer)
-    list = _open_words(d, page, "extract_words")
-    try
-        n = ccall((:pdf_oxide_word_count, LIB), Int32, (Ptr{Cvoid},), list)
-        out = Vector{Word}(undef, n < 0 ? 0 : Int(n))
-        for i = 0:(Int(n)-1)
-            tcode = Ref{Int32}(0)
-            tptr = ccall(
-                (:pdf_oxide_word_get_text, LIB),
-                Ptr{UInt8},
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                tcode,
-            )
-            txt = _take_string(tptr, tcode[], "extract_words")
-            bb = _bbox_word(list, i, "extract_words")
-            fcode = Ref{Int32}(0)
-            fptr = ccall(
-                (:pdf_oxide_word_get_font_name, LIB),
-                Ptr{UInt8},
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                fcode,
-            )
-            font = _take_string(fptr, fcode[], "extract_words")
-            scode = Ref{Int32}(0)
-            fs = ccall(
-                (:pdf_oxide_word_get_font_size, LIB),
-                Float32,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                scode,
-            )
-            scode[] != 0 && throw(PdfOxideError(scode[], "extract_words"))
-            bcode = Ref{Int32}(0)
-            bold = ccall(
-                (:pdf_oxide_word_is_bold, LIB),
-                Bool,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                bcode,
-            )
-            bcode[] != 0 && throw(PdfOxideError(bcode[], "extract_words"))
-            qcode = Ref{Int32}(0)
-            seq = ccall(
-                (:pdf_oxide_word_get_sequence, LIB),
-                Int64,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                qcode,
-            )
-            qcode[] != 0 && throw(PdfOxideError(qcode[], "extract_words"))
-            rcode = Ref{Int32}(0)
-            rot = ccall(
-                (:pdf_oxide_word_get_rotation, LIB),
-                Float32,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                rcode,
-            )
-            rcode[] != 0 && throw(PdfOxideError(rcode[], "extract_words"))
-            out[i+1] = Word(txt, bb, font, Float64(fs), bold, seq, Float64(rot))
-        end
-        return out
-    finally
-        ccall((:pdf_oxide_word_list_free, LIB), Cvoid, (Ptr{Cvoid},), list)
-    end
+    return _words_from_list(_open_words(d, page, "extract_words"), "extract_words")
 end
 
 """Extract text lines from a (0-based) page as a `Vector{TextLine}`."""
 function extract_text_lines(d::PdfDocument, page::Integer)
-    list = _open_lines(d, page, "extract_text_lines")
-    try
-        n = ccall((:pdf_oxide_line_count, LIB), Int32, (Ptr{Cvoid},), list)
-        out = Vector{TextLine}(undef, n < 0 ? 0 : Int(n))
-        for i = 0:(Int(n)-1)
-            tcode = Ref{Int32}(0)
-            tptr = ccall(
-                (:pdf_oxide_line_get_text, LIB),
-                Ptr{UInt8},
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                tcode,
-            )
-            txt = _take_string(tptr, tcode[], "extract_text_lines")
-            bb = _bbox_line(list, i, "extract_text_lines")
-            wcode = Ref{Int32}(0)
-            wc = ccall(
-                (:pdf_oxide_line_get_word_count, LIB),
-                Int32,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                wcode,
-            )
-            wcode[] != 0 && throw(PdfOxideError(wcode[], "extract_text_lines"))
-            out[i+1] = TextLine(txt, bb, Int(wc))
-        end
-        return out
-    finally
-        ccall((:pdf_oxide_line_list_free, LIB), Cvoid, (Ptr{Cvoid},), list)
-    end
+    return _lines_from_list(
+        _open_lines(d, page, "extract_text_lines"),
+        "extract_text_lines",
+    )
 end
 
 """Extract tables from a (0-based) page as a `Vector{Table}`."""
 function extract_tables(d::PdfDocument, page::Integer)
-    list = _open_tables(d, page, "extract_tables")
-    try
-        n = ccall((:pdf_oxide_table_count, LIB), Int32, (Ptr{Cvoid},), list)
-        out = Vector{Table}(undef, n < 0 ? 0 : Int(n))
-        for i = 0:(Int(n)-1)
-            rcode = Ref{Int32}(0)
-            rows = ccall(
-                (:pdf_oxide_table_get_row_count, LIB),
-                Int32,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                rcode,
-            )
-            rcode[] != 0 && throw(PdfOxideError(rcode[], "extract_tables"))
-            ccode = Ref{Int32}(0)
-            cols = ccall(
-                (:pdf_oxide_table_get_col_count, LIB),
-                Int32,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                ccode,
-            )
-            ccode[] != 0 && throw(PdfOxideError(ccode[], "extract_tables"))
-            hcode = Ref{Int32}(0)
-            hdr = ccall(
-                (:pdf_oxide_table_has_header, LIB),
-                Bool,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                hcode,
-            )
-            hcode[] != 0 && throw(PdfOxideError(hcode[], "extract_tables"))
-            nr = rows < 0 ? 0 : Int(rows)
-            nc = cols < 0 ? 0 : Int(cols)
-            cells = Matrix{String}(undef, nr, nc)
-            for r = 0:(nr-1), c = 0:(nc-1)
-                xcode = Ref{Int32}(0)
-                cptr = ccall(
-                    (:pdf_oxide_table_get_cell_text, LIB),
-                    Ptr{UInt8},
-                    (Ptr{Cvoid}, Int32, Int32, Int32, Ref{Int32}),
-                    list,
-                    Int32(i),
-                    Int32(r),
-                    Int32(c),
-                    xcode,
-                )
-                cells[r+1, c+1] = _take_string(cptr, xcode[], "extract_tables")
-            end
-            out[i+1] = Table(nr, nc, hdr, cells)
-        end
-        return out
-    finally
-        ccall((:pdf_oxide_table_list_free, LIB), Cvoid, (Ptr{Cvoid},), list)
-    end
+    return _tables_from_list(_open_tables(d, page, "extract_tables"), "extract_tables")
 end
 
 # ── Phase-2 extraction (fonts, images, annotations, paths, search) ──────────────
@@ -703,7 +683,14 @@ struct Font
     subset::Bool
 end
 
-"""An embedded image with `width`, `height`, `bitsPerComponent`, `format`, `colorspace`, `data`."""
+"""
+An embedded image with `width`, `height`, `bitsPerComponent`, `format`, `colorspace`, `data`.
+
+`bbox` is where the image is drawn on the page (a `Bbox` in PDF user space), or
+`nothing` when the image has no placement; `rotation` is the placement's rotation
+in degrees (0 = upright) and `matrix` the transformation matrix `(a, b, c, d, e, f)`
+in effect when the image is painted.
+"""
 struct Image
     width::Int
     height::Int
@@ -711,14 +698,30 @@ struct Image
     format::String
     colorspace::String
     data::Vector{UInt8}
+    bbox::Union{Nothing,Bbox}
+    rotation::Int
+    matrix::NTuple{6,Float64}
 end
 
-"""An annotation with `type`, `subtype`, `content`, `author`, `rect` (Bbox), `borderWidth`."""
+"""An image a page paints, read without decoding it (`page_image_handles`)."""
+struct ImageHandle
+    width::Int
+    height::Int
+    bitsPerComponent::Int
+    colorspace::String
+    bbox::Bbox
+    rotation::Int
+    matrix::NTuple{6,Float64}
+    isInline::Bool
+end
+
+"""An annotation with `type`, `subtype`, `content`, `author`, `rect` (Bbox), `borderWidth`;
+`content` and `author` are `nothing` when the annotation has none."""
 struct Annotation
     type::String
     subtype::String
-    content::String
-    author::String
+    content::Union{String,Nothing}
+    author::Union{String,Nothing}
     rect::Bbox
     borderWidth::Float64
 end
@@ -740,11 +743,18 @@ struct Path
     operationCount::Int
 end
 
-"""A search hit with `text`, `page`, `bbox` (Bbox)."""
+"""
+A search hit with `text`, `page`, `bbox` (Bbox, the union of `span_boxes`),
+`span_boxes` (one Bbox per text run the match touches, so one per line:
+highlight or redact these, not `bbox`) and `bbox_from_glyphs` (`false` when a
+run kept its whole box because its glyph positions were not recorded).
+"""
 struct SearchResult
     text::String
     page::Int
     bbox::Bbox
+    span_boxes::Vector{Bbox}
+    bbox_from_glyphs::Bool
 end
 
 # bbox readers for the Phase-2 lists — one per C function, generated with @eval so
@@ -790,6 +800,7 @@ end
 for (jl_fn, c_fn) in (
     (:_open_fonts, :pdf_document_get_embedded_fonts),
     (:_open_images, :pdf_document_get_embedded_images),
+    (:_open_image_handles, :pdf_document_get_image_handles),
     (:_open_annotations, :pdf_document_get_page_annotations),
     (:_open_paths, :pdf_document_extract_paths),
 )
@@ -816,10 +827,9 @@ for (jl_fn, c_fn) in (
     (:_str_font_encoding, :pdf_oxide_font_get_encoding),
     (:_str_image_format, :pdf_oxide_image_get_format),
     (:_str_image_colorspace, :pdf_oxide_image_get_colorspace),
+    (:_str_image_handle_colorspace, :pdf_oxide_image_handle_get_colorspace),
     (:_str_annotation_type, :pdf_oxide_annotation_get_type),
     (:_str_annotation_subtype, :pdf_oxide_annotation_get_subtype),
-    (:_str_annotation_content, :pdf_oxide_annotation_get_content),
-    (:_str_annotation_author, :pdf_oxide_annotation_get_author),
     (:_str_search_text, :pdf_oxide_search_result_get_text),
 )
     @eval function $jl_fn(list::Ptr{Cvoid}, index::Integer, op::String)
@@ -836,11 +846,34 @@ for (jl_fn, c_fn) in (
     end
 end
 
+# The same for strings a list entry may lack (absent: `nothing`).
+for (jl_fn, c_fn) in (
+    (:_optstr_annotation_content, :pdf_oxide_annotation_get_content),
+    (:_optstr_annotation_author, :pdf_oxide_annotation_get_author),
+)
+    @eval function $jl_fn(list::Ptr{Cvoid}, index::Integer, op::String)
+        code = Ref{Int32}(0)
+        ptr = ccall(
+            ($(QuoteNode(c_fn)), LIB),
+            Ptr{UInt8},
+            (Ptr{Cvoid}, Int32, Ref{Int32}),
+            list,
+            Int32(index),
+            code,
+        )
+        return _take_optional_string(ptr, code[], op)
+    end
+end
+
 # Int32 accessor helper, generated with @eval (LITERAL ccall symbol).
 for (jl_fn, c_fn) in (
     (:_i32_image_width, :pdf_oxide_image_get_width),
     (:_i32_image_height, :pdf_oxide_image_get_height),
     (:_i32_image_bpc, :pdf_oxide_image_get_bits_per_component),
+    (:_i32_image_handle_width, :pdf_oxide_image_handle_get_width),
+    (:_i32_image_handle_height, :pdf_oxide_image_handle_get_height),
+    (:_i32_image_handle_bpc, :pdf_oxide_image_handle_get_bits_per_component),
+    (:_i32_image_handle_rotation, :pdf_oxide_image_handle_get_rotation),
     (:_i32_font_is_embedded, :pdf_oxide_font_is_embedded),
     (:_i32_font_is_subset, :pdf_oxide_font_is_subset),
     (:_i32_path_op_count, :pdf_oxide_path_get_operation_count),
@@ -901,6 +934,59 @@ for (jl_fn, c_fn) in (
     end
 end
 
+# Where image `index` is drawn: `(bbox, rotation, matrix)`, with `bbox === nothing`
+# when the image has no placement. A nonzero error code throws.
+function _image_placement(list::Ptr{Cvoid}, index::Integer, op::String)
+    x = Ref{Float32}(0)
+    y = Ref{Float32}(0)
+    w = Ref{Float32}(0)
+    h = Ref{Float32}(0)
+    code = Ref{Int32}(0)
+    placed = ccall(
+        (:pdf_oxide_image_get_bbox, LIB),
+        Bool,
+        (
+            Ptr{Cvoid},
+            Int32,
+            Ref{Float32},
+            Ref{Float32},
+            Ref{Float32},
+            Ref{Float32},
+            Ref{Int32},
+        ),
+        list,
+        Int32(index),
+        x,
+        y,
+        w,
+        h,
+        code,
+    )
+    code[] != 0 && throw(PdfOxideError(code[], op))
+    bbox = placed ? Bbox(Float64(x[]), Float64(y[]), Float64(w[]), Float64(h[])) : nothing
+    rotation = ccall(
+        (:pdf_oxide_image_get_rotation, LIB),
+        Int32,
+        (Ptr{Cvoid}, Int32, Ref{Int32}),
+        list,
+        Int32(index),
+        code,
+    )
+    code[] != 0 && throw(PdfOxideError(code[], op))
+    m = zeros(Float32, 6)
+    ccall(
+        (:pdf_oxide_image_get_matrix, LIB),
+        Cvoid,
+        (Ptr{Cvoid}, Int32, Ptr{Float32}, Ref{Int32}),
+        list,
+        Int32(index),
+        m,
+        code,
+    )
+    code[] != 0 && throw(PdfOxideError(code[], op))
+    return (bbox, Int(rotation), NTuple{6,Float64}(m))
+end
+
 """Embedded fonts on a (0-based) page as a `Vector{Font}`."""
 function embedded_fonts(d::PdfDocument, page::Integer)
     list = _open_fonts(d, page, "embedded_fonts")
@@ -933,6 +1019,7 @@ function embedded_images(d::PdfDocument, page::Integer)
             bpc = _i32_image_bpc(list, i, "embedded_images")
             fmt = _str_image_format(list, i, "embedded_images")
             cs = _str_image_colorspace(list, i, "embedded_images")
+            bbox, rotation, matrix = _image_placement(list, i, "embedded_images")
             dlen = Ref{Int32}(0)
             dcode = Ref{Int32}(0)
             dptr = ccall(
@@ -954,11 +1041,92 @@ function embedded_images(d::PdfDocument, page::Integer)
                 ccall((:free_bytes, LIB), Cvoid, (Ptr{UInt8},), dptr)
                 bytes
             end
-            out[i+1] = Image(w, h, bpc, fmt, cs, data)
+            out[i+1] = Image(w, h, bpc, fmt, cs, data, bbox, rotation, matrix)
         end
         return out
     finally
         ccall((:pdf_oxide_image_list_free, LIB), Cvoid, (Ptr{Cvoid},), list)
+    end
+end
+
+"""
+The images a (0-based) page paints, in paint order, as a `Vector{ImageHandle}`,
+read without decoding any of them: the size, colour space and depth each image
+dictionary declares and where the page paints it. An Indexed image reports the
+colour space `Indexed`.
+"""
+function page_image_handles(d::PdfDocument, page::Integer)
+    op = "page_image_handles"
+    list = _open_image_handles(d, page, op)
+    try
+        n = ccall((:pdf_oxide_image_handle_count, LIB), Int32, (Ptr{Cvoid},), list)
+        out = Vector{ImageHandle}(undef, n < 0 ? 0 : Int(n))
+        for i = 0:(Int(n)-1)
+            w = _i32_image_handle_width(list, i, op)
+            h = _i32_image_handle_height(list, i, op)
+            bpc = _i32_image_handle_bpc(list, i, op)
+            cs = _str_image_handle_colorspace(list, i, op)
+            x = Ref{Float32}(0)
+            y = Ref{Float32}(0)
+            bw = Ref{Float32}(0)
+            bh = Ref{Float32}(0)
+            code = Ref{Int32}(0)
+            ccall(
+                (:pdf_oxide_image_handle_get_bbox, LIB),
+                Bool,
+                (
+                    Ptr{Cvoid},
+                    Int32,
+                    Ref{Float32},
+                    Ref{Float32},
+                    Ref{Float32},
+                    Ref{Float32},
+                    Ref{Int32},
+                ),
+                list,
+                Int32(i),
+                x,
+                y,
+                bw,
+                bh,
+                code,
+            )
+            code[] != 0 && throw(PdfOxideError(code[], op))
+            rotation = _i32_image_handle_rotation(list, i, op)
+            m = zeros(Float32, 6)
+            ccall(
+                (:pdf_oxide_image_handle_get_matrix, LIB),
+                Cvoid,
+                (Ptr{Cvoid}, Int32, Ptr{Float32}, Ref{Int32}),
+                list,
+                Int32(i),
+                m,
+                code,
+            )
+            code[] != 0 && throw(PdfOxideError(code[], op))
+            inline = ccall(
+                (:pdf_oxide_image_handle_is_inline, LIB),
+                Bool,
+                (Ptr{Cvoid}, Int32, Ref{Int32}),
+                list,
+                Int32(i),
+                code,
+            )
+            code[] != 0 && throw(PdfOxideError(code[], op))
+            out[i+1] = ImageHandle(
+                w,
+                h,
+                bpc,
+                cs,
+                Bbox(Float64(x[]), Float64(y[]), Float64(bw[]), Float64(bh[])),
+                rotation,
+                Tuple(Float64.(m)),
+                inline,
+            )
+        end
+        return out
+    finally
+        ccall((:pdf_oxide_image_handle_list_free, LIB), Cvoid, (Ptr{Cvoid},), list)
     end
 end
 
@@ -971,8 +1139,8 @@ function page_annotations(d::PdfDocument, page::Integer)
         for i = 0:(Int(n)-1)
             typ = _str_annotation_type(list, i, "page_annotations")
             sub = _str_annotation_subtype(list, i, "page_annotations")
-            content = _str_annotation_content(list, i, "page_annotations")
-            author = _str_annotation_author(list, i, "page_annotations")
+            content = _optstr_annotation_content(list, i, "page_annotations")
+            author = _optstr_annotation_author(list, i, "page_annotations")
             rect = _bbox_annotation(list, i, "page_annotations")
             bw = _f32_annotation_border_width(list, i, "page_annotations")
             out[i+1] = Annotation(typ, sub, content, author, rect, bw)
@@ -1004,6 +1172,67 @@ function extract_paths(d::PdfDocument, page::Integer)
     end
 end
 
+# The boxes of search result `index`: one per text run the match touches.
+function _span_boxes_search(list::Ptr{Cvoid}, index::Integer, op::String)
+    code = Ref{Int32}(0)
+    n = ccall(
+        (:pdf_oxide_search_result_get_span_box_count, LIB),
+        Int32,
+        (Ptr{Cvoid}, Int32, Ref{Int32}),
+        list,
+        Int32(index),
+        code,
+    )
+    code[] != 0 && throw(PdfOxideError(code[], op))
+    boxes = Bbox[]
+    for b = 0:(Int(n)-1)
+        x = Ref{Float32}(0)
+        y = Ref{Float32}(0)
+        w = Ref{Float32}(0)
+        h = Ref{Float32}(0)
+        ccall(
+            (:pdf_oxide_search_result_get_span_box, LIB),
+            Cvoid,
+            (
+                Ptr{Cvoid},
+                Int32,
+                Int32,
+                Ref{Float32},
+                Ref{Float32},
+                Ref{Float32},
+                Ref{Float32},
+                Ref{Int32},
+            ),
+            list,
+            Int32(index),
+            Int32(b),
+            x,
+            y,
+            w,
+            h,
+            code,
+        )
+        code[] != 0 && throw(PdfOxideError(code[], op))
+        push!(boxes, Bbox(x[], y[], w[], h[]))
+    end
+    return boxes
+end
+
+# Whether every box of search result `index` was measured from the glyphs.
+function _bbox_from_glyphs_search(list::Ptr{Cvoid}, index::Integer, op::String)
+    code = Ref{Int32}(0)
+    r = ccall(
+        (:pdf_oxide_search_result_get_bbox_from_glyphs, LIB),
+        Bool,
+        (Ptr{Cvoid}, Int32, Ref{Int32}),
+        list,
+        Int32(index),
+        code,
+    )
+    code[] != 0 && throw(PdfOxideError(code[], op))
+    return r
+end
+
 # Shared marshaller for the two search entry points: count -> per-index
 # accessors -> pdf_oxide_search_result_free (NOT _list_free).
 function _search_results(list::Ptr{Cvoid}, op::String)
@@ -1014,7 +1243,13 @@ function _search_results(list::Ptr{Cvoid}, op::String)
             txt = _str_search_text(list, i, op)
             pg = _i32_search_page(list, i, op)
             bb = _bbox_search(list, i, op)
-            out[i+1] = SearchResult(txt, pg, bb)
+            out[i+1] = SearchResult(
+                txt,
+                pg,
+                bb,
+                _span_boxes_search(list, i, op),
+                _bbox_from_glyphs_search(list, i, op),
+            )
         end
         return out
     finally
@@ -1207,7 +1442,7 @@ function save(img::RenderedImage, path::AbstractString)
         (:pdf_save_rendered_image, LIB),
         Int32,
         (Ptr{Cvoid}, Cstring, Ref{Int32}),
-        img.handle,
+        img,
         path,
         code,
     )
@@ -1298,7 +1533,7 @@ function close!(p::Pdf)
     return nothing
 end
 
-_pdf(p::Pdf) = (p.handle == C_NULL && error("Pdf is closed"); p.handle)
+_pdf(p::Pdf) = (p.handle == C_NULL && error("Pdf is closed"); p)
 
 # Builders. Generated with @eval so each ccall uses a LITERAL C function name.
 for (jl_fn, c_fn) in (
@@ -1374,8 +1609,7 @@ function close!(e::DocumentEditor)
     return nothing
 end
 
-_editor(e::DocumentEditor) =
-    (e.handle == C_NULL && error("DocumentEditor is closed"); e.handle)
+_editor(e::DocumentEditor) = (e.handle == C_NULL && error("DocumentEditor is closed"); e)
 
 # Copy a raw byte buffer return (uintptr_t out-len) into a Julia Vector and free
 # it via free_bytes (NOT free_string, which would strlen).
@@ -1456,7 +1690,7 @@ function page_count(e::DocumentEditor)
     return Int(n)
 end
 
-"""Producer from `/Info.Producer`."""
+"""Producer from `/Info.Producer`, or `nothing` when the document has none."""
 function get_producer(e::DocumentEditor)
     code = Ref{Int32}(0)
     ptr = ccall(
@@ -1466,7 +1700,7 @@ function get_producer(e::DocumentEditor)
         _editor(e),
         code,
     )
-    return _take_string(ptr, code[], "get_producer")
+    return _take_optional_string(ptr, code[], "get_producer")
 end
 
 """Set the `/Info.Producer` value."""
@@ -1484,7 +1718,8 @@ function set_producer(e::DocumentEditor, value::AbstractString)
     return nothing
 end
 
-"""Creation date from `/Info.CreationDate` (raw PDF date string)."""
+"""Creation date from `/Info.CreationDate` (raw PDF date string), or `nothing` when the
+document has none."""
 function get_creation_date(e::DocumentEditor)
     code = Ref{Int32}(0)
     ptr = ccall(
@@ -1494,7 +1729,7 @@ function get_creation_date(e::DocumentEditor)
         _editor(e),
         code,
     )
-    return _take_string(ptr, code[], "get_creation_date")
+    return _take_optional_string(ptr, code[], "get_creation_date")
 end
 
 """Set the `/Info.CreationDate` value (raw PDF date string)."""
@@ -2162,7 +2397,7 @@ function close!(f::EmbeddedFont)
     return nothing
 end
 
-_font(f::EmbeddedFont) = (f.handle == C_NULL && error("EmbeddedFont is closed"); f.handle)
+_font(f::EmbeddedFont) = (f.handle == C_NULL && error("EmbeddedFont is closed"); f)
 
 """Load a TTF/OTF font from a filesystem path."""
 function embedded_font_from_file(path::AbstractString)
@@ -2216,8 +2451,7 @@ function close!(b::DocumentBuilder)
     return nothing
 end
 
-_builder(b::DocumentBuilder) =
-    (b.handle == C_NULL && error("DocumentBuilder is closed"); b.handle)
+_builder(b::DocumentBuilder) = (b.handle == C_NULL && error("DocumentBuilder is closed"); b)
 
 """Create a new in-memory PDF builder."""
 function DocumentBuilder()
@@ -2252,6 +2486,24 @@ for (jl_fn, c_fn) in (
         (rc != 0 || code[] != 0) && throw(PdfOxideError(code[], $op))
         return b
     end
+end
+
+"""Register a named destination: `name` goes to the (0-based) page `page_index`.
+A page's `link_named` must name a registered destination, or `build` fails."""
+function named_destination(b::DocumentBuilder, name::AbstractString, page_index::Integer)
+    page_index < 0 && throw(ArgumentError("page_index must be non-negative"))
+    code = Ref{Int32}(0)
+    rc = ccall(
+        (:pdf_document_builder_named_destination, LIB),
+        Int32,
+        (Ptr{Cvoid}, Cstring, Csize_t, Ref{Int32}),
+        _builder(b),
+        name,
+        Csize_t(page_index),
+        code,
+    )
+    (rc != 0 || code[] != 0) && throw(PdfOxideError(code[], "named_destination"))
+    return b
 end
 
 """Enable PDF/UA-1 tagged-PDF mode (opt-in)."""
@@ -2438,8 +2690,7 @@ function close!(p::PageBuilder)
     return nothing
 end
 
-_pagebuilder(p::PageBuilder) =
-    (p.handle == C_NULL && error("PageBuilder is closed"); p.handle)
+_pagebuilder(p::PageBuilder) = (p.handle == C_NULL && error("PageBuilder is closed"); p)
 
 # No-arg fluent ops (status int + error_code) — generated with @eval (LITERAL ccall symbol).
 for (jl_fn, c_fn) in (
@@ -2712,8 +2963,8 @@ function combo_box(
     selected::Union{Nothing,AbstractString} = nothing,
 )
     # Marshal the Julia String list to a C array of NUL-terminated pointers.
-    cstrs = [Base.unsafe_convert(Cstring, Base.cconvert(Cstring, s)) for s in options]
-    GC.@preserve options cstrs begin
+    rooted, cstrs = _cstring_array(options)
+    GC.@preserve rooted options cstrs begin
         code = Ref{Int32}(0)
         rc = ccall(
             (:pdf_page_builder_combo_box, LIB),
@@ -2761,12 +3012,16 @@ function radio_group(
     selected::Union{Nothing,AbstractString} = nothing,
 )
     n = length(values)
-    cstrs = [Base.unsafe_convert(Cstring, Base.cconvert(Cstring, s)) for s in values]
+    _require_length(xs, n, "xs")
+    _require_length(ys, n, "ys")
+    _require_length(ws, n, "ws")
+    _require_length(hs, n, "hs")
+    rooted, cstrs = _cstring_array(values)
     fxs = Float32[Float32(v) for v in xs]
     fys = Float32[Float32(v) for v in ys]
     fws = Float32[Float32(v) for v in ws]
     fhs = Float32[Float32(v) for v in hs]
-    GC.@preserve values cstrs begin
+    GC.@preserve rooted values cstrs begin
         code = Ref{Int32}(0)
         rc = ccall(
             (:pdf_page_builder_radio_group, LIB),
@@ -3353,6 +3608,15 @@ function table(
     cell_strings::AbstractMatrix{<:AbstractString},
     has_header::Bool,
 )
+    n_columns >= 1 || throw(ArgumentError("n_columns must be at least 1, got $n_columns"))
+    n_rows >= 0 || throw(ArgumentError("n_rows must not be negative, got $n_rows"))
+    _require_length(widths, n_columns, "widths")
+    _require_length(aligns, n_columns, "aligns")
+    size(cell_strings) == (n_rows, n_columns) || throw(
+        ArgumentError(
+            "cell_strings is $(size(cell_strings)), expected ($n_rows, $n_columns)",
+        ),
+    )
     fw = Float32[Float32(v) for v in widths]
     al = Int32[Int32(v) for v in aligns]
     # Flatten the matrix row-major: cell_strings[row*n_columns + col].
@@ -3360,8 +3624,8 @@ function table(
     for r = 0:(Int(n_rows)-1), c = 0:(Int(n_columns)-1)
         flat[r*Int(n_columns)+c+1] = String(cell_strings[r+1, c+1])
     end
-    cstrs = [Base.unsafe_convert(Cstring, Base.cconvert(Cstring, s)) for s in flat]
-    GC.@preserve flat cstrs begin
+    rooted, cstrs = _cstring_array(flat)
+    GC.@preserve rooted flat cstrs begin
         code = Ref{Int32}(0)
         rc = ccall(
             (:pdf_page_builder_table, LIB),
@@ -3402,10 +3666,12 @@ function streaming_table_begin(
     repeat_header::Bool,
 )
     n = length(headers)
-    cstrs = [Base.unsafe_convert(Cstring, Base.cconvert(Cstring, s)) for s in headers]
+    _require_length(widths, n, "widths")
+    _require_length(aligns, n, "aligns")
+    rooted, cstrs = _cstring_array(headers)
     fw = Float32[Float32(v) for v in widths]
     al = Int32[Int32(v) for v in aligns]
-    GC.@preserve headers cstrs begin
+    GC.@preserve rooted headers cstrs begin
         code = Ref{Int32}(0)
         rc = ccall(
             (:pdf_page_builder_streaming_table_begin, LIB),
@@ -3449,10 +3715,12 @@ function streaming_table_begin_v2(
     max_rowspan::Integer,
 )
     n = length(headers)
-    cstrs = [Base.unsafe_convert(Cstring, Base.cconvert(Cstring, s)) for s in headers]
+    _require_length(widths, n, "widths")
+    _require_length(aligns, n, "aligns")
+    rooted, cstrs = _cstring_array(headers)
     fw = Float32[Float32(v) for v in widths]
     al = Int32[Int32(v) for v in aligns]
-    GC.@preserve headers cstrs begin
+    GC.@preserve rooted headers cstrs begin
         code = Ref{Int32}(0)
         rc = ccall(
             (:pdf_page_builder_streaming_table_begin_v2, LIB),
@@ -3527,8 +3795,8 @@ streaming_table_batch_count(p::PageBuilder) = Int(
 
 """Push one row of `cells` into the open streaming table (all rowspan=1)."""
 function streaming_table_push_row(p::PageBuilder, cells::AbstractVector{<:AbstractString})
-    cstrs = [Base.unsafe_convert(Cstring, Base.cconvert(Cstring, s)) for s in cells]
-    GC.@preserve cells cstrs begin
+    rooted, cstrs = _cstring_array(cells)
+    GC.@preserve rooted cells cstrs begin
         code = Ref{Int32}(0)
         rc = ccall(
             (:pdf_page_builder_streaming_table_push_row, LIB),
@@ -3553,9 +3821,11 @@ function streaming_table_push_row_v2(
     cells::AbstractVector{<:AbstractString},
     rowspans::AbstractVector{<:Integer},
 )
-    cstrs = [Base.unsafe_convert(Cstring, Base.cconvert(Cstring, s)) for s in cells]
+    isempty(rowspans) || _require_length(rowspans, length(cells), "rowspans")
+    all(>=(1), rowspans) || throw(ArgumentError("each rowspan must be at least 1"))
+    rooted, cstrs = _cstring_array(cells)
     spans = Csize_t[Csize_t(v) for v in rowspans]
-    GC.@preserve cells cstrs spans begin
+    GC.@preserve rooted cells cstrs spans begin
         code = Ref{Int32}(0)
         rc = ccall(
             (:pdf_page_builder_streaming_table_push_row_v2, LIB),
@@ -3639,7 +3909,7 @@ function close!(c::Certificate)
     return nothing
 end
 
-_cert(c::Certificate) = (c.handle == C_NULL && error("Certificate is closed"); c.handle)
+_cert(c::Certificate) = (c.handle == C_NULL && error("Certificate is closed"); c)
 
 """Load signing credentials from PKCS#12 / PFX bytes (optionally password-protected)."""
 function certificate_load_from_bytes(
@@ -3750,6 +4020,50 @@ function sign_bytes(
         code,
     )
     return _take_bytes_uptr(ptr, len[], code[], "sign_bytes")
+end
+
+"""
+    sign_bytes_into_field(pdf, cert, field_name; reason = nothing, location = nothing)
+
+Sign raw PDF bytes into the document's existing, empty signature field named
+`field_name` (its fully qualified name: its ancestors' names and its own,
+joined by periods); returns the signed PDF as a `Vector{UInt8}`. The field's
+seed values (/SV) are checked and its lock (/Lock) recorded. A field the
+document does not have, one that is not a signature field or one already
+signed throws `PdfOxideError`; the signature never goes into a new field.
+"""
+function sign_bytes_into_field(
+    pdf::AbstractVector{UInt8},
+    cert::Certificate,
+    field_name::AbstractString;
+    reason::Union{Nothing,AbstractString} = nothing,
+    location::Union{Nothing,AbstractString} = nothing,
+)
+    len = Ref{Csize_t}(0)
+    code = Ref{Int32}(0)
+    ptr = ccall(
+        (:pdf_sign_bytes_into_field, LIB),
+        Ptr{UInt8},
+        (
+            Ptr{UInt8},
+            Csize_t,
+            Ptr{Cvoid},
+            Cstring,
+            Ptr{UInt8},
+            Ptr{UInt8},
+            Ref{Csize_t},
+            Ref{Int32},
+        ),
+        pdf,
+        Csize_t(length(pdf)),
+        _cert(cert),
+        field_name,
+        reason === nothing ? C_NULL : String(reason),
+        location === nothing ? C_NULL : String(location),
+        len,
+        code,
+    )
+    return _take_bytes_uptr(ptr, len[], code[], "sign_bytes_into_field")
 end
 
 # Marshal one parallel byte-array-array (Vec of buffers) into the
@@ -3874,12 +4188,14 @@ function sign_bytes_pades_opts(
     location_c = Vector{UInt8}(codeunits(string(location) * "\0"))
     len = Ref{Csize_t}(0)
     code = Ref{Int32}(0)
-    ptr = GC.@preserve _kc _kr _ko cp cl rp rl op ol tsa_c reason_c location_c begin
+    ptr = GC.@preserve cert _kc _kr _ko cp cl rp rl op ol tsa_c reason_c location_c begin
         # Empty parallel arrays marshal to a NULL pointer (count 0).
         ptr_or_null(a) = isempty(a) ? Ptr{Ptr{UInt8}}(0) : pointer(a)
         lens_or_null(a) = isempty(a) ? Ptr{Csize_t}(0) : pointer(a)
+        # A struct field is not a ccall argument, so the certificate is kept
+        # reachable by the preserve above, not by cconvert.
         opts = PadesSignOptionsC(
-            _cert(cert),
+            Base.unsafe_convert(Ptr{Cvoid}, _cert(cert)),
             ptr_or_null(cp),
             lens_or_null(cl),
             cn,
@@ -3929,7 +4245,7 @@ function close!(s::SignatureInfo)
     return nothing
 end
 
-_sig(s::SignatureInfo) = (s.handle == C_NULL && error("SignatureInfo is closed"); s.handle)
+_sig(s::SignatureInfo) = (s.handle == C_NULL && error("SignatureInfo is closed"); s)
 
 # String accessors over the signature handle (free_string return).
 for (jl_fn, c_fn) in (
@@ -3947,7 +4263,7 @@ for (jl_fn, c_fn) in (
             _sig(s),
             code,
         )
-        return _take_string(ptr, code[], $op)
+        return _take_optional_string(ptr, code[], $op)
     end
 end
 
@@ -4036,7 +4352,11 @@ function signature_add_timestamp(s::SignatureInfo, ts)
     return v
 end
 
-"""Run the signer-attributes crypto check. Returns 1=valid 0=invalid -1=unknown."""
+"""Run the signer-attributes crypto check. Returns 1=valid 0=invalid; throws a
+`PdfOxideError` (code 8) when the verdict cannot be reached (an unknown digest or
+signature algorithm, an unsupported curve, SHA-1 with RSA-PSS or RSA-PSS with a salt
+length other than the digest's or a different mask hash, no signer certificate, no
+signed attributes)."""
 function signature_verify(s::SignatureInfo)
     code = Ref{Int32}(0)
     v = ccall((:pdf_signature_verify, LIB), Int32, (Ptr{Cvoid}, Ref{Int32}), _sig(s), code)
@@ -4044,7 +4364,9 @@ function signature_verify(s::SignatureInfo)
     return Int(v)
 end
 
-"""End-to-end verify against the full `pdf` bytes. Returns 1=valid 0=invalid -1=unknown."""
+"""End-to-end verify against the full `pdf` bytes. Returns 1=valid, 2=valid for the
+signed revision but the file was updated after it, 0=invalid; throws a `PdfOxideError`
+(code 8) when the verdict cannot be reached."""
 function signature_verify_detached(s::SignatureInfo, pdf::AbstractVector{UInt8})
     code = Ref{Int32}(0)
     v = ccall(
@@ -4080,7 +4402,7 @@ function close!(t::Timestamp)
     return nothing
 end
 
-_ts(t::Timestamp) = (t.handle == C_NULL && error("Timestamp is closed"); t.handle)
+_ts(t::Timestamp) = (t.handle == C_NULL && error("Timestamp is closed"); t)
 
 """Parse a DER-encoded RFC 3161 TimeStampToken (or bare TSTInfo) into a `Timestamp`."""
 function timestamp_parse(data::AbstractVector{UInt8})
@@ -4160,7 +4482,10 @@ function timestamp_get_hash_algorithm(t::Timestamp)
     return Int(v)
 end
 
-"""Whether the timestamp token verifies (bool)."""
+"""Verify the timestamp token (the TSA's signature and the token's messageDigest). Returns
+`false` when a check fails (a tampered token or the wrong key); throws a `PdfOxideError`
+(code 8) when no verdict can be reached (a bare TSTInfo with no CMS wrapper, a token whose
+signed content is not a TSTInfo, or a signer algorithm the library cannot judge)."""
 function timestamp_verify(t::Timestamp)
     code = Ref{Int32}(0)
     v = ccall((:pdf_timestamp_verify, LIB), Bool, (Ptr{Cvoid}, Ref{Int32}), _ts(t), code)
@@ -4188,7 +4513,7 @@ function close!(t::TsaClient)
     return nothing
 end
 
-_tsa(t::TsaClient) = (t.handle == C_NULL && error("TsaClient is closed"); t.handle)
+_tsa(t::TsaClient) = (t.handle == C_NULL && error("TsaClient is closed"); t)
 
 """Create a TSA client for `url` (optional basic-auth, timeout, hash algo, nonce, cert-req)."""
 function tsa_client_create(
@@ -4277,7 +4602,7 @@ function close!(d::Dss)
     return nothing
 end
 
-_dss(d::Dss) = (d.handle == C_NULL && error("Dss is closed"); d.handle)
+_dss(d::Dss) = (d.handle == C_NULL && error("Dss is closed"); d)
 
 """
 Read the document `/DSS` into a `Dss`, or `nothing` when the document has no DSS
@@ -4350,7 +4675,7 @@ function close!(r::PdfAResults)
     end
     return nothing
 end
-_pdfa(r::PdfAResults) = (r.handle == C_NULL && error("PdfAResults is closed"); r.handle)
+_pdfa(r::PdfAResults) = (r.handle == C_NULL && error("PdfAResults is closed"); r)
 
 """PDF/UA validation result (FfiUaResults, freed on close!/finalization)."""
 mutable struct UaResults
@@ -4368,7 +4693,7 @@ function close!(r::UaResults)
     end
     return nothing
 end
-_ua(r::UaResults) = (r.handle == C_NULL && error("UaResults is closed"); r.handle)
+_ua(r::UaResults) = (r.handle == C_NULL && error("UaResults is closed"); r)
 
 """PDF/X validation result (FfiPdfXResults, freed on close!/finalization)."""
 mutable struct PdfXResults
@@ -4386,7 +4711,7 @@ function close!(r::PdfXResults)
     end
     return nothing
 end
-_pdfx(r::PdfXResults) = (r.handle == C_NULL && error("PdfXResults is closed"); r.handle)
+_pdfx(r::PdfXResults) = (r.handle == C_NULL && error("PdfXResults is closed"); r)
 
 """Validate the document against PDF/A at `level`; returns a `PdfAResults`."""
 function validate_pdf_a(doc::PdfDocument, level::Integer)
@@ -4481,10 +4806,12 @@ end
 # symbol (ccall forbids a variable function name). One collector per (count,get).
 for (count_fn, get_fn) in (
     (:pdf_pdf_a_error_count, :pdf_pdf_a_get_error),
-    (:pdf_pdf_a_warning_count, :pdf_pdf_a_get_error),
+    (:pdf_pdf_a_warning_count, :pdf_pdf_a_get_warning),
     (:pdf_pdf_ua_error_count, :pdf_pdf_ua_get_error),
     (:pdf_pdf_ua_warning_count, :pdf_pdf_ua_get_warning),
     (:pdf_pdf_x_error_count, :pdf_pdf_x_get_error),
+    (:pdf_pdf_x_warning_count, :pdf_pdf_x_get_warning),
+    (:pdf_pdf_x_unchecked_rule_count, :pdf_pdf_x_get_unchecked_rule),
 )
     fname = Symbol("_collect_", count_fn)
     @eval function $fname(handle, op::String)
@@ -4516,8 +4843,14 @@ errors(r::UaResults) = _collect_pdf_pdf_ua_error_count(_ua(r), "errors")
 warnings(r::UaResults) = _collect_pdf_pdf_ua_warning_count(_ua(r), "warnings")
 """PDF/X error messages as a `Vector{String}`."""
 errors(r::PdfXResults) = _collect_pdf_pdf_x_error_count(_pdfx(r), "errors")
-"""PDF/X has no warning channel; returns an empty `Vector{String}`."""
-warnings(::PdfXResults) = String[]
+"""PDF/X warning messages as a `Vector{String}`."""
+warnings(r::PdfXResults) = _collect_pdf_pdf_x_warning_count(_pdfx(r), "warnings")
+"""
+The PDF/X rules the validator did not check, as a `Vector{String}`: their
+absence from `errors` is no pass.
+"""
+unchecked_rules(r::PdfXResults) =
+    _collect_pdf_pdf_x_unchecked_rule_count(_pdfx(r), "unchecked_rules")
 
 """PDF/A error count (Int)."""
 pdf_a_error_count(r::PdfAResults) =
@@ -4617,7 +4950,7 @@ function close!(b::Barcode)
     return nothing
 end
 
-_barcode(b::Barcode) = (b.handle == C_NULL && error("Barcode is closed"); b.handle)
+_barcode(b::Barcode) = (b.handle == C_NULL && error("Barcode is closed"); b)
 
 """Generate a QR code from `data`. `error_correction`/`size_px` are passthrough ints."""
 function generate_qr_code(
@@ -4779,7 +5112,7 @@ function close!(o::OcrEngine)
     return nothing
 end
 
-_ocr(o::OcrEngine) = (o.handle == C_NULL && error("OcrEngine is closed"); o.handle)
+_ocr(o::OcrEngine) = (o.handle == C_NULL && error("OcrEngine is closed"); o)
 
 """Create an OCR engine from detection/recognition model + dictionary file paths."""
 function ocr_engine_create(
@@ -5221,7 +5554,7 @@ function from_html_css(
 )
     fb = font_bytes === nothing ? UInt8[] : collect(font_bytes)
     code = Ref{Int32}(0)
-    h = ccall(
+    h = GC.@preserve fb ccall(
         (:pdf_from_html_css, LIB),
         Ptr{Cvoid},
         (Cstring, Cstring, Ptr{UInt8}, Csize_t, Ref{Int32}),
@@ -5231,9 +5564,7 @@ function from_html_css(
         Csize_t(length(fb)),
         code,
     )
-    GC.@preserve fb begin
-        h == C_NULL && throw(PdfOxideError(code[], "from_html_css"))
-    end
+    h == C_NULL && throw(PdfOxideError(code[], "from_html_css"))
     return Pdf(h)
 end
 
@@ -5336,6 +5667,49 @@ for (jl_fn, c_fn) in
     end
 end
 
+# Page boundary boxes (ISO 32000-1 §14.11.2) as a `Bbox`: the crop box defaults
+# to the media box, the art, bleed and trim boxes to the crop box, and each is
+# clipped to the media box. Generated with @eval so each ccall references its C
+# function name as a LITERAL symbol.
+for (jl_fn, c_fn) in (
+    (:page_get_media_box, :pdf_page_get_media_box),
+    (:page_get_crop_box, :pdf_page_get_crop_box),
+    (:page_get_art_box, :pdf_page_get_art_box),
+    (:page_get_bleed_box, :pdf_page_get_bleed_box),
+    (:page_get_trim_box, :pdf_page_get_trim_box),
+)
+    op = String(jl_fn)
+    @eval function $jl_fn(d::PdfDocument, page::Integer)
+        x = Ref{Float32}(0)
+        y = Ref{Float32}(0)
+        w = Ref{Float32}(0)
+        h = Ref{Float32}(0)
+        code = Ref{Int32}(0)
+        ccall(
+            ($(QuoteNode(c_fn)), LIB),
+            Cvoid,
+            (
+                Ptr{Cvoid},
+                Int32,
+                Ref{Float32},
+                Ref{Float32},
+                Ref{Float32},
+                Ref{Float32},
+                Ref{Int32},
+            ),
+            _doc(d),
+            Int32(page),
+            x,
+            y,
+            w,
+            h,
+            code,
+        )
+        code[] != 0 && throw(PdfOxideError(code[], $op))
+        return Bbox(Float64(x[]), Float64(y[]), Float64(w[]), Float64(h[]))
+    end
+end
+
 """Absolute rotation (degrees) of a (0-based) page."""
 function page_get_rotation(d::PdfDocument, page::Integer)
     code = Ref{Int32}(0)
@@ -5372,7 +5746,7 @@ function close!(l::ElementList)
     return nothing
 end
 
-_elements(l::ElementList) = (l.handle == C_NULL && error("ElementList is closed"); l.handle)
+_elements(l::ElementList) = (l.handle == C_NULL && error("ElementList is closed"); l)
 
 """Page elements (layout regions) of a (0-based) page as an `ElementList` handle."""
 function page_get_elements(d::PdfDocument, page::Integer)
@@ -5541,77 +5915,17 @@ end
 # extractors use (the in-rect openers return identical list shapes).
 function _words_from_list(list::Ptr{Cvoid}, op::String)
     try
-        n = ccall((:pdf_oxide_word_count, LIB), Int32, (Ptr{Cvoid},), list)
-        out = Vector{Word}(undef, n < 0 ? 0 : Int(n))
-        for i = 0:(Int(n)-1)
-            txt = _take_string(
-                ccall(
-                    (:pdf_oxide_word_get_text, LIB),
-                    Ptr{UInt8},
-                    (Ptr{Cvoid}, Int32, Ref{Int32}),
-                    list,
-                    Int32(i),
-                    Ref{Int32}(0),
-                ),
-                Int32(0),
-                op,
-            )
-            bb = _bbox_word(list, i, op)
-            font = _take_string(
-                ccall(
-                    (:pdf_oxide_word_get_font_name, LIB),
-                    Ptr{UInt8},
-                    (Ptr{Cvoid}, Int32, Ref{Int32}),
-                    list,
-                    Int32(i),
-                    Ref{Int32}(0),
-                ),
-                Int32(0),
-                op,
-            )
-            scode = Ref{Int32}(0)
-            fs = ccall(
-                (:pdf_oxide_word_get_font_size, LIB),
-                Float32,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                scode,
-            )
-            scode[] != 0 && throw(PdfOxideError(scode[], op))
-            bcode = Ref{Int32}(0)
-            bold = ccall(
-                (:pdf_oxide_word_is_bold, LIB),
-                Bool,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                bcode,
-            )
-            bcode[] != 0 && throw(PdfOxideError(bcode[], op))
-            qcode = Ref{Int32}(0)
-            seq = ccall(
-                (:pdf_oxide_word_get_sequence, LIB),
-                Int64,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                qcode,
-            )
-            qcode[] != 0 && throw(PdfOxideError(qcode[], op))
-            rcode = Ref{Int32}(0)
-            rot = ccall(
-                (:pdf_oxide_word_get_rotation, LIB),
-                Float32,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                rcode,
-            )
-            rcode[] != 0 && throw(PdfOxideError(rcode[], op))
-            out[i+1] = Word(txt, bb, font, Float64(fs), bold, seq, Float64(rot))
-        end
-        return out
+        return [
+            Word(
+                _borrowed_string(r.text, op),
+                _record_bbox(r),
+                _borrowed_string(r.font_name, op),
+                Float64(r.font_size),
+                r.is_bold != 0,
+                r.sequence,
+                Float64(r.rotation_degrees),
+            ) for r in _word_records(list, op)
+        ]
     finally
         ccall((:pdf_oxide_word_list_free, LIB), Cvoid, (Ptr{Cvoid},), list)
     end
@@ -5619,35 +5933,10 @@ end
 
 function _lines_from_list(list::Ptr{Cvoid}, op::String)
     try
-        n = ccall((:pdf_oxide_line_count, LIB), Int32, (Ptr{Cvoid},), list)
-        out = Vector{TextLine}(undef, n < 0 ? 0 : Int(n))
-        for i = 0:(Int(n)-1)
-            txt = _take_string(
-                ccall(
-                    (:pdf_oxide_line_get_text, LIB),
-                    Ptr{UInt8},
-                    (Ptr{Cvoid}, Int32, Ref{Int32}),
-                    list,
-                    Int32(i),
-                    Ref{Int32}(0),
-                ),
-                Int32(0),
-                op,
-            )
-            bb = _bbox_line(list, i, op)
-            wcode = Ref{Int32}(0)
-            wc = ccall(
-                (:pdf_oxide_line_get_word_count, LIB),
-                Int32,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                wcode,
-            )
-            wcode[] != 0 && throw(PdfOxideError(wcode[], op))
-            out[i+1] = TextLine(txt, bb, Int(wc))
-        end
-        return out
+        return [
+            TextLine(_borrowed_string(r.text, op), _record_bbox(r), Int(r.word_count)) for
+            r in _line_records(list, op)
+        ]
     finally
         ccall((:pdf_oxide_line_list_free, LIB), Cvoid, (Ptr{Cvoid},), list)
     end
@@ -5655,57 +5944,15 @@ end
 
 function _tables_from_list(list::Ptr{Cvoid}, op::String)
     try
-        n = ccall((:pdf_oxide_table_count, LIB), Int32, (Ptr{Cvoid},), list)
-        out = Vector{Table}(undef, n < 0 ? 0 : Int(n))
-        for i = 0:(Int(n)-1)
-            rcode = Ref{Int32}(0)
-            rows = ccall(
-                (:pdf_oxide_table_get_row_count, LIB),
-                Int32,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                rcode,
-            )
-            rcode[] != 0 && throw(PdfOxideError(rcode[], op))
-            ccode = Ref{Int32}(0)
-            cols = ccall(
-                (:pdf_oxide_table_get_col_count, LIB),
-                Int32,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                ccode,
-            )
-            ccode[] != 0 && throw(PdfOxideError(ccode[], op))
-            hcode = Ref{Int32}(0)
-            hdr = ccall(
-                (:pdf_oxide_table_has_header, LIB),
-                Bool,
-                (Ptr{Cvoid}, Int32, Ref{Int32}),
-                list,
-                Int32(i),
-                hcode,
-            )
-            hcode[] != 0 && throw(PdfOxideError(hcode[], op))
-            nr = rows < 0 ? 0 : Int(rows)
-            nc = cols < 0 ? 0 : Int(cols)
+        out = Table[]
+        for t in _table_records(list, op)
+            nr = t.row_count < 0 ? 0 : Int(t.row_count)
+            nc = t.col_count < 0 ? 0 : Int(t.col_count)
             cells = Matrix{String}(undef, nr, nc)
             for r = 0:(nr-1), c = 0:(nc-1)
-                xcode = Ref{Int32}(0)
-                cptr = ccall(
-                    (:pdf_oxide_table_get_cell_text, LIB),
-                    Ptr{UInt8},
-                    (Ptr{Cvoid}, Int32, Int32, Int32, Ref{Int32}),
-                    list,
-                    Int32(i),
-                    Int32(r),
-                    Int32(c),
-                    xcode,
-                )
-                cells[r+1, c+1] = _take_string(cptr, xcode[], op)
+                cells[r+1, c+1] = _borrowed_string(unsafe_load(t.cells, r * nc + c + 1), op)
             end
-            out[i+1] = Table(nr, nc, hdr, cells)
+            push!(out, Table(nr, nc, t.has_header != 0, cells))
         end
         return out
     finally
@@ -5723,6 +5970,7 @@ function _images_from_list(list::Ptr{Cvoid}, op::String)
             bpc = _i32_image_bpc(list, i, op)
             fmt = _str_image_format(list, i, op)
             cs = _str_image_colorspace(list, i, op)
+            bbox, rotation, matrix = _image_placement(list, i, op)
             dlen = Ref{Int32}(0)
             dcode = Ref{Int32}(0)
             dptr = ccall(
@@ -5743,7 +5991,7 @@ function _images_from_list(list::Ptr{Cvoid}, op::String)
                 ccall((:free_bytes, LIB), Cvoid, (Ptr{UInt8},), dptr)
                 bytes
             end
-            out[i+1] = Image(w, h, bpc, fmt, cs, data)
+            out[i+1] = Image(w, h, bpc, fmt, cs, data, bbox, rotation, matrix)
         end
         return out
     finally
@@ -5846,14 +6094,14 @@ function classify_document(d::PdfDocument)
 end
 
 """
-    structured_warnings(d::PdfDocument) -> String
+    structured_warnings_json(d::PdfDocument) -> String
 
-The document's structured diagnostics as a raw JSON array string (`"[]"` when
-there are none). Non-destructive: a later call returns the same entries plus
-any raised since. Each entry's `category` is an open-ended snake_case token —
-tolerate tokens you do not know.
+The document's structured diagnostics as the raw C ABI JSON array string
+(`"[]"` when there are none). Prefer [`structured_warnings`](@ref), which
+returns records; this is for callers forwarding the wire format verbatim.
+Non-destructive: a later call returns the same entries plus any raised since.
 """
-function structured_warnings(d::PdfDocument)
+function structured_warnings_json(d::PdfDocument)
     code = Ref{Int32}(0)
     ptr = ccall(
         (:pdf_document_structured_warnings, LIB),
@@ -5865,8 +6113,8 @@ function structured_warnings(d::PdfDocument)
     return _take_string(ptr, code[], "structured_warnings")
 end
 
-"""As `structured_warnings`, but drains: the returned entries are removed."""
-function take_structured_warnings(d::PdfDocument)
+"""As `structured_warnings_json`, but drains: the returned entries are removed."""
+function take_structured_warnings_json(d::PdfDocument)
     code = Ref{Int32}(0)
     ptr = ccall(
         (:pdf_document_take_structured_warnings, LIB),
@@ -5875,8 +6123,113 @@ function take_structured_warnings(d::PdfDocument)
         _doc(d),
         code,
     )
-    return _take_string(ptr, code[], "take_structured_warnings")
+    return _take_string(ptr, code[], "take_structured_warnings_json")
 end
+
+"""
+    Warning
+
+One structured diagnostic raised while a document was parsed.
+
+The C ABI hands warnings across as a JSON array because JSON is the right *wire*
+format — it is the frozen contract, and fields can be added without touching a C
+signature. It is the wrong API format, so the parse happens here rather than in
+every script.
+
+`category` is a `String` and deliberately NOT a `Symbol` or an `@enum`. The Rust
+`WarningCategory` it mirrors is `#[non_exhaustive]` and gains variants in minor
+releases; an `@enum` would have no instance for the first token it had never
+seen, and interning into a `Symbol` would invite exhaustive dispatch that
+silently misses one. Compare against [`WARNING_CATEGORIES`](@ref) when you
+recognise a token, and pass anything else through.
+
+`page` is `nothing` for a document-scoped warning (xref recovery, trailer
+parse); `nothing` and `0` are different answers.
+"""
+struct Warning
+    category::String
+    page::Union{Int,Nothing}
+    message::String
+    spec_section::Union{String,Nothing}
+end
+
+"""
+    WARNING_CATEGORIES
+
+The category tokens known when this binding was generated. The set is **open**:
+treat an unlisted token as valid and pass it through.
+"""
+const WARNING_CATEGORIES = (
+    "spec_violation",
+    "to_unicode_missing",
+    "xref_recovery",
+    "operator_cap_exceeded",
+    "type3_font",
+    "eof_premature",
+    "encryption",
+    "font",
+)
+
+"""
+    is_document_scoped(w::Warning) -> Bool
+
+True when the warning belongs to the document rather than to a page.
+"""
+is_document_scoped(w::Warning) = w.page === nothing
+
+function Base.show(io::IO, w::Warning)
+    if w.page === nothing
+        print(io, "[", w.category, "] ", w.message)
+    else
+        print(io, "[", w.category, "] p", w.page, ": ", w.message)
+    end
+end
+
+_warn_str(v, default) = v isa AbstractString ? String(v) : default
+_warn_int(v) = v isa Integer ? Int(v) : nothing
+
+"""
+    parse_warnings(raw::AbstractString) -> Vector{Warning}
+
+Parse the C ABI's JSON array into records.
+
+Every "nothing to report" payload yields an empty vector rather than throwing: a
+clean document is the common case, and a caller who learns to wrap this in a
+`try` stops noticing the real failures. A malformed payload does throw.
+"""
+function parse_warnings(raw::AbstractString)
+    (isempty(raw) || raw == "[]" || raw == "null") && return Warning[]
+    parsed = JSON.parse(raw)
+    parsed isa AbstractVector ||
+        throw(ArgumentError("structured warnings: expected a JSON array"))
+    return Warning[
+        Warning(
+            _warn_str(get(e, "category", nothing), ""),
+            _warn_int(get(e, "page", nothing)),
+            _warn_str(get(e, "message", nothing), ""),
+            let v = get(e, "spec_section", nothing)
+                v isa AbstractString ? String(v) : nothing
+            end,
+        ) for e in parsed
+    ]
+end
+
+"""
+    structured_warnings(d::PdfDocument) -> Vector{Warning}
+
+The document's structured diagnostics as [`Warning`](@ref) records.
+Non-destructive: a later call returns the same entries plus any raised since.
+"""
+structured_warnings(d::PdfDocument) = parse_warnings(structured_warnings_json(d))
+
+"""
+    take_structured_warnings(d::PdfDocument) -> Vector{Warning}
+
+As [`structured_warnings`](@ref), but drains: the returned entries are removed,
+so a batch pipeline can read per document without the sink growing across the
+run.
+"""
+take_structured_warnings(d::PdfDocument) = parse_warnings(take_structured_warnings_json(d))
 
 # ── Header / footer / artifact removal (mutating; -> count) ────────────────────
 # Per-page eraser: (handle, page_index) -> i32 count.
@@ -6042,21 +6395,6 @@ function export_form_data_to_bytes(d::PdfDocument, format_type::Integer)
     return _take_bytes_uptr(ptr, len[], code[], "export_form_data_to_bytes")
 end
 
-"""Import form data from a file `path`; returns the C status code."""
-function import_form_data(d::PdfDocument, path::AbstractString)
-    code = Ref{Int32}(0)
-    rc = ccall(
-        (:pdf_document_import_form_data, LIB),
-        Int32,
-        (Ptr{Cvoid}, Cstring, Ref{Int32}),
-        _doc(d),
-        path,
-        code,
-    )
-    code[] != 0 && throw(PdfOxideError(code[], "import_form_data"))
-    return Int(rc)
-end
-
 # Editor-side FDF/XFDF byte importers (mutating; -> status code).
 for (jl_fn, c_fn) in (
     (:import_fdf_bytes, :pdf_editor_import_fdf_bytes),
@@ -6079,21 +6417,6 @@ for (jl_fn, c_fn) in (
     end
 end
 
-"""Import form data from `filename` into a document; returns `true` on success."""
-function form_import_from_file(d::PdfDocument, filename::AbstractString)
-    code = Ref{Int32}(0)
-    ok = ccall(
-        (:pdf_form_import_from_file, LIB),
-        Bool,
-        (Ptr{Cvoid}, Cstring, Ref{Int32}),
-        _doc(d),
-        filename,
-        code,
-    )
-    code[] != 0 && throw(PdfOxideError(code[], "form_import_from_file"))
-    return ok
-end
-
 # ── Document structure / metadata (-> String / bytes / bool) ───────────────────
 for (jl_fn, c_fn) in (
     (:get_outline, :pdf_document_get_outline),
@@ -6112,6 +6435,98 @@ for (jl_fn, c_fn) in (
         )
         return _take_string(ptr, code[], $op)
     end
+end
+
+"""
+    DocumentInfo
+
+The document information dictionary (`/Info`). A field is `nothing` when the
+document does not carry that entry. Dates are raw PDF date strings
+(e.g. `"D:20090401163925-07'00'"`).
+"""
+struct DocumentInfo
+    title::Union{String,Nothing}
+    author::Union{String,Nothing}
+    subject::Union{String,Nothing}
+    keywords::Union{String,Nothing}
+    creator::Union{String,Nothing}
+    producer::Union{String,Nothing}
+    creation_date::Union{String,Nothing}
+    modification_date::Union{String,Nothing}
+end
+
+"""
+    get_viewer_settings(d::PdfDocument) -> AbstractDict
+
+The catalog's viewer settings (ISO 32000-1 §7.7.2 Table 28, §12.2 Table 150)
+in the C ABI's JSON shape: `"page_mode"`, `"page_layout"`, `"preferences"`
+(`"hide_toolbar"`, `"fit_window"`, `"right_to_left"`, ...), `"uri_base"`,
+`"needs_rendering"`, `"requirements"`, `"permissions"`, `"legal"` and
+`"collection"`. An entry the document leaves out reads as its default.
+"""
+function get_viewer_settings(d::PdfDocument)
+    code = Ref{Int32}(0)
+    ptr = ccall(
+        (:pdf_document_get_viewer_settings, LIB),
+        Ptr{UInt8},
+        (Ptr{Cvoid}, Ref{Int32}),
+        _doc(d),
+        code,
+    )
+    parsed = JSON.parse(_take_string(ptr, code[], "get_viewer_settings"))
+    parsed isa AbstractDict ||
+        throw(ArgumentError("viewer settings: expected a JSON object"))
+    return parsed
+end
+
+"""
+    get_open_action(d::PdfDocument) -> Union{AbstractDict,Nothing}
+
+What the document does when opened (the catalog's `/OpenAction`), or
+`nothing` when it has none: `"kind"` is `"destination"` (with a
+`"destination"` whose `"type"` is `"explicit"`, with a 0-based `"page"`,
+`"fit"` and `"params"`, or `"named"`, with a `"name"`) or `"action"` (with an
+`"action"` whose `"type"` is the PDF action name, e.g. `"URI"`).
+"""
+function get_open_action(d::PdfDocument)
+    code = Ref{Int32}(0)
+    ptr = ccall(
+        (:pdf_document_get_open_action, LIB),
+        Ptr{UInt8},
+        (Ptr{Cvoid}, Ref{Int32}),
+        _doc(d),
+        code,
+    )
+    parsed = JSON.parse(_take_string(ptr, code[], "get_open_action"))
+    parsed === nothing ||
+        parsed isa AbstractDict ||
+        throw(ArgumentError("open action: expected a JSON object or null"))
+    return parsed
+end
+
+"""The document information dictionary (`/Info`) of `d` (-> `DocumentInfo`)."""
+function get_document_info(d::PdfDocument)
+    code = Ref{Int32}(0)
+    ptr = ccall(
+        (:pdf_document_get_info_json, LIB),
+        Ptr{UInt8},
+        (Ptr{Cvoid}, Ref{Int32}),
+        _doc(d),
+        code,
+    )
+    parsed = JSON.parse(_take_string(ptr, code[], "get_document_info"))
+    parsed isa AbstractDict || throw(ArgumentError("document info: expected a JSON object"))
+    field(key) = (v = get(parsed, key, nothing); v isa AbstractString ? String(v) : nothing)
+    return DocumentInfo(
+        field("title"),
+        field("author"),
+        field("subject"),
+        field("keywords"),
+        field("creator"),
+        field("producer"),
+        field("creation_date"),
+        field("mod_date"),
+    )
 end
 
 """Plan a split-by-bookmarks with a JSON `options` string (-> JSON String)."""
@@ -6426,7 +6841,7 @@ for (jl_fn, c_fn) in (
                 Int32(index),
                 code,
             )
-            return _take_string(ptr, code[], $op)
+            return _take_optional_string(ptr, code[], $op)
         finally
             ccall((:pdf_oxide_annotation_list_free, LIB), Cvoid, (Ptr{Cvoid},), list)
         end
@@ -6470,6 +6885,29 @@ for (jl_fn, c_fn) in (
         )
         return _take_string(ptr, code[], $op)
     end
+end
+
+"""
+The `index`-th element's Unicode-mapping provenance label (ISO 32000-1 §9.10.2):
+`"to_unicode"`, `"encoding"`, `"predefined_cmap"`, `"embedded_cmap"`, `"actual_text"`,
+or `"fallback"` (the text is a glyph-index echo, not read from the file). `nothing`
+when the font could not be resolved.
+"""
+function element_provenance(l::ElementList, index::Integer)
+    code = Ref{Int32}(0)
+    ptr = ccall(
+        (:pdf_oxide_element_get_provenance, LIB),
+        Ptr{UInt8},
+        (Ptr{Cvoid}, Int32, Ref{Int32}),
+        _elements(l),
+        Int32(index),
+        code,
+    )
+    if ptr == C_NULL
+        code[] == 0 && return nothing
+        throw(PdfOxideError(code[], "element_provenance"))
+    end
+    return _take_string(ptr, code[], "element_provenance")
 end
 
 """The `index`-th element's bounding box as a `Bbox`."""
@@ -6669,5 +7107,348 @@ set_max_ops_per_stream(limit::Integer) =
 set_preserve_unmapped_glyphs(preserve::Integer) = Int(
     ccall((:pdf_oxide_set_preserve_unmapped_glyphs, LIB), Int32, (Int32,), Int32(preserve)),
 )
+
+# ── Document and page reads, conversions with options, text order ───────────
+
+export extract_char_metrics, page_spans
+export to_markdown_with_options, to_html_with_options, to_plain_text_with_options
+export to_markdown_all_with_options,
+    to_html_all_with_options, to_plain_text_all_with_options
+export get_effective_metadata,
+    get_file_identifier,
+    get_optional_content,
+    get_document_additional_actions,
+    get_signature_field_constraints,
+    get_pdf_extensions,
+    get_collection_items,
+    get_alternate_presentations,
+    get_related_files,
+    get_document_javascript,
+    get_web_capture,
+    get_name_tree,
+    get_structure_element_by_id,
+    get_associated_files,
+    get_piece_info,
+    get_page_xmp_metadata,
+    get_page_thumbnail,
+    get_page_transition,
+    get_page_user_unit,
+    get_page_tab_order,
+    get_page_display_duration,
+    get_page_last_modified,
+    get_page_font_descriptors,
+    get_page_viewports,
+    get_separation_info,
+    get_page_box_color_info,
+    get_page_additional_actions,
+    get_three_d,
+    get_rich_media
+
+const _READING_ORDERS =
+    Dict(:top_to_bottom => 0, :column_aware => 1, :structure => 2, :content_stream => 3)
+
+function _reading_order(order::Symbol)
+    haskey(_READING_ORDERS, order) || throw(ArgumentError("unknown reading order $(order)"))
+    return Int32(_READING_ORDERS[order])
+end
+
+"""One read of the C ABI's `pdf_document_read_json`, parsed (byte strings as base64 text)."""
+function _read_json(d::PdfDocument, name::AbstractString, page::Integer, arg)
+    code = Ref{Int32}(0)
+    ptr = if arg === nothing
+        ccall(
+            (:pdf_document_read_json, LIB),
+            Ptr{UInt8},
+            (Ptr{Cvoid}, Cstring, Int32, Ptr{UInt8}, Ref{Int32}),
+            _doc(d),
+            name,
+            Int32(page),
+            C_NULL,
+            code,
+        )
+    else
+        ccall(
+            (:pdf_document_read_json, LIB),
+            Ptr{UInt8},
+            (Ptr{Cvoid}, Cstring, Int32, Cstring, Ref{Int32}),
+            _doc(d),
+            name,
+            Int32(page),
+            arg,
+            code,
+        )
+    end
+    return JSON.parse(_take_string(ptr, code[], String(name)))
+end
+
+"""The document information with the XMP metadata's precedence applied."""
+get_effective_metadata(d::PdfDocument) = _read_json(d, "effective_metadata", -1, nothing)
+
+"""The trailer /ID pair as two base64 strings, or null."""
+get_file_identifier(d::PdfDocument) = _read_json(d, "file_identifier", -1, nothing)
+
+"""The optional content properties (/OCProperties), or null."""
+get_optional_content(d::PdfDocument) = _read_json(d, "optional_content", -1, nothing)
+
+"""The catalog's additional actions (/AA) as [{event, action}]."""
+get_document_additional_actions(d::PdfDocument) =
+    _read_json(d, "document_actions", -1, nothing)
+
+"""The /Lock and /SV entries of each signature field."""
+get_signature_field_constraints(d::PdfDocument) =
+    _read_json(d, "signature_field_constraints", -1, nothing)
+
+"""The developer extensions the catalog declares (/Extensions)."""
+get_pdf_extensions(d::PdfDocument) = _read_json(d, "extensions", -1, nothing)
+
+"""The items of a portable collection."""
+get_collection_items(d::PdfDocument) = _read_json(d, "collection_items", -1, nothing)
+
+"""The alternate presentations (slide shows)."""
+get_alternate_presentations(d::PdfDocument) =
+    _read_json(d, "alternate_presentations", -1, nothing)
+
+"""The related-files arrays (/RF) of the embedded files."""
+get_related_files(d::PdfDocument) = _read_json(d, "related_files", -1, nothing)
+
+"""The document-level JavaScript as [{name, script}]."""
+get_document_javascript(d::PdfDocument) = _read_json(d, "document_javascript", -1, nothing)
+
+"""The web capture information, or null."""
+get_web_capture(d::PdfDocument) = _read_json(d, "web_capture", -1, nothing)
+
+"""The entries of one name tree, by its key (Dests, AP, JavaScript, Pages, Templates, IDS, URLS, EmbeddedFiles, AlternatePresentations, Renditions)."""
+get_name_tree(d::PdfDocument, tree::AbstractString) = _read_json(d, "name_tree", -1, tree)
+
+"""The structure element with this /ID, or null."""
+get_structure_element_by_id(d::PdfDocument, id::AbstractString) =
+    _read_json(d, "structure_element", -1, id)
+
+"""The associated files (/AF) of a page, or of the document when no page is given."""
+get_associated_files(d::PdfDocument, page::Union{Integer,Nothing} = nothing) =
+    _read_json(d, "associated_files", page === nothing ? -1 : page, nothing)
+
+"""The page-piece data (/PieceInfo) of a page, or of the document when no page is given."""
+get_piece_info(d::PdfDocument, page::Union{Integer,Nothing} = nothing) =
+    _read_json(d, "piece_info", page === nothing ? -1 : page, nothing)
+
+"""The page's own XMP metadata, or null."""
+get_page_xmp_metadata(d::PdfDocument, page::Integer) =
+    _read_json(d, "xmp_metadata", page, nothing)
+
+"""The page's thumbnail as {width, height, png}, or null."""
+get_page_thumbnail(d::PdfDocument, page::Integer) =
+    _read_json(d, "thumbnail", page, nothing)
+
+"""The page's transition (/Trans), or null."""
+get_page_transition(d::PdfDocument, page::Integer) =
+    _read_json(d, "transition", page, nothing)
+
+"""The page's user unit (/UserUnit, 1 when absent)."""
+get_page_user_unit(d::PdfDocument, page::Integer) =
+    _read_json(d, "user_unit", page, nothing)
+
+"""The page's tab order (/Tabs), or null."""
+get_page_tab_order(d::PdfDocument, page::Integer) =
+    _read_json(d, "tab_order", page, nothing)
+
+"""The page's display duration in seconds (/Dur), or null."""
+get_page_display_duration(d::PdfDocument, page::Integer) =
+    _read_json(d, "display_duration", page, nothing)
+
+"""The page's modification date (/LastModified), or null."""
+get_page_last_modified(d::PdfDocument, page::Integer) =
+    _read_json(d, "last_modified", page, nothing)
+
+"""The font descriptors of the page's fonts."""
+get_page_font_descriptors(d::PdfDocument, page::Integer) =
+    _read_json(d, "font_descriptors", page, nothing)
+
+"""The page's viewports (/VP) and their measures."""
+get_page_viewports(d::PdfDocument, page::Integer) =
+    _read_json(d, "viewports", page, nothing)
+
+"""The page's separation information, or null."""
+get_separation_info(d::PdfDocument, page::Integer) =
+    _read_json(d, "separation_info", page, nothing)
+
+"""The page's box colour information, or null."""
+get_page_box_color_info(d::PdfDocument, page::Integer) =
+    _read_json(d, "box_color_info", page, nothing)
+
+"""The page's additional actions (/AA) as [{event, action}]."""
+get_page_additional_actions(d::PdfDocument, page::Integer) =
+    _read_json(d, "page_actions", page, nothing)
+
+"""The page's 3D annotations."""
+get_three_d(d::PdfDocument, page::Integer) = _read_json(d, "three_d", page, nothing)
+
+"""The page's rich media annotations."""
+get_rich_media(d::PdfDocument, page::Integer) = _read_json(d, "rich_media", page, nothing)
+
+for (jl_fn, c_fn) in (
+    (:to_markdown_with_options, :pdf_document_to_markdown_with_options),
+    (:to_html_with_options, :pdf_document_to_html_with_options),
+    (:to_plain_text_with_options, :pdf_document_to_plain_text_with_options),
+)
+    op = String(jl_fn)
+    @eval begin
+        """Convert a (0-based) page with `options`, `ConversionOptions` fields by their Rust names (e.g. `"include_artifacts" => false`); an unknown key throws."""
+        function $jl_fn(d::PdfDocument, page::Integer, options::AbstractDict)
+            code = Ref{Int32}(0)
+            ptr = ccall(
+                ($(QuoteNode(c_fn)), LIB),
+                Ptr{UInt8},
+                (Ptr{Cvoid}, Int32, Cstring, Ref{Int32}),
+                _doc(d),
+                Int32(page),
+                JSON.json(options),
+                code,
+            )
+            return _take_string(ptr, code[], $op)
+        end
+    end
+end
+
+for (jl_fn, c_fn) in (
+    (:to_markdown_all_with_options, :pdf_document_to_markdown_all_with_options),
+    (:to_html_all_with_options, :pdf_document_to_html_all_with_options),
+    (:to_plain_text_all_with_options, :pdf_document_to_plain_text_all_with_options),
+)
+    op = String(jl_fn)
+    @eval begin
+        """Convert every page with `options` (see `to_markdown_with_options`)."""
+        function $jl_fn(d::PdfDocument, options::AbstractDict)
+            code = Ref{Int32}(0)
+            ptr = ccall(
+                ($(QuoteNode(c_fn)), LIB),
+                Ptr{UInt8},
+                (Ptr{Cvoid}, Cstring, Ref{Int32}),
+                _doc(d),
+                JSON.json(options),
+                code,
+            )
+            return _take_string(ptr, code[], $op)
+        end
+    end
+end
+
+"""
+    page_spans(d, page; reading_order=:top_to_bottom) -> Vector
+
+The text spans of a (0-based) page in `reading_order` (`:top_to_bottom`,
+`:column_aware`, `:structure` or `:content_stream`, one span per text run,
+unmerged, in drawing order), each a Dict with `"text"`, its boxes and
+`"sequence"`.
+"""
+function page_spans(d::PdfDocument, page::Integer; reading_order::Symbol = :top_to_bottom)
+    code = Ref{Int32}(0)
+    h = ccall(
+        (:pdf_page_get_elements_with_reading_order, LIB),
+        Ptr{Cvoid},
+        (Ptr{Cvoid}, Int32, Int32, Ref{Int32}),
+        _doc(d),
+        Int32(page),
+        _reading_order(reading_order),
+        code,
+    )
+    h == C_NULL && throw(PdfOxideError(code[], "page_spans"))
+    try
+        jcode = Ref{Int32}(0)
+        ptr = ccall(
+            (:pdf_oxide_elements_to_json, LIB),
+            Ptr{UInt8},
+            (Ptr{Cvoid}, Ref{Int32}),
+            h,
+            jcode,
+        )
+        return JSON.parse(_take_string(ptr, jcode[], "page_spans"))
+    finally
+        ccall((:pdf_oxide_elements_free, LIB), Cvoid, (Ptr{Cvoid},), h)
+    end
+end
+
+"""
+    extract_char_metrics(d, page; reading_order=:top_to_bottom) -> Vector{NamedTuple}
+
+The characters of a (0-based) page with their metrics: `character`, `bbox`,
+`ascent`, `descent`, `rendered_advance`, `matrix` (six floats or `nothing`),
+`sequence`, `font_ascent` / `font_descent` (the font's own metrics in em,
+`nothing` when it declares none), `color` (the fill colour `[r, g, b]` in
+0..1), `stroke_color` (`[r, g, b]`, `nothing` when the character does not
+record one) and `render_mode` (text rendering mode `Tr`, 0..7; 3 is
+invisible, 7 is clip only). `reading_order` is `:top_to_bottom` or
+`:content_stream` (sorted by `sequence`); another order throws.
+"""
+function extract_char_metrics(
+    d::PdfDocument,
+    page::Integer;
+    reading_order::Symbol = :top_to_bottom,
+)
+    order = _reading_order(reading_order)
+    (order == 1 || order == 2) &&
+        throw(ArgumentError("characters have no $(reading_order) order"))
+    code = Ref{Int32}(0)
+    list = ccall(
+        (:pdf_document_extract_chars_with_reading_order, LIB),
+        Ptr{Cvoid},
+        (Ptr{Cvoid}, Int32, Int32, Ref{Int32}),
+        _doc(d),
+        Int32(page),
+        order,
+        code,
+    )
+    list == C_NULL && throw(PdfOxideError(code[], "extract_char_metrics"))
+    try
+        return Any[
+            (
+                character = r.character,
+                bbox = _record_bbox(r),
+                ascent = Float64(r.ascent),
+                descent = Float64(r.descent),
+                rendered_advance = Float64(r.rendered_advance),
+                matrix = r.has_matrix != 0 ? Float64.(collect(r.matrix)) : nothing,
+                sequence = r.sequence,
+                font_ascent = r.has_font_ascent != 0 ? Float64(r.font_ascent) : nothing,
+                font_descent = r.has_font_descent != 0 ? Float64(r.font_descent) : nothing,
+                color = Float64.(collect(r.color)),
+                stroke_color = r.has_stroke_color != 0 ? Float64.(collect(r.stroke_color)) :
+                               nothing,
+                render_mode = r.render_mode,
+            ) for r in _char_records(list, "extract_char_metrics")
+        ]
+    finally
+        ccall((:pdf_oxide_char_list_free, LIB), Cvoid, (Ptr{Cvoid},), list)
+    end
+end
+
+
+# A `ccall` handed one of these objects, not its raw pointer, keeps the object
+# reachable for the whole call (`cconvert`), so its finalizer cannot free the
+# handle while the library is still using it. The accessors (`_pdf`, `_cert`,
+# ...) return the object for that reason.
+for T in (
+    RenderedImage,
+    Pdf,
+    DocumentEditor,
+    EmbeddedFont,
+    DocumentBuilder,
+    PageBuilder,
+    Certificate,
+    SignatureInfo,
+    Timestamp,
+    TsaClient,
+    Dss,
+    PdfAResults,
+    UaResults,
+    PdfXResults,
+    Barcode,
+    OcrEngine,
+    Renderer,
+    ElementList,
+)
+    @eval Base.cconvert(::Type{Ptr{Cvoid}}, x::$T) = x
+    @eval Base.unsafe_convert(::Type{Ptr{Cvoid}}, x::$T) = x.handle
+end
 
 end # module

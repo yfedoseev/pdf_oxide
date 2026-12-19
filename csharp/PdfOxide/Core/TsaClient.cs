@@ -48,6 +48,9 @@ namespace PdfOxide.Core
     {
         private IntPtr _handle;
         private bool _disposed;
+        // Calls and Dispose take it, so a dispose never frees a handle a call is
+        // still using.
+        private readonly object _gate = new();
 
         private TsaClient(IntPtr handle)
         {
@@ -85,24 +88,27 @@ namespace PdfOxide.Core
         /// </summary>
         public Timestamp RequestTimestamp(byte[] data)
         {
-            ThrowIfDisposed();
-            ArgumentNullException.ThrowIfNull(data);
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                ArgumentNullException.ThrowIfNull(data);
 
-            var pinned = GCHandle.Alloc(data, GCHandleType.Pinned);
-            try
-            {
-                var tsHandle = NativeMethods.pdf_tsa_request_timestamp(
-                    _handle, pinned.AddrOfPinnedObject(), (UIntPtr)data.Length, out int err);
-                if (tsHandle == IntPtr.Zero)
+                var pinned = GCHandle.Alloc(data, GCHandleType.Pinned);
+                try
                 {
-                    ExceptionMapper.ThrowIfError(err);
-                    throw new PdfException("pdf_tsa_request_timestamp returned null with no error code");
+                    var tsHandle = NativeMethods.pdf_tsa_request_timestamp(
+                        _handle, pinned.AddrOfPinnedObject(), (UIntPtr)data.Length, out int err);
+                    if (tsHandle == IntPtr.Zero)
+                    {
+                        ExceptionMapper.ThrowIfError(err);
+                        throw new PdfException("pdf_tsa_request_timestamp returned null with no error code");
+                    }
+                    return Timestamp.FromRawHandle(tsHandle);
                 }
-                return Timestamp.FromRawHandle(tsHandle);
-            }
-            finally
-            {
-                pinned.Free();
+                finally
+                {
+                    pinned.Free();
+                }
             }
         }
 
@@ -113,35 +119,46 @@ namespace PdfOxide.Core
         /// </summary>
         public Timestamp RequestTimestampHash(byte[] hash, TimestampHashAlgorithm hashAlgorithm)
         {
-            ThrowIfDisposed();
-            ArgumentNullException.ThrowIfNull(hash);
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                ArgumentNullException.ThrowIfNull(hash);
 
-            var pinned = GCHandle.Alloc(hash, GCHandleType.Pinned);
-            try
-            {
-                var tsHandle = NativeMethods.pdf_tsa_request_timestamp_hash(
-                    _handle, pinned.AddrOfPinnedObject(), (UIntPtr)hash.Length,
-                    (int)hashAlgorithm, out int err);
-                if (tsHandle == IntPtr.Zero)
+                var pinned = GCHandle.Alloc(hash, GCHandleType.Pinned);
+                try
                 {
-                    ExceptionMapper.ThrowIfError(err);
-                    throw new PdfException("pdf_tsa_request_timestamp_hash returned null with no error code");
+                    var tsHandle = NativeMethods.pdf_tsa_request_timestamp_hash(
+                        _handle, pinned.AddrOfPinnedObject(), (UIntPtr)hash.Length,
+                        (int)hashAlgorithm, out int err);
+                    if (tsHandle == IntPtr.Zero)
+                    {
+                        ExceptionMapper.ThrowIfError(err);
+                        throw new PdfException("pdf_tsa_request_timestamp_hash returned null with no error code");
+                    }
+                    return Timestamp.FromRawHandle(tsHandle);
                 }
-                return Timestamp.FromRawHandle(tsHandle);
-            }
-            finally
-            {
-                pinned.Free();
+                finally
+                {
+                    pinned.Free();
+                }
             }
         }
+
+        /// <summary>Frees the native handle if <see cref="Dispose"/> was never called.</summary>
+        ~TsaClient() => Dispose();
 
         /// <inheritdoc />
         public void Dispose()
         {
-            if (!_disposed && _handle != IntPtr.Zero)
+            GC.SuppressFinalize(this);
+            lock (_gate)
             {
-                NativeMethods.pdf_tsa_client_free(_handle);
-                _handle = IntPtr.Zero;
+                if (_disposed) return;
+                if (_handle != IntPtr.Zero)
+                {
+                    NativeMethods.pdf_tsa_client_free(_handle);
+                    _handle = IntPtr.Zero;
+                }
                 _disposed = true;
             }
         }

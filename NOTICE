@@ -20,3 +20,83 @@ source-code license. See TRADEMARKS.md.
 Portions of this software incorporate third-party open-source components; their
 respective licenses are listed in the dependency manifests (Cargo.toml /
 Cargo.lock and the per-binding package manifests).
+
+--------------------------------------------------------------------------------
+Adobe CMap and character-collection data
+--------------------------------------------------------------------------------
+
+The predefined CMap table (src/fonts/predefined_cmaps.bin) and the CID to
+Unicode tables (src/fonts/cid_mappings/adobe_{japan1,gb1,cns1,korea1,kr}.rs)
+are generated from Adobe's
+cmap-resources (https://github.com/adobe-type-tools/cmap-resources) and
+mapping-resources-pdf (https://github.com/adobe-type-tools/mapping-resources-pdf)
+by scripts/gen_predefined_cmaps.py and scripts/gen_cid_unicode_tables.py, and are
+distributed under the following license:
+
+Copyright 1990-2023 Adobe (cmap-resources) and 1990-2019 Adobe
+(mapping-resources-pdf). All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+Redistributions of source code must retain the above copyright notice,
+this list of conditions and the following disclaimer.
+
+Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+Neither the name of Adobe nor the names of its contributors may be
+used to endorse or promote products derived from this software without
+specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--------------------------------------------------------------------------------
+Adobe Glyph List
+--------------------------------------------------------------------------------
+
+The glyph-name to Unicode table (src/fonts/adobe_glyph_list.rs) is generated
+from the Adobe Glyph List (https://github.com/adobe-type-tools/agl-aglfn).
+
+Copyright 2002-2019 Adobe (http://www.adobe.com/).
+Licensed under the BSD 3-Clause License; the conditions and disclaimer are
+those of the Adobe CMap data section above, with "Adobe" as the copyright
+holder.
+
+--------------------------------------------------------------------------------
+Adobe Core 14 font metrics
+--------------------------------------------------------------------------------
+
+The Standard 14 advance widths and ink extents (src/fonts/font_dict.rs,
+src/fonts/std14_upper_widths.rs, src/fonts/std14_ink_extents.rs,
+src/fonts/symbol_dingbats_widths.rs) are values taken from Adobe's Core 14 AFM
+files. Copyright 1985-1997 Adobe Systems Incorporated. All Rights Reserved.
+Adobe's notice accompanying those files permits their use, copying and
+distribution for any purpose and without charge, with or without
+modification, provided that all copyright notices are retained and that
+modifications are noted. No AFM file is redistributed here; the values were
+extracted from them into the tables named above.
+
+--------------------------------------------------------------------------------
+nlohmann/json
+--------------------------------------------------------------------------------
+
+The C++ binding vendors the single-header JSON library
+(cpp/include/pdf_oxide/vendor/nlohmann/json.hpp, v3.12.0),
+https://github.com/nlohmann/json.
+
+Copyright 2013-2025 Niels Lohmann <https://nlohmann.me>.
+Licensed under the MIT License; the license text is retained in the file's
+header.

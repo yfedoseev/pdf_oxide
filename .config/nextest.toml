@@ -1,0 +1,23 @@
+# cargo-nextest profiles. CI runs `cargo nextest run --profile ci`; locally,
+# `cargo nextest run` uses `default`. Each test runs in its own process, so a
+# test that installs a process-wide crypto provider or policy no longer needs
+# an integration-test target of its own to get a fresh one.
+
+[profile.default]
+# A test running past 60 s is reported as slow; past 5 periods it is killed
+# and fails, so a hang fails the run instead of running into the job timeout.
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[profile.ci]
+fail-fast = false
+# No retries: a flaky test is a bug to fix, not to hide.
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 5 }
+# The run's last lines list every slow and failed test: the slow tier is
+# measured on each run, not kept by hand.
+final-status-level = "slow"
+status-level = "fail"
+failure-output = "immediate-final"
+
+[profile.ci.junit]
+path = "junit.xml"

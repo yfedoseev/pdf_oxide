@@ -33,6 +33,7 @@ fn test_outline_present() -> Result<(), Box<dyn std::error::Error>> {
             title,
             dest: Some(PageIndex(0)),
             children,
+            ..
         } => {
             assert_eq!(title, "Outline with Embedded Action");
             assert_eq!(children.len(), 0, "Outline items should have no children");
@@ -45,6 +46,7 @@ fn test_outline_present() -> Result<(), Box<dyn std::error::Error>> {
             title,
             dest: Some(PageIndex(0)),
             children,
+            ..
         } => {
             assert_eq!(title, "Outline with Indirectly Referenced Action");
             assert_eq!(children.len(), 0, "Outline items should have no children");

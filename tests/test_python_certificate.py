@@ -7,7 +7,7 @@ tests/test_certificate_accessors.rs.
 """
 
 import base64
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -94,8 +94,8 @@ def test_validity_matches_fixture_window():
     cert = _load()
     nb, na = cert.validity
     # 2026-04-22 → 2027-04-22, with a day of slack either side.
-    want_start = int(datetime(2026, 4, 21, tzinfo=timezone.utc).timestamp())
-    want_end = int(datetime(2027, 4, 23, tzinfo=timezone.utc).timestamp())
+    want_start = int(datetime(2026, 4, 21, tzinfo=UTC).timestamp())
+    want_end = int(datetime(2027, 4, 23, tzinfo=UTC).timestamp())
     assert nb >= want_start, (nb, want_start)
     assert na <= want_end, (na, want_end)
 

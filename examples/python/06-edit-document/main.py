@@ -22,7 +22,7 @@ def main():
     doc.set_author("pdf_oxide")
     print('Set author: "pdf_oxide"')
 
-    if doc.page_count() > 1:
+    if doc.page_count > 1:
         doc.delete_page(1)  # 0-indexed, deletes page 2
         print("Deleted page 2")
     else:

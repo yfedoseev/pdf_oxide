@@ -66,6 +66,24 @@ impl PdfPermissions {
         }
     }
 
+    /// Decode `/P` as the security handler's revision `r` defines it.
+    ///
+    /// Revision 2 defines only bits 3–6, and applications "shall ignore all
+    /// flags other than those" (Adobe errata to Table 22): there, bit 6 also
+    /// governs form filling, bit 5 extraction for accessibility, bit 4
+    /// assembly, and bit 3 printing at full quality. Revisions 3 and later
+    /// define bits 9–12 in their own right.
+    pub fn from_p_flag_for_revision(p: i32, r: u32) -> Self {
+        let mut perms = Self::from_p_flag(p);
+        if r <= 2 {
+            perms.fill_forms = perms.annotate;
+            perms.accessibility = perms.copy;
+            perms.assemble = perms.modify;
+            perms.print_high_res = perms.print_low_res;
+        }
+        perms
+    }
+
     /// "All allowed" — convenience for the no-restrictions case where
     /// `/P = -1` (every bit set; common for unencrypted-but-tagged
     /// documents).
@@ -77,6 +95,26 @@ impl PdfPermissions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Revision 2 defines only bits 3–6, and "applications shall ignore all
+    /// flags other than those" (Adobe errata to Table 22): its bit 6 also
+    /// governs form filling, bit 5 extraction for accessibility, bit 4
+    /// assembly, and bit 3 printing at full quality. Reading bits 9–12 of an
+    /// R=2 file reported restrictions the file does not state.
+    #[test]
+    fn revision_2_reads_only_bits_3_to_6() {
+        // Print, modify, copy and annotate allowed; bits 9–12 clear.
+        let p = 0b0011_1100_i32 | !0xFFF;
+        let perms = PdfPermissions::from_p_flag_for_revision(p, 2);
+        assert!(perms.fill_forms, "bit 6 governs form filling at R=2");
+        assert!(perms.accessibility, "bit 5 governs accessibility at R=2");
+        assert!(perms.assemble, "bit 4 governs assembly at R=2");
+        assert!(perms.print_high_res, "bit 3 is full-quality printing at R=2");
+
+        // At R=3 the same bits 9–12 restrict.
+        let perms = PdfPermissions::from_p_flag_for_revision(p, 3);
+        assert!(!perms.fill_forms && !perms.accessibility && !perms.assemble);
+    }
 
     #[test]
     fn from_p_flag_all_bits_set() {
@@ -114,10 +152,9 @@ mod tests {
     }
 
     #[test]
-    fn from_p_flag_kreuzberg_password_protected_shape() {
-        // kreuzberg's password_protected.pdf reports
-        // `print:no copy:no change:no addNotes:no` per pdfinfo
-        // — that's bits 3, 4, 5, 6 all cleared.
+    fn test_from_p_flag_with_print_modify_copy_and_annotate_cleared() {
+        // A document that denies printing, copying, changes and notes clears
+        // bits 3, 4, 5 and 6 of /P (Table 22) and leaves the rest set.
         let mut p: i32 = -1;
         p &= !(1 << 2); // clear print
         p &= !(1 << 3); // clear modify (change)

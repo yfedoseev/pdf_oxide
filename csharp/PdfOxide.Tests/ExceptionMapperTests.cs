@@ -1,3 +1,5 @@
+using System.Text;
+using PdfOxide.Core;
 using PdfOxide.Exceptions;
 using PdfOxide.Internal;
 using Xunit;
@@ -9,7 +11,7 @@ namespace PdfOxide.Tests
     /// error code to the <see cref="PdfException"/> subclass that reflects the
     /// Rust-side meaning.
     ///
-    /// Error codes are defined in <c>src/ffi.rs</c> at lines 48-56:
+    /// Error codes are defined in <c>src/ffi.rs</c>:
     ///   0 = SUCCESS
     ///   1 = INVALID_ARG
     ///   2 = IO
@@ -20,13 +22,46 @@ namespace PdfOxide.Tests
     ///   7 = SEARCH
     ///   8 = UNSUPPORTED
     ///
-    /// Regression: u/gevorgter (Reddit, 2026-04-21) reported that calling
-    /// <c>doc.RenderPage(0, 0)</c> on Windows 11 threw <see cref="SignatureException"/>
-    /// because the mapper labelled FFI code 8 (unsupported) as "signature". Every code
-    /// below 8 was similarly shifted by one.
+    /// Regression: the table was once offset by one, so a render failure with code 8
+    /// (unsupported) surfaced as a signature error, and every lower code was shifted too.
     /// </summary>
     public class ExceptionMapperTests
     {
+        [Fact]
+        public void A_failed_open_names_the_operation_that_failed()
+        {
+            var ex = Assert.ThrowsAny<PdfException>(
+                () => PdfDocument.Open(Encoding.UTF8.GetBytes("this is not a pdf")));
+            Assert.Equal("Open", ex.Operation);
+        }
+
+        [Fact]
+        public void An_exception_built_without_an_operation_reports_none()
+        {
+            Assert.Null(ExceptionMapper.CreateException(3, null).Operation);
+        }
+
+        [Fact]
+        public void The_code_to_text_lookup_ignores_a_reason_left_on_the_thread()
+        {
+            Assert.ThrowsAny<PdfException>(
+                () => PdfDocument.Open(Encoding.UTF8.GetBytes("this is not a pdf")));
+            Assert.EndsWith(
+                "Internal error: unexpected failure in the core library",
+                PdfException.GetErrorMessage(5));
+        }
+
+        [Fact]
+        public void A_failed_open_carries_the_reason_the_core_gave()
+        {
+            var ex = Assert.ThrowsAny<PdfException>(
+                () => PdfDocument.Open(Encoding.UTF8.GetBytes("this is not a pdf")));
+            Assert.IsType<ParseException>(ex);
+            Assert.Matches(@": \S", ex.Message);
+            Assert.NotEqual(
+                "Parse error: invalid PDF structure or content stream", ex.Message);
+        }
+
         [Fact]
         public void Success_ThrowsArgumentOutOfRange()
         {
@@ -85,14 +120,13 @@ namespace PdfOxide.Tests
         }
 
         /// <summary>
-        /// Regression test for u/gevorgter — render failures returning FFI code 8
-        /// (unsupported) must NOT surface as SignatureException.
+        /// Code 8 (unsupported) maps to exactly the unsupported-feature type, not to the
+        /// neighbouring signature error the table once produced.
         /// </summary>
         [Fact]
         public void Code8_Is_UnsupportedFeatureException_NotSignatureException()
         {
             var ex = ExceptionMapper.CreateException(8);
-            Assert.IsNotType<SignatureException>(ex);
             Assert.IsType<UnsupportedFeatureException>(ex);
         }
 

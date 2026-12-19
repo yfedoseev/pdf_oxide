@@ -66,7 +66,7 @@ fun ValidationViolation.pageIndexOrNull(): Int? = pageIndex().orElse(null)
 /** The error code this action fixed, or `null` if it didn't fix a specific error. */
 fun ConversionAction.fixedErrorCodeOrNull(): String? = fixedErrorCode().orElse(null)
 
-// NB: the Java binding also defines DocumentInfo / XmpMetadata / SearchOptions
-// value types, but no API method currently produces or consumes them, so this
-// facade deliberately adds no sugar for them (it would be dead, untestable code).
-// If the Java surface starts returning them, add the extensions here then.
+// ── Open action (Optional -> nullable) ─────────────────────────────────────
+
+/** The catalog's `/OpenAction` as JSON, or `null` when the document has none. */
+fun PdfDocument.openActionJsonOrNull(): String? = openActionJson().orElse(null)

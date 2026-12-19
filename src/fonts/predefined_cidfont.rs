@@ -61,22 +61,42 @@ pub enum CharacterCollection {
     AdobeCNS1,
     /// Adobe-Korea1 (Korean): KS X 1001.
     AdobeKorea1,
+    /// Adobe-KR (Korean): the successor of Adobe-Korea1, with CID numbers of
+    /// its own.
+    AdobeKR,
 }
 
 impl CharacterCollection {
-    /// Look up the Unicode code point for a CID under this collection.
+    /// The collection a `/CIDSystemInfo` `/Ordering` names (Table 116), or
+    /// `None` for Identity and private orderings.
+    pub fn from_ordering(ordering: &str) -> Option<Self> {
+        match ordering {
+            "GB1" => Some(Self::AdobeGB1),
+            "CNS1" => Some(Self::AdobeCNS1),
+            "Japan1" => Some(Self::AdobeJapan1),
+            "Korea1" => Some(Self::AdobeKorea1),
+            "KR" => Some(Self::AdobeKR),
+            _ => None,
+        }
+    }
+
+    /// Look up the Unicode code point for a CID under this collection: the
+    /// character itself, or the base character of a CID whose value is a
+    /// sequence (a glyph variant with its variation selector).
     ///
     /// Returns `None` for CIDs not in the collection's mapping table — the
     /// renderer should fall back to a `.notdef` paint preserving the advance
     /// width.
     #[inline]
     pub fn cid_to_unicode(self, cid: u16) -> Option<u32> {
-        match self {
-            CharacterCollection::AdobeJapan1 => super::cid_mappings::lookup_adobe_japan1(cid),
-            CharacterCollection::AdobeGB1 => super::cid_mappings::lookup_adobe_gb1(cid),
-            CharacterCollection::AdobeCNS1 => super::cid_mappings::lookup_adobe_cns1(cid),
-            CharacterCollection::AdobeKorea1 => super::cid_mappings::lookup_adobe_korea1(cid),
-        }
+        super::cid_mappings::lookup(self, cid).map(super::cid_mappings::CidUnicode::first)
+    }
+
+    /// The text a CID of this collection stands for, per the collection's
+    /// `Adobe-<Ordering>-UCS2` CMap (ISO 32000-1:2008 §9.10.2), including
+    /// every code point of a sequence.
+    pub fn cid_to_text(self, cid: u16) -> Option<String> {
+        super::cid_mappings::lookup(self, cid).and_then(super::cid_mappings::CidUnicode::to_text)
     }
 }
 
@@ -88,7 +108,7 @@ impl CharacterCollection {
 ///
 /// Order matters: longer suffixes are listed first so the split prefers the
 /// most specific match. ISO 32000-1 Annex F (predefined CMaps) plus the Adobe
-/// Technical Notes #5078 / #5079 / #5080 / #5093 are the upstream references.
+/// Technical Notes an earlier report / an earlier report / an earlier report / an earlier report are the upstream references.
 const KNOWN_CMAP_SUFFIXES: &[&str] = &[
     // Generic identity
     "Identity-H",
@@ -222,8 +242,8 @@ fn strip_cmap_suffix(name: &str) -> &str {
 
 /// Bare base-font name → character collection registry.
 ///
-/// Covers the predefined CIDFont names listed in Adobe Technical Notes #5078
-/// (Adobe-Japan1), #5079 (Adobe-GB1), #5080 (Adobe-CNS1), and #5093
+/// Covers the predefined CIDFont names listed in Adobe Technical Notes an earlier report
+/// (Adobe-Japan1), an earlier report (Adobe-GB1), an earlier report (Adobe-CNS1), and an earlier report
 /// (Adobe-Korea1), plus a long-tail of well-known producer-emitted aliases
 /// (SimSun, SimHei, MingLiU, …) that downstream Asian word processors use to
 /// reference the same collections.

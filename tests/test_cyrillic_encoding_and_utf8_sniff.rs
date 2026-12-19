@@ -1,11 +1,11 @@
-//! #317 — Cyrillic text must decode correctly through a /Differences
+//! Cyrillic text must decode correctly through a /Differences
 //! encoding that remaps byte codes to Adobe glyph names like `afii10029`.
 //!
-//! `pdfs_pdfjs/issue20232.pdf` (a Russian engineering title block) emits
-//! Cyrillic characters as UTF-8 mojibake (`ÐÐ¸Ñ`) instead of `Лист`. The
-//! issue lists three hypotheses (font has no ToUnicode; fallback treats
-//! bytes as WinAnsi; UTF-8 is re-encoded twice). Without local access to
-//! `issue20232.pdf` we cannot diagnose the specific structural trigger.
+//! A reported engineering title block emits Cyrillic characters as UTF-8
+//! mojibake (`ÐÐ¸Ñ`) instead of `Лист`. The report lists three hypotheses
+//! (font has no ToUnicode; fallback treats bytes as WinAnsi; UTF-8 is
+//! re-encoded twice). Without the file we cannot diagnose the specific
+//! structural trigger.
 //!
 //! This test instead pins the common real-world mechanism for Cyrillic
 //! content in Type1 fonts: a `/Differences` array that remaps single
@@ -131,7 +131,7 @@ fn cyrillic_differences_encoding_yields_unicode_cyrillic() {
     // interpreted as WinAnsi instead of mapped through /Differences.
     assert!(
         !text.contains('\u{00D0}'),
-        "#317 mojibake symptom: output contains Ð (U+00D0). Text: {text:?}"
+        "mojibake symptom: output contains Ð (U+00D0). Text: {text:?}"
     );
 }
 

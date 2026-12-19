@@ -206,6 +206,24 @@ func TestFonts_OnCreatedDocument(t *testing.T) {
 	}
 }
 
+func TestDocumentInfo_OnCreatedDocument(t *testing.T) {
+	doc, err := Open(createTestPDF(t, "# Info\n\nDocument information dictionary."))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	info, err := doc.DocumentInfo()
+	if err != nil {
+		t.Fatalf("DocumentInfo: %v", err)
+	}
+	if info == nil {
+		t.Fatal("DocumentInfo returned nil")
+	}
+	_ = doc.Close()
+	if _, err := doc.DocumentInfo(); !errors.Is(err, ErrDocumentClosed) {
+		t.Errorf("DocumentInfo after Close: got %v, want ErrDocumentClosed", err)
+	}
+}
+
 func TestAnnotations_OnCreatedDocument(t *testing.T) {
 	path := createTestPDF(t, "# No Annotations\n\nThis document has no annotations.")
 	doc, err := Open(path)
@@ -220,6 +238,32 @@ func TestAnnotations_OnCreatedDocument(t *testing.T) {
 	}
 	if anns == nil {
 		t.Error("Annotations returned nil slice — should be empty slice")
+	}
+}
+
+func TestImages_ExposePlacement(t *testing.T) {
+	doc, err := Open("../tests/fixtures/ocr/auto_image_text_en.pdf")
+	if err != nil {
+		t.Fatalf("Open fixture: %v", err)
+	}
+	defer doc.Close()
+
+	images, err := doc.Images(0)
+	if err != nil {
+		t.Fatalf("Images: %v", err)
+	}
+	if len(images) == 0 {
+		t.Fatal("expected at least one image on the fixture page")
+	}
+	// Surface only: the placement fields are carried through. Their
+	// values are covered by the Rust tests of the C ABI.
+	img := images[0]
+	if img.BBox != nil && (img.BBox.Width < 0 || img.BBox.Height < 0) {
+		t.Errorf("BBox has a negative size: %+v", *img.BBox)
+	}
+	_ = img.Rotation
+	if img.BBox != nil && img.Matrix == ([6]float32{}) {
+		t.Error("Matrix is all zero although the image has a placement")
 	}
 }
 
@@ -328,5 +372,58 @@ func TestClose_Idempotent(t *testing.T) {
 
 	if !doc.IsClosed() {
 		t.Error("IsClosed should return true after Close")
+	}
+}
+
+func viewerFixture(t *testing.T) string {
+	t.Helper()
+	return filepath.Join("..", "tests", "fixtures", "viewer_settings_open_action.pdf")
+}
+
+func TestViewerSettingsAndOpenAction_OnTheViewerFixture(t *testing.T) {
+	doc, err := Open(viewerFixture(t))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	settings, err := doc.ViewerSettings()
+	if err != nil {
+		t.Fatalf("ViewerSettings: %v", err)
+	}
+	if settings["page_mode"] != "UseOutlines" || settings["page_layout"] != "TwoColumnLeft" {
+		t.Errorf("ViewerSettings = %v", settings)
+	}
+	prefs, _ := settings["preferences"].(map[string]any)
+	if prefs["hide_toolbar"] != true || prefs["right_to_left"] != true {
+		t.Errorf("preferences = %v", prefs)
+	}
+	action, err := doc.OpenAction()
+	if err != nil {
+		t.Fatalf("OpenAction: %v", err)
+	}
+	dest, _ := action["destination"].(map[string]any)
+	if action["kind"] != "destination" || dest["type"] != "explicit" || dest["fit"] != "Fit" || dest["page"] != float64(0) {
+		t.Errorf("OpenAction = %v", action)
+	}
+	_ = doc.Close()
+	if _, err := doc.ViewerSettings(); !errors.Is(err, ErrDocumentClosed) {
+		t.Errorf("ViewerSettings after Close: got %v, want ErrDocumentClosed", err)
+	}
+	if _, err := doc.OpenAction(); !errors.Is(err, ErrDocumentClosed) {
+		t.Errorf("OpenAction after Close: got %v, want ErrDocumentClosed", err)
+	}
+}
+
+func TestOpenAction_IsNilWithoutOne(t *testing.T) {
+	doc, err := Open(filepath.Join("..", "tests", "fixtures", "simple.pdf"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer doc.Close()
+	action, err := doc.OpenAction()
+	if err != nil {
+		t.Fatalf("OpenAction: %v", err)
+	}
+	if action != nil {
+		t.Errorf("OpenAction = %v, want nil", action)
 	}
 }

@@ -100,10 +100,12 @@ mod script_detection_tests {
 
     #[test]
     fn test_detect_presentation_forms_b() {
-        // Arabic Presentation Forms-B: U+FE70-U+FEFF
+        // Arabic Presentation Forms-B: the letters are U+FE70-U+FEFC; the
+        // block's last code point, U+FEFF ZERO WIDTH NO-BREAK SPACE, is BN.
         assert_eq!(detect_rtl_script(0xFE70), Some(RTLScript::PresentationFormsB));
         assert_eq!(detect_rtl_script(0xFE80), Some(RTLScript::PresentationFormsB));
-        assert_eq!(detect_rtl_script(0xFEFF), Some(RTLScript::PresentationFormsB));
+        assert_eq!(detect_rtl_script(0xFEFC), Some(RTLScript::PresentationFormsB));
+        assert_eq!(detect_rtl_script(0xFEFF), None);
 
         assert!(is_rtl_text(0xFE70));
     }

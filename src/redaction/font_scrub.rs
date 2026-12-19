@@ -1,4 +1,4 @@
-//! Font scrubbing for destructive redaction (#231, T9 — completes
+//! Font scrubbing for destructive redaction (T9 — completes
 //! guarantee G2: no width/shift side channel).
 //!
 //! Removing the glyph *shows* (text_prune) is not enough. Bland et al.

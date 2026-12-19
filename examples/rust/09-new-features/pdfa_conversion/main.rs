@@ -15,8 +15,7 @@
 
 use pdf_oxide::{
     compliance::{
-        convert_to_pdf_a, validate_pdf_a, ActionType, ConversionConfig, ErrorCode, PdfAConverter,
-        PdfALevel,
+        convert_to_pdf_a, validate_pdf_a, ActionType, ErrorCode, PdfAConverter, PdfALevel,
     },
     document::PdfDocument,
     error::Result,
@@ -91,7 +90,7 @@ fn scenario_xmp_metadata() -> Result<()> {
 
     let mut doc = PdfDocument::from_bytes(build_plain_pdf())?;
 
-    let pre = validate_pdf_a(&mut doc, PdfALevel::A2b)?;
+    let pre = validate_pdf_a(&doc, PdfALevel::A2b)?;
     let pre_codes = error_codes(&pre);
     assert!(
         pre_codes.contains(&ErrorCode::MissingXmpMetadata)
@@ -108,7 +107,7 @@ fn scenario_xmp_metadata() -> Result<()> {
         result.actions
     );
 
-    let post = validate_pdf_a(&mut doc, PdfALevel::A2b)?;
+    let post = validate_pdf_a(&doc, PdfALevel::A2b)?;
     let post_codes = error_codes(&post);
     assert!(
         !post_codes.contains(&ErrorCode::MissingXmpMetadata),
@@ -165,7 +164,7 @@ fn scenario_output_intents() -> Result<()> {
         "/OutputIntents must be present in catalog after conversion"
     );
 
-    let post = validate_pdf_a(&mut doc, PdfALevel::A2b)?;
+    let post = validate_pdf_a(&doc, PdfALevel::A2b)?;
     assert!(
         !error_codes(&post).contains(&ErrorCode::MissingOutputIntent),
         "MissingOutputIntent not cleared"
@@ -204,10 +203,7 @@ fn scenario_language() -> Result<()> {
     println!("\n[3] Language (/Lang via MissingLanguage on A-level)");
 
     let mut doc = PdfDocument::from_bytes(build_plain_pdf())?;
-    let config = ConversionConfig::new().add_structure(true);
-    let result = PdfAConverter::new(PdfALevel::A2a)
-        .with_config(config)
-        .convert(&mut doc)?;
+    let result = PdfAConverter::new(PdfALevel::A2a).convert(&mut doc)?;
 
     assert!(
         action_types(&result).contains(&ActionType::AddedLanguage),
@@ -215,7 +211,7 @@ fn scenario_language() -> Result<()> {
         result.actions
     );
 
-    let post = validate_pdf_a(&mut doc, PdfALevel::A2a)?;
+    let post = validate_pdf_a(&doc, PdfALevel::A2a)?;
     assert!(
         !error_codes(&post).contains(&ErrorCode::MissingLanguage),
         "MissingLanguage not cleared"
@@ -234,7 +230,7 @@ fn scenario_javascript_removal() -> Result<()> {
 
     let mut doc = PdfDocument::from_bytes(build_pdf_with_open_action_js())?;
 
-    let pre = validate_pdf_a(&mut doc, PdfALevel::A2b)?;
+    let pre = validate_pdf_a(&doc, PdfALevel::A2b)?;
     assert!(
         error_codes(&pre).contains(&ErrorCode::JavaScriptNotAllowed),
         "expected JavaScriptNotAllowed before conversion, got: {:?}",
@@ -244,7 +240,7 @@ fn scenario_javascript_removal() -> Result<()> {
 
     convert_to_pdf_a(&mut doc, PdfALevel::A2b)?;
 
-    let post = validate_pdf_a(&mut doc, PdfALevel::A2b)?;
+    let post = validate_pdf_a(&doc, PdfALevel::A2b)?;
     assert!(
         !error_codes(&post).contains(&ErrorCode::JavaScriptNotAllowed),
         "JavaScriptNotAllowed still present after conversion"
@@ -272,7 +268,7 @@ fn scenario_structure_tree() -> Result<()> {
 
     let mut doc = PdfDocument::from_bytes(build_plain_pdf())?;
 
-    let pre = validate_pdf_a(&mut doc, PdfALevel::A2a)?;
+    let pre = validate_pdf_a(&doc, PdfALevel::A2a)?;
     assert!(
         error_codes(&pre).contains(&ErrorCode::MissingDocumentStructure),
         "expected MissingDocumentStructure before conversion, got: {:?}",
@@ -280,26 +276,23 @@ fn scenario_structure_tree() -> Result<()> {
     );
     println!("  pre-conversion: MissingDocumentStructure present");
 
-    let config = ConversionConfig::new().add_structure(true);
-    let result = PdfAConverter::new(PdfALevel::A2a)
-        .with_config(config)
-        .convert(&mut doc)?;
+    // Tagging describes the content's logical structure, and conversion
+    // cannot author it: an untagged document stays non-conformant for an
+    // A-level, and the conversion reports the error as one it could not fix.
+    let result = PdfAConverter::new(PdfALevel::A2a).convert(&mut doc)?;
     assert!(
-        action_types(&result).contains(&ActionType::AddedStructure),
-        "expected AddedStructure action, got: {:?}",
-        result.actions
+        result
+            .errors
+            .iter()
+            .any(|e| e.error_code == ErrorCode::MissingDocumentStructure),
+        "expected MissingDocumentStructure reported as unfixable, got: {:?}",
+        result.errors
     );
-
-    let post = validate_pdf_a(&mut doc, PdfALevel::A2a)?;
-    assert!(
-        !error_codes(&post).contains(&ErrorCode::MissingDocumentStructure),
-        "MissingDocumentStructure still present after structure addition"
-    );
-    println!("  /StructTreeRoot + /MarkInfo added, error cleared — PASS");
+    println!("  conversion reports MissingDocumentStructure as unfixable — PASS");
 
     // B-levels must NOT require structure.
-    let mut doc2 = PdfDocument::from_bytes(build_plain_pdf())?;
-    let pre2 = validate_pdf_a(&mut doc2, PdfALevel::A2b)?;
+    let doc2 = PdfDocument::from_bytes(build_plain_pdf())?;
+    let pre2 = validate_pdf_a(&doc2, PdfALevel::A2b)?;
     assert!(
         !error_codes(&pre2).contains(&ErrorCode::MissingDocumentStructure),
         "A2b must not require structure tree"
@@ -330,7 +323,7 @@ fn scenario_full_compliance_b_levels() -> Result<()> {
     for level in [PdfALevel::A1b, PdfALevel::A2b, PdfALevel::A3b] {
         let mut doc = PdfDocument::from_bytes(build_plain_pdf())?;
         convert_to_pdf_a(&mut doc, level)?;
-        let post = validate_pdf_a(&mut doc, level)?;
+        let post = validate_pdf_a(&doc, level)?;
 
         for code in &always_fixable {
             assert!(
@@ -369,16 +362,16 @@ fn scenario_idempotency_and_reparseable() -> Result<()> {
         convert_to_pdf_a(&mut doc, level)?;
 
         assert!(
-            doc.source_bytes.starts_with(b"%PDF-"),
+            doc.source_bytes()?.starts_with(b"%PDF-"),
             "converted bytes do not start with %PDF- for {level:?}"
         );
-        PdfDocument::from_bytes(doc.source_bytes.clone())
+        PdfDocument::from_bytes(doc.source_bytes()?)
             .unwrap_or_else(|_| panic!("re-parse failed for {level:?}"));
 
         // Second conversion must not introduce new errors.
-        let post1 = validate_pdf_a(&mut doc, level)?;
+        let post1 = validate_pdf_a(&doc, level)?;
         convert_to_pdf_a(&mut doc, level)?;
-        let post2 = validate_pdf_a(&mut doc, level)?;
+        let post2 = validate_pdf_a(&doc, level)?;
         for code in error_codes(&post2) {
             assert!(
                 error_codes(&post1).contains(&code),

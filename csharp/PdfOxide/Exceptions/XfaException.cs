@@ -7,6 +7,7 @@ namespace PdfOxide.Exceptions
     ///
     /// <para>Raised when XFA form parsing fails, form conversion fails, or field access fails.</para>
     /// </summary>
+    [Obsolete("The binding never throws this type; catch PdfException or one of its thrown subclasses. Removed in 0.4.0.")]
     public class XfaException : PdfException
     {
         private const string XfaErrorCode = "9400";

@@ -10,11 +10,6 @@ namespace PdfOxide.Tests
     /// Verifies the byte-array and <see cref="ReadOnlySpan{T}"/> Open
     /// overloads introduced to avoid the MemoryStream copy in the
     /// Stream-based overload.
-    ///
-    /// Feature request: Reddit user u/gevorgter (2026-04-21) —
-    ///   > "Also, may be add another method.
-    ///   >  public static PdfDocument Open(byte[] pdf)
-    ///   >  or better yet, Span&lt;byte&gt;"
     /// </summary>
     public class OpenFromBytesTests
     {

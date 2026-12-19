@@ -287,6 +287,65 @@ pub fn math_alphanumeric_base(codepoint: u32) -> Option<u32> {
     None
 }
 
+/// The body of a PDF literal string showing `text` with a WinAnsiEncoding
+/// simple font (ISO 32000-1:2008 §7.3.4.2, Annex D.2).
+///
+/// A literal string is bytes, and a simple font decodes one byte per glyph;
+/// pushing Rust's UTF-8 in made `é` two bytes, which the font showed as `Ã©`.
+/// Each character is written as its WinAnsi byte: printable ASCII as itself
+/// (with `(`, `)` and `\\` escaped), every other byte as a three-digit octal
+/// escape. A character WinAnsi cannot encode has no glyph in such a font; it
+/// is written as `?` and reported, rather than as bytes that decode to
+/// something else.
+pub(crate) fn winansi_literal_body(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut unencodable: Vec<char> = Vec::new();
+    for c in text.chars() {
+        let byte = match unicode_to_winansi(c as u32) {
+            Some(b) => b,
+            None => {
+                if !unencodable.contains(&c) {
+                    unencodable.push(c);
+                }
+                b'?'
+            },
+        };
+        match byte {
+            b'(' => out.push_str("\\("),
+            b')' => out.push_str("\\)"),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7E => out.push(byte as char),
+            _ => out.push_str(&format!("\\{byte:03o}")),
+        }
+    }
+    // A substitution the caller cannot see in the returned string is
+    // reported where they can (§9.6.6.4 ties the simple font to WinAnsi),
+    // once per string, as the page content path reports its own.
+    if !unencodable.is_empty() {
+        let listed: Vec<String> = unencodable
+            .iter()
+            .take(8)
+            .map(|c| format!("U+{:04X}", *c as u32))
+            .collect();
+        let more = unencodable.len().saturating_sub(8);
+        crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
+            category: crate::extractors::warnings::WarningCategory::GlyphDropped,
+            page: None,
+            message: format!(
+                "{}{} of {text:?} have no WinAnsiEncoding code and were written as '?'",
+                listed.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            ),
+            spec_section: Some("9.6.6.4"),
+        });
+    }
+    out
+}
+
 /// WinAnsi (Windows-1252) encoding table.
 ///
 /// Maps Unicode codepoints to WinAnsi byte values for the range 0x80-0x9F

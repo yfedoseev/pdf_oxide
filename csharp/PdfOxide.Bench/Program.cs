@@ -24,8 +24,27 @@ internal static class Program
         long ExtractPage0Ns,
         long ExtractAllNs,
         long SearchNs,
+        long ExtractWordsNs,
+        long ExtractCharsNs,
+        long ExtractLinesNs,
+        long ExtractTablesNs,
+        long? RenderPage0Ns,
+        int? RenderBytes,
         int PageCount,
-        int TextLen);
+        int TextLen,
+        int WordCount,
+        int CharCount,
+        int LineCount,
+        int TableCount);
+
+    // Runs read on every page; answers the time it took and the items read.
+    private static (long Ns, int Count) TimeEveryPage(int pageCount, Func<int, int> read)
+    {
+        long start = Stopwatch.GetTimestamp();
+        int total = 0;
+        for (int i = 0; i < pageCount; i++) total += read(i);
+        return (NanosSince(start), total);
+    }
 
     private static long NanosSince(long startTicks)
     {
@@ -85,6 +104,14 @@ internal static class Program
         _ = reused.SearchAll("the", false);
         long searchNs = NanosSince(searchStart);
 
+        // The list reads, every page: one value per word, character, line or
+        // table crosses the binding, where the reads above return one string.
+        var words = TimeEveryPage(pageCount, p => reused.ExtractWords(p).Length);
+        var chars = TimeEveryPage(pageCount, p => reused.ExtractCharRecords(p).Length);
+        var lines = TimeEveryPage(pageCount, p => reused.ExtractTextLines(p).Length);
+        var tables = TimeEveryPage(pageCount, p => reused.ExtractTables(p).Length);
+        var render = RenderPage0(reused);
+
         return new FixtureResult(
             "csharp",
             fixture,
@@ -93,8 +120,41 @@ internal static class Program
             extractPage0Ns,
             extractAllNs,
             searchNs,
+            words.Ns,
+            chars.Ns,
+            lines.Ns,
+            tables.Ns,
+            render?.Ns,
+            render?.Bytes,
             pageCount,
-            textLen);
+            textLen,
+            words.Count,
+            chars.Count,
+            lines.Count,
+            tables.Count);
+    }
+
+    // Page 0 rendered to PNG at the default 150 dpi (average) and the PNG's
+    // size; null when the native library was built without rendering.
+    private static (long Ns, int Bytes)? RenderPage0(PdfOxide.Core.PdfDocument doc)
+    {
+        byte[] png;
+        try
+        {
+            png = doc.RenderPage(0);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+        long total = 0;
+        for (int i = 0; i < Iterations; i++)
+        {
+            long start = Stopwatch.GetTimestamp();
+            png = doc.RenderPage(0);
+            total += NanosSince(start);
+        }
+        return (total / Iterations, png.Length);
     }
 
     public static int Main(string[] args)
@@ -108,6 +168,7 @@ internal static class Program
         var options = new JsonSerializerOptions
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
         };
 
         foreach (var path in args)

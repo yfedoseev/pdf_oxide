@@ -149,9 +149,9 @@ async function formDataManagement(formManager: FormFieldManager): Promise<void> 
   console.log('  const fdfBytes = await formManager.exportFormDataBytes(0);');
   console.log('  console.log("Exported " + fdfBytes.length + " bytes");\n');
 
-  console.log('Import form data:');
-  console.log('  const fieldsUpdated = await formManager.importFormData("form_data.fdf");');
-  console.log('  console.log("Updated " + fieldsUpdated + " fields");\n');
+  console.log('Import form data (through a document editor, not the form manager):');
+  console.log('  editor.importFdfBytes(fs.readFileSync("form_data.fdf"));');
+  console.log('  editor.importXfdfBytes(fs.readFileSync("form_data.xfdf"));\n');
 
   console.log('Reset fields to defaults:');
   console.log('  const resetCount = await formManager.resetAllFields();');
@@ -250,9 +250,6 @@ async function formStatistics(formManager: FormFieldManager): Promise<void> {
   console.log('  });');
   console.log('  formManager.on("fieldReadonlyChanged", (fieldName, readonly) => {');
   console.log('    console.log("Readonly changed:", fieldName, readonly);');
-  console.log('  });');
-  console.log('  formManager.on("formDataImported", (filename) => {');
-  console.log('    console.log("Form data imported from:", filename);');
   console.log('  });\n');
 }
 

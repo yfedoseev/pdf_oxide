@@ -11,7 +11,7 @@
  * - Saving PDFs asynchronously
  */
 
-const { Pdf, PdfBuilder, PageSize } = require('../index.js');
+const { Pdf, PdfBuilder } = require('../index.js');
 const path = require('path');
 
 async function main() {
@@ -77,8 +77,8 @@ Key Features:
       .title('Quarterly Report Q4 2024')
       .author('John Doe')
       .subject('2024 Financial Results')
-      .pageSize(PageSize.A4)
-      .margins(72, 72, 72, 72) // 1 inch margins
+      // pageSize() and margins() cannot be applied by fromMarkdown (it throws
+      // UnsupportedFeatureException); use DocumentBuilder for page geometry.
       .fromMarkdown(`
 # Quarterly Report - Q4 2024
 

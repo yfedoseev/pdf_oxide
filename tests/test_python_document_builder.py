@@ -400,7 +400,7 @@ def test_version_is_038_or_newer():
 
 
 # ---------------------------------------------------------------------------
-# Phase 3 — v0.3.39 primitives + tables (#393 step 6a, Python binding)
+# Phase 3 — v0.3.39 primitives + tables (an earlier report step 6a, Python binding)
 # ---------------------------------------------------------------------------
 
 
@@ -630,7 +630,7 @@ def test_align_enum_int_and_string_interchangeable():
 
 
 # ---------------------------------------------------------------------------
-# Issue #401 regression — encrypted embedded-font content preservation
+# An earlier report regression — encrypted embedded-font content preservation
 # ---------------------------------------------------------------------------
 
 FIXTURE_FONT_BOLD = Path(__file__).parent / "fixtures" / "fonts" / "DejaVuSans-Bold.ttf"
@@ -685,14 +685,14 @@ def test_save_encrypted_embedded_font_content_objects_preserved(tmp_path):
     # "font present" from "font missing" (which gives near-zero diff).
     diff = ttf_size - simple_size
     assert diff >= 5_000, (
-        f"issue #401: embedded-font encrypted PDF ({ttf_size} B) is not "
+        f"embedded-font encrypted PDF ({ttf_size} B) is not "
         f"substantially larger than simple encrypted PDF ({simple_size} B); "
         f"diff={diff} B — font sub-objects (FontFile2, etc.) are likely missing"
     )
 
 
 def test_to_bytes_encrypted_embedded_font_content_objects_preserved():
-    """Issue #401: ``to_bytes_encrypted`` must also preserve font sub-objects."""
+    """``to_bytes_encrypted`` must also preserve font sub-objects."""
     if not FIXTURE_FONT.exists():
         pytest.skip("DejaVuSans.ttf fixture not found")
 
@@ -711,13 +711,13 @@ def test_to_bytes_encrypted_embedded_font_content_objects_preserved():
     # Font program must be present. With FlateDecode compression a subsetted DejaVu
     # adds ~8 KB; an 8 KB floor clearly distinguishes "present" from "missing".
     assert len(encrypted_bytes) > 8_000, (
-        f"issue #401: to_bytes_encrypted embedded-font result ({len(encrypted_bytes)} B) "
+        f"to_bytes_encrypted embedded-font result ({len(encrypted_bytes)} B) "
         "is too small; font sub-objects likely missing from encrypted output"
     )
 
 
 def test_issue_401_two_embedded_fonts_save_encrypted(tmp_path):
-    """Exact scenario from issue #401: two embedded fonts, AES encryption.
+    """Exact scenario from two embedded fonts, AES encryption.
 
     The reporter used two TrueType fonts (regular + bold) with save_with_encryption
     and got a blank PDF.  This test mirrors that exact usage pattern.
@@ -758,7 +758,7 @@ def test_issue_401_two_embedded_fonts_save_encrypted(tmp_path):
     assert b"/Encrypt" in raw, "encrypted PDF must contain /Encrypt dict"
     # Two font programs → even more data → must be >25 KB.
     assert len(raw) > 25_000, (
-        f"issue #401: two-font encrypted PDF ({len(raw)} B) is too small; "
+        f"two-font encrypted PDF ({len(raw)} B) is too small; "
         "font sub-objects for both fonts are likely missing"
     )
 
@@ -804,7 +804,7 @@ def test_stroke_dashed_chainable():
     assert data[:4] == b"%PDF"
 
 
-# ── bounded RowBatch for StreamingTable (#400) ──────────────────────────────
+# ── bounded RowBatch for StreamingTable ──────────────────────────────
 
 
 def test_streaming_table_batch_size_accepted():

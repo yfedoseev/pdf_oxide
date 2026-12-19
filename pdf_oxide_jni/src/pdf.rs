@@ -17,10 +17,14 @@ use crate::error::throw_pdf;
 /// SAFETY: caller must guarantee `handle` is a leaked Box<Vec<u8>>
 /// pointer not yet freed.
 #[inline]
-unsafe fn bytes_ref<'h>(handle: jlong) -> &'h Vec<u8> {
-    debug_assert!(handle != 0, "JNI: Pdf handle was 0");
+unsafe fn bytes_ref<'h>(handle: jlong) -> Result<&'h Vec<u8>, JniError> {
+    // Checked in every build: a `debug_assert!` compiled out of the shipped
+    // release library, which then dereferenced a zero handle.
+    if handle == 0 {
+        return Err(JniError::NullPtr("Pdf handle"));
+    }
     // SAFETY: caller upholds the unsafe fn contract — handle was checked by the JNI panic-barrier and Java's checked-handle pattern guarantees non-null + valid lifetime.
-    unsafe { &*(handle as *const Vec<u8>) }
+    Ok(unsafe { &*(handle as *const Vec<u8>) })
 }
 
 #[no_mangle]
@@ -36,6 +40,25 @@ pub extern "system" fn Java_fyi_oxide_pdf_Pdf_nativeFromMarkdown<'local>(
                 let bytes = pdf.into_bytes();
                 Ok(Box::into_raw(Box::new(bytes)) as jlong)
             },
+            Err(e) => {
+                throw_pdf(env, &e)?;
+                Ok(0)
+            },
+        }
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_fyi_oxide_pdf_Pdf_nativeFromText<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    content: JString<'local>,
+) -> jlong {
+    env.with_env(|env| -> Result<jlong, JniError> {
+        let s: String = content.try_to_string(env)?;
+        match PdfBuilder::new().from_text(&s) {
+            Ok(pdf) => Ok(Box::into_raw(Box::new(pdf.into_bytes())) as jlong),
             Err(e) => {
                 throw_pdf(env, &e)?;
                 Ok(0)
@@ -139,7 +162,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_Pdf_nativeSaveBytes<'local>(
     handle: jlong,
 ) -> jbyteArray {
     env.with_env(|env| -> Result<jbyteArray, JniError> {
-        let bytes = unsafe { bytes_ref(handle) };
+        let bytes = unsafe { bytes_ref(handle) }?;
         let arr: JByteArray = env.byte_array_from_slice(bytes.as_slice())?;
         Ok(arr.into_raw())
     })

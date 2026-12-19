@@ -20,7 +20,9 @@ namespace PdfOxide.Core
 
         private Certificate(NativeHandle handle)
         {
-            _handle = handle;
+            // The handle an import returned frees nothing on its own: it is given the
+            // free function, so Dispose (or the finalizer) frees the native object.
+            _handle = handle?.Owning(NativeMethods.pdf_certificate_free)!;
         }
 
         internal static Certificate FromHandle(NativeHandle handle) => new(handle);
@@ -153,7 +155,11 @@ namespace PdfOxide.Core
             if (pdfData.Length == 0)
                 throw new ArgumentException("PDF data must not be empty.", nameof(pdfData));
 
-            IntPtr certPtr = _handle.Ptr;
+            // Held for the call: the certificate is not freed while the native side signs with it.
+
+            using var certLease = _handle.LeasePointer();
+
+            IntPtr certPtr = certLease.Ptr;
             fixed (byte* pdfPtr = pdfData)
             {
                 byte* outPtr = NativeMethods.PdfSignBytes(
@@ -166,8 +172,60 @@ namespace PdfOxide.Core
                     throw new PdfException("pdf_sign_bytes returned null with no error code");
                 try
                 {
-                    var result = new byte[(int)outLen];
-                    Marshal.Copy((IntPtr)outPtr, result, 0, (int)outLen);
+                    var result = new byte[NativeLength.ToInt32(outLen)];
+                    Marshal.Copy((IntPtr)outPtr, result, 0, NativeLength.ToInt32(outLen));
+                    return result;
+                }
+                finally
+                {
+                    NativeMethods.FreeBytes((IntPtr)outPtr);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Signs <paramref name="pdfData"/> into its existing, empty signature field
+        /// named <paramref name="fieldName"/> (the field's fully qualified name: its
+        /// ancestors' names and its own, joined by periods) and returns the signed PDF.
+        /// The field's seed values (<c>/SV</c>) are checked against the signing and its
+        /// lock (<c>/Lock</c>) is recorded in the signature. A field the document does
+        /// not have, one that is not a signature field or one already signed throws;
+        /// the signature never goes into a new field instead.
+        /// </summary>
+        /// <param name="pdfData">Raw bytes of the PDF to sign.</param>
+        /// <param name="fieldName">Fully qualified name of the signature field.</param>
+        /// <param name="reason">Optional signature reason. Pass null to omit.</param>
+        /// <param name="location">Optional signing location. Pass null to omit.</param>
+        /// <returns>New byte array containing the signed PDF.</returns>
+        public unsafe byte[] SignPdfBytesIntoField(
+            byte[] pdfData, string fieldName, string? reason = null, string? location = null)
+        {
+            ThrowIfDisposed();
+            ArgumentNullException.ThrowIfNull(pdfData);
+            ArgumentException.ThrowIfNullOrEmpty(fieldName);
+            if (pdfData.Length == 0)
+                throw new ArgumentException("PDF data must not be empty.", nameof(pdfData));
+
+            // Held for the call: the certificate is not freed while the native side signs with it.
+
+            using var certLease = _handle.LeasePointer();
+
+            IntPtr certPtr = certLease.Ptr;
+            fixed (byte* pdfPtr = pdfData)
+            {
+                byte* outPtr = NativeMethods.PdfSignBytesIntoField(
+                    pdfPtr, (nuint)pdfData.Length,
+                    certPtr,
+                    fieldName,
+                    reason, location,
+                    out nuint outLen, out int err);
+                ExceptionMapper.ThrowIfError(err);
+                if (outPtr == null)
+                    throw new PdfException("pdf_sign_bytes_into_field returned null with no error code");
+                try
+                {
+                    var result = new byte[NativeLength.ToInt32(outLen)];
+                    Marshal.Copy((IntPtr)outPtr, result, 0, NativeLength.ToInt32(outLen));
                     return result;
                 }
                 finally
@@ -204,7 +262,11 @@ namespace PdfOxide.Core
                 var (rPtrs, rLens) = PinBlobs(crls, pins);
                 var (oPtrs, oLens) = PinBlobs(ocsps, pins);
 
-                IntPtr certPtr = _handle.Ptr;
+                // Held for the call: the certificate is not freed while the native side signs with it.
+
+                using var certLease = _handle.LeasePointer();
+
+                IntPtr certPtr = certLease.Ptr;
                 fixed (byte* pdfPtr = pdfData)
                 fixed (IntPtr* cP = cPtrs)
                 fixed (nuint* cL = cLens)
@@ -227,8 +289,8 @@ namespace PdfOxide.Core
                         throw new PdfException("pdf_sign_bytes_pades returned null with no error code");
                     try
                     {
-                        var result = new byte[(int)outLen];
-                        Marshal.Copy((IntPtr)outPtr, result, 0, (int)outLen);
+                        var result = new byte[NativeLength.ToInt32(outLen)];
+                        Marshal.Copy((IntPtr)outPtr, result, 0, NativeLength.ToInt32(outLen));
                         return result;
                     }
                     finally

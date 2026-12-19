@@ -1,5 +1,5 @@
 //! Minimal hand-rolled DER encoders shared by the signature surface
-//! (#235 feature plan TODO #2 — DRY: single source of truth).
+//! (one source of truth for the signer and the PAdES writers).
 //!
 //! These cover the small subset of DER needed for RFC 5652 SignedData
 //! construction (SEQUENCE, SET, OCTET STRING, OID, single-byte INTEGER,
@@ -95,11 +95,17 @@ mod tests {
         // 0x0100_0000 = 16 MiB + 1 byte → needs 4 content octets.
         assert_eq!(der_length(0x0100_0000), vec![0x84, 0x01, 0x00, 0x00, 0x00]);
         assert_eq!(der_length(0xFFFF_FFFF), vec![0x84, 0xFF, 0xFF, 0xFF, 0xFF]);
-        // 5-octet form (just past 32 bits).
+        // 5-octet form (just past 32 bits): only where a length can be that
+        // large, a 64-bit usize.
+        #[cfg(target_pointer_width = "64")]
         assert_eq!(der_length(0x01_0000_0000), vec![0x85, 0x01, 0x00, 0x00, 0x00, 0x00]);
         // Round-trips: the decoded length equals the input for a
         // sampling of magnitudes (minimal-octet invariant).
-        for &n in &[0x80usize, 0x1234, 0x12_3456, 0x1234_5678, 0x12_3456_789A] {
+        #[cfg(target_pointer_width = "64")]
+        let magnitudes: &[usize] = &[0x80, 0x1234, 0x12_3456, 0x1234_5678, 0x12_3456_789A];
+        #[cfg(not(target_pointer_width = "64"))]
+        let magnitudes: &[usize] = &[0x80, 0x1234, 0x12_3456, 0x1234_5678];
+        for &n in magnitudes {
             let enc = der_length(n);
             let nbytes = (enc[0] & 0x7F) as usize;
             let mut v = 0usize;

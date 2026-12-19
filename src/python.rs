@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use pyo3::exceptions::{PyIOError, PyNotImplementedError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 #[cfg(feature = "python")]
 use pyo3::types::PyBytes;
@@ -23,6 +23,223 @@ use crate::extractors::forms::{
 use crate::layout::{Color as RustColor, TextChar as RustTextChar};
 use crate::writer::{BlendMode as RustBlendMode, LineCap as RustLineCap, LineJoin as RustLineJoin};
 
+/// Build a Python exception of the pdf_oxide hierarchy (defined in
+/// `pdf_oxide._errors`, a subclass of `RuntimeError`) carrying `code`, the C
+/// ABI error code the same failure has there, and `op`, the name of the
+/// operation that failed. Falls back to a plain `RuntimeError` if the
+/// package module cannot be imported.
+fn make_pdf_error(kind: &str, code: i32, op: &str, msg: String) -> PyErr {
+    Python::attach(|py| {
+        let made = py.import("pdf_oxide._errors").and_then(|module| {
+            let kwargs = pyo3::types::PyDict::new(py);
+            kwargs.set_item("code", code)?;
+            kwargs.set_item("op", op)?;
+            module.getattr(kind)?.call((msg.clone(),), Some(&kwargs))
+        });
+        match made {
+            Ok(value) => PyErr::from_value(value),
+            Err(import_error) => PyRuntimeError::new_err(format!(
+                "{msg} (the pdf_oxide error classes could not be loaded: {import_error})"
+            )),
+        }
+    })
+}
+
+/// Read `doc` in strict mode when `strict` (see `ParserOptions::strict`).
+fn set_strict(doc: &mut RustPdfDocument, strict: bool) {
+    if strict {
+        let mut options = doc.parser_options();
+        options.strict = true;
+        doc.set_parser_options(options);
+    }
+}
+
+/// The class of a Rust error: corrupt or invalid document, encrypted document,
+/// an unsupported or unavailable capability, or a file error.
+fn pdf_error_kind(e: &crate::error::Error) -> &'static str {
+    use crate::error::Error;
+    match e {
+        Error::InvalidHeader { .. }
+        | Error::UnsupportedVersion { .. }
+        | Error::ParseError { .. }
+        | Error::InvalidXref
+        | Error::ObjectNotFound { .. }
+        | Error::InvalidObjectType { .. }
+        | Error::UnexpectedEof
+        | Error::InvalidPdf { .. }
+        | Error::Decode { .. }
+        | Error::UnsupportedFilter { .. }
+        | Error::CircularReference { .. }
+        | Error::RecursionLimitExceeded { .. }
+        | Error::ResourceUnreadable { .. } => "PdfParseError",
+        Error::EncryptedPdf => "PdfAuthenticationError",
+        Error::Unsupported { .. } | Error::OcrUnavailable { .. } => "PdfFeatureNotEnabledError",
+        Error::Io(io) => io_error_kind(io),
+        _ => "PdfOxideError",
+    }
+}
+
+/// The class of a file error: `PdfFileNotFoundError` and `PdfPermissionError`
+/// (also Python's `FileNotFoundError` and `PermissionError`) for the two
+/// kinds Python names, `PdfIoError` (an `OSError`) for the rest.
+fn io_error_kind(e: &std::io::Error) -> &'static str {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "PdfFileNotFoundError",
+        std::io::ErrorKind::PermissionDenied => "PdfPermissionError",
+        _ => "PdfIoError",
+    }
+}
+
+/// The thread count a whole-document conversion is given from its
+/// ``parallel`` and ``threads`` arguments: one unless either asks for more.
+/// ``threads=0``, like ``parallel=True`` alone, leaves the count to the
+/// library (one per available core, at most eight), which the returned `0`
+/// means.
+fn page_threads(parallel: bool, threads: Option<usize>) -> usize {
+    match threads {
+        Some(n) => n,
+        None if parallel => 0,
+        None => 1,
+    }
+}
+
+/// The render options `render_page`'s and `render_pages`' arguments name:
+/// see `PdfDocument.render_page`.
+#[cfg(feature = "rendering")]
+#[allow(clippy::too_many_arguments)]
+fn render_options_of(
+    dpi: Option<u32>,
+    format: Option<&str>,
+    background: Option<(f32, f32, f32, f32)>,
+    transparent: bool,
+    render_annotations: Option<bool>,
+    jpeg_quality: Option<u8>,
+    excluded_layers: Option<Vec<String>>,
+) -> PyResult<crate::rendering::RenderOptions> {
+    use pyo3::exceptions::PyValueError;
+    let quality = match jpeg_quality {
+        Some(q) => {
+            if !(1..=100).contains(&q) {
+                return Err(PyValueError::new_err(format!("jpeg_quality must be 1-100, got {q}",)));
+            }
+            q
+        },
+        None => 85,
+    };
+    let mut options = crate::rendering::RenderOptions::with_dpi(dpi.unwrap_or(72));
+    if let Some(fmt) = format {
+        if fmt.eq_ignore_ascii_case("jpeg") || fmt.eq_ignore_ascii_case("jpg") {
+            options = options.as_jpeg(quality);
+        } else if fmt.eq_ignore_ascii_case("png") {
+            // default — no change
+        } else {
+            return Err(PyValueError::new_err(format!(
+                "format must be 'png' or 'jpeg', got {fmt:?}",
+            )));
+        }
+    }
+    if let Some((r, g, b, a)) = background {
+        options.background = Some([r, g, b, a]);
+    }
+    if transparent {
+        options.background = None;
+    }
+    if let Some(flag) = render_annotations {
+        options.render_annotations = flag;
+    }
+    if let Some(layers) = excluded_layers {
+        options.excluded_layers = layers.into_iter().collect();
+    }
+    Ok(options)
+}
+
+/// The table mode a conversion's `tables` argument names: `"off"`,
+/// `"ruled-only"` or `"full"`.
+fn parse_table_mode(tables: &str) -> PyResult<crate::converters::TableMode> {
+    tables
+        .parse()
+        .map_err(|e: crate::error::Error| PyValueError::new_err(e.to_string()))
+}
+
+/// The C ABI error code of an error class the binding raises without a Rust
+/// error to classify: unsupported (8) for a missing capability, I/O (2),
+/// parse (3), invalid argument (1) for a password that does not open the
+/// document (the argument is what is wrong, as the C ABI codes
+/// `EncryptedPdf`), and internal (5) otherwise.
+fn kind_code(kind: &str) -> i32 {
+    match kind {
+        "PdfFeatureNotEnabledError" => 8,
+        "PdfIoError" | "PdfFileNotFoundError" | "PdfPermissionError" => 2,
+        "PdfParseError" => 3,
+        "PdfAuthenticationError" => 1,
+        _ => 5,
+    }
+}
+
+/// A Python error for `e` raised by the operation `op`, with `msg` as its
+/// message, the class chosen from the error's kind and `code` the one the C
+/// ABI gives the same error. An error that is not a pdf_oxide `Error` is a
+/// plain `PdfOxideError` (an I/O error a `PdfIoError`).
+fn py_error<E: std::fmt::Display + 'static>(op: &str, msg: String, e: &E) -> PyErr {
+    let any = e as &dyn std::any::Any;
+    let (kind, code) = if let Some(error) = any.downcast_ref::<crate::error::Error>() {
+        (pdf_error_kind(error), crate::ffi::classify_error_code(error))
+    } else if let Some(io) = any.downcast_ref::<std::io::Error>() {
+        let kind = io_error_kind(io);
+        (kind, kind_code(kind))
+    } else {
+        ("PdfOxideError", kind_code("PdfOxideError"))
+    };
+    let err = make_pdf_error(kind, code, op, msg);
+    // A file error carries the system's error number, as Python's own
+    // `OSError` does (`e.errno == errno.ENOENT`).
+    let os_code = any
+        .downcast_ref::<crate::error::Error>()
+        .and_then(|error| match error {
+            crate::error::Error::Io(io) => io.raw_os_error(),
+            _ => None,
+        })
+        .or_else(|| {
+            any.downcast_ref::<std::io::Error>()
+                .and_then(|io| io.raw_os_error())
+        });
+    if let Some(n) = os_code {
+        Python::attach(|py| {
+            let _ = err.value(py).setattr("errno", n);
+        });
+    }
+    err
+}
+
+/// A `PdfFeatureNotEnabledError` (a `NotImplementedError`, so code that caught
+/// that keeps working) from `op`: the capability is not compiled in, or not
+/// supported.
+fn feature_error(op: &str, msg: impl Into<String>) -> PyErr {
+    let kind = "PdfFeatureNotEnabledError";
+    make_pdf_error(kind, kind_code(kind), op, msg.into())
+}
+
+/// A plain `PdfOxideError` from `op` with `msg`. The class never depends on
+/// the text of the message (an inner error can say anything); a site that
+/// means a more specific class calls [`auth_error`] or [`feature_error`], or
+/// classifies the Rust error it holds with [`py_error`].
+fn pdf_error(op: &str, msg: impl Into<String>) -> PyErr {
+    let kind = "PdfOxideError";
+    make_pdf_error(kind, kind_code(kind), op, msg.into())
+}
+
+/// A `PdfAuthenticationError` from `op`: the document is encrypted and the
+/// password is missing or wrong.
+fn auth_error(op: &str, msg: impl Into<String>) -> PyErr {
+    let kind = "PdfAuthenticationError";
+    make_pdf_error(kind, kind_code(kind), op, msg.into())
+}
+
+/// A JSON document built by the library, as Python values (`json.loads`).
+fn json_to_python(py: Python<'_>, json: &str) -> PyResult<Py<PyAny>> {
+    Ok(py.import("json")?.call_method1("loads", (json,))?.unbind())
+}
+
 /// Python wrapper for PdfDocument.
 ///
 /// Provides PDF parsing, text extraction, and format conversion capabilities.
@@ -30,73 +247,384 @@ use crate::writer::{BlendMode as RustBlendMode, LineCap as RustLineCap, LineJoin
 pub struct PyPdfDocument {
     pub(crate) inner: RustPdfDocument,
     pub(crate) path: Option<String>,
-    pub(crate) raw_bytes: Option<Vec<u8>>,
     pub(crate) editor: Option<crate::editor::DocumentEditor>,
+    /// The editor's edit generation `inner` reflects: reads see the
+    /// document as edited, not as opened.
+    pub(crate) synced_generation: u64,
+    /// Set by `close()`: every later call raises instead of reading a document
+    /// that has been released.
+    pub(crate) closed: bool,
 }
 
 impl PyPdfDocument {
-    /// Ensure the editor is initialized for DOM access.
+    /// Answer one read of `crate::read_json` as Python objects (byte
+    /// strings as base64 text).
+    fn read_as_python(
+        &mut self,
+        py: Python<'_>,
+        name: &str,
+        page: Option<usize>,
+        arg: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
+        self.sync_with_edits()?;
+        let value = crate::read_json::read_json(&self.inner, name, page, arg).map_err(|e| {
+            if matches!(e, crate::error::Error::InvalidOperation(_)) {
+                PyValueError::new_err(e.to_string())
+            } else {
+                py_error("read_as_python", format!("Failed to read {name}: {e}"), &e)
+            }
+        })?;
+        json_to_python(py, &value.to_string())
+    }
+
+    /// Raise when the document was closed, the way a closed file does.
+    fn ensure_open(&self) -> PyResult<()> {
+        if self.closed {
+            Err(pyo3::exceptions::PyValueError::new_err("operation on a closed PdfDocument"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A valid document with no pages, put in the place of a closed document so
+    /// the buffer, caches and index of the real one can be freed.
+    /// The page count of an open document, for the paths that hold a
+    /// reference to it (`doc[i]`, `iter(doc)`, `doc.pages`): a shared borrow, and
+    /// a closed document raises.
+    fn open_page_count(slf: &Py<Self>, py: Python<'_>) -> PyResult<usize> {
+        let doc = slf.borrow(py);
+        doc.ensure_open()?;
+        doc.inner.page_count().map_err(|e| {
+            py_error("open_page_count", format!("Failed to get page count: {}", e), &e)
+        })
+    }
+
+    fn released_placeholder() -> PyResult<RustPdfDocument> {
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let catalog = out.len();
+        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let pages = out.len();
+        out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let xref = out.len();
+        out.extend_from_slice(
+            format!(
+                "xref\n0 3\n0000000000 65535 f \n{catalog:010} 00000 n \n{pages:010} 00000 n \ntrailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        RustPdfDocument::from_bytes(out).map_err(|e| {
+            pdf_error("released_placeholder", format!("Failed to release the document: {e}"))
+        })
+    }
+
+    /// Bring the read view (`inner`) up to the editor's edits, rebuilding it
+    /// from the edited document when an edit has happened since it was last
+    /// built. Every editing method calls this, so `len(doc)`, `doc[i]`,
+    /// iteration and extraction see deleted, added and moved pages.
+    fn sync_with_edits(&mut self) -> PyResult<()> {
+        let Some(editor) = self.editor.as_mut() else {
+            return Ok(());
+        };
+        let generation = editor.edit_generation();
+        if generation == self.synced_generation {
+            return Ok(());
+        }
+        let bytes = editor.snapshot_bytes().map_err(|e| {
+            py_error("sync_with_edits", format!("Failed to apply edits: {}", e), &e)
+        })?;
+        // The rebuilt document is read with the options the caller chose
+        // (strict mode), not the defaults a fresh open would give it.
+        let options = self.inner.parser_options();
+        // The regions erased from reads belong to the reader, not to the
+        // edited bytes (the editor writes only a cover over them): they are
+        // laid again on the rebuilt document from the editor's own record,
+        // keyed by each page's source page, so a page moved, inserted before
+        // or deleted around keeps its regions.
+        let erased = editor
+            .erase_regions_by_output_page()
+            .map_err(|e| py_error("sync_with_edits", e.to_string(), &e))?;
+        self.inner = RustPdfDocument::from_bytes(bytes).map_err(|e| {
+            py_error("sync_with_edits", format!("Failed to apply edits: {}", e), &e)
+        })?;
+        self.inner.set_parser_options(options);
+        for (page, rects) in erased {
+            for [llx, lly, urx, ury] in rects {
+                let rect = crate::geometry::Rect::new(llx, lly, urx - llx, ury - lly);
+                self.inner
+                    .erase_region(page, rect)
+                    .map_err(|e| py_error("sync_with_edits", e.to_string(), &e))?;
+            }
+        }
+        self.synced_generation = generation;
+        Ok(())
+    }
+
+    /// Ensure the editor is initialized, for an edit. An edit of a document
+    /// still locked by its password is refused: the editor would stage
+    /// changes over ciphertext, which the save then writes garbled.
     fn ensure_editor(&mut self) -> PyResult<()> {
+        self.ensure_editor_slot(true)
+    }
+
+    /// Ensure the editor is initialized, for a read of what it holds that is
+    /// not encrypted (a page's boxes, the queued redactions): a locked
+    /// document still answers these, as before.
+    fn ensure_editor_to_read(&mut self) -> PyResult<()> {
+        self.ensure_editor_slot(false)
+    }
+
+    fn ensure_editor_slot(&mut self, for_edit: bool) -> PyResult<()> {
+        let reader_open = self.inner.is_authenticated();
+        if for_edit && !reader_open {
+            return Err(auth_error(
+                "ensure_editor",
+                "the document is encrypted and not opened; call authenticate() with its password first",
+            ));
+        }
+        // An editor a read opened before the password was given gets the
+        // key now (no edit can have been staged in it meanwhile).
+        if let Some(editor) = self
+            .editor
+            .as_mut()
+            .filter(|e| reader_open && !e.has_access())
+        {
+            editor
+                .share_access_from(&self.inner)
+                .map_err(|e| py_error("ensure_editor", e.to_string(), &e))?;
+        }
         if self.editor.is_none() {
             let editor = if let Some(ref path) = self.path {
                 crate::editor::DocumentEditor::open(path)
-            } else if let Some(ref bytes) = self.raw_bytes {
-                crate::editor::DocumentEditor::from_bytes(bytes.clone())
             } else {
-                return Err(PyRuntimeError::new_err("No document source available"));
+                // The reader's own bytes, shared with the editor, not copied.
+                self.inner
+                    .source_bytes()
+                    .and_then(crate::editor::DocumentEditor::from_bytes)
             };
-            self.editor =
-                Some(editor.map_err(|e| {
-                    PyRuntimeError::new_err(format!("Failed to open editor: {}", e))
-                })?);
+            let mut editor = editor.map_err(|e| {
+                py_error("ensure_editor", format!("Failed to open editor: {}", e), &e)
+            })?;
+            // A document opened with its password or certificate is edited
+            // with that access: without it every edit's save is refused.
+            editor
+                .share_access_from(&self.inner)
+                .map_err(|e| py_error("ensure_editor", e.to_string(), &e))?;
+            // The editor opens this document's own bytes, so its pages are the
+            // reader's: the regions already erased from reads are recorded in
+            // it, and every rebuild from its record keeps them. Pages are
+            // applied in page order, so the editor's record is the same on
+            // every run.
+            let mut erased: Vec<_> = self.inner.erase_regions_snapshot().into_iter().collect();
+            erased.sort_unstable_by_key(|(page, _)| *page);
+            for (page, rects) in erased {
+                let arrays: Vec<[f32; 4]> = rects
+                    .iter()
+                    .map(|r| [r.x, r.y, r.x + r.width, r.y + r.height])
+                    .collect();
+                editor
+                    .erase_regions(page, &arrays)
+                    .map_err(|e| py_error("ensure_editor", e.to_string(), &e))?;
+            }
+            self.editor = Some(editor);
         }
         Ok(())
     }
+
+    /// `extract_words` without the deprecation warning: the region API
+    /// passes its own bounds, which the caller never wrote as a kwarg.
+    fn words_in(
+        &self,
+        page: usize,
+        include_artifacts: bool,
+        region: Option<(f32, f32, f32, f32)>,
+        word_gap_threshold: Option<f32>,
+        profile: Option<PyExtractionProfile>,
+    ) -> PyResult<Vec<PyWord>> {
+        self.ensure_open()?;
+        use crate::layout::{RectFilterMode, SpatialCollectionFiltering};
+
+        // The declared default is `include_artifacts=true`, so the default
+        // path is the one below that keeps the pre-0.3.42 output verbatim.
+        // `include_artifacts=False` is the opt-in that routes through the
+        // `_no_artifacts` variant (— this comment used to say the
+        // reverse of its own signature).
+        let words = if include_artifacts {
+            self.inner
+                .extract_words_with_thresholds(page, word_gap_threshold, profile.map(|p| p.inner))
+                .map_err(|e| py_error("words_in", format!("Failed to extract words: {}", e), &e))?
+        } else {
+            self.inner
+                .extract_words_with_thresholds_no_artifacts(
+                    page,
+                    word_gap_threshold,
+                    profile.map(|p| p.inner),
+                )
+                .map_err(|e| py_error("words_in", format!("Failed to extract words: {}", e), &e))?
+        };
+
+        let filtered = if let Some((x, y, w, h)) = region {
+            let rect = crate::geometry::Rect::new(x, y, w, h);
+            words.filter_by_rect(&rect, RectFilterMode::Intersects)
+        } else {
+            words
+        };
+
+        Ok(filtered.into_iter().map(PyWord::new).collect())
+    }
+
+    /// `extract_text_lines` without the deprecation warning (see
+    /// `words_in`).
+    fn lines_in(
+        &self,
+        page: usize,
+        include_artifacts: bool,
+        region: Option<(f32, f32, f32, f32)>,
+        word_gap_threshold: Option<f32>,
+        line_gap_threshold: Option<f32>,
+        profile: Option<PyExtractionProfile>,
+    ) -> PyResult<Vec<PyTextLine>> {
+        self.ensure_open()?;
+        use crate::layout::{RectFilterMode, SpatialCollectionFiltering};
+
+        let lines = if include_artifacts {
+            self.inner
+                .extract_text_lines_with_thresholds(
+                    page,
+                    word_gap_threshold,
+                    line_gap_threshold,
+                    profile.map(|p| p.inner),
+                )
+                .map_err(|e| py_error("lines_in", format!("Failed to extract lines: {}", e), &e))?
+        } else {
+            self.inner
+                .extract_text_lines_with_thresholds_no_artifacts(
+                    page,
+                    word_gap_threshold,
+                    line_gap_threshold,
+                    profile.map(|p| p.inner),
+                )
+                .map_err(|e| py_error("lines_in", format!("Failed to extract lines: {}", e), &e))?
+        };
+
+        let filtered = if let Some((x, y, w, h)) = region {
+            let rect = crate::geometry::Rect::new(x, y, w, h);
+            lines.filter_by_rect(&rect, RectFilterMode::Intersects)
+        } else {
+            lines
+        };
+
+        Ok(filtered.into_iter().map(PyTextLine::new).collect())
+    }
+}
+
+/// A PDF object as a Python value: null as None, a name as str, a string
+/// as bytes, arrays and dictionaries as list and dict, a reference as an
+/// `(id, generation)` tuple, and a stream as None (its data is not read).
+fn object_to_py(py: Python<'_>, obj: &crate::object::Object) -> PyResult<Py<PyAny>> {
+    use crate::object::Object;
+    Ok(match obj {
+        Object::Null | Object::Stream { .. } => py.None(),
+        Object::Boolean(b) => pyo3::types::PyBool::new(py, *b)
+            .to_owned()
+            .into_any()
+            .unbind(),
+        Object::Integer(i) => i.into_pyobject(py)?.into_any().unbind(),
+        Object::Real(r) => r.into_pyobject(py)?.into_any().unbind(),
+        Object::Name(n) => n.into_pyobject(py)?.into_any().unbind(),
+        Object::String(b) => pyo3::types::PyBytes::new(py, b).into_any().unbind(),
+        Object::Array(a) => {
+            let list = pyo3::types::PyList::empty(py);
+            for v in a {
+                list.append(object_to_py(py, v)?)?;
+            }
+            list.into_any().unbind()
+        },
+        Object::Dictionary(d) => {
+            let dict = pyo3::types::PyDict::new(py);
+            let mut keys: Vec<&String> = d.keys().collect();
+            keys.sort();
+            for k in keys {
+                dict.set_item(k, object_to_py(py, &d[k])?)?;
+            }
+            dict.into_any().unbind()
+        },
+        Object::Reference(r) => (r.id, r.gen).into_pyobject(py)?.into_any().unbind(),
+    })
 }
 
 #[pymethods]
 impl PyPdfDocument {
-    /// Context manager support.
-    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
+    /// Context manager support: the document is open inside the ``with`` block.
+    fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        slf.ensure_open()?;
+        Ok(slf)
     }
 
-    /// Context manager support.
+    /// Context manager support: leaving the block releases the document.
     fn __exit__(
         &mut self,
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_val: Option<&Bound<'_, PyAny>>,
         _exc_tb: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
+        self.close()?;
         Ok(false)
     }
 
-    /// Get PDF version.
-    fn version(&self) -> (u8, u8) {
-        self.inner.version()
+    /// Release the document now: its file buffer, page cache, pending edits
+    /// and search index are freed, and every later call raises ``ValueError``.
+    /// Closing twice is harmless.
+    fn close(&mut self) -> PyResult<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.editor = None;
+        self.inner = Self::released_placeholder()?;
+        self.synced_generation = 0;
+        self.closed = true;
+        Ok(())
     }
 
-    /// Get number of pages.
+    /// Whether :meth:`close` has been called.
+    #[getter]
+    fn closed(&self) -> bool {
+        self.closed
+    }
+
+    /// The PDF version as a ``PdfVersion`` named tuple ``(major, minor)``:
+    /// ``doc.version().major``, and still ``major, minor = doc.version()``.
+    fn version(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
+        let (major, minor) = self.inner.version();
+        Ok(py
+            .import("pdf_oxide._compat")?
+            .getattr("PdfVersion")?
+            .call1((major, minor))?
+            .unbind())
+    }
+
+    /// Get number of pages, as an ``int``.
     ///
-    /// works as both an attribute (the v0.3.6 shape)
-    /// AND as a method call (the shape). Returns a `_PageCount`
-    /// wrapper that is callable (`doc.page_count()` returns the int),
-    /// indexable (`range(doc.page_count)` works via `__index__`),
-    /// comparable with ints (`doc.page_count == 5`). The method-call
-    /// form is deprecated; new code should use the attribute form.
+    /// The value is a real ``int`` (so ``isinstance``, ``range`` and
+    /// ``math.ceil`` all work). The old call form ``doc.page_count()`` still
+    /// works but emits a ``DeprecationWarning`` and will be removed in 0.4.0.
     #[getter(page_count)]
-    fn page_count(&mut self) -> PyResult<PyPageCount> {
-        let value = if let Some(ref mut editor) = self.editor {
-            use crate::editor::EditableDocument;
-            editor
-                .page_count()
-                .map_err(|e| PyRuntimeError::new_err(format!("Failed to get page count: {}", e)))?
-        } else {
-            self.inner
-                .page_count()
-                .map_err(|e| PyRuntimeError::new_err(format!("Failed to get page count: {}", e)))?
-        };
-        Ok(PyPageCount { value })
+    fn page_count(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
+        // `inner` is brought up to date after every edit, so it counts the pages
+        // as edited; reading it needs only a shared borrow.
+        let value = self
+            .inner
+            .page_count()
+            .map_err(|e| py_error("page_count", format!("Failed to get page count: {}", e), &e))?;
+        // A real `int` (a Python subclass that also accepts the deprecated call
+        // form), not a hand-written look-alike.
+        Ok(py
+            .import("pdf_oxide._compat")?
+            .getattr("PageCount")?
+            .call1((value,))?
+            .unbind())
     }
 
     /// List all Optional Content Group (OCG) layer names in the document.
@@ -108,10 +636,11 @@ impl PyPdfDocument {
     ///     layers = doc.get_layers()
     ///     # ['Dieline', 'Varnish', 'Text', 'Barcode']
     ///     text = doc.extract_text(0, exclude_layers=['Dieline', 'Varnish'])
-    fn get_layers(&mut self) -> PyResult<Vec<String>> {
+    fn get_layers(&self) -> PyResult<Vec<String>> {
+        self.ensure_open()?;
         self.inner
             .get_layers()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to get layers: {}", e)))
+            .map_err(|e| py_error("get_layers", format!("Failed to get layers: {}", e), &e))
     }
 
     /// List ink / separation names used on a specific page.
@@ -126,10 +655,11 @@ impl PyPdfDocument {
     ///     inks = doc.get_page_inks(0)
     ///     # ['PANTONE 186 C', 'Spot Varnish', 'Die Cut']
     ///     text = doc.extract_text(0, exclude_inks=['Spot Varnish', 'Die Cut'])
-    fn get_page_inks(&mut self, page: usize) -> PyResult<Vec<String>> {
+    fn get_page_inks(&self, page: usize) -> PyResult<Vec<String>> {
+        self.ensure_open()?;
         self.inner
             .get_page_inks(page)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to get page inks: {}", e)))
+            .map_err(|e| py_error("get_page_inks", format!("Failed to get page inks: {}", e), &e))
     }
 
     /// List ink / separation names declared on a page, INCLUDING those
@@ -155,10 +685,11 @@ impl PyPdfDocument {
     /// Example:
     ///     inks = doc.get_page_inks_deep(0)
     ///     # ['Cut', 'PANTONE 186 C', 'yellow fluorescent']
-    fn get_page_inks_deep(&mut self, page: usize) -> PyResult<Vec<String>> {
-        self.inner
-            .get_page_inks_deep(page)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to get page inks (deep): {}", e)))
+    fn get_page_inks_deep(&self, page: usize) -> PyResult<Vec<String>> {
+        self.ensure_open()?;
+        self.inner.get_page_inks_deep(page).map_err(|e| {
+            py_error("get_page_inks_deep", format!("Failed to get page inks (deep): {}", e), &e)
+        })
     }
 
     /// Enumerate existing PDF signatures. Returns a list of
@@ -167,28 +698,32 @@ impl PyPdfDocument {
     ///
     /// Mirrors Rust `signatures::enumerate_signatures` and the C#
     /// `PdfDocument.Signatures` surface.
-    fn signatures(&mut self) -> PyResult<Vec<PySignature>> {
-        let list = crate::signatures::enumerate_signatures(&mut self.inner).map_err(|e| {
-            PyRuntimeError::new_err(format!("Failed to enumerate signatures: {}", e))
+    fn signatures(&self) -> PyResult<Vec<PySignature>> {
+        self.ensure_open()?;
+        let list = crate::signatures::enumerate_signatures(&self.inner).map_err(|e| {
+            py_error("signatures", format!("Failed to enumerate signatures: {}", e), &e)
         })?;
         Ok(list.into_iter().map(|info| PySignature { info }).collect())
     }
 
     /// Count existing PDF signatures without materialising them.
-    fn signature_count(&mut self) -> PyResult<usize> {
-        crate::signatures::count_signatures(&mut self.inner)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to count signatures: {}", e)))
+    fn signature_count(&self) -> PyResult<usize> {
+        self.ensure_open()?;
+        crate::signatures::count_signatures(&self.inner).map_err(|e| {
+            py_error("signature_count", format!("Failed to count signatures: {}", e), &e)
+        })
     }
 
     /// The document's Document Security Store (`/DSS`) as a :class:`Dss`,
     /// or ``None`` if the PDF has no DSS. Mirrors Rust
     /// `signatures::read_dss`.
     fn dss(&self) -> PyResult<Option<PyDss>> {
+        self.ensure_open()?;
         #[cfg(feature = "signatures")]
         {
             crate::signatures::read_dss(&self.inner)
                 .map(|opt| opt.map(|dss| PyDss { dss }))
-                .map_err(|e| PyRuntimeError::new_err(format!("Failed to read DSS: {}", e)))
+                .map_err(|e| py_error("dss", format!("Failed to read DSS: {}", e), &e))
         }
         #[cfg(not(feature = "signatures"))]
         {
@@ -227,7 +762,8 @@ impl PyPdfDocument {
     ///     before assembly.
     #[pyo3(signature = (page, region=None, exclude_layers=None, exclude_inks=None, extract_tables=true, include_artifacts=true))]
     fn extract_text(
-        &mut self,
+        &self,
+        py: Python<'_>,
         page: usize,
         region: Option<(f32, f32, f32, f32)>,
         exclude_layers: Option<Vec<String>>,
@@ -235,98 +771,158 @@ impl PyPdfDocument {
         extract_tables: bool,
         include_artifacts: bool,
     ) -> PyResult<String> {
+        self.ensure_open()?;
         let has_filters = exclude_layers.is_some() || exclude_inks.is_some();
         let layers: HashSet<String> = exclude_layers.unwrap_or_default().into_iter().collect();
         let inks: HashSet<String> = exclude_inks.unwrap_or_default().into_iter().collect();
 
-        if let Some((x, y, w, h)) = region {
-            if has_filters {
-                self.inner
-                    .extract_text_filtered_in_rect(
-                        page,
-                        layers,
-                        inks,
-                        crate::geometry::Rect::new(x, y, w, h),
-                        crate::layout::RectFilterMode::Intersects,
-                    )
+        // The extraction itself runs with the GIL released: it touches no
+        // Python object, and `PdfDocument` is `Send + Sync` (every
+        // interior-mutable field is behind a `Mutex`), so several Python
+        // threads extracting from their own documents — or from this one —
+        // run in parallel instead of serialising on the interpreter lock.
+        // Holding the GIL through the call made four threads 45 % slower
+        // than one. The same detach is applied to `to_markdown`,
+        // `to_html`, their `_all` forms and `render_page`.
+        let inner = &self.inner;
+        py.detach(move || {
+            if let Some((x, y, w, h)) = region {
+                if has_filters {
+                    inner
+                        .extract_text_filtered_in_rect(
+                            page,
+                            layers,
+                            inks,
+                            crate::geometry::Rect::new(x, y, w, h),
+                            crate::layout::RectFilterMode::Intersects,
+                        )
+                        .map_err(|e| {
+                            pdf_error(
+                                "extract_text",
+                                format!("Failed to extract filtered text: {}", e),
+                            )
+                        })
+                } else {
+                    inner
+                        .extract_text_in_rect(
+                            page,
+                            crate::geometry::Rect::new(x, y, w, h),
+                            crate::layout::RectFilterMode::Intersects,
+                        )
+                        .map_err(|e| {
+                            pdf_error(
+                                "extract_text",
+                                format!("Failed to extract text in region: {}", e),
+                            )
+                        })
+                }
+            } else if has_filters {
+                inner
+                    .extract_text_filtered(page, layers, inks)
                     .map_err(|e| {
-                        PyRuntimeError::new_err(format!("Failed to extract filtered text: {}", e))
+                        py_error(
+                            "extract_text",
+                            format!("Failed to extract filtered text: {}", e),
+                            &e,
+                        )
                     })
             } else {
-                self.inner
-                    .extract_text_in_rect(
-                        page,
-                        crate::geometry::Rect::new(x, y, w, h),
-                        crate::layout::RectFilterMode::Intersects,
-                    )
+                let options = crate::converters::ConversionOptions {
+                    extract_tables,
+                    include_artifacts,
+                    ..Default::default()
+                };
+                inner
+                    .extract_text_with_options(page, &options)
                     .map_err(|e| {
-                        PyRuntimeError::new_err(format!("Failed to extract text in region: {}", e))
+                        py_error("extract_text", format!("Failed to extract text: {}", e), &e)
                     })
             }
-        } else if has_filters {
-            self.inner
-                .extract_text_filtered(page, layers, inks)
-                .map_err(|e| {
-                    PyRuntimeError::new_err(format!("Failed to extract filtered text: {}", e))
-                })
-        } else {
-            let options = crate::converters::ConversionOptions {
-                extract_tables,
-                include_artifacts,
-                ..Default::default()
-            };
-            self.inner
-                .extract_text_with_options(page, &options)
-                .map_err(|e| PyRuntimeError::new_err(format!("Failed to extract text: {}", e)))
-        }
+        })
     }
 
     /// Identify and remove headers.
     #[pyo3(signature = (threshold=0.8))]
     fn remove_headers(&mut self, threshold: f32) -> PyResult<usize> {
-        let count = self
-            .inner
-            .remove_headers(threshold)
-            .map_err(|e| PyRuntimeError::new_err(format!("Header removal failed: {}", e)))?;
+        self.ensure_open()?;
+        let result = (|| -> PyResult<usize> {
+            // The editor must exist for the erasures to reach it: `save()`
+            // opens one lazily and the sync below skips a missing one.
+            self.ensure_editor()?;
+            let count = self.inner.remove_headers(threshold).map_err(|e| {
+                py_error("remove_headers", format!("Header removal failed: {}", e), &e)
+            })?;
 
-        self.sync_editor_erasures()?;
-        Ok(count)
+            self.sync_editor_erasures()?;
+            Ok(count)
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Identify and remove footers.
     #[pyo3(signature = (threshold=0.8))]
     fn remove_footers(&mut self, threshold: f32) -> PyResult<usize> {
-        let count = self
-            .inner
-            .remove_footers(threshold)
-            .map_err(|e| PyRuntimeError::new_err(format!("Footer removal failed: {}", e)))?;
+        self.ensure_open()?;
+        let result = (|| -> PyResult<usize> {
+            // The editor must exist for the erasures to reach it: `save()`
+            // opens one lazily and the sync below skips a missing one.
+            self.ensure_editor()?;
+            let count = self.inner.remove_footers(threshold).map_err(|e| {
+                py_error("remove_footers", format!("Footer removal failed: {}", e), &e)
+            })?;
 
-        self.sync_editor_erasures()?;
-        Ok(count)
+            self.sync_editor_erasures()?;
+            Ok(count)
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Identify and remove both headers and footers.
     #[pyo3(signature = (threshold=0.8))]
     fn remove_artifacts(&mut self, threshold: f32) -> PyResult<usize> {
-        let count = self
-            .inner
-            .remove_artifacts(threshold)
-            .map_err(|e| PyRuntimeError::new_err(format!("Artifact removal failed: {}", e)))?;
+        self.ensure_open()?;
+        let result = (|| -> PyResult<usize> {
+            // The editor must exist for the erasures to reach it: `save()`
+            // opens one lazily and the sync below skips a missing one.
+            self.ensure_editor()?;
+            let count = self.inner.remove_artifacts(threshold).map_err(|e| {
+                py_error("remove_artifacts", format!("Artifact removal failed: {}", e), &e)
+            })?;
 
-        self.sync_editor_erasures()?;
-        Ok(count)
+            self.sync_editor_erasures()?;
+            Ok(count)
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Synchronize erasures to editor.
     fn sync_editor_erasures(&mut self) -> PyResult<()> {
+        self.ensure_open()?;
+        use crate::cache::MutexExt;
         if let Some(ref mut editor) = self.editor {
-            for (page, regions) in self.inner.erase_regions.lock().unwrap().iter() {
+            // A poisoned lock is recovered rather than unwrapped (a panic in
+            // another thread must not take this call down), and a region the
+            // editor refuses is reported, not dropped.
+            let regions = self.inner.erase_regions.lock_or_recover();
+            let mut pages: Vec<_> = regions.iter().collect();
+            pages.sort_by_key(|(p, _)| **p);
+            for (page, rects) in pages {
                 editor.clear_erase_regions(*page);
-                for rect in regions {
-                    let _ = editor.erase_region(
-                        *page,
-                        [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height],
-                    );
+                for rect in rects {
+                    editor
+                        .erase_region(
+                            *page,
+                            [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height],
+                        )
+                        .map_err(|e| {
+                            pdf_error(
+                                "sync_editor_erasures",
+                                format!("Failed to erase region: {e}"),
+                            )
+                        })?;
                 }
             }
         }
@@ -335,47 +931,70 @@ impl PyPdfDocument {
 
     /// Erase header area.
     fn erase_header(&mut self, page: usize) -> PyResult<()> {
-        self.ensure_editor()?;
-        self.inner
-            .erase_header(page)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to erase header: {}", e)))?;
-        self.sync_editor_erasures()?;
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            self.inner.erase_header(page).map_err(|e| {
+                py_error("erase_header", format!("Failed to erase header: {}", e), &e)
+            })?;
+            self.sync_editor_erasures()?;
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Deprecated: Use erase_header instead.
     fn edit_header(&mut self, page: usize) -> PyResult<()> {
+        self.ensure_open()?;
         self.erase_header(page)
     }
 
     /// Erase footer area.
     fn erase_footer(&mut self, page: usize) -> PyResult<()> {
-        self.ensure_editor()?;
-        self.inner
-            .erase_footer(page)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to erase footer: {}", e)))?;
-        self.sync_editor_erasures()?;
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            self.inner.erase_footer(page).map_err(|e| {
+                py_error("erase_footer", format!("Failed to erase footer: {}", e), &e)
+            })?;
+            self.sync_editor_erasures()?;
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Deprecated: Use erase_footer instead.
     fn edit_footer(&mut self, page: usize) -> PyResult<()> {
+        self.ensure_open()?;
         self.erase_footer(page)
     }
 
     /// Erase both header and footer content.
     fn erase_artifacts(&mut self, page: usize) -> PyResult<()> {
-        self.ensure_editor()?;
-        self.inner
-            .erase_artifacts(page)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to erase artifacts: {}", e)))?;
-        self.sync_editor_erasures()?;
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            self.inner.erase_artifacts(page).map_err(|e| {
+                py_error("erase_artifacts", format!("Failed to erase artifacts: {}", e), &e)
+            })?;
+            self.sync_editor_erasures()?;
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Focus extraction on a region.
     #[pyo3(signature = (page, bbox))]
-    fn within(slf: Py<Self>, page: usize, bbox: (f32, f32, f32, f32)) -> PyResult<PyPdfPageRegion> {
+    fn within(
+        slf: Py<Self>,
+        py: Python<'_>,
+        page: usize,
+        bbox: (f32, f32, f32, f32),
+    ) -> PyResult<PyPdfPageRegion> {
+        slf.borrow(py).ensure_open()?;
         Ok(PyPdfPageRegion {
             doc: slf,
             page_index: page,
@@ -409,7 +1028,8 @@ impl PyPdfDocument {
     ))]
     #[allow(clippy::too_many_arguments)]
     fn render_page(
-        &mut self,
+        &self,
+        py: Python<'_>,
         page: usize,
         dpi: Option<u32>,
         format: Option<&str>,
@@ -419,54 +1039,30 @@ impl PyPdfDocument {
         jpeg_quality: Option<u8>,
         excluded_layers: Option<Vec<String>>,
     ) -> PyResult<Vec<u8>> {
+        self.ensure_open()?;
         #[cfg(feature = "rendering")]
         {
-            use pyo3::exceptions::PyValueError;
+            let options = render_options_of(
+                dpi,
+                format,
+                background,
+                transparent,
+                render_annotations,
+                jpeg_quality,
+                excluded_layers,
+            )?;
 
-            let quality = match jpeg_quality {
-                Some(q) => {
-                    if !(1..=100).contains(&q) {
-                        return Err(PyValueError::new_err(format!(
-                            "jpeg_quality must be 1-100, got {q}",
-                        )));
-                    }
-                    q
-                },
-                None => 85,
-            };
-
-            let mut options = crate::rendering::RenderOptions::with_dpi(dpi.unwrap_or(72));
-            if let Some(fmt) = format {
-                if fmt.eq_ignore_ascii_case("jpeg") || fmt.eq_ignore_ascii_case("jpg") {
-                    options = options.as_jpeg(quality);
-                } else if fmt.eq_ignore_ascii_case("png") {
-                    // default — no change
-                } else {
-                    return Err(PyValueError::new_err(format!(
-                        "format must be 'png' or 'jpeg', got {fmt:?}",
-                    )));
-                }
-            }
-            if let Some((r, g, b, a)) = background {
-                options.background = Some([r, g, b, a]);
-            }
-            if transparent {
-                options.background = None;
-            }
-            if let Some(flag) = render_annotations {
-                options.render_annotations = flag;
-            }
-            if let Some(layers) = excluded_layers {
-                options.excluded_layers = layers.into_iter().collect();
-            }
-
-            crate::rendering::render_page(&self.inner, page, &options)
-                .map(|img| img.data)
-                .map_err(|e| PyRuntimeError::new_err(format!("Failed to render page: {e}")))
+            let inner = &self.inner;
+            py.detach(move || {
+                crate::rendering::render_page(inner, page, &options)
+                    .map(|img| img.data)
+                    .map_err(|e| pdf_error("render_page", format!("Failed to render page: {e}")))
+            })
         }
         #[cfg(not(feature = "rendering"))]
         {
             let _ = (
+                py,
                 page,
                 dpi,
                 format,
@@ -476,7 +1072,7 @@ impl PyPdfDocument {
                 jpeg_quality,
                 excluded_layers,
             );
-            Err(PyRuntimeError::new_err("Rendering feature not enabled."))
+            Err(feature_error("render_page", "Rendering feature not enabled."))
         }
     }
 
@@ -497,7 +1093,7 @@ impl PyPdfDocument {
     ///     jpeg_quality (int, optional): 1-100, default 85.
     ///     excluded_layers (list[str], optional): OCG layer names to hide.
     ///
-    /// Returns: bytes of the rendered image. Issue #441 / #448.
+    /// Returns: bytes of the rendered image. An earlier report / an earlier report.
     #[pyo3(signature = (
         page, width, height, *,
         format=None, background=None, transparent=false,
@@ -506,7 +1102,7 @@ impl PyPdfDocument {
     ))]
     #[allow(clippy::too_many_arguments)]
     fn render_page_fit(
-        &mut self,
+        &self,
         page: usize,
         width: u32,
         height: u32,
@@ -517,6 +1113,7 @@ impl PyPdfDocument {
         jpeg_quality: Option<u8>,
         excluded_layers: Option<Vec<String>>,
     ) -> PyResult<Vec<u8>> {
+        self.ensure_open()?;
         #[cfg(feature = "rendering")]
         {
             use pyo3::exceptions::PyValueError;
@@ -563,7 +1160,7 @@ impl PyPdfDocument {
 
             crate::rendering::render_page_fit(&self.inner, page, width, height, &options)
                 .map(|img| img.data)
-                .map_err(|e| PyRuntimeError::new_err(format!("Failed to render page: {e}")))
+                .map_err(|e| pdf_error("render_page_fit", format!("Failed to render page: {e}")))
         }
         #[cfg(not(feature = "rendering"))]
         {
@@ -578,7 +1175,7 @@ impl PyPdfDocument {
                 jpeg_quality,
                 excluded_layers,
             );
-            Err(PyRuntimeError::new_err("Rendering feature not enabled."))
+            Err(feature_error("render_page_fit", "Rendering feature not enabled."))
         }
     }
 
@@ -600,17 +1197,19 @@ impl PyPdfDocument {
     ///     dpi (int, optional): Resolution (default 150).
     #[pyo3(signature = (page, dpi=None))]
     fn render_pixmap(
-        &mut self,
+        &self,
         py: Python<'_>,
         page: usize,
         dpi: Option<u32>,
     ) -> PyResult<Py<pyo3::PyAny>> {
+        self.ensure_open()?;
         #[cfg(feature = "rendering")]
         {
             let options = crate::rendering::RenderOptions::with_dpi(dpi.unwrap_or(150)).as_raw();
-            let img = crate::rendering::render_page(&self.inner, page, &options).map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to render page: {e}"))
-            })?;
+            let inner = &self.inner;
+            let img = py
+                .detach(move || crate::rendering::render_page(inner, page, &options))
+                .map_err(|e| pdf_error("render_pixmap", format!("Failed to render page: {e}")))?;
             let pixmap_mod = py.import("pdf_oxide")?;
             let pixmap_cls = pixmap_mod.getattr("RenderedPixmap")?;
             let data = pyo3::types::PyBytes::new(py, &img.data);
@@ -620,7 +1219,7 @@ impl PyPdfDocument {
         #[cfg(not(feature = "rendering"))]
         {
             let _ = (py, page, dpi);
-            Err(pyo3::exceptions::PyRuntimeError::new_err("Rendering feature not enabled."))
+            Err(feature_error("render_pixmap", "Rendering feature not enabled."))
         }
     }
 
@@ -647,17 +1246,20 @@ impl PyPdfDocument {
     ///         print(f"{plate.ink_name}: {plate.width}x{plate.height}")
     #[pyo3(signature = (page, dpi=None))]
     fn render_separations(
-        &mut self,
+        &self,
         py: Python<'_>,
         page: usize,
         dpi: Option<u32>,
     ) -> PyResult<Vec<Py<pyo3::PyAny>>> {
+        self.ensure_open()?;
         #[cfg(feature = "rendering")]
         {
             let dpi_value = dpi.unwrap_or(150);
-            let plates = crate::rendering::render_separations(&self.inner, page, dpi_value)
+            let inner = &self.inner;
+            let plates = py
+                .detach(move || crate::rendering::render_separations(inner, page, dpi_value))
                 .map_err(|e| {
-                    PyRuntimeError::new_err(format!("Failed to render separations: {e}"))
+                    pdf_error("render_separations", format!("Failed to render separations: {e}"))
                 })?;
             let plate_mod = py.import("pdf_oxide")?;
             let plate_cls = plate_mod.getattr("SeparationPlate")?;
@@ -677,7 +1279,7 @@ impl PyPdfDocument {
         #[cfg(not(feature = "rendering"))]
         {
             let _ = (py, page, dpi);
-            Err(PyRuntimeError::new_err("Rendering feature not enabled."))
+            Err(feature_error("render_separations", "Rendering feature not enabled."))
         }
     }
 
@@ -701,18 +1303,23 @@ impl PyPdfDocument {
     ///     dieline = doc.render_separation(0, "Dieline", dpi=150)
     #[pyo3(signature = (page, ink_name, dpi=None))]
     fn render_separation(
-        &mut self,
+        &self,
         py: Python<'_>,
         page: usize,
         ink_name: &str,
         dpi: Option<u32>,
     ) -> PyResult<Py<pyo3::PyAny>> {
+        self.ensure_open()?;
         #[cfg(feature = "rendering")]
         {
             let dpi_value = dpi.unwrap_or(150);
-            let plate = crate::rendering::render_separation(&self.inner, page, ink_name, dpi_value)
+            let inner = &self.inner;
+            let plate = py
+                .detach(move || {
+                    crate::rendering::render_separation(inner, page, ink_name, dpi_value)
+                })
                 .map_err(|e| {
-                    PyRuntimeError::new_err(format!("Failed to render separation: {e}"))
+                    pdf_error("render_separation", format!("Failed to render separation: {e}"))
                 })?;
             let plate_mod = py.import("pdf_oxide")?;
             let plate_cls = plate_mod.getattr("SeparationPlate")?;
@@ -724,7 +1331,7 @@ impl PyPdfDocument {
         #[cfg(not(feature = "rendering"))]
         {
             let _ = (py, page, ink_name, dpi);
-            Err(PyRuntimeError::new_err("Rendering feature not enabled."))
+            Err(feature_error("render_separation", "Rendering feature not enabled."))
         }
     }
 
@@ -735,53 +1342,71 @@ impl PyPdfDocument {
     ///     region (tuple, optional): Bounding box (x, y, width, height) to restrict extraction
     ///     exclude_layers (list[str], optional): OCG layer names to exclude from extraction
     ///     exclude_inks (list[str], optional): Separation/DeviceN ink names to exclude
-    #[pyo3(signature = (page, region=None, exclude_layers=None, exclude_inks=None))]
+    ///     reading_order (str, optional): ``"top_to_bottom"`` (default) or
+    ///         ``"content_stream"``, the order the page draws the characters in
+    ///         (each character's ``sequence``)
+    #[pyo3(signature = (page, region=None, exclude_layers=None, exclude_inks=None, reading_order=None))]
     fn extract_chars(
-        &mut self,
+        &self,
+        py: Python<'_>,
         page: usize,
         region: Option<(f32, f32, f32, f32)>,
         exclude_layers: Option<Vec<String>>,
         exclude_inks: Option<Vec<String>>,
-    ) -> PyResult<Vec<PyTextChar>> {
+        reading_order: Option<&str>,
+    ) -> PyResult<Py<pyo3::types::PyList>> {
+        self.ensure_open()?;
+        let in_stream_order = match reading_order {
+            None | Some("top_to_bottom") => false,
+            Some("content_stream") => true,
+            Some(other) => {
+                return Err(PyValueError::new_err(format!(
+                    "Unknown reading_order '{other}'. Expected 'top_to_bottom' or 'content_stream'."
+                )))
+            },
+        };
         let has_filters = exclude_layers.is_some() || exclude_inks.is_some();
         let layers: HashSet<String> = exclude_layers.unwrap_or_default().into_iter().collect();
         let inks: HashSet<String> = exclude_inks.unwrap_or_default().into_iter().collect();
 
-        let chars_result = if has_filters {
-            let chars = self
-                .inner
-                .extract_chars_filtered(page, layers, inks)
-                .map_err(|e| {
-                    PyRuntimeError::new_err(format!("Failed to extract characters: {}", e))
-                })?;
-            // Apply region filter on top if specified
-            if let Some((x, y, w, h)) = region {
-                use crate::layout::SpatialCollectionFiltering;
-                Ok(chars.filter_by_rect(
-                    &crate::geometry::Rect::new(x, y, w, h),
+        let inner = &self.inner;
+        let chars_result = py.detach(move || {
+            let chars = if has_filters {
+                // Apply region filter on top if specified
+                inner
+                    .extract_chars_filtered(page, layers, inks)
+                    .map(|chars| match region {
+                        Some((x, y, w, h)) => {
+                            use crate::layout::SpatialCollectionFiltering;
+                            chars.filter_by_rect(
+                                &crate::geometry::Rect::new(x, y, w, h),
+                                crate::layout::RectFilterMode::Intersects,
+                            )
+                        },
+                        None => chars,
+                    })
+            } else if let Some((x, y, w, h)) = region {
+                inner.extract_chars_in_rect(
+                    page,
+                    crate::geometry::Rect::new(x, y, w, h),
                     crate::layout::RectFilterMode::Intersects,
-                ))
+                )
             } else {
-                Ok(chars)
-            }
-        } else if let Some((x, y, w, h)) = region {
-            self.inner.extract_chars_in_rect(
-                page,
-                crate::geometry::Rect::new(x, y, w, h),
-                crate::layout::RectFilterMode::Intersects,
-            )
-        } else {
-            self.inner.extract_chars(page)
-        };
-
-        chars_result
-            .map(|chars| {
-                chars
-                    .into_iter()
-                    .map(|ch| PyTextChar { inner: ch })
-                    .collect()
+                inner.extract_visible_chars(page)
+            };
+            // Ordered here, with the GIL released, and shared by every
+            // character object below.
+            chars.map(|mut chars| {
+                if in_stream_order {
+                    chars.sort_by_key(|c| c.sequence);
+                }
+                std::sync::Arc::new(chars)
             })
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to extract characters: {}", e)))
+        });
+        let chars = chars_result.map_err(|e| {
+            py_error("extract_chars", format!("Failed to extract characters: {}", e), &e)
+        })?;
+        chars_into_list(py, &chars)
     }
 
     /// Extract words from a page.
@@ -805,7 +1430,7 @@ impl PyPdfDocument {
     ///         future minor release.
     #[pyo3(signature = (page, *, include_artifacts=true, region=None, word_gap_threshold=None, profile=None))]
     fn extract_words(
-        &mut self,
+        &self,
         py: Python<'_>,
         page: usize,
         include_artifacts: bool,
@@ -813,41 +1438,16 @@ impl PyPdfDocument {
         word_gap_threshold: Option<f32>,
         profile: Option<PyExtractionProfile>,
     ) -> PyResult<Vec<PyWord>> {
-        use crate::layout::{RectFilterMode, SpatialCollectionFiltering};
-
+        self.ensure_open()?;
         if region.is_some() || word_gap_threshold.is_some() || profile.is_some() {
             warn_deprecated_kwargs(
                 py,
                 "extract_words",
                 &["region", "word_gap_threshold", "profile"],
-            );
+            )?;
         }
 
-        // Default (`include_artifacts=False`, the new spec-correct path)
-        // routes through the `_no_artifacts` variant. The legacy
-        // include-artifacts path keeps the pre-0.3.42 output verbatim.
-        let words = if include_artifacts {
-            self.inner
-                .extract_words_with_thresholds(page, word_gap_threshold, profile.map(|p| p.inner))
-                .map_err(|e| PyRuntimeError::new_err(format!("Failed to extract words: {}", e)))?
-        } else {
-            self.inner
-                .extract_words_with_thresholds_no_artifacts(
-                    page,
-                    word_gap_threshold,
-                    profile.map(|p| p.inner),
-                )
-                .map_err(|e| PyRuntimeError::new_err(format!("Failed to extract words: {}", e)))?
-        };
-
-        let filtered = if let Some((x, y, w, h)) = region {
-            let rect = crate::geometry::Rect::new(x, y, w, h);
-            words.filter_by_rect(&rect, RectFilterMode::Intersects)
-        } else {
-            words
-        };
-
-        Ok(filtered.into_iter().map(|w| PyWord { inner: w }).collect())
+        py.detach(|| self.words_in(page, include_artifacts, region, word_gap_threshold, profile))
     }
 
     /// Extract text lines from a page.
@@ -867,7 +1467,7 @@ impl PyPdfDocument {
     ///         `extract_text_lines_advanced` method in a future release.
     #[pyo3(signature = (page, *, include_artifacts=true, region=None, word_gap_threshold=None, line_gap_threshold=None, profile=None))]
     fn extract_text_lines(
-        &mut self,
+        &self,
         py: Python<'_>,
         page: usize,
         include_artifacts: bool,
@@ -876,8 +1476,7 @@ impl PyPdfDocument {
         line_gap_threshold: Option<f32>,
         profile: Option<PyExtractionProfile>,
     ) -> PyResult<Vec<PyTextLine>> {
-        use crate::layout::{RectFilterMode, SpatialCollectionFiltering};
-
+        self.ensure_open()?;
         if region.is_some()
             || word_gap_threshold.is_some()
             || line_gap_threshold.is_some()
@@ -892,50 +1491,29 @@ impl PyPdfDocument {
                     "line_gap_threshold",
                     "profile",
                 ],
-            );
+            )?;
         }
 
-        let lines = if include_artifacts {
-            self.inner
-                .extract_text_lines_with_thresholds(
-                    page,
-                    word_gap_threshold,
-                    line_gap_threshold,
-                    profile.map(|p| p.inner),
-                )
-                .map_err(|e| PyRuntimeError::new_err(format!("Failed to extract lines: {}", e)))?
-        } else {
-            self.inner
-                .extract_text_lines_with_thresholds_no_artifacts(
-                    page,
-                    word_gap_threshold,
-                    line_gap_threshold,
-                    profile.map(|p| p.inner),
-                )
-                .map_err(|e| PyRuntimeError::new_err(format!("Failed to extract lines: {}", e)))?
-        };
-
-        let filtered = if let Some((x, y, w, h)) = region {
-            let rect = crate::geometry::Rect::new(x, y, w, h);
-            lines.filter_by_rect(&rect, RectFilterMode::Intersects)
-        } else {
-            lines
-        };
-
-        Ok(filtered
-            .into_iter()
-            .map(|l| PyTextLine { inner: l })
-            .collect())
+        py.detach(|| {
+            self.lines_in(
+                page,
+                include_artifacts,
+                region,
+                word_gap_threshold,
+                line_gap_threshold,
+                profile,
+            )
+        })
     }
 
     /// Get the computed adaptive layout parameters for a page.
-    fn page_layout_params(&mut self, page: usize) -> PyResult<PyLayoutParams> {
+    fn page_layout_params(&self, page: usize) -> PyResult<PyLayoutParams> {
+        self.ensure_open()?;
         use crate::layout::{AdaptiveLayoutParams, DocumentProperties};
 
-        let spans = self
-            .inner
-            .extract_spans(page)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to extract spans: {}", e)))?;
+        let spans = self.inner.visible_spans_in_rows(page).map_err(|e| {
+            py_error("page_layout_params", format!("Failed to extract spans: {}", e), &e)
+        })?;
 
         let media_box = self
             .inner
@@ -945,8 +1523,9 @@ impl PyPdfDocument {
             crate::geometry::Rect::new(media_box.0, media_box.1, media_box.2, media_box.3);
 
         let all_chars: Vec<_> = spans.iter().flat_map(|s| s.to_chars()).collect();
-        let props = DocumentProperties::analyze(&all_chars, page_bbox)
-            .map_err(|e| PyRuntimeError::new_err(format!("Layout analysis failed: {}", e)))?;
+        let props = DocumentProperties::analyze(&all_chars, page_bbox).map_err(|e| {
+            py_error("page_layout_params", format!("Layout analysis failed: {}", e), &e)
+        })?;
         let params = AdaptiveLayoutParams::from_properties(&props);
 
         Ok(PyLayoutParams {
@@ -960,8 +1539,8 @@ impl PyPdfDocument {
     }
 
     /// Check if Tagged PDF.
-    fn has_structure_tree(&mut self) -> bool {
-        self.inner.structure_tree().ok().flatten().is_some()
+    fn has_structure_tree(&self) -> bool {
+        self.inner.has_structure_tree()
     }
 
     /// Convert page to plain text.
@@ -971,16 +1550,22 @@ impl PyPdfDocument {
     ///         `/Artifact` (running headers/footers, page numbers,
     ///         watermarks; ISO 32000-1:2008 §14.8.2.2.1). Default **True**
     ///         — see `PdfDocument.extract_text` for the full rationale.
-    #[pyo3(signature = (page, preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, include_artifacts=true))]
+    ///     include_form_fields (bool, optional): Include form field values
+    ///         at their places on the page. Default **True**, as
+    ///         `to_markdown`.
+    #[pyo3(signature = (page, preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, include_artifacts=true, include_form_fields=true))]
     fn to_plain_text(
-        &mut self,
+        &self,
+        py: Python<'_>,
         page: usize,
         preserve_layout: bool,
         detect_headings: bool,
         include_images: bool,
         image_output_dir: Option<String>,
         include_artifacts: bool,
+        include_form_fields: bool,
     ) -> PyResult<String> {
+        self.ensure_open()?;
         let options = RustConversionOptions {
             preserve_layout,
             detect_headings,
@@ -988,12 +1573,15 @@ impl PyPdfDocument {
             include_images,
             image_output_dir,
             include_artifacts,
+            include_form_fields,
             ..Default::default()
         };
 
-        self.inner
-            .to_plain_text(page, &options)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to convert to plain text: {}", e)))
+        let inner = &self.inner;
+        py.detach(move || inner.to_plain_text(page, &options))
+            .map_err(|e| {
+                py_error("to_plain_text", format!("Failed to convert to plain text: {}", e), &e)
+            })
     }
 
     /// Convert all pages to plain text.
@@ -1001,15 +1589,29 @@ impl PyPdfDocument {
     /// Args:
     ///     include_artifacts (bool, optional): See `PdfDocument.extract_text`.
     ///         Default **True**.
-    #[pyo3(signature = (preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, include_artifacts=true))]
+    ///     include_form_fields (bool, optional): See `to_plain_text`.
+    ///         Default **True**.
+    ///     parallel (bool, optional): Convert the pages on several threads
+    ///         sharing this document, with the interpreter lock released. The
+    ///         output is the same as a serial run. Default **False**.
+    ///     threads (int, optional): How many threads; ``0`` or the default
+    ///         is one per available core, at most eight. Given alone, it also
+    ///         turns on ``parallel``.
+    #[pyo3(signature = (preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, include_artifacts=true, include_form_fields=true, parallel=false, threads=None))]
+    #[allow(clippy::too_many_arguments)]
     fn to_plain_text_all(
-        &mut self,
+        &self,
+        py: Python<'_>,
         preserve_layout: bool,
         detect_headings: bool,
         include_images: bool,
         image_output_dir: Option<String>,
         include_artifacts: bool,
+        include_form_fields: bool,
+        parallel: bool,
+        threads: Option<usize>,
     ) -> PyResult<String> {
+        self.ensure_open()?;
         let options = RustConversionOptions {
             preserve_layout,
             detect_headings,
@@ -1017,12 +1619,20 @@ impl PyPdfDocument {
             include_images,
             image_output_dir,
             include_artifacts,
+            include_form_fields,
             ..Default::default()
         };
 
-        self.inner.to_plain_text_all(&options).map_err(|e| {
-            PyRuntimeError::new_err(format!("Failed to convert all pages to plain text: {}", e))
-        })
+        let threads = page_threads(parallel, threads);
+        let inner = &self.inner;
+        py.detach(move || inner.to_plain_text_all_parallel(&options, threads))
+            .map_err(|e| {
+                py_error(
+                    "to_plain_text_all",
+                    format!("Failed to convert all pages to plain text: {}", e),
+                    &e,
+                )
+            })
     }
 
     /// Convert page to Markdown.
@@ -1030,9 +1640,16 @@ impl PyPdfDocument {
     /// Args:
     ///     include_artifacts (bool, optional): See `PdfDocument.extract_text`.
     ///         Default **True**.
-    #[pyo3(signature = (page, preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, embed_images=true, include_form_fields=true, include_artifacts=true))]
+    ///     tables (str, optional): Which tables to look for: ``"full"``
+    ///         (default) finds tagged tables, ruled tables and grids of
+    ///         aligned text drawn without rules; ``"ruled-only"`` skips the
+    ///         word-level search for unruled grids, as ``extract_text`` does;
+    ///         ``"off"`` reads every table as flow text. Raises ``ValueError``
+    ///         for any other value.
+    #[pyo3(signature = (page, preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, embed_images=true, include_form_fields=true, include_artifacts=true, tables="full"))]
     fn to_markdown(
-        &mut self,
+        &self,
+        py: Python<'_>,
         page: usize,
         preserve_layout: bool,
         detect_headings: bool,
@@ -1041,7 +1658,10 @@ impl PyPdfDocument {
         embed_images: bool,
         include_form_fields: bool,
         include_artifacts: bool,
+        tables: &str,
     ) -> PyResult<String> {
+        self.ensure_open()?;
+        let table_mode = parse_table_mode(tables)?;
         let options = RustConversionOptions {
             preserve_layout,
             detect_headings,
@@ -1051,23 +1671,34 @@ impl PyPdfDocument {
             embed_images,
             include_form_fields,
             include_artifacts,
+            table_mode,
             ..Default::default()
         };
 
-        self.inner
-            .to_markdown(page, &options)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to convert to Markdown: {}", e)))
+        let inner = &self.inner;
+        py.detach(move || {
+            inner.to_markdown(page, &options).map_err(|e| {
+                py_error("to_markdown", format!("Failed to convert to Markdown: {}", e), &e)
+            })
+        })
     }
 
     /// Convert page to HTML.
     ///
-    /// Note: unlike `extract_text`/`to_markdown`/`to_plain_text`, this
-    /// always includes content tagged `/Artifact` — there is no
-    /// `include_artifacts` toggle here because there is nothing to
-    /// toggle off.
-    #[pyo3(signature = (page, preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, embed_images=true, include_form_fields=true))]
+    /// Args:
+    ///     include_artifacts (bool, optional): Include content tagged
+    ///         `/Artifact` (running headers/footers, page numbers,
+    ///         watermarks). Default **True**, as `to_markdown`.
+    ///     tables (str, optional): Which tables to look for: ``"full"``
+    ///         (default) finds tagged tables, ruled tables and grids of
+    ///         aligned text drawn without rules; ``"ruled-only"`` skips the
+    ///         word-level search for unruled grids, as ``extract_text`` does;
+    ///         ``"off"`` reads every table as flow text. Raises ``ValueError``
+    ///         for any other value.
+    #[pyo3(signature = (page, preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, embed_images=true, include_form_fields=true, include_artifacts=true, tables="full"))]
     fn to_html(
-        &mut self,
+        &self,
+        py: Python<'_>,
         page: usize,
         preserve_layout: bool,
         detect_headings: bool,
@@ -1075,7 +1706,11 @@ impl PyPdfDocument {
         image_output_dir: Option<String>,
         embed_images: bool,
         include_form_fields: bool,
+        include_artifacts: bool,
+        tables: &str,
     ) -> PyResult<String> {
+        self.ensure_open()?;
+        let table_mode = parse_table_mode(tables)?;
         let options = RustConversionOptions {
             preserve_layout,
             detect_headings,
@@ -1084,12 +1719,17 @@ impl PyPdfDocument {
             image_output_dir,
             embed_images,
             include_form_fields,
+            include_artifacts,
+            table_mode,
             ..Default::default()
         };
 
-        self.inner
-            .to_html(page, &options)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to convert to HTML: {}", e)))
+        let inner = &self.inner;
+        py.detach(move || {
+            inner
+                .to_html(page, &options)
+                .map_err(|e| py_error("to_html", format!("Failed to convert to HTML: {}", e), &e))
+        })
     }
 
     /// Convert all pages to Markdown.
@@ -1097,9 +1737,23 @@ impl PyPdfDocument {
     /// Args:
     ///     include_artifacts (bool, optional): See `PdfDocument.extract_text`.
     ///         Default **True**.
-    #[pyo3(signature = (preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, embed_images=true, include_form_fields=true, include_artifacts=true))]
+    ///     tables (str, optional): Which tables to look for: ``"full"``
+    ///         (default) finds tagged tables, ruled tables and grids of
+    ///         aligned text drawn without rules; ``"ruled-only"`` skips the
+    ///         word-level search for unruled grids, as ``extract_text`` does;
+    ///         ``"off"`` reads every table as flow text. Raises ``ValueError``
+    ///         for any other value.
+    ///     parallel (bool, optional): Convert the pages on several threads
+    ///         sharing this document, with the interpreter lock released. The
+    ///         output is the same as a serial run. Default **False**.
+    ///     threads (int, optional): How many threads; ``0`` or the default
+    ///         is one per available core, at most eight. Given alone, it also
+    ///         turns on ``parallel``.
+    #[pyo3(signature = (preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, embed_images=true, include_form_fields=true, include_artifacts=true, tables="full", parallel=false, threads=None))]
+    #[allow(clippy::too_many_arguments)]
     fn to_markdown_all(
-        &mut self,
+        &self,
+        py: Python<'_>,
         preserve_layout: bool,
         detect_headings: bool,
         include_images: bool,
@@ -1107,7 +1761,12 @@ impl PyPdfDocument {
         embed_images: bool,
         include_form_fields: bool,
         include_artifacts: bool,
+        tables: &str,
+        parallel: bool,
+        threads: Option<usize>,
     ) -> PyResult<String> {
+        self.ensure_open()?;
+        let table_mode = parse_table_mode(tables)?;
         let options = RustConversionOptions {
             preserve_layout,
             detect_headings,
@@ -1117,25 +1776,59 @@ impl PyPdfDocument {
             embed_images,
             include_form_fields,
             include_artifacts,
+            table_mode,
             ..Default::default()
         };
 
-        self.inner.to_markdown_all(&options).map_err(|e| {
-            PyRuntimeError::new_err(format!("Failed to convert all pages to Markdown: {}", e))
+        let threads = page_threads(parallel, threads);
+        let inner = &self.inner;
+        py.detach(move || {
+            inner
+                .to_markdown_all_parallel(&options, threads)
+                .map_err(|e| {
+                    py_error(
+                        "to_markdown_all",
+                        format!("Failed to convert all pages to Markdown: {}", e),
+                        &e,
+                    )
+                })
         })
     }
 
     /// Convert all pages to HTML.
-    #[pyo3(signature = (preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, embed_images=true, include_form_fields=true))]
+    ///
+    /// Args:
+    ///     include_artifacts (bool, optional): See `to_html`. Default **True**.
+    ///     tables (str, optional): Which tables to look for: ``"full"``
+    ///         (default) finds tagged tables, ruled tables and grids of
+    ///         aligned text drawn without rules; ``"ruled-only"`` skips the
+    ///         word-level search for unruled grids, as ``extract_text`` does;
+    ///         ``"off"`` reads every table as flow text. Raises ``ValueError``
+    ///         for any other value.
+    ///     parallel (bool, optional): Convert the pages on several threads
+    ///         sharing this document, with the interpreter lock released. The
+    ///         output is the same as a serial run. Default **False**.
+    ///     threads (int, optional): How many threads; ``0`` or the default
+    ///         is one per available core, at most eight. Given alone, it also
+    ///         turns on ``parallel``.
+    #[pyo3(signature = (preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, embed_images=true, include_form_fields=true, include_artifacts=true, tables="full", parallel=false, threads=None))]
+    #[allow(clippy::too_many_arguments)]
     fn to_html_all(
-        &mut self,
+        &self,
+        py: Python<'_>,
         preserve_layout: bool,
         detect_headings: bool,
         include_images: bool,
         image_output_dir: Option<String>,
         embed_images: bool,
         include_form_fields: bool,
+        include_artifacts: bool,
+        tables: &str,
+        parallel: bool,
+        threads: Option<usize>,
     ) -> PyResult<String> {
+        self.ensure_open()?;
+        let table_mode = parse_table_mode(tables)?;
         let options = RustConversionOptions {
             preserve_layout,
             detect_headings,
@@ -1144,83 +1837,291 @@ impl PyPdfDocument {
             image_output_dir,
             embed_images,
             include_form_fields,
+            include_artifacts,
+            table_mode,
             ..Default::default()
         };
 
-        self.inner.to_html_all(&options).map_err(|e| {
-            PyRuntimeError::new_err(format!("Failed to convert all pages to HTML: {}", e))
+        let threads = page_threads(parallel, threads);
+        let inner = &self.inner;
+        py.detach(move || {
+            inner.to_html_all_parallel(&options, threads).map_err(|e| {
+                py_error("to_html_all", format!("Failed to convert all pages to HTML: {}", e), &e)
+            })
         })
+    }
+
+    /// The text of pages ``start`` to ``end`` (``end`` excluded), one string
+    /// per page in page order, each as ``extract_text`` gives it, read on
+    /// threads sharing this document with the interpreter lock released.
+    ///
+    /// Args:
+    ///     start (int): The first page.
+    ///     end (int): The page after the last one.
+    ///     threads (int, optional): How many threads; ``0`` or the default
+    ///         is one per available core, at most eight.
+    ///
+    /// Raises ``PdfOxideError`` for a range past the last page or one whose
+    /// start lies past its end, and with the error of the first page in
+    /// page order that cannot be read.
+    #[pyo3(signature = (start, end, threads=None))]
+    fn extract_text_pages(
+        &self,
+        py: Python<'_>,
+        start: usize,
+        end: usize,
+        threads: Option<usize>,
+    ) -> PyResult<Vec<String>> {
+        self.ensure_open()?;
+        let inner = &self.inner;
+        py.detach(move || {
+            inner
+                .extract_text_pages(start..end, threads.unwrap_or(0))
+                .map_err(|e| {
+                    py_error("extract_text_pages", format!("Failed to extract text: {e}"), &e)
+                })
+        })
+    }
+
+    /// The Markdown of pages ``start`` to ``end`` (``end`` excluded), one
+    /// string per page in page order, each as ``to_markdown`` gives it with
+    /// the same arguments, on threads; see ``extract_text_pages``.
+    #[pyo3(signature = (start, end, preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, embed_images=true, include_form_fields=true, include_artifacts=true, tables="full", threads=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn to_markdown_pages(
+        &self,
+        py: Python<'_>,
+        start: usize,
+        end: usize,
+        preserve_layout: bool,
+        detect_headings: bool,
+        include_images: bool,
+        image_output_dir: Option<String>,
+        embed_images: bool,
+        include_form_fields: bool,
+        include_artifacts: bool,
+        tables: &str,
+        threads: Option<usize>,
+    ) -> PyResult<Vec<String>> {
+        self.ensure_open()?;
+        let table_mode = parse_table_mode(tables)?;
+        let options = RustConversionOptions {
+            preserve_layout,
+            detect_headings,
+            extract_tables: true,
+            include_images,
+            image_output_dir,
+            embed_images,
+            include_form_fields,
+            include_artifacts,
+            table_mode,
+            ..Default::default()
+        };
+        let inner = &self.inner;
+        py.detach(move || {
+            inner
+                .to_markdown_pages(start..end, &options, threads.unwrap_or(0))
+                .map_err(|e| {
+                    py_error("to_markdown_pages", format!("Failed to convert to Markdown: {e}"), &e)
+                })
+        })
+    }
+
+    /// The HTML of pages ``start`` to ``end`` (``end`` excluded), one string
+    /// per page in page order, each as ``to_html`` gives it with the same
+    /// arguments, on threads; see ``extract_text_pages``.
+    #[pyo3(signature = (start, end, preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, embed_images=true, include_form_fields=true, include_artifacts=true, tables="full", threads=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn to_html_pages(
+        &self,
+        py: Python<'_>,
+        start: usize,
+        end: usize,
+        preserve_layout: bool,
+        detect_headings: bool,
+        include_images: bool,
+        image_output_dir: Option<String>,
+        embed_images: bool,
+        include_form_fields: bool,
+        include_artifacts: bool,
+        tables: &str,
+        threads: Option<usize>,
+    ) -> PyResult<Vec<String>> {
+        self.ensure_open()?;
+        let table_mode = parse_table_mode(tables)?;
+        let options = RustConversionOptions {
+            preserve_layout,
+            detect_headings,
+            extract_tables: true,
+            include_images,
+            image_output_dir,
+            embed_images,
+            include_form_fields,
+            include_artifacts,
+            table_mode,
+            ..Default::default()
+        };
+        let inner = &self.inner;
+        py.detach(move || {
+            inner
+                .to_html_pages(start..end, &options, threads.unwrap_or(0))
+                .map_err(|e| {
+                    py_error("to_html_pages", format!("Failed to convert to HTML: {e}"), &e)
+                })
+        })
+    }
+
+    /// Pages ``start`` to ``end`` (``end`` excluded) rendered to image bytes,
+    /// one per page in page order, each as ``render_page`` renders it with
+    /// the same arguments, on threads sharing this document; see
+    /// ``extract_text_pages``.
+    #[pyo3(signature = (
+        start,
+        end,
+        dpi=None,
+        format=None,
+        background=None,
+        transparent=false,
+        render_annotations=None,
+        jpeg_quality=None,
+        excluded_layers=None,
+        threads=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn render_pages(
+        &self,
+        py: Python<'_>,
+        start: usize,
+        end: usize,
+        dpi: Option<u32>,
+        format: Option<&str>,
+        background: Option<(f32, f32, f32, f32)>,
+        transparent: bool,
+        render_annotations: Option<bool>,
+        jpeg_quality: Option<u8>,
+        excluded_layers: Option<Vec<String>>,
+        threads: Option<usize>,
+    ) -> PyResult<Vec<Vec<u8>>> {
+        self.ensure_open()?;
+        #[cfg(feature = "rendering")]
+        {
+            let options = render_options_of(
+                dpi,
+                format,
+                background,
+                transparent,
+                render_annotations,
+                jpeg_quality,
+                excluded_layers,
+            )?;
+            let inner = &self.inner;
+            py.detach(move || {
+                crate::rendering::render_pages(inner, start..end, &options, threads.unwrap_or(0))
+                    .map(|images| images.into_iter().map(|img| img.data).collect())
+                    .map_err(|e| pdf_error("render_pages", format!("Failed to render pages: {e}")))
+            })
+        }
+        #[cfg(not(feature = "rendering"))]
+        {
+            let _ = (
+                py,
+                start,
+                end,
+                dpi,
+                format,
+                background,
+                transparent,
+                render_annotations,
+                jpeg_quality,
+                excluded_layers,
+                threads,
+            );
+            Err(feature_error("render_pages", "Rendering feature not enabled."))
+        }
     }
 
     /// Convert the entire PDF to a DOCX file on disk.
     fn to_docx(&self, path: &str) -> PyResult<()> {
+        self.ensure_open()?;
         self.inner
             .to_docx(path)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to convert to DOCX: {}", e)))
+            .map_err(|e| py_error("to_docx", format!("Failed to convert to DOCX: {}", e), &e))
     }
 
     /// Convert the entire PDF to DOCX bytes in memory.
     fn to_docx_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let bytes = self
-            .inner
-            .to_docx_bytes()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to convert to DOCX: {}", e)))?;
+        self.ensure_open()?;
+        let bytes = self.inner.to_docx_bytes().map_err(|e| {
+            py_error("to_docx_bytes", format!("Failed to convert to DOCX: {}", e), &e)
+        })?;
         Ok(PyBytes::new(py, &bytes))
     }
 
     /// Convert the entire PDF to a PPTX file on disk.
     fn to_pptx(&self, path: &str) -> PyResult<()> {
+        self.ensure_open()?;
         self.inner
             .to_pptx(path)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to convert to PPTX: {}", e)))
+            .map_err(|e| py_error("to_pptx", format!("Failed to convert to PPTX: {}", e), &e))
     }
 
     /// Convert the entire PDF to PPTX bytes in memory.
     fn to_pptx_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let bytes = self
-            .inner
-            .to_pptx_bytes()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to convert to PPTX: {}", e)))?;
+        self.ensure_open()?;
+        let bytes = self.inner.to_pptx_bytes().map_err(|e| {
+            py_error("to_pptx_bytes", format!("Failed to convert to PPTX: {}", e), &e)
+        })?;
         Ok(PyBytes::new(py, &bytes))
     }
 
     /// Convert the entire PDF to an XLSX file on disk.
     fn to_xlsx(&self, path: &str) -> PyResult<()> {
+        self.ensure_open()?;
         self.inner
             .to_xlsx(path)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to convert to XLSX: {}", e)))
+            .map_err(|e| py_error("to_xlsx", format!("Failed to convert to XLSX: {}", e), &e))
     }
 
     /// Convert the entire PDF to XLSX bytes in memory.
     fn to_xlsx_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let bytes = self
-            .inner
-            .to_xlsx_bytes()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to convert to XLSX: {}", e)))?;
+        self.ensure_open()?;
+        let bytes = self.inner.to_xlsx_bytes().map_err(|e| {
+            py_error("to_xlsx_bytes", format!("Failed to convert to XLSX: {}", e), &e)
+        })?;
         Ok(PyBytes::new(py, &bytes))
     }
 
     /// Get page object for DOM access.
     fn page(&mut self, index: usize) -> PyResult<PyPdfPage> {
-        self.ensure_editor()?;
-        let editor = self.editor.as_mut().ok_or_else(|| {
-            PyRuntimeError::new_err("Internal error: editor missing after initialization")
-        })?;
-        let page = editor
-            .get_page(index)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to get page: {}", e)))?;
-        Ok(PyPdfPage { inner: page })
+        self.ensure_open()?;
+        let result = (|| -> PyResult<PyPdfPage> {
+            self.ensure_editor()?;
+            let editor = self.editor.as_mut().ok_or_else(|| {
+                pdf_error("page", "Internal error: editor missing after initialization")
+            })?;
+            let page = editor
+                .get_page(index)
+                .map_err(|e| py_error("page", format!("Failed to get page: {}", e), &e))?;
+            Ok(PyPdfPage { inner: page })
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Save modification to page.
     fn save_page(&mut self, page: &PyPdfPage) -> PyResult<()> {
-        self.ensure_editor()?;
-        let editor = self.editor.as_mut().ok_or_else(|| {
-            PyRuntimeError::new_err("Internal error: editor missing after initialization")
-        })?;
-        editor
-            .save_page(page.inner.clone())
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to save page: {}", e)))
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            let editor = self.editor.as_mut().ok_or_else(|| {
+                pdf_error("save_page", "Internal error: editor missing after initialization")
+            })?;
+            editor
+                .save_page(page.inner.clone())
+                .map_err(|e| py_error("save_page", format!("Failed to save page: {}", e), &e))
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Save document to *path* with optional compression and garbage-collection.
@@ -1229,34 +2130,59 @@ impl PyPdfDocument {
     ///     path (str): Destination file path.
     ///     compress (bool): Compress unfiltered streams with FlateDecode. Default ``True``.
     ///     garbage_collect (bool): Remove unreachable objects. Default ``True``.
-    ///     linearize (bool): Linearize for fast web view (no-op, reserved). Default ``False``.
-    #[pyo3(signature = (path, compress=true, garbage_collect=true, linearize=false))]
+    ///     linearize (bool): Write a linearized ("fast web view") file, ISO 32000-1 Annex F. Cannot be combined with ``object_streams``. Default ``False``.
+    ///     object_streams (bool): Pack objects into compressed object streams with a cross-reference stream (PDF 1.5, ISO 32000-1 §7.5.7). Default ``False``.
+    #[pyo3(signature = (path, compress=true, garbage_collect=true, linearize=false, object_streams=false))]
     fn save(
+        &mut self,
+        py: Python<'_>,
+        path: &str,
+        compress: bool,
+        garbage_collect: bool,
+        linearize: bool,
+        object_streams: bool,
+    ) -> PyResult<()> {
+        self.ensure_open()?;
+        py.detach(|| self.save_detached(path, compress, garbage_collect, linearize, object_streams))
+    }
+
+    /// The work of [`save`](Self::save), which runs it with the GIL released.
+    fn save_detached(
         &mut self,
         path: &str,
         compress: bool,
         garbage_collect: bool,
         linearize: bool,
+        object_streams: bool,
     ) -> PyResult<()> {
-        use crate::editor::{EditableDocument, SaveOptions};
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            let options = SaveOptions {
-                compress,
-                garbage_collect,
-                linearize,
-                incremental: false,
-                encryption: None,
-            };
-            editor
-                .save_with_options(path, options)
-                .map_err(|e| PyIOError::new_err(format!("Failed to save PDF: {}", e)))
-        } else {
-            Err(PyRuntimeError::new_err("No editor initialized."))
-        }
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            use crate::editor::SaveOptions;
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                let options = SaveOptions {
+                    compress,
+                    garbage_collect,
+                    linearize,
+                    incremental: false,
+                    encryption: None,
+                    object_streams,
+                };
+                editor.save_with_options(path, options).map_err(|e| {
+                    py_error("save_detached", format!("Failed to save PDF: {}", e), &e)
+                })
+            } else {
+                Err(pdf_error("save_detached", "No editor initialized."))
+            }
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Save document to bytes with optional compression and garbage-collection.
+    ///
+    /// A document opened with its password is written decrypted; use
+    /// ``to_bytes_encrypted`` to keep a password on the result.
     ///
     /// Returns:
     ///     bytes: The serialized PDF as a byte string.
@@ -1264,129 +2190,204 @@ impl PyPdfDocument {
     /// Args:
     ///     compress (bool): Compress unfiltered streams with FlateDecode. Default ``True``.
     ///     garbage_collect (bool): Remove unreachable objects. Default ``True``.
-    ///     linearize (bool): Linearize for fast web view (no-op, reserved). Default ``False``.
-    #[pyo3(signature = (compress=true, garbage_collect=true, linearize=false))]
+    ///     linearize (bool): Write a linearized ("fast web view") file, ISO 32000-1 Annex F. Cannot be combined with ``object_streams``. Default ``False``.
+    ///     object_streams (bool): Pack objects into compressed object streams with a cross-reference stream (PDF 1.5, ISO 32000-1 §7.5.7). Default ``False``.
+    #[pyo3(signature = (compress=true, garbage_collect=true, linearize=false, object_streams=false))]
     fn to_bytes<'py>(
         &mut self,
         py: Python<'py>,
         compress: bool,
         garbage_collect: bool,
         linearize: bool,
+        object_streams: bool,
     ) -> PyResult<Py<PyBytes>> {
-        use crate::editor::SaveOptions;
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            let options = SaveOptions {
-                compress,
-                garbage_collect,
-                linearize,
-                incremental: false,
-                encryption: None,
-            };
-            let bytes = editor.save_to_bytes_with_options(options).map_err(|e| {
-                PyRuntimeError::new_err(format!("Failed to save PDF to bytes: {}", e))
-            })?;
-            Ok(PyBytes::new(py, &bytes).unbind())
-        } else {
-            Err(PyRuntimeError::new_err("No editor initialized."))
-        }
+        self.ensure_open()?;
+        let result = (|| -> PyResult<Py<PyBytes>> {
+            use crate::editor::SaveOptions;
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                let options = SaveOptions {
+                    compress,
+                    garbage_collect,
+                    linearize,
+                    incremental: false,
+                    encryption: None,
+                    object_streams,
+                };
+                // Serialising a large document is the long part: run it with
+                // the GIL released so other Python threads keep running.
+                let bytes = py
+                    .detach(|| editor.save_to_bytes_with_options(options))
+                    .map_err(|e| {
+                        py_error("to_bytes", format!("Failed to save PDF to bytes: {}", e), &e)
+                    })?;
+                Ok(PyBytes::new(py, &bytes).unbind())
+            } else {
+                Err(pdf_error("to_bytes", "No editor initialized."))
+            }
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Set document metadata title.
     fn set_title(&mut self, title: &str) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor.set_title(title);
-        }
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor.set_title(title);
+            }
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Set document metadata author.
     fn set_author(&mut self, author: &str) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor.set_author(author);
-        }
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor.set_author(author);
+            }
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Set document metadata subject.
     fn set_subject(&mut self, subject: &str) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor.set_subject(subject);
-        }
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor.set_subject(subject);
+            }
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Set document metadata keywords.
     fn set_keywords(&mut self, keywords: &str) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor.set_keywords(keywords);
-        }
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor.set_keywords(keywords);
+            }
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Get page rotation.
     fn page_rotation(&mut self, page: usize) -> PyResult<i32> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .get_page_rotation(page)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-        } else {
-            Err(PyRuntimeError::new_err("No editor initialized."))
-        }
+        self.ensure_open()?;
+        // Read from the document itself, brought up to date with any edits:
+        // a rotation needs no editor, and making one opened the file again.
+        self.sync_with_edits()?;
+        self.inner
+            .get_page_rotation(page)
+            .map_err(|e| py_error("page_rotation", e.to_string(), &e))
     }
 
     /// Set page rotation.
     fn set_page_rotation(&mut self, page: usize, degrees: i32) -> PyResult<()> {
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .set_page_rotation(page, degrees)
+                    .map_err(|e| py_error("set_page_rotation", e.to_string(), &e))
+            } else {
+                Ok(())
+            }
+        })();
+        self.sync_with_edits()?;
+        result
+    }
+
+    /// Allow (True) or stop allowing a full rewrite of a document with
+    /// signed signature fields, which invalidates its signatures. By default
+    /// such a save is written as an incremental update, or refused when its
+    /// edits need a full rewrite.
+    fn allow_invalidating_signatures(&mut self, allow: bool) -> PyResult<()> {
+        self.ensure_open()?;
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
-            editor
-                .set_page_rotation(page, degrees)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-        } else {
-            Ok(())
+            editor.allow_invalidating_signatures(allow);
         }
+        Ok(())
+    }
+
+    /// Allow (True) or stop allowing changes the document's certification
+    /// (DocMDP) or signed-field locks (FieldMDP) forbid.
+    fn allow_changes_certification_forbids(&mut self, allow: bool) -> PyResult<()> {
+        self.ensure_open()?;
+        self.ensure_editor()?;
+        if let Some(ref mut editor) = self.editor {
+            editor.allow_changes_certification_forbids(allow);
+        }
+        Ok(())
     }
 
     /// Rotate page by degrees.
     fn rotate_page(&mut self, page: usize, degrees: i32) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .rotate_page_by(page, degrees)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-        } else {
-            Ok(())
-        }
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .rotate_page_by(page, degrees)
+                    .map_err(|e| py_error("rotate_page", e.to_string(), &e))
+            } else {
+                Ok(())
+            }
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Rotate all pages.
     fn rotate_all_pages(&mut self, degrees: i32) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .rotate_all_pages(degrees)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-        } else {
-            Ok(())
-        }
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .rotate_all_pages(degrees)
+                    .map_err(|e| py_error("rotate_all_pages", e.to_string(), &e))
+            } else {
+                Ok(())
+            }
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Get page mediabox.
     fn page_media_box(&mut self, page: usize) -> PyResult<(f32, f32, f32, f32)> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            let b = editor
-                .get_page_media_box(page)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            Ok((b[0], b[1], b[2], b[3]))
-        } else {
-            Err(PyRuntimeError::new_err("No editor initialized."))
-        }
+        self.ensure_open()?;
+        let result = (|| -> PyResult<(f32, f32, f32, f32)> {
+            self.ensure_editor_to_read()?;
+            if let Some(ref mut editor) = self.editor {
+                let b = editor
+                    .get_page_media_box(page)
+                    .map_err(|e| py_error("page_media_box", e.to_string(), &e))?;
+                Ok((b[0], b[1], b[2], b[3]))
+            } else {
+                Err(pdf_error("page_media_box", "No editor initialized."))
+            }
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Set page mediabox.
@@ -1398,27 +2399,37 @@ impl PyPdfDocument {
         urx: f32,
         ury: f32,
     ) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .set_page_media_box(page, [llx, lly, urx, ury])
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-        } else {
-            Ok(())
-        }
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .set_page_media_box(page, [llx, lly, urx, ury])
+                    .map_err(|e| py_error("set_page_media_box", e.to_string(), &e))
+            } else {
+                Ok(())
+            }
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Get page cropbox.
     fn page_crop_box(&mut self, page: usize) -> PyResult<Option<(f32, f32, f32, f32)>> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            let b = editor
-                .get_page_crop_box(page)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            Ok(b.map(|v| (v[0], v[1], v[2], v[3])))
-        } else {
-            Ok(None)
-        }
+        self.ensure_open()?;
+        let result = (|| -> PyResult<Option<(f32, f32, f32, f32)>> {
+            self.ensure_editor_to_read()?;
+            if let Some(ref mut editor) = self.editor {
+                let b = editor
+                    .get_page_crop_box(page)
+                    .map_err(|e| py_error("page_crop_box", e.to_string(), &e))?;
+                Ok(b.map(|v| (v[0], v[1], v[2], v[3])))
+            } else {
+                Ok(None)
+            }
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Set page cropbox.
@@ -1430,26 +2441,36 @@ impl PyPdfDocument {
         urx: f32,
         ury: f32,
     ) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .set_page_crop_box(page, [llx, lly, urx, ury])
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-        } else {
-            Ok(())
-        }
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .set_page_crop_box(page, [llx, lly, urx, ury])
+                    .map_err(|e| py_error("set_page_crop_box", e.to_string(), &e))
+            } else {
+                Ok(())
+            }
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Crop all pages margins.
     fn crop_margins(&mut self, left: f32, right: f32, top: f32, bottom: f32) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .crop_margins(left, right, top, bottom)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-        } else {
-            Ok(())
-        }
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .crop_margins(left, right, top, bottom)
+                    .map_err(|e| py_error("crop_margins", e.to_string(), &e))
+            } else {
+                Ok(())
+            }
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Erase rectangular region.
@@ -1461,68 +2482,78 @@ impl PyPdfDocument {
         urx: f32,
         ury: f32,
     ) -> PyResult<()> {
-        let rect = crate::geometry::Rect::new(llx, lly, urx - llx, ury - lly);
-        self.inner
-            .erase_region(page, rect)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .erase_region(page, [llx, lly, urx, ury])
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        }
-        Ok(())
+        self.ensure_open()?;
+        // The editor's record is the one source of the regions: the rebuild
+        // that follows lays them on the reader, so each is recorded once.
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .erase_region(page, [llx, lly, urx, ury])
+                    .map_err(|e| py_error("erase_region", e.to_string(), &e))?;
+            }
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Erase multiple regions.
     fn erase_regions(&mut self, page: usize, rects: Vec<(f32, f32, f32, f32)>) -> PyResult<()> {
-        for (llx, lly, urx, ury) in &rects {
-            let rect = crate::geometry::Rect::new(*llx, *lly, *urx - *llx, *ury - *lly);
-            self.inner
-                .erase_region(page, rect)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        }
+        self.ensure_open()?;
+        // Recorded once, in the editor; the rebuild lays them on the reader.
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             let arrays: Vec<[f32; 4]> = rects.iter().map(|r| [r.0, r.1, r.2, r.3]).collect();
             editor
                 .erase_regions(page, &arrays)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                .map_err(|e| py_error("erase_regions", e.to_string(), &e))?;
         }
-        Ok(())
+        self.sync_with_edits()
     }
 
     /// Clear erase regions.
     fn clear_erase_regions(&mut self, page: usize) -> PyResult<()> {
+        self.ensure_open()?;
         self.inner
             .clear_erase_regions(page)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("clear_erase_regions", e.to_string(), &e))?;
         if let Some(ref mut editor) = self.editor {
             editor.clear_erase_regions(page);
         }
-        Ok(())
+        self.sync_with_edits()
     }
 
     /// Flatten page annotations.
     fn flatten_page_annotations(&mut self, page: usize) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .flatten_page_annotations(page)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        }
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .flatten_page_annotations(page)
+                    .map_err(|e| py_error("flatten_page_annotations", e.to_string(), &e))?;
+            }
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Flatten all annotations.
     fn flatten_all_annotations(&mut self) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .flatten_all_annotations()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        }
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .flatten_all_annotations()
+                    .map_err(|e| py_error("flatten_all_annotations", e.to_string(), &e))?;
+            }
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Check if page marked for flatten.
@@ -1541,24 +2572,34 @@ impl PyPdfDocument {
 
     /// Apply page redactions.
     fn apply_page_redactions(&mut self, page: usize) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .apply_page_redactions(page)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        }
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .apply_page_redactions(page)
+                    .map_err(|e| py_error("apply_page_redactions", e.to_string(), &e))?;
+            }
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Apply all redactions.
     fn apply_all_redactions(&mut self) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .apply_all_redactions()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        }
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .apply_all_redactions()
+                    .map_err(|e| py_error("apply_all_redactions", e.to_string(), &e))?;
+            }
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Check if page marked for redaction.
@@ -1590,6 +2631,7 @@ impl PyPdfDocument {
         rect: (f32, f32, f32, f32),
         fill: Option<(f32, f32, f32)>,
     ) -> PyResult<()> {
+        self.ensure_open()?;
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor
@@ -1606,13 +2648,18 @@ impl PyPdfDocument {
     /// Number of redaction regions queued for ``page`` (annotations +
     /// programmatic rectangles).
     fn redaction_count(&mut self, page: usize) -> PyResult<usize> {
-        self.ensure_editor()?;
-        match self.editor {
-            Some(ref mut editor) => editor
-                .redaction_count(page)
-                .map_err(|e| PyValueError::new_err(e.to_string())),
-            None => Err(PyRuntimeError::new_err("No document source available")),
-        }
+        self.ensure_open()?;
+        let result = (|| -> PyResult<usize> {
+            self.ensure_editor_to_read()?;
+            match self.editor {
+                Some(ref mut editor) => editor
+                    .redaction_count(page)
+                    .map_err(|e| PyValueError::new_err(e.to_string())),
+                None => Err(pdf_error("redaction_count", "No document source available")),
+            }
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Destructively apply all queued redactions (true content removal,
@@ -1629,6 +2676,7 @@ impl PyPdfDocument {
         remove_embedded_files: bool,
         fill: (f32, f32, f32),
     ) -> PyResult<Py<pyo3::types::PyDict>> {
+        self.ensure_open()?;
         self.ensure_editor()?;
         let opts = crate::redaction::RedactionOptions {
             scrub_metadata,
@@ -1640,9 +2688,16 @@ impl PyPdfDocument {
         let report = match self.editor {
             Some(ref mut editor) => editor
                 .apply_redactions_destructive(opts)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
-            None => return Err(PyRuntimeError::new_err("No document source available")),
+                .map_err(|e| py_error("apply_redactions_destructive", e.to_string(), &e))?,
+            None => {
+                return Err(pdf_error(
+                    "apply_redactions_destructive",
+                    "No document source available",
+                ))
+            },
         };
+        // Later reads see the redacted document, not the one before it.
+        self.sync_with_edits()?;
         let d = pyo3::types::PyDict::new(py);
         d.set_item("regions", report.regions)?;
         d.set_item("glyphs_removed", report.glyphs_removed)?;
@@ -1656,9 +2711,11 @@ impl PyPdfDocument {
         Ok(d.unbind())
     }
 
-    /// Standalone document sanitization (#231 T10): strip `/Info`,
+    /// Standalone document sanitization (T10): strip `/Info`,
     /// catalog XMP `/Metadata`, document JavaScript and embedded files
-    /// without geometric redaction. Returns a report dict.
+    /// without geometric redaction. Returns a report dict. Other
+    /// payload-carrying objects (multimedia annotation streams,
+    /// `/Names/Renditions`, appearance streams) are left as they are.
     #[pyo3(signature = (scrub_metadata=true, remove_javascript=true, remove_embedded_files=true))]
     fn sanitize_document(
         &mut self,
@@ -1667,75 +2724,90 @@ impl PyPdfDocument {
         remove_javascript: bool,
         remove_embedded_files: bool,
     ) -> PyResult<Py<pyo3::types::PyDict>> {
-        self.ensure_editor()?;
-        let opts = crate::redaction::RedactionOptions {
-            scrub_metadata,
-            remove_javascript,
-            remove_embedded_files,
-            ..crate::redaction::RedactionOptions::default()
-        };
-        let report = match self.editor {
-            Some(ref mut editor) => editor
-                .sanitize_document(opts)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
-            None => return Err(PyRuntimeError::new_err("No document source available")),
-        };
-        let d = pyo3::types::PyDict::new(py);
-        d.set_item("regions", report.regions)?;
-        d.set_item("glyphs_removed", report.glyphs_removed)?;
-        d.set_item("images_modified", report.images_modified)?;
-        d.set_item("images_removed", report.images_removed)?;
-        d.set_item("paths_pruned", report.paths_pruned)?;
-        d.set_item("xobjects_specialized", report.xobjects_specialized)?;
-        d.set_item("annotations_removed", report.annotations_removed)?;
-        d.set_item("fonts_scrubbed", report.fonts_scrubbed)?;
-        d.set_item("bytes_removed", report.bytes_removed)?;
-        Ok(d.unbind())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<Py<pyo3::types::PyDict>> {
+            self.ensure_editor()?;
+            let opts = crate::redaction::RedactionOptions {
+                scrub_metadata,
+                remove_javascript,
+                remove_embedded_files,
+                ..crate::redaction::RedactionOptions::default()
+            };
+            let report = match self.editor {
+                Some(ref mut editor) => editor
+                    .sanitize_document(opts)
+                    .map_err(|e| py_error("sanitize_document", e.to_string(), &e))?,
+                None => return Err(pdf_error("sanitize_document", "No document source available")),
+            };
+            let d = pyo3::types::PyDict::new(py);
+            d.set_item("regions", report.regions)?;
+            d.set_item("glyphs_removed", report.glyphs_removed)?;
+            d.set_item("images_modified", report.images_modified)?;
+            d.set_item("images_removed", report.images_removed)?;
+            d.set_item("paths_pruned", report.paths_pruned)?;
+            d.set_item("xobjects_specialized", report.xobjects_specialized)?;
+            d.set_item("annotations_removed", report.annotations_removed)?;
+            d.set_item("fonts_scrubbed", report.fonts_scrubbed)?;
+            d.set_item("bytes_removed", report.bytes_removed)?;
+            Ok(d.unbind())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Get page images info.
     fn page_images(&mut self, page: usize, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            let images = editor
-                .get_page_images(page)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            let list = pyo3::types::PyList::empty(py);
-            for img in images {
-                let dict = pyo3::types::PyDict::new(py);
-                dict.set_item("name", &img.name)?;
-                dict.set_item("x", img.bounds[0])?;
-                dict.set_item("y", img.bounds[1])?;
-                dict.set_item("width", img.bounds[2])?;
-                dict.set_item("height", img.bounds[3])?;
-                dict.set_item(
-                    "matrix",
-                    (
-                        img.matrix[0],
-                        img.matrix[1],
-                        img.matrix[2],
-                        img.matrix[3],
-                        img.matrix[4],
-                        img.matrix[5],
-                    ),
-                )?;
-                list.append(dict)?;
+        self.ensure_open()?;
+        let result = (|| -> PyResult<Py<PyAny>> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                let images = editor
+                    .get_page_images(page)
+                    .map_err(|e| py_error("page_images", e.to_string(), &e))?;
+                let list = pyo3::types::PyList::empty(py);
+                for img in images {
+                    let dict = pyo3::types::PyDict::new(py);
+                    dict.set_item("name", &img.name)?;
+                    dict.set_item("x", img.bounds[0])?;
+                    dict.set_item("y", img.bounds[1])?;
+                    dict.set_item("width", img.bounds[2])?;
+                    dict.set_item("height", img.bounds[3])?;
+                    dict.set_item(
+                        "matrix",
+                        (
+                            img.matrix[0],
+                            img.matrix[1],
+                            img.matrix[2],
+                            img.matrix[3],
+                            img.matrix[4],
+                            img.matrix[5],
+                        ),
+                    )?;
+                    list.append(dict)?;
+                }
+                Ok(list.into())
+            } else {
+                Err(pdf_error("page_images", "No editor initialized."))
             }
-            Ok(list.into())
-        } else {
-            Err(PyRuntimeError::new_err("No editor initialized."))
-        }
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Reposition image.
     fn reposition_image(&mut self, page: usize, image_name: &str, x: f32, y: f32) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .reposition_image(page, image_name, x, y)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        }
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .reposition_image(page, image_name, x, y)
+                    .map_err(|e| py_error("reposition_image", e.to_string(), &e))?;
+            }
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Resize image.
@@ -1746,13 +2818,18 @@ impl PyPdfDocument {
         width: f32,
         height: f32,
     ) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .resize_image(page, image_name, width, height)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        }
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .resize_image(page, image_name, width, height)
+                    .map_err(|e| py_error("resize_image", e.to_string(), &e))?;
+            }
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Set image bounds.
@@ -1765,13 +2842,18 @@ impl PyPdfDocument {
         width: f32,
         height: f32,
     ) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .set_image_bounds(page, image_name, x, y, width, height)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        }
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .set_image_bounds(page, image_name, x, y, width, height)
+                    .map_err(|e| py_error("set_image_bounds", e.to_string(), &e))?;
+            }
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Clear image modifications.
@@ -1791,7 +2873,7 @@ impl PyPdfDocument {
     /// Search text.
     #[pyo3(signature = (pattern, case_insensitive=false, literal=false, whole_word=false, max_results=0))]
     fn search(
-        &mut self,
+        &self,
         py: Python<'_>,
         pattern: &str,
         case_insensitive: bool,
@@ -1799,14 +2881,17 @@ impl PyPdfDocument {
         whole_word: bool,
         max_results: usize,
     ) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
         use crate::search::{SearchOptions, TextSearcher};
         let opts = SearchOptions::new()
             .with_case_insensitive(case_insensitive)
             .with_literal(literal)
             .with_whole_word(whole_word)
             .with_max_results(max_results);
-        let results = TextSearcher::search(&self.inner, pattern, &opts)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let inner = &self.inner;
+        let results = py
+            .detach(move || TextSearcher::search(inner, pattern, &opts))
+            .map_err(|e| py_error("search", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for r in results {
             let d = pyo3::types::PyDict::new(py);
@@ -1816,6 +2901,17 @@ impl PyPdfDocument {
             d.set_item("y", r.bbox.y)?;
             d.set_item("width", r.bbox.width)?;
             d.set_item("height", r.bbox.height)?;
+            let boxes = pyo3::types::PyList::empty(py);
+            for b in &r.span_boxes {
+                let bd = pyo3::types::PyDict::new(py);
+                bd.set_item("x", b.x)?;
+                bd.set_item("y", b.y)?;
+                bd.set_item("width", b.width)?;
+                bd.set_item("height", b.height)?;
+                boxes.append(bd)?;
+            }
+            d.set_item("span_boxes", boxes)?;
+            d.set_item("bbox_from_glyphs", r.bbox_from_glyphs)?;
             list.append(d)?;
         }
         Ok(list.into())
@@ -1824,7 +2920,7 @@ impl PyPdfDocument {
     /// Search page text.
     #[pyo3(signature = (page, pattern, case_insensitive=false, literal=false, whole_word=false, max_results=0))]
     fn search_page(
-        &mut self,
+        &self,
         py: Python<'_>,
         page: usize,
         pattern: &str,
@@ -1833,6 +2929,7 @@ impl PyPdfDocument {
         whole_word: bool,
         max_results: usize,
     ) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
         use crate::search::{SearchOptions, TextSearcher};
         let opts = SearchOptions::new()
             .with_case_insensitive(case_insensitive)
@@ -1840,8 +2937,10 @@ impl PyPdfDocument {
             .with_whole_word(whole_word)
             .with_max_results(max_results)
             .with_page_range(page, page);
-        let results = TextSearcher::search(&self.inner, pattern, &opts)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let inner = &self.inner;
+        let results = py
+            .detach(move || TextSearcher::search(inner, pattern, &opts))
+            .map_err(|e| py_error("search_page", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for r in results {
             let d = pyo3::types::PyDict::new(py);
@@ -1851,6 +2950,17 @@ impl PyPdfDocument {
             d.set_item("y", r.bbox.y)?;
             d.set_item("width", r.bbox.width)?;
             d.set_item("height", r.bbox.height)?;
+            let boxes = pyo3::types::PyList::empty(py);
+            for b in &r.span_boxes {
+                let bd = pyo3::types::PyDict::new(py);
+                bd.set_item("x", b.x)?;
+                bd.set_item("y", b.y)?;
+                bd.set_item("width", b.width)?;
+                bd.set_item("height", b.height)?;
+                boxes.append(bd)?;
+            }
+            d.set_item("span_boxes", boxes)?;
+            d.set_item("bbox_from_glyphs", r.bbox_from_glyphs)?;
             list.append(d)?;
         }
         Ok(list.into())
@@ -1858,10 +2968,11 @@ impl PyPdfDocument {
 
     /// Build the search index for every page up front, instead of the lazy
     /// per-page build `search()`/`search_page()` otherwise do on first use.
-    fn prepare_search(&self) -> PyResult<()> {
-        self.inner
-            .prepare_search()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    fn prepare_search(&self, py: Python<'_>) -> PyResult<()> {
+        self.ensure_open()?;
+        // Building the index reads every page: run it with the GIL released.
+        py.detach(|| self.inner.prepare_search())
+            .map_err(|e| py_error("prepare_search", e.to_string(), &e))
     }
 
     /// Drop the cached search index, if any, freeing its memory.
@@ -1873,18 +2984,22 @@ impl PyPdfDocument {
     /// Extract images metadata.
     #[pyo3(signature = (page, region=None))]
     fn extract_images(
-        &mut self,
+        &self,
         py: Python<'_>,
         page: usize,
         region: Option<(f32, f32, f32, f32)>,
     ) -> PyResult<Py<PyAny>> {
-        let res = if let Some(r) = region {
-            self.inner
-                .extract_images_in_rect(page, crate::geometry::Rect::new(r.0, r.1, r.2, r.3))
-        } else {
-            self.inner.extract_images(page)
-        };
-        let images = res.map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        self.ensure_open()?;
+        // Decoding the images is the long part: run it with the GIL released.
+        let res = py.detach(|| {
+            if let Some(r) = region {
+                self.inner
+                    .extract_images_in_rect(page, crate::geometry::Rect::new(r.0, r.1, r.2, r.3))
+            } else {
+                self.inner.extract_images(page)
+            }
+        });
+        let images = res.map_err(|e| py_error("extract_images", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for img in &images {
             let d = pyo3::types::PyDict::new(py);
@@ -1904,26 +3019,119 @@ impl PyPdfDocument {
         Ok(list.into())
     }
 
+    /// The images a page paints, read without decoding any of them.
+    ///
+    /// Each entry is a dict with the keys ``extract_images`` gives —
+    /// ``width``, ``height``, ``color_space``, ``bits_per_component``,
+    /// ``bbox``, ``rotation`` and ``matrix``, with the same values — read from
+    /// the image dictionary and the matrix the page paints it under, plus
+    /// ``is_inline``, ``inside_form``, ``paint_order``, ``xobject_name``,
+    /// ``filters`` and ``byte_size_compressed``. No image stream is inflated
+    /// or decoded, so measuring how much of a page images cover costs no
+    /// image's pixels. An Indexed image reports ``color_space`` ``"Indexed"``
+    /// and its base in ``indexed_base``; ``extract_images`` reports a decoded
+    /// Indexed image in its base space. Unlike ``extract_images``, which
+    /// leaves out images too small to be content, every painted image is
+    /// listed.
+    fn page_image_handles(&self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
+        let inner = &self.inner;
+        let res = py.detach(|| {
+            inner.page_image_handles(page).map(|handles| {
+                handles
+                    .iter()
+                    .map(|h| {
+                        (
+                            h.width,
+                            h.height,
+                            format!("{:?}", h.color_space),
+                            h.indexed_base().map(|b| format!("{b:?}")),
+                            h.bits_per_component,
+                            h.bbox,
+                            h.rotation_degrees as i32,
+                            h.matrix(),
+                            (h.is_inline, h.inside_form, h.paint_order),
+                            h.xobject_name.clone(),
+                            h.filter_chain
+                                .iter()
+                                .map(|f| match f {
+                                    crate::extractors::images::PdfFilter::Other(n) => n.clone(),
+                                    known => format!("{known:?}"),
+                                })
+                                .collect::<Vec<_>>(),
+                            h.byte_size_compressed,
+                            (h.decode_array.clone(), h.has_smask, h.has_mask, h.image_mask),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+        });
+        let handles = res.map_err(|e| py_error("page_image_handles", e.to_string(), &e))?;
+        let list = pyo3::types::PyList::empty(py);
+        for (
+            w,
+            h,
+            cs,
+            base,
+            bpc,
+            b,
+            rot,
+            m,
+            (inline, in_form, order),
+            name,
+            filters,
+            size,
+            (decode, smask, mask, imask),
+        ) in handles
+        {
+            let d = pyo3::types::PyDict::new(py);
+            d.set_item("width", w)?;
+            d.set_item("height", h)?;
+            d.set_item("color_space", cs)?;
+            d.set_item("indexed_base", base)?;
+            d.set_item("bits_per_component", bpc)?;
+            d.set_item("bbox", (b.x, b.y, b.width, b.height))?;
+            d.set_item("rotation", rot)?;
+            d.set_item("matrix", m)?;
+            d.set_item("is_inline", inline)?;
+            d.set_item("inside_form", in_form)?;
+            d.set_item("paint_order", order)?;
+            d.set_item("xobject_name", name)?;
+            d.set_item("filters", filters)?;
+            d.set_item("byte_size_compressed", size)?;
+            d.set_item("decode", decode)?;
+            d.set_item("has_smask", smask)?;
+            d.set_item("has_mask", mask)?;
+            d.set_item("image_mask", imask)?;
+            list.append(d)?;
+        }
+        Ok(list.into())
+    }
+
     /// Extract tables.
     #[pyo3(signature = (page, region=None, table_settings=None))]
     fn extract_tables(
-        &mut self,
+        &self,
         py: Python<'_>,
         page: usize,
         region: Option<(f32, f32, f32, f32)>,
         table_settings: Option<Bound<'_, pyo3::types::PyDict>>,
     ) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
         let config = table_settings_to_config(table_settings)?;
-        let res = if let Some(r) = region {
-            self.inner.extract_tables_in_rect_with_config(
-                page,
-                crate::geometry::Rect::new(r.0, r.1, r.2, r.3),
-                config,
-            )
-        } else {
-            self.inner.extract_tables_with_config(page, config)
-        };
-        let tables = res.map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let inner = &self.inner;
+        let res = py.detach(move || {
+            if let Some(r) = region {
+                inner.extract_tables_in_rect_with_config(
+                    page,
+                    crate::geometry::Rect::new(r.0, r.1, r.2, r.3),
+                    config,
+                )
+            } else {
+                inner.extract_tables_with_config(page, config)
+            }
+        });
+        let tables = res.map_err(|e| py_error("extract_tables", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for t in &tables {
             let d = pyo3::types::PyDict::new(py);
@@ -1963,38 +3171,58 @@ impl PyPdfDocument {
     ///     page: Zero-based page index.
     ///     region: Optional (x, y, w, h) bounding box to restrict extraction.
     ///     reading_order: Optional reading order strategy. One of "top_to_bottom"
-    ///         (default), "column_aware" (XY-Cut column detection), or "structure"
-    ///         (follow the tagged structure tree for table cells).
+    ///         (default), "column_aware" (XY-Cut column detection), "structure"
+    ///         (follow the tagged structure tree for table cells), or
+    ///         "content_stream" (one span per text run, unmerged, in the order
+    ///         the page draws them). With a region, the spans in that order
+    ///         that intersect it.
     #[pyo3(signature = (page, region=None, reading_order=None))]
     fn extract_spans(
-        &mut self,
+        &self,
+        py: Python<'_>,
         page: usize,
         region: Option<(f32, f32, f32, f32)>,
         reading_order: Option<&str>,
     ) -> PyResult<Vec<PyTextSpan>> {
+        self.ensure_open()?;
         let order = match reading_order {
             Some("column_aware") => crate::document::ReadingOrder::ColumnAware,
             Some("structure") => crate::document::ReadingOrder::Structure,
+            Some("content_stream") => crate::document::ReadingOrder::ContentStream,
             Some("top_to_bottom") | None => crate::document::ReadingOrder::TopToBottom,
             Some(other) => {
-                return Err(PyRuntimeError::new_err(format!(
-                    "Unknown reading_order '{}'. Expected 'top_to_bottom', 'column_aware', or 'structure'.",
+                return Err(pdf_error("extract_spans", format!(
+                    "Unknown reading_order '{}'. Expected 'top_to_bottom', 'column_aware', 'structure', or 'content_stream'.",
                     other
                 )));
             },
         };
+        let explicit_order = !matches!(reading_order, None | Some("top_to_bottom"));
 
-        let res = if let Some(r) = region {
-            self.inner.extract_spans_in_rect(
+        let inner = &self.inner;
+        let res = py.detach(move || match region {
+            // A region with an order asked for: the spans in that order that
+            // meet the region, rather than the region's own order.
+            Some(r) if explicit_order => {
+                use crate::layout::SpatialCollectionFiltering;
+                inner
+                    .extract_spans_with_reading_order(page, order)
+                    .map(|spans| {
+                        spans.filter_by_rect(
+                            &crate::geometry::Rect::new(r.0, r.1, r.2, r.3),
+                            crate::layout::RectFilterMode::Intersects,
+                        )
+                    })
+            },
+            Some(r) => inner.extract_spans_in_rect(
                 page,
                 crate::geometry::Rect::new(r.0, r.1, r.2, r.3),
                 crate::layout::RectFilterMode::Intersects,
-            )
-        } else {
-            self.inner.extract_spans_with_reading_order(page, order)
-        };
+            ),
+            None => inner.extract_spans_with_reading_order(page, order),
+        });
         res.map(|spans| spans.into_iter().map(|s| PyTextSpan { inner: s }).collect())
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            .map_err(|e| py_error("extract_spans", e.to_string(), &e))
     }
 
     /// Extract complete page text data in a single call.
@@ -2011,17 +3239,18 @@ impl PyPdfDocument {
     ///     dict: ``{"spans": [...], "chars": [...], "page_width": float, "page_height": float}``
     #[pyo3(signature = (page, reading_order=None))]
     fn extract_page_text(
-        &mut self,
+        &self,
         py: Python<'_>,
         page: usize,
         reading_order: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
         let order = match reading_order {
             Some("column_aware") => crate::document::ReadingOrder::ColumnAware,
             Some("structure") => crate::document::ReadingOrder::Structure,
             Some("top_to_bottom") | None => crate::document::ReadingOrder::TopToBottom,
             Some(other) => {
-                return Err(PyRuntimeError::new_err(format!(
+                return Err(pdf_error("extract_page_text", format!(
                     "Unknown reading_order '{}'. Expected 'top_to_bottom', 'column_aware', or 'structure'.",
                     other
                 )));
@@ -2031,7 +3260,7 @@ impl PyPdfDocument {
         let page_text = self
             .inner
             .extract_page_text_with_options(page, order)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("extract_page_text", e.to_string(), &e))?;
 
         let dict = pyo3::types::PyDict::new(py);
 
@@ -2044,11 +3273,8 @@ impl PyPdfDocument {
         dict.set_item("spans", spans_list)?;
 
         // Chars as list of PyTextChar
-        let chars_list: Vec<PyTextChar> = page_text
-            .chars
-            .into_iter()
-            .map(|ch| PyTextChar { inner: ch })
-            .collect();
+        let chars_list: Vec<PyTextChar> =
+            page_text.chars.into_iter().map(PyTextChar::owned).collect();
         dict.set_item("chars", chars_list)?;
 
         dict.set_item("page_width", page_text.page_width)?;
@@ -2058,34 +3284,43 @@ impl PyPdfDocument {
     }
 
     /// Get document outline.
-    fn get_outline(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+    fn get_outline(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.ensure_open()?;
         let outline = self
             .inner
             .get_outline()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("get_outline", e.to_string(), &e))?;
         match outline {
             Some(items) => Ok(Some(outline_items_to_py(py, &items)?)),
             None => Ok(None),
         }
     }
 
-    /// Extract a page as structured typed regions (issue #536), returned as a
+    /// Extract a page as structured typed regions, returned as a
     /// JSON string (deserialize with `json.loads`): a `StructuredPage` whose
     /// `regions` each carry `kind`, `text`, `bbox`, `spans`, and `column_index`.
-    fn extract_structured(&mut self, page: usize) -> PyResult<String> {
+    fn extract_structured(&self, page: usize) -> PyResult<String> {
+        self.ensure_open()?;
         let structured = self
             .inner
             .extract_structured(page)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        serde_json::to_string(&structured).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            .map_err(|e| py_error("extract_structured", e.to_string(), &e))?;
+        serde_json::to_string(&structured)
+            .map_err(|e| py_error("extract_structured", e.to_string(), &e))
+    }
+
+    /// Same as `extract_structured`, named for the JSON it returns.
+    fn extract_structured_json(&self, page: usize) -> PyResult<String> {
+        self.extract_structured(page)
     }
 
     /// Get page annotations info.
-    fn get_annotations(&mut self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+    fn get_annotations(&self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
         let annos = self
             .inner
             .get_annotations(page)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("get_annotations", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for a in &annos {
             let d = pyo3::types::PyDict::new(py);
@@ -2130,6 +3365,35 @@ impl PyPdfDocument {
             if let Some(crate::annotations::LinkAction::Uri(ref u)) = a.action {
                 d.set_item("action_uri", u)?;
             }
+            // A reply (`/IRT`, `/RT`) and its review state (`/State`,
+            // `/StateModel`), Table 170 and §12.5.6.3.
+            if let Some(r) = a.in_reply_to {
+                d.set_item("in_reply_to", (r.id, r.gen))?;
+            }
+            if let Some(ref rt) = a.reply_type {
+                let name = match rt {
+                    crate::annotation_types::ReplyType::Reply => "R",
+                    crate::annotation_types::ReplyType::Group => "Group",
+                };
+                d.set_item("reply_type", name)?;
+            }
+            if let Some(ref s) = a.state {
+                d.set_item("state", s)?;
+            }
+            if let Some(ref s) = a.state_model {
+                d.set_item("state_model", s)?;
+            }
+            // The entries of the annotation's own subtype, as a dict keyed by
+            // the subtype (e.g. `{"Line": {"points": ..., ...}}`).
+            if let Some(ref entries) = a.subtype_entries {
+                let json = serde_json::to_string(entries).map_err(|e| {
+                    pdf_error(
+                        "get_annotations",
+                        format!("Failed to encode annotation entries: {e}"),
+                    )
+                })?;
+                d.set_item("subtype_entries", json_to_python(py, &json)?)?;
+            }
             list.append(d)?;
         }
         Ok(list.into())
@@ -2138,18 +3402,19 @@ impl PyPdfDocument {
     /// Extract vector paths.
     #[pyo3(signature = (page, region=None))]
     fn extract_paths(
-        &mut self,
+        &self,
         py: Python<'_>,
         page: usize,
         region: Option<(f32, f32, f32, f32)>,
     ) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
         let res = if let Some(r) = region {
             self.inner
                 .extract_paths_in_rect(page, crate::geometry::Rect::new(r.0, r.1, r.2, r.3))
         } else {
             self.inner.extract_paths(page)
         };
-        let paths = res.map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let paths = res.map_err(|e| py_error("extract_paths", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for p in &paths {
             list.append(path_to_py_dict(py, p)?)?;
@@ -2160,18 +3425,19 @@ impl PyPdfDocument {
     /// Extract rectangles.
     #[pyo3(signature = (page, region=None))]
     fn extract_rects(
-        &mut self,
+        &self,
         py: Python<'_>,
         page: usize,
         region: Option<(f32, f32, f32, f32)>,
     ) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
         let res = if let Some(r) = region {
             self.inner
                 .extract_rects_in_rect(page, crate::geometry::Rect::new(r.0, r.1, r.2, r.3))
         } else {
             self.inner.extract_rects(page)
         };
-        let paths = res.map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let paths = res.map_err(|e| py_error("extract_rects", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for p in &paths {
             list.append(path_to_py_dict(py, p)?)?;
@@ -2182,18 +3448,21 @@ impl PyPdfDocument {
     /// Extract lines.
     #[pyo3(signature = (page, region=None))]
     fn extract_lines(
-        &mut self,
+        &self,
         py: Python<'_>,
         page: usize,
         region: Option<(f32, f32, f32, f32)>,
     ) -> PyResult<Py<PyAny>> {
-        let res = if let Some(r) = region {
-            self.inner
-                .extract_lines_in_rect(page, crate::geometry::Rect::new(r.0, r.1, r.2, r.3))
-        } else {
-            self.inner.extract_lines(page)
-        };
-        let paths = res.map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        self.ensure_open()?;
+        let inner = &self.inner;
+        let res = py.detach(move || {
+            if let Some(r) = region {
+                inner.extract_lines_in_rect(page, crate::geometry::Rect::new(r.0, r.1, r.2, r.3))
+            } else {
+                inner.extract_lines(page)
+            }
+        });
+        let paths = res.map_err(|e| py_error("extract_lines", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for p in &paths {
             list.append(path_to_py_dict(py, p)?)?;
@@ -2201,60 +3470,66 @@ impl PyPdfDocument {
         Ok(list.into())
     }
 
-    /// #517: cheap per-page text-vs-OCR classification → JSON
+    /// Cheap per-page text-vs-OCR classification → JSON
     /// `PageClassification` (the frozen cross-binding envelope —
     /// `json.loads` it). No OCR/rasterisation.
-    fn classify_page(&mut self, page: usize) -> PyResult<String> {
+    fn classify_page(&self, page: usize) -> PyResult<String> {
+        self.ensure_open()?;
         let c = self
             .inner
             .classify_page(page)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        serde_json::to_string(&c).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            .map_err(|e| py_error("classify_page", e.to_string(), &e))?;
+        serde_json::to_string(&c).map_err(|e| py_error("classify_page", e.to_string(), &e))
     }
 
-    /// #517: cheap whole-document classification → JSON
+    /// Cheap whole-document classification → JSON
     /// `DocumentClassification` (per-page kinds + `pages_needing_ocr`).
-    fn classify_document(&mut self) -> PyResult<String> {
+    fn classify_document(&self) -> PyResult<String> {
+        self.ensure_open()?;
         let c = self
             .inner
             .classify_document()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        serde_json::to_string(&c).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            .map_err(|e| py_error("classify_document", e.to_string(), &e))?;
+        serde_json::to_string(&c).map_err(|e| py_error("classify_document", e.to_string(), &e))
     }
 
-    /// #517: one-shot auto text extraction — auto-routes text-vs-OCR
-    /// with graceful native fallback (never the opaque OCR error #513).
-    fn extract_text_auto(&mut self, page: usize) -> PyResult<String> {
+    /// One-shot auto text extraction — auto-routes text-vs-OCR
+    /// with graceful native fallback (never the opaque OCR error an earlier report).
+    fn extract_text_auto(&self, page: usize) -> PyResult<String> {
+        self.ensure_open()?;
         self.inner
             .extract_text_auto(page)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            .map_err(|e| py_error("extract_text_auto", e.to_string(), &e))
     }
 
-    /// #517: rich per-page extraction → JSON `PageExtraction`
+    /// Rich per-page extraction → JSON `PageExtraction`
     /// (per-region bbox + typed reason; never bare-empty).
     /// `options_json` is `{}`-tolerant `AutoExtractOptions`; None/empty
     /// → defaults.
     #[pyo3(signature = (page, options_json=None))]
-    fn extract_page_auto(&mut self, page: usize, options_json: Option<&str>) -> PyResult<String> {
+    fn extract_page_auto(&self, page: usize, options_json: Option<&str>) -> PyResult<String> {
+        self.ensure_open()?;
         let opts = match options_json {
-            Some(s) if !s.trim().is_empty() => serde_json::from_str(s)
-                .map_err(|e| PyRuntimeError::new_err(format!("invalid options_json: {e}")))?,
+            Some(s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(|e| {
+                pdf_error("extract_page_auto", format!("invalid options_json: {e}"))
+            })?,
             _ => crate::extractors::auto::AutoExtractOptions::default(),
         };
         let pe = crate::extractors::auto::AutoExtractor::with(opts)
             .extract_page(&self.inner, page)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        serde_json::to_string(&pe).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            .map_err(|e| py_error("extract_page_auto", e.to_string(), &e))?;
+        serde_json::to_string(&pe).map_err(|e| py_error("extract_page_auto", e.to_string(), &e))
     }
 
     /// Extract text using OCR.
     #[pyo3(signature = (page, engine=None))]
     fn extract_text_ocr(
-        &mut self,
-        _py: Python<'_>,
+        &self,
+        py: Python<'_>,
         page: usize,
         engine: Option<Bound<'_, PyAny>>,
     ) -> PyResult<String> {
+        self.ensure_open()?;
         #[cfg(feature = "ocr")]
         {
             let ocr_engine = if let Some(eng) = engine {
@@ -2264,18 +3539,19 @@ impl PyPdfDocument {
             };
             let engine_inner = ocr_engine.as_ref().map(|e| &e.inner);
             let options = crate::ocr::OcrExtractOptions::default();
-            self.inner
-                .extract_text_with_ocr(page, engine_inner, options)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            let inner = &self.inner;
+            py.detach(move || inner.extract_text_with_ocr(page, engine_inner, options))
+                .map_err(|e| py_error("extract_text_ocr", e.to_string(), &e))
         }
         #[cfg(not(feature = "ocr"))]
         {
-            let _ = (engine, page);
-            // #513: actionable, not opaque. The bare "OCR feature not
+            let _ = (py, engine, page);
+            // Actionable, not opaque. The bare "OCR feature not
             // enabled." gave a stuck Windows user no path forward. Say
             // exactly how to fix it + point at the graceful auto path
             // that never errors.
-            Err(PyRuntimeError::new_err(
+            Err(pdf_error(
+                "extract_text_ocr",
                 "OCR is unavailable: this pdf_oxide build was compiled \
                  without the `ocr` feature. Fix: install the OCR-enabled \
                  wheel with `pip install 'pdf_oxide[ocr]'`, then build an \
@@ -2291,15 +3567,16 @@ impl PyPdfDocument {
 
     /// Extract text with OCR, even when the page has a text layer.
     ///
-    /// OCRs only the largest embedded image (by its pixel size, not the area
-    /// it covers on the page); the page is not rendered and its text layer is
-    /// ignored. A page with no embedded image gives "".
+    /// Recognises every image the page draws; the page is not rendered and
+    /// its text layer is ignored. A page with no image gives "".
+    #[pyo3(signature = (page, engine))]
     fn extract_text_ocr_only(
-        &mut self,
-        _py: Python<'_>,
+        &self,
+        py: Python<'_>,
         page: usize,
         engine: Bound<'_, PyAny>,
     ) -> PyResult<String> {
+        self.ensure_open()?;
         #[cfg(feature = "ocr")]
         {
             let ocr_engine = engine.extract::<PyRef<PyOcrEngine>>()?;
@@ -2309,15 +3586,17 @@ impl PyPdfDocument {
                 fallback_to_native: false,
                 ..Default::default()
             };
-            self.inner
-                .extract_text_ocr_only(page, &ocr_engine.inner, options)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            let inner = &self.inner;
+            let recogniser = &ocr_engine.inner;
+            py.detach(move || inner.extract_text_ocr_only(page, recogniser, options))
+                .map_err(|e| py_error("extract_text_ocr_only", e.to_string(), &e))
         }
         #[cfg(not(feature = "ocr"))]
         {
-            let _ = (engine, page);
-            // Keep the same actionable message as extract_text_ocr.
-            Err(PyRuntimeError::new_err(
+            let _ = (py, engine, page);
+            // The same actionable message as extract_text_ocr.
+            Err(pdf_error(
+                "extract_text_ocr_only",
                 "OCR is unavailable: this pdf_oxide build was compiled \
                  without the `ocr` feature. Fix: install the OCR-enabled \
                  wheel with `pip install 'pdf_oxide[ocr]'`, then build an \
@@ -2343,26 +3622,30 @@ impl PyPdfDocument {
     /// Raises:
     ///     RuntimeError: The page cannot be read, or this build has no
     ///         `ocr` feature.
+    #[pyo3(signature = (page, engine))]
     fn extract_spans_ocr(
-        &mut self,
-        _py: Python<'_>,
+        &self,
+        py: Python<'_>,
         page: usize,
         engine: Bound<'_, PyAny>,
     ) -> PyResult<Vec<PyTextSpan>> {
+        self.ensure_open()?;
         #[cfg(feature = "ocr")]
         {
             let ocr_engine = engine.extract::<PyRef<PyOcrEngine>>()?;
             let options = crate::ocr::OcrExtractOptions::default();
-            self.inner
-                .extract_spans_with_ocr(page, Some(&ocr_engine.inner), &options)
+            let inner = &self.inner;
+            let recogniser = &ocr_engine.inner;
+            py.detach(move || inner.extract_spans_with_ocr(page, Some(recogniser), &options))
                 .map(|spans| spans.into_iter().map(|s| PyTextSpan { inner: s }).collect())
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                .map_err(|e| py_error("extract_spans_ocr", e.to_string(), &e))
         }
         #[cfg(not(feature = "ocr"))]
         {
-            let _ = (engine, page);
-            // Keep the same actionable message as extract_text_ocr.
-            Err(PyRuntimeError::new_err(
+            let _ = (py, engine, page);
+            // The same actionable message as extract_text_ocr.
+            Err(pdf_error(
+                "extract_spans_ocr",
                 "OCR is unavailable: this pdf_oxide build was compiled \
                  without the `ocr` feature. Fix: install the OCR-enabled \
                  wheel with `pip install 'pdf_oxide[ocr]'`, then build an \
@@ -2377,9 +3660,10 @@ impl PyPdfDocument {
     /// text layer; False for image-only / genuinely-empty pages.
     /// Callers route image-only pages to OCR.
     fn has_text_layer(&self, page: usize) -> PyResult<bool> {
+        self.ensure_open()?;
         self.inner
             .has_text_layer(page)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            .map_err(|e| py_error("has_text_layer", e.to_string(), &e))
     }
 
     /// Python wrapper: returns the document's /P
@@ -2387,6 +3671,7 @@ impl PyPdfDocument {
     /// match the PdfPermissions struct fields. Per PDF spec §7.6.3.2
     /// the flags are advisory; pdf_oxide does not enforce them.
     fn permissions(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
         match self.inner.permissions() {
             None => Ok(py.None()),
             Some(p) => {
@@ -2416,6 +3701,7 @@ impl PyPdfDocument {
     /// accessor for form-flattening warnings; the Rust side was
     /// renamed in for the same reason.
     fn structured_warnings(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
         let warnings = self.inner.structured_warnings();
         let list = pyo3::types::PyList::empty(py);
         for w in warnings {
@@ -2430,10 +3716,11 @@ impl PyPdfDocument {
     }
 
     /// Get form fields.
-    fn get_form_fields(&mut self) -> PyResult<Vec<PyFormField>> {
+    fn get_form_fields(&self) -> PyResult<Vec<PyFormField>> {
+        self.ensure_open()?;
         use crate::extractors::forms::FormExtractor;
         let fields = FormExtractor::extract_fields(&self.inner)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("get_form_fields", e.to_string(), &e))?;
         Ok(fields
             .into_iter()
             .map(|f| PyFormField { inner: f })
@@ -2442,71 +3729,196 @@ impl PyPdfDocument {
 
     /// Get specific form field value.
     fn get_form_field_value(&mut self, name: &str, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.ensure_editor()?;
-        let editor = self.editor.as_mut().ok_or_else(|| {
-            PyRuntimeError::new_err("Internal error: editor missing after initialization")
-        })?;
-        let value = editor
-            .get_form_field_value(name)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        match value {
-            Some(v) => form_field_value_to_python(&v, py),
-            None => Ok(py.None()),
-        }
+        self.ensure_open()?;
+        let result = (|| -> PyResult<Py<PyAny>> {
+            self.ensure_editor()?;
+            let editor = self.editor.as_mut().ok_or_else(|| {
+                pdf_error(
+                    "get_form_field_value",
+                    "Internal error: editor missing after initialization",
+                )
+            })?;
+            let value = editor
+                .get_form_field_value(name)
+                .map_err(|e| py_error("get_form_field_value", e.to_string(), &e))?;
+            match value {
+                Some(v) => form_field_value_to_python(&v, py),
+                None => Ok(py.None()),
+            }
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Set form field value.
     fn set_form_field_value(&mut self, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.ensure_editor()?;
-        let editor = self.editor.as_mut().ok_or_else(|| {
-            PyRuntimeError::new_err("Internal error: editor missing after initialization")
-        })?;
-        let field_value = python_to_form_field_value(value)?;
-        editor
-            .set_form_field_value(name, field_value)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            let editor = self.editor.as_mut().ok_or_else(|| {
+                pdf_error(
+                    "set_form_field_value",
+                    "Internal error: editor missing after initialization",
+                )
+            })?;
+            let field_value = python_to_form_field_value(value)?;
+            editor
+                .set_form_field_value(name, field_value)
+                .map_err(|e| py_error("set_form_field_value", e.to_string(), &e))
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Has XFA.
     fn has_xfa(&mut self) -> PyResult<bool> {
+        self.ensure_open()?;
         use crate::xfa::XfaExtractor;
-        XfaExtractor::has_xfa(&mut self.inner).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        XfaExtractor::has_xfa(&mut self.inner).map_err(|e| py_error("has_xfa", e.to_string(), &e))
     }
 
     /// Export form data.
     #[pyo3(signature = (path, format="fdf"))]
     fn export_form_data(&mut self, path: &str, format: &str) -> PyResult<()> {
-        self.ensure_editor()?;
-        let editor = self.editor.as_mut().ok_or_else(|| {
-            PyRuntimeError::new_err("Internal error: editor missing after initialization")
-        })?;
-        match format {
-            "fdf" => editor
-                .export_form_data_fdf(path)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string())),
-            "xfdf" => editor
-                .export_form_data_xfdf(path)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string())),
-            _ => Err(PyRuntimeError::new_err("Unknown format.")),
-        }
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            let editor = self.editor.as_mut().ok_or_else(|| {
+                pdf_error("export_form_data", "Internal error: editor missing after initialization")
+            })?;
+            match format {
+                "fdf" => editor
+                    .export_form_data_fdf(path)
+                    .map_err(|e| py_error("export_form_data", e.to_string(), &e)),
+                "xfdf" => editor
+                    .export_form_data_xfdf(path)
+                    .map_err(|e| py_error("export_form_data", e.to_string(), &e)),
+                _ => Err(pdf_error("export_form_data", "Unknown format.")),
+            }
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Extract image bytes as PNG.
-    fn extract_image_bytes(&mut self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+    ///
+    /// With ``keep_original=True`` an image whose JPEG the extractor passes
+    /// through as stored (no ``/Decode`` array or colour transform applied to
+    /// its samples) is returned as that JPEG, with ``"format": "jpeg"``;
+    /// every other image is still a PNG. Unlike the PNG, the JPEG is not read
+    /// through the image's ICC, calibrated or Lab colour space; an Indexed
+    /// image's palette is applied to neither.
+    #[pyo3(signature = (page, keep_original=false))]
+    fn extract_image_bytes(
+        &self,
+        py: Python<'_>,
+        page: usize,
+        keep_original: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
         let images = self
             .inner
             .extract_images(page)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("extract_image_bytes", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for img in &images {
-            let png_data = img
-                .to_png_bytes()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             let d = pyo3::types::PyDict::new(py);
             d.set_item("width", img.width())?;
             d.set_item("height", img.height())?;
-            d.set_item("format", "png")?;
-            d.set_item("data", pyo3::types::PyBytes::new(py, &png_data))?;
+            match img.data() {
+                crate::extractors::ImageData::Jpeg(jpeg) if keep_original => {
+                    d.set_item("format", "jpeg")?;
+                    d.set_item("data", pyo3::types::PyBytes::new(py, jpeg))?;
+                },
+                _ => {
+                    let png_data = img
+                        .to_png_bytes()
+                        .map_err(|e| py_error("extract_image_bytes", e.to_string(), &e))?;
+                    d.set_item("format", "png")?;
+                    d.set_item("data", pyo3::types::PyBytes::new(py, &png_data))?;
+                },
+            }
+            list.append(d)?;
+        }
+        Ok(list.into())
+    }
+
+    /// The stream of every image the page paints, in paint order, as stored.
+    ///
+    /// Each entry has ``data`` and ``filters``, the filters still to apply
+    /// to ``data``. By default every filter but a trailing image codec is
+    /// undone, so a ``[/FlateDecode /DCTDecode]`` image gives its JPEG with
+    /// ``filters == ["DCTDecode"]``, and an image that ends in no codec gives
+    /// its samples with ``filters == []``. With ``raw=True`` ``data`` is the
+    /// stream as stored (decrypted, not decoded) and ``filters`` its whole
+    /// chain. The entry also has ``codec_parms`` (the codec's
+    /// ``/DecodeParms`` as a dict, or None; always None with ``raw=True``),
+    /// ``width``, ``height``,
+    /// ``bits_per_component``, ``color_space``, ``decode`` (the ``/Decode``
+    /// array or None), ``has_smask``, ``has_mask``, ``image_mask``,
+    /// ``is_inline`` and ``paint_order`` (the key into
+    /// ``page_image_handles``). Unlike ``extract_image_bytes`` it skips no
+    /// image for its size.
+    #[pyo3(signature = (page, raw=false))]
+    fn extract_image_streams(&self, py: Python<'_>, page: usize, raw: bool) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
+        let inner = &self.inner;
+        let filter_name = |f: &crate::extractors::images::PdfFilter| match f {
+            crate::extractors::images::PdfFilter::Other(n) => n.clone(),
+            known => format!("{known:?}"),
+        };
+        let res = py.detach(|| -> crate::error::Result<Vec<_>> {
+            let handles = inner.page_image_handles(page)?;
+            let mut out = Vec::with_capacity(handles.len());
+            for h in &handles {
+                let (data, filters, codec_parms) = if raw {
+                    (
+                        h.raw_compressed_bytes()?,
+                        h.filter_chain.iter().map(filter_name).collect(),
+                        None,
+                    )
+                } else {
+                    let enc = h.encoded_bytes()?;
+                    (
+                        enc.data,
+                        enc.codec.iter().map(filter_name).collect::<Vec<_>>(),
+                        enc.codec_parms,
+                    )
+                };
+                out.push((
+                    data,
+                    filters,
+                    codec_parms,
+                    (h.width, h.height, h.bits_per_component, format!("{:?}", h.color_space)),
+                    h.decode_array.clone(),
+                    (h.has_smask, h.has_mask, h.image_mask, h.is_inline, h.paint_order),
+                ));
+            }
+            Ok(out)
+        });
+        let streams = res.map_err(|e| py_error("extract_image_streams", e.to_string(), &e))?;
+        let list = pyo3::types::PyList::empty(py);
+        for (data, filters, parms, (w, h, bpc, cs), decode, (smask, mask, imask, inline, order)) in
+            streams
+        {
+            let d = pyo3::types::PyDict::new(py);
+            d.set_item("data", pyo3::types::PyBytes::new(py, &data))?;
+            d.set_item("filters", filters)?;
+            let parms = match parms {
+                Some(p) => object_to_py(py, &p)?,
+                None => py.None(),
+            };
+            d.set_item("codec_parms", parms)?;
+            d.set_item("width", w)?;
+            d.set_item("height", h)?;
+            d.set_item("bits_per_component", bpc)?;
+            d.set_item("color_space", cs)?;
+            d.set_item("decode", decode)?;
+            d.set_item("has_smask", smask)?;
+            d.set_item("has_mask", mask)?;
+            d.set_item("image_mask", imask)?;
+            d.set_item("is_inline", inline)?;
+            d.set_item("paint_order", order)?;
             list.append(d)?;
         }
         Ok(list.into())
@@ -2514,24 +3926,34 @@ impl PyPdfDocument {
 
     /// Flatten forms.
     fn flatten_forms(&mut self) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .flatten_forms()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        }
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .flatten_forms()
+                    .map_err(|e| py_error("flatten_forms", e.to_string(), &e))?;
+            }
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Flatten page forms.
     fn flatten_forms_on_page(&mut self, page: usize) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .flatten_forms_on_page(page)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        }
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .flatten_forms_on_page(page)
+                    .map_err(|e| py_error("flatten_forms_on_page", e.to_string(), &e))?;
+            }
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Return warnings collected during the last form-flattening save.
@@ -2546,40 +3968,57 @@ impl PyPdfDocument {
     }
 
     /// Merge from source.
-    fn merge_from(&mut self, source: &Bound<'_, PyAny>) -> PyResult<usize> {
-        self.ensure_editor()?;
-        let editor = self.editor.as_mut().ok_or_else(|| {
-            PyRuntimeError::new_err("Internal error: editor missing after initialization")
-        })?;
-        if let Ok(path) = source.extract::<String>() {
-            editor
-                .merge_from(&path)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-        } else if let Ok(data) = source.extract::<Vec<u8>>() {
-            editor
-                .merge_from_bytes(&data)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-        } else {
-            Err(PyRuntimeError::new_err("Invalid source."))
-        }
+    fn merge_from(&mut self, py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<usize> {
+        self.ensure_open()?;
+        let result = (|| -> PyResult<usize> {
+            self.ensure_editor()?;
+            let editor = self.editor.as_mut().ok_or_else(|| {
+                pdf_error("merge_from", "Internal error: editor missing after initialization")
+            })?;
+            // Bytes first: a `str` or `os.PathLike` is a path, as for the
+            // constructor.
+            // The merge itself (parsing and copying the source) runs with the
+            // GIL released; the source is copied out of Python first.
+            if let Ok(data) = source.cast::<PyBytes>() {
+                let data = data.as_bytes().to_vec();
+                py.detach(|| editor.merge_from_bytes(&data))
+                    .map_err(|e| py_error("merge_from", e.to_string(), &e))
+            } else if let Ok(path) = source.extract::<PathBuf>() {
+                py.detach(|| editor.merge_from(&path))
+                    .map_err(|e| py_error("merge_from", e.to_string(), &e))
+            } else if let Ok(data) = source.extract::<Vec<u8>>() {
+                py.detach(|| editor.merge_from_bytes(&data))
+                    .map_err(|e| py_error("merge_from", e.to_string(), &e))
+            } else {
+                Err(PyTypeError::new_err("merge_from expects a path (str or os.PathLike) or bytes"))
+            }
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Embed file.
     fn embed_file(&mut self, name: &str, data: &Bound<'_, PyBytes>) -> PyResult<()> {
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            editor
-                .embed_file(name, data.as_bytes().to_vec())
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        }
-        Ok(())
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                editor
+                    .embed_file(name, data.as_bytes().to_vec())
+                    .map_err(|e| py_error("embed_file", e.to_string(), &e))?;
+            }
+            Ok(())
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Get page labels.
-    fn page_labels(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    fn page_labels(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
         use crate::extractors::page_labels::PageLabelExtractor;
         let labels = PageLabelExtractor::extract(&self.inner)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("page_labels", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for l in &labels {
             let d = pyo3::types::PyDict::new(py);
@@ -2596,11 +4035,224 @@ impl PyPdfDocument {
         Ok(list.into())
     }
 
+    /// The document information dictionary (ISO 32000-1:2008 §14.3.3) as a
+    /// read-only dict: `title`, `author`, `subject`, `keywords`, `creator`,
+    /// `producer`, `creation_date` and `modification_date`, each a `str` or
+    /// `None`. Dates are the raw PDF date strings (`D:YYYYMMDDHHmmSS...`).
+    /// Values set with `set_title` and the other setters read back here.
+    #[getter]
+    fn metadata(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
+        // A locked document raises (the core refuses to read its encrypted
+        // Info strings, ISO 32000-1 §7.6.2).
+        let info = match self.editor.as_mut() {
+            Some(editor) => editor.get_info(),
+            None => self.inner.document_info(),
+        }
+        .map_err(|e| py_error("metadata", e.to_string(), &e))?;
+        let d = pyo3::types::PyDict::new(py);
+        d.set_item("title", info.title)?;
+        d.set_item("author", info.author)?;
+        d.set_item("subject", info.subject)?;
+        d.set_item("keywords", info.keywords)?;
+        d.set_item("creator", info.creator)?;
+        d.set_item("producer", info.producer)?;
+        d.set_item("creation_date", info.creation_date)?;
+        d.set_item("modification_date", info.mod_date)?;
+        Ok(d.into_any().unbind())
+    }
+
+    /// The catalog's viewer settings (ISO 32000-1 §7.7.2 Table 28, §12.2
+    /// Table 150) as a dict: `page_mode`, `page_layout`, `preferences`
+    /// (`hide_toolbar`, `fit_window`, `right_to_left`, `duplex`, ...),
+    /// `uri_base`, `needs_rendering`, `requirements`, `permissions`, `legal`
+    /// and `collection`. An entry the document leaves out reads as its
+    /// default.
+    fn viewer_settings(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
+        self.sync_with_edits()?;
+        let settings = self.inner.viewer_settings().map_err(|e| {
+            py_error("viewer_settings", format!("Failed to read viewer settings: {e}"), &e)
+        })?;
+        let json = serde_json::to_string(&settings).map_err(|e| {
+            pdf_error("viewer_settings", format!("Failed to encode viewer settings: {e}"))
+        })?;
+        json_to_python(py, &json)
+    }
+
+    /// The document information with the XMP metadata's precedence applied.
+    fn effective_metadata(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "effective_metadata", None, None)
+    }
+
+    /// The trailer /ID pair as two base64 strings, or null.
+    fn file_identifier(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "file_identifier", None, None)
+    }
+
+    /// The optional content properties (/OCProperties), or null.
+    fn optional_content(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "optional_content", None, None)
+    }
+
+    /// The catalog's additional actions (/AA) as [{event, action}].
+    fn document_additional_actions(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "document_actions", None, None)
+    }
+
+    /// The /Lock and /SV entries of each signature field.
+    fn signature_field_constraints(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "signature_field_constraints", None, None)
+    }
+
+    /// The developer extensions the catalog declares (/Extensions).
+    fn pdf_extensions(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "extensions", None, None)
+    }
+
+    /// The items of a portable collection.
+    fn collection_items(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "collection_items", None, None)
+    }
+
+    /// The alternate presentations (slide shows).
+    fn alternate_presentations(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "alternate_presentations", None, None)
+    }
+
+    /// The related-files arrays (/RF) of the embedded files.
+    fn related_files(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "related_files", None, None)
+    }
+
+    /// The document-level JavaScript as [{name, script}].
+    fn document_javascript(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "document_javascript", None, None)
+    }
+
+    /// The web capture information, or null.
+    fn web_capture(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "web_capture", None, None)
+    }
+
+    /// The entries of one name tree, by its key (Dests, AP, JavaScript, Pages, Templates, IDS, URLS, EmbeddedFiles, AlternatePresentations, Renditions).
+    fn name_tree(&mut self, py: Python<'_>, tree: &str) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "name_tree", None, Some(tree))
+    }
+
+    /// The structure element with this /ID, or null.
+    fn structure_element_by_id(&mut self, py: Python<'_>, id: &str) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "structure_element", None, Some(id))
+    }
+
+    /// The associated files (/AF) of a page, or of the document when no page is given.
+    #[pyo3(signature = (page=None))]
+    fn associated_files(&mut self, py: Python<'_>, page: Option<usize>) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "associated_files", page, None)
+    }
+
+    /// The page-piece data (/PieceInfo) of a page, or of the document when no page is given.
+    #[pyo3(signature = (page=None))]
+    fn piece_info(&mut self, py: Python<'_>, page: Option<usize>) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "piece_info", page, None)
+    }
+
+    /// The page's own XMP metadata, or null.
+    fn page_xmp_metadata(&mut self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "xmp_metadata", Some(page), None)
+    }
+
+    /// The page's thumbnail as {width, height, png}, or null.
+    fn page_thumbnail(&mut self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "thumbnail", Some(page), None)
+    }
+
+    /// The page's transition (/Trans), or null.
+    fn page_transition(&mut self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "transition", Some(page), None)
+    }
+
+    /// The page's user unit (/UserUnit, 1 when absent).
+    fn page_user_unit(&mut self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "user_unit", Some(page), None)
+    }
+
+    /// The page's tab order (/Tabs), or null.
+    fn page_tab_order(&mut self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "tab_order", Some(page), None)
+    }
+
+    /// The page's display duration in seconds (/Dur), or null.
+    fn page_display_duration(&mut self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "display_duration", Some(page), None)
+    }
+
+    /// The page's modification date (/LastModified), or null.
+    fn page_last_modified(&mut self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "last_modified", Some(page), None)
+    }
+
+    /// The font descriptors of the page's fonts.
+    fn page_font_descriptors(&mut self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "font_descriptors", Some(page), None)
+    }
+
+    /// The page's viewports (/VP) and their measures.
+    fn page_viewports(&mut self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "viewports", Some(page), None)
+    }
+
+    /// The page's separation information, or null.
+    fn separation_info(&mut self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "separation_info", Some(page), None)
+    }
+
+    /// The page's box colour information, or null.
+    fn page_box_color_info(&mut self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "box_color_info", Some(page), None)
+    }
+
+    /// The page's additional actions (/AA) as [{event, action}].
+    fn page_additional_actions(&mut self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "page_actions", Some(page), None)
+    }
+
+    /// The page's 3D annotations.
+    fn three_d(&mut self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "three_d", Some(page), None)
+    }
+
+    /// The page's rich media annotations.
+    fn rich_media(&mut self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
+        self.read_as_python(py, "rich_media", Some(page), None)
+    }
+
+    /// What the document does when it is opened (the catalog's
+    /// `/OpenAction`): `None`, or a dict with `kind` `"destination"` (and a
+    /// `destination`: `type` `"explicit"` with a 0-based `page`, `fit` and
+    /// `params`, or `type` `"named"` with a `name`) or `kind` `"action"`
+    /// (and an `action` whose `type` is its PDF action name, e.g. `"URI"`,
+    /// `"JavaScript"`, `"Named"`).
+    fn open_action(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
+        self.sync_with_edits()?;
+        let open = self.inner.open_action().map_err(|e| {
+            py_error("open_action", format!("Failed to read the open action: {e}"), &e)
+        })?;
+        match open {
+            None => Ok(py.None()),
+            Some(open) => {
+                json_to_python(py, &crate::action_json::open_action_value(&open).to_string())
+            },
+        }
+    }
+
     /// Get XMP metadata.
-    fn xmp_metadata(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    fn xmp_metadata(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
         use crate::extractors::xmp::XmpExtractor;
         let meta = XmpExtractor::extract(&self.inner)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("xmp_metadata", e.to_string(), &e))?;
         match meta {
             Some(xmp) => {
                 let d = pyo3::types::PyDict::new(py);
@@ -2647,7 +4299,8 @@ impl PyPdfDocument {
     /// Validate PDF/A compliance.
     /// Returns a dict with 'valid', 'level', 'errors', 'warnings' keys.
     #[pyo3(signature = (level="1b"))]
-    fn validate_pdf_a(&mut self, py: Python<'_>, level: &str) -> PyResult<Py<PyAny>> {
+    fn validate_pdf_a(&self, py: Python<'_>, level: &str) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
         use crate::compliance::pdf_a::validate_pdf_a;
         use crate::compliance::types::PdfALevel;
         let pdf_level = match level {
@@ -2666,8 +4319,8 @@ impl PyPdfDocument {
                 )))
             },
         };
-        let result = validate_pdf_a(&mut self.inner, pdf_level)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let result = validate_pdf_a(&self.inner, pdf_level)
+            .map_err(|e| py_error("validate_pdf_a", e.to_string(), &e))?;
         let d = pyo3::types::PyDict::new(py);
         d.set_item("valid", result.errors.is_empty())?;
         d.set_item("level", level)?;
@@ -2683,6 +4336,7 @@ impl PyPdfDocument {
     /// Returns a dict with 'success' (bool), 'actions' (list[str]), 'errors' (list[str]).
     #[pyo3(signature = (level="2b"))]
     fn convert_to_pdf_a(&mut self, py: Python<'_>, level: &str) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
         use crate::compliance::convert_to_pdf_a;
         use crate::compliance::types::PdfALevel;
         let pdf_level = match level {
@@ -2701,13 +4355,27 @@ impl PyPdfDocument {
                 )))
             },
         };
+        // The conversion starts from every edit made so far, and keeps the
+        // regions erased from reads on their pages (it keeps the pages).
+        self.sync_with_edits()?;
+        let mut erased: Vec<_> = self.inner.erase_regions_snapshot().into_iter().collect();
+        erased.sort_unstable_by_key(|(page, _)| *page);
         let result = convert_to_pdf_a(&mut self.inner, pdf_level)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        // Sync raw_bytes so that to_bytes() sees the updated document,
-        // drop any stale editor that was opened from the original bytes.
-        self.raw_bytes = Some(self.inner.source_bytes.to_vec());
+            .map_err(|e| py_error("convert_to_pdf_a", e.to_string(), &e))?;
+        for (page, rects) in erased {
+            for rect in rects {
+                self.inner
+                    .erase_region(page, rect)
+                    .map_err(|e| py_error("convert_to_pdf_a", e.to_string(), &e))?;
+            }
+        }
+        // The editor opens again from the converted document, not the
+        // original file, and its edits are counted from the start: a count
+        // kept from the editor before would match the new editor's and leave
+        // its next edit unread.
         self.path = None;
         self.editor = None;
+        self.synced_generation = 0;
         let d = pyo3::types::PyDict::new(py);
         d.set_item("success", result.success)?;
         d.set_item("level", level)?;
@@ -2724,10 +4392,11 @@ impl PyPdfDocument {
 
     /// Validate PDF/UA accessibility compliance.
     /// Returns a dict with 'valid', 'errors', 'warnings' keys.
-    fn validate_pdf_ua(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    fn validate_pdf_ua(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
         use crate::compliance::pdf_ua::validate_pdf_ua;
-        let result = validate_pdf_ua(&mut self.inner, crate::compliance::pdf_ua::PdfUaLevel::Ua1)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let result = validate_pdf_ua(&self.inner, crate::compliance::pdf_ua::PdfUaLevel::Ua1)
+            .map_err(|e| py_error("validate_pdf_ua", e.to_string(), &e))?;
         let d = pyo3::types::PyDict::new(py);
         d.set_item("valid", result.errors.is_empty())?;
         let errors: Vec<String> = result.errors.iter().map(|e| e.to_string()).collect();
@@ -2740,7 +4409,8 @@ impl PyPdfDocument {
     /// Validate PDF/X print compliance.
     /// Returns a dict with 'valid', 'level', 'errors', 'warnings' keys.
     #[pyo3(signature = (level="1a_2001"))]
-    fn validate_pdf_x(&mut self, py: Python<'_>, level: &str) -> PyResult<Py<PyAny>> {
+    fn validate_pdf_x(&self, py: Python<'_>, level: &str) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
         use crate::compliance::pdf_x::types::PdfXLevel;
         use crate::compliance::pdf_x::validator::validate_pdf_x;
         let pdf_level = match level {
@@ -2754,8 +4424,8 @@ impl PyPdfDocument {
                 )))
             },
         };
-        let result = validate_pdf_x(&mut self.inner, pdf_level)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let result = validate_pdf_x(&self.inner, pdf_level)
+            .map_err(|e| py_error("validate_pdf_x", e.to_string(), &e))?;
         let d = pyo3::types::PyDict::new(py);
         d.set_item("valid", result.errors.is_empty())?;
         d.set_item("level", level)?;
@@ -2773,13 +4443,18 @@ impl PyPdfDocument {
     /// Extract page range to a new PDF file.
     /// `pages` is a list of 0-based page indices.
     fn extract_pages(&mut self, pages: Vec<usize>, output: &str) -> PyResult<()> {
-        self.ensure_editor()?;
-        let editor = self.editor.as_mut().ok_or_else(|| {
-            PyRuntimeError::new_err("Internal error: editor missing after initialization")
-        })?;
-        editor
-            .extract_pages(&pages, output)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            let editor = self.editor.as_mut().ok_or_else(|| {
+                pdf_error("extract_pages", "Internal error: editor missing after initialization")
+            })?;
+            editor
+                .extract_pages(&pages, output)
+                .map_err(|e| py_error("extract_pages", e.to_string(), &e))
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Extract a subset of pages and return them as PDF bytes.
@@ -2798,14 +4473,22 @@ impl PyPdfDocument {
         py: Python<'py>,
         pages: Vec<usize>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        self.ensure_editor()?;
-        let editor = self.editor.as_mut().ok_or_else(|| {
-            PyRuntimeError::new_err("Internal error: editor missing after initialization")
-        })?;
-        let bytes = editor
-            .extract_pages_to_bytes(&pages)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        Ok(PyBytes::new(py, &bytes))
+        self.ensure_open()?;
+        let result = (|| -> PyResult<Bound<'py, PyBytes>> {
+            self.ensure_editor()?;
+            let editor = self.editor.as_mut().ok_or_else(|| {
+                pdf_error(
+                    "extract_pages_to_bytes",
+                    "Internal error: editor missing after initialization",
+                )
+            })?;
+            let bytes = editor
+                .extract_pages_to_bytes(&pages)
+                .map_err(|e| py_error("extract_pages_to_bytes", e.to_string(), &e))?;
+            Ok(PyBytes::new(py, &bytes))
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Extract several non-overlapping page ranges in one call. Each range is
@@ -2825,52 +4508,68 @@ impl PyPdfDocument {
         py: Python<'py>,
         ranges: Vec<(usize, usize)>,
     ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+        self.ensure_open()?;
         self.ensure_editor()?;
         let editor = self.editor.as_mut().ok_or_else(|| {
-            PyRuntimeError::new_err("Internal error: editor missing after initialization")
+            pdf_error(
+                "extract_page_ranges_to_bytes",
+                "Internal error: editor missing after initialization",
+            )
         })?;
         let chunks = editor
             .extract_page_ranges_to_bytes(&ranges)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("extract_page_ranges_to_bytes", e.to_string(), &e))?;
         Ok(chunks.into_iter().map(|b| PyBytes::new(py, &b)).collect())
     }
 
     /// Restrict this document to the listed pages, in the order given.
-    /// Equivalent to PyMuPDF's `doc.select(page_list)`.
     /// Subsequent `save_to_bytes()` / `save()` produces a PDF containing only
     /// the selected pages, with garbage-collected resources.
     fn select_pages(&mut self, pages: Vec<usize>) -> PyResult<()> {
-        self.ensure_editor()?;
-        let editor = self.editor.as_mut().ok_or_else(|| {
-            PyRuntimeError::new_err("Internal error: editor missing after initialization")
-        })?;
-        editor
-            .select_pages(&pages)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            let editor = self.editor.as_mut().ok_or_else(|| {
+                pdf_error("select_pages", "Internal error: editor missing after initialization")
+            })?;
+            editor
+                .select_pages(&pages)
+                .map_err(|e| py_error("select_pages", e.to_string(), &e))
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Delete a page by index (0-based).
     fn delete_page(&mut self, index: usize) -> PyResult<()> {
-        use crate::editor::EditableDocument;
-        self.ensure_editor()?;
-        let editor = self.editor.as_mut().ok_or_else(|| {
-            PyRuntimeError::new_err("Internal error: editor missing after initialization")
-        })?;
-        editor
-            .remove_page(index)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            let editor = self.editor.as_mut().ok_or_else(|| {
+                pdf_error("delete_page", "Internal error: editor missing after initialization")
+            })?;
+            editor
+                .remove_page(index)
+                .map_err(|e| py_error("delete_page", e.to_string(), &e))
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Move a page from one position to another (0-based indices).
     fn move_page(&mut self, from_index: usize, to_index: usize) -> PyResult<()> {
-        use crate::editor::EditableDocument;
-        self.ensure_editor()?;
-        let editor = self.editor.as_mut().ok_or_else(|| {
-            PyRuntimeError::new_err("Internal error: editor missing after initialization")
-        })?;
-        editor
-            .move_page(from_index, to_index)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            self.ensure_editor()?;
+            let editor = self.editor.as_mut().ok_or_else(|| {
+                pdf_error("move_page", "Internal error: editor missing after initialization")
+            })?;
+            editor
+                .move_page(from_index, to_index)
+                .map_err(|e| py_error("move_page", e.to_string(), &e))
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Create a flattened PDF where each page is rendered as an image.
@@ -2881,34 +4580,32 @@ impl PyPdfDocument {
     /// Returns the flattened PDF as bytes.
     #[pyo3(signature = (dpi=150))]
     fn flatten_to_images(&mut self, py: Python<'_>, dpi: u32) -> PyResult<Py<PyBytes>> {
+        self.ensure_open()?;
         #[cfg(feature = "rendering")]
         {
-            let bytes = crate::rendering::flatten_to_images(&self.inner, dpi)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            let inner = &self.inner;
+            let bytes = py
+                .detach(move || crate::rendering::flatten_to_images(inner, dpi))
+                .map_err(|e| py_error("flatten_to_images", e.to_string(), &e))?;
             Ok(PyBytes::new(py, &bytes).unbind())
         }
         #[cfg(not(feature = "rendering"))]
         {
-            Err(PyRuntimeError::new_err("Rendering feature not enabled"))
+            Err(feature_error("flatten_to_images", "Rendering feature not enabled"))
         }
     }
 
-    fn __len__(&mut self) -> PyResult<usize> {
-        // : `page_count` is now a #[getter] returning PyPageCount,
-        // so call the inner Rust method directly here for the unsigned
-        // int we need.
+    fn __len__(&self) -> PyResult<usize> {
+        self.ensure_open()?;
+        // `page_count` returns a Python int subclass; call the inner Rust
+        // method directly here for the unsigned int we need.
         self.inner
             .page_count()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to get page count: {}", e)))
+            .map_err(|e| py_error("__len__", format!("Failed to get page count: {}", e), &e))
     }
 
     fn __getitem__(slf: Py<Self>, py: Python<'_>, index: isize) -> PyResult<PyDocPage> {
-        let count = slf
-            .borrow_mut(py)
-            .inner
-            .page_count()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to get page count: {}", e)))?
-            as isize;
+        let count = Self::open_page_count(&slf, py)? as isize;
         let idx = if index < 0 { count + index } else { index };
         if idx < 0 || idx >= count {
             return Err(pyo3::exceptions::PyIndexError::new_err("page index out of range"));
@@ -2920,11 +4617,7 @@ impl PyPdfDocument {
     }
 
     fn __iter__(slf: Py<Self>, py: Python<'_>) -> PyResult<PyDocPageIter> {
-        let count = slf
-            .borrow_mut(py)
-            .inner
-            .page_count()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to get page count: {}", e)))?;
+        let count = Self::open_page_count(&slf, py)?;
         Ok(PyDocPageIter {
             doc: slf,
             index: 0,
@@ -2934,7 +4627,7 @@ impl PyPdfDocument {
 
     /// Iterable view of all pages in this document. Equivalent to
     /// `iter(doc)` but explicitly named for discoverability — issue
-    /// #447 — and matches the C# `doc.Pages` / Go `doc.Pages()`
+    /// And matches the C# `doc.Pages` / Go `doc.Pages()`
     /// surface that already exists in those bindings. Each iteration
     /// yields a `Page` object that exposes per-page extraction APIs.
     ///
@@ -2943,11 +4636,7 @@ impl PyPdfDocument {
     ///         print(page.text[:80])
     #[getter]
     fn pages(slf: Py<Self>, py: Python<'_>) -> PyResult<PyDocPageIter> {
-        let count = slf
-            .borrow_mut(py)
-            .inner
-            .page_count()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to get page count: {}", e)))?;
+        let count = Self::open_page_count(&slf, py)?;
         Ok(PyDocPageIter {
             doc: slf,
             index: 0,
@@ -2956,6 +4645,9 @@ impl PyPdfDocument {
     }
 
     fn __repr__(&self) -> String {
+        if self.closed {
+            return "PdfDocument(closed)".to_string();
+        }
         format!("PdfDocument(version={}.{})", self.inner.version().0, self.inner.version().1)
     }
 }
@@ -2978,19 +4670,24 @@ impl PyPdfDocument {
     /// Args:
     ///     path (str | pathlib.Path): Path to the PDF file
     ///     password (str, optional): Password for encrypted PDFs
+    ///     strict (bool): Refuse a page whose form resources do not resolve
+    ///         or whose font cannot be built, raising ``PdfParseError``,
+    ///         instead of extracting it with the enclosing resources or
+    ///         substitute metrics and recording a warning. Default ``False``.
     #[new]
-    #[pyo3(signature = (path, password=None))]
+    #[pyo3(signature = (path, password=None, strict=false))]
     #[allow(unused_mut)]
-    fn new(path: PathBuf, password: Option<&str>) -> PyResult<Self> {
+    fn new(path: PathBuf, password: Option<&str>, strict: bool) -> PyResult<Self> {
         let mut doc = RustPdfDocument::open(&path)
-            .map_err(|e| PyIOError::new_err(format!("Failed to open PDF: {}", e)))?;
+            .map_err(|e| py_error("__init__", format!("Failed to open PDF: {}", e), &e))?;
+        set_strict(&mut doc, strict);
 
         if let Some(pw) = password {
             let ok = doc
                 .authenticate(pw.as_bytes())
-                .map_err(|e| PyRuntimeError::new_err(format!("Authentication failed: {}", e)))?;
+                .map_err(|e| py_error("__init__", format!("Authentication failed: {}", e), &e))?;
             if !ok {
-                return Err(PyRuntimeError::new_err("Authentication failed: wrong password"));
+                return Err(auth_error("__init__", "Authentication failed: wrong password"));
             }
         }
 
@@ -2998,42 +4695,162 @@ impl PyPdfDocument {
         Ok(PyPdfDocument {
             inner: doc,
             path: Some(path_str),
-            raw_bytes: None,
             editor: None,
+            synced_generation: 0,
+            closed: false,
         })
     }
 
-    /// Open a PDF from bytes, optionally with a password.
+    /// Open a PDF from bytes, optionally with a password; ``strict`` as for
+    /// the constructor.
     #[staticmethod]
-    #[pyo3(signature = (data, password=None))]
+    #[pyo3(signature = (data, password=None, strict=false))]
     #[allow(unused_mut)]
-    fn from_bytes(data: &Bound<'_, PyBytes>, password: Option<&str>) -> PyResult<Self> {
-        let bytes = data.as_bytes().to_vec();
-        let mut doc = RustPdfDocument::from_bytes(bytes.clone())
-            .map_err(|e| PyIOError::new_err(format!("Failed to open PDF from bytes: {}", e)))?;
+    fn from_bytes(
+        data: &Bound<'_, PyBytes>,
+        password: Option<&str>,
+        strict: bool,
+    ) -> PyResult<Self> {
+        let mut doc = RustPdfDocument::from_bytes(data.as_bytes().to_vec()).map_err(|e| {
+            py_error("from_bytes", format!("Failed to open PDF from bytes: {}", e), &e)
+        })?;
+        set_strict(&mut doc, strict);
 
         if let Some(pw) = password {
             let ok = doc
                 .authenticate(pw.as_bytes())
-                .map_err(|e| PyRuntimeError::new_err(format!("Authentication failed: {}", e)))?;
+                .map_err(|e| py_error("from_bytes", format!("Authentication failed: {}", e), &e))?;
             if !ok {
-                return Err(PyRuntimeError::new_err("Authentication failed: wrong password"));
+                return Err(auth_error("from_bytes", "Authentication failed: wrong password"));
             }
         }
 
         Ok(PyPdfDocument {
             inner: doc,
             path: None,
-            raw_bytes: Some(bytes),
             editor: None,
+            synced_generation: 0,
+            closed: false,
         })
+    }
+
+    /// Open a PDF file. Same as `PdfDocument(path, strict=strict)`; a
+    /// password has its own entry, :meth:`open_with_password`.
+    #[staticmethod]
+    #[pyo3(signature = (path, strict=false))]
+    fn open(path: PathBuf, strict: bool) -> PyResult<Self> {
+        Self::new(path, None, strict)
+    }
+
+    /// Open a PDF from bytes. Same as `PdfDocument.from_bytes(data,
+    /// strict=strict)`; a password has its own entry,
+    /// :meth:`open_with_password_from_bytes`.
+    #[staticmethod]
+    #[pyo3(signature = (data, strict=false))]
+    fn open_from_bytes(data: &Bound<'_, PyBytes>, strict: bool) -> PyResult<Self> {
+        Self::from_bytes(data, None, strict)
+    }
+
+    /// Open a password-protected PDF file. Same as
+    /// `PdfDocument(path, password, strict)`.
+    #[staticmethod]
+    #[pyo3(signature = (path, password, strict=false))]
+    fn open_with_password(path: PathBuf, password: &str, strict: bool) -> PyResult<Self> {
+        Self::new(path, Some(password), strict)
+    }
+
+    /// Open a password-protected PDF from bytes. Same as
+    /// `PdfDocument.from_bytes(data, password, strict)`.
+    #[staticmethod]
+    #[pyo3(signature = (data, password, strict=false))]
+    fn open_with_password_from_bytes(
+        data: &Bound<'_, PyBytes>,
+        password: &str,
+        strict: bool,
+    ) -> PyResult<Self> {
+        Self::from_bytes(data, Some(password), strict)
+    }
+
+    /// Whether the document carries an encryption dictionary.
+    ///
+    /// The document as last read: after an edit the document is read again
+    /// from the edited one, which a full save writes decrypted (as `save` and
+    /// `to_bytes` do), so this turns false. Use the encrypted saves to keep
+    /// a password on the result.
+    fn is_encrypted(&self) -> PyResult<bool> {
+        self.ensure_open()?;
+        Ok(self.inner.is_encrypted())
     }
 
     /// Authenticate with a password.
     fn authenticate(&mut self, password: &str) -> PyResult<bool> {
-        self.inner
+        self.ensure_open()?;
+        let opened = self
+            .inner
             .authenticate(password.as_bytes())
-            .map_err(|e| PyRuntimeError::new_err(format!("Authentication failed: {}", e)))
+            .map_err(|e| py_error("authenticate", format!("Authentication failed: {}", e), &e))?;
+        self.share_access_with_editor("authenticate")?;
+        Ok(opened)
+    }
+
+    /// An editor a read opened before the document was authenticated gets
+    /// the key now, so every later read through it (metadata, page
+    /// geometry) and every edit sees plain text. No edit can have been
+    /// staged in it while the document was locked.
+    fn share_access_with_editor(&mut self, op: &str) -> PyResult<()> {
+        if let Some(editor) = self.editor.as_mut().filter(|e| !e.has_access()) {
+            editor
+                .share_access_from(&self.inner)
+                .map_err(|e| py_error(op, e.to_string(), &e))?;
+        }
+        Ok(())
+    }
+
+    /// Open a document encrypted for certificate holders (`/Filter
+    /// /Adobe.PubSec`, ISO 32000-1 §7.6.4) with a recipient's DER X.509
+    /// `certificate` and its RSA `private_key` in PKCS#8 DER. Returns `True`
+    /// once the document is readable (and for a document that is not
+    /// encrypted). Raises `PdfAuthenticationError` when no recipient envelope
+    /// is addressed to the certificate or the key does not open it, and
+    /// `PdfFeatureNotEnabledError` when built without signatures. The key
+    /// bytes are not kept or echoed in any message.
+    fn authenticate_with_certificate(
+        &mut self,
+        certificate: &[u8],
+        private_key: &[u8],
+    ) -> PyResult<bool> {
+        self.ensure_open()?;
+        #[cfg(feature = "signatures")]
+        {
+            match self
+                .inner
+                .authenticate_with_certificate(certificate, private_key)
+            {
+                Ok(true) => {
+                    self.share_access_with_editor("authenticate_with_certificate")?;
+                    Ok(true)
+                },
+                Ok(false) => Err(auth_error(
+                    "authenticate_with_certificate",
+                    "no recipient envelope in the document is addressed to this certificate",
+                )),
+                Err(e @ crate::error::Error::Unsupported(_)) => Err(feature_error(
+                    "authenticate_with_certificate",
+                    format!("Certificate authentication failed: {e}"),
+                )),
+                Err(e) => Err(auth_error(
+                    "authenticate_with_certificate",
+                    format!("Certificate authentication failed: {e}"),
+                )),
+            }
+        }
+        #[cfg(not(feature = "signatures"))]
+        {
+            let _ = (certificate, private_key);
+            Err(feature_error("authenticate_with_certificate", 
+                "authenticate_with_certificate(): pdf_oxide was built without --features signatures",
+            ))
+        }
     }
 
     /// Save encrypted PDF.
@@ -3048,32 +4865,35 @@ impl PyPdfDocument {
         allow_modify: bool,
         allow_annotate: bool,
     ) -> PyResult<()> {
-        use crate::editor::{
-            EditableDocument, EncryptionAlgorithm, EncryptionConfig, Permissions, SaveOptions,
-        };
-        self.ensure_editor()?;
-        if let Some(ref mut editor) = self.editor {
-            let owner_pwd = owner_password.unwrap_or(user_password);
-            let permissions = Permissions {
-                print: allow_print,
-                print_high_quality: allow_print,
-                modify: allow_modify,
-                copy: allow_copy,
-                annotate: allow_annotate,
-                fill_forms: allow_annotate,
-                accessibility: true,
-                assemble: allow_modify,
-            };
-            let config = EncryptionConfig::new(user_password, owner_pwd)
-                .with_algorithm(EncryptionAlgorithm::Aes256)
-                .with_permissions(permissions);
-            let options = SaveOptions::with_encryption(config);
-            editor
-                .save_with_options(path, options)
-                .map_err(|e| PyIOError::new_err(format!("Failed to save encrypted PDF: {}", e)))
-        } else {
-            Err(PyRuntimeError::new_err("No editor initialized."))
-        }
+        self.ensure_open()?;
+        let result = (|| -> PyResult<()> {
+            use crate::editor::{EncryptionAlgorithm, EncryptionConfig, Permissions, SaveOptions};
+            self.ensure_editor()?;
+            if let Some(ref mut editor) = self.editor {
+                let owner_pwd = owner_password.unwrap_or(user_password);
+                let permissions = Permissions {
+                    print: allow_print,
+                    print_high_quality: allow_print,
+                    modify: allow_modify,
+                    copy: allow_copy,
+                    annotate: allow_annotate,
+                    fill_forms: allow_annotate,
+                    accessibility: true,
+                    assemble: allow_modify,
+                };
+                let config = EncryptionConfig::new(user_password, owner_pwd)
+                    .with_algorithm(EncryptionAlgorithm::Aes256)
+                    .with_permissions(permissions);
+                let options = SaveOptions::with_encryption(config);
+                editor.save_with_options(path, options).map_err(|e| {
+                    py_error("save_encrypted", format!("Failed to save encrypted PDF: {}", e), &e)
+                })
+            } else {
+                Err(pdf_error("save_encrypted", "No editor initialized."))
+            }
+        })();
+        self.sync_with_edits()?;
+        result
     }
 
     /// Return the (possibly edited) document as encrypted bytes.
@@ -3091,121 +4911,36 @@ impl PyPdfDocument {
         allow_modify: bool,
         allow_annotate: bool,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        use crate::editor::{EncryptionAlgorithm, EncryptionConfig, Permissions, SaveOptions};
-        self.ensure_editor()?;
-        let editor = self
-            .editor
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err("No editor initialized."))?;
-        let owner_pwd = owner_password.unwrap_or(user_password);
-        let permissions = Permissions {
-            print: allow_print,
-            print_high_quality: allow_print,
-            modify: allow_modify,
-            copy: allow_copy,
-            annotate: allow_annotate,
-            fill_forms: allow_annotate,
-            accessibility: true,
-            assemble: allow_modify,
-        };
-        let config = EncryptionConfig::new(user_password, owner_pwd)
-            .with_algorithm(EncryptionAlgorithm::Aes256)
-            .with_permissions(permissions);
-        let options = SaveOptions::with_encryption(config);
-        let bytes = editor
-            .save_to_bytes_with_options(options)
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to encrypt PDF: {}", e)))?;
-        Ok(PyBytes::new(py, &bytes))
-    }
-}
-
-/// Int-like callable wrapper returned by `PdfDocument.page_count` for
-/// backward-compatibility. Behaves as an int via `__int__` /
-/// `__index__` / comparison protocols. Also callable via `__call__` so
-/// the method-call shape (`doc.page_count()`) still works.
-///
-/// New code should use the attribute form (`doc.page_count`); the
-/// method-call form is deprecated and will be removed in v0.4.0.
-#[pyclass(module = "pdf_oxide.pdf_oxide", name = "_PageCount")]
-pub struct PyPageCount {
-    value: usize,
-}
-
-#[pymethods]
-impl PyPageCount {
-    /// Method-call form (v0.3.54 shape): `doc.page_count()` returns
-    /// the int. Deprecated; use the attribute form.
-    fn __call__(&self) -> usize {
-        self.value
-    }
-
-    /// `int(doc.page_count)` returns the int.
-    fn __int__(&self) -> usize {
-        self.value
-    }
-
-    /// `range(doc.page_count)` works via the index protocol. This is
-    /// the v0.3.6 shape that broke in.
-    fn __index__(&self) -> usize {
-        self.value
-    }
-
-    fn __repr__(&self) -> String {
-        format!("{}", self.value)
-    }
-
-    fn __str__(&self) -> String {
-        format!("{}", self.value)
-    }
-
-    /// `doc.page_count == 5` works against `int`. Also compares with
-    /// another `_PageCount` instance.
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
-        if let Ok(n) = other.extract::<usize>() {
-            return Ok(self.value == n);
-        }
-        if let Ok(n) = other.extract::<i64>() {
-            return Ok(n >= 0 && self.value == n as usize);
-        }
-        if let Ok(other_pc) = other.extract::<PyRef<PyPageCount>>() {
-            return Ok(self.value == other_pc.value);
-        }
-        Ok(false)
-    }
-
-    fn __ne__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
-        Ok(!self.__eq__(other)?)
-    }
-
-    fn __lt__(&self, other: usize) -> bool {
-        self.value < other
-    }
-    fn __le__(&self, other: usize) -> bool {
-        self.value <= other
-    }
-    fn __gt__(&self, other: usize) -> bool {
-        self.value > other
-    }
-    fn __ge__(&self, other: usize) -> bool {
-        self.value >= other
-    }
-
-    fn __hash__(&self) -> usize {
-        self.value
-    }
-
-    /// Arithmetic compatibility — callers may write
-    /// `doc.page_count - 1` to get the last page index.
-    fn __sub__(&self, other: usize) -> usize {
-        self.value.saturating_sub(other)
-    }
-
-    fn __add__(&self, other: usize) -> usize {
-        self.value + other
-    }
-
-    fn __bool__(&self) -> bool {
-        self.value != 0
+        self.ensure_open()?;
+        let result = (|| -> PyResult<Bound<'py, PyBytes>> {
+            use crate::editor::{EncryptionAlgorithm, EncryptionConfig, Permissions, SaveOptions};
+            self.ensure_editor()?;
+            let editor = self
+                .editor
+                .as_mut()
+                .ok_or_else(|| pdf_error("to_bytes_encrypted", "No editor initialized."))?;
+            let owner_pwd = owner_password.unwrap_or(user_password);
+            let permissions = Permissions {
+                print: allow_print,
+                print_high_quality: allow_print,
+                modify: allow_modify,
+                copy: allow_copy,
+                annotate: allow_annotate,
+                fill_forms: allow_annotate,
+                accessibility: true,
+                assemble: allow_modify,
+            };
+            let config = EncryptionConfig::new(user_password, owner_pwd)
+                .with_algorithm(EncryptionAlgorithm::Aes256)
+                .with_permissions(permissions);
+            let options = SaveOptions::with_encryption(config);
+            let bytes = editor.save_to_bytes_with_options(options).map_err(|e| {
+                py_error("to_bytes_encrypted", format!("Failed to encrypt PDF: {}", e), &e)
+            })?;
+            Ok(PyBytes::new(py, &bytes))
+        })();
+        self.sync_with_edits()?;
+        result
     }
 }
 
@@ -3252,11 +4987,11 @@ impl PyDocPage {
 
     #[getter]
     fn bbox(&self, py: Python<'_>) -> PyResult<(f32, f32, f32, f32)> {
-        self.doc
-            .borrow_mut(py)
-            .inner
+        let doc = self.doc.borrow(py);
+        doc.ensure_open()?;
+        doc.inner
             .get_page_media_box(self.page_index)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            .map_err(|e| py_error("bbox", e.to_string(), &e))
     }
 
     #[getter]
@@ -3272,15 +5007,15 @@ impl PyDocPage {
     #[getter]
     fn text(&self, py: Python<'_>) -> PyResult<String> {
         self.doc
-            .borrow_mut(py)
-            .extract_text(self.page_index, None, None, None, true, true)
+            .borrow(py)
+            .extract_text(py, self.page_index, None, None, None, true, true)
     }
 
     #[getter]
-    fn chars(&self, py: Python<'_>) -> PyResult<Vec<PyTextChar>> {
+    fn chars(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyList>> {
         self.doc
-            .borrow_mut(py)
-            .extract_chars(self.page_index, None, None, None)
+            .borrow(py)
+            .extract_chars(py, self.page_index, None, None, None, None)
     }
 
     #[getter]
@@ -3290,57 +5025,49 @@ impl PyDocPage {
         // this getter (and the `lines` getter below) to match — there's no shared
         // constant because pyo3 signatures need literal bools.
         self.doc
-            .borrow_mut(py)
+            .borrow(py)
             .extract_words(py, self.page_index, true, None, None, None)
     }
 
     #[getter]
     fn lines(&self, py: Python<'_>) -> PyResult<Vec<PyTextLine>> {
-        self.doc.borrow_mut(py).extract_text_lines(
-            py,
-            self.page_index,
-            true,
-            None,
-            None,
-            None,
-            None,
-        )
+        self.doc
+            .borrow(py)
+            .extract_text_lines(py, self.page_index, true, None, None, None, None)
     }
 
     #[getter]
     fn spans(&self, py: Python<'_>) -> PyResult<Vec<PyTextSpan>> {
         self.doc
-            .borrow_mut(py)
-            .extract_spans(self.page_index, None, None)
+            .borrow(py)
+            .extract_spans(py, self.page_index, None, None)
     }
 
     #[getter]
     fn tables(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.doc
-            .borrow_mut(py)
+            .borrow(py)
             .extract_tables(py, self.page_index, None, None)
     }
 
     #[getter]
     fn images(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.doc
-            .borrow_mut(py)
+            .borrow(py)
             .extract_images(py, self.page_index, None)
     }
 
     #[getter]
     fn annotations(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.doc.borrow_mut(py).get_annotations(py, self.page_index)
+        self.doc.borrow(py).get_annotations(py, self.page_index)
     }
 
     #[getter]
     fn paths(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.doc
-            .borrow_mut(py)
-            .extract_paths(py, self.page_index, None)
+        self.doc.borrow(py).extract_paths(py, self.page_index, None)
     }
 
-    #[pyo3(signature = (preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, embed_images=true, include_form_fields=true, include_artifacts=true))]
+    #[pyo3(signature = (preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, embed_images=true, include_form_fields=true, include_artifacts=true, tables="full"))]
     #[allow(clippy::too_many_arguments)]
     fn markdown(
         &self,
@@ -3352,8 +5079,10 @@ impl PyDocPage {
         embed_images: bool,
         include_form_fields: bool,
         include_artifacts: bool,
+        tables: &str,
     ) -> PyResult<String> {
-        self.doc.borrow_mut(py).to_markdown(
+        self.doc.borrow(py).to_markdown(
+            py,
             self.page_index,
             preserve_layout,
             detect_headings,
@@ -3362,10 +5091,12 @@ impl PyDocPage {
             embed_images,
             include_form_fields,
             include_artifacts,
+            tables,
         )
     }
 
-    #[pyo3(signature = (preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, include_artifacts=true))]
+    #[pyo3(signature = (preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, include_artifacts=true, include_form_fields=true))]
+    #[allow(clippy::too_many_arguments)]
     fn plain_text(
         &self,
         py: Python<'_>,
@@ -3374,18 +5105,22 @@ impl PyDocPage {
         include_images: bool,
         image_output_dir: Option<String>,
         include_artifacts: bool,
+        include_form_fields: bool,
     ) -> PyResult<String> {
-        self.doc.borrow_mut(py).to_plain_text(
+        self.doc.borrow(py).to_plain_text(
+            py,
             self.page_index,
             preserve_layout,
             detect_headings,
             include_images,
             image_output_dir,
             include_artifacts,
+            include_form_fields,
         )
     }
 
-    #[pyo3(signature = (preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, embed_images=true, include_form_fields=true))]
+    #[pyo3(signature = (preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, embed_images=true, include_form_fields=true, include_artifacts=true, tables="full"))]
+    #[allow(clippy::too_many_arguments)]
     fn html(
         &self,
         py: Python<'_>,
@@ -3395,8 +5130,11 @@ impl PyDocPage {
         image_output_dir: Option<String>,
         embed_images: bool,
         include_form_fields: bool,
+        include_artifacts: bool,
+        tables: &str,
     ) -> PyResult<String> {
-        self.doc.borrow_mut(py).to_html(
+        self.doc.borrow(py).to_html(
+            py,
             self.page_index,
             preserve_layout,
             detect_headings,
@@ -3404,6 +5142,8 @@ impl PyDocPage {
             image_output_dir,
             embed_images,
             include_form_fields,
+            include_artifacts,
+            tables,
         )
     }
 
@@ -3428,7 +5168,8 @@ impl PyDocPage {
         jpeg_quality: Option<u8>,
         excluded_layers: Option<Vec<String>>,
     ) -> PyResult<Vec<u8>> {
-        self.doc.borrow_mut(py).render_page(
+        self.doc.borrow(py).render_page(
+            py,
             self.page_index,
             dpi,
             format,
@@ -3445,9 +5186,7 @@ impl PyDocPage {
     /// full documentation.
     #[pyo3(signature = (dpi=None))]
     fn render_pixmap(&self, py: Python<'_>, dpi: Option<u32>) -> PyResult<Py<pyo3::PyAny>> {
-        self.doc
-            .borrow_mut(py)
-            .render_pixmap(py, self.page_index, dpi)
+        self.doc.borrow(py).render_pixmap(py, self.page_index, dpi)
     }
 
     #[pyo3(signature = (pattern, case_insensitive=false, literal=false, whole_word=false, max_results=100))]
@@ -3460,7 +5199,7 @@ impl PyDocPage {
         whole_word: bool,
         max_results: usize,
     ) -> PyResult<Py<PyAny>> {
-        self.doc.borrow_mut(py).search_page(
+        self.doc.borrow(py).search_page(
             py,
             self.page_index,
             pattern,
@@ -3539,17 +5278,50 @@ impl PyFormField {
             .flags
             .is_some_and(|f| f & field_flags::REQUIRED != 0)
     }
+    /// A choice field's options (`/Opt`) as `(export, display)` pairs, the
+    /// export value and the text shown (the same when the entry gives one).
+    #[getter]
+    fn options(&self) -> Vec<(String, String)> {
+        self.inner
+            .options
+            .iter()
+            .map(|o| (o.export.clone(), o.display.clone()))
+            .collect()
+    }
+    /// A choice field's selected option indices (`/I`).
+    #[getter]
+    fn selected_indices<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+        pyo3::types::PyList::new(py, &self.inner.selected_indices)
+    }
+    /// A list box's first visible option (`/TI`), or `None`.
+    #[getter]
+    fn top_index(&self) -> Option<u32> {
+        self.inner.top_index
+    }
+    /// The name the field has when its data is exported (`/TM`), or `None`.
+    #[getter]
+    fn mapping_name(&self) -> Option<&str> {
+        self.inner.mapping_name.as_deref()
+    }
+    /// The field's rich text value (`/RV`), or `None`.
+    #[getter]
+    fn rich_value(&self) -> Option<&str> {
+        self.inner.rich_value.as_deref()
+    }
     fn __repr__(&self) -> String {
         format!("FormField(name=\"{}\", type=\"{}\")", self.inner.full_name, self.field_type())
     }
 }
 
 /// Emit a `DeprecationWarning` when one of the named kwargs is supplied
-/// to a method whose advanced surface is on the way out (issue #457
+/// to a method whose advanced surface is on the way out (an earlier report
 /// Step 5). Best effort: any error from the `warnings` module is
 /// swallowed — the caller still gets the usable result with the
 /// deprecated kwarg honored.
-fn warn_deprecated_kwargs(py: Python<'_>, method: &str, kwargs: &[&str]) {
+/// Raise a `DeprecationWarning`. Its result is returned, not dropped: under
+/// an "error" filter (`-W error`) the warning is an exception the caller must
+/// see.
+fn warn_deprecated_kwargs(py: Python<'_>, method: &str, kwargs: &[&str]) -> PyResult<()> {
     let msg = format!(
         "{}() kwargs {:?} are deprecated and will move to a separate \
          {}_advanced method in a future release. The default API is now \
@@ -3557,12 +5329,23 @@ fn warn_deprecated_kwargs(py: Python<'_>, method: &str, kwargs: &[&str]) {
          the spec-correct default.",
         method, kwargs, method,
     );
-    let _: PyResult<()> = (|| {
-        let warnings = py.import("warnings")?;
-        let deprecation = py.import("builtins")?.getattr("DeprecationWarning")?;
-        warnings.call_method1("warn", (msg, deprecation))?;
-        Ok(())
-    })();
+    let warnings = py.import("warnings")?;
+    let deprecation = py.import("builtins")?.getattr("DeprecationWarning")?;
+    warnings.call_method1("warn", (msg, deprecation))?;
+    Ok(())
+}
+
+/// Raise the `DeprecationWarning` for streaming-table batching, which never
+/// bounded memory: every row is held until `done()`.
+fn warn_streaming_table_batching(py: Python<'_>, what: &str) -> PyResult<()> {
+    let msg = format!(
+        "{what} is deprecated: batches never wrote rows out or bounded memory \
+         (every row is held until done()), and will be removed in 0.4.0"
+    );
+    let warnings = py.import("warnings")?;
+    let deprecation = py.import("builtins")?.getattr("DeprecationWarning")?;
+    warnings.call_method1("warn", (msg, deprecation, 2))?;
+    Ok(())
 }
 
 fn field_value_to_python(value: &RustFieldValue, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -3601,13 +5384,21 @@ fn python_to_form_field_value(
         Ok(FormFieldValue::MultiChoice(v))
     } else if value.is_none() {
         Ok(FormFieldValue::None)
+    } else if value.is_instance_of::<pyo3::types::PyInt>()
+        || value.is_instance_of::<pyo3::types::PyFloat>()
+    {
+        // A number is written as the text Python gives it (`42`, `3.5`).
+        Ok(FormFieldValue::Text(value.str()?.to_string()))
     } else {
-        Err(PyRuntimeError::new_err("Invalid value."))
+        Err(PyTypeError::new_err(format!(
+            "a form field value is a bool, str, int, float, list of str or None, not {}",
+            value.get_type().name()?
+        )))
     }
 }
 
 /// Python wrapper for PDF creation.
-#[pyclass(module = "pdf_oxide.pdf_oxide", name = "Pdf", skip_from_py_object)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "Pdf")]
 pub struct PyPdf {
     bytes: Vec<u8>,
 }
@@ -3626,7 +5417,7 @@ impl PyPdf {
         }
         let pdf = b
             .from_markdown(content)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("from_markdown", e.to_string(), &e))?;
         Ok(PyPdf {
             bytes: pdf.into_bytes(),
         })
@@ -3644,7 +5435,7 @@ impl PyPdf {
         }
         let pdf = b
             .from_html(content)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("from_html", e.to_string(), &e))?;
         Ok(PyPdf {
             bytes: pdf.into_bytes(),
         })
@@ -3662,7 +5453,7 @@ impl PyPdf {
         }
         let pdf = b
             .from_text(content)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("from_text", e.to_string(), &e))?;
         Ok(PyPdf {
             bytes: pdf.into_bytes(),
         })
@@ -3685,7 +5476,7 @@ impl PyPdf {
         }
         let pdf = b
             .from_markdown(content)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("from_markdown_with_template", e.to_string(), &e))?;
         Ok(PyPdf {
             bytes: pdf.into_bytes(),
         })
@@ -3700,7 +5491,7 @@ impl PyPdf {
     fn from_html_css(html: &str, css: &str, font_bytes: &Bound<'_, PyBytes>) -> PyResult<Self> {
         let bytes = font_bytes.as_bytes().to_vec();
         let pdf = crate::api::Pdf::from_html_css(html, css, bytes)
-            .map_err(|e| PyRuntimeError::new_err(format!("from_html_css failed: {e}")))?;
+            .map_err(|e| pdf_error("from_html_css", format!("from_html_css failed: {e}")))?;
         Ok(PyPdf {
             bytes: pdf.into_bytes(),
         })
@@ -3724,7 +5515,7 @@ impl PyPdf {
             .map(|(name, b)| (name, b.as_bytes().to_vec()))
             .collect();
         let pdf = crate::api::Pdf::from_html_css_with_fonts(html, css, font_vec).map_err(|e| {
-            PyRuntimeError::new_err(format!("from_html_css_with_fonts failed: {e}"))
+            pdf_error("from_html_css_with_fonts", format!("from_html_css_with_fonts failed: {e}"))
         })?;
         Ok(PyPdf {
             bytes: pdf.into_bytes(),
@@ -3732,17 +5523,23 @@ impl PyPdf {
     }
 
     fn save(&self, path: &str) -> PyResult<()> {
-        std::fs::write(path, &self.bytes).map_err(|e| PyIOError::new_err(e.to_string()))
+        std::fs::write(path, &self.bytes).map_err(|e| py_error("save", e.to_string(), &e))
     }
 
     fn to_bytes<'py>(&self, py: Python<'py>) -> Py<PyBytes> {
         PyBytes::new(py, &self.bytes).unbind()
     }
 
+    /// The PDF as bytes (the binding contract's `save_to_bytes`); the same as
+    /// :meth:`to_bytes`.
+    fn save_to_bytes<'py>(&self, py: Python<'py>) -> Py<PyBytes> {
+        self.to_bytes(py)
+    }
+
     #[staticmethod]
     fn from_image(path: &str) -> PyResult<Self> {
         use crate::api::Pdf;
-        let pdf = Pdf::from_image(path).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let pdf = Pdf::from_image(path).map_err(|e| py_error("from_image", e.to_string(), &e))?;
         Ok(PyPdf {
             bytes: pdf.into_bytes(),
         })
@@ -3751,7 +5548,8 @@ impl PyPdf {
     #[staticmethod]
     fn from_images(paths: Vec<String>) -> PyResult<Self> {
         use crate::api::Pdf;
-        let pdf = Pdf::from_images(&paths).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let pdf =
+            Pdf::from_images(&paths).map_err(|e| py_error("from_images", e.to_string(), &e))?;
         Ok(PyPdf {
             bytes: pdf.into_bytes(),
         })
@@ -3761,7 +5559,7 @@ impl PyPdf {
     fn from_image_bytes(data: &Bound<'_, PyBytes>) -> PyResult<Self> {
         use crate::api::Pdf;
         let pdf = Pdf::from_image_bytes(data.as_bytes())
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("from_image_bytes", e.to_string(), &e))?;
         Ok(PyPdf {
             bytes: pdf.into_bytes(),
         })
@@ -3777,10 +5575,10 @@ impl PyPdf {
     #[staticmethod]
     fn from_bytes(data: &Bound<'_, PyBytes>) -> PyResult<Self> {
         let mut pdf = crate::api::Pdf::from_bytes(data.as_bytes().to_vec())
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("from_bytes", e.to_string(), &e))?;
         let bytes = pdf
             .save_to_bytes()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("from_bytes", e.to_string(), &e))?;
         Ok(PyPdf { bytes })
     }
 
@@ -3794,24 +5592,36 @@ impl PyPdf {
     #[staticmethod]
     fn merge(paths: Vec<String>) -> PyResult<Self> {
         let bytes =
-            crate::api::merge_pdfs(&paths).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            crate::api::merge_pdfs(&paths).map_err(|e| py_error("merge", e.to_string(), &e))?;
         Ok(PyPdf { bytes })
     }
 
-    fn __len__(&self) -> usize {
-        self.bytes.len()
+    /// The number of pages, as `len()` of a document is everywhere else.
+    fn __len__(&self) -> PyResult<usize> {
+        crate::document::PdfDocument::from_bytes(self.bytes.clone())
+            .and_then(|doc| doc.page_count())
+            .map_err(|e| py_error("__len__", e.to_string(), &e))
     }
     fn __repr__(&self) -> String {
         format!("Pdf({} bytes)", self.bytes.len())
     }
 }
 
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "OfficeConverter",
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "OfficeConverter")]
 pub struct PyOfficeConverter;
+
+#[cfg(not(feature = "office"))]
+#[pymethods]
+impl PyOfficeConverter {
+    #[new]
+    #[pyo3(signature = (*_args, **_kwargs))]
+    fn new(
+        _args: &Bound<'_, pyo3::types::PyTuple>,
+        _kwargs: Option<Bound<'_, pyo3::types::PyDict>>,
+    ) -> PyResult<Self> {
+        Err(feature_error("__init__", "Office conversion not enabled."))
+    }
+}
 
 /// Run an Office-to-PDF conversion with the GIL released.
 ///
@@ -3819,15 +5629,17 @@ pub struct PyOfficeConverter;
 /// that thread logs through `pyo3_log`, which takes the GIL to reach Python's
 /// `logging`. A caller that still holds the GIL while it waits for the join
 /// therefore deadlocks against its own helper thread.
+#[cfg(feature = "office")]
 fn convert_office<F>(py: Python<'_>, convert: F) -> PyResult<PyPdf>
 where
     F: FnOnce(&crate::converters::office::OfficeConverter) -> crate::error::Result<Vec<u8>> + Send,
 {
     py.detach(|| convert(&crate::converters::office::OfficeConverter::new()))
         .map(|b| PyPdf { bytes: b })
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        .map_err(|e| py_error("convert_office", e.to_string(), &e))
 }
 
+#[cfg(feature = "office")]
 #[pymethods]
 impl PyOfficeConverter {
     #[new]
@@ -3869,11 +5681,7 @@ impl PyOfficeConverter {
 
 use crate::editor::{ElementId, PdfElement, PdfPage as RustPdfPage, PdfText as RustPdfText};
 
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "PdfPageRegion",
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "PdfPageRegion")]
 pub struct PyPdfPageRegion {
     pub doc: Py<PyPdfDocument>,
     pub page_index: usize,
@@ -3887,16 +5695,18 @@ impl PyPdfPageRegion {
         (self.region.x, self.region.y, self.region.width, self.region.height)
     }
     fn extract_text(&self, py: Python<'_>) -> PyResult<String> {
-        let mut d = self.doc.bind(py).borrow_mut();
-        d.extract_text(self.page_index, Some(self.bbox()), None, None, true, true)
+        let d = self.doc.bind(py).borrow();
+        d.extract_text(py, self.page_index, Some(self.bbox()), None, None, true, true)
     }
     fn extract_words(&self, py: Python<'_>) -> PyResult<Vec<PyWord>> {
-        let mut d = self.doc.bind(py).borrow_mut();
-        d.extract_words(py, self.page_index, true, Some(self.bbox()), None, None)
+        let d = self.doc.bind(py).borrow();
+        let (doc, page, bbox) = (&*d, self.page_index, self.bbox());
+        py.detach(move || doc.words_in(page, true, Some(bbox), None, None))
     }
     fn extract_text_lines(&self, py: Python<'_>) -> PyResult<Vec<PyTextLine>> {
-        let mut d = self.doc.bind(py).borrow_mut();
-        d.extract_text_lines(py, self.page_index, true, Some(self.bbox()), None, None, None)
+        let d = self.doc.bind(py).borrow();
+        let (doc, page, bbox) = (&*d, self.page_index, self.bbox());
+        py.detach(move || doc.lines_in(page, true, Some(bbox), None, None, None))
     }
     #[pyo3(signature = (table_settings=None))]
     fn extract_tables(
@@ -3904,19 +5714,19 @@ impl PyPdfPageRegion {
         py: Python<'_>,
         table_settings: Option<Bound<'_, pyo3::types::PyDict>>,
     ) -> PyResult<Py<PyAny>> {
-        let mut d = self.doc.bind(py).borrow_mut();
+        let d = self.doc.bind(py).borrow();
         d.extract_tables(py, self.page_index, Some(self.bbox()), table_settings)
     }
     fn extract_images(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let mut d = self.doc.bind(py).borrow_mut();
+        let d = self.doc.bind(py).borrow();
         d.extract_images(py, self.page_index, Some(self.bbox()))
     }
     fn extract_paths(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let d = self.doc.bind(py).borrow_mut();
+        let d = self.doc.bind(py).borrow();
         let res = d
             .inner
             .extract_paths_in_rect(self.page_index, self.region)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("extract_paths", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for p in &res {
             list.append(path_to_py_dict(py, p)?)?;
@@ -3968,13 +5778,17 @@ impl PyPdfPage {
             .map(|i| PyPdfImage { inner: i })
             .collect()
     }
-    fn get_element(&self, _id: &str) -> Option<PyPdfElement> {
-        None
+    /// The element with this id (as returned by `add_text` or an
+    /// element's `id`), or None when the page holds no such element.
+    fn get_element(&self, id: &PyPdfTextId) -> Option<PyPdfElement> {
+        self.inner
+            .get_element(id.inner)
+            .map(|e| PyPdfElement { inner: e })
     }
     fn set_text(&mut self, text_id: &PyPdfTextId, new_text: &str) -> PyResult<()> {
         self.inner
             .set_text(text_id.inner, new_text)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            .map_err(|e| py_error("set_text", e.to_string(), &e))
     }
     fn annotations(&self) -> Vec<PyAnnotationWrapper> {
         self.inner
@@ -4045,11 +5859,7 @@ impl PyPdfPage {
     }
 }
 
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "PdfTextId",
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "PdfTextId")]
 #[derive(Clone)]
 pub struct PyPdfTextId {
     inner: ElementId,
@@ -4061,7 +5871,7 @@ impl PyPdfTextId {
     }
 }
 
-#[pyclass(module = "pdf_oxide.pdf_oxide", name = "PdfText", skip_from_py_object)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "PdfText")]
 #[derive(Clone)]
 pub struct PyPdfText {
     inner: RustPdfText,
@@ -4117,7 +5927,7 @@ impl PyPdfText {
     }
 }
 
-#[pyclass(module = "pdf_oxide.pdf_oxide", name = "PdfImage", skip_from_py_object)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "PdfImage")]
 #[derive(Clone)]
 pub struct PyPdfImage {
     inner: crate::editor::PdfImage,
@@ -4147,11 +5957,7 @@ impl PyPdfImage {
     }
 }
 
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "PdfAnnotation",
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "PdfAnnotation")]
 #[derive(Clone)]
 pub struct PyAnnotationWrapper {
     inner: crate::editor::AnnotationWrapper,
@@ -4188,11 +5994,7 @@ impl PyAnnotationWrapper {
     }
 }
 
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "PdfElement",
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "PdfElement")]
 #[derive(Clone)]
 pub struct PyPdfElement {
     inner: PdfElement,
@@ -4238,73 +6040,210 @@ impl PyPdfElement {
     }
 }
 
-#[pyclass(module = "pdf_oxide.pdf_oxide", name = "TextChar", skip_from_py_object)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "TextChar")]
 #[derive(Clone)]
 pub struct PyTextChar {
-    inner: RustTextChar,
+    data: CharData,
 }
+
+/// A character's data: its own, or one character of a word shared with the
+/// word's own object, so a word's or line's characters are not copied out.
+#[derive(Clone)]
+enum CharData {
+    Owned(RustTextChar),
+    InWord(std::sync::Arc<crate::layout::Word>, usize),
+    /// Character `index` of a page's character list, shared by every
+    /// character object built from it: none copies its character, and
+    /// dropping them frees the list once.
+    InList(std::sync::Arc<Vec<RustTextChar>>, usize),
+}
+
+/// How many character objects are built between two releases of the GIL:
+/// a page's characters can number in the tens of thousands, and building
+/// them all in one hold stalls every other thread for the whole build.
+const CHARS_PER_GIL_HOLD: usize = 2048;
+
+/// The Python list of `chars`, each character an object sharing `chars`.
+/// The GIL is released between chunks of [`CHARS_PER_GIL_HOLD`], so other
+/// threads run while a long list is built.
+fn chars_into_list(
+    py: Python<'_>,
+    chars: &std::sync::Arc<Vec<RustTextChar>>,
+) -> PyResult<Py<pyo3::types::PyList>> {
+    let list = pyo3::types::PyList::empty(py);
+    for start in (0..chars.len()).step_by(CHARS_PER_GIL_HOLD) {
+        if start > 0 {
+            // Released for a moment long enough for a waiting thread to be
+            // scheduled and take the GIL: released and taken back at once,
+            // this thread took it again before the waiter woke.
+            py.detach(|| std::thread::sleep(std::time::Duration::from_micros(1)));
+        }
+        for index in start..(start + CHARS_PER_GIL_HOLD).min(chars.len()) {
+            let object = Py::new(
+                py,
+                PyTextChar {
+                    data: CharData::InList(std::sync::Arc::clone(chars), index),
+                },
+            )?;
+            list.append(object)?;
+        }
+    }
+    Ok(list.unbind())
+}
+
+impl PyTextChar {
+    fn owned(inner: RustTextChar) -> Self {
+        Self {
+            data: CharData::Owned(inner),
+        }
+    }
+
+    /// Character `index` of `word`, read from the word itself.
+    fn in_word(word: &std::sync::Arc<crate::layout::Word>, index: usize) -> Self {
+        Self {
+            data: CharData::InWord(std::sync::Arc::clone(word), index),
+        }
+    }
+
+    fn inner(&self) -> &RustTextChar {
+        match &self.data {
+            CharData::Owned(c) => c,
+            CharData::InWord(word, index) => &word.chars[*index],
+            CharData::InList(chars, index) => &chars[*index],
+        }
+    }
+}
+
 #[pymethods]
 impl PyTextChar {
     #[getter]
     fn char(&self) -> char {
-        self.inner.char
+        self.inner().char
     }
     #[getter]
     fn bbox(&self) -> (f32, f32, f32, f32) {
         (
-            self.inner.bbox.x,
-            self.inner.bbox.y,
-            self.inner.bbox.width,
-            self.inner.bbox.height,
+            self.inner().bbox.x,
+            self.inner().bbox.y,
+            self.inner().bbox.width,
+            self.inner().bbox.height,
         )
     }
     #[getter]
-    fn font_name(&self) -> String {
-        self.inner.font_name.clone()
+    fn font_name(&self) -> &str {
+        &self.inner().font_name
     }
     #[getter]
     fn font_size(&self) -> f32 {
-        self.inner.font_size
+        self.inner().font_size
     }
     #[getter]
     fn font_weight(&self) -> String {
-        format!("{:?}", self.inner.font_weight)
+        format!("{:?}", self.inner().font_weight)
     }
     #[getter]
     fn is_italic(&self) -> bool {
-        self.inner.is_italic
+        self.inner().is_italic
     }
     #[getter]
     fn is_monospace(&self) -> bool {
-        self.inner.is_monospace
+        self.inner().is_monospace
     }
     #[getter]
     fn color(&self) -> (f32, f32, f32) {
-        (self.inner.color.r, self.inner.color.g, self.inner.color.b)
+        (self.inner().color.r, self.inner().color.g, self.inner().color.b)
+    }
+    /// The stroke colour `(r, g, b)` the glyph was shown with, or `None`
+    /// for a character built from a span, which does not record it.
+    #[getter]
+    fn stroke_color(&self) -> Option<(f32, f32, f32)> {
+        self.inner().stroke_color.map(|c| (c.r, c.g, c.b))
+    }
+    /// The text rendering mode `Tr`, 0–7.
+    #[getter]
+    fn render_mode(&self) -> u8 {
+        self.inner().render_mode
+    }
+    /// Whether the glyph is painted (rendering mode neither 3 nor 7).
+    #[getter]
+    fn is_visible(&self) -> bool {
+        self.inner().is_visible()
     }
     #[getter]
     fn rotation_degrees(&self) -> f32 {
-        self.inner.rotation_degrees
+        self.inner().rotation_degrees
     }
     #[getter]
     fn origin_x(&self) -> f32 {
-        self.inner.origin_x
+        self.inner().origin_x
     }
     #[getter]
     fn origin_y(&self) -> f32 {
-        self.inner.origin_y
+        self.inner().origin_y
     }
     #[getter]
     fn advance_width(&self) -> f32 {
-        self.inner.advance_width
+        self.inner().advance_width
     }
     #[getter]
     fn mcid(&self) -> Option<u32> {
-        self.inner.mcid
+        self.inner().mcid
+    }
+    /// `True` for a character the library inserted (the space at a `TJ` word
+    /// gap), `False` for every character the content stream shows.
+    #[getter]
+    fn synthetic(&self) -> bool {
+        self.inner().synthetic
+    }
+    /// The character's place in the content stream (0 for the first one the
+    /// page draws).
+    #[getter]
+    fn sequence(&self) -> usize {
+        self.inner().sequence
+    }
+    /// Distance from the baseline to the top of the glyph box, in points.
+    #[getter]
+    fn ascent(&self) -> f32 {
+        self.inner().ascent
+    }
+    /// Distance from the baseline to the bottom of the glyph box, in points
+    /// (negative below the baseline).
+    #[getter]
+    fn descent(&self) -> f32 {
+        self.inner().descent
+    }
+    /// The advance to the next glyph's origin, with character and word
+    /// spacing, in points.
+    #[getter]
+    fn rendered_advance(&self) -> f32 {
+        self.inner().rendered_advance
+    }
+    /// The text rendering matrix `(a, b, c, d, e, f)` of the glyph, or `None`
+    /// when the character has none.
+    #[getter]
+    fn matrix(&self) -> Option<(f32, f32, f32, f32, f32, f32)> {
+        self.inner()
+            .matrix
+            .map(|m| (m[0], m[1], m[2], m[3], m[4], m[5]))
+    }
+    /// The font's own ascent as a fraction of the em (its descriptor's
+    /// `/Ascent` ÷ 1000, or a standard 14 font's built-in metric), or `None`
+    /// when the font declares none and `ascent` is the library's default.
+    #[getter]
+    fn font_ascent(&self) -> Option<f32> {
+        self.inner().font_ascent
+    }
+    /// The font's own descent as a fraction of the em (its descriptor's
+    /// `/Descent` ÷ 1000 as written, or a standard 14 font's built-in
+    /// metric), or `None` when the font declares none and `descent` is the
+    /// library's default.
+    #[getter]
+    fn font_descent(&self) -> Option<f32> {
+        self.inner().font_descent
     }
 }
 
-#[pyclass(module = "pdf_oxide.pdf_oxide", name = "TextSpan", skip_from_py_object)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "TextSpan")]
 #[derive(Clone)]
 pub struct PyTextSpan {
     inner: crate::layout::TextSpan,
@@ -4352,9 +6291,15 @@ impl PyTextSpan {
     fn is_monospace(&self) -> bool {
         self.inner.is_monospace
     }
+    /// The text rendering mode (`Tr`, ISO 32000-1 §9.3.6): 3 and 7 are
+    /// invisible text, kept by extraction but not inked.
     #[getter]
-    fn char_widths(&self) -> Vec<f32> {
-        self.inner.char_widths.clone()
+    fn render_mode(&self) -> u8 {
+        self.inner.render_mode
+    }
+    #[getter]
+    fn char_widths<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+        pyo3::types::PyList::new(py, &self.inner.char_widths)
     }
     #[getter]
     fn color(&self) -> (f32, f32, f32) {
@@ -4379,16 +6324,56 @@ impl PyTextSpan {
     }
 }
 
-#[pyclass(module = "pdf_oxide.pdf_oxide", name = "TextWord", skip_from_py_object)]
-#[derive(Clone)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "TextWord")]
 pub struct PyWord {
-    inner: crate::layout::Word,
+    /// Shared with the word's characters, which read it in place.
+    inner: std::sync::Arc<crate::layout::Word>,
+    /// `chars`, built on first access and handed out again after: the
+    /// objects are immutable, so every access may share them.
+    chars: std::sync::OnceLock<Vec<Py<PyTextChar>>>,
 }
+
+impl PyWord {
+    fn new(inner: crate::layout::Word) -> Self {
+        Self::shared(std::sync::Arc::new(inner))
+    }
+
+    fn shared(inner: std::sync::Arc<crate::layout::Word>) -> Self {
+        Self {
+            inner,
+            chars: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+/// `items` as Python objects, built once into `cache` and shared by every
+/// later call: a getter that rebuilt them copied the whole nested list on
+/// each access.
+fn cached_objects<T, I>(
+    py: Python<'_>,
+    cache: &std::sync::OnceLock<Vec<Py<T>>>,
+    items: impl FnOnce() -> I,
+) -> PyResult<Vec<Py<T>>>
+where
+    T: pyo3::PyClass + Into<pyo3::PyClassInitializer<T>>,
+    I: IntoIterator<Item = T>,
+{
+    if let Some(objects) = cache.get() {
+        return Ok(objects.iter().map(|o| o.clone_ref(py)).collect());
+    }
+    let built = items()
+        .into_iter()
+        .map(|item| Py::new(py, item))
+        .collect::<PyResult<Vec<_>>>()?;
+    let objects = cache.get_or_init(|| built);
+    Ok(objects.iter().map(|o| o.clone_ref(py)).collect())
+}
+
 #[pymethods]
 impl PyWord {
     #[getter]
-    fn text(&self) -> String {
-        self.inner.text.clone()
+    fn text(&self) -> &str {
+        &self.inner.text
     }
     #[getter]
     fn bbox(&self) -> (f32, f32, f32, f32) {
@@ -4400,8 +6385,8 @@ impl PyWord {
         )
     }
     #[getter]
-    fn font_name(&self) -> String {
-        self.inner.dominant_font.clone()
+    fn font_name(&self) -> &str {
+        &self.inner.dominant_font
     }
     #[getter]
     fn font_size(&self) -> f32 {
@@ -4416,12 +6401,10 @@ impl PyWord {
         self.inner.is_italic
     }
     #[getter]
-    fn chars(&self) -> Vec<PyTextChar> {
-        self.inner
-            .chars
-            .iter()
-            .map(|c| PyTextChar { inner: c.clone() })
-            .collect()
+    fn chars(&self, py: Python<'_>) -> PyResult<Vec<Py<PyTextChar>>> {
+        cached_objects(py, &self.chars, || {
+            (0..self.inner.chars.len()).map(|i| PyTextChar::in_word(&self.inner, i))
+        })
     }
     /// Content-stream emission order of the originating span — see
     /// `TextSpan.sequence`.
@@ -4437,16 +6420,38 @@ impl PyWord {
     }
 }
 
-#[pyclass(module = "pdf_oxide.pdf_oxide", name = "TextLine", skip_from_py_object)]
-#[derive(Clone)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "TextLine")]
 pub struct PyTextLine {
+    /// The line without its words, which `words` holds.
     inner: crate::layout::TextLine,
+    /// The line's words, moved out of it once and shared with the word and
+    /// character objects built from them, which read them in place.
+    line_words: Vec<std::sync::Arc<crate::layout::Word>>,
+    /// `words` and `chars`, each built on first access and shared after.
+    words: std::sync::OnceLock<Vec<Py<PyWord>>>,
+    chars: std::sync::OnceLock<Vec<Py<PyTextChar>>>,
 }
+
+impl PyTextLine {
+    fn new(mut inner: crate::layout::TextLine) -> Self {
+        let line_words = std::mem::take(&mut inner.words)
+            .into_iter()
+            .map(std::sync::Arc::new)
+            .collect();
+        Self {
+            inner,
+            line_words,
+            words: std::sync::OnceLock::new(),
+            chars: std::sync::OnceLock::new(),
+        }
+    }
+}
+
 #[pymethods]
 impl PyTextLine {
     #[getter]
-    fn text(&self) -> String {
-        self.inner.text.clone()
+    fn text(&self) -> &str {
+        &self.inner.text
     }
     #[getter]
     fn bbox(&self) -> (f32, f32, f32, f32) {
@@ -4458,20 +6463,20 @@ impl PyTextLine {
         )
     }
     #[getter]
-    fn words(&self) -> Vec<PyWord> {
-        self.inner
-            .words
-            .iter()
-            .map(|w| PyWord { inner: w.clone() })
-            .collect()
+    fn words(&self, py: Python<'_>) -> PyResult<Vec<Py<PyWord>>> {
+        cached_objects(py, &self.words, || {
+            self.line_words
+                .iter()
+                .map(|w| PyWord::shared(std::sync::Arc::clone(w)))
+        })
     }
     #[getter]
-    fn chars(&self) -> Vec<PyTextChar> {
-        self.inner
-            .words
-            .iter()
-            .flat_map(|w| w.chars.iter().map(|c| PyTextChar { inner: c.clone() }))
-            .collect()
+    fn chars(&self, py: Python<'_>) -> PyResult<Vec<Py<PyTextChar>>> {
+        cached_objects(py, &self.chars, || {
+            self.line_words
+                .iter()
+                .flat_map(|w| (0..w.chars.len()).map(move |i| PyTextChar::in_word(w, i)))
+        })
     }
 }
 
@@ -4552,13 +6557,40 @@ fn table_settings_to_config(
     use crate::structure::spatial_table_detector::{TableDetectionConfig, TableStrategy};
     let mut c = TableDetectionConfig::default();
     if let Some(d) = settings {
+        const KEYS: [&str; 12] = [
+            "enabled",
+            "horizontal_strategy",
+            "vertical_strategy",
+            "column_tolerance",
+            "row_tolerance",
+            "min_table_cells",
+            "min_table_columns",
+            "regular_row_ratio",
+            "max_table_columns",
+            "column_merge_threshold",
+            "v_split_gap",
+            "text_fallback",
+        ];
+        // A misspelt key would otherwise leave its setting at the default
+        // without a word.
+        for key in d.keys() {
+            let key: String = key.extract()?;
+            if !KEYS.contains(&key.as_str()) {
+                return Err(PyValueError::new_err(format!(
+                    "unknown table_settings key {key:?}; expected one of {KEYS:?}"
+                )));
+            }
+        }
+        if let Some(v) = d.get_item("enabled")? {
+            c.enabled = v.extract()?;
+        }
         if let Some(v) = d.get_item("horizontal_strategy")? {
             let s: String = v.extract()?;
             c.horizontal_strategy = match s.as_str() {
                 "lines" => TableStrategy::Lines,
                 "text" => TableStrategy::Text,
                 "both" => TableStrategy::Both,
-                _ => return Err(PyRuntimeError::new_err("Invalid strategy")),
+                _ => return Err(pdf_error("table_settings_to_config", "Invalid strategy")),
             };
         }
         if let Some(v) = d.get_item("vertical_strategy")? {
@@ -4567,7 +6599,7 @@ fn table_settings_to_config(
                 "lines" => TableStrategy::Lines,
                 "text" => TableStrategy::Text,
                 "both" => TableStrategy::Both,
-                _ => return Err(PyRuntimeError::new_err("Invalid strategy")),
+                _ => return Err(pdf_error("table_settings_to_config", "Invalid strategy")),
             };
         }
         if let Some(v) = d.get_item("column_tolerance")? {
@@ -4578,6 +6610,24 @@ fn table_settings_to_config(
         }
         if let Some(v) = d.get_item("min_table_cells")? {
             c.min_table_cells = v.extract()?;
+        }
+        if let Some(v) = d.get_item("min_table_columns")? {
+            c.min_table_columns = v.extract()?;
+        }
+        if let Some(v) = d.get_item("regular_row_ratio")? {
+            c.regular_row_ratio = v.extract()?;
+        }
+        if let Some(v) = d.get_item("max_table_columns")? {
+            c.max_table_columns = v.extract()?;
+        }
+        if let Some(v) = d.get_item("column_merge_threshold")? {
+            c.column_merge_threshold = v.extract()?;
+        }
+        if let Some(v) = d.get_item("v_split_gap")? {
+            c.v_split_gap = v.extract()?;
+        }
+        if let Some(v) = d.get_item("text_fallback")? {
+            c.text_fallback = v.extract()?;
         }
     }
     Ok(c)
@@ -4600,6 +6650,11 @@ fn outline_items_to_py(
             },
         }
         d.set_item("children", outline_items_to_py(py, &i.children)?)?;
+        d.set_item("color", i.color.map(|c| (c[0], c[1], c[2])))?;
+        d.set_item("italic", i.italic)?;
+        d.set_item("bold", i.bold)?;
+        d.set_item("count", i.count)?;
+        d.set_item("is_open", i.is_open)?;
         list.append(d)?;
     }
     Ok(list.into())
@@ -4622,7 +6677,7 @@ impl PyOcrEngine {
         _args: &Bound<'_, pyo3::types::PyTuple>,
         _kwargs: Option<Bound<'_, pyo3::types::PyDict>>,
     ) -> PyResult<Self> {
-        Err(PyRuntimeError::new_err("OCR not enabled."))
+        Err(feature_error("__init__", "OCR not enabled."))
     }
 }
 #[cfg(feature = "ocr")]
@@ -4638,27 +6693,19 @@ impl PyOcrEngine {
     ) -> PyResult<Self> {
         let c = config.map(|c| c.inner.clone()).unwrap_or_default();
         let e = crate::ocr::OcrEngine::new(det_model_path, rec_model_path, dict_path, c)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("__init__", e.to_string(), &e))?;
         Ok(PyOcrEngine { inner: e })
     }
 }
 
 #[cfg(feature = "ocr")]
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "OcrConfig",
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "OcrConfig")]
 #[derive(Clone)]
 pub struct PyOcrConfig {
     inner: crate::ocr::OcrConfig,
 }
 #[cfg(not(feature = "ocr"))]
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "OcrConfig",
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "OcrConfig")]
 #[derive(Clone)]
 pub struct PyOcrConfig {}
 #[cfg(not(feature = "ocr"))]
@@ -4667,7 +6714,7 @@ impl PyOcrConfig {
     #[new]
     #[pyo3(signature = (**_kwargs))]
     fn new(_kwargs: Option<Bound<'_, pyo3::types::PyDict>>) -> PyResult<Self> {
-        Err(PyRuntimeError::new_err("OCR not enabled."))
+        Err(feature_error("__init__", "OCR not enabled."))
     }
 }
 #[cfg(feature = "ocr")]
@@ -4694,7 +6741,7 @@ impl PyOcrConfig {
     }
 }
 
-#[pyclass(module = "pdf_oxide.pdf_oxide", name = "Color", skip_from_py_object)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "Color")]
 #[derive(Clone)]
 pub struct PyColor {
     inner: RustColor,
@@ -4740,18 +6787,16 @@ impl PyColor {
     #[staticmethod]
     fn from_hex(hex: &str) -> PyResult<Self> {
         let hex = hex.trim_start_matches('#');
-        if hex.len() != 6 {
-            return Err(PyRuntimeError::new_err("Invalid hex color length"));
+        // ASCII first, so the two-byte slices below fall on characters.
+        if hex.len() != 6 || !hex.is_ascii() {
+            return Err(PyValueError::new_err("Invalid hex color: expected six hex digits"));
         }
-        let r = u8::from_str_radix(&hex[0..2], 16)
-            .map_err(|_| PyRuntimeError::new_err("Invalid hex color"))? as f32
-            / 255.0;
-        let g = u8::from_str_radix(&hex[2..4], 16)
-            .map_err(|_| PyRuntimeError::new_err("Invalid hex color"))? as f32
-            / 255.0;
-        let b = u8::from_str_radix(&hex[4..6], 16)
-            .map_err(|_| PyRuntimeError::new_err("Invalid hex color"))? as f32
-            / 255.0;
+        let channel = |i: usize| {
+            u8::from_str_radix(&hex[i..i + 2], 16)
+                .map(|v| v as f32 / 255.0)
+                .map_err(|_| PyValueError::new_err("Invalid hex color"))
+        };
+        let (r, g, b) = (channel(0)?, channel(2)?, channel(4)?);
         Ok(PyColor {
             inner: RustColor::new(r, g, b),
         })
@@ -4771,109 +6816,108 @@ impl PyColor {
 }
 
 #[allow(dead_code)]
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "BlendMode",
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "BlendMode")]
 #[derive(Clone)]
 pub struct PyBlendMode {
     inner: RustBlendMode,
 }
 #[pymethods]
 impl PyBlendMode {
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn NORMAL() -> Self {
         PyBlendMode {
             inner: RustBlendMode::Normal,
         }
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn MULTIPLY() -> Self {
         PyBlendMode {
             inner: RustBlendMode::Multiply,
         }
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn SCREEN() -> Self {
         PyBlendMode {
             inner: RustBlendMode::Screen,
         }
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn OVERLAY() -> Self {
         PyBlendMode {
             inner: RustBlendMode::Overlay,
         }
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn DARKEN() -> Self {
         PyBlendMode {
             inner: RustBlendMode::Darken,
         }
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn LIGHTEN() -> Self {
         PyBlendMode {
             inner: RustBlendMode::Lighten,
         }
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn COLOR_DODGE() -> Self {
         PyBlendMode {
             inner: RustBlendMode::ColorDodge,
         }
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn COLOR_BURN() -> Self {
         PyBlendMode {
             inner: RustBlendMode::ColorBurn,
         }
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn HARD_LIGHT() -> Self {
         PyBlendMode {
             inner: RustBlendMode::HardLight,
         }
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn SOFT_LIGHT() -> Self {
         PyBlendMode {
             inner: RustBlendMode::SoftLight,
         }
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn DIFFERENCE() -> Self {
         PyBlendMode {
             inner: RustBlendMode::Difference,
         }
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn EXCLUSION() -> Self {
         PyBlendMode {
             inner: RustBlendMode::Exclusion,
         }
     }
+    /// The constant itself: `BlendMode.X()` is the older spelling of `BlendMode.X`.
+    fn __call__(&self) -> Self {
+        self.clone()
+    }
+    fn __repr__(&self) -> String {
+        format!("BlendMode.{:?}", self.inner)
+    }
 }
 
 #[allow(dead_code)]
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "ExtGState",
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "ExtGState")]
 #[derive(Clone)]
 pub struct PyExtGState {
     fill_alpha: Option<f32>,
@@ -4929,11 +6973,7 @@ impl PyExtGState {
     }
 }
 
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "LinearGradient",
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "LinearGradient")]
 #[derive(Clone)]
 pub struct PyLinearGradient {
     x1: f32,
@@ -4993,11 +7033,7 @@ impl PyLinearGradient {
     }
 }
 
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "RadialGradient",
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "RadialGradient")]
 #[derive(Clone)]
 pub struct PyRadialGradient {
     x1: f32,
@@ -5055,7 +7091,7 @@ impl PyRadialGradient {
     }
 }
 
-#[pyclass(module = "pdf_oxide.pdf_oxide", name = "LineCap", skip_from_py_object)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "LineCap")]
 #[derive(Clone)]
 pub struct PyLineCap {
     pub inner: RustLineCap,
@@ -5080,20 +7116,24 @@ impl PyLineCap {
             inner: RustLineCap::Square,
         }
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn BUTT() -> Self {
         Self::butt()
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn ROUND() -> Self {
         Self::round()
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn SQUARE() -> Self {
         Self::square()
+    }
+    /// The constant itself: `LineCap.X()` is the older spelling of `LineCap.X`.
+    fn __call__(&self) -> Self {
+        self.clone()
     }
     /// `LineCap.Round`-style representation, so a value read back from the
     /// editor's settings can be told apart in a REPL.
@@ -5102,7 +7142,7 @@ impl PyLineCap {
     }
 }
 
-#[pyclass(module = "pdf_oxide.pdf_oxide", name = "LineJoin", skip_from_py_object)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "LineJoin")]
 #[derive(Clone)]
 pub struct PyLineJoin {
     pub inner: RustLineJoin,
@@ -5127,20 +7167,24 @@ impl PyLineJoin {
             inner: RustLineJoin::Bevel,
         }
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn MITER() -> Self {
         Self::miter()
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn ROUND() -> Self {
         Self::round()
     }
-    #[staticmethod]
+    #[classattr]
     #[allow(non_snake_case)]
     fn BEVEL() -> Self {
         Self::bevel()
+    }
+    /// The constant itself: `LineJoin.X()` is the older spelling of `LineJoin.X`.
+    fn __call__(&self) -> Self {
+        self.clone()
     }
     /// `LineJoin.Round`-style representation, so a value read back from the
     /// editor's settings can be told apart in a REPL.
@@ -5149,11 +7193,7 @@ impl PyLineJoin {
     }
 }
 
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "PatternPresets",
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "PatternPresets")]
 #[derive(Clone)]
 pub struct PyPatternPresets;
 #[pymethods]
@@ -5184,11 +7224,7 @@ impl PyPatternPresets {
     }
 }
 
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "ArtifactStyle",
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "ArtifactStyle")]
 #[derive(Clone)]
 pub struct PyArtifactStyle {
     pub inner: crate::writer::ArtifactStyle,
@@ -5585,13 +7621,7 @@ fn extract_align(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<i32> {
 /// `TextAlign` in the Rust core. Values are plain ints so the class can
 /// be used interchangeably with the string form ("left"/"center"/"right")
 /// anywhere the Python bindings accept alignment.
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "Align",
-    eq,
-    eq_int,
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "Align", eq, eq_int)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PyAlign {
     Left = 0,
@@ -5624,7 +7654,7 @@ impl PyAlign {
 /// Python-side column descriptor used by `Table`
 /// `FluentPageBuilder.streaming_table`. Constructor matches the research
 /// C shape: `Column(header, width=100.0, align=Align.LEFT)`.
-#[pyclass(module = "pdf_oxide.pdf_oxide", name = "Column", skip_from_py_object)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "Column")]
 #[derive(Clone)]
 pub struct PyColumn {
     pub header: String,
@@ -5670,7 +7700,7 @@ impl PyColumn {
 /// `FluentPageBuilder.table`. Carries columns (with widths + alignments
 /// + headers), rows of string cells, and a `has_header` flag that
 /// promotes the first row to the header style.
-#[pyclass(module = "pdf_oxide.pdf_oxide", name = "Table", skip_from_py_object)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "Table")]
 #[derive(Clone)]
 pub struct PyTable {
     pub columns: Vec<PyColumn>,
@@ -5739,7 +7769,7 @@ impl PyEmbeddedFont {
     fn from_file(path: &str) -> PyResult<Self> {
         crate::writer::EmbeddedFont::from_file(path)
             .map(|inner| Self { inner: Some(inner) })
-            .map_err(|e| PyIOError::new_err(format!("failed to load font: {e}")))
+            .map_err(|e| py_error("from_file", format!("failed to load font: {e}"), &e))
     }
 
     /// Load an embedded font from a Python `bytes` / `bytearray`. Pass
@@ -5787,8 +7817,8 @@ impl PyEmbeddedFont {
 /// )
 /// ```
 ///
-/// `build()`, `save()`, `save_encrypted()`, `to_bytes_encrypted()`,
-/// `save_with_encryption()` **consume** the builder — subsequent calls
+/// `build()`, `save()`, `save_encrypted()` and `to_bytes_encrypted()`
+/// **consume** the builder — subsequent calls
 /// on the same instance raise `RuntimeError`.
 #[pyclass(module = "pdf_oxide.pdf_oxide", name = "DocumentBuilder")]
 pub struct PyDocumentBuilder {
@@ -5798,7 +7828,7 @@ pub struct PyDocumentBuilder {
 impl PyDocumentBuilder {
     fn take_inner(&mut self, ctx: &str) -> PyResult<crate::writer::DocumentBuilder> {
         self.inner.take().ok_or_else(|| {
-            PyRuntimeError::new_err(format!("DocumentBuilder already consumed ({ctx})"))
+            pdf_error("take_inner", format!("DocumentBuilder already consumed ({ctx})"))
         })
     }
 
@@ -5828,6 +7858,18 @@ impl PyDocumentBuilder {
 
     fn author<'a>(mut slf: PyRefMut<'a, Self>, author: String) -> PyResult<PyRefMut<'a, Self>> {
         slf.with_inner("author", |b| b.author(author))?;
+        Ok(slf)
+    }
+
+    /// Register a named destination: ``name`` goes to page ``page_index``
+    /// (0-based). A ``link_named`` link must name a registered destination,
+    /// or ``build`` raises rather than write a dead link.
+    fn named_destination<'a>(
+        mut slf: PyRefMut<'a, Self>,
+        name: String,
+        page_index: usize,
+    ) -> PyResult<PyRefMut<'a, Self>> {
+        slf.with_inner("named_destination", |b| b.named_destination(name, page_index))?;
         Ok(slf)
     }
 
@@ -5890,11 +7932,10 @@ impl PyDocumentBuilder {
         name: String,
         font: &Bound<'_, PyEmbeddedFont>,
     ) -> PyResult<PyRefMut<'a, Self>> {
-        let embedded = font
-            .borrow_mut()
-            .inner
-            .take()
-            .ok_or_else(|| PyRuntimeError::new_err("EmbeddedFont already consumed"))?;
+        let embedded =
+            font.borrow_mut().inner.take().ok_or_else(|| {
+                pdf_error("register_embedded_font", "EmbeddedFont already consumed")
+            })?;
         slf.with_inner("register_embedded_font", |b| b.register_embedded_font(name, embedded))?;
         Ok(slf)
     }
@@ -5953,22 +7994,19 @@ impl PyDocumentBuilder {
         let inner = self.take_inner("build")?;
         let bytes = inner
             .build()
-            .map_err(|e| PyRuntimeError::new_err(format!("build failed: {e}")))?;
+            .map_err(|e| pdf_error("build", format!("build failed: {e}")))?;
         Ok(PyBytes::new(py, &bytes))
     }
 
     /// Build and save the PDF to `path`. **Consumes** the builder.
-    fn save(&mut self, path: &str) -> PyResult<()> {
+    fn save(&mut self, py: Python<'_>, path: &str) -> PyResult<()> {
         let inner = self.take_inner("save")?;
-        inner
-            .save(path)
-            .map_err(|e| PyIOError::new_err(format!("save failed: {e}")))
+        py.detach(move || inner.save(path))
+            .map_err(|e| py_error("save", format!("save failed: {e}"), &e))
     }
 
-    /// Build and save the PDF with AES-256 encryption. Default grants
-    /// all permissions; pass a custom `EncryptionConfig` via
-    /// `save_with_encryption` for fine-grained control. **Consumes**
-    /// the builder.
+    /// Build and save the PDF with AES-256 encryption, granting all
+    /// permissions. **Consumes** the builder.
     fn save_encrypted(
         &mut self,
         path: &str,
@@ -5978,7 +8016,7 @@ impl PyDocumentBuilder {
         let inner = self.take_inner("save_encrypted")?;
         inner
             .save_encrypted(path, user_password, owner_password)
-            .map_err(|e| PyIOError::new_err(format!("save_encrypted failed: {e}")))
+            .map_err(|e| py_error("save_encrypted", format!("save_encrypted failed: {e}"), &e))
     }
 
     /// Build and return the encrypted PDF as `bytes` using AES-256.
@@ -5992,7 +8030,9 @@ impl PyDocumentBuilder {
         let inner = self.take_inner("to_bytes_encrypted")?;
         let bytes = inner
             .to_bytes_encrypted(user_password, owner_password)
-            .map_err(|e| PyRuntimeError::new_err(format!("to_bytes_encrypted failed: {e}")))?;
+            .map_err(|e| {
+                pdf_error("to_bytes_encrypted", format!("to_bytes_encrypted failed: {e}"))
+            })?;
         Ok(PyBytes::new(py, &bytes))
     }
 }
@@ -6025,7 +8065,7 @@ pub struct PyFluentPageBuilder {
 impl PyFluentPageBuilder {
     fn push(&mut self, op: PendingPageOp) -> PyResult<()> {
         if self.done_called {
-            return Err(PyRuntimeError::new_err("FluentPageBuilder.done() already called"));
+            return Err(pdf_error("push", "FluentPageBuilder.done() already called"));
         }
         self.ops.push(op);
         Ok(())
@@ -6464,10 +8504,10 @@ impl PyFluentPageBuilder {
             },
         };
         let opts = crate::writer::BarcodeOptions::new()
-            .width(w as u32)
-            .height(h as u32);
+            .width(barcode_pixels("w", w)?)
+            .height(barcode_pixels("h", h)?);
         let bytes = crate::writer::BarcodeGenerator::generate_1d(bt, &data, &opts)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("barcode_1d", e.to_string(), &e))?;
         slf.push(PendingPageOp::BarcodeImage { bytes, x, y, w, h })?;
         Ok(slf)
     }
@@ -6481,9 +8521,9 @@ impl PyFluentPageBuilder {
         y: f32,
         size: f32,
     ) -> PyResult<PyRefMut<'a, Self>> {
-        let opts = crate::writer::QrCodeOptions::new().size(size as u32);
+        let opts = crate::writer::QrCodeOptions::new().size(barcode_pixels("size", size)?);
         let bytes = crate::writer::BarcodeGenerator::generate_qr(&data, &opts)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(|e| py_error("barcode_qr", e.to_string(), &e))?;
         slf.push(PendingPageOp::BarcodeImage {
             bytes,
             x,
@@ -6567,7 +8607,7 @@ impl PyFluentPageBuilder {
         Ok(slf)
     }
 
-    // ── v0.3.39 primitives + tables (#393 step 6a) ──────────────────────
+    // ── v0.3.39 primitives + tables (step 6a) ──────────────────────
 
     /// Measure the rendered width of `text` in PDF points, using the
     /// most recently set `font()` / size (defaults: Helvetica, 12 pt).
@@ -6777,13 +8817,14 @@ impl PyFluentPageBuilder {
 
     /// Open a `StreamingTable` bound to this page. Cells are pushed
     /// row-at-a-time via the returned handle; `finish()` returns this
-    /// `FluentPageBuilder` for further chaining. Row emission is
-    /// deferred until `done()` (all rows are collected first, then
-    /// streamed through the Rust `StreamingTable` at commit time).
+    /// `FluentPageBuilder` for further chaining. Rows are laid out one at
+    /// a time, breaking across pages, but every row is held in memory until
+    /// `done()`: memory grows with the row count, as for a plain table.
     ///
     /// `columns` is a list of `Column`; `repeat_header=True` redraws
-    /// the header row at every page break.
-    #[pyo3(signature = (columns, repeat_header=false, mode="fixed", sample_rows=50, min_col_width_pt=20.0, max_col_width_pt=400.0, max_rowspan=1, batch_size=256))]
+    /// the header row at every page break. `batch_size` is deprecated: it
+    /// never bounded memory, and passing it raises a `DeprecationWarning`.
+    #[pyo3(signature = (columns, repeat_header=false, mode="fixed", sample_rows=50, min_col_width_pt=20.0, max_col_width_pt=400.0, max_rowspan=1, batch_size=None))]
     fn streaming_table(
         slf_handle: Py<Self>,
         py: Python<'_>,
@@ -6794,16 +8835,24 @@ impl PyFluentPageBuilder {
         min_col_width_pt: f32,
         max_col_width_pt: f32,
         max_rowspan: usize,
-        batch_size: usize,
+        batch_size: Option<usize>,
     ) -> PyResult<PyStreamingTable> {
+        if batch_size.is_some() {
+            warn_streaming_table_batching(py, "streaming_table(batch_size=...)")?;
+        }
+        let batch_size = batch_size.unwrap_or(256);
         if columns.is_empty() {
             return Err(PyValueError::new_err("streaming_table requires at least one Column"));
         }
         if batch_size == 0 {
             return Err(PyValueError::new_err("batch_size must be >= 1"));
         }
+        if !matches!(mode, "fixed" | "sample" | "auto_all") {
+            return Err(PyValueError::new_err(format!(
+                "mode must be \"fixed\", \"sample\" or \"auto_all\", not {mode:?}"
+            )));
+        }
         let cols: Vec<PyColumn> = columns.into_iter().map(|c| (*c).clone()).collect();
-        let _ = py;
         Ok(PyStreamingTable {
             parent: slf_handle,
             columns: cols,
@@ -6825,7 +8874,7 @@ impl PyFluentPageBuilder {
     /// After `done()`, this `FluentPageBuilder` is spent.
     fn done(&mut self, py: Python) -> PyResult<Py<PyDocumentBuilder>> {
         if self.done_called {
-            return Err(PyRuntimeError::new_err("FluentPageBuilder.done() already called"));
+            return Err(pdf_error("done", "FluentPageBuilder.done() already called"));
         }
         self.done_called = true;
 
@@ -6834,7 +8883,7 @@ impl PyFluentPageBuilder {
         let inner = parent_ref
             .inner
             .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err("DocumentBuilder already consumed"))?;
+            .ok_or_else(|| pdf_error("done", "DocumentBuilder already consumed"))?;
 
         let page_size = self
             .page_size
@@ -7002,7 +9051,7 @@ impl PyFluentPageBuilder {
                 PendingPageOp::NewPageSameSize => page.new_page_same_size(),
                 PendingPageOp::BarcodeImage { bytes, x, y, w, h } => page
                     .image_from_bytes(&bytes, crate::geometry::Rect::new(x, y, w, h))
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
+                    .map_err(|e| py_error("done", e.to_string(), &e))?,
                 PendingPageOp::ImageWithAlt {
                     bytes,
                     x,
@@ -7016,10 +9065,10 @@ impl PyFluentPageBuilder {
                         crate::geometry::Rect::new(x, y, w, h),
                         &alt_text,
                     )
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
+                    .map_err(|e| py_error("done", e.to_string(), &e))?,
                 PendingPageOp::ImageArtifact { bytes, x, y, w, h } => page
                     .image_from_bytes_as_artifact(&bytes, crate::geometry::Rect::new(x, y, w, h))
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
+                    .map_err(|e| py_error("done", e.to_string(), &e))?,
                 PendingPageOp::Table {
                     widths,
                     aligns,
@@ -7105,6 +9154,11 @@ impl PyFluentPageBuilder {
 /// at `done()` time. Per the buffered architecture note on
 /// `PyFluentPageBuilder`, we can't hold a live Rust `StreamingTable`
 /// across GIL boundaries, so we buffer Python-side and replay.
+///
+/// "Streaming" is the layout: rows are placed one at a time and break
+/// across pages. It is not bounded memory: every row is held until
+/// `done()`. Batches (`batch_size`, `flush()`) are bookkeeping only and are
+/// deprecated.
 #[pyclass(module = "pdf_oxide.pdf_oxide", name = "StreamingTable")]
 pub struct PyStreamingTable {
     parent: Py<PyFluentPageBuilder>,
@@ -7131,7 +9185,7 @@ impl PyStreamingTable {
     /// Auto-flushes the current batch when `batch_size` is reached.
     fn push_row(&mut self, py: Python<'_>, cells: Vec<String>) -> PyResult<()> {
         if self.finished {
-            return Err(PyRuntimeError::new_err("StreamingTable.finish() already called"));
+            return Err(pdf_error("push_row", "StreamingTable.finish() already called"));
         }
         if cells.len() != self.columns.len() {
             return Err(PyValueError::new_err(format!(
@@ -7153,13 +9207,18 @@ impl PyStreamingTable {
     /// Auto-flushes the current batch when `batch_size` is reached.
     fn push_row_span(&mut self, py: Python<'_>, cells: Vec<(String, usize)>) -> PyResult<()> {
         if self.finished {
-            return Err(PyRuntimeError::new_err("StreamingTable.finish() already called"));
+            return Err(pdf_error("push_row_span", "StreamingTable.finish() already called"));
         }
         if cells.len() != self.columns.len() {
             return Err(PyValueError::new_err(format!(
                 "row has {} cells, expected {}",
                 cells.len(),
                 self.columns.len()
+            )));
+        }
+        if let Some((text, _)) = cells.iter().find(|(_, span)| *span == 0) {
+            return Err(PyValueError::new_err(format!(
+                "cell {text:?} has rowspan 0; a cell spans at least one row"
             )));
         }
         self.current_batch.push(cells);
@@ -7184,9 +9243,11 @@ impl PyStreamingTable {
         self.completed_batches.len()
     }
 
-    /// Explicitly flush the current batch to `completed_batches`.
-    /// Called automatically when `batch_size` rows accumulate.
+    /// Deprecated: marks a batch boundary and nothing else. It never wrote
+    /// rows out or freed memory; every row is held until `done()`. Raises a
+    /// `DeprecationWarning`.
     fn flush(&mut self, py: Python<'_>) -> PyResult<()> {
+        warn_streaming_table_batching(py, "StreamingTable.flush()")?;
         self._flush_batch(py)
     }
 
@@ -7194,7 +9255,7 @@ impl PyStreamingTable {
     /// `FluentPageBuilder` for further chaining.
     fn finish(&mut self, py: Python<'_>) -> PyResult<Py<PyFluentPageBuilder>> {
         if self.finished {
-            return Err(PyRuntimeError::new_err("StreamingTable.finish() already called"));
+            return Err(pdf_error("finish", "StreamingTable.finish() already called"));
         }
         self._flush_batch(py)?;
         self.finished = true;
@@ -7243,11 +9304,7 @@ impl PyStreamingTable {
 // to Python. The Rust side is `crate::api::Pdf::from_html_css`
 // `from_html_css_with_fonts`.
 
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "PageTemplate",
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "PageTemplate")]
 #[derive(Clone)]
 pub struct PyPageTemplate {
     pub inner: crate::writer::PageTemplate,
@@ -7295,16 +9352,82 @@ impl PyPageTemplate {
 static PYO3_LOG_RESET_HANDLE: std::sync::OnceLock<pyo3_log::ResetHandle> =
     std::sync::OnceLock::new();
 
+/// Whether `pyo3_log` is the installed logger (an embedding host may have
+/// installed its own, whose level is not ours to set).
+static PYO3_LOG_INSTALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the user chose a level with `set_log_level` or `disable_logging`:
+/// that level stays until the user changes it, and `setup_logging()` does
+/// not take it back.
+static EXPLICIT_LOG_LEVEL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Set Rust's `log::max_level` from Python's logging configuration, when
+/// `pyo3_log` is the installed logger and no level was chosen explicitly.
+///
+/// `pyo3_log::try_init` opens the gate to Debug, so every `debug!` and
+/// `info!` on the extraction path crossed into Python — taking the GIL,
+/// formatting the record and asking `logging` whether it is wanted — only to
+/// be dropped at the default WARNING level: about a tenth of a cold
+/// `extract_text` on small documents. The gate is set to the lowest level any
+/// configured logger would keep — the root logger and every logger created so
+/// far, `pdf_oxide.fonts` as much as `pdf_oxide` — so a record some logger
+/// asked for is never dropped here. A logging configuration made after import
+/// takes effect through `setup_logging()`, as pyo3_log's per-target level
+/// cache already required for targets that had logged.
+fn sync_max_level_with_python_logger() {
+    if !PYO3_LOG_INSTALLED.load(std::sync::atomic::Ordering::Relaxed)
+        || EXPLICIT_LOG_LEVEL.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
+    let lowest = Python::attach(|py| -> PyResult<i64> {
+        let logging = py.import("logging")?;
+        let mut lowest: i64 = logging
+            .call_method0("getLogger")?
+            .call_method0("getEffectiveLevel")?
+            .extract()?;
+        let logger_class = logging.getattr("Logger")?;
+        let loggers = logging
+            .getattr("Logger")?
+            .getattr("manager")?
+            .getattr("loggerDict")?
+            .call_method0("values")?;
+        for logger in loggers.try_iter()? {
+            let logger = logger?;
+            // Placeholders stand for loggers not created yet.
+            if logger.is_instance(&logger_class)? {
+                let level: i64 = logger.call_method0("getEffectiveLevel")?.extract()?;
+                lowest = lowest.min(level);
+            }
+        }
+        Ok(lowest)
+    });
+    let filter = match lowest {
+        Ok(l) if l >= 40 => log::LevelFilter::Error,
+        Ok(l) if l >= 30 => log::LevelFilter::Warn,
+        Ok(l) if l >= 20 => log::LevelFilter::Info,
+        Ok(l) if l >= 10 => log::LevelFilter::Debug,
+        Ok(_) => log::LevelFilter::Trace,
+        // Python could not say: keep the gate as pyo3_log set it.
+        Err(_) => return,
+    };
+    log::set_max_level(filter);
+}
+
 fn init_pyo3_log_handle() {
     PYO3_LOG_RESET_HANDLE.get_or_init(|| {
-        pyo3_log::try_init().unwrap_or_else(|_| {
-            // Another logger was already installed (e.g. by an embedding
-            // host). In that case, do not replace the global logger;
-            // instead, create a standalone default `Logger` value and take
-            // its `ResetHandle`. `reset_handle()` is available on any
-            // `Logger` instance and does not itself perform installation.
-            pyo3_log::Logger::default().reset_handle()
-        })
+        pyo3_log::try_init()
+            .inspect(|_| PYO3_LOG_INSTALLED.store(true, std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or_else(|_| {
+                // Another logger was already installed (e.g. by an embedding
+                // host). In that case, do not replace the global logger;
+                // instead, create a standalone default `Logger` value and take
+                // its `ResetHandle`. `reset_handle()` is available on any
+                // `Logger` instance and does not itself perform installation.
+                pyo3_log::Logger::default().reset_handle()
+            })
     });
 }
 
@@ -7369,7 +9492,35 @@ fn generate_barcode_svg(barcode_type: i32, data: String) -> PyResult<String> {
         },
     };
     BarcodeGenerator::generate_1d_svg(bt, &data, &BarcodeOptions::default())
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        .map_err(|e| py_error("generate_barcode_svg", e.to_string(), &e))
+}
+
+/// A barcode dimension as whole pixels: finite and at least one, where a
+/// cast would turn a negative or NaN size into 0 and a huge one into
+/// `u32::MAX`.
+fn barcode_pixels(name: &str, v: f32) -> PyResult<u32> {
+    if v.is_finite() && v >= 1.0 && v <= u32::MAX as f32 {
+        Ok(v as u32)
+    } else {
+        Err(PyValueError::new_err(format!(
+            "barcode {name} must be a finite size of at least 1, not {v}"
+        )))
+    }
+}
+
+/// The TSA hash algorithm for `1`-`4` (SHA-1, SHA-256, SHA-384, SHA-512).
+#[cfg(feature = "tsa-client")]
+fn tsa_hash_algorithm(v: i32) -> PyResult<crate::signatures::HashAlgorithm> {
+    use crate::signatures::HashAlgorithm;
+    match v {
+        1 => Ok(HashAlgorithm::Sha1),
+        2 => Ok(HashAlgorithm::Sha256),
+        3 => Ok(HashAlgorithm::Sha384),
+        4 => Ok(HashAlgorithm::Sha512),
+        _ => Err(PyValueError::new_err(format!(
+            "unknown hash_algorithm {v}; valid values are 1-4"
+        ))),
+    }
 }
 
 /// Generate a QR code as an SVG string.
@@ -7382,24 +9533,33 @@ fn generate_qr_svg(data: String, error_correction: i32, size: u32) -> PyResult<S
     use crate::writer::{BarcodeGenerator, QrCodeOptions, QrErrorCorrection};
     let ec = match error_correction {
         0 => QrErrorCorrection::Low,
+        1 => QrErrorCorrection::Medium,
         2 => QrErrorCorrection::Quartile,
         3 => QrErrorCorrection::High,
-        _ => QrErrorCorrection::Medium,
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "unknown error_correction {error_correction}; valid values are 0-3"
+            )))
+        },
     };
     let opts = QrCodeOptions::new().size(size).error_correction(ec);
     BarcodeGenerator::generate_qr_svg(&data, &opts)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        .map_err(|e| py_error("generate_qr_svg", e.to_string(), &e))
 }
 
-/// Called automatically when the `pdf_oxide` module is imported — users do
-/// not need to call it directly. Kept as a public function for backward
-/// compatibility.
+/// Called automatically when the `pdf_oxide` module is imported. Call it
+/// again after changing Python's logging configuration (for example
+/// `logging.basicConfig(level=logging.DEBUG)` after `import pdf_oxide`) so the
+/// new levels apply: records below every configured logger's level are
+/// dropped before they reach Python. A level set with `set_log_level` or
+/// `disable_logging` is kept.
 #[pyfunction]
 fn setup_logging() {
     init_pyo3_log_handle();
     // Reset the level cache in case Python-side logger config changed since
     // the last time any target was checked.
     reset_pyo3_log_cache();
+    sync_max_level_with_python_logger();
 }
 
 /// Set the maximum log level for pdf_oxide messages that cross into Python.
@@ -7429,6 +9589,7 @@ fn set_log_level(level: &str) -> PyResult<()> {
             )));
         },
     };
+    EXPLICIT_LOG_LEVEL.store(true, std::sync::atomic::Ordering::Relaxed);
     log::set_max_level(filter);
     reset_pyo3_log_cache();
     Ok(())
@@ -7438,6 +9599,7 @@ fn set_log_level(level: &str) -> PyResult<()> {
 /// `set_log_level("off")`.
 #[pyfunction]
 fn disable_logging() {
+    EXPLICIT_LOG_LEVEL.store(true, std::sync::atomic::Ordering::Relaxed);
     log::set_max_level(log::LevelFilter::Off);
     reset_pyo3_log_cache();
 }
@@ -7512,6 +9674,21 @@ impl PyLayoutParams {
     }
 }
 
+/// Raise a `DeprecationWarning` for an `ExtractionProfile` knob that no
+/// extraction code reads.
+fn warn_unread_profile_knob(py: Python<'_>, name: &str) -> PyResult<()> {
+    let category = py.get_type::<pyo3::exceptions::PyDeprecationWarning>();
+    py.import("warnings")?.call_method1(
+        "warn",
+        (
+            format!("ExtractionProfile.{name} is read by no extraction code and has no effect"),
+            category,
+            2,
+        ),
+    )?;
+    Ok(())
+}
+
 /// Pre-tuned extraction profile for different document types.
 #[pyclass(
     module = "pdf_oxide.pdf_oxide",
@@ -7538,13 +9715,19 @@ impl PyExtractionProfile {
     fn word_margin_ratio(&self) -> f32 {
         self.inner.word_margin_ratio
     }
+    /// Deprecated: no extraction code reads it. Reading it warns.
     #[getter]
-    fn space_threshold_em_ratio(&self) -> f32 {
-        self.inner.space_threshold_em_ratio
+    #[allow(deprecated)] // reports the deprecated knob, with a warning
+    fn space_threshold_em_ratio(&self, py: Python<'_>) -> PyResult<f32> {
+        warn_unread_profile_knob(py, "space_threshold_em_ratio")?;
+        Ok(self.inner.space_threshold_em_ratio)
     }
+    /// Deprecated: no extraction code reads it. Reading it warns.
     #[getter]
-    fn space_char_multiplier(&self) -> f32 {
-        self.inner.space_char_multiplier
+    #[allow(deprecated)] // reports the deprecated knob, with a warning
+    fn space_char_multiplier(&self, py: Python<'_>) -> PyResult<f32> {
+        warn_unread_profile_knob(py, "space_char_multiplier")?;
+        Ok(self.inner.space_char_multiplier)
     }
     #[getter]
     fn use_adaptive_threshold(&self) -> bool {
@@ -7653,21 +9836,18 @@ impl PyTsaClient {
     ) -> PyResult<Self> {
         #[cfg(feature = "tsa-client")]
         {
-            let algo = match hash_algorithm {
-                1 => crate::signatures::HashAlgorithm::Sha1,
-                2 => crate::signatures::HashAlgorithm::Sha256,
-                3 => crate::signatures::HashAlgorithm::Sha384,
-                4 => crate::signatures::HashAlgorithm::Sha512,
-                _ => crate::signatures::HashAlgorithm::Sha256,
-            };
+            let algo = tsa_hash_algorithm(hash_algorithm)?;
             let cfg = crate::signatures::TsaClientConfig {
                 url,
                 username,
                 password,
-                timeout: if timeout_seconds > 0 {
-                    std::time::Duration::from_secs(timeout_seconds as u64)
-                } else {
-                    std::time::Duration::from_secs(30)
+                timeout: match u64::try_from(timeout_seconds) {
+                    Ok(secs) if secs > 0 => std::time::Duration::from_secs(secs),
+                    _ => {
+                        return Err(PyValueError::new_err(format!(
+                            "timeout_seconds must be positive, not {timeout_seconds}"
+                        )))
+                    },
                 },
                 hash_algorithm: algo,
                 use_nonce,
@@ -7680,26 +9860,34 @@ impl PyTsaClient {
         #[cfg(not(feature = "tsa-client"))]
         {
             let _ = (url, username, password, timeout_seconds, hash_algorithm, use_nonce, cert_req);
-            Err(PyNotImplementedError::new_err(
+            Err(feature_error(
+                "__init__",
                 "pdf_oxide was built without the `tsa-client` feature",
             ))
         }
     }
 
     /// Hash `data` and request a timestamp. Network call.
-    fn request_timestamp(&self, data: &Bound<'_, PyBytes>) -> PyResult<PyTimestamp> {
+    fn request_timestamp(
+        &self,
+        py: Python<'_>,
+        data: &Bound<'_, PyBytes>,
+    ) -> PyResult<PyTimestamp> {
         #[cfg(feature = "tsa-client")]
         {
-            let ts = self
-                .inner
-                .request_timestamp(data.as_bytes())
-                .map_err(|e| PyRuntimeError::new_err(format!("TSA error: {e}")))?;
+            // A network round trip of up to the client's timeout: it runs
+            // with the GIL released, so other Python threads keep running.
+            let (client, bytes) = (&self.inner, data.as_bytes());
+            let ts = py
+                .detach(move || client.request_timestamp(bytes))
+                .map_err(|e| pdf_error("request_timestamp", format!("TSA error: {e}")))?;
             Ok(PyTimestamp { inner: ts })
         }
         #[cfg(not(feature = "tsa-client"))]
         {
-            let _ = data;
-            Err(PyNotImplementedError::new_err(
+            let _ = (py, data);
+            Err(feature_error(
+                "request_timestamp",
                 "pdf_oxide was built without the `tsa-client` feature",
             ))
         }
@@ -7708,28 +9896,24 @@ impl PyTsaClient {
     /// Request a timestamp for a pre-computed digest.
     fn request_timestamp_hash(
         &self,
+        py: Python<'_>,
         hash: &Bound<'_, PyBytes>,
         hash_algorithm: i32,
     ) -> PyResult<PyTimestamp> {
         #[cfg(feature = "tsa-client")]
         {
-            let algo = match hash_algorithm {
-                1 => crate::signatures::HashAlgorithm::Sha1,
-                2 => crate::signatures::HashAlgorithm::Sha256,
-                3 => crate::signatures::HashAlgorithm::Sha384,
-                4 => crate::signatures::HashAlgorithm::Sha512,
-                _ => crate::signatures::HashAlgorithm::Sha256,
-            };
-            let ts = self
-                .inner
-                .request_timestamp_hash(hash.as_bytes(), algo)
-                .map_err(|e| PyRuntimeError::new_err(format!("TSA error: {e}")))?;
+            let algo = tsa_hash_algorithm(hash_algorithm)?;
+            let (client, digest) = (&self.inner, hash.as_bytes());
+            let ts = py
+                .detach(move || client.request_timestamp_hash(digest, algo))
+                .map_err(|e| pdf_error("request_timestamp_hash", format!("TSA error: {e}")))?;
             Ok(PyTimestamp { inner: ts })
         }
         #[cfg(not(feature = "tsa-client"))]
         {
-            let _ = (hash, hash_algorithm);
-            Err(PyNotImplementedError::new_err(
+            let _ = (py, hash, hash_algorithm);
+            Err(feature_error(
+                "request_timestamp_hash",
                 "pdf_oxide was built without the `tsa-client` feature",
             ))
         }
@@ -7764,7 +9948,8 @@ impl PyCertificate {
         #[cfg(not(feature = "signatures"))]
         {
             let _ = data;
-            Err(PyNotImplementedError::new_err(
+            Err(feature_error(
+                "load",
                 "Certificate.load(): pdf_oxide was built without --features signatures",
             ))
         }
@@ -7787,7 +9972,8 @@ impl PyCertificate {
         #[cfg(not(feature = "signatures"))]
         {
             let _ = (cert_pem, key_pem);
-            Err(PyNotImplementedError::new_err(
+            Err(feature_error(
+                "load_pem",
                 "Certificate.load_pem(): pdf_oxide was built without --features signatures",
             ))
         }
@@ -7810,7 +9996,8 @@ impl PyCertificate {
         #[cfg(not(feature = "signatures"))]
         {
             let _ = (data, password);
-            Err(PyNotImplementedError::new_err(
+            Err(feature_error(
+                "load_pkcs12",
                 "Certificate.load_pkcs12(): pdf_oxide was built without --features signatures",
             ))
         }
@@ -7945,7 +10132,7 @@ impl PyTimestamp {
     fn verify(&self) -> PyResult<bool> {
         self.inner
             .verify()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            .map_err(|e| py_error("verify", e.to_string(), &e))
     }
 
     fn __repr__(&self) -> String {
@@ -7962,7 +10149,7 @@ impl PyTimestamp {
 /// `PdfDocument.signatures()`. `verify()` runs the signer-attributes
 /// check; `verify_detached()` adds the `messageDigest` content-hash
 /// check. Supported algorithms: RSA-PKCS#1 v1.5, RSA-PSS, ECDSA P-256/P-384.
-/// Unsupported-algorithm signers return `Unknown`.
+/// A signer whose verdict cannot be reached raises `NotImplementedError`.
 #[pyclass(module = "pdf_oxide.pdf_oxide", name = "Signature")]
 pub struct PySignature {
     info: crate::signatures::SignatureInfo,
@@ -8011,6 +10198,46 @@ impl PySignature {
         self.info.covers_whole_document
     }
 
+    /// The DER X.509 certificates of the signature dictionary's `/Cert`,
+    /// the signer's first; empty when it has none.
+    #[getter]
+    fn certificates<'py>(&self, py: Python<'py>) -> Vec<Bound<'py, PyBytes>> {
+        self.info
+            .certificates
+            .iter()
+            .map(|c| PyBytes::new(py, c))
+            .collect()
+    }
+
+    /// `/Changes`: the pages altered, fields altered and fields filled
+    /// since the previous signature, or `None`.
+    #[getter]
+    fn changes(&self) -> Option<(i64, i64, i64)> {
+        self.info.changes.map(|c| (c[0], c[1], c[2]))
+    }
+
+    /// The build properties (`/Prop_Build`): one dict per component
+    /// (`component`, `name`, `date`, `revision`, `revision_text`).
+    #[getter]
+    fn build_properties<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Vec<Bound<'py, pyo3::types::PyDict>>> {
+        self.info
+            .build
+            .iter()
+            .map(|b| {
+                let d = pyo3::types::PyDict::new(py);
+                d.set_item("component", &b.component)?;
+                d.set_item("name", &b.name)?;
+                d.set_item("date", &b.date)?;
+                d.set_item("revision", b.revision)?;
+                d.set_item("revision_text", &b.revision_text)?;
+                Ok(d)
+            })
+            .collect()
+    }
+
     /// PAdES baseline level from this signature's CMS attributes alone
     /// (`B_B` vs `B_T`). `B_LT` additionally needs the document `/DSS`
     /// — combine with :meth:`PdfDocument.dss` and re-classify there.
@@ -8027,9 +10254,9 @@ impl PySignature {
     }
 
     /// Run the RFC 5652 §5.4 signer-attributes crypto check against the
-    /// certificate embedded in this signature's CMS blob. Today this
-    /// covers RSA-PKCS#1 v1.5 over SHA-1/256/384/512 — the padding
-    /// used by essentially every PDF signature in the wild.
+    /// certificate embedded in this signature's CMS blob. It covers RSA
+    /// PKCS#1 v1.5 over SHA-1/256/384/512, RSA-PSS over SHA-256/384/512,
+    /// and ECDSA on P-256 and P-384 with SHA-256, SHA-384 or SHA-512.
     ///
     /// A True return proves the signer held the private key matching
     /// the embedded certificate and that the signed-attribute bundle
@@ -8037,21 +10264,23 @@ impl PySignature {
     /// attribute against the document's byte-range content hash —
     /// call `verify_detached()` for that end-to-end check.
     ///
-    /// Raises NotImplementedError for RSA-PSS, ECDSA, unknown digest
-    /// OIDs, or signatures missing signed_attrs.
+    /// Raises NotImplementedError when the verdict cannot be reached:
+    /// an unrecognised digest OID, no signer certificate, an ECDSA curve
+    /// other than P-256 or P-384, SHA-1 with RSA-PSS, RSA-PSS with a salt length
+    /// other than the digest's or a different mask hash, or missing
+    /// signed_attrs. RSA PKCS#1 v1.5, RSA-PSS and ECDSA P-256/P-384
+    /// signers are verified.
     fn verify(&self) -> PyResult<bool> {
         let Some(contents) = self.info.contents() else {
-            return Err(PyNotImplementedError::new_err(
+            return Err(feature_error(
+                "verify",
                 "Signature has no /Contents blob — nothing to verify",
             ));
         };
         match crate::signatures::verify_signer(contents) {
             Ok(crate::signatures::SignerVerify::Valid) => Ok(true),
             Ok(crate::signatures::SignerVerify::Invalid) => Ok(false),
-            Ok(crate::signatures::SignerVerify::Unknown) => Err(PyNotImplementedError::new_err(
-                "Signature.verify(): signer uses RSA-PSS, ECDSA, an unknown \
-                     digest OID, or the CMS blob lacks signed_attrs",
-            )),
+            Ok(crate::signatures::SignerVerify::Unknown) => Err(feature_error("verify", "Signature.verify(): signer's digest OID, ECDSA curve or RSA-PSS parameters (or SHA-1 with RSA-PSS) are not recognised, it has no signer certificate, or the CMS blob lacks signed_attrs",)),
             Err(e) => Err(PyValueError::new_err(format!(
                 "Signature.verify(): failed to parse /Contents as CMS: {e}"
             ))),
@@ -8059,45 +10288,54 @@ impl PySignature {
     }
 
     /// End-to-end detached-signature verification. Runs the
-    /// signer-attributes RSA-PKCS#1 v1.5 crypto check AND the RFC 5652
+    /// signer-attributes crypto check (as in `verify()`) AND the RFC 5652
     /// §11.2 messageDigest attribute check against the portion of
     /// `pdf_data` this signature covers (extracted via the
     /// signature's /ByteRange).
     ///
-    /// `pdf_data` must be the full PDF file. A True result proves
-    /// both that the signer is authentic and that the document bytes
-    /// under the signature's ByteRange have not been altered since
-    /// signing. A False result means either the signer check failed
-    /// or the content was modified after signing.
+    /// `pdf_data` must be the full PDF file. A True result means the
+    /// signer is authentic, the ByteRange starts the file and leaves out
+    /// exactly the /Contents string, and it reaches the end of
+    /// `pdf_data`: the file is the revision that was signed. False means
+    /// the signer check failed, the bytes were altered, or the file was
+    /// changed after signing (for example by an appended update).
     ///
-    /// Raises NotImplementedError when the digest OID is unrecognised
-    /// or signed attributes / messageDigest are absent.
+    /// Raises NotImplementedError when the verdict cannot be reached: an
+    /// unrecognised digest OID, SHA-1 with RSA-PSS, RSA-PSS with a salt length
+    /// other than the digest's or a different mask hash, an ECDSA curve other
+    /// than P-256 or P-384, no signer certificate, or signed attributes /
+    /// messageDigest absent.
     fn verify_detached(&self, pdf_data: &[u8]) -> PyResult<bool> {
-        let Some(contents) = self.info.contents() else {
-            return Err(PyNotImplementedError::new_err(
-                "Signature has no /Contents blob — nothing to verify",
-            ));
-        };
-        let br = self.info.byte_range();
-        if br.len() != 4 {
-            return Err(PyValueError::new_err(
-                "Signature has no /ByteRange — cannot extract signed bytes",
-            ));
-        }
-        let byte_range: [i64; 4] = [br[0], br[1], br[2], br[3]];
-        let signed_bytes =
-            crate::signatures::ByteRangeCalculator::extract_signed_bytes(pdf_data, &byte_range)
-                .map_err(|e| {
-                    PyValueError::new_err(format!("Failed to extract signed bytes: {e}"))
-                })?;
-        match crate::signatures::verify_signer_detached(contents, &signed_bytes) {
-            Ok(crate::signatures::SignerVerify::Valid) => Ok(true),
-            Ok(crate::signatures::SignerVerify::Invalid) => Ok(false),
-            Ok(crate::signatures::SignerVerify::Unknown) => Err(PyNotImplementedError::new_err(
-                "Signature.verify_detached(): signer uses RSA-PSS, ECDSA, an \
-                 unknown digest, or the CMS blob lacks signed_attrs / messageDigest",
-            )),
+        // The same rules as the verifier: a range that starts the file and
+        // leaves out exactly /Contents, a signature over the whole file, and
+        // the SubFilter's own check. A file updated after signing is False.
+        match crate::signatures::verify_detached(pdf_data, &self.info) {
+            Ok(crate::signatures::DetachedVerdict::Intact) => Ok(true),
+            Ok(
+                crate::signatures::DetachedVerdict::Invalid
+                | crate::signatures::DetachedVerdict::Modified,
+            ) => Ok(false),
+            Ok(crate::signatures::DetachedVerdict::Unknown) => Err(feature_error("verify_detached", "Signature.verify_detached(): no /Contents, or the signer's digest OID, ECDSA curve or RSA-PSS parameters (or SHA-1 with RSA-PSS) are not recognised, it has no signer certificate, or the CMS blob lacks \
+                 signed_attrs / messageDigest",)),
             Err(e) => Err(PyValueError::new_err(format!("Signature.verify_detached(): {e}"))),
+        }
+    }
+
+    /// What `verify_detached` decides, in detail: `"intact"` (the file is
+    /// the revision that was signed), `"modified"` (the signature holds for
+    /// the revision it signs, and the file has been updated since: usual for
+    /// every signature but the last of a file signed more than once), or
+    /// `"invalid"`. Raises NotImplementedError where `verify_detached` does.
+    fn verify_detached_status(&self, pdf_data: &[u8]) -> PyResult<&'static str> {
+        match crate::signatures::verify_detached(pdf_data, &self.info) {
+            Ok(crate::signatures::DetachedVerdict::Intact) => Ok("intact"),
+            Ok(crate::signatures::DetachedVerdict::Modified) => Ok("modified"),
+            Ok(crate::signatures::DetachedVerdict::Invalid) => Ok("invalid"),
+            Ok(crate::signatures::DetachedVerdict::Unknown) => Err(feature_error("verify_detached_status", "Signature.verify_detached_status(): no /Contents, or the signer's digest OID, ECDSA curve or RSA-PSS parameters (or SHA-1 with RSA-PSS) are not recognised, it has no signer certificate, or the CMS blob \
+                 lacks signed_attrs / messageDigest",)),
+            Err(e) => {
+                Err(PyValueError::new_err(format!("Signature.verify_detached_status(): {e}")))
+            },
         }
     }
 
@@ -8112,11 +10350,12 @@ impl PySignature {
 #[pymodule(gil_used = false)]
 fn pdf_oxide(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Bridge Rust `log` to Python `logging` (silent by default, user
-    // configures with `logging.basicConfig(level=...)`). Fixes issue #280.
+    // configures with `logging.basicConfig(level=...)`). Fixes an earlier report.
     // We hold the ResetHandle so `set_log_level` can flush pyo3_log's
-    // per-target cache — fixes issue #283 regression where per-logger
+    // per-target cache — fixes an earlier report regression where per-logger
     // cached levels survived set_log_level calls.
     init_pyo3_log_handle();
+    sync_max_level_with_python_logger();
     m.add_function(wrap_pyfunction!(setup_logging, m)?)?;
     m.add_function(wrap_pyfunction!(set_log_level, m)?)?;
     m.add_function(wrap_pyfunction!(set_max_ops_per_stream, m)?)?;
@@ -8124,7 +10363,6 @@ fn pdf_oxide(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(get_log_level, m)?)?;
     m.add_function(wrap_pyfunction!(disable_logging, m)?)?;
     m.add_class::<PyPdfDocument>()?;
-    m.add_class::<PyPageCount>()?;
     m.add_class::<PyPdf>()?;
     m.add_class::<PyPdfPage>()?;
     m.add_class::<PyPdfText>()?;
@@ -8151,7 +10389,7 @@ fn pdf_oxide(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDocumentBuilder>()?;
     m.add_class::<PyFluentPageBuilder>()?;
     m.add_class::<PyEmbeddedFont>()?;
-    // v0.3.39 table + primitive surface (#393 step 6a)
+    // v0.3.39 table + primitive surface (step 6a)
     m.add_class::<PyAlign>()?;
     m.add_class::<PyColumn>()?;
     m.add_class::<PyTable>()?;
@@ -8175,6 +10413,7 @@ fn pdf_oxide(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRevocationMaterial>()?;
     m.add_class::<PyDss>()?;
     m.add_function(pyo3::wrap_pyfunction!(py_sign_pdf_bytes, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(py_sign_pdf_bytes_into_field, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(py_sign_pdf_bytes_pades, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(py_has_document_timestamp, m)?)?;
     #[cfg(feature = "barcodes")]
@@ -8194,6 +10433,8 @@ fn pdf_oxide(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(pyo3::wrap_pyfunction!(crypto_cbom, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(plan_split_by_bookmarks, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(split_by_bookmarks, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(extract_all_text_parallel, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(extract_all_markdown_parallel, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(prefetch_models, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(model_manifest, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(prefetch_available, m)?)?;
@@ -8246,15 +10487,63 @@ fn plan_split_by_bookmarks(
     include_front_matter: bool,
 ) -> pyo3::PyResult<pyo3::Py<pyo3::types::PyList>> {
     let doc = crate::document::PdfDocument::from_bytes(src_bytes.to_vec())
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        .map_err(|e| py_error("plan_split_by_bookmarks", e.to_string(), &e))?;
     let opts = split_opts(title_prefix, ignore_case, level, include_front_matter);
     let segs = crate::split_bookmarks::plan_split_by_bookmarks(&doc, &opts)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        .map_err(|e| py_error("plan_split_by_bookmarks", e.to_string(), &e))?;
     let list = pyo3::types::PyList::empty(py);
     for s in &segs {
         list.append(seg_to_pydict(py, s)?)?;
     }
     Ok(list.unbind())
+}
+
+/// Extract the text of every page of a file, using all cores.
+///
+/// The document is opened once and its pages are read on a thread pool
+/// sharing it, so its cross-reference table, page tree and document-wide
+/// passes are read once. Returns one string per page, in page order. The GIL is released while it works. Raises ``PdfOxideError`` on
+/// failure, ``PdfFeatureNotEnabledError`` if the ``parallel`` feature is not
+/// compiled in.
+#[pyfunction]
+#[pyo3(signature = (path))]
+fn extract_all_text_parallel(py: Python<'_>, path: PathBuf) -> PyResult<Vec<String>> {
+    #[cfg(feature = "parallel")]
+    {
+        py.detach(|| crate::parallel::extract_all_text_parallel(&path))
+            .map_err(|e| py_error("extract_all_text_parallel", e.to_string(), &e))
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = (py, path);
+        Err(feature_error(
+            "extract_all_text_parallel",
+            "pdf_oxide was built without the `parallel` feature",
+        ))
+    }
+}
+
+/// Convert every page of a file to Markdown, using all cores (default
+/// conversion options), the pages read on a thread pool sharing one document,
+/// as for :func:`extract_all_text_parallel`; returns one string per page, in
+/// order.
+#[pyfunction]
+#[pyo3(signature = (path))]
+fn extract_all_markdown_parallel(py: Python<'_>, path: PathBuf) -> PyResult<Vec<String>> {
+    #[cfg(feature = "parallel")]
+    {
+        let options = crate::converters::ConversionOptions::default();
+        py.detach(|| crate::parallel::extract_all_markdown_parallel(&path, &options))
+            .map_err(|e| py_error("extract_all_markdown_parallel", e.to_string(), &e))
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = (py, path);
+        Err(feature_error(
+            "extract_all_markdown_parallel",
+            "pdf_oxide was built without the `parallel` feature",
+        ))
+    }
 }
 
 /// Split `src_bytes` at bookmark boundaries.
@@ -8274,7 +10563,7 @@ fn split_by_bookmarks(
 ) -> pyo3::PyResult<pyo3::Py<pyo3::types::PyList>> {
     let opts = split_opts(title_prefix, ignore_case, level, include_front_matter);
     let parts = crate::split_bookmarks::split_by_bookmarks_to_bytes(src_bytes, &opts)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        .map_err(|e| py_error("split_by_bookmarks", e.to_string(), &e))?;
     let list = pyo3::types::PyList::empty(py);
     for (seg, blob) in &parts {
         let tup = pyo3::types::PyTuple::new(
@@ -8289,7 +10578,7 @@ fn split_by_bookmarks(
     Ok(list.unbind())
 }
 
-/// #519: Build-time OCR model provisioning. Downloads the shared
+/// Build-time OCR model provisioning. Downloads the shared
 /// detector + the recognition model/dict for each requested language
 /// into the model cache dir (``$PDF_OXIDE_MODEL_DIR`` / the platform
 /// cache) and returns that dir as a string. ``languages`` is a list of
@@ -8311,18 +10600,18 @@ fn prefetch_models(languages: Vec<String>) -> PyResult<String> {
         langs
     };
     let dir = AutoExtractor::prefetch_models(&want)
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        .map_err(|e| py_error("prefetch_models", e.to_string(), &e))?;
     Ok(dir.to_string_lossy().into_owned())
 }
 
-/// #519: Air-gapped OCR model manifest — JSON (detector + every
+/// Air-gapped OCR model manifest — JSON (detector + every
 /// supported language's cache filenames and source URLs). Never errors.
 #[pyfunction]
 fn model_manifest() -> String {
     crate::extractors::auto::AutoExtractor::model_manifest()
 }
 
-/// #519: Whether this build can actually download models (compiled
+/// Whether this build can actually download models (compiled
 /// with the ``ocr`` feature). ``True`` = downloads work; ``False`` =
 /// :func:`prefetch_models` only creates the cache dir (no fetch).
 #[pyfunction]
@@ -8339,7 +10628,7 @@ fn prefetch_available() -> bool {
 /// returns ``"rust-crypto (default, lazy)"`` *without* committing the
 /// process-wide registry. That means calling this for display/audit
 /// before :func:`crypto_use_fips` is safe and won't lock the FIPS
-/// opt-in out. Issue #236.
+/// opt-in out. An earlier report.
 #[pyfunction]
 fn crypto_active_provider() -> String {
     use crate::crypto::CryptoProvider;
@@ -8385,17 +10674,18 @@ fn crypto_use_fips() -> pyo3::PyResult<()> {
     {
         use std::sync::Arc;
         crate::crypto::set_provider(Arc::new(crate::crypto::AwsLcProvider::new()))
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+            .map_err(|e| py_error("crypto_use_fips", e.to_string(), &e))
     }
     #[cfg(not(feature = "fips"))]
     {
-        Err(pyo3::exceptions::PyRuntimeError::new_err(
+        Err(feature_error(
+            "crypto_use_fips",
             "FIPS provider not compiled in; build wheel with --features fips",
         ))
     }
 }
 
-/// Install the process-wide runtime crypto-governance policy (#230).
+/// Install the process-wide runtime crypto-governance policy.
 ///
 /// ``spec`` grammar: ``mode[;clause]*`` where
 /// ``mode ∈ {compat, strict, fips-strict}``
@@ -8406,15 +10696,14 @@ fn crypto_use_fips() -> pyo3::PyResult<()> {
 /// ``RuntimeError`` on an unparseable spec (**fail-closed** — treat
 /// this as fatal; the policy is *not* installed) or if a policy is
 /// already set. Default (never set) behaviour is ``compat`` —
-/// byte-for-byte identical to pre-#230.
+/// byte-for-byte identical to earlier.
 #[pyfunction]
 fn crypto_set_policy(spec: &str) -> pyo3::PyResult<()> {
     let policy: crate::crypto::SecurityPolicy =
         spec.parse().map_err(|e: crate::crypto::PolicyParseError| {
-            pyo3::exceptions::PyRuntimeError::new_err(e.to_string())
+            py_error("crypto_set_policy", e.to_string(), &e)
         })?;
-    crate::crypto::set_policy(policy)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    crate::crypto::set_policy(policy).map_err(|e| py_error("crypto_set_policy", e.to_string(), &e))
 }
 
 /// Return the active crypto policy as its canonical grammar string
@@ -8437,7 +10726,7 @@ fn crypto_inventory() -> Vec<String> {
 }
 
 /// A CycloneDX 1.6 Cryptographic Bill of Materials (JSON string) of the
-/// algorithms exercised so far this process (#230 Phase F).
+/// algorithms exercised so far this process (Phase F).
 #[pyfunction]
 fn crypto_cbom() -> String {
     crate::crypto::cbom_json()
@@ -8486,23 +10775,71 @@ pub fn py_sign_pdf_bytes<'py>(
     #[cfg(not(feature = "signatures"))]
     {
         let _ = (pdf_data, cert, reason, location);
-        Err(pyo3::exceptions::PyNotImplementedError::new_err(
+        Err(feature_error(
+            "sign_pdf_bytes",
             "sign_pdf_bytes(): pdf_oxide was built without --features signatures",
         ))
     }
 }
 
-// ─── PAdES LTV (#235) ───────────────────────────────────────────────────────
+/// Sign a PDF into its existing, empty signature field named ``field_name``
+/// (the field's fully qualified name: its ancestors' names and its own,
+/// joined by periods), and return the signed bytes.
+///
+/// The field's seed values (``/SV``) are checked against the signing and its
+/// lock (``/Lock``) is recorded in the signature. A field the document does
+/// not have, one that is not a signature field or one already signed raises
+/// ``PdfOxideError`` (``code`` 1); the signature never goes into a new field
+/// instead.
+///
+/// ```python
+/// from pdf_oxide import Certificate, sign_pdf_bytes_into_field
+///
+/// cert = Certificate.load_pkcs12(open("signer.p12", "rb").read(), "secret")
+/// signed = sign_pdf_bytes_into_field(open("form.pdf", "rb").read(), cert, "Approval")
+/// ```
+#[pyfunction]
+#[pyo3(name = "sign_pdf_bytes_into_field")]
+#[pyo3(signature = (pdf_data, cert, field_name, reason=None, location=None))]
+pub fn py_sign_pdf_bytes_into_field<'py>(
+    py: pyo3::Python<'py>,
+    pdf_data: &Bound<'py, PyBytes>,
+    cert: &PyCertificate,
+    field_name: &str,
+    reason: Option<&str>,
+    location: Option<&str>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    #[cfg(feature = "signatures")]
+    {
+        use crate::signatures::{sign_pdf_bytes_targeted, SignOptions, SignTarget};
+        let opts = SignOptions {
+            reason: reason.map(str::to_owned),
+            location: location.map(str::to_owned),
+            ..Default::default()
+        };
+        let target = SignTarget::new().into_field(field_name);
+        let signed = sign_pdf_bytes_targeted(pdf_data.as_bytes(), &cert.creds, opts, &target)
+            .map_err(|e| {
+                let msg = format!("sign_pdf_bytes_into_field failed: {e}");
+                py_error("sign_pdf_bytes_into_field", msg, &e)
+            })?;
+        Ok(PyBytes::new(py, &signed))
+    }
+    #[cfg(not(feature = "signatures"))]
+    {
+        let _ = (pdf_data, cert, field_name, reason, location);
+        Err(feature_error(
+            "sign_pdf_bytes_into_field",
+            "sign_pdf_bytes_into_field(): pdf_oxide was built without --features signatures",
+        ))
+    }
+}
+
+// ─── PAdES LTV ───────────────────────────────────────────────────────
 
 /// PAdES baseline level. Frozen integer mapping (B_B=0, B_T=1, B_LT=2,
 /// B_LTA=3) shared with the C ABI and every binding — never renumber.
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "PadesLevel",
-    eq,
-    eq_int,
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "PadesLevel", eq, eq_int)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PyPadesLevel {
     BB = 0,
@@ -8555,11 +10892,7 @@ impl PyPadesLevel {
 
 /// Offline validation material for B-LT (DER certificates / CRLs /
 /// OCSP responses). Mirrors Rust `signatures::RevocationMaterial`.
-#[pyclass(
-    module = "pdf_oxide.pdf_oxide",
-    name = "RevocationMaterial",
-    skip_from_py_object
-)]
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "RevocationMaterial")]
 #[derive(Clone, Default)]
 pub struct PyRevocationMaterial {
     certs: Vec<Vec<u8>>,
@@ -8709,7 +11042,8 @@ pub fn py_sign_pdf_bytes_pades<'py>(
     #[cfg(not(feature = "signatures"))]
     {
         let _ = (pdf_data, cert, level, tsa_url, reason, location, revocation);
-        Err(pyo3::exceptions::PyNotImplementedError::new_err(
+        Err(feature_error(
+            "sign_pdf_bytes_pades",
             "sign_pdf_bytes_pades(): pdf_oxide was built without --features signatures",
         ))
     }

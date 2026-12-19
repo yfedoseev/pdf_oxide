@@ -369,7 +369,7 @@ mod builder_to_pdf_tests {
 
 mod integration_tests {
     use super::*;
-    use pdf_oxide::editor::{DocumentEditor, EditableDocument};
+    use pdf_oxide::editor::DocumentEditor;
 
     #[test]
     fn test_create_and_open() {
@@ -437,7 +437,7 @@ let x = 42;
     }
 }
 
-/// Regression guards for issue #525: Markdown → PDF dropped all styling
+/// Regression guards for Markdown → PDF dropped all styling
 /// (headings rendered at body size, `**bold**` markers stripped to plain
 /// text). These round-trip through the real extractor and assert the
 /// styling actually lands in the PDF — the pre-existing
@@ -460,7 +460,7 @@ mod markdown_styling_regression {
 
     #[test]
     fn heading_is_scaled_and_markers_consumed() {
-        // The exact reproduction attached to issue #525.
+        // The exact reproduction attached to an earlier report.
         let mut pdf = Pdf::from_markdown("# Hello\n\nThis is **some** test.").unwrap();
         let chars = pdf.extract_chars(0).expect("extract chars");
         assert!(!chars.is_empty(), "no text extracted from generated PDF");
@@ -536,7 +536,7 @@ mod markdown_styling_regression {
         let slanted = word_chars(&chars, "slanted");
         assert!(!slanted.is_empty(), "italic word not extracted");
         // The oblique face must actually be selected (an unregistered
-        // resource was the second half of #525) — so the extractor sees
+        // resource was the second half of an earlier report) — so the extractor sees
         // an italic/oblique font, not a silent fall-back to regular.
         assert!(
             slanted
@@ -566,7 +566,7 @@ mod markdown_styling_regression {
     /// the space-padded alignment that's the whole point of mono. The
     /// pre-fix behaviour used proportional `DejaVuSans` for code on
     /// this path, which collapses table alignment. Courier-for-code is
-    /// the documented trade-off; this guards it. (#523 Copilot review.)
+    /// the documented trade-off; this guards it. (Copilot review.)
     #[test]
     fn fenced_code_block_uses_monospace_on_unicode_path() {
         // Greek capital sigma in the body forces the DejaVu/Unicode path;
@@ -628,7 +628,7 @@ mod markdown_styling_regression {
 
 /// `DocumentBuilder::rich_paragraph` set `font.name = "Helvetica-Bold"`
 /// but left `style.weight` default, so the old `map_font_name`
-/// collapsed it to plain `Helvetica` — the same root cause as #525 via
+/// collapsed it to plain `Helvetica` — the same root cause as an earlier report via
 /// a different public API, previously untested. Guards the latent fix.
 mod document_builder_rich_text_regression {
     use pdf_oxide::writer::{DocumentBuilder, PageSize, TextRun};

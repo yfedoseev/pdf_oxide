@@ -54,7 +54,7 @@ pub fn run(
         };
 
         img.save(&out_path)?;
-        eprintln!("Rendered page {} to {}", page_idx + 1, out_path.display());
+        status!("Rendered page {} to {}", page_idx + 1, out_path.display());
     }
 
     Ok(())

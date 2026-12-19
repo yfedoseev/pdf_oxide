@@ -19,8 +19,6 @@ use crate::layout::{
     BoldGroup, BoldMarkerDecision, BoldMarkerValidator, Color, FontWeight, TextBlock, TextChar,
     TextSpan,
 };
-use crate::structure::spatial_table_detector::SpatialTableDetector;
-use crate::structure::table_extractor::{Table, TableRow};
 use crate::XYCutStrategy;
 use regex::{Captures, Regex};
 use std::sync::LazyLock;
@@ -31,8 +29,6 @@ static RE_EMAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})").unwrap());
 static RE_DASH_BEFORE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d)\s+(–|—)(\d)").unwrap());
 static RE_DASH_AFTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d)(–|—)\s+(\d)").unwrap());
-static RE_PUNCT_SPACE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"([.!?;:,])([A-Za-z])").unwrap());
 
 /// Converter for PDF to Markdown format.
 ///
@@ -62,6 +58,45 @@ static RE_PUNCT_SPACE: LazyLock<Regex> =
             provides better feature support and maintainability."
 )]
 pub struct MarkdownConverter;
+
+/// How far apart two baselines may be and still be one printed line, in
+/// points. The line grouping in `convert_page_from_spans` uses it, and so
+/// must every ordering that feeds that grouping, or a run a fraction of a
+/// point above its left neighbour is placed before it on the line.
+const LINE_Y_TOLERANCE: f32 = 2.0;
+
+/// How far apart two blocks' average font sizes may be, in points, and still
+/// be one run of text when merging blocks on a line.
+const SAME_SIZE_TOLERANCE: f32 = 0.5;
+
+/// Blocks in reading order for a single column: rows from the top of the page
+/// down, each row left to right.
+///
+/// A row is a chain of blocks each within `LINE_Y_TOLERANCE` of the one above
+/// it in baseline order — the same tolerance the line grouping applies — so
+/// two runs of one line whose baselines differ by 0.3 pt sort by x, not by
+/// which is higher. Comparing baselines exactly put the higher run first and
+/// read a line `world. Hello`. PDF y grows upward, so the top row has the
+/// largest y.
+fn row_major_order(blocks: &[crate::layout::TextBlock]) -> Vec<usize> {
+    let mut by_y: Vec<usize> = (0..blocks.len()).collect();
+    by_y.sort_by(|&a, &b| crate::utils::safe_float_cmp(blocks[b].bbox.y, blocks[a].bbox.y));
+    let mut order = Vec::with_capacity(blocks.len());
+    let mut row: Vec<usize> = Vec::new();
+    let mut last_y: Option<f32> = None;
+    for i in by_y {
+        let y = blocks[i].bbox.y;
+        if last_y.is_some_and(|ly| (ly - y).abs() >= LINE_Y_TOLERANCE) {
+            row.sort_by(|&a, &b| crate::utils::safe_float_cmp(blocks[a].bbox.x, blocks[b].bbox.x));
+            order.append(&mut row);
+        }
+        row.push(i);
+        last_y = Some(y);
+    }
+    row.sort_by(|&a, &b| crate::utils::safe_float_cmp(blocks[a].bbox.x, blocks[b].bbox.x));
+    order.append(&mut row);
+    order
+}
 
 /// Returns true if a geometric gap between two adjacent blocks indicates
 /// a word boundary, meaning a space should be inserted between them.
@@ -125,9 +160,10 @@ impl MarkdownConverter {
                 },
                 Some(mut prev) => {
                     // Check if this block should be merged with previous
-                    let same_line = (prev.bbox.y - block.bbox.y).abs() < 2.0;
+                    let same_line = (prev.bbox.y - block.bbox.y).abs() < LINE_Y_TOLERANCE;
                     let same_font = prev.dominant_font == block.dominant_font;
-                    let same_size = (prev.avg_font_size - block.avg_font_size).abs() < 0.5;
+                    let same_size =
+                        (prev.avg_font_size - block.avg_font_size).abs() < SAME_SIZE_TOLERANCE;
                     let same_style = prev.is_bold == block.is_bold;
 
                     if same_line && same_font && same_size && same_style {
@@ -184,6 +220,9 @@ impl MarkdownConverter {
     /// - Much faster (no DBSCAN clustering needed)
     /// - More robust for complex layouts
     ///
+    /// This converter emits no tables: `options.extract_tables` has no effect
+    /// here. `PdfDocument::to_markdown` detects tables and writes them.
+    ///
     /// # Arguments
     ///
     /// * `spans` - The text spans extracted from the page via `extract_spans()`
@@ -225,61 +264,13 @@ impl MarkdownConverter {
             return Ok(String::new());
         }
 
-        // Detect and mark non-text content (figures, diagrams)
-        // Use NonTextDetector to identify likely figure content
-        let detector = crate::fonts::non_text_detection::NonTextDetector::default();
-        let span_classifications = detector.mark_non_text_spans(spans);
-
-        // Log figure detection results for debugging
-        let figures_detected = span_classifications
+        // Convert spans to TextBlocks
+        let blocks: Vec<TextBlock> = spans
             .iter()
-            .filter(|c| c.is_non_text)
-            .count();
-        if figures_detected > 0 {
-            log::debug!("Detected {} figure(s) out of {} spans", figures_detected, spans.len());
-        }
-
-        // Spatial table detection
-        // Detect tables from current spans if enabled in options
-        let detected_tables = if options.extract_tables {
-            let detector_config = options.table_detection_config.clone().unwrap_or_default();
-            let table_detector = SpatialTableDetector::with_config(detector_config);
-            let tables = table_detector.detect_tables(spans);
-
-            if !tables.is_empty() {
-                log::debug!("Detected {} table(s) from {} spans", tables.len(), spans.len());
-            }
-            tables
-        } else {
-            Vec::new()
-        };
-
-        // Build set of span indices that belong to detected tables
-        // This will be used to skip these spans when rendering normal text in Phase 5B Step 2
-        let _table_span_indices: std::collections::HashSet<usize> = detected_tables
-            .iter()
-            .flat_map(|table| &table.span_indices)
-            .copied()
-            .collect();
-
-        // Convert spans to TextBlocks, filtering out non-text content
-        let mut blocks: Vec<TextBlock> = spans
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, span)| {
-                // Check if this span was classified as non-text content
-                let classification = &span_classifications[idx];
-
-                if classification.is_non_text {
-                    log::debug!(
-                        "Filtering out non-text span: '{}...' (confidence: {:.2})",
-                        span.text.chars().take(20).collect::<String>(),
-                        classification.confidence
-                    );
-                    return None; // Skip non-text content
-                }
-
-                Some(TextBlock {
+            .map(|span| {
+                // Every span is text: a span of Greek letters or a lone
+                // operator (∑, ∫) is content, not a figure to drop.
+                TextBlock {
                     chars: vec![], // Not needed for span-based conversion
                     bbox: span.bbox,
                     text: span.text.clone(),
@@ -289,19 +280,18 @@ impl MarkdownConverter {
                     is_italic: span.is_italic,
                     mcid: span.mcid,
                     sequence: span.sequence,
+                    bdc_seq: span.bdc_seq,
                     rotation_degrees: span.rotation_degrees,
-                })
+                    // Travels with `bbox`, not with `rotation_degrees`.
+                    page_rotation_applied: span.page_rotation_applied,
+                }
             })
             .collect();
 
-        // Sort blocks by Y position (top to bottom), then X position (left to right)
-        blocks.sort_by(|a, b| {
-            let y_cmp = crate::utils::safe_float_cmp(a.bbox.y, b.bbox.y);
-            if y_cmp != std::cmp::Ordering::Equal {
-                return y_cmp;
-            }
-            crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x)
-        });
+        // Rows top to bottom, each row left to right (see `row_major_order`).
+        let order = row_major_order(&blocks);
+        let mut slots: Vec<Option<TextBlock>> = blocks.into_iter().map(Some).collect();
+        let mut blocks: Vec<TextBlock> = order.iter().filter_map(|&i| slots[i].take()).collect();
 
         // **Task B.1: Pre-Validation Bold Filter (BEFORE any grouping)**
         // Filter whitespace-only blocks BEFORE merging
@@ -562,8 +552,8 @@ impl MarkdownConverter {
             let block_y = block.bbox.y;
 
             match current_y {
-                Some(y) if (y - block_y).abs() < 2.0 => {
-                    // Same line - Y coordinates are within 2pt tolerance
+                Some(y) if (y - block_y).abs() < LINE_Y_TOLERANCE => {
+                    // Same line - Y coordinates are within LINE_Y_TOLERANCE
                     current_line.push(idx);
                 },
                 _ => {
@@ -579,12 +569,8 @@ impl MarkdownConverter {
         // Don't forget to render the last line
         render_line(&current_line, &mut markdown);
 
-        // Insert missing spaces after punctuation (post-processing)
-        // Catches punctuation-letter patterns that TJ offset processing missed
-        let spaced = Self::insert_missing_punctuation_spaces(&markdown);
-
         // Apply whitespace cleanup: remove artifacts and normalize blank lines
-        let cleaned = cleanup_markdown(&spaced);
+        let cleaned = cleanup_markdown(&markdown);
 
         // Apply text post-processing per PDF Spec:
         // - Remove soft hyphens at line breaks (Section 14.8.2.2.3)
@@ -774,49 +760,28 @@ impl MarkdownConverter {
             return vec![];
         }
 
-        let mut indices: Vec<usize> = (0..blocks.len()).collect();
-
         match mode {
-            ReadingOrderMode::TopToBottomLeftToRight => {
-                // Sort by Y (top to bottom), then by X (left to right)
-                indices.sort_by(|&a, &b| {
-                    let block_a = &blocks[a];
-                    let block_b = &blocks[b];
-
-                    // Primary sort: Y coordinate (larger Y = higher on page in PDF coords)
-                    // PDF coordinates: origin at bottom-left, Y increases upward
-                    // So top of page (large Y) comes before bottom (small Y)
-                    let y_cmp = crate::utils::safe_float_cmp(block_b.bbox.y, block_a.bbox.y);
-                    if y_cmp != std::cmp::Ordering::Equal {
-                        y_cmp
-                    } else {
-                        // Secondary sort: X coordinate (smaller X = further left)
-                        crate::utils::safe_float_cmp(block_a.bbox.x, block_b.bbox.x)
-                    }
-                });
-            },
+            ReadingOrderMode::TopToBottomLeftToRight => row_major_order(blocks),
             ReadingOrderMode::ColumnAware => {
                 // Use XY-Cut algorithm for multi-column layout detection
                 // XY-Cut is ISO 32000-1:2008 Section 9.4 compliant for geometric analysis
-                indices = Self::xycut_reading_order(blocks);
                 log::info!("Using XY-Cut algorithm for column-aware reading order");
+                Self::xycut_reading_order(blocks)
             },
             ReadingOrderMode::StructureTreeFirst { ref mcid_order } => {
                 // PDF-spec-compliant reading order via structure tree (Tagged PDFs)
                 if !mcid_order.is_empty() {
                     // Reorder blocks by matching MCIDs from structure tree
-                    indices = Self::reorder_by_mcid(blocks, mcid_order);
                     log::info!("Using structure tree for reading order (Tagged PDF)");
+                    Self::reorder_by_mcid(blocks, mcid_order)
                 } else {
                     // Fall back to graph-based reading order for untagged PDFs
                     // (XY-Cut algorithm removed as non-PDF-spec-compliant)
                     log::info!("No MCIDs found, falling back to graph-based reading order");
-                    indices = graph_based_reading_order(blocks);
+                    graph_based_reading_order(blocks)
                 }
             },
         }
-
-        indices
     }
 
     /// Reorder text blocks according to structure tree reading order.
@@ -855,6 +820,7 @@ impl MarkdownConverter {
         }
 
         // Sort each MCID's block list by spatial position
+        #[expect(clippy::iter_over_hash_type, reason = "each list is sorted on its own")]
         for indices in mcid_to_blocks.values_mut() {
             if indices.len() > 1 {
                 indices.sort_by(|&a, &b| {
@@ -917,6 +883,7 @@ impl MarkdownConverter {
                 mcid: block.mcid,
                 mcid_scope: None,
                 sequence: seq,
+                bdc_seq: block.bdc_seq,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -928,11 +895,20 @@ impl MarkdownConverter {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             })
             .collect();
 
@@ -963,14 +939,7 @@ impl MarkdownConverter {
         }
 
         let mut font_sizes: Vec<f32> = chars.iter().map(|c| c.font_size).collect();
-        font_sizes.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
-
-        let mid = font_sizes.len() / 2;
-        if font_sizes.len().is_multiple_of(2) {
-            (font_sizes[mid - 1] + font_sizes[mid]) / 2.0
-        } else {
-            font_sizes[mid]
-        }
+        crate::utils::median_interpolated(&mut font_sizes)
     }
 
     fn calculate_bounding_box(blocks: &[TextBlock]) -> Rect {
@@ -1082,30 +1051,6 @@ impl MarkdownConverter {
 
         result
     }
-
-    /// Insert missing spaces after punctuation.
-    ///
-    /// Some PDFs have punctuation directly followed by a letter with no space,
-    /// which TJ offset processing fails to catch. This post-processing regex
-    /// detects and fixes `[punctuation][letter]` patterns.
-    ///
-    /// Transforms:
-    /// - `"hello.world"` → `"hello. world"`
-    /// - `"end,another"` → `"end, another"`
-    /// - `"question?Answer"` → `"question? Answer"`
-    ///
-    /// Excludes URLs (`://`) and emails (`@`) to avoid false positives.
-    ///
-    /// # Arguments
-    ///
-    /// * `text` - Text potentially containing punctuation without following space
-    ///
-    /// # Returns
-    ///
-    /// Text with spaces inserted after punctuation where needed
-    fn insert_missing_punctuation_spaces(text: &str) -> String {
-        RE_PUNCT_SPACE.replace_all(text, "${1} ${2}").to_string()
-    }
 }
 
 #[allow(deprecated)]
@@ -1196,89 +1141,6 @@ fn should_insert_bold_marker(prev_char: Option<char>, next_char: Option<char>) -
     }
 }
 
-/// Render a markdown table from an extracted table structure.
-///
-/// Converts a Table into Markdown table format with:
-/// - Header row (if present) separated by | delimiters
-/// - Separator row with |---|---|...
-/// - Data rows in same format
-///
-/// # Arguments
-///
-/// * `table` - The extracted table to render
-///
-/// # Returns
-///
-/// A string containing the Markdown table representation
-#[allow(dead_code)]
-fn render_markdown_table(table: &Table) -> String {
-    let mut md = String::new();
-
-    if table.rows.is_empty() {
-        return md;
-    }
-
-    // Find all contiguous header rows at the start
-    let mut header_row_count = 0;
-    while header_row_count < table.rows.len() && table.rows[header_row_count].is_header {
-        header_row_count += 1;
-    }
-
-    // If no explicit headers found, at least treat the first row as header for Markdown
-    if header_row_count == 0 {
-        header_row_count = 1;
-    }
-
-    // 1. Render Header Rows
-    for i in 0..header_row_count {
-        md.push_str(&render_table_row(&table.rows[i]));
-        md.push('\n');
-    }
-
-    // 2. Render Separator Row
-    md.push('|');
-    for _ in 0..table.col_count {
-        md.push_str("---|");
-    }
-    md.push('\n');
-
-    // 3. Render Data Rows
-    for i in header_row_count..table.rows.len() {
-        md.push_str(&render_table_row(&table.rows[i]));
-        md.push('\n');
-    }
-
-    md
-}
-
-/// Render a single table row as a Markdown row.
-///
-/// Escapes pipe characters (|) in cell text and formats as: | cell1 | cell2 | ...
-///
-/// # Arguments
-///
-/// * `row` - The table row to render
-///
-/// # Returns
-///
-/// A string containing the Markdown row representation
-#[allow(dead_code)]
-fn render_table_row(row: &TableRow) -> String {
-    let mut line = String::from("|");
-    for cell in &row.cells {
-        // Escape pipe characters in cell text
-        let escaped = cell.text.replace('|', "\\|");
-        let content = escaped.trim();
-
-        // Repeat content for colspan to keep data accessible in Markdown
-        // (Markdown tables don't support native colspan)
-        for _ in 0..cell.colspan {
-            line.push_str(&format!(" {} |", content));
-        }
-    }
-    line
-}
-
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
@@ -1290,6 +1152,8 @@ mod tests {
     fn mock_char(c: char, x: f32, y: f32, font_size: f32, bold: bool) -> TextChar {
         let bbox = Rect::new(x, y, 8.0, font_size);
         TextChar {
+            synthetic: false,
+            sequence: 0,
             char: c,
             bbox,
             font_name: "Times".to_string(),
@@ -1302,15 +1166,20 @@ mod tests {
             is_italic: false,
             is_monospace: false,
             color: Color::black(),
+            stroke_color: None,
+            render_mode: 0,
             mcid: None,
             origin_x: bbox.x,
             origin_y: bbox.y,
             rotation_degrees: 0.0,
             advance_width: bbox.width,
             rendered_advance: bbox.width,
-            ascent: 0.95 * font_size,
-            descent: -0.35 * font_size,
+            ascent: crate::layout::text_block::DEFAULT_ASCENT_EM * font_size,
+            font_ascent: None,
+            font_descent: None,
+            descent: crate::layout::text_block::DEFAULT_DESCENT_EM * font_size,
             matrix: None,
+            clipped: false,
         }
     }
 
@@ -1558,6 +1427,8 @@ mod tests {
         let spans = vec![
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "Hello".to_string(),
@@ -1571,6 +1442,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 0,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -1581,13 +1453,22 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "   ".to_string(), // Whitespace only - should be filtered
@@ -1601,6 +1482,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 1,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -1611,13 +1493,22 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "World".to_string(),
@@ -1631,6 +1522,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 2,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -1641,10 +1533,17 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
         ];
 
@@ -1670,6 +1569,8 @@ mod tests {
         let spans = vec![
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "Section".to_string(),
@@ -1683,6 +1584,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 0,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -1693,13 +1595,22 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "---".to_string(), // Punctuation only, but marked bold
@@ -1713,6 +1624,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 1,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -1723,13 +1635,22 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "Content".to_string(),
@@ -1743,6 +1664,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 2,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -1753,10 +1675,17 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
         ];
 
@@ -1786,6 +1715,8 @@ mod tests {
         let spans = vec![
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "Year:".to_string(),
@@ -1799,6 +1730,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 0,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -1809,13 +1741,22 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "2024".to_string(), // Numeric, should be bold if marked
@@ -1829,6 +1770,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 1,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -1839,10 +1781,17 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
         ];
 
@@ -1871,6 +1820,8 @@ mod tests {
         let spans = vec![
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "Title".to_string(),
@@ -1884,6 +1835,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 0,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -1894,13 +1846,22 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: " ".to_string(), // Whitespace - should be filtered
@@ -1914,6 +1875,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 1,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -1924,13 +1886,24 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
             TextSpan {
+                replacement_text: false,
+                caps: Default::default(),
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "...".to_string(), // Punctuation - should be neutralized
@@ -1944,6 +1917,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 2,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -1954,13 +1928,20 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                clipped: false,
+                font_key: 0,
             },
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "  \n  ".to_string(), // Mixed whitespace - should be filtered
@@ -1974,6 +1955,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 3,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -1984,13 +1966,22 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "Content".to_string(),
@@ -2004,6 +1995,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 4,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -2014,10 +2006,17 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
         ];
 
@@ -2049,7 +2048,9 @@ mod tests {
                 is_italic: false,
                 mcid: None,
                 sequence: 0,
+                bdc_seq: 0,
                 rotation_degrees: 0.0,
+                page_rotation_applied: 0,
             },
             TextBlock {
                 chars: vec![],
@@ -2061,7 +2062,9 @@ mod tests {
                 is_italic: false,
                 mcid: None,
                 sequence: 0,
+                bdc_seq: 0,
                 rotation_degrees: 0.0,
+                page_rotation_applied: 0,
             },
             TextBlock {
                 chars: vec![],
@@ -2073,7 +2076,9 @@ mod tests {
                 is_italic: false,
                 mcid: None,
                 sequence: 0,
+                bdc_seq: 0,
                 rotation_degrees: 0.0,
+                page_rotation_applied: 0,
             },
         ];
 
@@ -2182,6 +2187,8 @@ mod tests {
         let spans = vec![
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "Content".to_string(),
@@ -2195,6 +2202,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 0,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -2205,13 +2213,22 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "  \n  ".to_string(), // Whitespace with newlines
@@ -2225,6 +2242,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 1,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -2235,13 +2253,22 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "More".to_string(),
@@ -2255,6 +2282,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 2,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -2265,10 +2293,17 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
         ];
 
@@ -2279,5 +2314,72 @@ mod tests {
         assert!(!result.contains("** **"), "No bold wrapping spaces");
         assert!(result.contains("Content"), "Content preserved");
         assert!(result.contains("More"), "More preserved");
+    }
+
+    /// A span built for the ordering tests: regular Times, no marks.
+    fn plain_span(text: &str, x: f32, y: f32, sequence: usize) -> crate::layout::TextSpan {
+        crate::layout::TextSpan {
+            provenance: None,
+            snap_shift: 0.0,
+            drawn_parts: Vec::new(),
+            text_rise: 0.0,
+            artifact_type: None,
+            text: text.to_string(),
+            bbox: Rect::new(x, y, 7.0 * text.len() as f32, 12.0),
+            font_name: "Times".to_string(),
+            font_size: 12.0,
+            font_weight: FontWeight::Normal,
+            is_italic: false,
+            is_monospace: false,
+            color: Color::black(),
+            mcid: None,
+            mcid_scope: None,
+            sequence,
+            bdc_seq: 0,
+            split_boundary_before: false,
+            offset_semantic: false,
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+            horizontal_scaling: 100.0,
+            primary_detected: false,
+            char_widths: vec![],
+            char_x_offsets: Vec::new(),
+            heading_level: None,
+            rotation_degrees: 0.0,
+            bidi_settled: false,
+            wmode: 0,
+            rtl_draw_logical: false,
+            visual_order: false,
+            mirrored: false,
+            page_rotation_applied: 0,
+            render_mode: 0,
+            replacement_text: false,
+            caps: Default::default(),
+            clipped: false,
+            font_key: 0,
+        }
+    }
+
+    /// Two runs on one printed line whose baselines differ by a fraction of a
+    /// point read left to right. The line grouping allows 2 pt; the ordering
+    /// before it compared baselines exactly, so the right-hand run, 0.3 pt
+    /// higher, was placed first and the line read `world. Hello`.
+    #[test]
+    fn test_runs_on_one_line_read_left_to_right_despite_baseline_jitter() {
+        let converter = MarkdownConverter::new();
+        let spans = vec![
+            plain_span("Hello", 0.0, 700.0, 0),
+            plain_span("world.", 60.0, 700.3, 1),
+            plain_span("Next", 0.0, 680.0, 2),
+            plain_span("line.", 60.0, 679.8, 3),
+        ];
+        let md = converter
+            .convert_page_from_spans(&spans, &ConversionOptions::default())
+            .unwrap();
+        let hello = md.find("Hello").expect("Hello");
+        let world = md.find("world.").expect("world.");
+        let next = md.find("Next").expect("Next");
+        let line = md.find("line.").expect("line.");
+        assert!(hello < world && world < next && next < line, "{md:?}");
     }
 }

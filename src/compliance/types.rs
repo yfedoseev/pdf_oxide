@@ -147,8 +147,17 @@ impl fmt::Display for PdfAPart {
 /// Result of PDF/A validation.
 #[derive(Debug, Clone)]
 pub struct ValidationResult {
-    /// Whether the document is compliant with the target level.
+    /// Whether the document is compliant with the target level: true only
+    /// when `status` is [`ComplianceStatus::Compliant`], i.e. no rule failed
+    /// and no rule went unchecked.
     pub is_compliant: bool,
+    /// Compliant, non-compliant, or incomplete (no rule failed, but some
+    /// rules of the level are not checked; see `unchecked_rules`).
+    pub status: ComplianceStatus,
+    /// The rules of the level this validator does not check yet, by name.
+    /// A document that passes every checked rule is `Incomplete`, not
+    /// `Compliant`, while this is not empty.
+    pub unchecked_rules: Vec<String>,
     /// The level validated against.
     pub level: PdfALevel,
     /// Detected PDF/A level from XMP metadata (if any).
@@ -165,6 +174,8 @@ impl Default for ValidationResult {
     fn default() -> Self {
         Self {
             is_compliant: false,
+            status: ComplianceStatus::NonCompliant,
+            unchecked_rules: Vec::new(),
             level: PdfALevel::A2b,
             detected_level: None,
             errors: Vec::new(),
@@ -214,7 +225,7 @@ pub struct ValidationStats {
     pub fonts_embedded: usize,
     /// Number of images checked.
     pub images_checked: usize,
-    /// Number of color spaces checked.
+    /// Number of colour-space uses checked (a space used twice counts twice).
     pub color_spaces_checked: usize,
     /// Number of annotations checked.
     pub annotations_checked: usize,
@@ -266,6 +277,33 @@ impl fmt::Display for ComplianceError {
             write!(f, " (at {})", loc)?;
         }
         Ok(())
+    }
+}
+
+/// What a validation found, for any of the PDF/A, PDF/X and PDF/UA
+/// validators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComplianceStatus {
+    /// Every rule of the level was checked and none failed.
+    Compliant,
+    /// At least one rule failed.
+    NonCompliant,
+    /// No checked rule failed, but some rules of the level are not checked:
+    /// conformance is not established. A validator that reported this as
+    /// compliant would turn an open question into a false assurance.
+    Incomplete,
+}
+
+impl ComplianceStatus {
+    /// The status of a validation with or without errors and unchecked rules.
+    pub(crate) fn of(has_errors: bool, unchecked_rules: &[String]) -> Self {
+        if has_errors {
+            Self::NonCompliant
+        } else if unchecked_rules.is_empty() {
+            Self::Compliant
+        } else {
+            Self::Incomplete
+        }
     }
 }
 
@@ -329,6 +367,9 @@ pub enum ErrorCode {
     ExternalContentNotAllowed,
     /// Encryption present
     EncryptionNotAllowed,
+    /// Alternate presentations (a slideshow) or presentation steps present
+    /// (ISO 19005-2 §6.10)
+    AlternatePresentationNotAllowed,
 
     // Annotation errors
     /// Invalid annotation
@@ -355,6 +396,14 @@ pub enum ErrorCode {
     ReferenceXObjectNotAllowed,
     /// Optional content (layers) issue
     OptionalContentIssue,
+    /// A PDF version, or a file structure (object streams, cross-reference
+    /// streams), later than the level is based on.
+    FileStructureNotAllowed,
+
+    // Unreadable content
+    /// A page, resource or content stream a check could not read, so the
+    /// check did not cover it — a failure, never a pass.
+    UnreadableContent,
 }
 
 impl fmt::Display for ErrorCode {
@@ -383,6 +432,7 @@ impl fmt::Display for ErrorCode {
             ErrorCode::MultimediaNotAllowed => "CONTENT-003",
             ErrorCode::ExternalContentNotAllowed => "CONTENT-004",
             ErrorCode::EncryptionNotAllowed => "CONTENT-005",
+            ErrorCode::AlternatePresentationNotAllowed => "CONTENT-006",
             ErrorCode::InvalidAnnotation => "ANNOT-001",
             ErrorCode::MissingAppearanceStream => "ANNOT-002",
             ErrorCode::InvalidAction => "ACTION-001",
@@ -392,6 +442,8 @@ impl fmt::Display for ErrorCode {
             ErrorCode::PostScriptNotAllowed => "XOBJ-001",
             ErrorCode::ReferenceXObjectNotAllowed => "XOBJ-002",
             ErrorCode::OptionalContentIssue => "OC-001",
+            ErrorCode::FileStructureNotAllowed => "FILE-003",
+            ErrorCode::UnreadableContent => "READ-001",
         };
         write!(f, "{}", code)
     }
@@ -457,7 +509,7 @@ pub enum WarningCode {
     /// (e.g. `Symbol`, `ZapfDingbats`). The PDF/A pipeline tracks
     /// this as a known limitation rather than a hard error so a
     /// document that's otherwise compliant doesn't fail solely
-    /// because of one unembeddable symbolic font. See issue #451.
+    /// because of one unembeddable symbolic font.
     KnownUnembeddableFont,
 }
 
@@ -480,6 +532,100 @@ impl fmt::Display for WarningCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every error code, kept exhaustive by the match below: adding a variant
+    /// fails to compile until it is listed here.
+    fn every_error_code() -> Vec<ErrorCode> {
+        use ErrorCode::*;
+        let all = vec![
+            MissingXmpMetadata,
+            MissingPdfaIdentification,
+            InvalidPdfaIdentification,
+            XmpMetadataMismatch,
+            FontNotEmbedded,
+            FontMissingTables,
+            FontInvalidEncoding,
+            FontMissingToUnicode,
+            DeviceColorWithoutIntent,
+            MissingOutputIntent,
+            InvalidIccProfile,
+            IccProfileVersionMismatch,
+            UnsupportedImageCompression,
+            InvalidImageColorSpace,
+            LzwCompressionNotAllowed,
+            MissingDocumentStructure,
+            InvalidStructureTree,
+            MissingLanguage,
+            TransparencyNotAllowed,
+            JavaScriptNotAllowed,
+            MultimediaNotAllowed,
+            ExternalContentNotAllowed,
+            EncryptionNotAllowed,
+            AlternatePresentationNotAllowed,
+            InvalidAnnotation,
+            MissingAppearanceStream,
+            InvalidAction,
+            LaunchActionNotAllowed,
+            EmbeddedFileNotAllowed,
+            MissingAfRelationship,
+            PostScriptNotAllowed,
+            ReferenceXObjectNotAllowed,
+            OptionalContentIssue,
+            FileStructureNotAllowed,
+            UnreadableContent,
+        ];
+        for code in &all {
+            match code {
+                MissingXmpMetadata
+                | MissingPdfaIdentification
+                | InvalidPdfaIdentification
+                | XmpMetadataMismatch
+                | FontNotEmbedded
+                | FontMissingTables
+                | FontInvalidEncoding
+                | FontMissingToUnicode
+                | DeviceColorWithoutIntent
+                | MissingOutputIntent
+                | InvalidIccProfile
+                | IccProfileVersionMismatch
+                | UnsupportedImageCompression
+                | InvalidImageColorSpace
+                | LzwCompressionNotAllowed
+                | MissingDocumentStructure
+                | InvalidStructureTree
+                | MissingLanguage
+                | TransparencyNotAllowed
+                | JavaScriptNotAllowed
+                | MultimediaNotAllowed
+                | ExternalContentNotAllowed
+                | EncryptionNotAllowed
+                | AlternatePresentationNotAllowed
+                | InvalidAnnotation
+                | MissingAppearanceStream
+                | InvalidAction
+                | LaunchActionNotAllowed
+                | EmbeddedFileNotAllowed
+                | MissingAfRelationship
+                | PostScriptNotAllowed
+                | ReferenceXObjectNotAllowed
+                | OptionalContentIssue
+                | FileStructureNotAllowed
+                | UnreadableContent => {},
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn test_no_two_error_codes_display_alike() {
+        let mut seen = std::collections::HashMap::new();
+        for code in every_error_code() {
+            let shown = code.to_string();
+            if let Some(other) = seen.insert(shown.clone(), code) {
+                panic!("{other:?} and {code:?} both display as {shown}");
+            }
+        }
+    }
 
     #[test]
     fn test_pdf_a_level_properties() {

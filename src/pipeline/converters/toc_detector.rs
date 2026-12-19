@@ -47,6 +47,27 @@ impl Default for TocDetector {
     }
 }
 
+/// Whether `c` is a glyph a dot leader is drawn with: the full stop, the
+/// bullet, the one- and two-dot leaders, the ellipsis, the middle dot and the
+/// midline ellipsis (U+22EF, common in East Asian contents pages).
+pub(crate) fn is_leader_glyph(c: char) -> bool {
+    matches!(c, '.' | '•' | '․' | '‥' | '…' | '·' | '⋯')
+}
+
+/// Whether `text` is a run of dot leaders: at least three leader glyphs and
+/// nothing else but whitespace. Bullets are not counted: a column of `•••`
+/// marks is a rating, not the fill between an entry and its page number.
+pub(crate) fn is_leader_run(text: &str) -> bool {
+    let text = text.trim();
+    text.chars()
+        .filter(|c| is_leader_glyph(*c) && *c != '•')
+        .count()
+        >= 3
+        && text
+            .chars()
+            .all(|c| (is_leader_glyph(c) && c != '•') || c.is_whitespace())
+}
+
 impl TocDetector {
     /// Create a new TOC detector with default settings
     pub fn new() -> Self {
@@ -190,18 +211,20 @@ impl TocDetector {
         // Pattern: non-dots + dots + non-dots(page number)
         let trimmed = text.trim();
 
-        // Find sequences of dots (3+ dots or dot-like glyphs)
+        // Find sequences of dots (3+ dots or dot-like glyphs). The run is
+        // counted in characters and cut in bytes: `start` is the byte offset
+        // of its first glyph and `end` the byte offset just past its last.
         let mut dot_start = None;
         let mut dot_end = None;
         let mut consecutive_dots = 0;
 
-        for (i, c) in trimmed.chars().enumerate() {
-            if c == '.' || c == '•' || c == '․' || c == '‥' || c == '…' {
+        for (i, c) in trimmed.char_indices() {
+            if is_leader_glyph(c) {
                 if consecutive_dots == 0 {
                     dot_start = Some(i);
                 }
                 consecutive_dots += 1;
-                dot_end = Some(i);
+                dot_end = Some(i + c.len_utf8());
             } else if consecutive_dots > 0 && dot_start.is_some() {
                 // Check if we've accumulated enough dots
                 if consecutive_dots >= self.min_dot_leader_length {
@@ -213,9 +236,9 @@ impl TocDetector {
 
         // If found sufficient dot leader, extract parts
         if let (Some(start), Some(end)) = (dot_start, dot_end) {
-            if end - start + 1 >= self.min_dot_leader_length {
+            if consecutive_dots >= self.min_dot_leader_length {
                 let text_part = trimmed[..start].trim().to_string();
-                let page_part = trimmed[end + 1..].trim().to_string();
+                let page_part = trimmed[end..].trim().to_string();
 
                 if !text_part.is_empty() {
                     return Some((text_part, page_part));
@@ -244,6 +267,31 @@ impl TocDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A title in a script of multi-byte characters is cut at its leader,
+    /// whatever the byte length of what comes before it.
+    #[test]
+    fn test_a_multi_byte_title_is_cut_at_its_leader() {
+        let detector = TocDetector::new();
+        for (line, title, page) in [
+            ("第一章A.....3", "第一章A", "3"),
+            ("Введение..........5", "Введение", "5"),
+            ("Résumé…………12", "Résumé", "12"),
+        ] {
+            let (text, number) = detector.extract_toc_parts(line).unwrap();
+            assert_eq!((text.as_str(), number.as_str()), (title, page), "{line}");
+        }
+    }
+
+    /// Middle dots and the midline ellipsis are leaders too.
+    #[test]
+    fn test_middle_dot_leaders_are_leaders() {
+        let detector = TocDetector::new();
+        for line in ["概要··········7", "概要⋯⋯⋯7"] {
+            let (text, number) = detector.extract_toc_parts(line).unwrap();
+            assert_eq!((text.as_str(), number.as_str()), ("概要", "7"), "{line}");
+        }
+    }
 
     #[test]
     fn test_extract_toc_parts_simple() {

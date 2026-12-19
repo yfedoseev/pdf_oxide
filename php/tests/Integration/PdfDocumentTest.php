@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace PdfOxide\Tests\Integration;
 
+use PdfOxide\DocumentInfo;
 use PdfOxide\Exceptions\InvalidStateException;
 use PdfOxide\Exceptions\IoException;
 use PdfOxide\Pdf;
@@ -49,6 +50,55 @@ final class PdfDocumentTest extends IntegrationTestCase
         $doc->close();
         $this->expectException(InvalidStateException::class);
         $doc->pageCount();
+    }
+
+    public function testDocumentInfoExposesTheInfoDictionary(): void
+    {
+        $doc = PdfDocument::open($this->fixture('simple.pdf'));
+        try {
+            $info = $doc->documentInfo();
+            $this->assertInstanceOf(DocumentInfo::class, $info);
+            $this->assertSame(
+                ['title', 'author', 'subject', 'keywords', 'creator', 'producer', 'creationDate', 'modificationDate'],
+                array_keys(get_object_vars($info)),
+            );
+        } finally {
+            $doc->close();
+        }
+    }
+
+    public function testViewerSettingsReadTheCatalogEntries(): void
+    {
+        $doc = PdfDocument::open($this->fixture('viewer_settings_open_action.pdf'));
+        try {
+            $settings = $doc->viewerSettings();
+            $this->assertSame('UseOutlines', $settings['page_mode']);
+            $this->assertSame('TwoColumnLeft', $settings['page_layout']);
+            $this->assertTrue($settings['preferences']['hide_toolbar']);
+            $this->assertTrue($settings['preferences']['right_to_left']);
+        } finally {
+            $doc->close();
+        }
+    }
+
+    public function testOpenActionIsTheDestinationTheDocumentOpensAt(): void
+    {
+        $doc = PdfDocument::open($this->fixture('viewer_settings_open_action.pdf'));
+        try {
+            // Key order is not part of the JSON object, so compare as maps.
+            $this->assertEquals(
+                ['kind' => 'destination', 'destination' => ['type' => 'explicit', 'page' => 0, 'fit' => 'Fit', 'params' => []]],
+                $doc->openAction(),
+            );
+        } finally {
+            $doc->close();
+        }
+        $plain = PdfDocument::open($this->fixture('simple.pdf'));
+        try {
+            $this->assertNull($plain->openAction());
+        } finally {
+            $plain->close();
+        }
     }
 
     public function testNonexistentFileThrowsIoException(): void
@@ -169,5 +219,24 @@ final class PdfDocumentTest extends IntegrationTestCase
         } finally {
             $doc->close();
         }
+    }
+
+    public function testOpeningFromBytesWritesNoTemporaryFile(): void
+    {
+        $bytes = file_get_contents($this->fixture('hello_structure.pdf'));
+        $before = glob(sys_get_temp_dir() . '/pdf_oxide_*') ?: [];
+        $doc = PdfDocument::openBytes($bytes);
+        try {
+            $this->assertGreaterThanOrEqual(1, $doc->pageCount());
+            $this->assertSame($before, glob(sys_get_temp_dir() . '/pdf_oxide_*') ?: []);
+        } finally {
+            $doc->close();
+        }
+    }
+
+    public function testOpeningGarbageBytesIsAParseError(): void
+    {
+        $this->expectException(\PdfOxide\Exceptions\ParseException::class);
+        PdfDocument::openBytes('this is not a pdf');
     }
 }

@@ -142,6 +142,22 @@ namespace PdfOxide.Core
         }
 
         /// <summary>
+        /// Register a named destination: <paramref name="name"/> goes to page
+        /// <paramref name="pageIndex"/> (0-based). A <see cref="PageBuilder.LinkNamed"/>
+        /// link must name a registered destination, or <see cref="Build"/>
+        /// fails rather than write a dead link.
+        /// </summary>
+        public DocumentBuilder NamedDestination(string name, int pageIndex)
+        {
+            ArgumentNullException.ThrowIfNull(name);
+            ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
+            CheckNoOpenPage();
+            NativeMethods.PdfDocumentBuilderNamedDestination(Handle, name, (nuint)pageIndex, out var ec);
+            ExceptionMapper.ThrowIfError(ec);
+            return this;
+        }
+
+        /// <summary>
         /// Enable PDF/UA-1 tagged PDF mode.
         /// Emits /MarkInfo, /StructTreeRoot, /Lang, and /ViewerPreferences
         /// in the catalog. Opt-in — no effect unless called. Bundle F-1/F-2.

@@ -8,15 +8,16 @@
 // and pure-Go toolchain builds at the cost of a small per-call dispatch
 // overhead compared to the cgo backend (pdf_oxide.go).
 //
-// Scope (v0.3.38): read-side PdfDocument API + a minimal PdfCreator
-// for tests. Editor, DocumentBuilder, barcodes, signatures, TSA,
-// rendering, forms, OCR, and other surfaces remain cgo-only for now
-// — constructing them under this build tag will yield a compile error
+// Scope: a documented subset of the cgo API (README, "purego backend") —
+// reading, the text creators, part of the editor (save, redaction,
+// sanitize, FDF/XFDF import), signing and signature reading. Everything
+// else is cgo-only: using it under this build tag is a compile error,
 // since the owning types/functions are tagged `//go:build cgo`.
 //
 // Runtime lookup:
 //
 //	PDF_OXIDE_LIB_PATH — if set, purego.Dlopen is called with that path.
+//	PDF_OXIDE_LIB_DIR  — else, the library under this directory, when present.
 //	Otherwise we search (in order):
 //	  $XDG_CACHE_HOME/pdf_oxide/v<ver>/lib/<GOOS_GOARCH>/libpdf_oxide.<ext>
 //	  <os.UserCacheDir>/pdf_oxide/v<ver>/lib/<GOOS_GOARCH>/libpdf_oxide.<ext>
@@ -70,6 +71,7 @@ func loadLib() error {
 		}
 		libHdl = handle
 		registerFFI(handle)
+		libErr = versionMismatch(goStringAndFree(ffiVersion()), path)
 	})
 	return libErr
 }
@@ -94,12 +96,28 @@ func libBasename() string {
 	return "libpdf_oxide" + libExtension()
 }
 
-// locateLib returns an absolute path to libpdf_oxide — PDF_OXIDE_LIB_PATH
-// first, then the installer's cache layout, then falls back to the system
-// loader (bare basename; Dlopen will use LD_LIBRARY_PATH / rpath).
+// locateLib returns the path of libpdf_oxide, looking where every binding
+// looks: PDF_OXIDE_LIB_PATH (the file; an error when it does not exist), then
+// PDF_OXIDE_LIB_DIR (a directory holding it), then the installer's cache
+// layout, then the system loader (bare basename; Dlopen will use
+// LD_LIBRARY_PATH / rpath).
 func locateLib() (string, error) {
 	if env := os.Getenv("PDF_OXIDE_LIB_PATH"); env != "" {
+		info, err := os.Stat(env)
+		if err != nil {
+			return "", fmt.Errorf("pdf_oxide: PDF_OXIDE_LIB_PATH is set to %s, which does not exist: %w", env, err)
+		}
+		if info.IsDir() {
+			return "", fmt.Errorf("pdf_oxide: PDF_OXIDE_LIB_PATH is set to %s, which is a directory; "+
+				"name the library file, or set PDF_OXIDE_LIB_DIR to the directory", env)
+		}
 		return env, nil
+	}
+	if dir := os.Getenv("PDF_OXIDE_LIB_DIR"); dir != "" {
+		candidate := filepath.Join(dir, libBasename())
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate, nil
+		}
 	}
 	// Match the installer's layout: <user-cache>/pdf_oxide/v<VER>/lib/<GOOS_GOARCH>/<libname>
 	// We don't know the version here, so we scan the directory for any vX.Y.Z.
@@ -123,6 +141,19 @@ func locateLib() (string, error) {
 	return libBasename(), nil
 }
 
+// versionMismatch reports why the library at path cannot be used with this
+// package: a library of another version (an exported development build in
+// PDF_OXIDE_LIB_PATH or PDF_OXIDE_LIB_DIR, a stale system copy) does not match
+// the functions this package binds, so it is refused rather than called.
+func versionMismatch(loaded, path string) error {
+	if loaded == bindingVersion {
+		return nil
+	}
+	return fmt.Errorf("pdf_oxide: the native library at %s is version %s, but this package is version %s; "+
+		"point PDF_OXIDE_LIB_PATH or PDF_OXIDE_LIB_DIR at a %s library, or unset them to use the installed one",
+		path, loaded, bindingVersion, bindingVersion)
+}
+
 // ─── FFI function table ──────────────────────────────────────────────────────
 //
 // Purego requires Go-native types in function signatures; cgo types like
@@ -140,6 +171,10 @@ var (
 	// purego forwards the same address without extra copies.
 	ffiFreeString func(p *byte)
 	ffiFreeBytes  func(p *byte)
+
+	// The reason behind the last failure on the calling OS thread.
+	ffiLastErrorMessage func() *byte
+	ffiVersion          func() *byte
 
 	// PdfDocument — read-side
 	ffiPdfDocumentOpen             func(path string, errCode *int32) uintptr
@@ -159,12 +194,12 @@ var (
 	ffiPdfDocumentToMarkdownAll    func(handle uintptr, errCode *int32) *byte
 	ffiPdfDocumentToHtmlAll        func(handle uintptr, errCode *int32) *byte
 	ffiPdfDocumentToPlainTextAll   func(handle uintptr, errCode *int32) *byte
-	// #517 comprehensive auto extraction (frozen JSON envelope).
+	// comprehensive auto extraction (frozen JSON envelope).
 	ffiPdfDocumentClassifyPage     func(handle uintptr, pageIndex int32, errCode *int32) *byte
 	ffiPdfDocumentClassifyDocument func(handle uintptr, errCode *int32) *byte
 	ffiPdfDocumentExtractTextAuto  func(handle uintptr, pageIndex int32, errCode *int32) *byte
 	ffiPdfDocumentExtractPageAuto  func(handle uintptr, pageIndex int32, optionsJSON string, errCode *int32) *byte
-	// #536 structure-tree-ordered structured extraction (JSON StructuredPage).
+	// structure-tree-ordered structured extraction (JSON StructuredPage).
 	ffiPdfDocumentExtractStructuredToJSON func(handle uintptr, pageIndex int32, errCode *int32) *byte
 	// Structured diagnostics — raw JSON array; `category` tokens are open-ended.
 	ffiPdfDocumentStructuredWarnings     func(handle uintptr, errCode *int32) *byte
@@ -206,21 +241,57 @@ var (
 	ffiSetLogLevel func(level int32)
 	ffiGetLogLevel func() int32
 
-	// OCR model provisioning (#519) — process-wide, no handle.
+	// OCR model provisioning — process-wide, no handle.
 	ffiPrefetchModels    func(languagesCSV string, errCode *int32) *byte
 	ffiModelManifest     func() *byte
 	ffiPrefetchAvailable func() int32
 
-	// Runtime crypto-governance policy (#230) — process-wide, no handle.
+	// Runtime crypto-governance policy — process-wide, no handle.
 	ffiCryptoSetPolicy func(spec string) int32
 	ffiCryptoPolicy    func() *byte
 	ffiCryptoInventory func() *byte
 	ffiCryptoCbom      func() *byte
 
-	// Split-by-bookmarks (#482) — plans against a PdfDocument handle.
+	// Split-by-bookmarks — plans against a PdfDocument handle.
 	ffiPdfDocumentPlanSplitByBookmarks func(handle uintptr, optionsJSON string, errCode *int32) *byte
 
-	// DocumentEditor + destructive redaction / sanitize (#231).
+	// Document information dictionary (/Info) as a JSON object.
+	ffiPdfDocumentGetInfoJSON func(handle uintptr, errCode *int32) *byte
+
+	// Catalog viewer settings and /OpenAction as JSON.
+	ffiPdfDocumentGetViewerSettings func(handle uintptr, errCode *int32) *byte
+	ffiPdfDocumentGetOpenAction     func(handle uintptr, errCode *int32) *byte
+
+	// Document and page reads, conversions with options, chars and
+	// elements in a reading order.
+	ffiPdfDocumentReadJSON                 func(handle uintptr, name string, pageIndex int32, arg *byte, errCode *int32) *byte
+	ffiPdfDocumentToMarkdownWithOptions    func(handle uintptr, pageIndex int32, opts string, errCode *int32) *byte
+	ffiPdfDocumentToHTMLWithOptions        func(handle uintptr, pageIndex int32, opts string, errCode *int32) *byte
+	ffiPdfDocumentToPlainTextWithOptions   func(handle uintptr, pageIndex int32, opts string, errCode *int32) *byte
+	ffiPdfDocumentToMarkdownAllWithOptions func(handle uintptr, opts string, errCode *int32) *byte
+	ffiPdfDocumentToHTMLAllWithOptions     func(handle uintptr, opts string, errCode *int32) *byte
+	ffiPdfDocumentToPlainTextAllWithOpts   func(handle uintptr, opts string, errCode *int32) *byte
+	ffiPdfPageGetElementsWithReadingOrder  func(handle uintptr, pageIndex int32, order int32, errCode *int32) uintptr
+	ffiPdfDocumentExtractCharsWithOrder    func(handle uintptr, pageIndex int32, order int32, errCode *int32) uintptr
+	ffiPdfOxideCharCount                   func(chars uintptr) int32
+	ffiPdfOxideCharGetChar                 func(chars uintptr, index int32, errCode *int32) uint32
+	ffiPdfOxideCharGetBbox                 func(chars uintptr, index int32, x, y, w, h *float32, errCode *int32)
+	ffiPdfOxideCharGetFontName             func(chars uintptr, index int32, errCode *int32) *byte
+	ffiPdfOxideCharGetFontSize             func(chars uintptr, index int32, errCode *int32) float32
+	ffiPdfOxideCharGetSynthetic            func(chars uintptr, index int32, errCode *int32) bool
+	ffiPdfOxideCharGetAscent               func(chars uintptr, index int32, errCode *int32) float32
+	ffiPdfOxideCharGetDescent              func(chars uintptr, index int32, errCode *int32) float32
+	ffiPdfOxideCharGetRenderedAdvance      func(chars uintptr, index int32, errCode *int32) float32
+	ffiPdfOxideCharGetMatrix               func(chars uintptr, index int32, out *float32, errCode *int32) bool
+	ffiPdfOxideCharGetSequence             func(chars uintptr, index int32, errCode *int32) uint64
+	ffiPdfOxideCharGetFontAscent           func(chars uintptr, index int32, out *float32, errCode *int32) bool
+	ffiPdfOxideCharGetFontDescent          func(chars uintptr, index int32, out *float32, errCode *int32) bool
+	ffiPdfOxideCharGetColor                func(chars uintptr, index int32, outRGB *float32, errCode *int32) bool
+	ffiPdfOxideCharGetStrokeColor          func(chars uintptr, index int32, outRGB *float32, errCode *int32) bool
+	ffiPdfOxideCharGetRenderMode           func(chars uintptr, index int32, errCode *int32) uint8
+	ffiPdfOxideCharListFree                func(chars uintptr)
+
+	// DocumentEditor + destructive redaction / sanitize.
 	ffiDocumentEditorOpen          func(path string, errCode *int32) uintptr
 	ffiDocumentEditorOpenFromBytes func(data []byte, length uintptr, errCode *int32) uintptr
 	ffiDocumentEditorSaveToBytes   func(handle uintptr, outLen *uintptr, errCode *int32) *byte
@@ -231,11 +302,12 @@ var (
 	ffiRedactionApply              func(handle uintptr, scrub bool, r, g, b float64, errCode *int32) int32
 	ffiRedactionScrubMetadata      func(handle uintptr, errCode *int32) int32
 
-	// PAdES signing + DSS read side (#235).
+	// PAdES signing + DSS read side.
 	ffiCertificateLoadFromBytes func(certBytes []byte, certLen int32, password string, errCode *int32) uintptr
 	ffiCertificateLoadFromPem   func(certPem, keyPem string, errCode *int32) uintptr
 	ffiCertificateFree          func(handle uintptr)
 	ffiSignBytes                func(pdf []byte, pdfLen uintptr, cert uintptr, reason, location string, outLen *uintptr, errCode *int32) *byte
+	ffiSignBytesIntoField       func(pdf []byte, pdfLen uintptr, cert uintptr, field string, reason, location *byte, outLen *uintptr, errCode *int32) *byte
 	// 5-arg struct-options variant. The 18-arg pdf_sign_bytes_pades
 	// exceeds purego's SysV/AMD64 argument limit (panics at
 	// registration), so the purego backend uses the collapsed
@@ -249,6 +321,14 @@ var (
 	ffiSignatureFree             func(handle uintptr)
 	ffiDocumentGetDss            func(handle uintptr, errCode *int32) uintptr
 	ffiDocumentHasTimestamp      func(handle uintptr, errCode *int32) int32
+	ffiDocumentSign              func(handle, cert uintptr, reason, location string, errCode *int32) int32
+	ffiDocumentGetSourceBytes    func(handle uintptr, outLen *uintptr, errCode *int32) *byte
+	ffiDocumentVerifyAllSigs     func(handle uintptr, errCode *int32) int32
+	ffiDocumentEraseHeader       func(handle uintptr, page int32, errCode *int32) int32
+	ffiDocumentEraseFooter       func(handle uintptr, page int32, errCode *int32) int32
+	ffiDocumentEraseArtifacts    func(handle uintptr, page int32, errCode *int32) int32
+	ffiEditorImportFdfBytes      func(handle uintptr, data []byte, length uintptr, errCode *int32) int32
+	ffiEditorImportXfdfBytes     func(handle uintptr, data []byte, length uintptr, errCode *int32) int32
 	ffiDssCertCount              func(dss uintptr) int32
 	ffiDssCrlCount               func(dss uintptr) int32
 	ffiDssOcspCount              func(dss uintptr) int32
@@ -264,6 +344,8 @@ func registerFFI(lib uintptr) {
 		purego.RegisterLibFunc(target, lib, name)
 	}
 	r(&ffiFreeString, "free_string")
+	r(&ffiVersion, "pdf_oxide_version")
+	r(&ffiLastErrorMessage, "pdf_oxide_last_error_message")
 	r(&ffiFreeBytes, "free_bytes")
 
 	r(&ffiPdfDocumentOpen, "pdf_document_open")
@@ -331,6 +413,35 @@ func registerFFI(lib uintptr) {
 	r(&ffiCryptoCbom, "pdf_oxide_crypto_cbom")
 
 	r(&ffiPdfDocumentPlanSplitByBookmarks, "pdf_document_plan_split_by_bookmarks")
+	r(&ffiPdfDocumentGetInfoJSON, "pdf_document_get_info_json")
+	r(&ffiPdfDocumentGetViewerSettings, "pdf_document_get_viewer_settings")
+	r(&ffiPdfDocumentGetOpenAction, "pdf_document_get_open_action")
+	r(&ffiPdfDocumentReadJSON, "pdf_document_read_json")
+	r(&ffiPdfDocumentToMarkdownWithOptions, "pdf_document_to_markdown_with_options")
+	r(&ffiPdfDocumentToHTMLWithOptions, "pdf_document_to_html_with_options")
+	r(&ffiPdfDocumentToPlainTextWithOptions, "pdf_document_to_plain_text_with_options")
+	r(&ffiPdfDocumentToMarkdownAllWithOptions, "pdf_document_to_markdown_all_with_options")
+	r(&ffiPdfDocumentToHTMLAllWithOptions, "pdf_document_to_html_all_with_options")
+	r(&ffiPdfDocumentToPlainTextAllWithOpts, "pdf_document_to_plain_text_all_with_options")
+	r(&ffiPdfPageGetElementsWithReadingOrder, "pdf_page_get_elements_with_reading_order")
+	r(&ffiPdfDocumentExtractCharsWithOrder, "pdf_document_extract_chars_with_reading_order")
+	r(&ffiPdfOxideCharCount, "pdf_oxide_char_count")
+	r(&ffiPdfOxideCharGetChar, "pdf_oxide_char_get_char")
+	r(&ffiPdfOxideCharGetBbox, "pdf_oxide_char_get_bbox")
+	r(&ffiPdfOxideCharGetFontName, "pdf_oxide_char_get_font_name")
+	r(&ffiPdfOxideCharGetFontSize, "pdf_oxide_char_get_font_size")
+	r(&ffiPdfOxideCharGetSynthetic, "pdf_oxide_char_get_synthetic")
+	r(&ffiPdfOxideCharGetAscent, "pdf_oxide_char_get_ascent")
+	r(&ffiPdfOxideCharGetDescent, "pdf_oxide_char_get_descent")
+	r(&ffiPdfOxideCharGetRenderedAdvance, "pdf_oxide_char_get_rendered_advance")
+	r(&ffiPdfOxideCharGetMatrix, "pdf_oxide_char_get_matrix")
+	r(&ffiPdfOxideCharGetSequence, "pdf_oxide_char_get_sequence")
+	r(&ffiPdfOxideCharGetFontAscent, "pdf_oxide_char_get_font_ascent")
+	r(&ffiPdfOxideCharGetFontDescent, "pdf_oxide_char_get_font_descent")
+	r(&ffiPdfOxideCharGetColor, "pdf_oxide_char_get_color")
+	r(&ffiPdfOxideCharGetStrokeColor, "pdf_oxide_char_get_stroke_color")
+	r(&ffiPdfOxideCharGetRenderMode, "pdf_oxide_char_get_render_mode")
+	r(&ffiPdfOxideCharListFree, "pdf_oxide_char_list_free")
 
 	r(&ffiDocumentEditorOpen, "document_editor_open")
 	r(&ffiDocumentEditorOpenFromBytes, "document_editor_open_from_bytes")
@@ -346,6 +457,7 @@ func registerFFI(lib uintptr) {
 	r(&ffiCertificateLoadFromPem, "pdf_certificate_load_from_pem")
 	r(&ffiCertificateFree, "pdf_certificate_free")
 	r(&ffiSignBytes, "pdf_sign_bytes")
+	r(&ffiSignBytesIntoField, "pdf_sign_bytes_into_field")
 	r(&ffiSignBytesPadesOpts, "pdf_sign_bytes_pades_opts")
 	r(&ffiDocumentGetSignatureCount, "pdf_document_get_signature_count")
 	r(&ffiDocumentGetSignature, "pdf_document_get_signature")
@@ -353,6 +465,14 @@ func registerFFI(lib uintptr) {
 	r(&ffiSignatureFree, "pdf_signature_free")
 	r(&ffiDocumentGetDss, "pdf_document_get_dss")
 	r(&ffiDocumentHasTimestamp, "pdf_document_has_timestamp")
+	r(&ffiDocumentSign, "pdf_document_sign")
+	r(&ffiDocumentGetSourceBytes, "pdf_document_get_source_bytes")
+	r(&ffiDocumentVerifyAllSigs, "pdf_document_verify_all_signatures")
+	r(&ffiDocumentEraseHeader, "pdf_document_erase_header")
+	r(&ffiDocumentEraseFooter, "pdf_document_erase_footer")
+	r(&ffiDocumentEraseArtifacts, "pdf_document_erase_artifacts")
+	r(&ffiEditorImportFdfBytes, "pdf_editor_import_fdf_bytes")
+	r(&ffiEditorImportXfdfBytes, "pdf_editor_import_xfdf_bytes")
 	r(&ffiDssCertCount, "pdf_dss_cert_count")
 	r(&ffiDssCrlCount, "pdf_dss_crl_count")
 	r(&ffiDssOcspCount, "pdf_dss_ocsp_count")
@@ -361,6 +481,15 @@ func registerFFI(lib uintptr) {
 	r(&ffiDssGetCrl, "pdf_dss_get_crl")
 	r(&ffiDssGetOcsp, "pdf_dss_get_ocsp")
 	r(&ffiDssFree, "pdf_dss_free")
+}
+
+// nativeReason is the reason the core gave for the last failure on this OS
+// thread, or "" when it gave none (or the library is not loaded).
+func nativeReason() string {
+	if ffiLastErrorMessage == nil {
+		return ""
+	}
+	return goStringAndFree(ffiLastErrorMessage())
 }
 
 // goStringAndFree copies a NUL-terminated C string at p into a Go string and
@@ -393,7 +522,30 @@ type PdfDocument struct {
 	closed bool
 }
 
+// newPdfDocument wraps an open native handle. The finalizer is only a backstop
+// for a forgotten Close; callers should still close the document themselves.
+func newPdfDocument(handle uintptr) *PdfDocument {
+	doc := &PdfDocument{handle: handle}
+	runtime.SetFinalizer(doc, finalizeDocument)
+	return doc
+}
+
+// finalizeDocument closes a document its owner forgot to close.
+func finalizeDocument(doc *PdfDocument) { _ = doc.Close() }
+
 func (doc *PdfDocument) acquireRead() error {
+	doc.mu.RLock()
+	if doc.closed {
+		doc.mu.RUnlock()
+		return ErrDocumentClosed
+	}
+	return nil
+}
+
+// acquireWrite takes the exclusive lock and checks the document is open, for
+// the calls whose C ABI functions take the document mutably. Caller must call
+// doc.mu.Unlock() when done.
+func (doc *PdfDocument) acquireWrite() error {
 	doc.mu.Lock()
 	if doc.closed {
 		doc.mu.Unlock()
@@ -404,6 +556,7 @@ func (doc *PdfDocument) acquireRead() error {
 
 // Open opens a PDF document from file path.
 func Open(path string) (*PdfDocument, error) {
+	defer lockOSThread()()
 	if err := loadLib(); err != nil {
 		return nil, err
 	}
@@ -415,11 +568,12 @@ func Open(path string) (*PdfDocument, error) {
 	if h == 0 {
 		return nil, fmt.Errorf("pdf_oxide: failed to open document: %w", ErrInternal)
 	}
-	return &PdfDocument{handle: h}, nil
+	return newPdfDocument(h), nil
 }
 
 // OpenFromBytes opens a PDF document from an in-memory byte slice.
 func OpenFromBytes(data []byte) (*PdfDocument, error) {
+	defer lockOSThread()()
 	if err := loadLib(); err != nil {
 		return nil, err
 	}
@@ -434,23 +588,29 @@ func OpenFromBytes(data []byte) (*PdfDocument, error) {
 	if h == 0 {
 		return nil, fmt.Errorf("pdf_oxide: failed to open document from bytes: %w", ErrInternal)
 	}
-	return &PdfDocument{handle: h}, nil
+	return newPdfDocument(h), nil
 }
 
 // OpenWithPassword opens an encrypted PDF document with the given password.
 func OpenWithPassword(path, password string) (*PdfDocument, error) {
+	defer lockOSThread()()
 	if err := loadLib(); err != nil {
 		return nil, err
 	}
 	var ec int32
 	h := ffiPdfDocumentOpenWithPassword(path, password, &ec)
+	if ec == 1 {
+		// The library refuses a password that opens the document with
+		// neither its user nor its owner password with code 1.
+		return nil, fmt.Errorf("%w: %v", ErrInvalidPassword, ffiErrorFromInt(int(ec)))
+	}
 	if ec != 0 {
 		return nil, ffiErrorFromInt(int(ec))
 	}
 	if h == 0 {
 		return nil, fmt.Errorf("pdf_oxide: failed to open document: %w", ErrInternal)
 	}
-	return &PdfDocument{handle: h}, nil
+	return newPdfDocument(h), nil
 }
 
 // Close releases document resources. Safe to call multiple times.
@@ -467,17 +627,18 @@ func (doc *PdfDocument) Close() error {
 
 // IsClosed returns whether the document is closed.
 func (doc *PdfDocument) IsClosed() bool {
-	doc.mu.Lock()
-	defer doc.mu.Unlock()
+	doc.mu.RLock()
+	defer doc.mu.RUnlock()
 	return doc.closed
 }
 
 // PageCount returns the number of pages in the document.
 func (doc *PdfDocument) PageCount() (int, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return 0, err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	n := ffiPdfDocumentGetPageCount(doc.handle, &ec)
 	if ec != 0 {
@@ -491,7 +652,7 @@ func (doc *PdfDocument) Version() (uint8, uint8, error) {
 	if err := doc.acquireRead(); err != nil {
 		return 0, 0, err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var major, minor uint8
 	ffiPdfDocumentGetVersion(doc.handle, &major, &minor)
 	return major, minor, nil
@@ -502,7 +663,7 @@ func (doc *PdfDocument) HasStructureTree() (bool, error) {
 	if err := doc.acquireRead(); err != nil {
 		return false, err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	return ffiPdfDocumentHasStructureTree(doc.handle), nil
 }
 
@@ -511,12 +672,13 @@ func (doc *PdfDocument) IsEncrypted() (bool, error) {
 	if err := doc.acquireRead(); err != nil {
 		return false, err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	return ffiPdfDocumentIsEncrypted(doc.handle), nil
 }
 
 // Authenticate attempts to decrypt the document with the given password.
 func (doc *PdfDocument) Authenticate(password string) (bool, error) {
+	defer lockOSThread()()
 	doc.mu.Lock()
 	defer doc.mu.Unlock()
 	if doc.closed {
@@ -532,10 +694,11 @@ func (doc *PdfDocument) Authenticate(password string) (bool, error) {
 
 // ExtractText extracts plain text from the given page (0-based).
 func (doc *PdfDocument) ExtractText(pageIndex int) (string, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return "", err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	p := ffiPdfDocumentExtractText(doc.handle, int32(pageIndex), &ec)
 	if ec != 0 {
@@ -546,10 +709,11 @@ func (doc *PdfDocument) ExtractText(pageIndex int) (string, error) {
 
 // ExtractAllText extracts plain text from every page, concatenated.
 func (doc *PdfDocument) ExtractAllText() (string, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return "", err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	p := ffiPdfDocumentExtractAllText(doc.handle, &ec)
 	if ec != 0 {
@@ -558,13 +722,14 @@ func (doc *PdfDocument) ExtractAllText() (string, error) {
 	return goStringAndFree(p), nil
 }
 
-// ClassifyPage — see the cgo backend for docs (#517). Signature-
+// ClassifyPage — see the cgo backend for docs. Signature-
 // identical so the build-tag split is transparent.
 func (doc *PdfDocument) ClassifyPage(pageIndex int) (string, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return "", err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	if pageIndex < 0 {
 		return "", ErrInvalidPageIndex
 	}
@@ -576,12 +741,13 @@ func (doc *PdfDocument) ClassifyPage(pageIndex int) (string, error) {
 	return goStringAndFree(p), nil
 }
 
-// ClassifyDocument — JSON DocumentClassification (#517).
+// ClassifyDocument — JSON DocumentClassification.
 func (doc *PdfDocument) ClassifyDocument() (string, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return "", err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	p := ffiPdfDocumentClassifyDocument(doc.handle, &ec)
 	if ec != 0 {
@@ -590,14 +756,15 @@ func (doc *PdfDocument) ClassifyDocument() (string, error) {
 	return goStringAndFree(p), nil
 }
 
-// StructuredWarnings — raw JSON array of structured diagnostics ("[]" when
+// StructuredWarningsJSON — raw JSON array of structured diagnostics ("[]" when
 // there are none). Non-destructive; `category` tokens are open-ended, so
 // callers must tolerate ones they do not know.
-func (doc *PdfDocument) StructuredWarnings() (string, error) {
+func (doc *PdfDocument) StructuredWarningsJSON() (string, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return "", err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	p := ffiPdfDocumentStructuredWarnings(doc.handle, &ec)
 	if ec != 0 {
@@ -606,12 +773,13 @@ func (doc *PdfDocument) StructuredWarnings() (string, error) {
 	return goStringAndFree(p), nil
 }
 
-// TakeStructuredWarnings — as StructuredWarnings, but drains the entries.
-func (doc *PdfDocument) TakeStructuredWarnings() (string, error) {
+// TakeStructuredWarningsJSON — as StructuredWarningsJSON, but drains the entries.
+func (doc *PdfDocument) TakeStructuredWarningsJSON() (string, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return "", err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	p := ffiPdfDocumentTakeStructuredWarnings(doc.handle, &ec)
 	if ec != 0 {
@@ -620,12 +788,13 @@ func (doc *PdfDocument) TakeStructuredWarnings() (string, error) {
 	return goStringAndFree(p), nil
 }
 
-// ExtractTextAuto — graceful text-vs-OCR (#513/#517).
+// ExtractTextAuto — graceful text-vs-OCR.
 func (doc *PdfDocument) ExtractTextAuto(pageIndex int) (string, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return "", err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	if pageIndex < 0 {
 		return "", ErrInvalidPageIndex
 	}
@@ -637,12 +806,13 @@ func (doc *PdfDocument) ExtractTextAuto(pageIndex int) (string, error) {
 	return goStringAndFree(p), nil
 }
 
-// ExtractPageAuto — JSON PageExtraction; functional options (#517).
+// ExtractPageAuto — JSON PageExtraction; functional options.
 func (doc *PdfDocument) ExtractPageAuto(pageIndex int, opts ...AutoOption) (string, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return "", err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	if pageIndex < 0 {
 		return "", ErrInvalidPageIndex
 	}
@@ -657,12 +827,13 @@ func (doc *PdfDocument) ExtractPageAuto(pageIndex int, opts ...AutoOption) (stri
 // ExtractStructured returns a structure-tree-ordered extraction of the page
 // as a JSON StructuredPage string ({page_index, page_width, page_height,
 // regions:[{kind, text, bbox, spans, column_index}]}). Callers unmarshal the
-// JSON themselves (#536).
+// JSON themselves.
 func (doc *PdfDocument) ExtractStructured(page int) (string, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return "", err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	if page < 0 {
 		return "", ErrInvalidPageIndex
 	}
@@ -676,10 +847,11 @@ func (doc *PdfDocument) ExtractStructured(page int) (string, error) {
 
 // ToMarkdown renders the given page as Markdown.
 func (doc *PdfDocument) ToMarkdown(pageIndex int) (string, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return "", err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	p := ffiPdfDocumentToMarkdown(doc.handle, int32(pageIndex), &ec)
 	if ec != 0 {
@@ -690,10 +862,11 @@ func (doc *PdfDocument) ToMarkdown(pageIndex int) (string, error) {
 
 // ToHtml renders the given page as HTML.
 func (doc *PdfDocument) ToHtml(pageIndex int) (string, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return "", err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	p := ffiPdfDocumentToHtml(doc.handle, int32(pageIndex), &ec)
 	if ec != 0 {
@@ -704,10 +877,11 @@ func (doc *PdfDocument) ToHtml(pageIndex int) (string, error) {
 
 // ToPlainText renders the given page as plain text.
 func (doc *PdfDocument) ToPlainText(pageIndex int) (string, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return "", err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	p := ffiPdfDocumentToPlainText(doc.handle, int32(pageIndex), &ec)
 	if ec != 0 {
@@ -718,10 +892,11 @@ func (doc *PdfDocument) ToPlainText(pageIndex int) (string, error) {
 
 // ToMarkdownAll renders all pages as Markdown, concatenated.
 func (doc *PdfDocument) ToMarkdownAll() (string, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return "", err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	p := ffiPdfDocumentToMarkdownAll(doc.handle, &ec)
 	if ec != 0 {
@@ -732,10 +907,11 @@ func (doc *PdfDocument) ToMarkdownAll() (string, error) {
 
 // ToHtmlAll renders all pages as HTML, concatenated.
 func (doc *PdfDocument) ToHtmlAll() (string, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return "", err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	p := ffiPdfDocumentToHtmlAll(doc.handle, &ec)
 	if ec != 0 {
@@ -746,10 +922,11 @@ func (doc *PdfDocument) ToHtmlAll() (string, error) {
 
 // ToPlainTextAll renders all pages as plain text, concatenated.
 func (doc *PdfDocument) ToPlainTextAll() (string, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return "", err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	p := ffiPdfDocumentToPlainTextAll(doc.handle, &ec)
 	if ec != 0 {
@@ -816,6 +993,7 @@ type PdfCreator struct {
 
 // FromMarkdown builds a PDF from a Markdown string.
 func FromMarkdown(markdown string) (*PdfCreator, error) {
+	defer lockOSThread()()
 	if err := loadLib(); err != nil {
 		return nil, err
 	}
@@ -830,11 +1008,14 @@ func FromMarkdown(markdown string) (*PdfCreator, error) {
 	if h == 0 {
 		return nil, fmt.Errorf("pdf_oxide: failed to create pdf from markdown: %w", ErrInternal)
 	}
-	return &PdfCreator{handle: h}, nil
+	pc := &PdfCreator{handle: h}
+	runtime.SetFinalizer(pc, func(pc *PdfCreator) { _ = pc.Close() })
+	return pc, nil
 }
 
 // FromHtml builds a PDF from an HTML string.
 func FromHtml(html string) (*PdfCreator, error) {
+	defer lockOSThread()()
 	if err := loadLib(); err != nil {
 		return nil, err
 	}
@@ -849,11 +1030,14 @@ func FromHtml(html string) (*PdfCreator, error) {
 	if h == 0 {
 		return nil, fmt.Errorf("pdf_oxide: failed to create pdf from html: %w", ErrInternal)
 	}
-	return &PdfCreator{handle: h}, nil
+	pc := &PdfCreator{handle: h}
+	runtime.SetFinalizer(pc, func(pc *PdfCreator) { _ = pc.Close() })
+	return pc, nil
 }
 
 // FromText builds a PDF from a plain text string.
 func FromText(text string) (*PdfCreator, error) {
+	defer lockOSThread()()
 	if err := loadLib(); err != nil {
 		return nil, err
 	}
@@ -868,11 +1052,14 @@ func FromText(text string) (*PdfCreator, error) {
 	if h == 0 {
 		return nil, fmt.Errorf("pdf_oxide: failed to create pdf from text: %w", ErrInternal)
 	}
-	return &PdfCreator{handle: h}, nil
+	pc := &PdfCreator{handle: h}
+	runtime.SetFinalizer(pc, func(pc *PdfCreator) { _ = pc.Close() })
+	return pc, nil
 }
 
 // Save writes the generated PDF to disk.
 func (c *PdfCreator) Save(path string) error {
+	defer lockOSThread()()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -891,6 +1078,7 @@ func (c *PdfCreator) Save(path string) error {
 
 // PageCount returns how many pages the generated PDF contains.
 func (c *PdfCreator) PageCount() (int, error) {
+	defer lockOSThread()()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -922,6 +1110,7 @@ func (c *PdfCreator) Close() error {
 // decode the returned C string into dst, free_string the C pointer, and
 // forward any error_code from the extractor.
 func unmarshalListJSON(p *byte, ec int32, dst any) error {
+	defer lockOSThread()()
 	if ec != 0 {
 		return ffiErrorFromInt(int(ec))
 	}
@@ -938,10 +1127,11 @@ func unmarshalListJSON(p *byte, ec int32, dst any) error {
 // Fonts returns all fonts embedded in or used by the given page. One FFI
 // call per page — the list is JSON-encoded on the Rust side.
 func (doc *PdfDocument) Fonts(pageIndex int) ([]Font, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return nil, err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	h := ffiPdfDocumentGetEmbeddedFonts(doc.handle, int32(pageIndex), &ec)
 	if ec != 0 {
@@ -963,10 +1153,11 @@ func (doc *PdfDocument) Fonts(pageIndex int) ([]Font, error) {
 
 // Annotations returns all annotations on the given page.
 func (doc *PdfDocument) Annotations(pageIndex int) ([]Annotation, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return nil, err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	h := ffiPdfDocumentGetPageAnnotations(doc.handle, int32(pageIndex), &ec)
 	if ec != 0 {
@@ -989,12 +1180,20 @@ func (doc *PdfDocument) Annotations(pageIndex int) ([]Annotation, error) {
 // PageElements returns all layout elements (text spans with bbox) on the
 // given page.
 func (doc *PdfDocument) PageElements(pageIndex int) ([]Element, error) {
+	return doc.PageElementsWithReadingOrder(pageIndex, ReadingOrderTopToBottom)
+}
+
+// PageElementsWithReadingOrder returns a page's text-span elements in the
+// given order; ReadingOrderContentStream gives one span per text run,
+// unmerged, in drawing order (each Element's Sequence).
+func (doc *PdfDocument) PageElementsWithReadingOrder(pageIndex int, order ReadingOrder) ([]Element, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return nil, err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
-	h := ffiPdfPageGetElements(doc.handle, int32(pageIndex), &ec)
+	h := ffiPdfPageGetElementsWithReadingOrder(doc.handle, int32(pageIndex), int32(order), &ec)
 	if ec != 0 {
 		return nil, ffiErrorFromInt(int(ec))
 	}
@@ -1014,10 +1213,11 @@ func (doc *PdfDocument) PageElements(pageIndex int) ([]Element, error) {
 
 // SearchPage searches the given page for `term` and returns all matches.
 func (doc *PdfDocument) SearchPage(pageIndex int, term string, caseSensitive bool) ([]SearchResult, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return nil, err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	h := ffiPdfDocumentSearchPage(doc.handle, int32(pageIndex), term, caseSensitive, &ec)
 	if ec != 0 {
@@ -1039,10 +1239,11 @@ func (doc *PdfDocument) SearchPage(pageIndex int, term string, caseSensitive boo
 
 // SearchAll searches the whole document for `term`.
 func (doc *PdfDocument) SearchAll(term string, caseSensitive bool) ([]SearchResult, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return nil, err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	h := ffiPdfDocumentSearchAll(doc.handle, term, caseSensitive, &ec)
 	if ec != 0 {
@@ -1065,10 +1266,11 @@ func (doc *PdfDocument) SearchAll(term string, caseSensitive bool) ([]SearchResu
 // PrepareSearch builds the search index for every page up front, instead
 // of the lazy per-page build SearchPage/SearchAll otherwise do on first use.
 func (doc *PdfDocument) PrepareSearch() error {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	ffiPdfDocumentPrepareSearch(doc.handle, &ec)
 	if ec != 0 {
@@ -1080,10 +1282,11 @@ func (doc *PdfDocument) PrepareSearch() error {
 // ClearSearchIndex drops the cached search index, if any, freeing its
 // memory. SearchPage/SearchAll rebuild it lazily on next use.
 func (doc *PdfDocument) ClearSearchIndex() error {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	ffiPdfDocumentClearSearchIndex(doc.handle, &ec)
 	if ec != 0 {
@@ -1096,10 +1299,11 @@ func (doc *PdfDocument) ClearSearchIndex() error {
 
 // PageWidth returns the given page's width in PDF points.
 func (doc *PdfDocument) PageWidth(pageIndex int) (float32, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return 0, err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	w := ffiPdfPageGetWidth(doc.handle, int32(pageIndex), &ec)
 	if ec != 0 {
@@ -1110,10 +1314,11 @@ func (doc *PdfDocument) PageWidth(pageIndex int) (float32, error) {
 
 // PageHeight returns the given page's height in PDF points.
 func (doc *PdfDocument) PageHeight(pageIndex int) (float32, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return 0, err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	h := ffiPdfPageGetHeight(doc.handle, int32(pageIndex), &ec)
 	if ec != 0 {
@@ -1124,10 +1329,11 @@ func (doc *PdfDocument) PageHeight(pageIndex int) (float32, error) {
 
 // PageRotation returns the rotation (degrees) of the given page.
 func (doc *PdfDocument) PageRotation(pageIndex int) (int, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return 0, err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	r := ffiPdfPageGetRotation(doc.handle, int32(pageIndex), &ec)
 	if ec != 0 {
@@ -1154,7 +1360,7 @@ func GetLogLevel() LogLevel {
 	return LogLevel(ffiGetLogLevel())
 }
 
-// ─── OCR model provisioning (#519) ───────────────────────────────────────────
+// ─── OCR model provisioning ───────────────────────────────────────────
 
 // PrefetchModels downloads the shared OCR detector plus the
 // recognition model and dictionary for each requested language code
@@ -1165,6 +1371,7 @@ func GetLogLevel() LogLevel {
 // without it the cache dir is still created (no fetch) — query
 // PrefetchAvailable. The signature matches the cgo backend exactly.
 func PrefetchModels(langs ...string) (string, error) {
+	defer lockOSThread()()
 	if err := loadLib(); err != nil {
 		return "", err
 	}
@@ -1215,7 +1422,7 @@ func goBytesAndFree(p *byte, n int) []byte {
 	return out
 }
 
-// ─── Runtime crypto-governance policy (#230) ─────────────────────────────────
+// ─── Runtime crypto-governance policy ─────────────────────────────────
 
 // SetCryptoPolicy installs the process-wide runtime crypto policy from
 // its grammar string ("compat"|"strict"|"fips-strict"[;…]). Fail-closed:
@@ -1269,7 +1476,7 @@ func CryptoInventory() []string {
 }
 
 // CryptoCBOM returns a CycloneDX 1.6 Cryptographic Bill of Materials
-// (JSON) of the algorithms exercised so far this process (#230).
+// (JSON) of the algorithms exercised so far this process.
 // Signature matches the cgo backend.
 func CryptoCBOM() string {
 	if err := loadLib(); err != nil {
@@ -1291,9 +1498,9 @@ func splitCSV(s string) []string {
 	return out
 }
 
-// ─── Split a PDF by bookmarks (#482) ─────────────────────────────────────────
+// ─── Split a PDF by bookmarks ─────────────────────────────────────────
 
-// SplitSegment is one planned output segment of a bookmark split (#482).
+// SplitSegment is one planned output segment of a bookmark split.
 type SplitSegment struct {
 	Index     int     `json:"index"`
 	StartPage int     `json:"start_page"`
@@ -1313,13 +1520,14 @@ type SplitByBookmarksOptions struct {
 }
 
 // PlanSplitByBookmarks plans (does not produce) a split of the document
-// at outline/bookmark boundaries (#482), mirroring the core
+// at outline/bookmark boundaries, mirroring the core
 // plan_split_by_bookmarks.
 func (doc *PdfDocument) PlanSplitByBookmarks(opts SplitByBookmarksOptions) ([]SplitSegment, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return nil, err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	optJSON, err := json.Marshal(map[string]interface{}{
 		"title_prefix":         opts.TitlePrefix,
 		"ignore_case":          opts.IgnoreCase,
@@ -1342,7 +1550,61 @@ func (doc *PdfDocument) PlanSplitByBookmarks(opts SplitByBookmarksOptions) ([]Sp
 	return segs, nil
 }
 
-// ─── DocumentEditor + destructive redaction / sanitize (#231) ────────────────
+// DocumentInfo returns the document information dictionary (/Info).
+// Fields the document does not carry are nil.
+func (doc *PdfDocument) DocumentInfo() (*DocumentInfo, error) {
+	defer lockOSThread()()
+	if err := doc.acquireRead(); err != nil {
+		return nil, err
+	}
+	defer doc.mu.RUnlock()
+	var ec int32
+	p := ffiPdfDocumentGetInfoJSON(doc.handle, &ec)
+	if ec != 0 {
+		return nil, ffiErrorFromInt(int(ec))
+	}
+	text := goStringAndFree(p)
+	var info DocumentInfo
+	if err := json.Unmarshal([]byte(text), &info); err != nil {
+		return nil, fmt.Errorf("pdf_oxide: parse document info JSON: %w", err)
+	}
+	return &info, nil
+}
+
+// ViewerSettings returns the catalog's viewer settings as decoded JSON; see
+// the cgo backend's ViewerSettings for the keys.
+func (doc *PdfDocument) ViewerSettings() (map[string]any, error) {
+	return doc.jsonObject(ffiPdfDocumentGetViewerSettings, "viewer settings")
+}
+
+// OpenAction returns the catalog's /OpenAction as decoded JSON, or nil when
+// the document has none; see the cgo backend's OpenAction for the shape.
+func (doc *PdfDocument) OpenAction() (map[string]any, error) {
+	return doc.jsonObject(ffiPdfDocumentGetOpenAction, "open action")
+}
+
+func (doc *PdfDocument) jsonObject(
+	fn func(handle uintptr, errCode *int32) *byte, what string,
+) (map[string]any, error) {
+	defer lockOSThread()()
+	if err := doc.acquireRead(); err != nil {
+		return nil, err
+	}
+	defer doc.mu.RUnlock()
+	var ec int32
+	p := fn(doc.handle, &ec)
+	if ec != 0 {
+		return nil, ffiErrorFromInt(int(ec))
+	}
+	text := goStringAndFree(p)
+	var value map[string]any
+	if err := json.Unmarshal([]byte(text), &value); err != nil {
+		return nil, fmt.Errorf("pdf_oxide: parse %s JSON: %w", what, err)
+	}
+	return value, nil
+}
+
+// ─── DocumentEditor + destructive redaction / sanitize ────────────────
 
 // DocumentEditor is a mutable PDF document for the purego backend. It is
 // safe for concurrent use by multiple goroutines.
@@ -1351,6 +1613,17 @@ type DocumentEditor struct {
 	handle uintptr
 	closed bool
 }
+
+// newDocumentEditor wraps an open native editor handle, with the same finalizer
+// backstop as newPdfDocument.
+func newDocumentEditor(handle uintptr) *DocumentEditor {
+	editor := &DocumentEditor{handle: handle}
+	runtime.SetFinalizer(editor, finalizeEditor)
+	return editor
+}
+
+// finalizeEditor closes an editor its owner forgot to close.
+func finalizeEditor(editor *DocumentEditor) { editor.Close() }
 
 func (editor *DocumentEditor) acquireWrite() error {
 	editor.mu.Lock()
@@ -1363,6 +1636,7 @@ func (editor *DocumentEditor) acquireWrite() error {
 
 // OpenEditor opens a PDF document from a file path for editing.
 func OpenEditor(path string) (*DocumentEditor, error) {
+	defer lockOSThread()()
 	if err := loadLib(); err != nil {
 		return nil, err
 	}
@@ -1374,11 +1648,12 @@ func OpenEditor(path string) (*DocumentEditor, error) {
 	if h == 0 {
 		return nil, fmt.Errorf("pdf_oxide: failed to open document editor: %w", ErrInternal)
 	}
-	return &DocumentEditor{handle: h}, nil
+	return newDocumentEditor(h), nil
 }
 
 // OpenEditorFromBytes opens a PDF document from memory for editing.
 func OpenEditorFromBytes(data []byte) (*DocumentEditor, error) {
+	defer lockOSThread()()
 	if err := loadLib(); err != nil {
 		return nil, err
 	}
@@ -1393,7 +1668,7 @@ func OpenEditorFromBytes(data []byte) (*DocumentEditor, error) {
 	if h == 0 {
 		return nil, fmt.Errorf("pdf_oxide: failed to open editor from bytes: %w", ErrInternal)
 	}
-	return &DocumentEditor{handle: h}, nil
+	return newDocumentEditor(h), nil
 }
 
 // Close releases editor resources. Safe to call multiple times.
@@ -1409,6 +1684,7 @@ func (editor *DocumentEditor) Close() {
 
 // Save writes the edited document to a file path.
 func (editor *DocumentEditor) Save(path string) error {
+	defer lockOSThread()()
 	if err := editor.acquireWrite(); err != nil {
 		return err
 	}
@@ -1423,6 +1699,7 @@ func (editor *DocumentEditor) Save(path string) error {
 
 // SaveToBytes serialises the edited document into an in-memory slice.
 func (editor *DocumentEditor) SaveToBytes() ([]byte, error) {
+	defer lockOSThread()()
 	if err := editor.acquireWrite(); err != nil {
 		return nil, err
 	}
@@ -1444,6 +1721,7 @@ func (editor *DocumentEditor) SaveToBytes() ([]byte, error) {
 // not a cosmetic overlay (ISO 32000-1:2008 §12.5.6.23). fill is an
 // optional DeviceRGB [r,g,b]; nil uses black.
 func (editor *DocumentEditor) AddRedaction(page int, rect [4]float64, fill *[3]float64) error {
+	defer lockOSThread()()
 	if err := editor.acquireWrite(); err != nil {
 		return err
 	}
@@ -1464,6 +1742,7 @@ func (editor *DocumentEditor) AddRedaction(page int, rect [4]float64, fill *[3]f
 // RedactionCount returns the number of redaction regions queued for a
 // page (annotations + programmatic rectangles).
 func (editor *DocumentEditor) RedactionCount(page int) (int, error) {
+	defer lockOSThread()()
 	if err := editor.acquireWrite(); err != nil {
 		return 0, err
 	}
@@ -1479,6 +1758,7 @@ func (editor *DocumentEditor) RedactionCount(page int) (int, error) {
 // ApplyRedactions destructively applies all queued redactions (true
 // content removal). Returns the number of glyphs physically removed.
 func (editor *DocumentEditor) ApplyRedactions(scrubMetadata bool) (int, error) {
+	defer lockOSThread()()
 	if err := editor.acquireWrite(); err != nil {
 		return 0, err
 	}
@@ -1496,8 +1776,9 @@ func (editor *DocumentEditor) ApplyRedactions(scrubMetadata bool) (int, error) {
 // XMP /Metadata stream, document JavaScript (/OpenAction, /AA,
 // /Names/JavaScript) and /Names/EmbeddedFiles, hard-excluding the
 // removed object subtrees from the rewritten file. Returns the number
-// of annotations removed (issue #231).
+// of annotations removed.
 func (editor *DocumentEditor) SanitizeDocument() (int, error) {
+	defer lockOSThread()()
 	if err := editor.acquireWrite(); err != nil {
 		return 0, err
 	}
@@ -1510,7 +1791,74 @@ func (editor *DocumentEditor) SanitizeDocument() (int, error) {
 	return int(removed), nil
 }
 
-// ─── PAdES LTV signing + DSS read side (#235) ────────────────────────────────
+// ImportFDF fills the form fields the FDF file names. Fields the form does not
+// have are skipped; a value a field refuses, or bytes that are not FDF, return
+// an error (the fields before it stay filled).
+func (editor *DocumentEditor) ImportFDF(data []byte) error {
+	return editor.importFormData(data, false)
+}
+
+// ImportXFDF is ImportFDF for XFDF (the XML form of FDF).
+func (editor *DocumentEditor) ImportXFDF(data []byte) error {
+	return editor.importFormData(data, true)
+}
+
+func (editor *DocumentEditor) importFormData(data []byte, xfdf bool) error {
+	defer lockOSThread()()
+	if err := editor.acquireWrite(); err != nil {
+		return err
+	}
+	defer editor.mu.Unlock()
+	if len(data) == 0 {
+		return fmt.Errorf("pdf_oxide: form data is empty: %w", ErrInvalidArgument)
+	}
+	var ec int32
+	var rc int32
+	if xfdf {
+		rc = ffiEditorImportXfdfBytes(editor.handle, data, uintptr(len(data)), &ec)
+	} else {
+		rc = ffiEditorImportFdfBytes(editor.handle, data, uintptr(len(data)), &ec)
+	}
+	if ec != 0 {
+		return ffiErrorFromInt(int(ec))
+	}
+	if rc != 0 {
+		return ErrInternal
+	}
+	return nil
+}
+
+// EraseHeader erases the header region of one page (0-based) in the open
+// document, so later extraction of that page leaves it out.
+func (doc *PdfDocument) EraseHeader(pageIndex int) error {
+	return doc.erasePageRegion(pageIndex, ffiDocumentEraseHeader)
+}
+
+// EraseFooter erases the footer region of one page (0-based).
+func (doc *PdfDocument) EraseFooter(pageIndex int) error {
+	return doc.erasePageRegion(pageIndex, ffiDocumentEraseFooter)
+}
+
+// EraseArtifacts erases the header and footer regions of one page (0-based).
+func (doc *PdfDocument) EraseArtifacts(pageIndex int) error {
+	return doc.erasePageRegion(pageIndex, ffiDocumentEraseArtifacts)
+}
+
+func (doc *PdfDocument) erasePageRegion(pageIndex int, erase func(uintptr, int32, *int32) int32) error {
+	defer lockOSThread()()
+	if err := doc.acquireWrite(); err != nil {
+		return err
+	}
+	defer doc.mu.Unlock()
+	var ec int32
+	erase(doc.handle, int32(pageIndex), &ec)
+	if ec != 0 {
+		return ffiErrorFromInt(int(ec))
+	}
+	return nil
+}
+
+// ─── PAdES LTV signing + DSS read side ────────────────────────────────
 
 // PAdESLevel is the PAdES baseline level. The integer mapping
 // (PAdESBB=0, PAdESBT=1, PAdESBLt=2, PAdESBLta=3) is frozen and shared
@@ -1549,28 +1897,44 @@ type PAdESOptions struct {
 
 // Certificate holds a loaded signing certificate (purego backend).
 type Certificate struct {
+	// Calls hold mu shared while they use the handle; Close holds it
+	// exclusively, so a close never frees a handle a call is still using.
+	mu     sync.RWMutex
 	handle uintptr
+}
+
+// newCertificate wraps a handle the library returned; one that is never
+// closed is freed when collected.
+func newCertificate(h uintptr) *Certificate {
+	cert := &Certificate{handle: h}
+	runtime.SetFinalizer(cert, (*Certificate).Close)
+	return cert
 }
 
 // LoadCertificate loads a PKCS#12 certificate from bytes.
 func LoadCertificate(data []byte, password string) (*Certificate, error) {
+	defer lockOSThread()()
 	if err := loadLib(); err != nil {
 		return nil, err
 	}
 	if len(data) == 0 {
 		return nil, fmt.Errorf("pdf_oxide: certificate data is empty: %w", ErrEmptyContent)
 	}
+	if err := checkInputLen(len(data)); err != nil {
+		return nil, err
+	}
 	var ec int32
 	h := ffiCertificateLoadFromBytes(data, int32(len(data)), password, &ec)
 	if ec != 0 {
 		return nil, ffiErrorFromInt(int(ec))
 	}
-	return &Certificate{handle: h}, nil
+	return newCertificate(h), nil
 }
 
 // LoadCertificateFromPem loads signing credentials from PEM-encoded
 // certificate and private-key strings.
 func LoadCertificateFromPem(certPem, keyPem string) (*Certificate, error) {
+	defer lockOSThread()()
 	if err := loadLib(); err != nil {
 		return nil, err
 	}
@@ -1579,20 +1943,28 @@ func LoadCertificateFromPem(certPem, keyPem string) (*Certificate, error) {
 	if ec != 0 {
 		return nil, ffiErrorFromInt(int(ec))
 	}
-	return &Certificate{handle: h}, nil
+	return newCertificate(h), nil
 }
 
 // Close releases certificate resources.
 func (cert *Certificate) Close() {
+	cert.mu.Lock()
+	defer cert.mu.Unlock()
 	if cert.handle != 0 {
 		ffiCertificateFree(cert.handle)
 		cert.handle = 0
 	}
+	runtime.SetFinalizer(cert, nil)
 }
 
 // SignPdfBytes applies a CMS/PKCS#7 detached signature to pdfData and
 // returns the signed PDF. The Certificate must carry a private key.
 func SignPdfBytes(pdfData []byte, cert *Certificate, reason, location string) ([]byte, error) {
+	defer lockOSThread()()
+	if cert != nil {
+		cert.mu.RLock()
+		defer cert.mu.RUnlock()
+	}
 	if cert == nil || cert.handle == 0 {
 		return nil, ErrInternal
 	}
@@ -1609,6 +1981,52 @@ func SignPdfBytes(pdfData []byte, cert *Certificate, reason, location string) ([
 		return nil, ErrInternal
 	}
 	return goBytesAndFree(p, int(outLen)), nil
+}
+
+// SignPdfBytesIntoField signs pdfData into its existing, empty signature
+// field named fieldName (the field's fully qualified name) and returns the
+// signed PDF. A field the document does not have, one that is not a
+// signature field or one already signed is an error; the signature never
+// goes into a new field instead. Empty reason and location are omitted.
+func SignPdfBytesIntoField(pdfData []byte, cert *Certificate, fieldName, reason, location string) ([]byte, error) {
+	defer lockOSThread()()
+	if cert != nil {
+		cert.mu.RLock()
+		defer cert.mu.RUnlock()
+	}
+	if cert == nil || cert.handle == 0 {
+		return nil, ErrInternal
+	}
+	if len(pdfData) == 0 {
+		return nil, ErrEmptyContent
+	}
+	if fieldName == "" {
+		return nil, ErrInvalidArgument
+	}
+	reasonC, locationC := optionalCString(reason), optionalCString(location)
+	var outLen uintptr
+	var ec int32
+	p := ffiSignBytesIntoField(pdfData, uintptr(len(pdfData)), cert.handle, fieldName,
+		reasonC, locationC, &outLen, &ec)
+	runtime.KeepAlive(reasonC)
+	runtime.KeepAlive(locationC)
+	if ec != 0 {
+		return nil, ffiErrorFromInt(int(ec))
+	}
+	if p == nil {
+		return nil, ErrInternal
+	}
+	return goBytesAndFree(p, int(outLen)), nil
+}
+
+// optionalCString is s as a NUL-terminated C string, or nil for "" so the
+// C ABI sees an absent value rather than an empty one.
+func optionalCString(s string) *byte {
+	if s == "" {
+		return nil
+	}
+	b := append([]byte(s), 0)
+	return &b[0]
 }
 
 // blobArrays builds parallel (ptrs, lens) uintptr slices over blobs for
@@ -1677,6 +2095,11 @@ func sliceAddr(s []uintptr) uintptr {
 // the signed PDF. The Certificate must carry a private key. For
 // PAdESBT/PAdESBLt a TSAURL is required.
 func SignPdfBytesPAdES(pdfData []byte, cert *Certificate, opts PAdESOptions) ([]byte, error) {
+	defer lockOSThread()()
+	if cert != nil {
+		cert.mu.RLock()
+		defer cert.mu.RUnlock()
+	}
 	if cert == nil || cert.handle == 0 {
 		return nil, ErrInternal
 	}
@@ -1743,21 +2166,35 @@ func SignPdfBytesPAdES(pdfData []byte, cert *Certificate, opts PAdESOptions) ([]
 // Signature is a live handle to an existing PDF digital signature
 // returned by PdfDocument.Signatures. Close() must be called.
 type Signature struct {
+	// Calls hold mu shared while they use the handle; Close holds it
+	// exclusively.
+	mu     sync.RWMutex
 	handle uintptr
 }
 
 // Close releases the underlying native signature handle.
 func (s *Signature) Close() {
-	if s != nil && s.handle != 0 {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.handle != 0 {
 		ffiSignatureFree(s.handle)
 		s.handle = 0
 	}
+	runtime.SetFinalizer(s, nil)
 }
 
 // PAdESLevel classifies this signature from its CMS attributes alone
 // (PAdESBB vs PAdESBT). PAdESBLt additionally needs the document /DSS —
 // read it via (*PdfDocument).DSS and re-classify there.
 func (s *Signature) PAdESLevel() (PAdESLevel, error) {
+	defer lockOSThread()()
+	if s != nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+	}
 	if s == nil || s.handle == 0 {
 		return PAdESBB, ErrInternal
 	}
@@ -1772,10 +2209,11 @@ func (s *Signature) PAdESLevel() (PAdESLevel, error) {
 // SignatureCount returns the number of existing digital signatures in
 // the document (0 when none — not an error).
 func (doc *PdfDocument) SignatureCount() (int, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return 0, err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	n := ffiDocumentGetSignatureCount(doc.handle, &ec)
 	if ec != 0 {
@@ -1787,7 +2225,8 @@ func (doc *PdfDocument) SignatureCount() (int, error) {
 // Signatures returns a snapshot of every signature on the document.
 // Each Signature must be Close()d by the caller.
 func (doc *PdfDocument) Signatures() ([]*Signature, error) {
-	if err := doc.acquireRead(); err != nil {
+	defer lockOSThread()()
+	if err := doc.acquireWrite(); err != nil {
 		return nil, err
 	}
 	defer doc.mu.Unlock()
@@ -1812,7 +2251,9 @@ func (doc *PdfDocument) Signatures() ([]*Signature, error) {
 			}
 			return nil, fmt.Errorf("pdf_oxide: pdf_document_get_signature(%d) returned null", i)
 		}
-		out = append(out, &Signature{handle: h})
+		sig := &Signature{handle: h}
+		runtime.SetFinalizer(sig, (*Signature).Close)
+		out = append(out, sig)
 	}
 	return out, nil
 }
@@ -1828,10 +2269,11 @@ type DSS struct {
 // DSS reads the document's Document Security Store, or nil if the PDF
 // has no /DSS (not an error). Mirrors Rust signatures::read_dss.
 func (doc *PdfDocument) DSS() (*DSS, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return nil, err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	h := ffiDocumentGetDss(doc.handle, &ec)
 	if ec != 0 {
@@ -1883,20 +2325,217 @@ func (doc *PdfDocument) DSS() (*DSS, error) {
 	}, nil
 }
 
+// Sign signs the document with cert, which must carry a private key. The
+// signed file replaces the document's source bytes: read it with SourceBytes.
+func (doc *PdfDocument) Sign(cert *Certificate, reason, location string) error {
+	if cert != nil {
+		cert.mu.RLock()
+		defer cert.mu.RUnlock()
+	}
+	if cert == nil || cert.handle == 0 {
+		return fmt.Errorf("pdf_oxide: certificate is nil or closed: %w", ErrInvalidArgument)
+	}
+	defer lockOSThread()()
+	if err := doc.acquireWrite(); err != nil {
+		return err
+	}
+	defer doc.mu.Unlock()
+	var ec int32
+	ffiDocumentSign(doc.handle, cert.handle, reason, location, &ec)
+	if ec != 0 {
+		return ffiErrorFromInt(int(ec))
+	}
+	return nil
+}
+
+// SourceBytes returns a copy of the document's current source bytes, after
+// any in-place change such as Sign. The returned slice is owned by Go.
+func (doc *PdfDocument) SourceBytes() ([]byte, error) {
+	defer lockOSThread()()
+	if err := doc.acquireWrite(); err != nil {
+		return nil, err
+	}
+	defer doc.mu.Unlock()
+	var n uintptr
+	var ec int32
+	p := ffiDocumentGetSourceBytes(doc.handle, &n, &ec)
+	if ec != 0 {
+		if p != nil {
+			ffiFreeBytes(p)
+		}
+		return nil, ffiErrorFromInt(int(ec))
+	}
+	if p == nil {
+		return nil, fmt.Errorf("pdf_oxide: failed to read source bytes: %w", ErrInternal)
+	}
+	return goBytesAndFree(p, int(n)), nil
+}
+
+// VerifyAllSignatures checks every signature in the document together, with
+// the checks that need no trust store (no certificate chain is validated).
+func (doc *PdfDocument) VerifyAllSignatures() (SignatureVerdict, error) {
+	defer lockOSThread()()
+	if err := doc.acquireRead(); err != nil {
+		return SignaturesAbsent, err
+	}
+	defer doc.mu.RUnlock()
+	var ec int32
+	rc := ffiDocumentVerifyAllSigs(doc.handle, &ec)
+	if ec != 0 {
+		return SignaturesAbsent, ffiErrorFromInt(int(ec))
+	}
+	return signatureVerdictFromCode(int(rc))
+}
+
 // HasDocumentTimestamp reports whether the document carries a
 // document-scoped RFC 3161 /DocTimeStamp archival timestamp
 // (PAdES-B-LTA, ISO 32000-2:2020 §12.8.5). This is the document-level
 // reader signal; (*Signature).PAdESLevel is signature-scoped and tops
 // out at B-LT by design.
 func (doc *PdfDocument) HasDocumentTimestamp() (bool, error) {
+	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return false, err
 	}
-	defer doc.mu.Unlock()
+	defer doc.mu.RUnlock()
 	var ec int32
 	r := ffiDocumentHasTimestamp(doc.handle, &ec)
 	if ec != 0 {
 		return false, ffiErrorFromInt(int(ec))
 	}
 	return r == 1, nil
+}
+
+// ExtractChars extracts individual characters from a page, top to bottom.
+func (doc *PdfDocument) ExtractChars(pageIndex int) ([]Char, error) {
+	return doc.ExtractCharsWithReadingOrder(pageIndex, ReadingOrderTopToBottom)
+}
+
+// ExtractCharsWithReadingOrder extracts a page's characters in order:
+// ReadingOrderTopToBottom or ReadingOrderContentStream (sorted by Sequence).
+// Any other order is an error: characters have no column or structure order.
+func (doc *PdfDocument) ExtractCharsWithReadingOrder(pageIndex int, order ReadingOrder) ([]Char, error) {
+	defer lockOSThread()()
+	if err := doc.acquireRead(); err != nil {
+		return nil, err
+	}
+	defer doc.mu.RUnlock()
+	var ec int32
+	h := ffiPdfDocumentExtractCharsWithOrder(doc.handle, int32(pageIndex), int32(order), &ec)
+	if ec != 0 {
+		return nil, ffiErrorFromInt(int(ec))
+	}
+	defer ffiPdfOxideCharListFree(h)
+	count := int(ffiPdfOxideCharCount(h))
+	chars := make([]Char, 0, count)
+	for i := 0; i < count; i++ {
+		idx := int32(i)
+		var c Char
+		ffiPdfOxideCharGetBbox(h, idx, &c.X, &c.Y, &c.Width, &c.Height, &ec)
+		if ec != 0 {
+			return nil, ffiErrorFromInt(int(ec))
+		}
+		c.Char = rune(ffiPdfOxideCharGetChar(h, idx, &ec))
+		c.FontName = goStringAndFree(ffiPdfOxideCharGetFontName(h, idx, &ec))
+		c.FontSize = ffiPdfOxideCharGetFontSize(h, idx, &ec)
+		c.Synthetic = ffiPdfOxideCharGetSynthetic(h, idx, &ec)
+		c.Ascent = ffiPdfOxideCharGetAscent(h, idx, &ec)
+		c.Descent = ffiPdfOxideCharGetDescent(h, idx, &ec)
+		c.RenderedAdvance = ffiPdfOxideCharGetRenderedAdvance(h, idx, &ec)
+		c.Sequence = ffiPdfOxideCharGetSequence(h, idx, &ec)
+		c.HasMatrix = ffiPdfOxideCharGetMatrix(h, idx, &c.Matrix[0], &ec)
+		var v float32
+		if ffiPdfOxideCharGetFontAscent(h, idx, &v, &ec) {
+			a := v
+			c.FontAscent = &a
+		}
+		if ffiPdfOxideCharGetFontDescent(h, idx, &v, &ec) {
+			d := v
+			c.FontDescent = &d
+		}
+		if ec != 0 {
+			return nil, ffiErrorFromInt(int(ec))
+		}
+		ffiPdfOxideCharGetColor(h, idx, &c.Color[0], &ec)
+		if ec != 0 {
+			return nil, ffiErrorFromInt(int(ec))
+		}
+		var sc [3]float32
+		if ffiPdfOxideCharGetStrokeColor(h, idx, &sc[0], &ec) {
+			c.StrokeColor = &sc
+		}
+		if ec != 0 {
+			return nil, ffiErrorFromInt(int(ec))
+		}
+		c.RenderMode = ffiPdfOxideCharGetRenderMode(h, idx, &ec)
+		if ec != 0 {
+			return nil, ffiErrorFromInt(int(ec))
+		}
+		chars = append(chars, c)
+	}
+	return chars, nil
+}
+
+// readJSON answers one read of pdf_document_read_json, decoded.
+func (doc *PdfDocument) readJSON(name string, pageIndex int, arg *string) (any, error) {
+	defer lockOSThread()()
+	if err := doc.acquireRead(); err != nil {
+		return nil, err
+	}
+	defer doc.mu.RUnlock()
+	var cArg *byte
+	if arg != nil {
+		b := append([]byte(*arg), 0)
+		cArg = &b[0]
+	}
+	var ec int32
+	p := ffiPdfDocumentReadJSON(doc.handle, name, int32(pageIndex), cArg, &ec)
+	runtime.KeepAlive(cArg)
+	if ec != 0 {
+		return nil, ffiErrorFromInt(int(ec))
+	}
+	var value any
+	if err := json.Unmarshal([]byte(goStringAndFree(p)), &value); err != nil {
+		return nil, fmt.Errorf("pdf_oxide: parse %s JSON: %w", name, err)
+	}
+	return value, nil
+}
+
+// convertWithOptions runs one _with_options conversion of page pageIndex, or
+// with all the _all form; a negative page is refused, never read as every
+// page.
+func (doc *PdfDocument) convertWithOptions(kind conversion, all bool, pageIndex int, opts ConversionOptions) (string, error) {
+	if !all && pageIndex < 0 {
+		return "", fmt.Errorf("pdf_oxide: page index %d is negative: %w", pageIndex, ErrInvalidArgument)
+	}
+	text, err := conversionOptionsJSON(opts)
+	if err != nil {
+		return "", err
+	}
+	defer lockOSThread()()
+	if err := doc.acquireRead(); err != nil {
+		return "", err
+	}
+	defer doc.mu.RUnlock()
+	var ec int32
+	var p *byte
+	page := int32(pageIndex)
+	switch {
+	case kind == convMarkdown && !all:
+		p = ffiPdfDocumentToMarkdownWithOptions(doc.handle, page, text, &ec)
+	case kind == convHTML && !all:
+		p = ffiPdfDocumentToHTMLWithOptions(doc.handle, page, text, &ec)
+	case kind == convPlainText && !all:
+		p = ffiPdfDocumentToPlainTextWithOptions(doc.handle, page, text, &ec)
+	case kind == convMarkdown:
+		p = ffiPdfDocumentToMarkdownAllWithOptions(doc.handle, text, &ec)
+	case kind == convHTML:
+		p = ffiPdfDocumentToHTMLAllWithOptions(doc.handle, text, &ec)
+	default:
+		p = ffiPdfDocumentToPlainTextAllWithOpts(doc.handle, text, &ec)
+	}
+	if ec != 0 {
+		return "", ffiErrorFromInt(int(ec))
+	}
+	return goStringAndFree(p), nil
 }

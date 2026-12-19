@@ -74,11 +74,96 @@ fn effective_max_operators() -> usize {
     }
 }
 
-/// Maximum consecutive parse errors (byte skips) before bailing out.
+/// Whether a failed operator parse consumed its operands to the end of the
+/// data.
 ///
-/// If we skip this many bytes without finding a valid operator, the
-/// remaining data is likely junk, not a parseable content stream.
-const MAX_CONSECUTIVE_ERRORS: usize = 1024;
+/// `parse_operator_with_operands` reports `Eof` when the operands run out of
+/// input before an operator arrives. Nothing follows, so the one-byte-skip
+/// recovery can only re-read the same tail from one byte further on: with an
+/// unterminated string in a corrupt tail — one string to the end of the data,
+/// by the lexer's rule — every `(` in the tail was rescanned to the end in
+/// turn, quadratic in its length, 55 s on one 425 KB file. The
+/// callers stop at the end of the data instead.
+fn operands_ran_to_end(e: &nom::Err<nom::error::Error<&[u8]>>) -> bool {
+    match e {
+        nom::Err::Error(err) | nom::Err::Failure(err) => {
+            err.code == nom::error::ErrorKind::Eof && err.input.is_empty()
+        },
+        nom::Err::Incomplete(_) => false,
+    }
+}
+
+/// Skip the run of bytes at the start of `input` that no operand or operator
+/// can start with, after an operator parse failed there: control bytes other
+/// than white space, bytes outside ASCII, and the closing delimiters
+/// `) ] } { >` (ISO 32000-1:2008 §7.2.2 gives them no role at the start of an
+/// object). Retrying the parse at each of those bytes fails every time, at
+/// the cost of a full operator parse; the answer is the same as skipping the
+/// whole run at once.
+///
+/// A run of `<` is skipped up to its last two, the only ones that can begin a
+/// valid dictionary (`<<`) or hex string. This is not the same as retrying at
+/// each: the dictionary parser tolerates garbage, so an earlier `<<` of the
+/// run could swallow the operators after it as one junk dictionary, and each
+/// retry that fails costs a descent to the nesting limit.
+///
+/// A run of `[` is skipped up to the nesting limit's reach, which is the same
+/// as retrying at each.
+fn skip_unreadable_bytes(input: &[u8]) -> &[u8] {
+    let run = input
+        .iter()
+        .take_while(|&&b| {
+            (b < 0x20 && !matches!(b, 0x00 | 0x09 | 0x0A | 0x0C | 0x0D))
+                || b >= 0x7F
+                || matches!(b, b')' | b']' | b'}' | b'{' | b'>')
+        })
+        .count();
+    if run > 0 {
+        return &input[run..];
+    }
+    let opens = input.iter().take_while(|&&b| b == b'<').count();
+    if opens > 0 {
+        return &input[opens.saturating_sub(2).max(1).min(input.len())..];
+    }
+    // A `[` followed by more than the nesting limit of `[` fails on that limit
+    // before it has read anything else, so those positions can be skipped
+    // together; the last few can still close, and are retried.
+    let arrays = input.iter().take_while(|&&b| b == b'[').count();
+    let reach = crate::parser::MAX_OBJECT_DEPTH + 2;
+    &input[arrays.saturating_sub(reach).max(1).min(input.len())..]
+}
+
+/// Where reading resumes after an operator parse failed at the start of
+/// `input`.
+///
+/// When the failure is the object nesting limit, the parse has read up to the
+/// opener that exceeded it; reading resumes there, as a single-pass reader
+/// does, instead of one byte after the start. Retrying one byte on descends
+/// the same nested openers again from each of them, and a few kilobytes of
+/// `[ [ [ …` took half a minute. Otherwise the run of bytes that cannot start
+/// anything is skipped (see [`skip_unreadable_bytes`]).
+fn resume_after_failed_parse<'a>(
+    input: &'a [u8],
+    failure: &nom::Err<nom::error::Error<&'a [u8]>>,
+) -> &'a [u8] {
+    if let nom::Err::Error(err) = failure {
+        if err.code == OPERANDS_WITHOUT_OPERATOR && err.input.len() < input.len() {
+            // The operands before the unreadable one were read once; reading
+            // resumes at it, dropping them (an operand with no operator).
+            return skip_unreadable_bytes(err.input);
+        }
+    }
+    let skipped = skip_unreadable_bytes(input);
+    if let nom::Err::Failure(err) = failure {
+        if err.code == nom::error::ErrorKind::TooLarge
+            && err.input.len() < input.len()
+            && err.input.len() < skipped.len()
+        {
+            return err.input;
+        }
+    }
+    skipped
+}
 
 /// Emit the operator-cap-exceeded warning at the actual *effective* cap
 /// (which may have been overridden via `set_max_ops_per_stream`). PDF
@@ -97,25 +182,349 @@ fn push_operator_cap_warning() {
     });
 }
 
+/// Report a text object with no `ET`. §9.4 ends a text object with `ET` and
+/// allows no path construction inside one, so the content after such a `BT`
+/// is malformed. The parsers that skip text objects whole read on past the
+/// `BT` instead, as the full parser and the renderer do, rather than drop
+/// every operator after it.
+fn report_unended_text_object() {
+    let msg = "Content stream has a text object (BT) with no ET; the operators after it \
+               are read as they stand"
+        .to_string();
+    log::warn!("{msg}");
+    crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
+        category: crate::extractors::warnings::WarningCategory::SpecViolation,
+        page: None,
+        message: msg,
+        spec_section: Some("9.4"),
+    });
+}
+
+/// Where [`parse_content_stream`] stops on `data` because of the operator
+/// cap: the offset just past the cap-th operator, or `None` when the stream
+/// holds no more operators than the cap.
+///
+/// The text parsers read only the operators that can carry text, so their
+/// own counts never reach the cap on a stream the renderer truncates, and
+/// extraction returned text drawn after the point where the page stopped
+/// painting. Cutting the stream here first makes the two layers end at the
+/// same operator. Tokens are counted the way [`parse_operator_with_operands`]
+/// reads them: a keyword outside an array or dictionary is an operator, and
+/// an inline image `BI … ID … EI` is one.
+fn operator_cap_cut(data: &[u8]) -> Option<usize> {
+    let cap = effective_max_operators();
+    // Every operator but the last needs a byte after it to end it, so a
+    // stream shorter than this cannot reach the cap and is not scanned.
+    if cap == 0 || data.len() < cap.saturating_mul(2).saturating_sub(1) {
+        return None;
+    }
+    // A page's stream is walked for its text, its paths and its images, and
+    // each walk asks this of the same bytes: the answer is kept for the last
+    // few streams, known by their length and a seeded hash of their bytes,
+    // which reads them a word at a time rather than token by token.
+    const KEPT: usize = 4;
+    type Kept = [Option<(usize, u64, usize, Option<usize>)>; KEPT];
+    thread_local! {
+        static CUTS: std::cell::RefCell<(Kept, usize)> =
+            const { std::cell::RefCell::new(([None; KEPT], 0)) };
+    }
+    let digest = {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = crate::fonts::int_hash::IntHashBuilder::default().build_hasher();
+        h.write(data);
+        h.finish()
+    };
+    let known = CUTS.with(|c| {
+        c.borrow()
+            .0
+            .iter()
+            .flatten()
+            .find(|&&(len, hash, at_cap, _)| len == data.len() && hash == digest && at_cap == cap)
+            .map(|&(_, _, _, cut)| cut)
+    });
+    if let Some(cut) = known {
+        return cut;
+    }
+    let cut = operator_cap_cut_scan(data, cap);
+    CUTS.with(|c| {
+        let mut c = c.borrow_mut();
+        let next = c.1;
+        c.0[next] = Some((data.len(), digest, cap, cut));
+        c.1 = (next + 1) % KEPT;
+    });
+    cut
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread scanned a stream for the operator cap.
+    static CAP_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The scan behind [`operator_cap_cut`], for a stream long enough to reach
+/// `cap`.
+fn operator_cap_cut_scan(data: &[u8], cap: usize) -> Option<usize> {
+    #[cfg(test)]
+    CAP_SCANS.with(|n| n.set(n.get() + 1));
+    fn is_delim(b: u8) -> bool {
+        b.is_ascii_whitespace()
+            || matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+    }
+    let len = data.len();
+    let mut count = 0usize;
+    // Nesting of `[`/`<<`: a keyword inside is an operand (`true`, `null`).
+    let mut nesting = 0usize;
+    let mut i = 0;
+    while i < len {
+        let b = data[i];
+        match b {
+            b'%' => {
+                while i < len && data[i] != b'\n' && data[i] != b'\r' {
+                    i += 1;
+                }
+            },
+            b'(' => {
+                let mut depth = 0usize;
+                while i < len {
+                    match data[i] {
+                        b'\\' => i += 1,
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        },
+                        _ => {},
+                    }
+                    i += 1;
+                }
+                i += 1;
+            },
+            b'<' if data.get(i + 1) == Some(&b'<') => {
+                nesting += 1;
+                i += 2;
+            },
+            b'>' if data.get(i + 1) == Some(&b'>') => {
+                nesting = nesting.saturating_sub(1);
+                i += 2;
+            },
+            b'<' => {
+                i += memchr::memchr(b'>', &data[i..]).map_or(len - i, |n| n + 1);
+            },
+            b'[' => {
+                nesting += 1;
+                i += 1;
+            },
+            b']' => {
+                nesting = nesting.saturating_sub(1);
+                i += 1;
+            },
+            b'/' => {
+                i += 1;
+                while i < len && !is_delim(data[i]) {
+                    i += 1;
+                }
+            },
+            _ if b.is_ascii_whitespace() || is_delim(b) => i += 1,
+            _ if b.is_ascii_alphabetic() || matches!(b, b'\'' | b'"' | b'*') => {
+                let start = i;
+                while i < len && !is_delim(data[i]) {
+                    i += 1;
+                }
+                if nesting > 0 {
+                    continue;
+                }
+                if &data[start..i] == b"BI" {
+                    // The image data runs to the first `EI` standing alone.
+                    let mut j = i;
+                    i = len;
+                    while j + 1 < len {
+                        if data[j] == b'E'
+                            && data[j + 1] == b'I'
+                            && data[j - 1].is_ascii_whitespace()
+                            && (j + 2 >= len || is_delim(data[j + 2]))
+                        {
+                            i = j + 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                count += 1;
+                if count == cap {
+                    let rest = skip_ws_and_comments(&data[i.min(len)..]);
+                    return (!rest.is_empty()).then_some(i);
+                }
+            },
+            _ => {
+                while i < len && !is_delim(data[i]) {
+                    i += 1;
+                }
+            },
+        }
+    }
+    None
+}
+
 /// Parse a content stream into a sequence of operators.
 ///
 /// Content streams use postfix notation where operands precede the operator.
 /// For example: `100 200 Td` means "move text position to (100, 200)".
 ///
-/// Includes safety limits: bails out after `MAX_OPERATORS` operators or
-/// `MAX_CONSECUTIVE_ERRORS` consecutive parse failures.
+/// Includes a safety limit: stops after `MAX_OPERATORS` operators. A byte that
+/// is no operand and no operator is skipped, and reading resumes at the next
+/// operator, however long the run of such bytes.
+/// Advance past whitespace **and `%` comments**, per ISO 32000-1:2008 §7.2.3
+/// *Comments* (`docs/spec/pdf.md:1413`):
+///
+/// > Any occurrence of the PERCENT SIGN (25h) outside a string or stream
+/// > introduces a *comment*. The comment consists of all characters after the
+/// > PERCENT SIGN and up to but not including the end of the line … A
+/// > conforming reader shall ignore comments, and treat them as single
+/// > white-space characters.
+///
+/// "Treat them as single white-space characters" is why this skips whitespace
+/// and comments together and loops: a comment is a token *separator*, so
+/// whitespace either side of it collapses with it.
+///
+/// The content parsers skipped whitespace only. On a `%` the operator parse
+/// failed, the loop's error recovery dropped **one byte**, and the rest of the
+/// comment was then parsed as operators. A commented-out operator therefore
+/// ran: `pdfium_tests/fx/shading/2_shading_type5_h.pdf` ends its content
+/// stream with
+///
+/// ```text
+/// /SH5 sh
+///
+/// %/Pattern cs
+/// %0 0 700 600 re
+/// %f
+/// ```
+///
+/// and we painted a 700x600 black rectangle over a correctly rendered mesh —
+/// the page came out solid black where all four reference engines paint a
+/// gradient. The mesh itself was never at fault; sampling the pixmap inside
+/// the shading code showed the right colours, and sampling it again after the
+/// operator loop showed black.
+///
+/// Safe to call only **between** operators, which is where all three callers
+/// use it: a `%` inside a string is an ordinary character, and
+/// `parse_operator_with_operands` consumes strings whole, so no `%` this
+/// function sees can be inside one.
+///
+/// A comment may be followed by more whitespace and another comment, so the
+/// two skips alternate until neither advances.
+fn skip_ws_and_comments(mut input: &[u8]) -> &[u8] {
+    loop {
+        let before = input.len();
+        // By the file format's own list, which holds the null byte that
+        // `u8::is_ascii_whitespace` leaves out. Left to the object parser, a
+        // null ran it over the whole run of white space to fail there, and
+        // recovery then did the same from the next byte.
+        while matches!(input.first(), Some(&b) if is_whitespace(b)) {
+            input = &input[1..];
+        }
+        if input.first() == Some(&b'%') {
+            let mut i = 1;
+            while i < input.len() && input[i] != b'\n' && input[i] != b'\r' {
+                i += 1;
+            }
+            input = &input[i..];
+        }
+        if input.len() == before {
+            return input;
+        }
+    }
+}
+
+thread_local! {
+    /// Component counts of the named colour-space resources in force for the
+    /// current parse, keyed by resource name (`CS1` → 1). Set for the duration
+    /// of [`parse_content_stream_with_inline_image_colour_spaces`] and read by
+    /// the inline-image sizing in `inline_image_sample_bytes`; empty otherwise,
+    /// so the plain entry points behave as before.
+    static INLINE_IMAGE_COLOUR_SPACES: std::cell::RefCell<HashMap<String, u64>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Parse a content stream with the page's named colour spaces in scope for
+/// inline-image sizing.
+///
+/// §8.9.7 pins an unfiltered inline image's data to its declared sample count,
+/// `ceil(W × BPC × components / 8) × H`, and that count needs the colour
+/// space's component number. For `/CS /G` or `/RGB` the parser knows it; for
+/// `/CS /CS1`, a name in the page's `/Resources /ColorSpace`, only the caller
+/// does. `components` maps each such name to its component count; a name it
+/// does not carry leaves that image on the run-consuming path exactly as
+/// [`parse_content_stream`] does. Nested parses (a form XObject's stream)
+/// install their own scope and restore this one when they return.
+pub fn parse_content_stream_with_inline_image_colour_spaces(
+    data: &[u8],
+    components: &HashMap<String, u64>,
+) -> Result<Vec<Operator>> {
+    with_inline_image_colour_spaces(components, || parse_content_stream(data))
+}
+
+/// Run `parse` — any of this module's entry points — with `components` as the
+/// named colour spaces in scope for inline-image sizing; see
+/// [`parse_content_stream_with_inline_image_colour_spaces`]. The previous
+/// scope is restored when `parse` returns, so a nested form's parse cannot
+/// leak its names into the page's.
+pub fn with_inline_image_colour_spaces<T>(
+    components: &HashMap<String, u64>,
+    parse: impl FnOnce() -> T,
+) -> T {
+    struct Restore(HashMap<String, u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = std::mem::take(&mut self.0);
+            INLINE_IMAGE_COLOUR_SPACES.with(|c| *c.borrow_mut() = previous);
+        }
+    }
+    let previous = INLINE_IMAGE_COLOUR_SPACES
+        .with(|c| std::mem::replace(&mut *c.borrow_mut(), components.clone()));
+    let _restore = Restore(previous);
+    parse()
+}
+
+/// Parse a content stream into its operators (ISO 32000-1:2008 §7.8.2).
 pub fn parse_content_stream(data: &[u8]) -> Result<Vec<Operator>> {
+    parse_content_stream_noting_recovery(data).map(|(operators, _)| operators)
+}
+
+/// [`parse_content_stream`], and whether it read `data` with no recovery:
+/// `false` when some bytes failed to parse and were stepped over, or an
+/// operator's operands ran to the end of the stream. The text parser
+/// recovers from such bytes on paths of its own, so only a stream read
+/// cleanly is known to give both parsers the same operators.
+pub(crate) fn parse_content_stream_noting_recovery(data: &[u8]) -> Result<(Vec<Operator>, bool)> {
     let estimated_capacity = data.len() / 20;
     let mut operators = Vec::with_capacity(estimated_capacity.min(100_000));
+    let clean = each_operator(data, |op| {
+        operators.push(op);
+        Ok(())
+    })?;
+    Ok((operators, clean))
+}
+
+/// Hand each operator of `data` to `sink` as it is parsed, by the rules of
+/// [`parse_content_stream`] (the same loop: its recovery, its operator bound
+/// and the bound's warning), and say whether the stream was read with no
+/// recovery. An error from `sink` stops the walk.
+pub(crate) fn each_operator(
+    data: &[u8],
+    mut sink: impl FnMut(Operator) -> Result<()>,
+) -> Result<bool> {
+    let mut clean = true;
+    let mut count = 0usize;
     let mut input = data;
-    let mut consecutive_errors: usize = 0;
 
     // Parse until we consume all input
     while !input.is_empty() {
-        // Skip whitespace
-        if let Ok((rest, _)) = multispace0::<&[u8], nom::error::Error<&[u8]>>.parse(input) {
-            input = rest;
-        }
+        // Skip whitespace and comments (§7.2.3). Skipping only whitespace is
+        // what let a commented-out operator run; see `skip_ws_and_comments`.
+        input = skip_ws_and_comments(input);
 
         // Check if we're done
         if input.is_empty() {
@@ -125,29 +534,24 @@ pub fn parse_content_stream(data: &[u8]) -> Result<Vec<Operator>> {
         // Parse one operator with its operands
         match parse_operator_with_operands(input) {
             Ok((rest, op)) => {
-                operators.push(op);
+                sink(op)?;
+                count += 1;
                 input = rest;
-                consecutive_errors = 0;
 
-                if operators.len() >= effective_max_operators() {
+                if count >= effective_max_operators() {
                     push_operator_cap_warning();
                     break;
                 }
             },
-            Err(_) => {
-                consecutive_errors += 1;
-                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                    log::warn!(
-                        "Content stream had {} consecutive parse errors, bailing out ({} bytes remaining)",
-                        MAX_CONSECUTIVE_ERRORS,
-                        input.len()
-                    );
+            Err(e) => {
+                clean = false;
+                if operands_ran_to_end(&e) {
                     break;
                 }
-                // If we can't parse, skip the problematic byte and continue
+                // If we can't parse, skip the problematic bytes and continue
                 // This makes us more resilient to malformed streams
                 if input.len() > 1 {
-                    input = &input[1..];
+                    input = resume_after_failed_parse(input, &e);
                 } else {
                     break;
                 }
@@ -155,7 +559,849 @@ pub fn parse_content_stream(data: &[u8]) -> Result<Vec<Operator>> {
         }
     }
 
-    Ok(operators)
+    Ok(clean)
+}
+
+/// Whether a content stream of `len` bytes may hold more operators than the
+/// bound [`parse_content_stream`] stops at: each operator takes a byte at
+/// least, so a shorter stream cannot reach it, and its operators can be run
+/// as they are parsed without moving the bound's warning.
+pub(crate) fn may_reach_operator_bound(len: usize) -> bool {
+    len >= effective_max_operators()
+}
+
+/// The operators of `data` whose names `wanted` accepts, in order, each as
+/// [`parse_content_stream`] reads it, the operators between them read only
+/// as far as the lexical rules of §7.2 need to find where each ends.
+///
+/// A reader that acts on a few operators — `q`, `Q`, `cm` and `Do`, say —
+/// need not build every path and
+/// colour operator of the stream to find them. The tokens between are
+/// skipped (strings, arrays and dictionaries whole), and each wanted
+/// operator is parsed from the start of its operands by the parser
+/// [`parse_content_stream`] uses, with that parser's recovery, so it comes
+/// out as that parser gives it. An inline image (`BI … ID … EI`, §8.9.7) is
+/// always read by the image parser's rules ([`inline_image_extent`]), which
+/// alone know where its data ends, and is handed over whether or not
+/// `wanted` accepts `BI`: with the dictionary entries that decide where it
+/// ends (its size, depth, colour space, mask flag and filters) and no
+/// samples, which no caller of this walk reads. The stream is cut
+/// for the operator bound where the text parsers cut it
+/// ([`operator_cap_cut`]), whose count can differ from
+/// [`parse_content_stream`]'s on malformed tokens; the two agree on any
+/// stream within the bound.
+///
+/// `handler` may also be given an operator `wanted` does not accept, when a
+/// malformed run of operands reads differently under the full parser, so it
+/// matches on the operators it acts on.
+pub(crate) fn for_each_wanted_operator(
+    data: &[u8],
+    wanted: impl Fn(&[u8]) -> bool,
+    mut handler: impl FnMut(Operator),
+) {
+    #[cfg(test)]
+    LEAN_SCANS.with(|n| n.set(n.get() + 1));
+    let data = match operator_cap_cut(data) {
+        Some(cut) => &data[..cut],
+        None => data,
+    };
+    let len = data.len();
+    let mut i = 0usize;
+    // Where the operands of the next operator begin.
+    let mut operands_at = 0usize;
+    while i < len {
+        let b = data[i];
+        if is_whitespace(b) {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'%' => {
+                while i < len && data[i] != b'\n' && data[i] != b'\r' {
+                    i += 1;
+                }
+            },
+            b'(' => match skip_literal_string_raw(data, i) {
+                Some(end) if end < len => i = end,
+                // A string that reaches the end of the data, which it may do
+                // unterminated: how the full parser recovers decides what
+                // the rest of the stream reads as, so the rest is read by it.
+                _ => {
+                    parse_through(data, operands_at, len, &mut handler);
+                    return;
+                },
+            },
+            b'<' if data.get(i + 1) != Some(&b'<') => {
+                let end = data[i + 1..]
+                    .iter()
+                    .position(|&c| c == b'>')
+                    .map(|p| i + 1 + p);
+                let plain = end.is_some_and(|end| {
+                    data[i + 1..end]
+                        .iter()
+                        .all(|&c| c.is_ascii_hexdigit() || is_whitespace(c))
+                });
+                match end {
+                    Some(end) if plain => i = end + 1,
+                    // Not a hexadecimal string the full parser reads as one.
+                    _ => {
+                        i = parse_through(data, operands_at, i + 1, &mut handler);
+                        operands_at = i;
+                    },
+                }
+            },
+            b'[' | b'<' => match crate::parser::parse_object(&data[i..]) {
+                // An array or a dictionary, read as the full parser reads
+                // its operands: their syntax errors are recovered from in
+                // ways a skip would not reproduce.
+                Ok((rest, _)) => i = len - rest.len(),
+                Err(_) => {
+                    i = parse_through(data, operands_at, i + 1, &mut handler);
+                    operands_at = i;
+                },
+            },
+            b'/' => i = skip_name_raw(data, i),
+            b')' | b'>' | b']' | b'{' | b'}' => i += 1,
+            _ => {
+                let start = i;
+                while i < len && !is_whitespace_or_delimiter(data[i]) {
+                    i += 1;
+                }
+                let token = &data[start..i];
+                if is_plain_number(token) || matches!(token, b"true" | b"false" | b"null") {
+                    // An operand.
+                    continue;
+                }
+                let plain_operator = is_operator_start(token[0])
+                    && token
+                        .iter()
+                        .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'\'' | b'"' | b'*'))
+                    // `R` ends an indirect reference when two integers
+                    // precede it, which is an operand.
+                    && token != b"R";
+                if token == b"BI" {
+                    // An inline image is read past without copying its samples:
+                    // the handler gets its dictionary, the entries that decide
+                    // where it ends (its filters among them), and no data.
+                    match inline_image_extent(&data[i..], Some(inline_image_key_decides_end)) {
+                        Ok((rest, (dict, _))) => {
+                            handler(Operator::InlineImage {
+                                dict: Box::new(dict),
+                                data: Vec::new(),
+                            });
+                            i = data.len() - rest.len();
+                        },
+                        Err(_) => i = parse_through(data, operands_at, i, &mut handler),
+                    }
+                } else if !plain_operator || wanted(token) {
+                    // A wanted operator, or a token whose reading depends on
+                    // the full parser's rules (a reference, bytes no token
+                    // starts with): read by that parser from the operands on.
+                    i = parse_through(data, operands_at, i, &mut handler);
+                }
+                operands_at = i;
+            },
+        }
+    }
+}
+
+/// Whether `token` is a number as §7.3.3 writes one: an optional sign, then
+/// digits with at most one period among or before them.
+fn is_plain_number(token: &[u8]) -> bool {
+    let digits = match token.first() {
+        Some(b'+' | b'-') => &token[1..],
+        _ => token,
+    };
+    digits.iter().any(u8::is_ascii_digit)
+        && digits.iter().all(|&c| c.is_ascii_digit() || c == b'.')
+        && digits.iter().filter(|&&c| c == b'.').count() <= 1
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many streams [`for_each_wanted_operator`] has read on this
+    /// thread, for the tests that count a reader's passes.
+    pub(crate) static LEAN_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Read `data` from `from` as [`parse_content_stream`] does, handing each
+/// operator to `handler`, until the read has passed `until`; the position
+/// it stopped at.
+fn parse_through(
+    data: &[u8],
+    from: usize,
+    until: usize,
+    handler: &mut impl FnMut(Operator),
+) -> usize {
+    let mut input = &data[from..];
+    loop {
+        input = skip_ws_and_comments(input);
+        let at = data.len() - input.len();
+        if input.is_empty() || at >= until {
+            return at;
+        }
+        match parse_operator_with_operands(input) {
+            Ok((rest, op)) => {
+                handler(op);
+                input = rest;
+            },
+            Err(e) => {
+                if operands_ran_to_end(&e) || input.len() <= 1 {
+                    return data.len();
+                }
+                input = resume_after_failed_parse(input, &e);
+            },
+        }
+    }
+}
+
+/// The operators Annex A (Table A.1) defines.
+const ANNEX_A_OPERATORS: &[&str] = &[
+    "b", "B", "b*", "B*", "BDC", "BI", "BMC", "BT", "BX", "c", "cm", "CS", "cs", "d", "d0", "d1",
+    "Do", "DP", "EI", "EMC", "ET", "EX", "f", "F", "f*", "G", "g", "gs", "h", "i", "ID", "j", "J",
+    "K", "k", "l", "m", "M", "MP", "n", "q", "Q", "re", "RG", "rg", "ri", "s", "S", "SC", "sc",
+    "SCN", "scn", "sh", "T*", "Tc", "Td", "TD", "Tf", "Tj", "TJ", "TL", "Tm", "Tr", "Ts", "Tw",
+    "Tz", "v", "w", "W", "W*", "y", "'", "\"",
+];
+
+/// Check a content stream against Annex A, as a strict reader must read it
+/// (ISO 32000-1:2008 §7.8.2): every operator is one Table A.1 defines, unless
+/// it lies in a compatibility section (`BX` … `EX`, Table 32), where an
+/// unrecognised operator "shall be ignored without error"; the sections
+/// balance; and each operator with a fixed operand count has it. The parse
+/// [`parse_content_stream`] does is lenient and reports none of this.
+pub fn validate_content_stream(data: &[u8]) -> Result<()> {
+    let mut input = data;
+    let mut depth: usize = 0;
+    loop {
+        input = skip_ws_and_comments(input);
+        if input.is_empty() {
+            break;
+        }
+        let mut operands: Vec<Object> = Vec::new();
+        let (rest, name) = loop {
+            input = skip_ws_and_comments(input);
+            if input.is_empty() {
+                return Err(crate::error::Error::InvalidPdf(format!(
+                    "content stream ends with {} operand(s) and no operator",
+                    operands.len()
+                )));
+            }
+            if is_operator_start(input[0]) {
+                let (rest, name) = parse_operator_name(input).map_err(|_| {
+                    crate::error::Error::InvalidPdf(
+                        "content stream has an unreadable operator".to_string(),
+                    )
+                })?;
+                break (rest, name);
+            }
+            let (rest, operand) = parse_object(input).map_err(|_| {
+                crate::error::Error::InvalidPdf(
+                    "content stream has an unreadable operand".to_string(),
+                )
+            })?;
+            operands.push(operand);
+            input = rest;
+        };
+        input = rest;
+        match name {
+            "BX" => depth += 1,
+            "EX" => {
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    crate::error::Error::InvalidPdf(
+                        "EX with no compatibility section open".to_string(),
+                    )
+                })?;
+            },
+            "BI" => {
+                // The inline image runs to its EI (§8.9.7). Reading takes the
+                // rest of a stream with no EI as the image's data; a strict
+                // check refuses it.
+                if find_ei_operator(input).is_err() {
+                    return Err(crate::error::Error::InvalidPdf(
+                        "content stream has an inline image with no EI".to_string(),
+                    ));
+                }
+                let (rest, ()) = skip_inline_image(input).map_err(|_| {
+                    crate::error::Error::InvalidPdf(
+                        "content stream has an unreadable inline image".to_string(),
+                    )
+                })?;
+                input = rest;
+                continue;
+            },
+            _ => {},
+        }
+        if ANNEX_A_OPERATORS.contains(&name) {
+            Operator::validate_operands_for_raw_operator(name, &operands)?;
+        } else if depth == 0 {
+            return Err(crate::error::Error::InvalidPdf(format!(
+                "operator '{name}' is not defined, outside a compatibility section"
+            )));
+        }
+    }
+    if depth != 0 {
+        return Err(crate::error::Error::InvalidPdf(format!(
+            "{depth} compatibility section(s) left open at the end of the content stream"
+        )));
+    }
+    Ok(())
+}
+
+/// One path-stream token. Curve operators stay out of [`Operator`] until a
+/// caller asks for the vec form: a figure form is ~10⁵ curves, and building
+/// that enum just to throw the points away dominates text extraction.
+#[derive(Debug)]
+pub(crate) enum PathToken {
+    /// Any operator other than `c` / `v` / `y`.
+    Op(Operator),
+    /// `c`: six operands, current point then two controls then the end.
+    Curve([f32; 6]),
+    /// `v`: four operands, second control then the end.
+    CurveV([f32; 4]),
+    /// `y`: four operands, first control then the end.
+    CurveY([f32; 4]),
+}
+
+impl PathToken {
+    fn into_operator(self) -> Operator {
+        match self {
+            PathToken::Op(op) => op,
+            PathToken::Curve(f) => Operator::CurveTo {
+                x1: f[0],
+                y1: f[1],
+                x2: f[2],
+                y2: f[3],
+                x3: f[4],
+                y3: f[5],
+            },
+            PathToken::CurveV(f) => Operator::CurveToV {
+                x2: f[0],
+                y2: f[1],
+                x3: f[2],
+                y3: f[3],
+            },
+            PathToken::CurveY(f) => Operator::CurveToY {
+                x1: f[0],
+                y1: f[1],
+                x3: f[2],
+                y3: f[3],
+            },
+        }
+    }
+}
+
+/// Whether a content stream may draw a path: whether it holds, as an
+/// operator, one that begins or extends a path (`m`, `l`, `c`, `v`, `y`,
+/// `re`, §8.5.2) or one that paints a form or an image (`Do`, §8.8, §8.10),
+/// whose own content may draw one. Every path a page draws is built from
+/// those, so a stream with none of them draws no path and need not be
+/// parsed for one.
+///
+/// The answer leans to `true`: a token is read as an operator unless it is
+/// plainly inside a string, a name, a comment or an inline image's data,
+/// and a string or an image left open to the end of the stream answers
+/// `true`.
+pub(crate) fn may_draw_a_path(data: &[u8]) -> bool {
+    let is_delimiter =
+        |b: u8| matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%');
+    let is_white = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | 0);
+    let n = data.len();
+    let mut i = 0;
+    while i < n {
+        let b = data[i];
+        if is_white(b) {
+            i += 1;
+        } else if b == b'%' {
+            while i < n && data[i] != b'\n' && data[i] != b'\r' {
+                i += 1;
+            }
+        } else if b == b'(' {
+            // A literal string: balanced parentheses, a backslash escapes
+            // the byte after it (§7.3.4.2).
+            let mut depth = 0usize;
+            loop {
+                if i >= n {
+                    return true;
+                }
+                match data[i] {
+                    b'\\' => i += 1,
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    },
+                    _ => {},
+                }
+                i += 1;
+            }
+        } else if b == b'<' && data.get(i + 1) == Some(&b'<') {
+            i += 2;
+        } else if b == b'<' {
+            // A hexadecimal string (§7.3.4.3).
+            match data[i..].iter().position(|&c| c == b'>') {
+                Some(end) => i += end + 1,
+                None => return true,
+            }
+        } else if b == b'/' {
+            // A name: its bytes are not an operator.
+            i += 1;
+            while i < n && !is_white(data[i]) && !is_delimiter(data[i]) {
+                i += 1;
+            }
+        } else if is_delimiter(b) {
+            i += 1;
+        } else {
+            let start = i;
+            while i < n && !is_white(data[i]) && !is_delimiter(data[i]) {
+                i += 1;
+            }
+            match &data[start..i] {
+                b"m" | b"l" | b"c" | b"v" | b"y" | b"re" | b"Do" => return true,
+                b"ID" => {
+                    // An inline image's data runs to `EI` set apart by white
+                    // space (§8.9.7); its bytes are not operators.
+                    let mut k = i + 1;
+                    loop {
+                        if k + 2 > n {
+                            return true;
+                        }
+                        if data[k] == b'E'
+                            && data[k + 1] == b'I'
+                            && is_white(data[k - 1])
+                            && (k + 2 == n || is_white(data[k + 2]))
+                        {
+                            break;
+                        }
+                        k += 1;
+                    }
+                    i = k + 2;
+                },
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+/// Pull parser for [`parse_content_stream_paths_only`].
+///
+/// Yields one token at a time so a caller can feed a path extractor without
+/// holding every curve operator of a multi-megabyte form in a vec. `s`
+/// (close and stroke) yields `ClosePath` then `Stroke`, matching the vec
+/// parser, which has no single operator for it.
+pub(crate) struct PathOpReader<'a> {
+    data: &'a [u8],
+    i: usize,
+    operand_start: usize,
+    pending: Option<Operator>,
+    emitted: usize,
+    /// Set once a scan for `ET` from this offset found none: no later `BT`
+    /// can find one either, so each is read past without scanning again,
+    /// which keeps a run of unended `BT`s linear rather than quadratic.
+    no_et_from: Option<usize>,
+    /// The byte ranges of the colour and line-state operators (with their
+    /// operands) of the text object being read, last first. The text object is
+    /// scanned once; only these ranges are read, and the reader then goes on
+    /// after its `ET`, so a text object costs one pass over it and the state
+    /// operators it holds, and a `BT` inside it is never seen.
+    text_ranges: Vec<(usize, usize)>,
+    /// Where the range being read ends (None outside a text object).
+    range_end: Option<usize>,
+    /// Where the reader goes on when the ranges of the text object are read.
+    text_resume: usize,
+}
+
+impl<'a> PathOpReader<'a> {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            i: 0,
+            operand_start: 0,
+            pending: None,
+            emitted: 0,
+            no_et_from: None,
+            text_ranges: Vec::new(),
+            range_end: None,
+            text_resume: 0,
+        }
+    }
+
+    pub(crate) fn next_token(&mut self) -> Option<PathToken> {
+        if let Some(op) = self.pending.take() {
+            return Some(PathToken::Op(op));
+        }
+        self.pull()
+    }
+
+    fn pull(&mut self) -> Option<PathToken> {
+        let data = self.data;
+        let len = data.len();
+        loop {
+            // The range of a state operator in a text object has been read: go to
+            // the next one, or on after the text object.
+            if self.range_end.is_some_and(|end| self.i >= end) {
+                match self.text_ranges.pop() {
+                    Some((start, end)) => {
+                        self.i = start;
+                        self.operand_start = start;
+                        self.range_end = Some(end);
+                    },
+                    None => {
+                        self.i = self.text_resume;
+                        self.operand_start = self.i;
+                        self.range_end = None;
+                    },
+                }
+                continue;
+            }
+            // Bulk-skip whitespace, digits, dots, signs
+            // Whitespace, then a `%` comment to end-of-line, alternating until
+            // neither advances (§7.2.3 — see `skip_ws_and_comments`). This loop is
+            // between operators, so a `%` here cannot be inside a string.
+            loop {
+                let before = self.i;
+                while self.i < len && BYTE_CLASS[data[self.i] as usize] == SCAN_SKIP {
+                    self.i += 1;
+                }
+                if self.i < len && data[self.i] == b'%' {
+                    while self.i < len && data[self.i] != b'\n' && data[self.i] != b'\r' {
+                        self.i += 1;
+                    }
+                }
+                if self.i == before {
+                    break;
+                }
+            }
+            if self.i >= len {
+                return None;
+            }
+            if self.emitted >= effective_max_operators() {
+                push_operator_cap_warning();
+                return None;
+            }
+
+            match BYTE_CLASS[data[self.i] as usize] {
+                SCAN_ALPHA => {
+                    let first_byte = data[self.i];
+                    let second_is_non_alpha =
+                        self.i + 1 >= len || BYTE_CLASS[data[self.i + 1] as usize] != SCAN_ALPHA;
+
+                    // Fast path: zero-operand single-char operators
+                    if second_is_non_alpha {
+                        let operands = &data[self.operand_start..self.i];
+                        let token = match first_byte {
+                            // Path painting (zero operands)
+                            b'S' => Some(PathToken::Op(Operator::Stroke)),
+                            b'n' => Some(PathToken::Op(Operator::EndPath)),
+                            b'h' => Some(PathToken::Op(Operator::ClosePath)),
+                            // Graphics state (zero operands)
+                            b'q' => Some(PathToken::Op(Operator::SaveState)),
+                            b'Q' => Some(PathToken::Op(Operator::RestoreState)),
+                            // Path construction (numeric operands)
+                            b'm' => parse_floats::<2>(operands)
+                                .map(|f| PathToken::Op(Operator::MoveTo { x: f[0], y: f[1] })),
+                            b'l' => parse_floats::<2>(operands)
+                                .map(|f| PathToken::Op(Operator::LineTo { x: f[0], y: f[1] })),
+                            b'c' => parse_floats::<6>(operands).map(PathToken::Curve),
+                            b'v' => parse_floats::<4>(operands).map(PathToken::CurveV),
+                            b'y' => parse_floats::<4>(operands).map(PathToken::CurveY),
+                            // Line style (single numeric operand)
+                            b'w' => parse_floats::<1>(operands)
+                                .map(|f| PathToken::Op(Operator::SetLineWidth { width: f[0] })),
+                            b'J' => parse_floats::<1>(operands).map(|f| {
+                                PathToken::Op(Operator::SetLineCap {
+                                    cap_style: f[0] as u8,
+                                })
+                            }),
+                            b'j' => parse_floats::<1>(operands).map(|f| {
+                                PathToken::Op(Operator::SetLineJoin {
+                                    join_style: f[0] as u8,
+                                })
+                            }),
+                            b'M' => parse_floats::<1>(operands)
+                                .map(|f| PathToken::Op(Operator::SetMiterLimit { limit: f[0] })),
+                            // Color (single float)
+                            b'g' => parse_floats::<1>(operands)
+                                .map(|f| PathToken::Op(Operator::SetFillGray { gray: f[0] })),
+                            b'G' => parse_floats::<1>(operands)
+                                .map(|f| PathToken::Op(Operator::SetStrokeGray { gray: f[0] })),
+                            // Fill (zero operands) — f and F
+                            b'f' | b'F' => Some(PathToken::Op(Operator::Fill)),
+                            // Fill+stroke (zero operands)
+                            b'B' => Some(PathToken::Op(Operator::FillStroke)),
+                            b'b' => Some(PathToken::Op(Operator::CloseFillStroke)),
+                            // s = close path + stroke (not a named variant). The
+                            // vec parser emits ClosePath then Stroke; the second
+                            // is held so the cap still sees both.
+                            b's' => {
+                                self.pending = Some(Operator::Stroke);
+                                self.emitted += 1;
+                                Some(PathToken::Op(Operator::ClosePath))
+                            },
+                            // Clip (zero operands)
+                            b'W' => Some(PathToken::Op(Operator::ClipNonZero)),
+                            // Flatness
+                            b'i' => {
+                                self.operand_start = self.i + 1;
+                                self.i += 1;
+                                continue;
+                            },
+                            _ => None,
+                        };
+                        if let Some(token) = token {
+                            self.emitted += 1;
+                            self.i += 1;
+                            self.operand_start = self.i;
+                            return Some(token);
+                        }
+                    }
+
+                    // Multi-char operator: read full name
+                    let op_start = self.i;
+                    while self.i < len
+                        && (data[self.i].is_ascii_alphanumeric()
+                            || data[self.i] == b'\''
+                            || data[self.i] == b'"'
+                            || data[self.i] == b'*')
+                    {
+                        self.i += 1;
+                    }
+                    let op = &data[op_start..self.i];
+
+                    // Keyword operands
+                    if op == b"true" || op == b"false" || op == b"null" {
+                        continue;
+                    }
+
+                    let operands = &data[self.operand_start..op_start];
+
+                    // Skip BT/ET text blocks, except for the colour and line-state
+                    // operators they hold: those are not scoped to the text object
+                    // (§8.6.8, §9.1), so they are read, each with its operands,
+                    // and the reader goes on after the block's `ET`.
+                    if op == b"BT" {
+                        // Inside a text object whose ranges are being read there is
+                        // no opener: text objects do not nest, and a `BT` the scan
+                        // did not see as an operator (`1BT`) would start a scan to
+                        // the same `ET` again.
+                        if self.range_end.is_none()
+                            && self.no_et_from.is_none_or(|from| self.i < from)
+                        {
+                            let base = self.i;
+                            match scan_text_object(&data[base..]) {
+                                (Some(rest), ranges) => {
+                                    self.text_resume = len - rest.len();
+                                    self.i = self.text_resume;
+                                    if !ranges.is_empty() {
+                                        self.text_ranges = ranges
+                                            .into_iter()
+                                            .rev()
+                                            .map(|(s, e)| (base + s, base + e))
+                                            .collect();
+                                        // Read the first range at the next turn.
+                                        self.range_end = Some(0);
+                                        self.i = 0;
+                                    }
+                                },
+                                (None, _) => {
+                                    report_unended_text_object();
+                                    self.no_et_from = Some(self.i);
+                                },
+                            }
+                        }
+                        self.operand_start = self.i;
+                        continue;
+                    }
+
+                    // An inline image is no path (§8.9.7): read past it, its
+                    // samples uncopied, and go on with the operators after it.
+                    // It counts as one operator toward the cap, as it did when
+                    // it was parsed and handed on.
+                    if op == b"BI" {
+                        let limit = self.range_end.map_or(len, |end| end.clamp(self.i, len));
+                        if let Ok((rest, ())) = skip_inline_image(&data[self.i..limit]) {
+                            self.i = limit - rest.len();
+                            self.emitted += 1;
+                        }
+                        self.operand_start = self.i;
+                        continue;
+                    }
+
+                    // Fast-path multi-char operators with numeric operands
+                    let fast_op = match op {
+                        b"cm" => parse_six_floats(operands).map(|(a, b, c, d, e, f)| {
+                            PathToken::Op(Operator::Cm { a, b, c, d, e, f })
+                        }),
+                        b"re" => parse_floats::<4>(operands).map(|f| {
+                            PathToken::Op(Operator::Rectangle {
+                                x: f[0],
+                                y: f[1],
+                                width: f[2],
+                                height: f[3],
+                            })
+                        }),
+                        b"rg" => parse_floats::<3>(operands).map(|f| {
+                            PathToken::Op(Operator::SetFillRgb {
+                                r: f[0],
+                                g: f[1],
+                                b: f[2],
+                            })
+                        }),
+                        b"RG" => parse_floats::<3>(operands).map(|f| {
+                            PathToken::Op(Operator::SetStrokeRgb {
+                                r: f[0],
+                                g: f[1],
+                                b: f[2],
+                            })
+                        }),
+                        b"k" => parse_floats::<4>(operands).map(|f| {
+                            PathToken::Op(Operator::SetFillCmyk {
+                                c: f[0],
+                                m: f[1],
+                                y: f[2],
+                                k: f[3],
+                            })
+                        }),
+                        b"K" => parse_floats::<4>(operands).map(|f| {
+                            PathToken::Op(Operator::SetStrokeCmyk {
+                                c: f[0],
+                                m: f[1],
+                                y: f[2],
+                                k: f[3],
+                            })
+                        }),
+                        b"f*" => Some(PathToken::Op(Operator::FillEvenOdd)),
+                        b"B*" => Some(PathToken::Op(Operator::FillStrokeEvenOdd)),
+                        b"b*" => Some(PathToken::Op(Operator::CloseFillStrokeEvenOdd)),
+                        b"W*" => Some(PathToken::Op(Operator::ClipEvenOdd)),
+                        // Colour spaces, colours in them and graphics states:
+                        // a single plain name, or plain numbers, are read from the
+                        // bytes; anything else (extra operands, an escaped name, a
+                        // pattern name) goes to the full parser, which binds the
+                        // operands as §7.8.2 says and reports what it skips.
+                        b"cs" => plain_name_operand(operands)
+                            .map(|name| PathToken::Op(Operator::SetFillColorSpace { name })),
+                        b"CS" => plain_name_operand(operands)
+                            .map(|name| PathToken::Op(Operator::SetStrokeColorSpace { name })),
+                        b"gs" => plain_name_operand(operands)
+                            .map(|dict_name| PathToken::Op(Operator::SetExtGState { dict_name })),
+                        b"sc" => plain_number_operands(operands)
+                            .map(|components| PathToken::Op(Operator::SetFillColor { components })),
+                        b"SC" => plain_number_operands(operands).map(|components| {
+                            PathToken::Op(Operator::SetStrokeColor { components })
+                        }),
+                        b"scn" => plain_number_operands(operands).map(|components| {
+                            PathToken::Op(Operator::SetFillColorN {
+                                components,
+                                name: None,
+                            })
+                        }),
+                        b"SCN" => plain_number_operands(operands).map(|components| {
+                            PathToken::Op(Operator::SetStrokeColorN {
+                                components,
+                                name: None,
+                            })
+                        }),
+                        // Skip text and shading operators that don't affect paths.
+                        // `cs`, `CS`, `sc`, `SC`, `scn` and `SCN` do: they set the
+                        // colour a path is painted in (§8.6.8), so they go to the
+                        // full parser below.
+                        b"ET" | b"Tc" | b"Tw" | b"Tz" | b"TL" | b"Tf" | b"Tr" | b"Ts" | b"Td"
+                        | b"TD" | b"Tm" | b"Tj" | b"TJ" | b"T*" | b"'" | b"\"" | b"ri" | b"sh"
+                        | b"EI" => {
+                            self.operand_start = self.i;
+                            continue;
+                        },
+                        _ => None,
+                    };
+
+                    if let Some(token) = fast_op {
+                        self.emitted += 1;
+                        self.operand_start = self.i;
+                        return Some(token);
+                    }
+
+                    // Slow path: fall back to full nom parser for complex operators
+                    // (Do, gs, d, BI/ID/EI, etc.)
+                    // Inside a text object it reads no further than the range.
+                    let limit = self
+                        .range_end
+                        .map_or(len, |end| end.clamp(self.operand_start, len));
+                    match parse_operator_with_operands(&data[self.operand_start..limit]) {
+                        Ok((rest, op)) => {
+                            self.emitted += 1;
+                            self.i = limit - rest.len();
+                            self.operand_start = self.i;
+                            return Some(PathToken::Op(op));
+                        },
+                        Err(_) => {
+                            self.operand_start = self.i;
+                        },
+                    }
+                },
+
+                SCAN_PAREN => match skip_literal_string_raw(data, self.i) {
+                    Some(end) => {
+                        self.i = end;
+                    },
+                    None => {
+                        self.i += 1;
+                    },
+                },
+                SCAN_ANGLE => {
+                    if self.i + 1 < len && data[self.i + 1] == b'<' {
+                        // Dictionary — skip (shouldn't appear in content streams)
+                        self.i += 2;
+                    } else {
+                        match skip_hex_string_raw(data, self.i) {
+                            Some(end) => {
+                                self.i = end;
+                            },
+                            None => {
+                                self.i += 1;
+                            },
+                        }
+                    }
+                },
+                SCAN_BRACKET => {
+                    // Array — skip to matching ']'
+                    self.i += 1;
+                    let mut depth = 1u32;
+                    while self.i < len && depth > 0 {
+                        match data[self.i] {
+                            b'[' => depth += 1,
+                            b']' => depth -= 1,
+                            b'(' => {
+                                if let Some(end) = skip_literal_string_raw(data, self.i) {
+                                    self.i = end;
+                                    continue;
+                                }
+                            },
+                            _ => {},
+                        }
+                        self.i += 1;
+                    }
+                },
+                SCAN_SLASH => {
+                    // Name token — skip
+                    self.i = skip_name_raw(data, self.i);
+                },
+                SCAN_PERCENT => {
+                    // Comment — skip to end of line
+                    while self.i < len && data[self.i] != b'\n' && data[self.i] != b'\r' {
+                        self.i += 1;
+                    }
+                },
+                _ => {
+                    self.i += 1;
+                },
+            }
+        }
+    }
 }
 
 /// Parse a content stream for path extraction, skipping BT/ET text blocks.
@@ -176,283 +1422,10 @@ pub fn parse_content_stream(data: &[u8]) -> Result<Vec<Operator>> {
 pub fn parse_content_stream_paths_only(data: &[u8]) -> Result<Vec<Operator>> {
     let estimated_capacity = data.len() / 20;
     let mut operators = Vec::with_capacity(estimated_capacity.min(100_000));
-    let len = data.len();
-    let mut i: usize = 0;
-    let mut operand_start: usize = 0;
-    let mut consecutive_errors: usize = 0;
-
-    loop {
-        // Bulk-skip whitespace, digits, dots, signs
-        while i < len && BYTE_CLASS[data[i] as usize] == SCAN_SKIP {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        if operators.len() >= effective_max_operators() {
-            push_operator_cap_warning();
-            break;
-        }
-
-        match BYTE_CLASS[data[i] as usize] {
-            SCAN_ALPHA => {
-                let first_byte = data[i];
-                let second_is_non_alpha =
-                    i + 1 >= len || BYTE_CLASS[data[i + 1] as usize] != SCAN_ALPHA;
-
-                // Fast path: zero-operand single-char operators
-                if second_is_non_alpha {
-                    let operands = &data[operand_start..i];
-                    let op = match first_byte {
-                        // Path painting (zero operands)
-                        b'S' => Some(Operator::Stroke),
-                        b'n' => Some(Operator::EndPath),
-                        b'h' => Some(Operator::ClosePath),
-                        // Graphics state (zero operands)
-                        b'q' => Some(Operator::SaveState),
-                        b'Q' => Some(Operator::RestoreState),
-                        // Path construction (numeric operands)
-                        b'm' => parse_floats::<2>(operands)
-                            .map(|f| Operator::MoveTo { x: f[0], y: f[1] }),
-                        b'l' => parse_floats::<2>(operands)
-                            .map(|f| Operator::LineTo { x: f[0], y: f[1] }),
-                        b'c' => parse_floats::<6>(operands).map(|f| Operator::CurveTo {
-                            x1: f[0],
-                            y1: f[1],
-                            x2: f[2],
-                            y2: f[3],
-                            x3: f[4],
-                            y3: f[5],
-                        }),
-                        b'v' => parse_floats::<4>(operands).map(|f| Operator::CurveToV {
-                            x2: f[0],
-                            y2: f[1],
-                            x3: f[2],
-                            y3: f[3],
-                        }),
-                        b'y' => parse_floats::<4>(operands).map(|f| Operator::CurveToY {
-                            x1: f[0],
-                            y1: f[1],
-                            x3: f[2],
-                            y3: f[3],
-                        }),
-                        // Line style (single numeric operand)
-                        b'w' => parse_floats::<1>(operands)
-                            .map(|f| Operator::SetLineWidth { width: f[0] }),
-                        b'J' => parse_floats::<1>(operands).map(|f| Operator::SetLineCap {
-                            cap_style: f[0] as u8,
-                        }),
-                        b'j' => parse_floats::<1>(operands).map(|f| Operator::SetLineJoin {
-                            join_style: f[0] as u8,
-                        }),
-                        b'M' => parse_floats::<1>(operands)
-                            .map(|f| Operator::SetMiterLimit { limit: f[0] }),
-                        // Color (single float)
-                        b'g' => parse_floats::<1>(operands)
-                            .map(|f| Operator::SetFillGray { gray: f[0] }),
-                        b'G' => parse_floats::<1>(operands)
-                            .map(|f| Operator::SetStrokeGray { gray: f[0] }),
-                        // Fill (zero operands) — f and F
-                        b'f' | b'F' => Some(Operator::Fill),
-                        // Fill+stroke (zero operands)
-                        b'B' => Some(Operator::FillStroke),
-                        b'b' => Some(Operator::CloseFillStroke),
-                        // s = close path + stroke (not a named variant, emit ClosePath + Stroke)
-                        b's' => {
-                            operators.push(Operator::ClosePath);
-                            Some(Operator::Stroke)
-                        },
-                        // Clip (zero operands)
-                        b'W' => Some(Operator::ClipNonZero),
-                        // Flatness
-                        b'i' => {
-                            operand_start = i + 1;
-                            i += 1;
-                            consecutive_errors = 0;
-                            continue;
-                        },
-                        _ => None,
-                    };
-                    if let Some(op) = op {
-                        operators.push(op);
-                        i += 1;
-                        operand_start = i;
-                        consecutive_errors = 0;
-                        continue;
-                    }
-                }
-
-                // Multi-char operator: read full name
-                let op_start = i;
-                while i < len
-                    && (data[i].is_ascii_alphanumeric()
-                        || data[i] == b'\''
-                        || data[i] == b'"'
-                        || data[i] == b'*')
-                {
-                    i += 1;
-                }
-                let op = &data[op_start..i];
-
-                // Keyword operands
-                if op == b"true" || op == b"false" || op == b"null" {
-                    consecutive_errors = 0;
-                    continue;
-                }
-
-                consecutive_errors = 0;
-                let operands = &data[operand_start..op_start];
-
-                // Skip BT/ET text blocks
-                if op == b"BT" {
-                    match scan_to_et(&data[i..]) {
-                        Some(rest) => {
-                            i = len - rest.len();
-                            operand_start = i;
-                        },
-                        None => break,
-                    }
-                    continue;
-                }
-
-                // Fast-path multi-char operators with numeric operands
-                let fast_op =
-                    match op {
-                        b"cm" => parse_six_floats(operands)
-                            .map(|(a, b, c, d, e, f)| Operator::Cm { a, b, c, d, e, f }),
-                        b"re" => parse_floats::<4>(operands).map(|f| Operator::Rectangle {
-                            x: f[0],
-                            y: f[1],
-                            width: f[2],
-                            height: f[3],
-                        }),
-                        b"rg" => parse_floats::<3>(operands).map(|f| Operator::SetFillRgb {
-                            r: f[0],
-                            g: f[1],
-                            b: f[2],
-                        }),
-                        b"RG" => parse_floats::<3>(operands).map(|f| Operator::SetStrokeRgb {
-                            r: f[0],
-                            g: f[1],
-                            b: f[2],
-                        }),
-                        b"k" => parse_floats::<4>(operands).map(|f| Operator::SetFillCmyk {
-                            c: f[0],
-                            m: f[1],
-                            y: f[2],
-                            k: f[3],
-                        }),
-                        b"K" => parse_floats::<4>(operands).map(|f| Operator::SetStrokeCmyk {
-                            c: f[0],
-                            m: f[1],
-                            y: f[2],
-                            k: f[3],
-                        }),
-                        b"f*" => Some(Operator::FillEvenOdd),
-                        b"B*" => Some(Operator::FillStrokeEvenOdd),
-                        b"b*" => Some(Operator::CloseFillStrokeEvenOdd),
-                        b"W*" => Some(Operator::ClipEvenOdd),
-                        // Skip text/color-space/shading operators that don't affect paths
-                        b"ET" | b"Tc" | b"Tw" | b"Tz" | b"TL" | b"Tf" | b"Tr" | b"Ts" | b"Td"
-                        | b"TD" | b"Tm" | b"Tj" | b"TJ" | b"T*" | b"cs" | b"CS" | b"sc" | b"SC"
-                        | b"scn" | b"SCN" | b"ri" | b"sh" | b"EI" => {
-                            operand_start = i;
-                            continue;
-                        },
-                        _ => None,
-                    };
-
-                if let Some(op) = fast_op {
-                    operators.push(op);
-                    operand_start = i;
-                    continue;
-                }
-
-                // Slow path: fall back to full nom parser for complex operators
-                // (Do, gs, d, BI/ID/EI, etc.)
-                match parse_operator_with_operands(&data[operand_start..]) {
-                    Ok((rest, op)) => {
-                        operators.push(op);
-                        i = len - rest.len();
-                        operand_start = i;
-                    },
-                    Err(_) => {
-                        operand_start = i;
-                    },
-                }
-            },
-
-            SCAN_PAREN => match skip_literal_string_raw(data, i) {
-                Some(end) => {
-                    i = end;
-                    consecutive_errors = 0;
-                },
-                None => {
-                    i += 1;
-                    consecutive_errors += 1;
-                },
-            },
-            SCAN_ANGLE => {
-                if i + 1 < len && data[i + 1] == b'<' {
-                    // Dictionary — skip (shouldn't appear in content streams)
-                    i += 2;
-                } else {
-                    match skip_hex_string_raw(data, i) {
-                        Some(end) => {
-                            i = end;
-                            consecutive_errors = 0;
-                        },
-                        None => {
-                            i += 1;
-                            consecutive_errors += 1;
-                        },
-                    }
-                }
-            },
-            SCAN_BRACKET => {
-                // Array — skip to matching ']'
-                i += 1;
-                let mut depth = 1u32;
-                while i < len && depth > 0 {
-                    match data[i] {
-                        b'[' => depth += 1,
-                        b']' => depth -= 1,
-                        b'(' => {
-                            if let Some(end) = skip_literal_string_raw(data, i) {
-                                i = end;
-                                continue;
-                            }
-                        },
-                        _ => {},
-                    }
-                    i += 1;
-                }
-            },
-            SCAN_SLASH => {
-                // Name token — skip
-                i = skip_name_raw(data, i);
-            },
-            SCAN_PERCENT => {
-                // Comment — skip to end of line
-                while i < len && data[i] != b'\n' && data[i] != b'\r' {
-                    i += 1;
-                }
-            },
-            _ => {
-                i += 1;
-                consecutive_errors += 1;
-                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                    log::warn!(
-                        "Content stream had {} consecutive parse errors, bailing out ({} bytes remaining)",
-                        MAX_CONSECUTIVE_ERRORS,
-                        len - i
-                    );
-                    break;
-                }
-            },
-        }
+    let mut reader = PathOpReader::new(data);
+    while let Some(token) = reader.next_token() {
+        operators.push(token.into_operator());
     }
-
     Ok(operators)
 }
 
@@ -472,8 +1445,8 @@ pub fn parse_content_stream_paths_only(data: &[u8]) -> Result<Vec<Operator>> {
 ///
 /// # Safety limits
 ///
-/// Same as [`parse_content_stream`]: bails out after `MAX_OPERATORS`
-/// operators or `MAX_CONSECUTIVE_ERRORS` consecutive parse failures.
+/// Same as [`parse_content_stream`]: stops after `MAX_OPERATORS` operators and
+/// skips unreadable bytes without a limit on their number.
 #[deprecated(
     since = "0.3.78",
     note = "not equivalent to `parse_and_execute_text_only`, which reconstructs the graphics \
@@ -481,16 +1454,22 @@ pub fn parse_content_stream_paths_only(data: &[u8]) -> Result<Vec<Operator>> {
             this parser"
 )]
 pub fn parse_content_stream_text_only(data: &[u8]) -> Result<Vec<Operator>> {
+    // Stop where the renderer stops (see `operator_cap_cut`).
+    let data = match operator_cap_cut(data) {
+        Some(cut) => {
+            push_operator_cap_warning();
+            &data[..cut]
+        },
+        None => data,
+    };
     let estimated_capacity = data.len() / 40;
     let mut operators = Vec::with_capacity(estimated_capacity.min(50_000));
     let mut input = data;
-    let mut consecutive_errors: usize = 0;
     let mut inside_text = false;
 
     while !input.is_empty() {
-        if let Ok((rest, _)) = multispace0::<&[u8], nom::error::Error<&[u8]>>.parse(input) {
-            input = rest;
-        }
+        // §7.2.3 — see `skip_ws_and_comments`.
+        input = skip_ws_and_comments(input);
         if input.is_empty() {
             break;
         }
@@ -509,20 +1488,13 @@ pub fn parse_content_stream_text_only(data: &[u8]) -> Result<Vec<Operator>> {
                     }
                     operators.push(op);
                     input = rest;
-                    consecutive_errors = 0;
                 },
-                Err(_) => {
-                    consecutive_errors += 1;
-                    if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                        log::warn!(
-                            "Content stream had {} consecutive parse errors, bailing out ({} bytes remaining)",
-                            MAX_CONSECUTIVE_ERRORS,
-                            input.len()
-                        );
+                Err(e) => {
+                    if operands_ran_to_end(&e) {
                         break;
                     }
                     if input.len() > 1 {
-                        input = &input[1..];
+                        input = resume_after_failed_parse(input, &e);
                     } else {
                         break;
                     }
@@ -531,15 +1503,15 @@ pub fn parse_content_stream_text_only(data: &[u8]) -> Result<Vec<Operator>> {
         } else {
             // Outside BT/ET: byte-level scan — skip operands and graphics
             // operators using raw index arithmetic (no nom IResult overhead).
-            match scan_graphics_region(input, &mut consecutive_errors) {
+            match scan_graphics_region(input) {
                 ScanResult::EndOfData => break,
                 ScanResult::FoundBT { rest } => {
                     operators.push(Operator::BeginText);
                     input = rest;
                     inside_text = true;
                 },
-                ScanResult::InlineImage { rest } => match parse_inline_image(rest) {
-                    Ok((rest2, _)) => input = rest2,
+                ScanResult::InlineImage { rest } => match skip_inline_image(rest) {
+                    Ok((rest2, ())) => input = rest2,
                     Err(_) => input = rest,
                 },
                 ScanResult::NeedFullParse {
@@ -567,9 +1539,12 @@ pub fn parse_content_stream_text_only(data: &[u8]) -> Result<Vec<Operator>> {
                                 operators.push(op);
                                 remaining = rest2;
                             },
-                            Err(_) => {
+                            Err(e) => {
+                                if operands_ran_to_end(&e) {
+                                    break;
+                                }
                                 if remaining.len() > 1 {
-                                    remaining = &remaining[1..];
+                                    remaining = resume_after_failed_parse(remaining, &e);
                                 } else {
                                     break;
                                 }
@@ -577,19 +1552,17 @@ pub fn parse_content_stream_text_only(data: &[u8]) -> Result<Vec<Operator>> {
                         }
                     }
                     input = trigger_start;
-                    consecutive_errors = 0;
                 },
                 ScanResult::SimpleOp { op, rest } => {
                     operators.push(op);
                     input = rest;
                 },
-                ScanResult::TooManyErrors { remaining } => {
-                    log::warn!(
-                        "Content stream had {} consecutive parse errors, bailing out ({} bytes remaining)",
-                        MAX_CONSECUTIVE_ERRORS,
-                        remaining.len()
-                    );
-                    break;
+                ScanResult::ClipPath { path, rest } => {
+                    emit_clip_path(path, &mut |op| {
+                        operators.push(op);
+                        Ok(())
+                    })?;
+                    input = rest;
                 },
             }
         }
@@ -605,6 +1578,278 @@ struct PrescanState {
     ctm: (f32, f32, f32, f32, f32, f32),
     /// Current font name and size from the most recent `Tf` operator, if any.
     font: Option<(String, f32)>,
+    /// The text state and fill colour in force, where the stream set them.
+    text: PrescanTextState,
+    /// The region the clips in force leave visible, as upright rectangles
+    /// in the stream's own space (see [`PrescanClip`]); `None` when no clip
+    /// the text reader judges is in force.
+    clip: PrescanRegion,
+}
+
+/// A visible region, shared between the states that have it.
+type PrescanRegion = Option<std::sync::Arc<Vec<[f32; 4]>>>;
+
+/// The most rectangles a clip or a visible region is followed in, as the
+/// text reader follows them: past this a clip is not judged, and a
+/// further clip leaves the region as it was.
+const PRESCAN_MAX_CLIP_RECTS: usize = 64;
+
+/// A clip a region inherits from the stream before it, read where `W` or
+/// `W*` made it a clip (§8.5.4): a path of upright rectangles is its
+/// rectangles; any other path, one of more than [`PRESCAN_MAX_CLIP_RECTS`]
+/// rectangles, or an even-odd clip of overlapping ones is the box of its
+/// points, as the text reader judges it.
+struct PrescanClip;
+
+impl PrescanClip {
+    /// The rectangles of the clip the path in `path` (its construction
+    /// operators, then `W` or `W*`) makes under `ctm`: the path's own when
+    /// it is upright rectangles alone, else the box of its points.
+    fn read(path: &[u8], ctm: &crate::content::graphics_state::Matrix) -> Option<Vec<[f32; 4]>> {
+        let upright = ctm.b.abs() <= 1e-6 * ctm.a.abs().max(ctm.d.abs())
+            && ctm.c.abs() <= 1e-6 * ctm.a.abs().max(ctm.d.abs());
+        let mut rects = Vec::new();
+        let mut even_odd = false;
+        let mut exact = upright;
+        // The box of every point, control points included: the bound of
+        // whatever region the path makes.
+        let mut bounds: Option<[f32; 4]> = None;
+        let mut extend = |x: f32, y: f32| {
+            let p = ctm.transform_point(x, y);
+            if p.x.is_finite() && p.y.is_finite() {
+                bounds = Some(match bounds {
+                    None => [p.x, p.y, p.x, p.y],
+                    Some(b) => [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)],
+                });
+            }
+        };
+        emit_clip_path(path, &mut |op| {
+            match op {
+                Operator::Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    for (px, py) in [
+                        (x, y),
+                        (x + width, y),
+                        (x, y + height),
+                        (x + width, y + height),
+                    ] {
+                        extend(px, py);
+                    }
+                    if rects.len() < PRESCAN_MAX_CLIP_RECTS {
+                        let p = ctm.transform_point(x, y);
+                        let q = ctm.transform_point(x + width, y + height);
+                        rects.push([p.x.min(q.x), p.y.min(q.y), p.x.max(q.x), p.y.max(q.y)]);
+                    } else {
+                        exact = false;
+                    }
+                },
+                Operator::MoveTo { x, y } | Operator::LineTo { x, y } => {
+                    extend(x, y);
+                    exact = false;
+                },
+                Operator::CurveTo {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    x3,
+                    y3,
+                } => {
+                    extend(x1, y1);
+                    extend(x2, y2);
+                    extend(x3, y3);
+                    exact = false;
+                },
+                Operator::CurveToV { x2, y2, x3, y3 }
+                | Operator::CurveToY {
+                    x1: x2,
+                    y1: y2,
+                    x3,
+                    y3,
+                } => {
+                    extend(x2, y2);
+                    extend(x3, y3);
+                    exact = false;
+                },
+                Operator::ClosePath | Operator::ClipNonZero => {},
+                Operator::ClipEvenOdd => even_odd = true,
+                _ => exact = false,
+            }
+            Ok(())
+        })
+        .ok()?;
+        let overlap = |a: &[f32; 4], b: &[f32; 4]| {
+            a[0].max(b[0]) < a[2].min(b[2]) && a[1].max(b[1]) < a[3].min(b[3])
+        };
+        if exact
+            && even_odd
+            && rects
+                .iter()
+                .enumerate()
+                .any(|(i, a)| rects[i + 1..].iter().any(|b| overlap(a, b)))
+        {
+            exact = false;
+        }
+        if exact && !rects.is_empty() {
+            Some(rects)
+        } else {
+            bounds.map(|b| vec![b])
+        }
+    }
+
+    /// The region `region` leaves visible once a clip of `rects` is added:
+    /// the intersection, or `region` unchanged where the intersection would
+    /// take more rectangles than are followed.
+    fn intersect(region: &PrescanRegion, rects: Vec<[f32; 4]>) -> PrescanRegion {
+        let Some(current) = region else {
+            return Some(std::sync::Arc::new(rects));
+        };
+        let mut out = Vec::new();
+        for a in current.iter() {
+            for b in &rects {
+                let r = [
+                    a[0].max(b[0]),
+                    a[1].max(b[1]),
+                    a[2].min(b[2]),
+                    a[3].min(b[3]),
+                ];
+                if r[2] >= r[0] && r[3] >= r[1] {
+                    if out.len() == PRESCAN_MAX_CLIP_RECTS {
+                        return region.clone();
+                    }
+                    out.push(r);
+                }
+            }
+        }
+        Some(std::sync::Arc::new(out))
+    }
+
+    /// The operators that make the visible region `rects` again, in the
+    /// stream's own space: an empty region is a clip of no area.
+    fn operators(rects: &[[f32; 4]]) -> Vec<Operator> {
+        let mut ops: Vec<Operator> = rects
+            .iter()
+            .map(|r| Operator::Rectangle {
+                x: r[0],
+                y: r[1],
+                width: r[2] - r[0],
+                height: r[3] - r[1],
+            })
+            .collect();
+        if ops.is_empty() {
+            ops.push(Operator::Rectangle {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            });
+        }
+        ops.push(Operator::ClipNonZero);
+        ops.push(Operator::EndPath);
+        ops
+    }
+}
+
+/// The clips put in force ahead of the text regions of a stream read region
+/// by region, counted against the cap the stream's own operators are held
+/// to. Past the cap the regions are read without their clips, which hides
+/// nothing, and the cap is reported once.
+struct ClipInjection {
+    injected: usize,
+    cap: usize,
+    spent: bool,
+}
+
+impl ClipInjection {
+    fn new(cap: usize) -> Self {
+        Self {
+            injected: 0,
+            cap,
+            spent: false,
+        }
+    }
+
+    /// The operators that put `region` in force, or none once the cap is
+    /// reached.
+    fn operators(&mut self, region: &PrescanRegion) -> Vec<Operator> {
+        let Some(rects) = region else {
+            return Vec::new();
+        };
+        if self.spent {
+            return Vec::new();
+        }
+        let ops = PrescanClip::operators(rects);
+        if self.injected.saturating_add(ops.len()) > self.cap {
+            self.spent = true;
+            push_operator_cap_warning();
+            return Vec::new();
+        }
+        self.injected += ops.len();
+        ops
+    }
+}
+
+/// The text state parameters (§9.3.1) and the fill colour a region inherits
+/// from the stream before it. Each is `None` until the stream sets it, so a
+/// region on a stream that never touches a parameter has nothing injected
+/// for it. Saved and restored with the CTM on `q`/`Q`, as the graphics state
+/// they belong to.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct PrescanTextState {
+    char_space: Option<f32>,
+    word_space: Option<f32>,
+    hscale: Option<f32>,
+    leading: Option<f32>,
+    rise: Option<f32>,
+    render: Option<u8>,
+    fill: Option<PrescanFill>,
+}
+
+/// A device-space fill colour set with `g`, `rg` or `k`. A colour set
+/// through `cs`/`sc`/`scn` names a resource the scan cannot resolve and is
+/// not carried.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PrescanFill {
+    Gray(f32),
+    Rgb(f32, f32, f32),
+    Cmyk(f32, f32, f32, f32),
+}
+
+impl PrescanTextState {
+    /// The operators that put this state in force, for injection ahead of
+    /// a region.
+    fn operators(&self) -> Vec<Operator> {
+        let mut ops = Vec::new();
+        if let Some(char_space) = self.char_space {
+            ops.push(Operator::Tc { char_space });
+        }
+        if let Some(word_space) = self.word_space {
+            ops.push(Operator::Tw { word_space });
+        }
+        if let Some(scale) = self.hscale {
+            ops.push(Operator::Tz { scale });
+        }
+        if let Some(leading) = self.leading {
+            ops.push(Operator::TL { leading });
+        }
+        if let Some(rise) = self.rise {
+            ops.push(Operator::Ts { rise });
+        }
+        if let Some(render) = self.render {
+            ops.push(Operator::Tr { render });
+        }
+        match self.fill {
+            Some(PrescanFill::Gray(gray)) => ops.push(Operator::SetFillGray { gray }),
+            Some(PrescanFill::Rgb(r, g, b)) => ops.push(Operator::SetFillRgb { r, g, b }),
+            Some(PrescanFill::Cmyk(c, m, y, k)) => ops.push(Operator::SetFillCmyk { c, m, y, k }),
+            None => {},
+        }
+        ops
+    }
 }
 
 /// Lightweight forward scan that tracks graphics state across the full content stream.
@@ -626,6 +1871,96 @@ struct PrescanState {
 ///
 /// One [`PrescanState`] per entry in `text_positions` (same order).
 /// Returns `None` if the scan encounters unrecoverable problems.
+/// How many `q` saves the prescan keeps. Each costs a state; a stream of
+/// nothing but `q` would otherwise hold one for every byte pair.
+const PRESCAN_MAX_SAVE_DEPTH: usize = 4096;
+
+/// If `data[i..]` is a run of numbers whose operator does not read the
+/// prescan's rolling buffer and does not change the CTM, text state, or
+/// fill colour, the index just past that operator. Otherwise `None`, and
+/// the caller parses the numbers the way it always has.
+///
+/// The number grammar matches the scan below: an optional sign or a leading
+/// dot, then digits and dots only. An exponent is left for the caller, as
+/// is any comment, string, or name between the numbers and the operator.
+fn skip_inert_graphics_run(data: &[u8], mut i: usize) -> Option<usize> {
+    let len = data.len();
+    let start = i;
+    loop {
+        while i < len && data[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            return None;
+        }
+        let b = data[i];
+        let is_num = b.is_ascii_digit()
+            || b == b'+'
+            || b == b'-'
+            || (b == b'.' && i + 1 < len && data[i + 1].is_ascii_digit());
+        if !is_num {
+            break;
+        }
+        i += 1;
+        while i < len && (data[i].is_ascii_digit() || data[i] == b'.') {
+            i += 1;
+        }
+    }
+    if i == start {
+        return None;
+    }
+    while i < len && data[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= len || !data[i].is_ascii_alphabetic() {
+        return None;
+    }
+    let op_start = i;
+    i += 1;
+    while i < len && (data[i].is_ascii_alphabetic() || data[i] == b'*') {
+        i += 1;
+    }
+    // `g` / `rg` / `k` and `cm` / `Tf` / `Tc`… are absent: the prescan
+    // records them. `q` / `Q` never reach here (they have no operands).
+    let inert = matches!(
+        &data[op_start..i],
+        b"m" | b"l"
+            | b"c"
+            | b"v"
+            | b"y"
+            | b"h"
+            | b"re"
+            | b"S"
+            | b"s"
+            | b"f"
+            | b"F"
+            | b"n"
+            | b"b"
+            | b"B"
+            | b"f*"
+            | b"B*"
+            | b"b*"
+            | b"w"
+            | b"J"
+            | b"j"
+            | b"M"
+            | b"d"
+            | b"i"
+            | b"G"
+            | b"RG"
+            | b"K"
+            | b"cs"
+            | b"CS"
+            | b"sc"
+            | b"SC"
+            | b"scn"
+            | b"SCN"
+            | b"ri"
+            | b"sh"
+    );
+    inert.then_some(i)
+}
+
 fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<PrescanState>> {
     use crate::content::graphics_state::Matrix;
 
@@ -637,8 +1972,13 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
     // in ctm_stack to avoid String cloning on every q/Q.
     let mut font_table: Vec<(String, f32)> = Vec::new();
     let mut current_font_idx: Option<usize> = None;
-    let mut ctm_stack: Vec<(Matrix, Option<usize>)> = Vec::with_capacity(32);
+    type Saved = (Matrix, Option<usize>, PrescanTextState, PrescanRegion);
+    let mut ctm_stack: Vec<Saved> = Vec::with_capacity(32);
+    let mut clip: PrescanRegion = None;
+    // `q`s past `PRESCAN_MAX_SAVE_DEPTH` whose `Q` has not come yet.
+    let mut unsaved_depth: usize = 0;
     let mut ctm = Matrix::identity();
+    let mut text_state = PrescanTextState::default();
 
     // Rolling buffer of recent numeric operands (for cm's 6 floats)
     let mut num_buf: [f32; 6] = [0.0; 6];
@@ -658,6 +1998,8 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
         .map(|_| PrescanState {
             ctm: (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
             font: None,
+            text: PrescanTextState::default(),
+            clip: None,
         })
         .collect();
 
@@ -671,6 +2013,8 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
             results[orig_idx] = PrescanState {
                 ctm: (ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f),
                 font: current_font_idx.map(|idx| font_table[idx].clone()),
+                text: text_state,
+                clip: clip.clone(),
             };
             next_tp_idx += 1;
         }
@@ -687,21 +2031,28 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
             continue;
         }
 
-        // Parse numeric tokens into the rolling buffer
+        // Parse numeric tokens into the rolling buffer.
+        // A figure form is megabytes of `c`/`m`/`f` whose numbers the CTM
+        // scan would otherwise parse one by one, and the text those numbers
+        // lead to is often at the end of the stream. Operators that only
+        // clear the buffer and do not change the CTM, the text state, or
+        // the fill colour are skipped as a run.
         if b.is_ascii_digit()
             || b == b'-'
             || b == b'+'
             || (b == b'.' && i + 1 < len && data[i + 1].is_ascii_digit())
         {
+            if let Some(end) = skip_inert_graphics_run(data, i) {
+                i = end;
+                num_count = 0;
+                continue;
+            }
             let start = i;
             i += 1;
             while i < len && (data[i].is_ascii_digit() || data[i] == b'.') {
                 i += 1;
             }
-            if let Ok(val) = std::str::from_utf8(&data[start..i])
-                .unwrap_or("")
-                .parse::<f32>()
-            {
+            if let Some(val) = parse_number_bytes(&data[start..i]) {
                 // Shift buffer left and append
                 if num_count < 6 {
                     num_buf[num_count] = val;
@@ -758,13 +2109,39 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
                     continue;
                 },
                 b"q" => {
-                    ctm_stack.push((ctm, current_font_idx));
+                    // A stream can nest `q` far deeper than any page draws;
+                    // past the cap only the depth is counted, so the matching
+                    // `Q`s still pair up.
+                    if ctm_stack.len() < PRESCAN_MAX_SAVE_DEPTH {
+                        ctm_stack.push((ctm, current_font_idx, text_state, clip.clone()));
+                    } else {
+                        unsaved_depth += 1;
+                    }
+                    num_count = 0;
+                },
+                b"Q" if unsaved_depth > 0 => {
+                    unsaved_depth -= 1;
                     num_count = 0;
                 },
                 b"Q" => {
-                    if let Some((saved_ctm, saved_font_idx)) = ctm_stack.pop() {
+                    if let Some((saved_ctm, saved_font_idx, saved_text, saved_clip)) =
+                        ctm_stack.pop()
+                    {
                         ctm = saved_ctm;
                         current_font_idx = saved_font_idx;
+                        text_state = saved_text;
+                        clip = saved_clip;
+                    }
+                    num_count = 0;
+                },
+                // A clip bounds the text drawn after it (§8.5.4): carried
+                // to the regions it is in force at, with the CTM it was made
+                // under applied.
+                b"W" | b"W*" => {
+                    if let Some(rects) = clip_path_start(data, op_start)
+                        .and_then(|start| PrescanClip::read(&data[start..i], &ctm))
+                    {
+                        clip = PrescanClip::intersect(&clip, rects);
                     }
                     num_count = 0;
                 },
@@ -795,6 +2172,62 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
                     }
                     num_count = 0;
                     last_name = None;
+                },
+                // The text state parameters (§9.3.1) and the device fill
+                // colours, which persist across BT/ET like the CTM and are
+                // lost the same way when a region is wrapped. Each
+                // takes its operands from the tail of the rolling buffer.
+                b"Tc" if num_count >= 1 => {
+                    text_state.char_space = Some(num_buf[num_count - 1]);
+                    num_count = 0;
+                },
+                b"Tw" if num_count >= 1 => {
+                    text_state.word_space = Some(num_buf[num_count - 1]);
+                    num_count = 0;
+                },
+                b"Tz" if num_count >= 1 => {
+                    text_state.hscale = Some(num_buf[num_count - 1]);
+                    num_count = 0;
+                },
+                b"TL" if num_count >= 1 => {
+                    text_state.leading = Some(num_buf[num_count - 1]);
+                    num_count = 0;
+                },
+                // `tx ty TD` sets the leading to −ty as well (§9.4.2).
+                b"TD" if num_count >= 2 => {
+                    text_state.leading = Some(-num_buf[num_count - 1]);
+                    num_count = 0;
+                },
+                b"Ts" if num_count >= 1 => {
+                    text_state.rise = Some(num_buf[num_count - 1]);
+                    num_count = 0;
+                },
+                b"Tr" if num_count >= 1 => {
+                    let render = num_buf[num_count - 1];
+                    if (0.0..=7.0).contains(&render) && render.fract() == 0.0 {
+                        text_state.render = Some(render as u8);
+                    }
+                    num_count = 0;
+                },
+                b"g" if num_count >= 1 => {
+                    text_state.fill = Some(PrescanFill::Gray(num_buf[num_count - 1]));
+                    num_count = 0;
+                },
+                b"rg" if num_count >= 3 => {
+                    let base = num_count - 3;
+                    text_state.fill =
+                        Some(PrescanFill::Rgb(num_buf[base], num_buf[base + 1], num_buf[base + 2]));
+                    num_count = 0;
+                },
+                b"k" if num_count >= 4 => {
+                    let base = num_count - 4;
+                    text_state.fill = Some(PrescanFill::Cmyk(
+                        num_buf[base],
+                        num_buf[base + 1],
+                        num_buf[base + 2],
+                        num_buf[base + 3],
+                    ));
+                    num_count = 0;
                 },
                 _ => {
                     num_count = 0;
@@ -862,9 +2295,7 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
             {
                 i += 1;
             }
-            last_name = std::str::from_utf8(&data[name_start..i])
-                .ok()
-                .map(|s| s.to_string());
+            last_name = Some(crate::lexer::decode_name_bytes(&data[name_start..i]));
             num_count = 0;
             continue;
         }
@@ -885,6 +2316,8 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
         results[orig_idx] = PrescanState {
             ctm: (ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f),
             font: current_font_idx.map(|idx| font_table[idx].clone()),
+            text: text_state,
+            clip: clip.clone(),
         };
         next_tp_idx += 1;
     }
@@ -999,14 +2432,16 @@ fn prescan_text_regions(data: &[u8]) -> Option<PrescanResult> {
         return None;
     }
 
+    let et_index = et_ends(data);
+
     // For each text position, scan backwards to find the nearest unmatched 'q'
     // to capture CTM state (cm operators between q and BT/Do).
     let mut regions: Vec<(usize, usize)> = Vec::new();
     let mut needs_forward_ctm = false;
 
-    for &tp in &text_positions {
-        // Find region start: scan backwards for unmatched q
-        let (region_start, hit_limit) = find_region_start(data, tp);
+    let starts = find_region_starts(data, &text_positions);
+    for (&tp, &(region_start, hit_limit)) in text_positions.iter().zip(&starts) {
+        // Region start: the nearest unmatched q before the text position.
 
         if hit_limit {
             needs_forward_ctm = true;
@@ -1015,7 +2450,7 @@ fn prescan_text_regions(data: &[u8]) -> Option<PrescanResult> {
         // Find region end: for BT, find matching ET; for Do, end after "Do"
         let region_end = if data[tp] == b'B' {
             // Find matching ET
-            find_matching_et(data, tp + 2).unwrap_or(len)
+            next_et_end(&et_index, tp + 2).unwrap_or(len)
         } else {
             // Do operator: include operands before and the operator itself
             tp + 2
@@ -1091,8 +2526,26 @@ fn prescan_text_regions(data: &[u8]) -> Option<PrescanResult> {
         let mut ctm_regions: Vec<(usize, usize)> = Vec::new();
         for (&tp, &region_start) in text_positions.iter().zip(&region_starts) {
             let region_end = if data[tp] == b'B' {
-                let et_end = find_matching_et(data, tp + 2).unwrap_or(len);
-                find_following_emc(data, et_end)
+                let et_end = next_et_end(&et_index, tp + 2).unwrap_or(len);
+                // The forward extension obeys the same rule as the backward
+                // one: a `Q` before the `EMC` that closes a `q` from before
+                // the region would restore a state the region never saved,
+                // so the text that follows it in a merged region keeps the
+                // inner `cm` and loses the outer one.
+                // Only the lead-in before the BT (at most the backward
+                // window) and the tail after the ET (at most the EMC search
+                // window) are counted, so the check costs the same for every
+                // BT however far away its ET is; `q`/`Q` are not allowed
+                // between BT and ET.
+                let emc_end = find_following_emc(data, et_end);
+                let crosses = save_depth_after(data, region_start, tp, 0)
+                    .and_then(|lead| save_depth_after(data, et_end, emc_end, lead))
+                    .is_none();
+                if crosses {
+                    et_end
+                } else {
+                    emc_end
+                }
             } else {
                 tp + 2
             };
@@ -1156,37 +2609,45 @@ fn prescan_text_regions(data: &[u8]) -> Option<PrescanResult> {
 /// 4KB scan window didn't reach the beginning of the data. When `hit_limit`
 /// is true, there may be additional enclosing `q`/`cm` operators beyond
 /// the window that affect the CTM.
-fn find_region_start(data: &[u8], pos: usize) -> (usize, bool) {
-    // Simple backward scan: find the nearest line that starts with 'q' or
-    // the beginning of data. We limit backward scan to 4KB for performance.
-    let scan_start = pos.saturating_sub(4096);
-    let region = &data[scan_start..pos];
+/// What a backward scan from `pos` toward the window start `window` saw,
+/// stopping at `stop` (`window <= stop <= pos`): the nearest unmatched `q`,
+/// the `Q`s left unmatched when it stopped, and the latest `cm` outside any
+/// bracket it walked over.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BackScan {
+    unmatched_q: Option<usize>,
+    open_restores: i32,
+    latest_cm: Option<usize>,
+}
 
-    // Find the last unmatched q by tracking Q/q balance backwards
+/// The backward scan of [`find_region_start`], over `data[stop..pos]`, with
+/// operator boundaries judged as in the window `data[window..pos]`.
+#[cfg(test)]
+fn scan_back(data: &[u8], window: usize, pos: usize, stop: usize) -> BackScan {
+    let region = &data[window..pos];
+    // The byte before the window, for the boundary test of an operator that
+    // starts at the window's first byte: the window is a limit on how far to
+    // look, not an operator boundary.
+    let before_window = window.checked_sub(1).map(|i| data[i]);
     let mut q_depth: i32 = 0;
-    let mut best_q_pos = pos; // Default: start from text position itself
-                              // A `cm` operator encountered while `q_depth == 0` sits outside any
-                              // enclosing `q`/`Q` bracket this scan can see — a common CAD-exporter
-                              // pattern is a single top-level `cm` right at the start of the stream
-                              // (no `q` at all) establishing a scale/offset for everything after it.
-                              // This function only tracks `q`/`Q`, so on its own it would report
-                              // `best_q_pos == pos` (nothing found) and, if the scan also reached
-                              // byte 0, `hit_limit == false` — silently discarding that transform.
-    let mut saw_top_level_cm = false;
+    let mut latest_cm = None;
     let mut i = region.len();
-
-    while i > 0 {
+    while i > stop - window {
         i -= 1;
         let b = region[i];
 
         // Look for 'q' or 'Q' at operator boundaries
         if b == b'q' || b == b'Q' {
-            let abs_pos = scan_start + i;
+            let abs_pos = window + i;
             // Verify it's a standalone operator (boundary check)
-            let before_ok = i == 0 || {
-                let prev = region[i - 1];
-                prev.is_ascii_whitespace() || matches!(prev, b')' | b'>' | b']')
+            let prev = if i == 0 {
+                before_window
+            } else {
+                Some(region[i - 1])
             };
+            let before_ok =
+                prev.is_none_or(|p| p.is_ascii_whitespace() || matches!(p, b')' | b'>' | b']'));
             let after_ok = i + 1 >= region.len() || {
                 let next = region[i + 1];
                 next.is_ascii_whitespace()
@@ -1199,45 +2660,145 @@ fn find_region_start(data: &[u8], pos: usize) -> (usize, bool) {
             if before_ok && after_ok {
                 if b == b'Q' {
                     q_depth += 1;
+                } else if q_depth > 0 {
+                    q_depth -= 1;
                 } else {
-                    // 'q'
-                    if q_depth > 0 {
-                        q_depth -= 1;
-                    } else {
-                        // Unmatched q — this is our region start
-                        best_q_pos = abs_pos;
-                        break;
-                    }
+                    // Unmatched q — this is the region start
+                    return BackScan {
+                        unmatched_q: Some(abs_pos),
+                        open_restores: 0,
+                        latest_cm,
+                    };
                 }
             }
         } else if b == b'm' && i > 0 && region[i - 1] == b'c' && q_depth == 0 {
-            // Look for a standalone 'cm' operator (2-byte token) at
-            // q_depth == 0 — i.e. not nested inside an already-matched
-            // (skipped-over) q/Q pair.
+            // A standalone 'cm' operator (2-byte token) at q_depth == 0 —
+            // not nested inside an already-matched (skipped-over) q/Q pair.
             let tok_start = i - 1;
-            let before_ok = tok_start == 0 || {
-                let prev = region[tok_start - 1];
-                prev.is_ascii_whitespace() || matches!(prev, b')' | b'>' | b']')
+            let prev = if tok_start == 0 {
+                before_window
+            } else {
+                Some(region[tok_start - 1])
             };
+            let before_ok =
+                prev.is_none_or(|p| p.is_ascii_whitespace() || matches!(p, b')' | b'>' | b']'));
             let after_ok = i + 1 >= region.len() || {
                 let next = region[i + 1];
                 next.is_ascii_whitespace() || next == b'%'
             };
-            if before_ok && after_ok {
-                saw_top_level_cm = true;
+            if before_ok && after_ok && latest_cm.is_none() {
+                latest_cm = Some(window + tok_start);
             }
         }
     }
+    BackScan {
+        unmatched_q: None,
+        open_restores: q_depth,
+        latest_cm,
+    }
+}
 
+/// How far back from a text position the region-start scan looks.
+const REGION_START_WINDOW: usize = 4096;
+
+/// The region start of one position, scanned on its own: the reference
+/// [`find_region_starts`] is held to.
+#[cfg(test)]
+fn find_region_start(data: &[u8], pos: usize) -> (usize, bool) {
+    // Simple backward scan: find the nearest unmatched 'q' or the beginning
+    // of data, looking back at most `REGION_START_WINDOW` bytes.
+    //
+    // A `cm` operator encountered while `q_depth == 0` sits outside any
+    // enclosing `q`/`Q` bracket this scan can see — a common CAD-exporter
+    // pattern is a single top-level `cm` right at the start of the stream
+    // (no `q` at all) establishing a scale/offset for everything after it.
+    // Tracking only `q`/`Q`, the scan would report `pos` (nothing found)
+    // and, if it also reached byte 0, no limit — silently discarding that
+    // transform.
+    let window = pos.saturating_sub(REGION_START_WINDOW);
+    let scan = scan_back(data, window, pos, window);
     // We can only guarantee complete CTM context if we scanned all the way
     // to the beginning of the data. Even if we found an unmatched 'q' within
-    // 4KB, there may be additional enclosing q/cm operators before the scan
-    // window that establish scaling transforms we're missing. A top-level
-    // `cm` visible in the scanned window but outside any `q`/`Q` this
-    // function tracks needs the same fallback, even when the scan reached
-    // byte 0 of the stream.
-    let hit_limit = scan_start > 0 || saw_top_level_cm;
-    (best_q_pos, hit_limit)
+    // the window, there may be additional enclosing q/cm operators before it
+    // that establish scaling transforms we're missing. A top-level `cm`
+    // visible in the scanned window but outside any `q`/`Q` this function
+    // tracks needs the same fallback, even when the scan reached byte 0.
+    let hit_limit = window > 0 || scan.latest_cm.is_some();
+    (scan.unmatched_q.unwrap_or(pos), hit_limit)
+}
+
+/// [`find_region_start`] for every position of `positions` (ascending), in
+/// one pass over the stream.
+///
+/// Scanning back from every position read each byte once per position whose
+/// window covered it, so a stream with a text operator every few bytes cost
+/// the window times its length. Walking forward instead, a stack of the
+/// `q`s still open (each with the latest `cm` seen while it was the
+/// innermost) answers each position at once: the innermost open `q` is the
+/// one the backward scan stops at, provided it lies inside the position's
+/// window, and a `cm` outside any bracket the backward scan would walk over
+/// is the innermost frame's latest one, again inside the window. Operators
+/// are recognised by the same boundary tests, so the answers are the
+/// backward scan's.
+fn find_region_starts(data: &[u8], positions: &[usize]) -> Vec<(usize, bool)> {
+    let before_ok = |i: usize| {
+        i == 0 || {
+            let p = data[i - 1];
+            p.is_ascii_whitespace() || matches!(p, b')' | b'>' | b']')
+        }
+    };
+    // (q position, latest cm in this frame); frame 0 is the stream's own.
+    let mut frames: Vec<(Option<usize>, Option<usize>)> = vec![(None, None)];
+    let mut out = Vec::with_capacity(positions.len());
+    let mut i = 0usize;
+    for &pos in positions {
+        // Every operator ending before `pos` is in the stack.
+        while i < pos {
+            let b = data[i];
+            if (b == b'q' || b == b'Q') && before_ok(i) {
+                // The backward scan judges the byte after against the end of
+                // its region, `pos`; one at `pos - 1` cannot be an operator,
+                // as a text position follows a delimiter.
+                let after_ok = i + 1 >= pos || {
+                    let next = data[i + 1];
+                    next.is_ascii_whitespace()
+                        || matches!(next, b'(' | b'<' | b'[' | b'/' | b'%')
+                        || next.is_ascii_digit()
+                        || next == b'-'
+                        || next == b'.'
+                };
+                if after_ok {
+                    if b == b'q' {
+                        frames.push((Some(i), None));
+                    } else if frames.len() > 1 {
+                        frames.pop();
+                    } else if let Some(stream) = frames.first_mut() {
+                        // A `Q` with nothing open to restore: looking back
+                        // from later, every `cm` before it lies inside a
+                        // bracket it would close.
+                        stream.1 = None;
+                    }
+                }
+            } else if b == b'm' && i > 0 && data[i - 1] == b'c' && before_ok(i - 1) {
+                let after_ok = i + 1 >= pos || {
+                    let next = data[i + 1];
+                    next.is_ascii_whitespace() || next == b'%'
+                };
+                if after_ok {
+                    if let Some(top) = frames.last_mut() {
+                        top.1 = Some(i - 1);
+                    }
+                }
+            }
+            i += 1;
+        }
+        let window = pos.saturating_sub(REGION_START_WINDOW);
+        let (q, cm) = *frames.last().expect("the stream's own frame");
+        let start = q.filter(|&q| q >= window);
+        let saw_cm = cm.is_some_and(|c| c >= window);
+        out.push((start.unwrap_or(pos), window > 0 || saw_cm));
+    }
+    out
 }
 
 /// Scan backward from `pos` to find any immediately preceding BDC/BMC operator.
@@ -1268,11 +2829,91 @@ fn find_preceding_marked_content(data: &[u8], pos: usize) -> usize {
                 {
                     line_start -= 1;
                 }
-                return line_start;
+                let found_line_break = line_start > scan_start
+                    || (line_start == 0)
+                    || matches!(data[line_start - 1], b'\n' | b'\r');
+                if found_line_break {
+                    return line_start;
+                }
+                // No line break within the window: a stream written on one
+                // line. `scan_start` is then an arbitrary byte, often inside a
+                // number or a name, and a region starting there reads that
+                // token cut in two. Start at the operands instead: `/Tag BMC`,
+                // `/Tag <<…>> BDC` or `/Tag /Name BDC` (ISO 32000-1:2008
+                // §14.6), whose tag's `/` is a token boundary. When they can't
+                // be read back within the window, the region starts at `pos`,
+                // so a malformed stream can't widen it.
+                return marked_content_operands_start(
+                    data,
+                    op_start,
+                    data[i - 1] == b'D',
+                    scan_start,
+                )
+                .unwrap_or(pos);
             }
         }
     }
     pos
+}
+
+/// Start of the operands of the marked-content operator at `op_start`: the
+/// `/` of its tag, preceded for `BDC` by the property list, an inline
+/// dictionary `<<…>>` (nested dictionaries allowed) or a `/Name` of the
+/// page's `/Properties`. `None` when the tokens before `op_start` are not
+/// those operands, or reach back past `floor`.
+fn marked_content_operands_start(
+    data: &[u8],
+    op_start: usize,
+    has_properties: bool,
+    floor: usize,
+) -> Option<usize> {
+    fn is_regular(b: u8) -> bool {
+        !b.is_ascii_whitespace()
+            && !matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+    }
+    let skip_ws = |mut i: usize| {
+        while i > floor && data[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        i
+    };
+    // One `/Name` token ending at `end`: the index of its `/`.
+    let name_start = |end: usize| {
+        let mut i = end;
+        while i > floor && is_regular(data[i - 1]) {
+            i -= 1;
+        }
+        (i > floor && i < end && data[i - 1] == b'/').then(|| i - 1)
+    };
+    let mut i = skip_ws(op_start);
+    if has_properties {
+        if i >= floor + 2 && data[i - 1] == b'>' && data[i - 2] == b'>' {
+            // An inline dictionary: walk back to its matching `<<`.
+            let mut depth = 0usize;
+            let mut j = i;
+            loop {
+                if j < floor + 2 {
+                    return None;
+                }
+                if data[j - 1] == b'>' && data[j - 2] == b'>' {
+                    depth += 1;
+                    j -= 2;
+                } else if data[j - 1] == b'<' && data[j - 2] == b'<' {
+                    depth -= 1;
+                    j -= 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    j -= 1;
+                }
+            }
+            i = skip_ws(j);
+        } else {
+            i = skip_ws(name_start(i)?);
+        }
+    }
+    name_start(i)
 }
 
 /// Start of the `/Name` operand immediately preceding the operator at `pos`.
@@ -1308,13 +2949,19 @@ fn find_name_operand_start(data: &[u8], pos: usize) -> usize {
 /// Errs toward `true`: a `q`/`Q` appearing inside a string operand is counted
 /// as an operator, which at worst costs the region its marked-content context.
 fn has_unbalanced_restore(data: &[u8], start: usize, end: usize) -> bool {
+    save_depth_after(data, start, end, 0).is_none()
+}
+
+/// The `q` nesting depth after `data[start..end]`, entered at `depth`, or
+/// `None` once a `Q` would take it below zero. Counts operators by their
+/// delimiters alone, with the bias [`has_unbalanced_restore`] describes.
+fn save_depth_after(data: &[u8], start: usize, end: usize, mut depth: i32) -> Option<i32> {
     fn is_delim(b: u8) -> bool {
         b.is_ascii_whitespace()
             || matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
     }
     let end = end.min(data.len());
-    let mut depth: i32 = 0;
-    for i in start..end {
+    for i in start.min(end)..end {
         if !matches!(data[i], b'q' | b'Q') {
             continue;
         }
@@ -1328,11 +2975,11 @@ fn has_unbalanced_restore(data: &[u8], start: usize, end: usize) -> bool {
         } else {
             depth -= 1;
             if depth < 0 {
-                return true;
+                return None;
             }
         }
     }
-    false
+    Some(depth)
 }
 
 /// Scan forward from `pos` to find any immediately following EMC operator.
@@ -1351,6 +2998,25 @@ fn find_following_emc(data: &[u8], pos: usize) -> usize {
         i += 1;
     }
     pos
+}
+
+/// Every `ET` in `data`, as the position after it, in order: each `BT`'s
+/// matching `ET` is then a binary search. Searching forward from every `BT`
+/// instead scanned the rest of the stream once per `BT` that had none.
+fn et_ends(data: &[u8]) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut from = 0;
+    while let Some(end) = find_matching_et(data, from) {
+        ends.push(end);
+        from = end - 1;
+    }
+    ends
+}
+
+/// The position after the first `ET` at or after `start`, from [`et_ends`].
+fn next_et_end(ends: &[usize], start: usize) -> Option<usize> {
+    ends.get(ends.partition_point(|&end| end - 2 < start))
+        .copied()
 }
 
 /// Find the position after matching "ET" for a BT starting at `start`.
@@ -1377,6 +3043,10 @@ fn find_matching_et(data: &[u8], start: usize) -> Option<usize> {
     }
 }
 
+/// Streams longer than this are prescanned for their text regions by
+/// [`parse_and_execute_text_only`].
+const TEXT_PRESCAN_MIN_BYTES: usize = 256 * 1024;
+
 /// Streaming text-only parser: parse operators and call handler immediately.
 ///
 /// Each operator is passed to `handler` as soon as it's parsed, eliminating the
@@ -1394,15 +3064,23 @@ pub fn parse_and_execute_text_only<F>(data: &[u8], mut handler: F) -> Result<()>
 where
     F: FnMut(Operator) -> Result<()>,
 {
+    // Stop where the renderer stops (see `operator_cap_cut`).
+    let data = match operator_cap_cut(data) {
+        Some(cut) => {
+            push_operator_cap_warning();
+            &data[..cut]
+        },
+        None => data,
+    };
     // For large streams (>256KB), use SIMD pre-scan to identify text regions.
     // This avoids byte-by-byte scanning of megabytes of path/color operators.
-    if data.len() > 256 * 1024 {
+    if data.len() > TEXT_PRESCAN_MIN_BYTES {
         if let Some(result) = prescan_text_regions(data) {
             match result {
                 PrescanResult::Empty => return Ok(()),
                 PrescanResult::Regions(regions) => {
                     for (start, end) in &regions {
-                        parse_region_text_only(&data[*start..*end], &mut handler, false)?;
+                        parse_region_balanced(&data[*start..*end], &mut handler, false)?;
                     }
                     return Ok(());
                 },
@@ -1413,10 +3091,16 @@ where
                     // Inject the correct graphics state before each BT region.
                     // Each region is wrapped in SaveState/RestoreState so state
                     // from one region doesn't leak into the next.
+                    let mut clips = ClipInjection::new(effective_max_operators());
                     for (i, (start, end)) in regions.iter().enumerate() {
                         let state = &region_states[i];
                         let (a, b, c, d, e, f) = state.ctm;
                         handler(Operator::SaveState)?;
+                        // The region the clips leave visible, in the stream's
+                        // own space, before the region's CTM is put in force.
+                        for op in clips.operators(&state.clip) {
+                            handler(op)?;
+                        }
                         handler(Operator::Cm { a, b, c, d, e, f })?;
                         // Inject font state if the forward scan tracked one.
                         // This handles BT blocks that inherit Tf from a prior
@@ -1427,7 +3111,13 @@ where
                                 size: font_size,
                             })?;
                         }
-                        parse_region_text_only(&data[*start..*end], &mut handler, true)?;
+                        // And the text state and fill colour in force there:
+                        // graphics state a prior region set and the wrap
+                        // below would otherwise have thrown away.
+                        for op in state.text.operators() {
+                            handler(op)?;
+                        }
+                        parse_region_balanced(&data[*start..*end], &mut handler, true)?;
                         handler(Operator::RestoreState)?;
                     }
                     return Ok(());
@@ -1438,17 +3128,14 @@ where
     }
 
     let mut input = data;
-    let mut consecutive_errors: usize = 0;
     let mut inside_text = false;
     let mut op_count: usize = 0;
 
     while !input.is_empty() {
-        // Skip leading whitespace (inline — both fast parser and scan_graphics
-        // also handle whitespace, but this covers the initial entry and error
-        // recovery paths without nom overhead).
-        while !input.is_empty() && input[0].is_ascii_whitespace() {
-            input = &input[1..];
-        }
+        // Skip leading white space and comments (§7.2.3) — both fast parser
+        // and scan_graphics also handle them, but this covers the initial
+        // entry and error recovery paths without nom overhead.
+        input = skip_ws_and_comments(input);
         if input.is_empty() {
             break;
         }
@@ -1467,7 +3154,6 @@ where
                 handler(op)?;
                 op_count += 1;
                 input = rest;
-                consecutive_errors = 0;
             } else {
                 // Fall back to generic nom-based parser
                 match parse_operator_with_operands(input) {
@@ -1478,20 +3164,13 @@ where
                         handler(op)?;
                         op_count += 1;
                         input = rest;
-                        consecutive_errors = 0;
                     },
-                    Err(_) => {
-                        consecutive_errors += 1;
-                        if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                            log::warn!(
-                                "Content stream had {} consecutive parse errors, bailing out ({} bytes remaining)",
-                                MAX_CONSECUTIVE_ERRORS,
-                                input.len()
-                            );
+                    Err(e) => {
+                        if operands_ran_to_end(&e) {
                             break;
                         }
                         if input.len() > 1 {
-                            input = &input[1..];
+                            input = resume_after_failed_parse(input, &e);
                         } else {
                             break;
                         }
@@ -1499,7 +3178,7 @@ where
                 }
             }
         } else {
-            match scan_graphics_region(input, &mut consecutive_errors) {
+            match scan_graphics_region(input) {
                 ScanResult::EndOfData => break,
                 ScanResult::FoundBT { rest } => {
                     handler(Operator::BeginText)?;
@@ -1507,8 +3186,8 @@ where
                     input = rest;
                     inside_text = true;
                 },
-                ScanResult::InlineImage { rest } => match parse_inline_image(rest) {
-                    Ok((rest2, _)) => input = rest2,
+                ScanResult::InlineImage { rest } => match skip_inline_image(rest) {
+                    Ok((rest2, ())) => input = rest2,
                     Err(_) => input = rest,
                 },
                 ScanResult::NeedFullParse {
@@ -1534,9 +3213,12 @@ where
                                 op_count += 1;
                                 remaining = rest2;
                             },
-                            Err(_) => {
+                            Err(e) => {
+                                if operands_ran_to_end(&e) {
+                                    break;
+                                }
                                 if remaining.len() > 1 {
-                                    remaining = &remaining[1..];
+                                    remaining = resume_after_failed_parse(remaining, &e);
                                 } else {
                                     break;
                                 }
@@ -1544,20 +3226,16 @@ where
                         }
                     }
                     input = trigger_start;
-                    consecutive_errors = 0;
                 },
                 ScanResult::SimpleOp { op, rest } => {
                     handler(op)?;
                     op_count += 1;
                     input = rest;
                 },
-                ScanResult::TooManyErrors { remaining } => {
-                    log::warn!(
-                        "Content stream had {} consecutive parse errors, bailing out ({} bytes remaining)",
-                        MAX_CONSECUTIVE_ERRORS,
-                        remaining.len()
-                    );
-                    break;
+                ScanResult::ClipPath { path, rest } => {
+                    emit_clip_path(path, &mut handler)?;
+                    op_count += 1;
+                    input = rest;
                 },
             }
         }
@@ -1573,21 +3251,59 @@ where
 /// CTM/font state is injected fresh per region — but the marked-content
 /// stack gets no such treatment, and a scope this region *opens* (BDC/BMC)
 /// without also *closing* (EMC) before the region ends would otherwise leak
-/// into every subsequent region indefinitely (#1033). This is fatal when
-/// the tag is `/PlacedPDF`: `is_content_suppressed` stays true forever,
-/// discarding all remaining text on the page. Tracks this region's own
+/// into every subsequent region indefinitely. A scope that suppresses
+/// content (an excluded optional-content layer) would then discard all the
+/// remaining text on the page. Tracks this region's own
 /// BDC/BMC vs EMC balance and emits synthetic `EndMarkedContent` operators
 /// for anything still open when the region ends — closing only what THIS
 /// region itself opened, never touching scopes open when it started (the
 /// safer half of a full cross-region marked-content-state carry, which
 /// isn't needed for the reported failure mode: it can only ever end scopes
 /// this region opened, never fabricate a scope's original tag/properties).
+/// [`parse_region_text_only`] with the region's `q`/`Q` balanced.
+///
+/// A pre-scanned region is a slice of the stream: it starts at the nearest
+/// unmatched `q` before a `BT` and ends at the matching `ET`, so the `Q` that
+/// closes that `q` can lie outside it, and a `Q` inside it can close a `q` the
+/// region never ran. Executing the slice as-is left the first kind open — a
+/// figure that brackets its whole stream in one `q` left the reader a level
+/// deep for everything after it — and let the second pop a state the
+/// region did not push. So a `Q` with no `q` of its own in the region is
+/// dropped, and the region ends by closing the `q`s it left open, which is
+/// where the skipped graphics would have closed them.
+fn parse_region_balanced<F>(data: &[u8], handler: &mut F, bracketed: bool) -> Result<()>
+where
+    F: FnMut(Operator) -> Result<()>,
+{
+    let mut open: usize = 0;
+    {
+        let mut balanced = |op: Operator| -> Result<()> {
+            match op {
+                Operator::SaveState => {
+                    open += 1;
+                    handler(op)
+                },
+                Operator::RestoreState if open == 0 => Ok(()),
+                Operator::RestoreState => {
+                    open -= 1;
+                    handler(op)
+                },
+                op => handler(op),
+            }
+        };
+        parse_region_text_only(data, &mut balanced, bracketed)?;
+    }
+    for _ in 0..open {
+        handler(Operator::RestoreState)?;
+    }
+    Ok(())
+}
+
 fn parse_region_text_only<F>(data: &[u8], handler: &mut F, bracketed: bool) -> Result<()>
 where
     F: FnMut(Operator) -> Result<()>,
 {
     let mut input = data;
-    let mut consecutive_errors: usize = 0;
     let mut inside_text = false;
     let mut op_count: usize = 0;
     let mut mc_depth: u32 = 0;
@@ -1641,7 +3357,6 @@ where
                 call(op, handler)?;
                 op_count += 1;
                 input = rest;
-                consecutive_errors = 0;
             } else {
                 match parse_operator_with_operands(input) {
                     Ok((rest, op)) => {
@@ -1651,15 +3366,13 @@ where
                         call(op, handler)?;
                         op_count += 1;
                         input = rest;
-                        consecutive_errors = 0;
                     },
-                    Err(_) => {
-                        consecutive_errors += 1;
-                        if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                    Err(e) => {
+                        if operands_ran_to_end(&e) {
                             break;
                         }
                         if input.len() > 1 {
-                            input = &input[1..];
+                            input = resume_after_failed_parse(input, &e);
                         } else {
                             break;
                         }
@@ -1667,7 +3380,7 @@ where
                 }
             }
         } else {
-            match scan_graphics_region(input, &mut consecutive_errors) {
+            match scan_graphics_region(input) {
                 ScanResult::EndOfData => break,
                 ScanResult::FoundBT { rest } => {
                     call(Operator::BeginText, handler)?;
@@ -1675,8 +3388,8 @@ where
                     input = rest;
                     inside_text = true;
                 },
-                ScanResult::InlineImage { rest } => match parse_inline_image(rest) {
-                    Ok((rest2, _)) => input = rest2,
+                ScanResult::InlineImage { rest } => match skip_inline_image(rest) {
+                    Ok((rest2, ())) => input = rest2,
                     Err(_) => input = rest,
                 },
                 ScanResult::NeedFullParse {
@@ -1702,9 +3415,12 @@ where
                                 op_count += 1;
                                 remaining = rest2;
                             },
-                            Err(_) => {
+                            Err(e) => {
+                                if operands_ran_to_end(&e) {
+                                    break;
+                                }
                                 if remaining.len() > 1 {
-                                    remaining = &remaining[1..];
+                                    remaining = resume_after_failed_parse(remaining, &e);
                                 } else {
                                     break;
                                 }
@@ -1712,14 +3428,17 @@ where
                         }
                     }
                     input = trigger_start;
-                    consecutive_errors = 0;
                 },
                 ScanResult::SimpleOp { op, rest } => {
                     call(op, handler)?;
                     op_count += 1;
                     input = rest;
                 },
-                ScanResult::TooManyErrors { .. } => break,
+                ScanResult::ClipPath { path, rest } => {
+                    emit_clip_path(path, &mut |op| call(op, handler))?;
+                    op_count += 1;
+                    input = rest;
+                },
             }
         }
     }
@@ -1752,13 +3471,15 @@ where
 pub fn parse_content_stream_images_only(data: &[u8]) -> Result<Vec<Operator>> {
     let mut operators = Vec::with_capacity(256);
     let mut input = data;
-    let mut consecutive_errors: usize = 0;
     let mut inside_text = false;
+    // The input length left when a scan for `ET` found none: no later `BT`
+    // can find one either, so it is read past without scanning again, which
+    // keeps a run of unended `BT`s linear rather than quadratic.
+    let mut no_et_within: Option<usize> = None;
 
     while !input.is_empty() {
-        if let Ok((rest, _)) = multispace0::<&[u8], nom::error::Error<&[u8]>>.parse(input) {
-            input = rest;
-        }
+        // §7.2.3 — see `skip_ws_and_comments`.
+        input = skip_ws_and_comments(input);
         if input.is_empty() {
             break;
         }
@@ -1769,17 +3490,18 @@ pub fn parse_content_stream_images_only(data: &[u8]) -> Result<Vec<Operator>> {
 
         if inside_text {
             // Inside BT/ET: skip everything until ET
-            match scan_to_et(input) {
-                Some(rest) => {
+            if no_et_within.is_none_or(|left| input.len() > left) {
+                if let Some(rest) = scan_to_et(input) {
                     input = rest;
-                    inside_text = false;
-                    consecutive_errors = 0;
-                },
-                None => break, // No ET found, end of stream
+                } else {
+                    report_unended_text_object();
+                    no_et_within = Some(input.len());
+                }
             }
+            inside_text = false;
         } else {
             // Outside BT/ET: use scan_graphics_region but handle differently
-            match scan_graphics_region(input, &mut consecutive_errors) {
+            match scan_graphics_region(input) {
                 ScanResult::EndOfData => break,
                 ScanResult::FoundBT { rest } => {
                     // Skip the text block instead of parsing it
@@ -1814,9 +3536,12 @@ pub fn parse_content_stream_images_only(data: &[u8]) -> Result<Vec<Operator>> {
                                 operators.push(op);
                                 remaining = rest2;
                             },
-                            Err(_) => {
+                            Err(e) => {
+                                if operands_ran_to_end(&e) {
+                                    break;
+                                }
                                 if remaining.len() > 1 {
-                                    remaining = &remaining[1..];
+                                    remaining = resume_after_failed_parse(remaining, &e);
                                 } else {
                                     break;
                                 }
@@ -1824,18 +3549,247 @@ pub fn parse_content_stream_images_only(data: &[u8]) -> Result<Vec<Operator>> {
                         }
                     }
                     input = trigger_start;
-                    consecutive_errors = 0;
                 },
                 ScanResult::SimpleOp { op, rest } => {
                     operators.push(op);
                     input = rest;
                 },
-                ScanResult::TooManyErrors { .. } => break,
+                // A clip bounds no image this reader lists.
+                ScanResult::ClipPath { rest, .. } => input = rest,
             }
         }
     }
 
     Ok(operators)
+}
+
+/// Whether `token` is an operator that sets a colour or a line parameter of
+/// the graphics state, which the path reader acts on wherever it is written.
+fn is_path_state_operator(token: &[u8]) -> bool {
+    matches!(
+        token,
+        b"g" | b"G"
+            | b"rg"
+            | b"RG"
+            | b"k"
+            | b"K"
+            | b"cs"
+            | b"CS"
+            | b"sc"
+            | b"SC"
+            | b"scn"
+            | b"SCN"
+            | b"gs"
+            | b"w"
+            | b"J"
+            | b"j"
+            | b"M"
+            | b"d"
+    )
+}
+
+/// How `scan_text_object` sees a byte. Most are skipped in a tight loop, and so
+/// is every letter that cannot begin a colour or line-state operator: the
+/// scan runs over every text object, so the text operators (`Tj`, `Tf`, `Td` …)
+/// must not cost it more than finding the `ET`.
+const TEXT_SCAN_OTHER: u8 = 0;
+const TEXT_SCAN_PAREN: u8 = 1;
+const TEXT_SCAN_ANGLE: u8 = 2;
+const TEXT_SCAN_LETTER_E: u8 = 3;
+const TEXT_SCAN_STATE_INITIAL: u8 = 4;
+
+/// A byte table from a set of bytes.
+const fn byte_set(members: &[u8]) -> [bool; 256] {
+    let mut t = [false; 256];
+    let mut n = 0;
+    while n < members.len() {
+        t[members[n] as usize] = true;
+        n += 1;
+    }
+    t
+}
+
+static TEXT_SCAN_CLASS: [u8; 256] = {
+    let mut t = [TEXT_SCAN_OTHER; 256];
+    t[b'(' as usize] = TEXT_SCAN_PAREN;
+    t[b'<' as usize] = TEXT_SCAN_ANGLE;
+    t[b'E' as usize] = TEXT_SCAN_LETTER_E;
+    // The first letters of `g G rg RG k K cs CS sc SC scn SCN gs w J j M d`.
+    let initials = b"gGrRkKcCsSwJjMd";
+    let mut n = 0;
+    while n < initials.len() {
+        t[initials[n] as usize] = TEXT_SCAN_STATE_INITIAL;
+        n += 1;
+    }
+    t
+};
+
+/// What may come before an operator: white space (NUL included) or the end of
+/// a string, array or hex string.
+static TEXT_SCAN_BEFORE_OPERATOR: [bool; 256] = byte_set(b"\0\t\n\x0c\r )]>");
+/// What may follow an operator (white space or a delimiter, §7.2.2, §7.2.3).
+static TEXT_SCAN_AFTER_OPERATOR: [bool; 256] = byte_set(b"\0\t\n\x0c\r ()<>[]{}/%");
+/// The letters, digits and `*` an operator's name is made of.
+static TEXT_SCAN_OPERATOR_BYTE: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = 0;
+    while b < 256 {
+        let c = b as u8;
+        t[b] = c.is_ascii_alphanumeric() || c == b'*';
+        b += 1;
+    }
+    t
+};
+
+/// Where the operands of the operator at `op_start` begin: walk back over the
+/// numbers, names and arrays before it to the end of the previous operator (or
+/// of a string). Only a colour or line-state operator is looked up, so this
+/// runs rarely. `floor` is the end of the previous such operator: the walk never
+/// goes below it, so the walks of one text object cover disjoint bytes and the
+/// scan stays linear however many brackets come before an operator.
+fn text_operands_start(data: &[u8], floor: usize, op_start: usize) -> usize {
+    let data = &data[floor..];
+    let op_start = op_start - floor;
+    floor + operands_start_within(data, op_start)
+}
+
+fn operands_start_within(data: &[u8], op_start: usize) -> usize {
+    let mut q = op_start;
+    loop {
+        let mut r = q;
+        while r > 0 && is_whitespace(data[r - 1]) {
+            r -= 1;
+        }
+        if r == 0 {
+            return 0;
+        }
+        if data[r - 1] == b']' {
+            // An array operand, back to its `[`.
+            let mut depth = 0i32;
+            let mut k = r;
+            while k > 0 {
+                k -= 1;
+                match data[k] {
+                    b']' => depth += 1,
+                    b'[' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if depth != 0 {
+                return r;
+            }
+            q = k;
+            continue;
+        }
+        let mut k = r;
+        while k > 0 && !is_whitespace_or_delimiter(data[k - 1]) {
+            k -= 1;
+        }
+        if k > 0 && data[k - 1] == b'/' {
+            // A name.
+            q = k - 1;
+            continue;
+        }
+        let token = &data[k..r];
+        if !token.is_empty()
+            && token
+                .iter()
+                .all(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.'))
+        {
+            // A number.
+            q = k;
+            continue;
+        }
+        // An operator, or the end of a string: the operands start after it.
+        return r;
+    }
+}
+
+/// Scan a text object (the input after `BT`) for its end and for the colour
+/// and line-state operators it sets outside any string. Returns what follows
+/// `ET` (None if there is no `ET`) and the byte range of each such operator
+/// with its operands, in order. A token that merely looks like such an
+/// operator, in a string or a hex string, is not counted.
+fn scan_text_object(data: &[u8]) -> (Option<&[u8]>, Vec<(usize, usize)>) {
+    let n = data.len();
+    let mut state_ops: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        match TEXT_SCAN_CLASS[data[i] as usize] {
+            TEXT_SCAN_OTHER => {
+                i += 1;
+                while i < n && TEXT_SCAN_CLASS[data[i] as usize] == TEXT_SCAN_OTHER {
+                    i += 1;
+                }
+            },
+            TEXT_SCAN_PAREN => {
+                i += 1;
+                let mut depth = 1;
+                while i < n && depth > 0 {
+                    match data[i] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        b'\\' => i += 1,
+                        _ => {},
+                    }
+                    i += 1;
+                }
+            },
+            TEXT_SCAN_ANGLE => {
+                if i + 1 < n && data[i + 1] == b'<' {
+                    i += 1;
+                } else {
+                    i += 1;
+                    while i < n && data[i] != b'>' {
+                        i += 1;
+                    }
+                    if i < n {
+                        i += 1;
+                    }
+                }
+            },
+            TEXT_SCAN_LETTER_E => {
+                if i + 1 < n && data[i + 1] == b'T' {
+                    let before_ok = i == 0
+                        || data[i - 1].is_ascii_whitespace()
+                        || data[i - 1] == b')'
+                        || data[i - 1] == b'>';
+                    let after_ok =
+                        i + 2 >= n || data[i + 2].is_ascii_whitespace() || data[i + 2] == b'%';
+                    if before_ok && after_ok {
+                        return (Some(&data[i + 2..]), state_ops);
+                    }
+                }
+                i += 1;
+            },
+            _ => {
+                // A letter that may begin a colour or line-state operator, if it
+                // follows white space or the end of a string, array or hex string.
+                if i == 0 || TEXT_SCAN_BEFORE_OPERATOR[data[i - 1] as usize] {
+                    let mut j = i + 1;
+                    while j < n && TEXT_SCAN_OPERATOR_BYTE[data[j] as usize] {
+                        j += 1;
+                    }
+                    if (j >= n || TEXT_SCAN_AFTER_OPERATOR[data[j] as usize])
+                        && j - i <= 3
+                        && is_path_state_operator(&data[i..j])
+                    {
+                        let floor = state_ops.last().map_or(0, |&(_, end)| end);
+                        state_ops.push((text_operands_start(data, floor, i), j));
+                    }
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            },
+        }
+    }
+    (None, state_ops)
 }
 
 /// Skip forward until we find the ET operator (end text).
@@ -1901,9 +3855,9 @@ fn parse_operator_with_operands(input: &[u8]) -> IResult<&[u8], Operator> {
     let mut remaining = input;
 
     loop {
-        // Skip whitespace
-        let (inp, _) = multispace0.parse(remaining)?;
-        remaining = inp;
+        // White space and comments separate tokens alike (§7.2.3): a span a
+        // caller replays from may begin with, or hold, a comment.
+        remaining = skip_ws_and_comments(remaining);
 
         if remaining.is_empty() {
             return Err(nom::Err::Error(nom::error::Error::new(
@@ -1928,11 +3882,31 @@ fn parse_operator_with_operands(input: &[u8]) -> IResult<&[u8], Operator> {
         }
 
         // Otherwise, try to parse an operand (PDF object)
-        let (inp, obj) = parse_object(remaining)?;
+        let (inp, obj) = match parse_object(remaining) {
+            Ok(parsed) => parsed,
+            // An operand that cannot be read after others were: the operands
+            // read so far belong to no operator. The failure is reported where
+            // it happened ([`OPERANDS_WITHOUT_OPERATOR`]) so that recovery
+            // resumes there, past them, as a single-pass reader does. Resumed
+            // one byte after the start instead, recovery read the same run of
+            // operands again from each of its bytes.
+            Err(nom::Err::Error(_)) if !operands.is_empty() => {
+                return Err(nom::Err::Error(nom::error::Error::new(
+                    remaining,
+                    OPERANDS_WITHOUT_OPERATOR,
+                )));
+            },
+            Err(e) => return Err(e),
+        };
         operands.push(obj);
         remaining = inp;
     }
 }
+
+/// The error kind [`parse_operator_with_operands`] reports when an operand
+/// cannot be read after others were, at the position of that operand. No
+/// other parse of a content stream reports it.
+const OPERANDS_WITHOUT_OPERATOR: nom::error::ErrorKind = nom::error::ErrorKind::Verify;
 
 /// Check if a byte could start an operator name.
 ///
@@ -1966,7 +3940,67 @@ fn parse_operator_name(input: &[u8]) -> IResult<&[u8], &str> {
 /// Accepts `SmallVec<[Object; 6]>` to avoid heap allocation for the common case
 /// (most PDF operators have 0-6 operands). The operands are consumed and dropped
 /// after extraction.
-fn build_operator(name: &str, operands: SmallVec<[Object; 6]>) -> Operator {
+fn build_operator(name: &str, mut operands: SmallVec<[Object; 6]>) -> Operator {
+    // All of the operands an operator needs immediately precede it, and none
+    // are left over when it finishes (§7.8.2), so it binds the last ones: a
+    // number left over in front would otherwise shift every one of them. An
+    // operator short of operands, or given one of the wrong kind, is skipped
+    // — kept as an unknown operator, which nothing acts on — rather than run
+    // with defaults in their place. The extras are dropped before the kinds
+    // are checked, so a skipped operator carries the operands it was given
+    // less those.
+    // A marked-content section opened with its tag and no property list
+    // (§14.6, Table 320: `tag properties BDC`). The section is still opened, with no
+    // properties: its closing `EMC` pairs with it, and a section skipped here
+    // would leave that `EMC` to close the one around it. What the tag says of
+    // the content (an artifact, a placed figure) still holds.
+    if matches!(name, "BDC" | "DP") && operands.len() == 1 && matches!(operands[0], Object::Name(_))
+    {
+        report_operands(format!(
+            "operator `{name}` takes a tag and a property list and was given the tag only; \
+             it is read with no properties"
+        ));
+        let tag = get_name(&operands, 0).unwrap_or("").to_string();
+        return if name == "BDC" {
+            Operator::BeginMarkedContentDict {
+                tag,
+                properties: Box::new(Object::Null),
+            }
+        } else {
+            Operator::MarkedContentPointDict {
+                tag,
+                properties: Box::new(Object::Null),
+            }
+        };
+    }
+    if let Some(shape) = operand_shape(name) {
+        if operands.len() > shape.len() {
+            let extra = operands.len() - shape.len();
+            report_operands(format!(
+                "operator `{name}` takes {} operand(s) and was given {}; the first {extra} are ignored",
+                shape.len(),
+                operands.len()
+            ));
+            operands.drain(..extra);
+        }
+        let fits = operands.len() == shape.len()
+            && shape
+                .iter()
+                .zip(&operands)
+                .all(|(kind, operand)| kind.fits(operand));
+        if !fits {
+            report_operands(format!(
+                "operator `{name}` takes {} operand(s) of the kinds Table A.1 gives and was \
+                 given {} that are not; it is skipped",
+                shape.len(),
+                operands.len()
+            ));
+            return Operator::Other {
+                name: name.to_string(),
+                operands: Box::new(operands.into_vec()),
+            };
+        }
+    }
     match name {
         // Text positioning
         "Td" => {
@@ -2048,9 +4082,18 @@ fn build_operator(name: &str, operands: SmallVec<[Object; 6]>) -> Operator {
             let size = get_number(&operands, 1).unwrap_or(12.0);
             Operator::Tf { font, size }
         },
-        "Tr" => {
-            let render = get_integer(&operands, 0).unwrap_or(0) as u8;
-            Operator::Tr { render }
+        // A rendering mode is an integer from 0 to 7 (ISO 32000-1:2008
+        // Table 106); another value names no mode, and the operator is
+        // skipped, so the mode in force stays as a reader that ignores it
+        // leaves it.
+        "Tr" => match get_number(&operands, 0) {
+            Some(n) if (0.0..=7.0).contains(&n) && n.fract() == 0.0 => {
+                Operator::Tr { render: n as u8 }
+            },
+            _ => Operator::Other {
+                name: name.to_string(),
+                operands: Box::new(operands.into_vec()),
+            },
         },
         "Ts" => {
             let rise = get_number(&operands, 0).unwrap_or(0.0);
@@ -2367,6 +4410,17 @@ fn build_operator(name: &str, operands: SmallVec<[Object; 6]>) -> Operator {
             // End marked content: EMC (no operands)
             Operator::EndMarkedContent
         },
+        // §14.6: a marked-content point, with or without a property list.
+        "MP" => Operator::MarkedContentPoint {
+            tag: get_name(&operands, 0).unwrap_or("").to_string(),
+        },
+        "DP" => Operator::MarkedContentPointDict {
+            tag: get_name(&operands, 0).unwrap_or("").to_string(),
+            properties: Box::new(operands.get(1).cloned().unwrap_or(Object::Null)),
+        },
+        // §7.8.2, Table 32: a compatibility section.
+        "BX" => Operator::BeginCompatibility,
+        "EX" => Operator::EndCompatibility,
 
         // Unknown operator — convert SmallVec to Vec for the boxed storage.
         // This path is rare (only for unrecognized operators), so the
@@ -2376,6 +4430,87 @@ fn build_operator(name: &str, operands: SmallVec<[Object; 6]>) -> Operator {
             operands: Box::new(operands.into_vec()),
         },
     }
+}
+
+/// What an operand must be (Annex A, Table A.1).
+#[derive(Clone, Copy)]
+enum OperandKind {
+    Number,
+    String,
+    Name,
+    Array,
+    Any,
+}
+
+impl OperandKind {
+    fn fits(self, operand: &Object) -> bool {
+        matches!(
+            (self, operand),
+            (Self::Number, Object::Integer(_) | Object::Real(_))
+                | (Self::String, Object::String(_))
+                | (Self::Name, Object::Name(_))
+                | (Self::Array, Object::Array(_))
+                | (Self::Any, _)
+        )
+    }
+}
+
+/// The operands an operator with a fixed operand list takes, in order
+/// (Annex A, Table A.1); `None` for one whose count varies (`sc`, `scn`, ...)
+/// or that is not an operator of the standard.
+fn operand_shape(name: &str) -> Option<&'static [OperandKind]> {
+    use OperandKind::{Any, Array, Name, Number, String};
+    Some(match name {
+        "Td" | "TD" | "m" | "l" | "d0" => &[Number, Number],
+        "Tm" | "cm" | "c" | "d1" => &[Number; 6],
+        "Tc" | "Tw" | "Tz" | "TL" | "Ts" | "Tr" | "g" | "G" | "w" | "J" | "j" | "M" | "i" => {
+            &[Number]
+        },
+        "rg" | "RG" => &[Number; 3],
+        "k" | "K" | "re" | "v" | "y" => &[Number; 4],
+        "Tf" => &[Name, Number],
+        "Tj" | "'" => &[String],
+        "\"" => &[Number, Number, String],
+        "TJ" => &[Array],
+        "d" => &[Array, Number],
+        "Do" | "gs" | "cs" | "CS" | "ri" | "sh" | "BMC" | "MP" => &[Name],
+        "BDC" | "DP" => &[Name, Any],
+        "q" | "Q" | "BT" | "ET" | "T*" | "h" | "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b"
+        | "b*" | "n" | "W" | "W*" | "EMC" | "BX" | "EX" => &[],
+        _ => return None,
+    })
+}
+
+/// Whether the fast text parser's operands are exactly what `name` takes;
+/// anything else goes to the generic parser, which binds and reports.
+fn fast_operands_fit(name: &[u8], operands: &[Option<FastOperand>], count: usize) -> bool {
+    let Some(shape) = std::str::from_utf8(name).ok().and_then(operand_shape) else {
+        return true;
+    };
+    count == shape.len()
+        && shape.iter().zip(operands).all(|(kind, operand)| {
+            matches!(
+                (kind, operand),
+                (OperandKind::Number, Some(FastOperand::Number(_)))
+                    | (OperandKind::String, Some(FastOperand::StringBytes(_)))
+                    | (OperandKind::Name, Some(FastOperand::Name(_)))
+                    | (OperandKind::Array, Some(FastOperand::TextArray(_)))
+                    | (OperandKind::Any, Some(_))
+            )
+        })
+}
+
+/// Report an operator whose operands are not the ones it takes (§7.8.2).
+fn report_operands(message: String) {
+    // The warning sink bounds what is kept; a log line per bad operator
+    // would not be bounded.
+    log::debug!("{message}");
+    crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
+        category: crate::extractors::warnings::WarningCategory::SpecViolation,
+        page: None,
+        message,
+        spec_section: Some("7.8.2"),
+    });
 }
 
 // Helper functions to extract operands
@@ -2406,6 +4541,42 @@ fn get_array(operands: &[Object], index: usize) -> Option<&Vec<Object>> {
     operands.get(index).and_then(|obj| obj.as_array())
 }
 
+/// The other spelling of an inline-image key (ISO 32000-1:2008 §8.9.7,
+/// Table 93): the abbreviation for a spelled-out key and vice versa.
+///
+/// Used while parsing to fold the two spellings into one entry. §8.9.7 says
+/// the abbreviations "may be used **in place of** the fully spelled-out keys"
+/// and states no precedence, so a dictionary carrying both is malformed; it
+/// resolves as MuPDF, pdfium and pdf.js resolve it — the abbreviation wins,
+/// unless it is null.
+///
+/// The surviving entry keeps the spelling the file used, so re-serialising an
+/// inline image does not expand its keys — inline images exist to be compact,
+/// and rewriting `/W` as `/Width` on every save would work against that.
+fn inline_image_key_twin(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "W" => "Width",
+        "Width" => "W",
+        "H" => "Height",
+        "Height" => "H",
+        "CS" => "ColorSpace",
+        "ColorSpace" => "CS",
+        "BPC" => "BitsPerComponent",
+        "BitsPerComponent" => "BPC",
+        "F" => "Filter",
+        "Filter" => "F",
+        "DP" => "DecodeParms",
+        "DecodeParms" => "DP",
+        "IM" => "ImageMask",
+        "ImageMask" => "IM",
+        "I" => "Interpolate",
+        "Interpolate" => "I",
+        "D" => "Decode",
+        "Decode" => "D",
+        _ => return None,
+    })
+}
+
 /// Parse an inline image sequence (BI...ID...EI).
 ///
 /// PDF Spec: ISO 32000-1:2008, Section 8.9.7 - Inline Images
@@ -2426,7 +4597,10 @@ fn get_array(operands: &[Object], index: usize) -> Option<&Vec<Object>> {
 /// for "EI" could appear in the image data itself. Per spec, EI must be:
 /// - Preceded by whitespace (space, tab, CR, LF)
 /// - Followed by whitespace or end of stream
-fn parse_inline_image(input: &[u8]) -> IResult<&[u8], Operator> {
+fn inline_image_extent(
+    input: &[u8],
+    keep: Option<fn(&str) -> bool>,
+) -> IResult<&[u8], (HashMap<String, Object>, &[u8])> {
     let mut dict = HashMap::new();
     let mut remaining = input;
 
@@ -2464,35 +4638,319 @@ fn parse_inline_image(input: &[u8]) -> IResult<&[u8], Operator> {
         let (inp, value_obj) = parse_object(remaining)?;
         remaining = inp;
 
-        // Add to dictionary
-        if let Some(key_str) = key_obj.as_name() {
-            dict.insert(key_str.to_string(), value_obj);
+        // Add to dictionary, folding the two spellings of one key together, so
+        // `expand_inline_image_dict` never sees a file-sourced dictionary
+        // carrying both and the answer cannot depend on map iteration order.
+        // A literally repeated key resolves last-wins, as the insert overwrites.
+        //
+        // Which spelling wins follows the readers, not file order: MuPDF,
+        // pdfium and pdf.js look an inline-image key up by its abbreviation
+        // first, and pdf.js's own `InlineAbbreviations.pdf` — `/W 20 … /Width
+        // 10`, `/F [/AHx] … /Filter [/A85]`, `/D … /Decode …` — draws the same
+        // image eight times only that way. A null value is an absent
+        // entry (§7.3.9), so a null abbreviation does not shadow the other.
+        if let Some(key_str) = key_obj
+            .as_name()
+            .filter(|k| keep.is_none_or(|keep| keep(k)))
+        {
+            let is_null = matches!(value_obj, Object::Null);
+            match inline_image_key_twin(key_str) {
+                Some(twin) if twin.len() < key_str.len() => {
+                    // A spelled-out key: an abbreviation already read wins.
+                    if !dict.get(twin).is_some_and(|v| !matches!(v, Object::Null)) {
+                        dict.remove(twin);
+                        dict.insert(key_str.to_string(), value_obj);
+                    }
+                },
+                Some(twin) => {
+                    // An abbreviation displaces the spelled-out key, unless it
+                    // is null and there is a real value to keep.
+                    if !(is_null && dict.contains_key(twin)) {
+                        dict.remove(twin);
+                        dict.insert(key_str.to_string(), value_obj);
+                    }
+                },
+                None => {
+                    dict.insert(key_str.to_string(), value_obj);
+                },
+            }
         }
     }
 
-    // Step 2: Skip whitespace after ID
-    let (inp, _) = multispace0.parse(remaining)?;
-    remaining = inp;
+    // Step 2: skip the white space between `ID` and the first sample byte.
+    //
+    // §8.9.7 (`pdf.md:15011`): "Unless the image uses **ASCIIHexDecode** or
+    // **ASCII85Decode** as one of its filters, the **ID** operator shall be
+    // followed by a **single** white-space character, and the next character
+    // shall be interpreted as the first byte of image data."
+    //
+    // Consuming a *run* therefore eats a leading `0x20`, tab, CR or LF sample
+    // and shifts the whole bitmap. But a single-byte rule applied blindly is
+    // worse: 1,002 images in govdocs1 that it fixes and 578 it breaks are
+    // **byte-identical after `ID`** (`20 20`), so no rule that reads only the
+    // delimiter bytes can separate them.
+    //
+    // So the start is decided by **evidence** where evidence exists, and left
+    // alone where it does not:
+    //
+    // * `multispace0` is replaced by the crate's own `is_whitespace`, which
+    //   includes NUL and form feed per Table 1 while nom's does not — the two
+    //   disagreed about what a delimiter is *inside this one function*.
+    // * When the declared sample count is computable and the data is
+    //   unfiltered, that count pins the start offset exactly.
+    // * Otherwise the run is consumed, as before. That is the case for a named
+    //   colour-space resource such as `/CS1`, which the content parser cannot
+    //   resolve — see `inline_image_sample_bytes`.
+    // **Two different white-space sets, and they must stay different.**
+    //
+    // `search` is Table 1's full set, including NUL and form feed. It is the
+    // window the sample count may pin a start inside, which is what lets a NUL
+    // delimiter be recognised as a delimiter.
+    //
+    // `fallback` is nom's narrower set — space, tab, CR, LF — and is what gets
+    // consumed when there is no evidence. Widening *that* to NUL and form feed
+    // makes the run greedier and eats the leading NULs of any binary image
+    // whose data legitimately starts with them, which is this very defect
+    // amplified. Two of the crate's own inline-image tests caught exactly that.
+    let search = remaining
+        .iter()
+        .position(|b| !is_whitespace(*b))
+        .unwrap_or(remaining.len());
+    let fallback = remaining
+        .iter()
+        .position(|b| !matches!(*b, b' ' | b'\t' | b'\r' | b'\n'))
+        .unwrap_or(remaining.len());
+    let delimiter = inline_image_delimiter_len(&dict, remaining, search, fallback);
+    remaining = &remaining[delimiter..];
 
-    // Step 3: Read binary image data until we find EI
-    // EI must be preceded and followed by whitespace
-    let (_inp, data) = find_and_extract_image_data(remaining)?;
-    let data_len = data.len();
-    remaining = &remaining[data_len..];
+    // Step 3: Read the image data. §8.9.7: without a filter its length is
+    // fixed by the dictionary, so the `EI` that ends the image is the one
+    // after that many bytes — the samples themselves may spell ` EI `. When
+    // the length is known and an `EI` follows it, the data is read by length;
+    // otherwise (filtered data, a length the dictionary does not determine,
+    // or no `EI` where the length says) it ends at the first white space +
+    // `EI` + delimiter.
+    let by_length = (!inline_image_is_filtered(&dict))
+        .then(|| inline_image_sample_bytes(&dict))
+        .flatten()
+        .and_then(|n| {
+            let after = remaining.get(n..)?;
+            let ws = after.iter().take_while(|b| is_whitespace(**b)).count();
+            let rest = &after[ws..];
+            let ends = rest.starts_with(b"EI")
+                && rest.get(2).is_none_or(|b| is_whitespace_or_delimiter(*b));
+            ends.then_some((n, n + ws + 2))
+        });
+    let data = if let Some((n, past_ei)) = by_length {
+        let data = &remaining[..n];
+        remaining = &remaining[past_ei..];
+        data
+    } else if let Ok((_, ei_pos)) = find_ei_operator(remaining) {
+        // The data runs to the white space before `EI`; reading resumes past
+        // the `EI`.
+        let data = &remaining[..ei_pos];
+        remaining = &remaining[ei_pos + 3..];
+        data
+    } else {
+        // No `EI` follows: the rest of the stream is the image's data, as
+        // readers take it, and it is reported. Failing the parse instead sent
+        // reading on to the next `BI`, which searched the rest of the stream
+        // again for an `EI` that is not there — once per inline image.
+        let message = "inline image (BI … ID) with no EI; the rest of the content stream is \
+                       taken as its data"
+            .to_string();
+        log::warn!("{message}");
+        crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
+            category: crate::extractors::warnings::WarningCategory::SpecViolation,
+            page: None,
+            message,
+            spec_section: Some("8.9.7"),
+        });
+        let data = remaining;
+        remaining = &remaining[remaining.len()..];
+        data
+    };
 
-    // Step 4: Skip past the EI operator
-    // Find EI preceded by whitespace and skip it
-    let (_inp, ei_pos) = find_ei_operator(remaining)?;
-    remaining = &remaining[ei_pos + 2..]; // Skip past whitespace and "EI"
+    Ok((remaining, (dict, data)))
+}
 
-    // Step 5: Return the InlineImage operator
+/// Parse an inline image (`BI … ID … EI`, ISO 32000-1:2008 §8.9.7) into its
+/// operator: the dictionary and a copy of the samples. For the image API,
+/// the renderer and the full parser.
+fn parse_inline_image(input: &[u8]) -> IResult<&[u8], Operator> {
+    let (remaining, (dict, data)) = inline_image_extent(input, None)?;
     Ok((
         remaining,
         Operator::InlineImage {
             dict: Box::new(dict),
-            data,
+            data: data.to_vec(),
         },
     ))
+}
+
+/// Skip an inline image, ending where [`parse_inline_image`] does (the same
+/// dictionary rules, the same `EI` search), without copying its samples or
+/// keeping the dictionary entries that do not decide where it ends. For the
+/// passes that need only to read past it: the text, the rule paths, the
+/// placements.
+pub(crate) fn skip_inline_image(input: &[u8]) -> IResult<&[u8], ()> {
+    let (remaining, _) = inline_image_extent(input, Some(inline_image_key_decides_end))?;
+    Ok((remaining, ()))
+}
+
+/// The keys (both spellings) that decide where an inline image's samples end:
+/// its size and depth, its colour space, whether it is a mask, and its
+/// filters (`inline_image_sample_bytes`, `inline_image_delimiter_len`).
+fn inline_image_key_decides_end(key: &str) -> bool {
+    matches!(
+        key,
+        "W" | "Width"
+            | "H"
+            | "Height"
+            | "BPC"
+            | "BitsPerComponent"
+            | "CS"
+            | "ColorSpace"
+            | "IM"
+            | "ImageMask"
+            | "F"
+            | "Filter"
+    )
+}
+
+/// How many bytes of white space separate `ID` from the first sample byte.
+///
+/// `search` is the length of the Table 1 white-space run at `after_id` — the
+/// window a pinned start may fall inside. `fallback` is the length of the
+/// narrower space/tab/CR/LF run, used when nothing pins the start; it is
+/// deliberately not widened to NUL and form feed, because a run of those is far
+/// more likely to be binary sample data than a multi-byte delimiter.
+///
+/// The answer is always in `0..=search`, so this can only ever move the start
+/// *earlier* than the Table 1 run — never past a non-white-space byte.
+///
+/// §8.9.7 (`pdf.md:15011`) says one byte, and exempts ASCIIHexDecode and
+/// ASCII85Decode. Those two are exempt for a reason that decides them here:
+/// their data is ASCII, so white space inside it is insignificant and eating a
+/// run of it is harmless. For every other filter the run is real data.
+///
+/// The single-byte rule cannot simply be applied, though. An earlier report's measurement
+/// is that 1,002 govdocs1 images it fixes and 578 it breaks are byte-identical
+/// after `ID`. What separates them is not the delimiter but the **declared
+/// sample count**, so that is what is consulted.
+fn inline_image_delimiter_len(
+    dict: &HashMap<String, Object>,
+    after_id: &[u8],
+    search: usize,
+    fallback: usize,
+) -> usize {
+    if search == 0 {
+        return 0;
+    }
+    // The clause's own exception: an ASCII filter's leading white space is not
+    // a sample, so consume the run.
+    if inline_image_has_ascii_filter(dict) {
+        return fallback;
+    }
+    // Evidence: if the sample count is known and the data is unfiltered, the
+    // start is wherever it has to be for the data to end at the `EI`.
+    if let Some(expected) = inline_image_sample_bytes(dict) {
+        if !inline_image_is_filtered(dict) {
+            // `find_ei_operator` measures from the slice it is given, so probe
+            // from the window's end and add it back to get an absolute end.
+            if let Ok((_, ei_from_window)) = find_ei_operator(&after_id[search..]) {
+                let end = search + ei_from_window;
+                if let Some(start) = end.checked_sub(expected) {
+                    if start <= search {
+                        return start;
+                    }
+                }
+            }
+        }
+    }
+    // No evidence — unchanged behaviour.
+    fallback
+}
+
+/// Whether `/F` (or `/Filter`) names ASCIIHexDecode or ASCII85Decode, under
+/// either the abbreviation or the full name (§8.9.7 Table 94).
+fn inline_image_has_ascii_filter(dict: &HashMap<String, Object>) -> bool {
+    let is_ascii = |n: &str| matches!(n, "AHx" | "ASCIIHexDecode" | "A85" | "ASCII85Decode");
+    let Some(f) = dict.get("F").or_else(|| dict.get("Filter")) else {
+        return false;
+    };
+    match f {
+        Object::Name(n) => is_ascii(n),
+        Object::Array(a) => a.iter().any(|o| o.as_name().is_some_and(is_ascii)),
+        _ => false,
+    }
+}
+
+/// Whether the image declares any filter at all.
+fn inline_image_is_filtered(dict: &HashMap<String, Object>) -> bool {
+    match dict.get("F").or_else(|| dict.get("Filter")) {
+        Some(Object::Name(_)) => true,
+        Some(Object::Array(a)) => !a.is_empty(),
+        _ => false,
+    }
+}
+
+/// The declared size of the sample data in bytes, or `None` when the dictionary
+/// does not determine it.
+///
+/// §8.9.5.1: each row is padded to a byte boundary, so the count is
+/// `ceil(W × BPC × components / 8) × H`.
+///
+/// `None` for a colour space this parser cannot resolve — an array, or a named
+/// resource such as `/CS1`. Those are exactly the pages an earlier report reports as
+/// affected, and resolving them needs the page's `/Resources` reachable from
+/// the content parser, which it is not. That plumbing is the remaining half of
+/// this issue and is deliberately not attempted here: guessing a component
+/// count would decide the ambiguous cases wrongly and silently.
+fn inline_image_sample_bytes(dict: &HashMap<String, Object>) -> Option<usize> {
+    let int = |k: &str, alt: &str| {
+        dict.get(k)
+            .or_else(|| dict.get(alt))
+            .and_then(|o| o.as_integer())
+    };
+    let w = int("W", "Width")?;
+    let h = int("H", "Height")?;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let is_mask = dict
+        .get("IM")
+        .or_else(|| dict.get("ImageMask"))
+        .is_some_and(|o| matches!(o, Object::Boolean(true)));
+    let bpc = int("BPC", "BitsPerComponent").unwrap_or(if is_mask { 1 } else { 8 });
+    if !(1..=16).contains(&bpc) {
+        return None;
+    }
+    let components = if is_mask {
+        1
+    } else {
+        match dict
+            .get("CS")
+            .or_else(|| dict.get("ColorSpace"))
+            .and_then(|o| o.as_name())
+        {
+            Some("G" | "DeviceGray" | "CalGray") => 1,
+            Some("RGB" | "DeviceRGB" | "CalRGB") => 3,
+            Some("CMYK" | "DeviceCMYK") => 4,
+            Some("I" | "Indexed") => 1,
+            // A named resource: the caller may have put its component count
+            // in scope. Otherwise — and for an array — the count is
+            // not resolvable here.
+            Some(name) => INLINE_IMAGE_COLOUR_SPACES.with(|c| c.borrow().get(name).copied())?,
+            None => return None,
+        }
+    };
+    let row_bits = (w as u64)
+        .checked_mul(bpc as u64)?
+        .checked_mul(components)?;
+    let row_bytes = row_bits.div_ceil(8);
+    let total = row_bytes.checked_mul(h as u64)?;
+    usize::try_from(total).ok()
 }
 
 /// Find the EI operator in the input, which must be preceded by whitespace.
@@ -2509,12 +4967,6 @@ fn find_ei_operator(input: &[u8]) -> IResult<&[u8], usize> {
     }
 
     Err(nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Tag)))
-}
-
-/// Extract image data up to (but not including) the whitespace before EI.
-fn find_and_extract_image_data(input: &[u8]) -> IResult<&[u8], Vec<u8>> {
-    let (inp, ei_pos) = find_ei_operator(input)?;
-    Ok((inp, input[..ei_pos].to_vec()))
 }
 
 /// Check if a byte is whitespace (null, tab, LF, FF, CR, space — PDF spec Table 1).
@@ -2768,21 +5220,216 @@ enum ScanResult<'a> {
     /// nom parsing. Used for unmatched Q (RestoreGraphicsState) to avoid
     /// expensive full-parse fallback.
     SimpleOp { op: Operator, rest: &'a [u8] },
-    /// Too many consecutive errors; remaining data is likely junk.
-    TooManyErrors { remaining: &'a [u8] },
+    /// A `W` or `W*` outside any deferred `q`: `path` holds the path
+    /// construction it applies to and the clip operator itself, for the
+    /// caller to parse and hand on; `rest` points past the clip operator.
+    ClipPath { path: &'a [u8], rest: &'a [u8] },
 }
 
-/// Parse N float operands from a raw byte slice.
-/// Returns a fixed-size array. Returns None if not enough parseable numbers.
+/// Where the current path that the clip operator at `data[w_at]` applies to
+/// begins: walking back over numbers and the path construction operators
+/// (§8.5.2: `m l c v y h re`) to the operator before them. `None` when the
+/// walk meets a byte no path holds (a string, a name, an array) or a comment
+/// lies inside the path, where the walk cannot tell an operator from a word
+/// of the comment. A comment before the path can only add path construction
+/// to it, which makes the clip larger or unjudged, never hides more.
+fn clip_path_start(data: &[u8], w_at: usize) -> Option<usize> {
+    let mut j = w_at;
+    let start = loop {
+        while j > 0 && data[j - 1].is_ascii_whitespace() {
+            j -= 1;
+        }
+        if j == 0 {
+            break 0;
+        }
+        let c = data[j - 1];
+        if c.is_ascii_alphabetic() || c == b'*' {
+            let mut k = j;
+            while k > 0 && (data[k - 1].is_ascii_alphabetic() || data[k - 1] == b'*') {
+                k -= 1;
+            }
+            if matches!(&data[k..j], b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re") {
+                j = k;
+                continue;
+            }
+            break j;
+        }
+        if c.is_ascii_digit() || matches!(c, b'.' | b'-' | b'+') {
+            while j > 0
+                && (data[j - 1].is_ascii_digit() || matches!(data[j - 1], b'.' | b'-' | b'+'))
+            {
+                j -= 1;
+            }
+            continue;
+        }
+        return None;
+    };
+    // The walk passed over bytes a comment can hold only between the path's
+    // start and the clip; a comment before the start ends the path there.
+    if data[start..w_at].contains(&b'%') {
+        return None;
+    }
+    Some(start)
+}
+
+/// Hand `handler` each operator of a clip's path and the clip itself.
+fn emit_clip_path<F>(path: &[u8], handler: &mut F) -> Result<()>
+where
+    F: FnMut(Operator) -> Result<()>,
+{
+    let mut remaining = path;
+    loop {
+        remaining = skip_ws_and_comments(remaining);
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        match parse_operator_with_operands(remaining) {
+            Ok((rest, op)) => {
+                handler(op)?;
+                remaining = rest;
+            },
+            // A path the full parser cannot read gives no clip: what it
+            // read so far is left for the next painting operator to end.
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
+/// Parse exactly N float operands from a raw byte slice. Returns `None` when
+/// the slice holds fewer, more, or anything but numbers: the caller then
+/// takes the generic parser, which binds an operator's last operands.
 #[inline]
 fn parse_floats<const N: usize>(data: &[u8]) -> Option<[f32; N]> {
+    // A non-ASCII byte can make the whole slice invalid UTF-8, which the
+    // string form rejects outright; keep that answer by taking that form.
+    if !data.is_ascii() {
+        return parse_floats_str(data);
+    }
+    let mut result = [0.0f32; N];
+    let mut rest = data;
+    for val in &mut result {
+        let start = rest.iter().position(|b| !b.is_ascii_whitespace())?;
+        rest = &rest[start..];
+        let end = rest
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .unwrap_or(rest.len());
+        *val = parse_number_bytes(&rest[..end])?;
+        rest = &rest[end..];
+    }
+    // Exactly N: with more, the operator's operands are the last N, which
+    // the generic parser binds (and reports).
+    rest.iter().all(u8::is_ascii_whitespace).then_some(result)
+}
+
+/// The one name that `operands` holds, when it is a plain one: `/Name` with
+/// nothing else in front or behind, no `#` escape and nothing outside ASCII.
+/// Anything else is for the full parser.
+fn plain_name_operand(operands: &[u8]) -> Option<String> {
+    let name = operands.trim_ascii();
+    let name = name.strip_prefix(b"/")?;
+    if name.is_empty()
+        || !name.is_ascii()
+        || name
+            .iter()
+            .any(|&b| b == b'#' || is_whitespace_or_delimiter(b))
+    {
+        return None;
+    }
+    Some(String::from_utf8_lossy(name).into_owned())
+}
+
+/// All of `operands` as numbers, when every whitespace-separated token is a
+/// plain number: the components of `sc`/`scn` and their stroke forms. A name
+/// (a pattern), a string or anything else is for the full parser.
+fn plain_number_operands(operands: &[u8]) -> Option<Vec<f32>> {
+    if !operands.is_ascii() {
+        return None;
+    }
+    operands
+        .split(u8::is_ascii_whitespace)
+        .filter(|token| !token.is_empty())
+        .map(parse_number_bytes)
+        .collect()
+}
+
+/// Exactly `N` whitespace-separated numbers of `data` read through
+/// `str::parse::<f32>`: the reference [`parse_floats`] must agree with.
+fn parse_floats_str<const N: usize>(data: &[u8]) -> Option<[f32; N]> {
     let s = std::str::from_utf8(data).ok()?;
     let mut iter = s.split_ascii_whitespace();
     let mut result = [0.0f32; N];
     for val in &mut result {
         *val = iter.next()?.parse::<f32>().ok()?;
     }
-    Some(result)
+    iter.next().is_none().then_some(result)
+}
+
+/// One number token as `str::parse::<f32>` reads it, without the UTF-8
+/// check or the general float grammar for the PDF form (§7.3.3: an optional
+/// sign, digits, an optional point and digits — no exponent).
+///
+/// Up to 15 digits are exact in an f64, and dividing by an exact power of
+/// ten rounds once; narrowing to f32 rounds a second time, which can differ
+/// from rounding the decimal straight to f32 only when the f64 lies on an
+/// f32 rounding midpoint. Such a value, a longer token, and anything not in
+/// the PDF form (an exponent, `inf`, a stray character) are read by
+/// `str::parse`, so the answer is always the one it gives.
+fn parse_number_bytes(token: &[u8]) -> Option<f32> {
+    const POW10: [f64; 16] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    ];
+    let slow = || std::str::from_utf8(token).ok()?.parse::<f32>().ok();
+    let (negative, body) = match token.first() {
+        Some(b'-') => (true, &token[1..]),
+        Some(b'+') => (false, &token[1..]),
+        _ => (false, token),
+    };
+    let mut mantissa: u64 = 0;
+    let mut digits = 0usize;
+    let mut fraction = 0usize;
+    let mut seen_point = false;
+    for &b in body {
+        match b {
+            b'0'..=b'9' => {
+                digits += 1;
+                if digits > 15 {
+                    return slow();
+                }
+                mantissa = mantissa * 10 + u64::from(b - b'0');
+                if seen_point {
+                    fraction += 1;
+                }
+            },
+            b'.' if !seen_point => seen_point = true,
+            _ => return slow(),
+        }
+    }
+    if digits == 0 {
+        return slow();
+    }
+    // A mantissa that fits an f32's 24 bits over a power of ten up to 1e10:
+    // both are exact in an f32, so one division rounds once, to the nearest
+    // f32, which is what rounding the decimal itself gives. The common case.
+    if mantissa <= (1 << 24) && fraction <= 10 {
+        const POW10_F32: [f32; 11] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
+        let value = mantissa as f32 / POW10_F32[fraction];
+        return Some(if negative { -value } else { value });
+    }
+    let value = mantissa as f64 / POW10[fraction];
+    let narrowed = value as f32;
+    if narrowed.is_finite() && narrowed != 0.0 {
+        // The f32 rounding midpoints either side of the result, exact in an
+        // f64, and the f64's own spacing at `value`.
+        let here = f64::from(narrowed);
+        let up = (here + f64::from(narrowed.next_up())) / 2.0;
+        let down = (here + f64::from(narrowed.next_down())) / 2.0;
+        let spacing = value.next_up() - value;
+        if (value - up).abs() <= spacing || (value - down).abs() <= spacing {
+            return slow();
+        }
+    }
+    Some(if negative { -narrowed } else { narrowed })
 }
 
 /// Parse 6 float operands from a raw byte slice (for inline `cm` parsing).
@@ -2859,11 +5506,9 @@ fn skip_literal_string_raw(data: &[u8], mut i: usize) -> Option<usize> {
             _ => i += 1,
         }
     }
-    if depth == 0 {
-        Some(i)
-    } else {
-        None
-    }
+    // Unterminated: the string runs to the end of the data (see
+    // `parse_literal_string_fast`), so the skip ends there too.
+    Some(i)
 }
 
 fn skip_hex_string_raw(data: &[u8], mut i: usize) -> Option<usize> {
@@ -2874,7 +5519,8 @@ fn skip_hex_string_raw(data: &[u8], mut i: usize) -> Option<usize> {
         }
         i += 1;
     }
-    None
+    // Unterminated: the string runs to the end of the data.
+    Some(i)
 }
 
 #[inline]
@@ -2899,6 +5545,8 @@ fn skip_array_raw(data: &[u8], i: usize) -> Option<usize> {
                 depth -= 1;
                 pos += 1;
             },
+            // A comment is white space (§7.2.3): a `(` in it starts no string.
+            b'%' => pos = skip_comment_raw(data, pos),
             b'(' => {
                 pos += 1;
                 let mut str_depth: u32 = 1;
@@ -2917,20 +5565,10 @@ fn skip_array_raw(data: &[u8], i: usize) -> Option<usize> {
                     }
                 }
             },
+            // A dictionary, past its comments and strings as one outside
+            // an array is skipped.
             b'<' if pos + 1 < data.len() && data[pos + 1] == b'<' => {
-                pos += 2;
-                let mut dict_depth: u32 = 1;
-                while pos + 1 < data.len() && dict_depth > 0 {
-                    if data[pos] == b'<' && data[pos + 1] == b'<' {
-                        dict_depth += 1;
-                        pos += 2;
-                    } else if data[pos] == b'>' && data[pos + 1] == b'>' {
-                        dict_depth -= 1;
-                        pos += 2;
-                    } else {
-                        pos += 1;
-                    }
-                }
+                pos = skip_dict_raw(data, pos).unwrap_or(data.len());
             },
             b'<' => {
                 pos += 1;
@@ -2944,11 +5582,19 @@ fn skip_array_raw(data: &[u8], i: usize) -> Option<usize> {
             _ => pos += 1,
         }
     }
-    if depth == 0 {
-        Some(pos)
-    } else {
-        None
+    // Unterminated: the array runs to the end of the data, as an
+    // unterminated string does (see `skip_literal_string_raw`). Retrying one
+    // byte on rescans the same tail from each `[`, quadratic in its length.
+    Some(pos)
+}
+
+/// Past the comment at `i` (a `%`): to the end of its line, the end of
+/// line itself left as the white space it is (§7.2.3).
+fn skip_comment_raw(data: &[u8], mut i: usize) -> usize {
+    while i < data.len() && data[i] != b'\n' && data[i] != b'\r' {
+        i += 1;
     }
+    i
 }
 
 fn skip_dict_raw(data: &[u8], i: usize) -> Option<usize> {
@@ -2961,6 +5607,9 @@ fn skip_dict_raw(data: &[u8], i: usize) -> Option<usize> {
         } else if pos + 1 < data.len() && data[pos] == b'>' && data[pos + 1] == b'>' {
             depth -= 1;
             pos += 2;
+        } else if data[pos] == b'%' {
+            // A comment is white space (§7.2.3): a `(` in it starts no string.
+            pos = skip_comment_raw(data, pos);
         } else if data[pos] == b'(' {
             pos += 1;
             let mut str_depth: u32 = 1;
@@ -2990,11 +5639,9 @@ fn skip_dict_raw(data: &[u8], i: usize) -> Option<usize> {
             pos += 1;
         }
     }
-    if depth == 0 {
-        Some(pos)
-    } else {
-        None
-    }
+    // Unterminated: the dictionary runs to the end of the data (see
+    // `skip_array_raw`).
+    Some(pos)
 }
 
 // ── Fast BT/ET block parser ────────────────────────────────────────────
@@ -3056,6 +5703,15 @@ fn parse_float_fast(data: &[u8]) -> Option<(f32, usize)> {
 }
 
 /// Parse a literal string `(...)` from bytes. Returns (decoded_bytes, position_after_close_paren).
+///
+/// A string the data ends inside runs to the end of the data, and the
+/// position returned is `data.len()`. §7.3.4.2 requires balanced
+/// parentheses, so such a stream is corrupt from the opening `(` on and a
+/// reader cannot know where the string was meant to end; pdf.js and MuPDF
+/// both take the end of the data as its end and stop there. Reporting the
+/// string as unparseable instead sent the caller into its one-byte-skip
+/// recovery, and every later `(` in the tail rescanned to the end in turn —
+/// quadratic in the tail, 55 s on one 425 KB file.
 #[inline]
 fn parse_literal_string_fast(data: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
     let mut i = start + 1; // past opening '('
@@ -3070,103 +5726,43 @@ fn parse_literal_string_fast(data: &[u8], start: usize) -> Option<(Vec<u8>, usiz
                 // Simple string — no escapes, no nesting
                 return Some((data[scan_start..i].to_vec(), i + 1));
             },
-            b'\\' | b'(' => break, // needs complex handling
+            // Escapes, nesting and an end-of-line marker (normalised below)
+            // need the slow path.
+            b'\\' | b'(' | b'\r' => break,
             _ => i += 1,
         }
     }
 
-    // Slow path: string has escapes or nested parens
-    i = scan_start;
-    let mut result = Vec::new();
-    while i < data.len() && depth > 0 {
-        match data[i] {
-            b'\\' if i + 1 < data.len() => {
-                match data[i + 1] {
-                    b'n' => {
-                        result.push(b'\n');
-                        i += 2;
-                    },
-                    b'r' => {
-                        result.push(b'\r');
-                        i += 2;
-                    },
-                    b't' => {
-                        result.push(b'\t');
-                        i += 2;
-                    },
-                    b'b' => {
-                        result.push(0x08);
-                        i += 2;
-                    },
-                    b'f' => {
-                        result.push(0x0C);
-                        i += 2;
-                    },
-                    b'(' => {
-                        result.push(b'(');
-                        i += 2;
-                    },
-                    b')' => {
-                        result.push(b')');
-                        i += 2;
-                    },
-                    b'\\' => {
-                        result.push(b'\\');
-                        i += 2;
-                    },
-                    b'0'..=b'7' => {
-                        // Octal escape
-                        let mut octal: u32 = (data[i + 1] - b'0') as u32;
-                        let mut j = i + 2;
-                        for _ in 0..2 {
-                            if j < data.len() && (b'0'..=b'7').contains(&data[j]) {
-                                octal = octal * 8 + (data[j] - b'0') as u32;
-                                j += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        result.push((octal & 0xFF) as u8);
-                        i = j;
-                    },
-                    b'\r' => {
-                        i += 2;
-                        if i < data.len() && data[i] == b'\n' {
-                            i += 1;
-                        }
-                    },
-                    b'\n' => {
-                        i += 2;
-                    },
-                    _ => {
-                        result.push(data[i + 1]);
-                        i += 2;
-                    },
-                }
-            },
+    // Slow path: the string has escapes, nested parentheses or a CR. Find
+    // its end — an escape takes the byte after it, so an escaped parenthesis
+    // neither opens nor closes — and decode what lies between with the
+    // object layer's decoder, the one §7.3.4.2 reading of string syntax.
+    let mut j = scan_start;
+    while j < data.len() {
+        match data[j] {
+            b'\\' if j + 1 < data.len() => j += 2,
             b'(' => {
                 depth += 1;
-                result.push(b'(');
-                i += 1;
+                j += 1;
             },
             b')' => {
                 depth -= 1;
-                if depth > 0 {
-                    result.push(b')');
+                if depth == 0 {
+                    break;
                 }
-                i += 1;
+                j += 1;
             },
-            _ => {
-                result.push(data[i]);
-                i += 1;
-            },
+            _ => j += 1,
         }
     }
-    if depth == 0 {
-        Some((result, i))
+    // Balanced, or unterminated: either way the string is what was read and
+    // the position is where reading stopped.
+    let (inner_end, next) = if j < data.len() {
+        (j, j + 1)
     } else {
-        None
-    }
+        (data.len(), data.len())
+    };
+    Some((crate::parser::decode_literal_string_escapes(&data[scan_start..inner_end]), next))
 }
 
 /// Parse a hex string `<...>` from bytes. Returns (decoded_bytes, position_after_close_angle).
@@ -3196,7 +5792,13 @@ fn parse_hex_string_fast(data: &[u8], start: usize) -> Option<(Vec<u8>, usize)> 
         // Skip whitespace and other non-hex chars
         i += 1;
     }
-    None
+    // Unterminated: as for a literal string, the data's end is the string's
+    // end and parsing stops there (§7.3.4.3 wants a closing `>`; pdf.js and
+    // MuPDF read to the end when there is none).
+    if let Some(h) = high_nibble {
+        result.push(h << 4);
+    }
+    Some((result, i))
 }
 
 #[inline]
@@ -3264,7 +5866,7 @@ fn parse_name_fast(data: &[u8], start: usize) -> (String, usize) {
     while i < data.len() && !is_whitespace_or_delimiter(data[i]) {
         i += 1;
     }
-    let name = String::from_utf8_lossy(&data[name_start..i]).to_string();
+    let name = crate::lexer::decode_name_bytes(&data[name_start..i]);
     (name, i)
 }
 
@@ -3375,6 +5977,12 @@ fn parse_text_operator_fast(input: &[u8]) -> Option<(&[u8], Operator)> {
                 if op_bytes == b"true" || op_bytes == b"false" || op_bytes == b"null" {
                     // These are operand values — skip them (rare in text blocks)
                     continue;
+                }
+
+                // Operands that are not exactly the operator's go to the
+                // generic parser, which binds the last ones and reports.
+                if !fast_operands_fit(op_bytes, &operands, op_count) {
+                    return None;
                 }
 
                 // Match operator and build typed variant
@@ -3499,12 +6107,14 @@ fn parse_text_operator_fast(input: &[u8]) -> Option<(&[u8], Operator)> {
                         };
                         Operator::TL { leading }
                     },
-                    b"Tr" => {
-                        let render = match &operands[0] {
-                            Some(FastOperand::Number(n)) => *n as u8,
-                            _ => 0,
-                        };
-                        Operator::Tr { render }
+                    b"Tr" => match &operands[0] {
+                        Some(FastOperand::Number(n))
+                            if (0.0..=7.0).contains(n) && n.fract() == 0.0 =>
+                        {
+                            Operator::Tr { render: *n as u8 }
+                        },
+                        // No mode: the full parser reads and skips it.
+                        _ => return None,
                     },
                     b"Ts" => {
                         let rise = match &operands[0] {
@@ -3784,7 +6394,7 @@ static BYTE_CLASS: [u8; 256] = {
     t
 };
 
-fn scan_graphics_region<'a>(data: &'a [u8], consecutive_errors: &mut usize) -> ScanResult<'a> {
+fn scan_graphics_region<'a>(data: &'a [u8]) -> ScanResult<'a> {
     let mut i: usize = 0;
     let mut operand_start: usize = 0;
     let mut deferred_depth: u32 = 0;
@@ -3805,6 +6415,23 @@ fn scan_graphics_region<'a>(data: &'a [u8], consecutive_errors: &mut usize) -> S
                 let first_byte = data[i];
                 let second_is_non_alpha =
                     i + 1 >= len || BYTE_CLASS[data[i + 1] as usize] != SCAN_ALPHA;
+
+                // A clip outside any deferred `q` is handed on with its path:
+                // it bounds the text drawn after it (§8.5.4). Inside a
+                // deferred `q` it is read again with the block when the block
+                // holds text, and restored by its `Q` when it does not.
+                if first_byte == b'W' && deferred_depth == 0 {
+                    let star = i + 1 < len && data[i + 1] == b'*';
+                    let end = i + 1 + usize::from(star);
+                    if end >= len || BYTE_CLASS[data[end] as usize] != SCAN_ALPHA {
+                        if let Some(start) = clip_path_start(data, i) {
+                            return ScanResult::ClipPath {
+                                path: &data[start..end],
+                                rest: &data[end..],
+                            };
+                        }
+                    }
+                }
 
                 // Fast path for common single-char skippable operators.
                 // Avoids reading the full operator name and is_skippable check.
@@ -3841,7 +6468,6 @@ fn scan_graphics_region<'a>(data: &'a [u8], consecutive_errors: &mut usize) -> S
                     )
                 {
                     i += 1;
-                    *consecutive_errors = 0;
                     operand_start = i;
                     continue;
                 }
@@ -3859,11 +6485,8 @@ fn scan_graphics_region<'a>(data: &'a [u8], consecutive_errors: &mut usize) -> S
 
                 // Keyword operands — not operators
                 if op == b"true" || op == b"false" || op == b"null" {
-                    *consecutive_errors = 0;
                     continue;
                 }
-
-                *consecutive_errors = 0;
 
                 if op == b"q" {
                     if deferred_depth == 0 {
@@ -3938,11 +6561,9 @@ fn scan_graphics_region<'a>(data: &'a [u8], consecutive_errors: &mut usize) -> S
             SCAN_PAREN => match skip_literal_string_raw(data, i) {
                 Some(end) => {
                     i = end;
-                    *consecutive_errors = 0;
                 },
                 None => {
                     i += 1;
-                    *consecutive_errors += 1;
                 },
             },
 
@@ -3951,22 +6572,18 @@ fn scan_graphics_region<'a>(data: &'a [u8], consecutive_errors: &mut usize) -> S
                     match skip_dict_raw(data, i) {
                         Some(end) => {
                             i = end;
-                            *consecutive_errors = 0;
                         },
                         None => {
                             i += 1;
-                            *consecutive_errors += 1;
                         },
                     }
                 } else {
                     match skip_hex_string_raw(data, i) {
                         Some(end) => {
                             i = end;
-                            *consecutive_errors = 0;
                         },
                         None => {
                             i += 1;
-                            *consecutive_errors += 1;
                         },
                     }
                 }
@@ -3975,36 +6592,25 @@ fn scan_graphics_region<'a>(data: &'a [u8], consecutive_errors: &mut usize) -> S
             SCAN_BRACKET => match skip_array_raw(data, i) {
                 Some(end) => {
                     i = end;
-                    *consecutive_errors = 0;
                 },
                 None => {
                     i += 1;
-                    *consecutive_errors += 1;
                 },
             },
 
             SCAN_SLASH => {
                 i = skip_name_raw(data, i);
-                *consecutive_errors = 0;
             },
 
             SCAN_PERCENT => {
                 while i < len && data[i] != b'\n' && data[i] != b'\r' {
                     i += 1;
                 }
-                *consecutive_errors = 0;
             },
 
             _ => {
                 i += 1;
-                *consecutive_errors += 1;
             },
-        }
-
-        if *consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-            return ScanResult::TooManyErrors {
-                remaining: &data[i..],
-            };
         }
     }
 }
@@ -4013,6 +6619,362 @@ fn scan_graphics_region<'a>(data: &'a [u8], consecutive_errors: &mut usize) -> S
 // Tests intentionally pin the deprecated `parse_content_stream_text_only`.
 #[allow(deprecated)]
 mod tests {
+    /// The plain scan the table-driven one replaced: byte by byte, no tables.
+    fn scan_text_object_reference(data: &[u8]) -> (Option<usize>, Vec<(usize, usize)>) {
+        let mut ops = Vec::new();
+        let mut from = 0;
+        let mut i = 0;
+        while i + 1 < data.len() {
+            if data[i] == b'E' && data[i + 1] == b'T' {
+                let before_ok = i == 0
+                    || data[i - 1].is_ascii_whitespace()
+                    || data[i - 1] == b')'
+                    || data[i - 1] == b'>';
+                let after_ok =
+                    i + 2 >= data.len() || data[i + 2].is_ascii_whitespace() || data[i + 2] == b'%';
+                if before_ok && after_ok {
+                    return (Some(i + 2), ops);
+                }
+            }
+            if data[i] == b'(' {
+                i += 1;
+                let mut depth = 1;
+                while i < data.len() && depth > 0 {
+                    match data[i] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        b'\\' => i += 1,
+                        _ => {},
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if data[i] == b'<' && (i + 1 >= data.len() || data[i + 1] != b'<') {
+                i += 1;
+                while i < data.len() && data[i] != b'>' {
+                    i += 1;
+                }
+                if i < data.len() {
+                    i += 1;
+                }
+                continue;
+            }
+            if data[i].is_ascii_alphabetic()
+                && (i == 0
+                    || data[i - 1].is_ascii_whitespace()
+                    || data[i - 1] == 0
+                    || matches!(data[i - 1], b')' | b']' | b'>'))
+            {
+                let mut j = i;
+                while j < data.len() && (data[j].is_ascii_alphanumeric() || data[j] == b'*') {
+                    j += 1;
+                }
+                if j >= data.len() || is_whitespace_or_delimiter(data[j]) {
+                    if is_path_state_operator(&data[i..j]) {
+                        ops.push((from, j));
+                    }
+                    from = j;
+                }
+                if &data[i..j] != b"ET" {
+                    i = j;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        (None, ops)
+    }
+
+    /// The scan agrees with the plain scan where it matters on text objects
+    /// built at random from the shapes that matter: strings holding operator
+    /// names, hex strings, arrays, names, comments, compact operators, `ET`
+    /// look-alikes and openers hidden behind a digit. The end is the same, and
+    /// so is the end of every colour or line-state operator found; where the
+    /// operands begin is checked on well-formed input below.
+    #[test]
+    fn test_the_text_scan_agrees_with_the_plain_scan_on_where_things_end() {
+        #[rustfmt::skip]
+        let pieces: [&[u8]; 34] = [
+            b"0 g", b"1 0 0 rg", b"0 0 1 RG", b"/F1 12 Tf", b"(x)", b"(a \\) rg)", b"<41>",
+            b"[(a) 5 (b)]", b"TJ", b"Tj", b"/CS0 cs", b"0.5 1 0 scn", b"1 w", b"[3 1] 0 d", b"2 M",
+            b"/GS1 gs", b"1BT", b"T*", b"rg/F1", b"Tf(x)Tj", b"%c\n", b"<<", b"1 j", b"ET", b"ETx",
+            b"xET", b"BT", b"\0", b"Tc", b"Tm", b"(", b"<", b"E", b"g",
+        ];
+        let seps: [&[u8]; 6] = [b" ", b"\n", b"", b"\r\n", b" ", b"\t"];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..30_000 {
+            let mut data = Vec::new();
+            for _ in 0..(1 + next() % 24) {
+                data.extend_from_slice(pieces[(next() % pieces.len() as u64) as usize]);
+                data.extend_from_slice(seps[(next() % seps.len() as u64) as usize]);
+            }
+            let (rest, ranges) = scan_text_object(&data);
+            let (expected_end, expected_ranges) = scan_text_object_reference(&data);
+            let text = String::from_utf8_lossy(&data);
+            assert_eq!(rest.map(|r| data.len() - r.len()), expected_end, "{text}");
+            // Without an `ET` the ranges are not used (the object is read past, as
+            // an unended one), and the plain scan stops a byte early, so a
+            // final one-letter operator is the one place the two differ.
+            if expected_end.is_some() {
+                let ends: Vec<usize> = ranges.iter().map(|r| r.1).collect();
+                let expected_ends: Vec<usize> = expected_ranges.iter().map(|r| r.1).collect();
+                assert_eq!(ends, expected_ends, "{text}");
+                for &(start, end) in &ranges {
+                    assert!(start < end, "{text}");
+                }
+            }
+        }
+    }
+
+    /// On well-formed text objects (every operator after its operands) the
+    /// scan gives the plain scan's ranges exactly, operands included.
+    /// Closing brackets with no opener before many colour operators must not
+    /// make each operator walk back over all of them again.
+    #[test]
+    fn test_the_text_scan_stays_linear_with_unmatched_brackets_before_state_operators() {
+        let mut data = b"] ".repeat(100_000);
+        for _ in 0..100_000 {
+            data.extend_from_slice(b"0 g ");
+        }
+        data.extend_from_slice(b"ET");
+        let started = crate::test_clock::thread_cpu();
+        let (rest, ranges) = scan_text_object(&data);
+        assert!(
+            crate::test_clock::thread_cpu()
+                .saturating_sub(started)
+                .as_secs()
+                < 5,
+            "the scan is not linear"
+        );
+        assert!(rest.is_some());
+        assert_eq!(ranges.len(), 100_000);
+        // Each range holds its own operand and operator, no more.
+        assert_eq!(&data[ranges[1].0..ranges[1].1], b" 0 g");
+    }
+
+    #[test]
+    fn test_the_text_scan_finds_the_operands_of_each_state_operator() {
+        #[rustfmt::skip]
+        let groups: [&[u8]; 22] = [
+            b"0 g", b"1 0 0 rg", b"0 0 1 RG", b"/F1 12 Tf", b"(x) Tj", b"(a \\) rg) Tj", b"<41> Tj",
+            b"[(a) 5 (b)] TJ", b"/CS0 cs", b"0.5 1 0 scn", b"1 w", b"[3 1] 0 d", b"2 M", b"/GS1 gs",
+            b"T*", b"1 j", b"12 TL", b"0 Tc", b"1 0 0 1 5 5 Tm", b"0.25 K", b"1 J", b"-1.5 +2 .5 Td",
+        ];
+        let seps: [&[u8]; 4] = [b" ", b"\n", b"\r\n", b"\t"];
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..20_000 {
+            let mut data = Vec::new();
+            for _ in 0..(1 + next() % 20) {
+                data.extend_from_slice(seps[(next() % seps.len() as u64) as usize]);
+                data.extend_from_slice(groups[(next() % groups.len() as u64) as usize]);
+            }
+            data.extend_from_slice(b" ET");
+            let (rest, ranges) = scan_text_object(&data);
+            let (expected_end, expected_ranges) = scan_text_object_reference(&data);
+            let text = String::from_utf8_lossy(&data);
+            assert_eq!(rest.map(|r| data.len() - r.len()), expected_end, "{text}");
+            assert_eq!(ranges, expected_ranges, "{text}");
+        }
+    }
+
+    /// A text object that sets a colour or line state outside its strings is
+    /// told from one that only shows text, and its end is found either way.
+    #[test]
+    fn test_a_text_object_is_scanned_for_the_state_it_sets() {
+        let sets = |s: &[u8]| !scan_text_object(s).1.is_empty();
+        assert!(sets(b" 0 0 0 rg /F1 12 Tf (x) Tj ET"));
+        assert!(sets(b" /F1 12 Tf 0.5 g (x) Tj ET"));
+        assert!(sets(b" /CS0 cs 1 0 0 scn (x) Tj ET"));
+        assert!(sets(b" [(a) 5 (b)] TJ 2 w ET"));
+        assert!(sets(b" /GS1 gs (x) Tj ET"));
+        assert!(sets(b" (x) Tj 1 0 0 RG ET"));
+        // Written without white space after the operator, as some producers do.
+        assert!(sets(b" 0 g/F1 12 Tf(x)Tj ET"));
+        assert!(sets(b" 1 0 0 rg(x)Tj ET"));
+        assert!(sets(b" 3 w[(a)]TJ ET"));
+        assert!(sets(b" /GS1 gs<41>Tj ET"));
+        // The line parameters that also reach the paths after the object.
+        assert!(sets(b" [3 1] 0 d (x) Tj ET"));
+        assert!(sets(b" 2 M (x) Tj ET"));
+        assert!(sets(b" 1 J (x) Tj ET"));
+        assert!(sets(b" 1 j (x) Tj ET"));
+        // Shows text only, whatever the text says.
+        assert!(!sets(b" /F1 12 Tf (1 0 0 rg) Tj ET"));
+        assert!(!sets(b" /F1 12 Tf <726720> Tj ET"));
+        assert!(!sets(b" /F1 12 Tf 10 20 Td [(a g) -50 (b)] TJ T* ET"));
+        assert!(!sets(b" /F1 12 Tf (a \\) rg) Tj ET"));
+        // An operator that only starts with the letters of one is not it.
+        assert!(!sets(b" /F1 12 Tf 1 Tr 3 Tc 2 Ts ET"));
+        // The end is found, and what follows it is what is returned.
+        assert_eq!(scan_text_object(b" (x) Tj ET 1 0 0 rg").0, Some(&b" 1 0 0 rg"[..]));
+        assert_eq!(scan_text_object(b" (x) Tj 1 0 0 rg").0, None);
+        // A state operator after the last ET of a text object is not its own.
+        assert!(scan_text_object(b" (x) Tj ET 1 0 0 rg").1.is_empty());
+        // Each state operator is a range with its operands, in order, and
+        // the text between them is not in any.
+        let text = b" 0 g /F1 12 Tf (x) Tj 2 w ET";
+        let ranges = scan_text_object(text).1;
+        let seen: Vec<&[u8]> = ranges.iter().map(|&(s, e)| &text[s..e]).collect();
+        assert_eq!(seen, vec![&b" 0 g"[..], &b" 2 w"[..]]);
+    }
+
+    /// The number reader gives the f32 that `str::parse` gives, bit for bit,
+    /// for decimals of every shape the exact shortcut and the slower paths
+    /// take.
+    #[test]
+    fn test_a_number_reads_as_the_nearest_f32_whatever_path_reads_it() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut tokens: Vec<String> = [
+            "0",
+            "-0",
+            ".5",
+            "5.",
+            "-.25",
+            "+7",
+            "0.1",
+            "16777216",
+            "16777217",
+            "123456789012345",
+            "0.0000000001",
+            "0.00000000001",
+            "1.6777216",
+            "0.000016777216",
+            "16777216.0",
+            "16777217.0",
+            "0.30000001192092896",
+            "1.0000001",
+            "3.4028235e38",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for _ in 0..20_000 {
+            let digits = 1 + (next() % 15) as usize;
+            let mut int_part = String::new();
+            for _ in 0..digits {
+                int_part.push(char::from(b'0' + (next() % 10) as u8));
+            }
+            let point = (next() % (digits as u64 + 1)) as usize;
+            let (a, b) = int_part.split_at(point);
+            let sign = if next() % 2 == 0 { "-" } else { "" };
+            tokens.push(format!("{sign}{a}.{b}"));
+            tokens.push(format!("{sign}{int_part}"));
+        }
+        for token in &tokens {
+            let expected = token.parse::<f32>().ok();
+            let got = parse_number_bytes(token.as_bytes());
+            assert_eq!(got.map(f32::to_bits), expected.map(f32::to_bits), "{token}");
+        }
+    }
+
+    #[test]
+    fn test_a_long_run_of_null_bytes_is_read_once_as_white_space() {
+        let mut data = b"q".to_vec();
+        data.extend(std::iter::repeat_n(0u8, 8 * 1024 * 1024));
+        data.extend_from_slice(b"Q");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(parse_content_stream(&data).map(|ops| ops.len()));
+        });
+        let read = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("a run of null bytes was not read within 60 s");
+        assert_eq!(read.unwrap(), 2);
+    }
+
+    #[test]
+    fn test_a_null_byte_separates_tokens_like_any_white_space() {
+        let ops = parse_content_stream(b"\0q\0\x001\x000\x000\x00rg\0% Q\n\0Q\0").unwrap();
+        assert!(matches!(ops[0], Operator::SaveState));
+        assert!(matches!(ops[1], Operator::SetFillRgb { .. }));
+        assert!(matches!(ops[2], Operator::RestoreState));
+        assert_eq!(ops.len(), 3);
+    }
+
+    #[test]
+    fn test_every_operator_reader_gets_through_a_long_run_of_null_bytes() {
+        type Reader = fn(&[u8]) -> Result<Vec<Operator>>;
+        let readers: [(&str, Reader); 3] = [
+            ("paths", parse_content_stream_paths_only),
+            ("text", parse_content_stream_text_only),
+            ("images", parse_content_stream_images_only),
+        ];
+        for (name, read) in readers {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(read(&vec![0u8; 8 * 1024 * 1024]).map(|ops| ops.len()));
+            });
+            let read = rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap_or_else(|_| panic!("the {name} reader took over 60 s on null bytes"));
+            assert_eq!(read.unwrap(), 0, "the {name} reader found operators in null bytes");
+        }
+    }
+
+    #[test]
+    fn test_the_text_reader_reads_null_separated_operators_as_the_full_reader_does() {
+        let data: &[u8] = b"BT\0/F1\x0012\0Tf\x001\x000\x000\x001\x005\x005\0Tm\0(a)\0Tj\0ET\0";
+        let names = |ops: Vec<Operator>| format!("{ops:?}");
+        assert_eq!(
+            names(parse_content_stream_text_only(data).unwrap()),
+            names(parse_content_stream(data).unwrap())
+        );
+    }
+
+    /// A comment is white space between tokens (§7.2.3), wherever a span
+    /// is read from: one holding `<` does not start a hex string.
+    #[test]
+    fn test_a_comment_before_operands_is_skipped() {
+        let (_, op) = parse_operator_with_operands(b"%% a<b<c\n1 0 0 1 5 7 cm").expect("cm");
+        assert!(matches!(op, Operator::Cm { e, f, .. } if e == 5.0 && f == 7.0), "{op:?}");
+        let mut ops = Vec::new();
+        parse_and_execute_text_only(
+            b"%% x<y\nq 1 0 0 1 20 500 cm BT /F1 9 Tf 0 0 Td (a) Tj ET Q",
+            |op| {
+                ops.push(op);
+                Ok(())
+            },
+        )
+        .expect("parse");
+        assert!(
+            ops.iter()
+                .any(|o| matches!(o, Operator::Cm { f, .. } if *f == 500.0)),
+            "{ops:?}"
+        );
+    }
+
+    /// A run of operands that ends in a byte no object starts with fails
+    /// where that byte is, and reading resumes just past it: the operands
+    /// before it are read once, not again from each of their bytes.
+    #[test]
+    fn test_recovery_resumes_past_operands_with_no_operator() {
+        let input: &[u8] = b"1 2 3 4 ) (after) Tj";
+        let err = parse_operator_with_operands(input).expect_err("no operator");
+        let resumed = resume_after_failed_parse(input, &err);
+        assert_eq!(resumed, b" (after) Tj".as_slice());
+        let (_, op) = parse_operator_with_operands(resumed).expect("the next operator reads");
+        assert!(matches!(op, Operator::Tj { .. }), "{op:?}");
+    }
+
     use super::*;
 
     #[test]
@@ -4197,10 +7159,9 @@ mod tests {
     }
 
     #[test]
-    fn test_content_stream_consecutive_error_bailout() {
+    fn test_content_stream_of_only_junk_reads_no_operators() {
         // A stream of junk bytes that can't be parsed as any operator.
-        // The parser should bail out after MAX_CONSECUTIVE_ERRORS skips.
-        let junk = vec![0xFFu8; super::MAX_CONSECUTIVE_ERRORS + 500];
+        let junk = vec![0xFFu8; 1524];
         let ops = parse_content_stream(&junk).unwrap();
         assert!(ops.is_empty());
     }
@@ -4364,13 +7325,68 @@ mod tests {
     }
 
     #[test]
-    fn test_text_only_consecutive_error_bailout() {
-        let junk = vec![0xFFu8; super::MAX_CONSECUTIVE_ERRORS + 500];
+    fn test_text_only_stream_of_only_junk_reads_no_operators() {
+        let junk = vec![0xFFu8; 1524];
         let ops = parse_content_stream_text_only(&junk).unwrap();
         assert!(ops.is_empty());
     }
 
     // ── Tests for prescan_text_regions (P1 memchr optimization) ──────
+
+    /// A stream past the pre-scan threshold whose one `q` opens at byte 0 and
+    /// closes at its last byte, with its only text in the first kilobyte: the
+    /// region the pre-scan runs holds the `q` but not its `Q`.
+    #[test]
+    fn test_prescanned_region_emits_balanced_save_restore() {
+        let mut data = b"q\n0 0 0 RG\nq 1 0 0 -1 0 216 cm\n1 1 m 2 2 l S Q\n\
+                         BT /F1 8 Tf 20 50 Td (Tick) Tj ET\n"
+            .to_vec();
+        while data.len() <= 300 * 1024 {
+            data.extend_from_slice(b"0 0 m 1 1 l S\n");
+        }
+        data.extend_from_slice(b"Q\n");
+        let mut depth: i64 = 0;
+        let mut lowest: i64 = 0;
+        let mut saw_text = false;
+        parse_and_execute_text_only(&data, |op| {
+            match op {
+                Operator::SaveState => depth += 1,
+                Operator::RestoreState => depth -= 1,
+                Operator::Tj { .. } => saw_text = true,
+                _ => {},
+            }
+            lowest = lowest.min(depth);
+            Ok(())
+        })
+        .expect("parse");
+        assert!(saw_text, "the region's text was not run");
+        assert_eq!(depth, 0, "q/Q left unbalanced");
+        assert_eq!(lowest, 0, "a Q popped a state the region never pushed");
+    }
+
+    /// A region that closes a `q` it never ran — its start was cut after that
+    /// `q` — must not pop the caller's state.
+    #[test]
+    fn test_prescanned_region_drops_a_restore_it_did_not_save() {
+        let region: &[u8] = b"Q BT /F1 8 Tf (x) Tj ET";
+        let restores = |balanced: bool| {
+            let mut n = 0usize;
+            let mut count = |op: Operator| {
+                if matches!(op, Operator::RestoreState) {
+                    n += 1;
+                }
+                Ok(())
+            };
+            if balanced {
+                parse_region_balanced(region, &mut count, false).expect("parse");
+            } else {
+                parse_region_text_only(region, &mut count, false).expect("parse");
+            }
+            n
+        };
+        assert_eq!(restores(false), 1, "the region as written closes a q it never ran");
+        assert_eq!(restores(true), 0, "that Q must not reach the caller");
+    }
 
     #[test]
     fn test_prescan_single_bt_et() {
@@ -4487,6 +7503,34 @@ mod tests {
             .iter()
             .any(|op| matches!(op, Operator::InlineImage { .. })));
         assert!(ops.iter().any(|op| matches!(op, Operator::RestoreState)));
+    }
+
+    /// §8.9.7: unfiltered data whose samples spell ` EI ` is read by its
+    /// length, and the operators after the image are parsed as operators.
+    #[test]
+    fn test_parse_inline_image_with_ei_in_its_samples_reads_by_length() {
+        let stream = b"BI /W 6 /H 1 /CS /G /BPC 8 ID A EI B\nEI Q";
+        let ops = parse_content_stream(stream).unwrap();
+        let data = ops
+            .iter()
+            .find_map(|op| match op {
+                Operator::InlineImage { data, .. } => Some(data.clone()),
+                _ => None,
+            })
+            .expect("an inline image");
+        assert_eq!(data, b"A EI B");
+        assert!(matches!(ops.last(), Some(Operator::RestoreState)), "{ops:?}");
+    }
+
+    /// When the declared length is not followed by `EI`, the data ends at the
+    /// first white space + `EI`, as before.
+    #[test]
+    fn test_parse_inline_image_with_a_wrong_length_falls_back_to_the_scan() {
+        let stream = b"BI /W 9 /H 1 /CS /G /BPC 8 ID ABCD EI Q";
+        let ops = parse_content_stream(stream).unwrap();
+        assert!(ops
+            .iter()
+            .any(|op| matches!(op, Operator::InlineImage { data, .. } if data == b"ABCD")));
     }
 
     #[test]
@@ -4999,6 +8043,73 @@ mod tests {
         }
     }
 
+    /// The path reader keeps curve operands, splits `s` into close then
+    /// stroke, and leaves a text object out of the operator vec.
+    #[test]
+    fn test_paths_only_reader_keeps_curves_and_splits_close_stroke() {
+        let stream = b"BT (hidden) Tj ET 1 2 m 3 4 l 5 6 7 8 9 10 c 11 12 13 14 v 15 16 17 18 y 0 0 20 10 re s [3 2] 0 d";
+        let ops = parse_content_stream_paths_only(stream).unwrap();
+        assert_eq!(ops.len(), 9);
+        assert!(matches!(ops[0], Operator::MoveTo { x, y } if x == 1.0 && y == 2.0));
+        assert!(matches!(ops[1], Operator::LineTo { x, y } if x == 3.0 && y == 4.0));
+        assert!(matches!(
+            ops[2],
+            Operator::CurveTo { x1, y1, x2, y2, x3, y3 }
+                if x1 == 5.0 && y1 == 6.0 && x2 == 7.0 && y2 == 8.0 && x3 == 9.0 && y3 == 10.0
+        ));
+        assert!(matches!(
+            ops[3],
+            Operator::CurveToV { x2, y2, x3, y3 } if x2 == 11.0 && y2 == 12.0 && x3 == 13.0 && y3 == 14.0
+        ));
+        assert!(matches!(
+            ops[4],
+            Operator::CurveToY { x1, y1, x3, y3 } if x1 == 15.0 && y1 == 16.0 && x3 == 17.0 && y3 == 18.0
+        ));
+        assert!(matches!(
+            ops[5],
+            Operator::Rectangle { x, y, width, height }
+                if x == 0.0 && y == 0.0 && width == 20.0 && height == 10.0
+        ));
+        assert!(matches!(ops[6], Operator::ClosePath));
+        assert!(matches!(ops[7], Operator::Stroke));
+        assert!(matches!(
+            ops[8],
+            Operator::SetDash { ref array, phase }
+                if phase == 0.0 && array.as_slice() == [3.0, 2.0]
+        ));
+    }
+
+    /// Curve and paint numbers between a fill colour and a `cm` do not
+    /// change the CTM or the fill the text position records. `q`/`Q` still
+    /// restore both.
+    #[test]
+    fn test_forward_scan_skips_inert_curve_numbers() {
+        let mut kept = Vec::new();
+        kept.extend_from_slice(b"0.25 g 0.1 Tc ");
+        for _ in 0..300 {
+            kept.extend_from_slice(b"0 0 1 1 2 2 c 9 8 m 7 6 l 1 2 3 4 re f ");
+        }
+        kept.extend_from_slice(b"2 0 0 3 10 20 cm ");
+        let bt = kept.len();
+        kept.extend_from_slice(b"BT");
+        let states = forward_scan_ctm(&kept, &[bt]).unwrap();
+        assert_eq!(states[0].ctm, (2.0, 0.0, 0.0, 3.0, 10.0, 20.0));
+        assert_eq!(states[0].text.fill, Some(PrescanFill::Gray(0.25)));
+        assert_eq!(states[0].text.char_space, Some(0.1));
+
+        let mut restored = Vec::new();
+        restored.extend_from_slice(b"q 0.5 g 2 0 0 2 5 6 cm ");
+        for _ in 0..300 {
+            restored.extend_from_slice(b"0 1 2 3 4 5 c 0 0 4 4 re f ");
+        }
+        restored.extend_from_slice(b"Q ");
+        let bt = restored.len();
+        restored.extend_from_slice(b"BT");
+        let states = forward_scan_ctm(&restored, &[bt]).unwrap();
+        assert_eq!(states[0].ctm, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0));
+        assert_eq!(states[0].text.fill, None);
+    }
+
     #[test]
     fn test_parse_close_path() {
         let stream = b"h";
@@ -5123,15 +8234,15 @@ mod tests {
 
     #[test]
     fn test_parse_unknown_operator_no_operands() {
-        let stream = b"BX";
+        let stream = b"XYZ";
         let ops = parse_content_stream(stream).unwrap();
         assert_eq!(ops.len(), 1);
         match &ops[0] {
             Operator::Other { name, operands } => {
-                assert_eq!(name, "BX");
+                assert_eq!(name, "XYZ");
                 assert_eq!(operands.len(), 0);
             },
-            _ => panic!("Expected Other for BX"),
+            _ => panic!("Expected Other for XYZ"),
         }
     }
 
@@ -5140,8 +8251,8 @@ mod tests {
         let stream = b"BX EX";
         let ops = parse_content_stream(stream).unwrap();
         assert_eq!(ops.len(), 2);
-        assert!(matches!(&ops[0], Operator::Other { name, .. } if name == "BX"));
-        assert!(matches!(&ops[1], Operator::Other { name, .. } if name == "EX"));
+        assert!(matches!(&ops[0], Operator::BeginCompatibility));
+        assert!(matches!(&ops[1], Operator::EndCompatibility));
     }
 
     #[test]
@@ -5149,8 +8260,11 @@ mod tests {
         let stream = b"/Tag MP /Tag2 << /K 1 >> DP";
         let ops = parse_content_stream(stream).unwrap();
         assert_eq!(ops.len(), 2);
-        assert!(matches!(&ops[0], Operator::Other { name, .. } if name == "MP"));
-        assert!(matches!(&ops[1], Operator::Other { name, .. } if name == "DP"));
+        assert!(matches!(&ops[0], Operator::MarkedContentPoint { tag } if tag == "Tag"));
+        assert!(matches!(
+            &ops[1],
+            Operator::MarkedContentPointDict { tag, .. } if tag == "Tag2"
+        ));
     }
 
     // ── parse_content_stream_images_only ────────────────────────────
@@ -5293,9 +8407,172 @@ mod tests {
         assert!(ops.is_empty());
     }
 
+    /// A marked-content region on a stream written on one line starts at its
+    /// tag, not at the byte 256 back. With no line break to stop at, the
+    /// look-back used to return that byte, which can lie inside a number:
+    /// the region then replays the number's tail as an operand.
+    #[test]
+    fn test_marked_content_on_a_one_line_stream_starts_at_its_tag() {
+        let filler = "0.25 0.5 m 0.75 0.125 l n ".repeat(20);
+        for (block, tag_at) in [
+            ("/Span <</MCID 5 /Lang (en) >> BDC ", "/Span"),
+            ("/Span << /A << /B 1 >> >> BDC ", "/Span"),
+            ("/P /MC0 BDC ", "/P"),
+            ("/Artifact BMC ", "/Artifact"),
+        ] {
+            let stream = format!("{filler}{block}BT (x) Tj ET EMC");
+            let data = stream.as_bytes();
+            let bt = stream.rfind("BT").expect("BT");
+            assert!(bt > 256, "the block must lie past the look-back window");
+            let start = find_preceding_marked_content(data, bt);
+            let want = stream.rfind(tag_at).expect("tag");
+            assert_eq!(
+                start,
+                want,
+                "{block}: region must start at the tag, got {:?}",
+                &stream[start..]
+            );
+        }
+    }
+
+    /// Operands that don't read back as a tag and property list leave the
+    /// region at its text, and a stream with line breaks keeps starting at
+    /// the line, as before.
+    #[test]
+    fn test_marked_content_start_falls_back_and_keeps_the_line_rule() {
+        let filler = "0.25 0.5 m 0.75 0.125 l n ".repeat(20);
+        let stream = format!("{filler}12 BDC BT (x) Tj ET EMC");
+        let bt = stream.rfind("BT").expect("BT");
+        assert_eq!(find_preceding_marked_content(stream.as_bytes(), bt), bt);
+
+        let stream = "0 0 m 1 1 l n\nq 1 0 0 1 5 5 cm /Span <</MCID 0>> BDC\nBT (x) Tj ET EMC Q";
+        let bt = stream.rfind("BT").expect("BT");
+        let line = stream.find("q 1 0").expect("line");
+        assert_eq!(find_preceding_marked_content(stream.as_bytes(), bt), line);
+    }
+
+    /// On a long one-line stream the region before a marked-content block
+    /// used to start 256 bytes back, inside the long number of a `cm`, and
+    /// replayed the number's tail: `1.000…0` read as `000…0`, a zero scale.
+    /// The region now starts at the tag, after the `cm`, whose state the
+    /// prescan injects whole.
+    #[test]
+    fn test_a_one_line_stream_region_never_reads_a_number_cut_in_two() {
+        let mut cs = String::from("BT /F1 12 Tf 72 700 Td (A) Tj ET ");
+        while cs.len() <= 256 * 1024 {
+            cs.push_str("0.25 0.5 m 0.75 0.125 l n ");
+        }
+        // A `cm` whose first number spans the 256-byte look-back.
+        let long_one = format!("1.{}", "0".repeat(300));
+        cs.push_str(&format!("q {long_one} 0 0 1 0 0 cm /Span <</MCID 0>> BDC BT (B) Tj ET EMC Q"));
+        assert!(!cs.contains('\n'), "the stream is one line");
+
+        let mut ops = Vec::new();
+        parse_and_execute_text_only(cs.as_bytes(), |op| {
+            ops.push(op);
+            Ok(())
+        })
+        .unwrap();
+        let scales: Vec<f32> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Operator::Cm { a, .. } => Some(*a),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            scales.iter().all(|a| (*a - 1.0).abs() < 1e-6),
+            "every replayed or injected cm keeps its full number, got scales {scales:?}"
+        );
+    }
+
+    /// The text state (§9.3.1: `Tc`, `Tw`, `Tz`, `TL`, `Ts`, `Tr`) and the
+    /// fill colour are graphics state; `BT`/`ET` reset neither, so a region
+    /// that sets them serves every region after it. The prescan wraps each
+    /// region in `q`/`Q` to undo the transform it injects, and the wrap threw
+    /// the rest of the state away with it: `T*` stepped by a zero leading,
+    /// advances lost their `Tc`, coloured text turned black — on pages over
+    /// 256 KB only, where the small-page parser kept them. The state
+    /// in force at a region is injected with its transform.
+    #[test]
+    fn test_prescan_carries_text_state_and_fill_colour_between_regions() {
+        let mut cs = Vec::new();
+        cs.extend_from_slice(b"q\n1 0 0 1 20 20 cm\n");
+        // Enough path filler to exceed the 256 KB threshold and to push the
+        // outer `q` past the backward scan's 4 KB window.
+        for i in 0..13000u32 {
+            let line = format!(
+                "{}.0 {}.0 m {}.0 {}.0 l n\n",
+                i % 500,
+                (i * 7) % 500,
+                (i * 3) % 500,
+                (i * 11) % 500
+            );
+            cs.extend_from_slice(line.as_bytes());
+        }
+        assert!(cs.len() > 256 * 1024, "stream must exceed the 256 KB prescan threshold");
+        // The first region sets the state the second relies on.
+        cs.extend_from_slice(b"BT\n/F1 10 Tf\n2 Tc\n5 Tw\n90 Tz\n14 TL\n3 Ts\n0.5 g\n(A) Tj\nET\n");
+        // More than 4 KB between the regions, so the second's backward scan
+        // finds no `q` either.
+        for i in 0..400u32 {
+            let line = format!("{}.0 0.0 m 0.0 {}.0 l n\n", i, i);
+            cs.extend_from_slice(line.as_bytes());
+        }
+        cs.extend_from_slice(b"BT\n(B) Tj\nT*\n(C) Tj\nET\nQ\n");
+
+        let mut ops = Vec::new();
+        parse_and_execute_text_only(&cs, |op| {
+            ops.push(op);
+            Ok(())
+        })
+        .unwrap();
+
+        // The operators injected ahead of the second region: from its
+        // `SaveState` to its `BeginText`.
+        let second_bt = ops
+            .iter()
+            .rposition(|op| matches!(op, Operator::BeginText))
+            .expect("two text regions");
+        let save = ops[..second_bt]
+            .iter()
+            .rposition(|op| matches!(op, Operator::SaveState))
+            .expect("the region is wrapped");
+        let injected = &ops[save..second_bt];
+        let has = |want: &dyn Fn(&Operator) -> bool| injected.iter().any(want);
+        assert!(
+            has(&|op| matches!(op, Operator::Tf { font, size } if font == "F1" && *size == 10.0)),
+            "the font: {injected:?}"
+        );
+        assert!(
+            has(&|op| matches!(op, Operator::Tc { char_space } if *char_space == 2.0)),
+            "Tc: {injected:?}"
+        );
+        assert!(
+            has(&|op| matches!(op, Operator::Tw { word_space } if *word_space == 5.0)),
+            "Tw: {injected:?}"
+        );
+        assert!(
+            has(&|op| matches!(op, Operator::Tz { scale } if *scale == 90.0)),
+            "Tz: {injected:?}"
+        );
+        assert!(
+            has(&|op| matches!(op, Operator::TL { leading } if *leading == 14.0)),
+            "TL: {injected:?}"
+        );
+        assert!(
+            has(&|op| matches!(op, Operator::Ts { rise } if *rise == 3.0)),
+            "Ts: {injected:?}"
+        );
+        assert!(
+            has(&|op| matches!(op, Operator::SetFillGray { gray } if *gray == 0.5)),
+            "the fill colour: {injected:?}"
+        );
+    }
+
     #[test]
     fn test_prescan_preserves_outer_ctm_for_deeply_nested_text() {
-        // Regression test for issue #265: prescan_text_regions loses outer CTM
+        // Regression test for prescan_text_regions loses outer CTM
         // context when text is deeply nested in graphics state with scaling cm
         // operators separated by >4KB of path data.
         //
@@ -5364,7 +8641,7 @@ mod tests {
 
     #[test]
     fn test_prescan_captures_top_level_cm_with_no_enclosing_q() {
-        // Regression test for issue #974: a common CAD-exporter pattern
+        // Regression test for a common CAD-exporter pattern
         // issues a single top-level `cm` (no enclosing q/Q at all) right at
         // the start of the stream, with text shortly after — within the
         // same <4KB window `find_region_start` scans backward from BT.
@@ -5666,17 +8943,14 @@ mod tests {
 
     #[test]
     fn test_parse_missing_operands() {
-        // Td with no operands - should use defaults
+        // Td with no operands cannot be run (ISO 32000-1 §9.4.2 gives it two):
+        // it is skipped, as an inert `Other`, not run with zero defaults.
         let stream = b"Td";
         let ops = parse_content_stream(stream).unwrap();
-        assert_eq!(ops.len(), 1);
-        match &ops[0] {
-            Operator::Td { tx, ty } => {
-                assert_eq!(*tx, 0.0);
-                assert_eq!(*ty, 0.0);
-            },
-            _ => panic!("Expected Td with default values"),
-        }
+        assert!(
+            ops.iter().all(|op| !matches!(op, Operator::Td { .. })),
+            "an operator without its operands is skipped: {ops:?}"
+        );
     }
 
     #[test]
@@ -5995,6 +9269,20 @@ mod tests {
         assert!(bytes.contains(&b'\n'));
     }
 
+    /// §7.3.4.2: an unescaped CR, LF or CR LF inside a literal string is one
+    /// LINE FEED; the escape `\r` keeps its own byte.
+    #[test]
+    fn test_parse_literal_string_fast_normalises_end_of_line() {
+        let read = |data: &[u8]| parse_literal_string_fast(data, 0).unwrap().0;
+        assert_eq!(read(b"(a\r\nb)"), b"a\nb");
+        assert_eq!(read(b"(a\rb)"), b"a\nb");
+        assert_eq!(read(b"(a\nb)"), b"a\nb");
+        assert_eq!(read(b"(a\\rb)"), b"a\rb");
+        assert_eq!(read(b"(a\r\n(b)\r)"), b"a\n(b)\n");
+        // The end position is past the closing parenthesis.
+        assert_eq!(parse_literal_string_fast(b"(a\r\nb) Tj", 0).unwrap().1, 6);
+    }
+
     #[test]
     fn test_parse_literal_string_fast_nested_parens() {
         let data = b"(Hello (World))";
@@ -6054,9 +9342,13 @@ mod tests {
 
     #[test]
     fn test_parse_literal_string_fast_unterminated() {
+        // §7.3.4.2 wants balanced parentheses; when the data ends inside the
+        // string it runs to the end, and parsing stops there.
         let data = b"(Hello";
         let result = parse_literal_string_fast(data, 0);
-        assert!(result.is_none());
+        assert_eq!(result, Some((b"Hello".to_vec(), data.len())));
+        let nested = b"(He(llo";
+        assert_eq!(parse_literal_string_fast(nested, 0), Some((b"He(llo".to_vec(), nested.len())));
     }
 
     #[test]
@@ -6100,9 +9392,10 @@ mod tests {
 
     #[test]
     fn test_parse_hex_string_fast_unterminated() {
+        // Runs to the end of the data, like an unterminated literal string.
         let data = b"<4865";
         let result = parse_hex_string_fast(data, 0);
-        assert!(result.is_none());
+        assert_eq!(result, Some((b"He".to_vec(), data.len())));
     }
 
     #[test]
@@ -6238,6 +9531,140 @@ mod tests {
         assert!(result.is_none());
     }
 
+    fn unended_text_reports() -> usize {
+        crate::extractors::warnings::drain_global_warnings()
+            .iter()
+            .filter(|w| {
+                w.category == crate::extractors::warnings::WarningCategory::SpecViolation
+                    && w.message.contains("with no ET")
+            })
+            .count()
+    }
+
+    /// The path operators after a text object with no `ET` are read, and the
+    /// malformed text object is reported.
+    #[test]
+    fn test_paths_after_a_text_object_with_no_end_are_read_and_reported() {
+        let _ = crate::extractors::warnings::drain_global_warnings();
+        let ops =
+            parse_content_stream_paths_only(b"BT /F1 12 Tf (Hello) Tj 10 10 m 90 90 l S").unwrap();
+        assert!(
+            ops.iter().any(|o| matches!(o, Operator::MoveTo { .. })),
+            "the moveto was dropped: {ops:?}"
+        );
+        assert!(ops.iter().any(|o| matches!(o, Operator::LineTo { .. })), "{ops:?}");
+        assert!(ops.iter().any(|o| matches!(o, Operator::Stroke)), "{ops:?}");
+        assert_eq!(unended_text_reports(), 1);
+
+        // **The control.** A whole text object is skipped with no report.
+        let ops = parse_content_stream_paths_only(b"BT (Hello) Tj ET 10 10 m 90 90 l S").unwrap();
+        assert!(ops.iter().any(|o| matches!(o, Operator::MoveTo { .. })), "{ops:?}");
+        assert_eq!(unended_text_reports(), 0);
+    }
+
+    /// The byte-level reading of colour-space, colour and `gs` operators gives
+    /// what the full parser gives, and what it cannot read it leaves to it.
+    #[test]
+    fn test_the_path_reader_reads_colour_operators_as_the_full_parser_does() {
+        let streams: [&[u8]; 21] = [
+            b"/CS0 cs",
+            b"/CS0 CS",
+            b"/GS1 gs",
+            b"0.5 sc",
+            b"1 0 0 sc",
+            b"1 0 0 0 SC",
+            b"0.25 0.5 scn",
+            b"1 SCN",
+            b"sc",
+            b"9 /CS0 cs",
+            b"/Esc#20ape cs",
+            b"1 0 /P1 scn",
+            b"/A /B cs",
+            b"+.5 -.25 1. sc",
+            b"(a) 1 sc",
+            b"[1 2] 1 sc",
+            b"1 %c\n2 sc",
+            b"true 1 sc",
+            b"<</A 1>> 1 sc",
+            b"1 /A cs",
+            b"/A /B gs",
+        ];
+        for stream in streams {
+            let fast = parse_content_stream_paths_only(stream).unwrap();
+            let full = parse_content_stream(stream).unwrap();
+            assert_eq!(
+                format!("{fast:?}"),
+                format!("{full:?}"),
+                "{}",
+                String::from_utf8_lossy(stream)
+            );
+        }
+    }
+
+    /// The path reader keeps the operators that set a colour in a colour
+    /// space, and the graphics state `gs` names: a path is painted in them.
+    #[test]
+    fn test_the_path_reader_keeps_colour_space_and_graphics_state_operators() {
+        let ops = parse_content_stream_paths_only(
+            b"/CS0 cs 1 sc /CS1 CS 0.5 0.25 SC /P1 scn /GS1 gs 0 0 10 10 re f",
+        )
+        .unwrap();
+        assert!(
+            matches!(&ops[0], Operator::SetFillColorSpace { name } if name == "CS0"),
+            "{ops:?}"
+        );
+        assert!(
+            matches!(&ops[1], Operator::SetFillColor { components } if components == &[1.0]),
+            "{ops:?}"
+        );
+        assert!(
+            matches!(&ops[2], Operator::SetStrokeColorSpace { name } if name == "CS1"),
+            "{ops:?}"
+        );
+        assert!(
+            matches!(&ops[3], Operator::SetStrokeColor { components } if components == &[0.5, 0.25]),
+            "{ops:?}"
+        );
+        assert!(matches!(&ops[4], Operator::SetFillColorN { name: Some(_), .. }), "{ops:?}");
+        assert!(
+            matches!(&ops[5], Operator::SetExtGState { dict_name } if dict_name == "GS1"),
+            "{ops:?}"
+        );
+        assert!(matches!(&ops[6], Operator::Rectangle { .. }), "{ops:?}");
+    }
+
+    /// An image drawn after a text object with no `ET` is found, and the
+    /// malformed text object is reported.
+    #[test]
+    fn test_an_image_after_a_text_object_with_no_end_is_found_and_reported() {
+        let _ = crate::extractors::warnings::drain_global_warnings();
+        let ops = parse_content_stream_images_only(
+            b"BT /F1 12 Tf (Hello) Tj q 50 0 0 50 0 0 cm /Im0 Do Q",
+        )
+        .unwrap();
+        assert!(
+            ops.iter()
+                .any(|o| matches!(o, Operator::Do { name } if name == "Im0")),
+            "the image was dropped: {ops:?}"
+        );
+        assert_eq!(unended_text_reports(), 1);
+    }
+
+    /// A long run of `BT`s with no `ET` is read in one pass: each `BT` after
+    /// the first finds no `ET` without scanning the rest of the stream again.
+    /// At one scan per `BT` this stream would cost about 10^11 byte reads.
+    #[test]
+    fn test_a_long_run_of_text_objects_with_no_end_is_read_in_one_pass() {
+        let _ = crate::extractors::warnings::drain_global_warnings();
+        let mut data = b"BT ".repeat(200_000);
+        data.extend_from_slice(b"10 10 m 90 90 l S");
+        let paths = parse_content_stream_paths_only(&data).unwrap();
+        assert!(paths.iter().any(|o| matches!(o, Operator::Stroke)), "the stroke was dropped");
+        let images = parse_content_stream_images_only(&data).unwrap();
+        assert!(images.len() <= 4, "{} operators from a run of BTs", images.len());
+        assert_eq!(unended_text_reports(), 1, "reported once, not once per BT");
+    }
+
     #[test]
     fn test_scan_to_et_in_hex_string() {
         // ET inside a hex string should not be matched
@@ -6251,24 +9678,21 @@ mod tests {
     #[test]
     fn test_scan_graphics_region_finds_bt() {
         let data = b"100 200 m 300 400 l BT";
-        let mut errors = 0usize;
-        let result = scan_graphics_region(data, &mut errors);
+        let result = scan_graphics_region(data);
         assert!(matches!(result, ScanResult::FoundBT { .. }));
     }
 
     #[test]
     fn test_scan_graphics_region_finds_bi() {
         let data = b"100 200 m BI";
-        let mut errors = 0usize;
-        let result = scan_graphics_region(data, &mut errors);
+        let result = scan_graphics_region(data);
         assert!(matches!(result, ScanResult::InlineImage { .. }));
     }
 
     #[test]
     fn test_scan_graphics_region_end_of_data() {
         let data = b"100 200 300 ";
-        let mut errors = 0usize;
-        let result = scan_graphics_region(data, &mut errors);
+        let result = scan_graphics_region(data);
         assert!(matches!(result, ScanResult::EndOfData));
     }
 
@@ -6276,8 +9700,7 @@ mod tests {
     fn test_scan_graphics_region_skips_path_ops() {
         // A stream with only skippable path operators followed by BT
         let data = b"100 200 m 300 400 l h f BT";
-        let mut errors = 0usize;
-        let result = scan_graphics_region(data, &mut errors);
+        let result = scan_graphics_region(data);
         assert!(matches!(result, ScanResult::FoundBT { .. }));
     }
 
@@ -6285,8 +9708,7 @@ mod tests {
     fn test_scan_graphics_region_unmatched_q() {
         // Q without matching q should yield SimpleOp
         let data = b"Q";
-        let mut errors = 0usize;
-        let result = scan_graphics_region(data, &mut errors);
+        let result = scan_graphics_region(data);
         assert!(matches!(
             result,
             ScanResult::SimpleOp {
@@ -6300,8 +9722,7 @@ mod tests {
     fn test_scan_graphics_region_deferred_q_with_trigger() {
         // q followed by Do should yield DeferredThenText
         let data = b"q 1 0 0 1 0 0 cm /Im1 Do";
-        let mut errors = 0usize;
-        let result = scan_graphics_region(data, &mut errors);
+        let result = scan_graphics_region(data);
         assert!(matches!(result, ScanResult::DeferredThenText { .. }));
     }
 
@@ -6309,8 +9730,7 @@ mod tests {
     fn test_scan_graphics_region_cm_with_inline_floats() {
         // cm outside q context should try inline parse
         let data = b"1 0 0 1 72 700 cm";
-        let mut errors = 0usize;
-        let result = scan_graphics_region(data, &mut errors);
+        let result = scan_graphics_region(data);
         match result {
             ScanResult::SimpleOp {
                 op: Operator::Cm { a, b, c, d, e, f },
@@ -6332,68 +9752,145 @@ mod tests {
                     ScanResult::NeedFullParse { .. } => "NeedFullParse",
                     ScanResult::DeferredThenText { .. } => "DeferredThenText",
                     ScanResult::SimpleOp { .. } => "SimpleOp (wrong variant)",
-                    ScanResult::TooManyErrors { .. } => "TooManyErrors",
+                    ScanResult::ClipPath { .. } => "ClipPath",
                 }
             ),
         }
     }
 
     #[test]
+    fn test_nested_clips_carried_to_a_text_region_stay_within_the_bound() {
+        // Each level clips to two wide rectangles that overlap every one of
+        // the level above, so the intersections would double level by level.
+        let mut data = String::new();
+        for i in 0..5000 {
+            let y = i as f32 * 0.01;
+            data.push_str(&format!("q 0 {y} 600 1 re 0 {} 600 1 re W n\n", y + 0.5));
+        }
+        let bt = data.len();
+        data.push_str("BT /F1 12 Tf (x) Tj ET\n");
+        for _ in 0..5000 {
+            data.push_str("Q\n");
+        }
+        let states = forward_scan_ctm(data.as_bytes(), &[bt]).expect("states");
+        let region = states[0].clip.as_ref().expect("a region");
+        assert!(region.len() <= PRESCAN_MAX_CLIP_RECTS, "{} rectangles", region.len());
+        assert!(PrescanClip::operators(region).len() <= PRESCAN_MAX_CLIP_RECTS + 2);
+    }
+
+    #[test]
+    fn test_a_clip_built_of_lines_reaches_the_text_reader_whole() {
+        // The text-only reading of a region hands a clip's path on whole,
+        // inside a `q` and outside one: every `m` and `l`, then the clip.
+        for data in [
+            &b"q 75 938 m 6373 938 l 6373 5436 l 75 5436 l 75 938 l W n BT ET Q"[..],
+            &b"75 938 m 6373 938 l 6373 5436 l 75 5436 l 75 938 l W n BT ET"[..],
+        ] {
+            let mut ops = Vec::new();
+            parse_region_text_only(
+                data,
+                &mut |op| {
+                    ops.push(op);
+                    Ok(())
+                },
+                true,
+            )
+            .unwrap();
+            let lines = ops
+                .iter()
+                .filter(|o| matches!(o, Operator::LineTo { .. }))
+                .count();
+            let moves = ops
+                .iter()
+                .filter(|o| matches!(o, Operator::MoveTo { .. }))
+                .count();
+            assert_eq!((moves, lines), (1, 4), "{ops:?}");
+            assert!(ops.iter().any(|o| matches!(o, Operator::ClipNonZero)), "{ops:?}");
+        }
+    }
+
+    #[test]
+    fn test_the_clips_put_ahead_of_text_regions_count_against_the_operator_cap() {
+        let region: PrescanRegion = Some(std::sync::Arc::new(vec![[0.0, 0.0, 10.0, 10.0]; 4]));
+        let mut clips = ClipInjection::new(20);
+        let per_region = PrescanClip::operators(region.as_ref().unwrap()).len();
+        let mut total = 0;
+        for _ in 0..100 {
+            total += clips.operators(&region).len();
+        }
+        assert_eq!(total, (20 / per_region) * per_region);
+        assert!(total <= 20);
+        assert!(clips.operators(&None).is_empty());
+    }
+
+    #[test]
+    fn test_finding_a_clips_path_stays_linear_on_one_long_line() {
+        let line = |n: usize| "q 0 0 10 10 re W n Q ".repeat(n).into_bytes();
+        let time = |data: &[u8]| {
+            let mut best = std::time::Duration::MAX;
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                parse_and_execute_text_only(data, |_| Ok(())).unwrap();
+                best = best.min(t.elapsed());
+            }
+            best
+        };
+        let (small, large) = (line(2000), line(8000));
+        let (ts, tl) = (time(&small), time(&large));
+        // Four times the clips: linear work takes about four times as long,
+        // quadratic sixteen.
+        assert!(tl < ts * 9, "{tl:?} for 8000 clips against {ts:?} for 2000");
+    }
+
+    #[test]
     fn test_scan_graphics_region_skips_comments() {
         let data = b"% this is a comment\nBT";
-        let mut errors = 0usize;
-        let result = scan_graphics_region(data, &mut errors);
+        let result = scan_graphics_region(data);
         assert!(matches!(result, ScanResult::FoundBT { .. }));
     }
 
     #[test]
     fn test_scan_graphics_region_skips_strings() {
         let data = b"(some string) BT";
-        let mut errors = 0usize;
-        let result = scan_graphics_region(data, &mut errors);
+        let result = scan_graphics_region(data);
         // After skipping the string, should eventually find BT
         // (or NeedFullParse since string is an operand to an unknown op)
-        assert!(!matches!(result, ScanResult::TooManyErrors { .. }));
+        assert!(matches!(result, ScanResult::FoundBT { .. } | ScanResult::NeedFullParse { .. }));
     }
 
     #[test]
     fn test_scan_graphics_region_skips_hex_strings() {
         let data = b"<4142> BT";
-        let mut errors = 0usize;
-        let result = scan_graphics_region(data, &mut errors);
-        assert!(!matches!(result, ScanResult::TooManyErrors { .. }));
+        let result = scan_graphics_region(data);
+        assert!(matches!(result, ScanResult::FoundBT { .. } | ScanResult::NeedFullParse { .. }));
     }
 
     #[test]
     fn test_scan_graphics_region_skips_arrays() {
         let data = b"[1 2 3] BT";
-        let mut errors = 0usize;
-        let result = scan_graphics_region(data, &mut errors);
-        assert!(!matches!(result, ScanResult::TooManyErrors { .. }));
+        let result = scan_graphics_region(data);
+        assert!(matches!(result, ScanResult::FoundBT { .. } | ScanResult::NeedFullParse { .. }));
     }
 
     #[test]
     fn test_scan_graphics_region_skips_dicts() {
         let data = b"<< /K 1 >> BT";
-        let mut errors = 0usize;
-        let result = scan_graphics_region(data, &mut errors);
-        assert!(!matches!(result, ScanResult::TooManyErrors { .. }));
+        let result = scan_graphics_region(data);
+        assert!(matches!(result, ScanResult::FoundBT { .. } | ScanResult::NeedFullParse { .. }));
     }
 
     #[test]
     fn test_scan_graphics_region_skips_names() {
         let data = b"/Name BT";
-        let mut errors = 0usize;
-        let result = scan_graphics_region(data, &mut errors);
-        assert!(!matches!(result, ScanResult::TooManyErrors { .. }));
+        let result = scan_graphics_region(data);
+        assert!(matches!(result, ScanResult::FoundBT { .. } | ScanResult::NeedFullParse { .. }));
     }
 
     #[test]
     fn test_scan_graphics_region_keyword_operands() {
         // "true", "false", "null" should be treated as operands, not operators
         let data = b"true false null BT";
-        let mut errors = 0usize;
-        let result = scan_graphics_region(data, &mut errors);
+        let result = scan_graphics_region(data);
         assert!(matches!(result, ScanResult::FoundBT { .. }));
     }
 
@@ -6424,7 +9921,7 @@ mod tests {
     fn test_skip_literal_string_raw_unterminated() {
         let data = b"(Hello";
         let result = skip_literal_string_raw(data, 0);
-        assert!(result.is_none());
+        assert_eq!(result, Some(data.len()), "an unterminated string runs to the end");
     }
 
     #[test]
@@ -6438,7 +9935,7 @@ mod tests {
     fn test_skip_hex_string_raw_unterminated() {
         let data = b"<4142";
         let result = skip_hex_string_raw(data, 0);
-        assert!(result.is_none());
+        assert_eq!(result, Some(data.len()));
     }
 
     #[test]
@@ -6446,6 +9943,12 @@ mod tests {
         let data = b"/FontName 12";
         let result = skip_name_raw(data, 0);
         assert_eq!(result, 9);
+    }
+
+    #[test]
+    fn test_a_dictionary_inside_an_array_is_skipped_past_its_comments_and_strings() {
+        let data = b"[<< /A % >> (\n /B (x>>) >> 1] 0 d";
+        assert_eq!(skip_array_raw(data, 0), Some(data.len() - 4));
     }
 
     #[test]
@@ -6487,7 +9990,7 @@ mod tests {
     fn test_skip_array_raw_unterminated() {
         let data = b"[1 2 3";
         let result = skip_array_raw(data, 0);
-        assert!(result.is_none());
+        assert_eq!(result, Some(data.len()));
     }
 
     #[test]
@@ -6522,7 +10025,49 @@ mod tests {
     fn test_skip_dict_raw_unterminated() {
         let data = b"<< /K 1";
         let result = skip_dict_raw(data, 0);
-        assert!(result.is_none());
+        assert_eq!(result, Some(data.len()));
+    }
+
+    // ── may_draw_a_path tests ────────────────────────────────────────
+
+    #[test]
+    fn test_a_stream_of_text_only_draws_no_path() {
+        assert!(!may_draw_a_path(b"BT /F1 12 Tf 72 700 Td (A line) Tj ET"));
+        assert!(!may_draw_a_path(b""));
+        assert!(!may_draw_a_path(b"q 1 0 0 1 5 5 cm 0.5 g BT (x) Tj ET Q"));
+    }
+
+    #[test]
+    fn test_each_path_operator_and_a_painted_object_may_draw_a_path() {
+        for op in ["m", "l", "c", "v", "y", "re", "Do"] {
+            let s = format!("BT (x) Tj ET 1 2 3 4 5 6 {op} S");
+            assert!(may_draw_a_path(s.as_bytes()), "{op}");
+        }
+        assert!(may_draw_a_path(b"/Im1 Do"));
+        assert!(may_draw_a_path(b"72 700 m 300 700 l S"));
+    }
+
+    #[test]
+    fn test_operator_letters_inside_strings_names_and_comments_draw_no_path() {
+        assert!(!may_draw_a_path(b"BT (a re l m) Tj ET"));
+        assert!(!may_draw_a_path(b"BT (nested (re) and \\) l) Tj ET"));
+        assert!(!may_draw_a_path(b"BT <7265206c> Tj ET"));
+        assert!(!may_draw_a_path(b"/re gs /l /Do BDC EMC"));
+        assert!(!may_draw_a_path(b"% 1 2 m 3 4 l\nBT (x) Tj ET"));
+        assert!(!may_draw_a_path(b"<< /re 1 >> BDC EMC"));
+    }
+
+    #[test]
+    fn test_an_inline_image_s_data_draws_no_path_and_the_stream_after_it_is_read() {
+        assert!(!may_draw_a_path(b"BI /W 1 /H 1 ID \x00 re l\xff EI BT (x) Tj ET"));
+        assert!(may_draw_a_path(b"BI /W 1 /H 1 ID \x00\x01 EI 1 1 m 2 2 l S"));
+    }
+
+    #[test]
+    fn test_a_string_or_image_left_open_may_draw_a_path() {
+        assert!(may_draw_a_path(b"BT (unclosed Tj ET"));
+        assert!(may_draw_a_path(b"BT <7265 Tj ET"));
+        assert!(may_draw_a_path(b"BI /W 1 ID \x00\x01"));
     }
 
     // ── is_skippable_graphics_op_bytes tests ────────────────────────
@@ -6667,6 +10212,28 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// The strict check refuses an inline image with no `EI`, though reading
+    /// takes the rest of the stream as its data.
+    #[test]
+    fn test_the_strict_check_refuses_an_inline_image_with_no_end_marker() {
+        assert!(validate_content_stream(b"BI /W 2 /H 1 /BPC 8 /CS /G ID abcdef").is_err());
+        assert!(validate_content_stream(b"BI /W 2 /H 1 /BPC 8 /CS /G ID ab EI").is_ok());
+    }
+
+    /// An inline image with no `EI` takes the rest of the stream as its data
+    /// and leaves nothing behind to read again.
+    #[test]
+    fn test_an_inline_image_with_no_end_marker_takes_the_rest_of_the_stream() {
+        let (rest, op) = parse_inline_image(b" /W 2 /H 1 /BPC 8 /CS /G ID abcdef BI").unwrap();
+        assert!(rest.is_empty(), "{rest:?}");
+        match op {
+            Operator::InlineImage { data, .. } => {
+                assert!(data.ends_with(b"abcdef BI"), "{data:?}")
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn test_find_ei_operator_not_found() {
         let data = b"binary data without end marker";
@@ -6772,6 +10339,79 @@ mod tests {
         assert!(skip_operand_token(b"@").is_err());
     }
 
+    /// The byte-level number reader gives exactly what `str::parse::<f32>`
+    /// gives, over operands of the shapes content streams carry and the
+    /// malformed ones they sometimes do.
+    #[test]
+    fn test_number_bytes_agree_with_str_parse() {
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut tokens: Vec<String> = Vec::new();
+        for _ in 0..200_000 {
+            let r = next();
+            let int = r % 1_000_000;
+            let frac_digits = (r >> 20) as usize % 11;
+            let frac: String = (0..frac_digits)
+                .map(|i| char::from(b'0' + ((r >> (24 + i * 3)) % 10) as u8))
+                .collect();
+            let sign = ["", "-", "+"][((r >> 60) % 3) as usize];
+            let int_part = if (r >> 58) % 4 == 0 {
+                String::new()
+            } else {
+                int.to_string()
+            };
+            let tok = match (int_part.is_empty(), frac_digits) {
+                (true, 0) => format!("{sign}0"),
+                (true, _) => format!("{sign}.{frac}"),
+                (false, 0) if (r >> 62) % 2 == 0 => format!("{sign}{int_part}."),
+                (false, 0) => format!("{sign}{int_part}"),
+                (false, _) => format!("{sign}{int_part}.{frac}"),
+            };
+            tokens.push(tok);
+        }
+        for odd in [
+            ".",
+            "-",
+            "+",
+            "",
+            "1.2.3",
+            "--1",
+            "1e5",
+            "inf",
+            "NaN",
+            "0.0000000000000000001",
+            "123456789012345678",
+            "3.4028236e38",
+            "16777217",
+            "0.1",
+            "-0",
+            "007",
+            "1x",
+        ] {
+            tokens.push(odd.to_string());
+        }
+        for tok in &tokens {
+            let want = tok.parse::<f32>().ok();
+            let got = parse_number_bytes(tok.as_bytes());
+            assert_eq!(
+                got.map(f32::to_bits),
+                want.map(f32::to_bits),
+                "{tok:?}: {got:?} vs {want:?}"
+            );
+        }
+        // Whole operand lists, whitespace of every ASCII kind between them.
+        let list = b" 1.5\t-2 \n.25\r\x0c+3. 4";
+        assert_eq!(parse_floats::<5>(list), parse_floats_str::<5>(list));
+        assert_eq!(parse_floats::<6>(list), None);
+        let non_ascii = "1 2 \u{e9}".as_bytes();
+        assert_eq!(parse_floats::<2>(non_ascii), parse_floats_str::<2>(non_ascii));
+    }
+
     #[test]
     fn test_prescan_forward_ctm_preserves_marked_content() {
         // Regression test: when prescan forward CTM builds regions starting at BT,
@@ -6830,5 +10470,893 @@ mod tests {
             .iter()
             .any(|op| matches!(op, Operator::EndMarkedContent));
         assert!(has_emc, "EndMarkedContent (EMC) must be preserved in tagged PDF output");
+    }
+
+    /// A text block in its own `q … cm … Q`, followed by a marked-content
+    /// sequence and a second such block, all under one outer scale far back
+    /// in the stream: both blocks are shown at the outer scale times their
+    /// own, because the `Q` that closes the first block is not swept into the
+    /// region with the marked content after it.
+    #[test]
+    fn test_prescan_marked_content_after_a_block_keeps_the_outer_ctm() {
+        let block = |s: &str| format!("q 10 0 0 10 0 0 cm BT /F1 8 Tf ({s}) Tj ET Q\n");
+        let mut cs = b"q 0.1 0 0 0.1 0 0 cm\n".to_vec();
+        cs.resize(cs.len() + 300 * 1024, b' ');
+        cs.extend_from_slice(block("Before").as_bytes());
+        cs.extend_from_slice(b"/Figure BMC EMC\n");
+        cs.extend_from_slice(block("After").as_bytes());
+        cs.extend_from_slice(b"Q\n");
+
+        // Diagonal scale only: every `cm` here is a pure scale.
+        let mut stack = vec![1.0f32];
+        let mut shown = Vec::new();
+        parse_and_execute_text_only(&cs, |op| {
+            match op {
+                Operator::SaveState => stack.push(*stack.last().unwrap()),
+                Operator::RestoreState => {
+                    stack.pop();
+                },
+                Operator::Cm { a, .. } => *stack.last_mut().unwrap() *= a,
+                Operator::Tj { text } => shown
+                    .push((String::from_utf8_lossy(&text).into_owned(), *stack.last().unwrap())),
+                _ => {},
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        for (text, scale) in &shown {
+            assert!((scale - 1.0).abs() < 1e-4, "{text} shown at scale {scale}: {shown:?}");
+        }
+    }
+
+    #[test]
+    fn test_the_operator_cap_answer_is_kept_only_for_the_same_bytes() {
+        let cap = super::MAX_OPERATORS;
+        // One operator past the cap, and a stream of the same length whose
+        // operators are operands inside an array: the first is cut, the
+        // second is not, asked in turn and again.
+        let over = b"n\n".repeat(cap + 1);
+        let mut inside = b"[".to_vec();
+        inside.extend_from_slice(&b"n ".repeat(cap));
+        inside.truncate(over.len() - 2);
+        inside.extend_from_slice(b"]n");
+        assert_eq!(inside.len(), over.len());
+        for _ in 0..2 {
+            assert_eq!(operator_cap_cut(&over), Some(2 * cap - 1));
+            assert_eq!(operator_cap_cut(&inside), None);
+        }
+    }
+
+    #[test]
+    fn test_the_operator_cap_is_scanned_once_for_the_same_bytes() {
+        let cap = super::MAX_OPERATORS;
+        let stream = b"n\n".repeat(cap + 1);
+        let before = super::CAP_SCANS.with(|n| n.get());
+        for _ in 0..3 {
+            assert_eq!(operator_cap_cut(&stream), Some(2 * cap - 1));
+        }
+        assert_eq!(
+            super::CAP_SCANS.with(|n| n.get()) - before,
+            1,
+            "asked three times, scanned once"
+        );
+    }
+
+    /// The text parser stops at the operator the renderer stops at: text
+    /// drawn past the cap is not returned, text before it is.
+    #[test]
+    fn test_text_parse_stops_at_the_renderers_operator_cap() {
+        let cap = super::MAX_OPERATORS;
+        let shown = |cs: &[u8]| {
+            let mut shown = Vec::new();
+            parse_and_execute_text_only(cs, |op| {
+                if let Operator::Tj { text } = op {
+                    shown.push(text);
+                }
+                Ok(())
+            })
+            .unwrap();
+            shown
+        };
+        let filler = b"0 0 m\n".repeat(cap);
+        let text = b"BT /F1 12 Tf (x) Tj ET\n";
+        assert!(shown(&[&filler[..], text].concat()).is_empty(), "text past the cap");
+        assert_eq!(shown(&[text, &filler[..]].concat()).len(), 1, "text before the cap");
+    }
+
+    /// The cut lands just past the cap-th operator, and a keyword inside an
+    /// array or dictionary, or a string's contents, is no operator.
+    #[test]
+    fn test_operator_cap_cut_counts_operators_as_the_parser_does() {
+        let cap = super::MAX_OPERATORS;
+        let mut cs = b"n\n".repeat(cap);
+        assert_eq!(operator_cap_cut(&cs), None, "exactly the cap is not truncated");
+        cs.extend_from_slice(b"n\n");
+        assert_eq!(operator_cap_cut(&cs), Some(2 * cap - 1));
+
+        let mut operands = b"[".to_vec();
+        operands.extend_from_slice(&b"true ".repeat(cap));
+        operands.extend_from_slice(b"] << /K null >> (n n n) <6E> 0 TJ\n");
+        assert_eq!(operator_cap_cut(&operands), None, "one operator, many operand keywords");
+    }
+
+    /// A `q` opened inside the marked-content lead-in is closed by the `Q`
+    /// before the `EMC`: that restore is the region's own, so the region
+    /// still reaches the `EMC` and the marked-content scope closes.
+    #[test]
+    fn test_prescan_region_keeps_an_emc_whose_q_it_saved() {
+        let mut cs = b"q 0.5 0 0 0.5 0 0 cm\n".to_vec();
+        cs.resize(cs.len() + 300 * 1024, b' ');
+        cs.extend_from_slice(b"/P << /MCID 0 >> BDC q 2 0 0 2 0 0 cm\n");
+        cs.extend_from_slice(b"BT /F1 8 Tf (Tagged) Tj ET Q EMC\nQ\n");
+        let mut opened = 0;
+        let mut closed = 0;
+        parse_and_execute_text_only(&cs, |op| {
+            match op {
+                Operator::BeginMarkedContentDict { .. } => opened += 1,
+                Operator::EndMarkedContent => closed += 1,
+                _ => {},
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((opened, closed), (1, 1));
+    }
+
+    /// Many `BT`s that share one distant `ET` cost one pass, not one pass
+    /// each: the restore check reads only the windows around each region.
+    #[test]
+    fn test_prescan_restore_check_does_not_rescan_a_shared_text_object() {
+        let mut cs = b"q 0.5 0 0 0.5 0 0 cm\n".to_vec();
+        cs.resize(cs.len() + 300 * 1024, b' ');
+        for _ in 0..20_000 {
+            cs.extend_from_slice(b"BT ");
+        }
+        cs.resize(cs.len() + 2 * 1024 * 1024, b' ');
+        cs.extend_from_slice(b"ET Q EMC\n");
+        let start = crate::test_clock::thread_cpu();
+        parse_and_execute_text_only(&cs, |_| Ok(())).unwrap();
+        assert!(
+            crate::test_clock::thread_cpu().saturating_sub(start)
+                < std::time::Duration::from_secs(20),
+            "{:?}",
+            crate::test_clock::thread_cpu().saturating_sub(start)
+        );
+    }
+
+    /// §8.9.7 states no precedence between an abbreviated key and its
+    /// spelled-out twin, so a dictionary carrying both is malformed. What it
+    /// must not be is inconsistent with itself: a literally repeated key
+    /// resolves last-wins in file order, and the same entry spelled two ways
+    /// now does the same.
+    #[test]
+    fn two_spellings_resolve_like_a_repeated_key() {
+        let repeated = b"BI /W 2 /W 7 /H 2 /BPC 8 /CS /G ID \x00\x00\x00\x00 EI";
+        let two_spellings = b"BI /W 2 /Width 7 /H 2 /BPC 8 /CS /G ID \x00\x00\x00\x00 EI";
+
+        // Read through the expansion every consumer goes through, rather than
+        // the raw map: the surviving entry keeps whichever spelling the file
+        // used, and what matters is the value the decoder ends up with.
+        let width_of = |src: &[u8]| -> Option<i64> {
+            let ops = parse_content_stream(src).expect("stream parses");
+            ops.iter().find_map(|op| match op {
+                Operator::InlineImage { dict, .. } => {
+                    crate::extractors::images::expand_inline_image_dict((**dict).clone())
+                        .get("Width")
+                        .and_then(|o| o.as_integer())
+                },
+                _ => None,
+            })
+        };
+
+        let repeated_width = width_of(repeated);
+        assert_eq!(
+            repeated_width,
+            Some(7),
+            "a literally repeated key already resolves last-wins in file order"
+        );
+        // An entry spelled two ways is not a repeat: the abbreviation wins,
+        // as it does in MuPDF, pdfium and pdf.js; see
+        // `test_the_abbreviation_wins_either_way_as_the_reference_readers_do`.
+        assert_eq!(
+            width_of(two_spellings),
+            Some(2),
+            "the same entry spelled two ways takes the abbreviation"
+        );
+    }
+
+    /// An entry written both ways takes the abbreviation, in either order, as
+    /// MuPDF, pdfium and pdf.js do. pdf.js's `InlineAbbreviations.pdf`
+    /// writes `/W 20 … /Width 10`, `/F [/AHx] … /Filter [/A85]`,
+    /// `/D [0 1 …] … /Decode [1 0 …]`, `/I false … /Interpolate true` and
+    /// `/DP [… Predictor …] … /DecodeParms [null null]`, and every reader draws
+    /// all eight images the same — the abbreviated value throughout. Taking
+    /// the later spelling drew stripes, a solid field, inverted colours, a
+    /// blurred image and noise. A null abbreviation is an absent entry
+    /// (§7.3.9) and does not shadow the spelled-out key.
+    #[test]
+    fn test_the_abbreviation_wins_either_way_as_the_reference_readers_do() {
+        let width_of = |stream: &[u8]| {
+            let ops = parse_content_stream(stream).expect("stream parses");
+            ops.iter().find_map(|op| match op {
+                Operator::InlineImage { dict, .. } => {
+                    crate::extractors::images::expand_inline_image_dict((**dict).clone())
+                        .get("Width")
+                        .and_then(|o| o.as_integer())
+                },
+                _ => None,
+            })
+        };
+        assert_eq!(
+            width_of(b"BI /W 2 /Width 7 /H 2 /BPC 8 /CS /G ID \x00\x00\x00\x00 EI"),
+            Some(2),
+            "abbreviation first: the abbreviation"
+        );
+        assert_eq!(
+            width_of(b"BI /Width 7 /W 2 /H 2 /BPC 8 /CS /G ID \x00\x00\x00\x00 EI"),
+            Some(2),
+            "abbreviation last: still the abbreviation"
+        );
+        assert_eq!(
+            width_of(b"BI /W null /Width 2 /H 2 /BPC 8 /CS /G ID \x00\x00\x00\x00 EI"),
+            Some(2),
+            "a null abbreviation does not shadow the spelled-out entry"
+        );
+    }
+
+    /// And the other order, so the assertion above cannot pass by a fixed
+    /// abbreviation-wins rule that happens to agree in one direction.
+    #[test]
+    fn test_later_spelling_wins_whichever_it_is() {
+        let abbrev_last = b"BI /Width 7 /W 2 /H 2 /BPC 8 /CS /G ID \x00\x00\x00\x00 EI";
+        let ops = parse_content_stream(abbrev_last).expect("stream parses");
+        let width = ops.iter().find_map(|op| match op {
+            Operator::InlineImage { dict, .. } => {
+                crate::extractors::images::expand_inline_image_dict((**dict).clone())
+                    .get("Width")
+                    .and_then(|o| o.as_integer())
+            },
+            _ => None,
+        });
+        assert_eq!(
+            width,
+            Some(2),
+            "with the abbreviation written last it wins — because it is last, \
+             not because it is the abbreviation"
+        );
+    }
+
+    /// A run of bytes that are no operand and no operator does not end the
+    /// stream: every scanner skips it and reads the operators after it. The
+    /// specification defines no count of bad bytes after which the rest of a
+    /// stream is discarded (ISO 32000-1:2008 §8.2: a reader meeting an
+    /// unrecognized operator reports an error for that operator, not for the
+    /// stream), and readers resume at the next operator.
+    fn stream_with_a_junk_run() -> Vec<u8> {
+        let mut data = b"q 1 0 0 1 0 0 cm /ImA Do Q BT (before) Tj ET 10 20 m 30 40 l S\n".to_vec();
+        data.extend(std::iter::repeat_n(0x01u8, 5000));
+        data.extend_from_slice(
+            b"\nq 1 0 0 1 0 0 cm /ImB Do Q BT (after) Tj ET 50 60 m 70 80 l S\n",
+        );
+        data
+    }
+
+    #[test]
+    fn test_operators_after_a_long_junk_run_are_read_by_every_scanner() {
+        let data = stream_with_a_junk_run();
+        let shows_after = |ops: &[Operator]| {
+            ops.iter()
+                .any(|o| matches!(o, Operator::Tj { text } if text.as_slice() == b"after"))
+        };
+        let strokes =
+            |ops: &[Operator]| ops.iter().filter(|o| matches!(o, Operator::Stroke)).count();
+        let does = |ops: &[Operator]| {
+            ops.iter()
+                .filter(|o| matches!(o, Operator::Do { .. }))
+                .count()
+        };
+
+        let all = parse_content_stream(&data).unwrap();
+        assert!(shows_after(&all) && strokes(&all) == 2 && does(&all) == 2, "full scanner");
+        let text = parse_content_stream_text_only(&data).unwrap();
+        assert!(shows_after(&text), "text scanner");
+        let paths = parse_content_stream_paths_only(&data).unwrap();
+        assert_eq!(strokes(&paths), 2, "path scanner");
+        let images = parse_content_stream_images_only(&data).unwrap();
+        assert_eq!(does(&images), 2, "image scanner");
+        let mut reader = PathOpReader::new(&data);
+        let mut read = Vec::new();
+        while let Some(token) = reader.next_token() {
+            if let PathToken::Op(op) = token {
+                read.push(op);
+            }
+        }
+        assert_eq!(strokes(&read), 2, "streaming path reader");
+    }
+
+    /// Skipping a run of unreadable bytes costs time in proportion to its
+    /// length: a stream of megabytes of junk is read through, not rescanned
+    /// from each byte on.
+    #[test]
+    fn test_a_megabytes_long_junk_run_is_skipped_in_linear_time() {
+        for junk in [0x01u8, 0xFF, b'(', b'<', b'[', b'}'] {
+            let mut data = b"q 10 20 m 30 40 l S Q\n".to_vec();
+            data.extend(std::iter::repeat_n(junk, 4 << 20));
+            data.extend_from_slice(b"\nBT (after) Tj ET 50 60 m 70 80 l S\n");
+            let start = crate::test_clock::thread_cpu();
+            let _ = parse_content_stream(&data).unwrap();
+            let _ = parse_content_stream_text_only(&data).unwrap();
+            let _ = parse_content_stream_paths_only(&data).unwrap();
+            let _ = parse_content_stream_images_only(&data).unwrap();
+            let mut reader = PathOpReader::new(&data);
+            while reader.next_token().is_some() {}
+            assert!(
+                crate::test_clock::thread_cpu().saturating_sub(start)
+                    < std::time::Duration::from_secs(20),
+                "junk byte {junk:#x}: {:?}",
+                crate::test_clock::thread_cpu().saturating_sub(start)
+            );
+        }
+    }
+
+    /// Skipping a run of unreadable bytes at once reads the same operators as
+    /// skipping them one at a time. The reference reads in one pass: where
+    /// an operand cannot be read after others were, it resumes there, one
+    /// byte on — not one byte after the operands' start, which would read
+    /// them again and find operators inside them (a `/K` in a dictionary).
+    #[test]
+    fn test_skipping_a_junk_run_at_once_reads_what_skipping_it_by_byte_reads() {
+        fn by_byte(data: &[u8]) -> Vec<Operator> {
+            let mut operators = Vec::new();
+            let mut input = data;
+            while !input.is_empty() {
+                input = skip_ws_and_comments(input);
+                if input.is_empty() {
+                    break;
+                }
+                match parse_operator_with_operands(input) {
+                    Ok((rest, op)) => {
+                        operators.push(op);
+                        input = rest;
+                    },
+                    Err(e) => {
+                        if operands_ran_to_end(&e) || input.len() <= 1 {
+                            break;
+                        }
+                        input = match &e {
+                            nom::Err::Error(err)
+                                if err.code == OPERANDS_WITHOUT_OPERATOR
+                                    && err.input.len() < input.len()
+                                    && !err.input.is_empty() =>
+                            {
+                                &err.input[1..]
+                            },
+                            _ => &input[1..],
+                        };
+                    },
+                }
+            }
+            operators
+        }
+        let pieces: [&[u8]; 18] = [
+            b"q ",
+            b" Q ",
+            b"1 0 0 1 5 6 cm ",
+            b"BT (a) Tj ET ",
+            b"/F1 12 Tf ",
+            b"<41> ",
+            b"<< /K 1 >> ",
+            b"[1 2] ",
+            b"A",
+            b"1",
+            b">",
+            b")",
+            b"]",
+            b"{",
+            b"}",
+            b"\x01",
+            b"\xFF",
+            b"\n",
+        ];
+        // A run of openers past the nesting limit, then operators.
+        let mut deep = b"q ".to_vec();
+        deep.extend(std::iter::repeat_n(b'[', 400));
+        deep.extend_from_slice(b" ] Q BT (a) Tj ET 1 0 0 1 5 6 cm");
+        assert_eq!(
+            format!("{:?}", parse_content_stream(&deep).unwrap()),
+            format!("{:?}", by_byte(&deep))
+        );
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..400 {
+            let mut data = Vec::new();
+            for _ in 0..40 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let piece = pieces[(seed >> 33) as usize % pieces.len()];
+                for _ in 0..1 + (seed >> 60) as usize % 4 {
+                    data.extend_from_slice(piece);
+                }
+            }
+            assert_eq!(
+                format!("{:?}", parse_content_stream(&data).unwrap()),
+                format!("{:?}", by_byte(&data)),
+                "stream {:?}",
+                String::from_utf8_lossy(&data)
+            );
+        }
+    }
+
+    /// Openers that nest past the object nesting limit, separated by white
+    /// space or by operands, are read through once: the descent resumes where
+    /// the limit was exceeded, not one byte after where it began.
+    #[test]
+    fn test_nested_openers_past_the_nesting_limit_are_read_in_linear_time() {
+        let shapes: [&[u8]; 7] = [
+            b"[ ", b"1 [ ", b"/A [ ", b"[(a) ", b"[<41> ", b"<< /A ", b"<</A [ ",
+        ];
+        for shape in shapes {
+            let mut data = b"q Q\n".to_vec();
+            for _ in 0..50_000 {
+                data.extend_from_slice(shape);
+            }
+            data.extend_from_slice(b"\nBT (after) Tj ET\n");
+            let start = crate::test_clock::thread_cpu();
+            let _ = parse_content_stream(&data).unwrap();
+            let _ = parse_content_stream_text_only(&data).unwrap();
+            let _ = parse_content_stream_paths_only(&data).unwrap();
+            let _ = parse_content_stream_images_only(&data).unwrap();
+            assert!(
+                crate::test_clock::thread_cpu().saturating_sub(start)
+                    < std::time::Duration::from_secs(20),
+                "{:?}: {:?}",
+                String::from_utf8_lossy(shape),
+                crate::test_clock::thread_cpu().saturating_sub(start)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod region_start_tests {
+    use super::*;
+
+    /// A content stream of `n` tokens drawn from operators that move the
+    /// region start (`q`, `Q`, `cm`), text and XObject positions, and
+    /// padding, from a fixed seed: the same stream on every run.
+    fn stream(n: usize, seed: u64) -> Vec<u8> {
+        let tokens: [&[u8]; 14] = [
+            b"q ",
+            b"Q ",
+            b"1 0 0 1 5 5 cm ",
+            b"BT ",
+            b"ET ",
+            b"/Fm0 Do ",
+            b"0 0 m ",
+            b"(x)Tj ",
+            b"q\n",
+            b"/BT",
+            b"(BT",
+            b"Q Q ",
+            b"xq ",
+            b"1 cm%",
+        ];
+        let mut state = seed;
+        let mut out = Vec::new();
+        for _ in 0..n {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let pick = (state >> 33) as usize % (tokens.len() + 3);
+            match tokens.get(pick) {
+                Some(t) => out.extend_from_slice(t),
+                // Padding of varying length, so positions fall on either
+                // side of the window edge.
+                None => out.extend(std::iter::repeat_n(b' ', (state >> 40) as usize % 900)),
+            }
+        }
+        out
+    }
+
+    /// The positions the prescan finds: `BT` and `Do` after a delimiter.
+    fn text_positions(data: &[u8]) -> Vec<usize> {
+        let boundary = |b: u8| {
+            b.is_ascii_whitespace()
+                || matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+        };
+        (0..data.len().saturating_sub(1))
+            .filter(|&i| {
+                (data[i..].starts_with(b"BT") || data[i..].starts_with(b"Do"))
+                    && (i == 0 || boundary(data[i - 1]))
+            })
+            .collect()
+    }
+
+    /// The batched scan gives every position the answer the scan from that
+    /// position alone gives.
+    #[test]
+    fn test_region_starts_found_together_match_each_found_alone() {
+        for seed in 0..40 {
+            let data = stream(3_000, seed);
+            let positions = text_positions(&data);
+            let together = find_region_starts(&data, &positions);
+            for (&pos, &got) in positions.iter().zip(&together) {
+                assert_eq!(got, find_region_start(&data, pos), "seed {seed}, position {pos}");
+            }
+        }
+    }
+
+    /// Text positions a few bytes apart cost each byte one read, not one per
+    /// position whose window covers it, whatever surrounds them.
+    #[test]
+    fn test_region_starts_of_dense_text_positions_take_one_pass() {
+        for unit in [&b"BT "[..], b"/BT", b"Q BT ", b"(BT"] {
+            let data = unit.repeat(600_000 / unit.len());
+            let positions = text_positions(&data);
+            let start = crate::test_clock::thread_cpu();
+            assert_eq!(find_region_starts(&data, &positions).len(), positions.len());
+            assert!(
+                crate::test_clock::thread_cpu().saturating_sub(start)
+                    < std::time::Duration::from_secs(2),
+                "{:?}: {} positions took {:?}",
+                String::from_utf8_lossy(unit),
+                positions.len(),
+                crate::test_clock::thread_cpu().saturating_sub(start)
+            );
+        }
+        let data = b"BT ".repeat(200_000);
+        let positions = text_positions(&data);
+        let start = crate::test_clock::thread_cpu();
+        let starts = find_region_starts(&data, &positions);
+        assert_eq!(starts.len(), positions.len());
+        assert!(
+            crate::test_clock::thread_cpu().saturating_sub(start)
+                < std::time::Duration::from_secs(5),
+            "{} positions took {:?}",
+            positions.len(),
+            crate::test_clock::thread_cpu().saturating_sub(start)
+        );
+    }
+}
+
+#[cfg(test)]
+mod operand_binding_tests {
+    use super::*;
+
+    fn ops(content: &[u8]) -> Vec<Operator> {
+        parse_content_stream(content).unwrap()
+    }
+
+    #[test]
+    fn test_an_operator_binds_its_last_operands() {
+        assert!(
+            matches!(ops(b"9 10 20 m")[..], [Operator::MoveTo { x, y }] if x == 10.0 && y == 20.0)
+        );
+        assert!(matches!(
+            ops(b"1 1 0 0 rg")[..],
+            [Operator::SetFillRgb { r, g, b }] if r == 1.0 && g == 0.0 && b == 0.0
+        ));
+    }
+
+    #[test]
+    fn test_an_operator_short_of_operands_is_skipped() {
+        assert!(matches!(&ops(b"0.5 rg")[..], [Operator::Other { name, .. }] if name == "rg"));
+        assert!(matches!(&ops(b"2 0 0 2 cm")[..], [Operator::Other { name, .. }] if name == "cm"));
+    }
+
+    #[test]
+    fn test_an_operator_given_the_wrong_kind_of_operand_is_skipped() {
+        assert!(matches!(&ops(b"0 (x) 1 rg")[..], [Operator::Other { name, .. }] if name == "rg"));
+        assert!(matches!(&ops(b"12 /F1 Tf")[..], [Operator::Other { name, .. }] if name == "Tf"));
+    }
+
+    /// A rendering mode outside 0 to 7, or not an integer, names no mode: the
+    /// operator is skipped, in a text object or out of one.
+    #[test]
+    fn test_a_rendering_mode_outside_its_range_is_skipped() {
+        assert!(matches!(&ops(b"2 Tr")[..], [Operator::Tr { render: 2 }]));
+        for bad in [&b"9 Tr"[..], b"-1 Tr", b"1.5 Tr", b"300 Tr"] {
+            assert!(
+                matches!(&ops(bad)[..], [Operator::Other { name, .. }] if name == "Tr"),
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        let in_text = ops(b"BT 1 Tr 9 Tr (x) Tj ET");
+        assert!(in_text
+            .iter()
+            .any(|o| matches!(o, Operator::Tr { render: 1 })));
+        assert!(!in_text
+            .iter()
+            .any(|o| matches!(o, Operator::Tr { render } if *render != 1)));
+    }
+
+    #[test]
+    fn test_a_text_operator_binds_its_last_operands() {
+        let parsed = ops(b"BT 5 72 700 Td ET");
+        assert!(
+            parsed
+                .iter()
+                .any(|op| matches!(op, Operator::Td { tx, ty } if *tx == 72.0 && *ty == 700.0)),
+            "{parsed:?}"
+        );
+    }
+
+    #[test]
+    fn test_the_byte_fast_path_takes_exactly_its_operands() {
+        assert_eq!(parse_floats::<2>(b"9 10 20"), None);
+        assert_eq!(parse_floats::<2>(b" 10 20 "), Some([10.0, 20.0]));
+        assert_eq!(parse_floats_str::<2>(b"9 10 20"), None);
+    }
+}
+
+#[cfg(test)]
+mod literal_string_agreement_tests {
+    use super::parse_literal_string_fast;
+
+    /// The content-stream reader decodes a literal string exactly as the
+    /// object layer does (ISO 32000-1 §7.3.4.2): escapes, octal, line
+    /// continuations, raw CR / CR LF, and balanced parentheses.
+    #[test]
+    fn test_content_stream_literal_strings_decode_as_the_object_layer_does() {
+        let pieces: [&[u8]; 22] = [
+            b"a", b"Z", b" ", b"\\n", b"\\r", b"\\t", b"\\b", b"\\f", b"\\(", b"\\)", b"\\\\",
+            b"\\053", b"\\5", b"\\0737", b"\\q", b"\\\r\n", b"\\\n", b"\r", b"\r\n", b"\n", b"(x)",
+            b"\xff",
+        ];
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for _ in 0..4000 {
+            let mut inner = Vec::new();
+            for _ in 0..(next() % 9) {
+                inner.extend_from_slice(pieces[(next() as usize) % pieces.len()]);
+            }
+            let mut literal = vec![b'('];
+            literal.extend_from_slice(&inner);
+            literal.extend_from_slice(b") Tj");
+            // Unterminated, the string is what was read, to the end.
+            let mut open = vec![b'('];
+            open.extend_from_slice(&inner);
+            if !inner.ends_with(b"\\") || inner.ends_with(b"\\\\") {
+                let (unterminated, at) = parse_literal_string_fast(&open, 0).expect("parses");
+                if at == open.len() {
+                    assert_eq!(unterminated, crate::parser::decode_literal_string_escapes(&inner));
+                }
+            }
+            let (decoded, end) = parse_literal_string_fast(&literal, 0).expect("parses");
+            assert_eq!(end, inner.len() + 2, "end of {:?}", String::from_utf8_lossy(&literal));
+            assert_eq!(
+                decoded,
+                crate::parser::decode_literal_string_escapes(&inner),
+                "{:?}",
+                String::from_utf8_lossy(&literal)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod wanted_operator_tests {
+    use super::*;
+
+    /// The operators `parse_content_stream` reads from `data` that `keep`
+    /// selects, and the ones [`for_each_wanted_operator`] hands over for the
+    /// same names.
+    fn both_readings(
+        data: &[u8],
+        names: &[&[u8]],
+        keep: impl Fn(&Operator) -> bool,
+    ) -> (Vec<Operator>, Vec<Operator>) {
+        let full: Vec<Operator> = parse_content_stream(data)
+            .unwrap()
+            .into_iter()
+            .filter(|op| keep(op))
+            .collect();
+        let mut lean = Vec::new();
+        for_each_wanted_operator(
+            data,
+            |op| names.contains(&op),
+            |op| {
+                if keep(&op) {
+                    lean.push(op);
+                }
+            },
+        );
+        (full, lean)
+    }
+
+    fn text_and_marks(op: &Operator) -> bool {
+        matches!(
+            op,
+            Operator::BeginMarkedContent { .. }
+                | Operator::BeginMarkedContentDict { .. }
+                | Operator::EndMarkedContent
+                | Operator::Tj { .. }
+                | Operator::TJ { .. }
+                | Operator::Quote { .. }
+                | Operator::DoubleQuote { .. }
+                | Operator::Do { .. }
+        )
+    }
+
+    const TEXT_NAMES: &[&[u8]] = &[b"BMC", b"BDC", b"EMC", b"Tj", b"TJ", b"'", b"\"", b"Do"];
+
+    /// The operators a reader wants come out as the full parser reads them,
+    /// whatever lies between: strings and arrays that hold operator names,
+    /// dictionaries, comments, keyword operands and an inline image whose
+    /// data looks like operators.
+    #[test]
+    fn test_wanted_operators_read_as_the_full_parser_reads_them() {
+        let data = b"q 1 0 0 1 10 20 cm /P0 BMC % Tj in a comment\n\
+            BT /F1 9 Tf (a \\) Tj \\(nested\\) (deep) EMC) Tj [(x) -120 <4142> 3.5 (y)] TJ \
+            1 2 (q) \" (z) ' ET EMC /Span << /MCID 3 /ActualText (EMC Do) >> BDC \
+            /Fm0 Do << /K [1 2] >> pop true false null Do EMC \
+            BI /W 2 /H 1 /BPC 8 /CS /G ID \x00Tj\xff EI /Im1 Do \
+            /Tag /Props BDC [ (TJ) ] TJ <7A7A> Tj EMC Q";
+        let (full, lean) = both_readings(data, TEXT_NAMES, text_and_marks);
+        assert!(full.len() >= 10, "the stream shows text and marks: {full:?}");
+        assert_eq!(lean, full);
+    }
+
+    /// The placement reader's operators come out as the full parser reads
+    /// them, an inline image's included, with the matrix operands exact.
+    #[test]
+    fn test_graphics_state_and_image_operators_read_as_the_full_parser_reads_them() {
+        let data = b"q 0.5 0 0 .25 -3.75 +12 cm 100 200 m 300 400 l S /Im0 Do Q \
+            q 2 0 0 2 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /G /F /AHx ID 7F> EI Q \
+            BT (Do q Q cm) Tj ET 1 0 0 1 5 5 cm /Fm0 Do";
+        let keep = |op: &Operator| {
+            matches!(
+                op,
+                Operator::SaveState
+                    | Operator::RestoreState
+                    | Operator::Cm { .. }
+                    | Operator::Do { .. }
+                    | Operator::InlineImage { .. }
+            )
+        };
+        let (full, lean) = both_readings(data, &[b"q", b"Q", b"cm", b"Do"], keep);
+        assert_eq!(full.len(), 10, "{full:?}");
+        // The walk hands an inline image over without its samples, with the
+        // dictionary entries that decide where it ends.
+        let full: Vec<Operator> = full
+            .into_iter()
+            .map(|op| match op {
+                Operator::InlineImage { dict, .. } => Operator::InlineImage {
+                    dict: Box::new(
+                        dict.into_iter()
+                            .filter(|(k, _)| inline_image_key_decides_end(k))
+                            .collect(),
+                    ),
+                    data: Vec::new(),
+                },
+                op => op,
+            })
+            .collect();
+        assert_eq!(lean, full);
+    }
+
+    /// An inline image is skipped where the full parser ends it, for every
+    /// spelling the parser's own inline-image tests use: the skip and the
+    /// parse read the same bytes.
+    #[test]
+    fn test_skipping_an_inline_image_ends_where_parsing_it_does() {
+        let streams: &[&[u8]] = &[
+            b" /W 2 /H 1 /BPC 8 /CS /G ID ab EI Q",
+            b" /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray ID \nab\nEI Q",
+            b" /W 1 /H 1 /BPC 8 /CS /G /F /AHx ID 7F> EI Q",
+            b" /W 2 /H 2 /IM true ID \x80\x40 EI Q",
+            b" /W 4 /H 1 /BPC 8 /CS /RGB /F [/Fl] ID xxxxxx EI Q",
+            b" /W 3 /H 1 /BPC 8 /CS /CS1 ID  abc EI Q",
+            b" /W 2 /H 1 /BPC 8 /CS /G ID a EIb EI Q",
+            b" /W 2 /H 1 /BPC 8 /CS /G ID abcdef",
+            // A key and its abbreviation both given, either order.
+            b" /W 20 /H 1 /BPC 8 /CS /G /Width 2 ID ab EI Q",
+            b" /Width 2 /W 20 /H 1 /BPC 8 /CS /G ID ab EI Q",
+            b" /W 2 /H 1 /BPC 1 /BitsPerComponent 8 /CS /G ID ab EI Q",
+            // A null abbreviation beside its full key.
+            b" /W 1 /H 1 /BPC 8 /CS /G /F null /Filter /AHx ID 7F> EI Q",
+            b" /W 1 /H 1 /BPC 8 /CS /G /F /AHx /Filter null ID 7F> EI Q",
+            // Keys the end does not read, the skip keeps none of them.
+            b" /W 2 /H 1 /BPC 8 /CS /G /D [1 0] /I true ID ab EI Q",
+            b" /W 2 /H 1 /BPC 8 /CS /G /F /Fl /DP << /Predictor 1 /Columns 2 >> ID xy EI Q",
+            b" /W 2 /H 1 /BPC 8 /CS /G /Intent /Perceptual /L 2 ID ab EI Q",
+        ];
+        for stream in streams {
+            let parsed = parse_inline_image(stream).map(|(rest, _)| rest.len());
+            let skipped = skip_inline_image(stream).map(|(rest, ())| rest.len());
+            assert_eq!(
+                parsed.as_ref().ok(),
+                skipped.as_ref().ok(),
+                "{:?}",
+                String::from_utf8_lossy(stream)
+            );
+            // Every stream but the one whose samples never end is an image
+            // the parser reads: the two agree on where it ends, not only
+            // in failing.
+            if !stream.ends_with(b"abcdef") {
+                assert!(parsed.is_ok(), "{:?}", String::from_utf8_lossy(stream));
+            }
+        }
+    }
+
+    /// Streams assembled at random from well-formed and malformed pieces —
+    /// unbalanced strings, arrays and dictionaries, stray delimiters,
+    /// comments, inline images — read the same both ways.
+    #[test]
+    fn test_wanted_operators_agree_with_the_full_parser_on_random_streams() {
+        const PIECES: &[&[u8]] = &[
+            b"q ",
+            b"Q ",
+            b"1 0 0 1 5 5 cm ",
+            b"/P BMC ",
+            b"/S <</MCID 1>> BDC ",
+            b"EMC ",
+            b"(a) Tj ",
+            b"[(b) 5 (c)] TJ ",
+            b"(d) ' ",
+            b"1 2 (e) \" ",
+            b"/F0 Do ",
+            b"BT ",
+            b"ET ",
+            b"(",
+            b")",
+            b"[",
+            b"]",
+            b"<<",
+            b">>",
+            b"<41",
+            b">",
+            b"{",
+            b"}",
+            b"/",
+            b"%x\n",
+            b"\\",
+            b"\x00",
+            b"\xff",
+            b"1 ",
+            b"-.5 ",
+            b"true ",
+            b"null ",
+            b"R ",
+            b"re ",
+            b"BI /W 1 /H 1 /BPC 8 /CS /G ID \x01 EI ",
+            b"BI ",
+            b"ID ",
+            b"EI ",
+            b"Tj ",
+            b"Do ",
+        ];
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..3000 {
+            let n = (next() % 24) as usize;
+            let mut data = Vec::new();
+            for _ in 0..n {
+                data.extend_from_slice(PIECES[(next() % PIECES.len() as u64) as usize]);
+            }
+            let (full, lean) = both_readings(&data, TEXT_NAMES, text_and_marks);
+            assert_eq!(lean, full, "{:?}", String::from_utf8_lossy(&data));
+        }
+    }
+
+    /// A malformed run of operands before a wanted operator is recovered
+    /// from as the full parser recovers, so the operator still comes out.
+    #[test]
+    fn test_a_wanted_operator_after_unreadable_operands_is_still_read() {
+        let data = b"1 2 } ) (kept) Tj \x80\x81 /Name >> (also) Tj [ (open) Tj";
+        let (full, lean) = both_readings(data, TEXT_NAMES, text_and_marks);
+        assert_eq!(lean, full);
     }
 }

@@ -13,136 +13,13 @@ use crate::document::PdfDocument;
 use crate::error::{Error, Result};
 use crate::object::Object;
 
+#[cfg(test)]
+use crate::model::page_labels::{to_alpha, to_roman, MAX_ALPHA_LABEL_REPEATS};
+pub use crate::model::page_labels::{PageLabelRange, PageLabelStyle};
+
 /// Depth cap for the `/Kids` walk of a `/PageLabels` number tree, matching
 /// `MAX_RECURSION_DEPTH` in the document module's colour-space walker.
 const MAX_NUMBER_TREE_DEPTH: u32 = 100;
-
-/// Page numbering style as defined in PDF specification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PageLabelStyle {
-    /// Decimal Arabic numerals (1, 2, 3, ...)
-    Decimal,
-    /// Uppercase Roman numerals (I, II, III, IV, ...)
-    RomanUpper,
-    /// Lowercase Roman numerals (i, ii, iii, iv, ...)
-    RomanLower,
-    /// Uppercase letters (A, B, C, ... Z, AA, AB, ...)
-    AlphaUpper,
-    /// Lowercase letters (a, b, c, ... z, aa, ab, ...)
-    AlphaLower,
-    /// No numbering style (only prefix is used, if any)
-    None,
-}
-
-impl PageLabelStyle {
-    /// Convert from PDF name value to PageLabelStyle.
-    fn from_name(name: &str) -> Self {
-        match name {
-            "D" => PageLabelStyle::Decimal,
-            "R" => PageLabelStyle::RomanUpper,
-            "r" => PageLabelStyle::RomanLower,
-            "A" => PageLabelStyle::AlphaUpper,
-            "a" => PageLabelStyle::AlphaLower,
-            _ => PageLabelStyle::None,
-        }
-    }
-
-    /// Convert to PDF name value.
-    pub fn to_name(&self) -> Option<&'static str> {
-        match self {
-            PageLabelStyle::Decimal => Some("D"),
-            PageLabelStyle::RomanUpper => Some("R"),
-            PageLabelStyle::RomanLower => Some("r"),
-            PageLabelStyle::AlphaUpper => Some("A"),
-            PageLabelStyle::AlphaLower => Some("a"),
-            PageLabelStyle::None => None,
-        }
-    }
-}
-
-/// A page label range definition.
-///
-/// Each range defines the labeling scheme for a contiguous sequence of pages
-/// starting at `start_page` and continuing until the next range begins.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PageLabelRange {
-    /// The zero-based page index where this labeling range begins.
-    pub start_page: usize,
-    /// The numbering style for this range.
-    pub style: PageLabelStyle,
-    /// Optional prefix string to prepend to page numbers.
-    pub prefix: Option<String>,
-    /// The value of the numeric portion for the first page in this range.
-    /// Default is 1 if not specified.
-    pub start_value: u32,
-}
-
-impl Default for PageLabelRange {
-    fn default() -> Self {
-        Self {
-            start_page: 0,
-            style: PageLabelStyle::Decimal,
-            prefix: None,
-            start_value: 1,
-        }
-    }
-}
-
-impl PageLabelRange {
-    /// Create a new page label range.
-    pub fn new(start_page: usize) -> Self {
-        Self {
-            start_page,
-            ..Default::default()
-        }
-    }
-
-    /// Set the numbering style.
-    pub fn with_style(mut self, style: PageLabelStyle) -> Self {
-        self.style = style;
-        self
-    }
-
-    /// Set the prefix string.
-    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.prefix = Some(prefix.into());
-        self
-    }
-
-    /// Set the starting value for page numbering.
-    pub fn with_start_value(mut self, start_value: u32) -> Self {
-        self.start_value = start_value;
-        self
-    }
-
-    /// Generate the label string for a given page within this range.
-    ///
-    /// # Arguments
-    ///
-    /// * `page_index` - Zero-based page index (must be >= start_page)
-    ///
-    /// # Returns
-    ///
-    /// The formatted page label string.
-    pub fn format_label(&self, page_index: usize) -> String {
-        let offset = (page_index - self.start_page) as u32;
-        let number = self.start_value + offset;
-
-        let number_str = match self.style {
-            PageLabelStyle::Decimal => number.to_string(),
-            PageLabelStyle::RomanUpper => to_roman(number, true),
-            PageLabelStyle::RomanLower => to_roman(number, false),
-            PageLabelStyle::AlphaUpper => to_alpha(number, true),
-            PageLabelStyle::AlphaLower => to_alpha(number, false),
-            PageLabelStyle::None => String::new(),
-        };
-
-        match &self.prefix {
-            Some(prefix) => format!("{}{}", prefix, number_str),
-            None => number_str,
-        }
-    }
-}
 
 /// Page labels extractor.
 pub struct PageLabelExtractor;
@@ -157,27 +34,9 @@ impl PageLabelExtractor {
         }
     }
 
-    /// Decode a PDF string that may be UTF-16BE (with BOM) or PDFDocEncoding.
+    /// Decode a text string (§7.9.2.2) with the crate's one decoder.
     fn decode_text_string(bytes: &[u8]) -> Option<String> {
-        if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-            // UTF-16BE with BOM
-            let utf16_bytes = &bytes[2..];
-            let utf16_pairs: Vec<u16> = utf16_bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
-                .collect();
-            String::from_utf16(&utf16_pairs).ok()
-        } else {
-            // PDFDocEncoding - use proper character mapping
-            Some(
-                bytes
-                    .iter()
-                    .filter_map(|&b| crate::fonts::font_dict::pdfdoc_encoding_lookup(b))
-                    .collect(),
-            )
-        }
+        Some(crate::text_string::decode_text_string(bytes))
     }
 
     /// Parse a page label dictionary.
@@ -210,8 +69,10 @@ impl PageLabelExtractor {
         // /St - starting value (optional, default 1)
         if let Some(st_obj) = dict.get("St") {
             if let Some(st_val) = st_obj.as_integer() {
-                if st_val > 0 {
-                    range.start_value = st_val as u32;
+                if let Ok(st) = u64::try_from(st_val) {
+                    if st > 0 {
+                        range.start_value = st;
+                    }
                 }
             }
         }
@@ -334,6 +195,10 @@ impl PageLabelExtractor {
     /// # Ok::<(), pdf_oxide::error::Error>(())
     /// ```
     pub fn extract(doc: &PdfDocument) -> Result<Vec<PageLabelRange>> {
+        // Label prefixes are encrypted strings: a locked document refuses.
+        doc.require_strings_readable()?;
+        #[cfg(test)]
+        EXTRACTS.with(|n| n.set(n.get() + 1));
         // Get document catalog
         let catalog = doc.catalog()?;
         let catalog_dict = catalog
@@ -395,67 +260,30 @@ impl PageLabelExtractor {
     }
 }
 
-/// Convert a number to Roman numerals.
-fn to_roman(mut n: u32, uppercase: bool) -> String {
-    if n == 0 {
-        return String::new();
-    }
-
-    let numerals = [
-        (1000, "m"),
-        (900, "cm"),
-        (500, "d"),
-        (400, "cd"),
-        (100, "c"),
-        (90, "xc"),
-        (50, "l"),
-        (40, "xl"),
-        (10, "x"),
-        (9, "ix"),
-        (5, "v"),
-        (4, "iv"),
-        (1, "i"),
-    ];
-
-    let mut result = String::new();
-
-    for (value, numeral) in numerals.iter() {
-        while n >= *value {
-            result.push_str(numeral);
-            n -= value;
-        }
-    }
-
-    if uppercase {
-        result.to_uppercase()
-    } else {
-        result
-    }
-}
-
-/// Convert a number to alphabetic representation.
-/// 1=A, 2=B, ..., 26=Z, 27=AA, 28=AB, ...
-fn to_alpha(mut n: u32, uppercase: bool) -> String {
-    if n == 0 {
-        return String::new();
-    }
-
-    let mut result = String::new();
-    let base = if uppercase { b'A' } else { b'a' };
-
-    while n > 0 {
-        n -= 1;
-        let c = (base + (n % 26) as u8) as char;
-        result.insert(0, c);
-        n /= 26;
-    }
-
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Table 159 sets no upper bound on /St: a start past 32 bits is kept,
+    /// and the next page's number is one more, not a wrapped one.
+    #[test]
+    fn test_start_value_past_32_bits() {
+        let range = PageLabelRange::new(0).with_start_value(4_294_967_295);
+        assert_eq!(range.format_label(0), "4294967295");
+        assert_eq!(range.format_label(1), "4294967296");
+        let range = PageLabelRange::new(0).with_start_value(5_000_000_000);
+        assert_eq!(range.format_label(0), "5000000000");
+    }
+
+    /// Roman numerals keep one `m` per thousand up to the same cap as the
+    /// alphabetic styles, so a huge number cannot ask for a label of
+    /// millions of characters.
+    #[test]
+    fn test_roman_thousands_are_capped() {
+        assert_eq!(to_roman(3999, false), "mmmcmxcix");
+        let huge = to_roman(u64::MAX, true);
+        assert!(huge.len() <= MAX_ALPHA_LABEL_REPEATS as usize + 16, "{}", huge.len());
+    }
 
     #[test]
     fn test_to_roman() {
@@ -469,16 +297,39 @@ mod tests {
         assert_eq!(to_roman(4, true), "IV");
     }
 
+    /// Table 159's alphabetic bands.
+    ///
+    /// **This test changed sides in an earlier report, and it was asserting the wrong
+    /// scheme.** It previously required `to_alpha(28) == "AB"`, `52 == "AZ"`
+    /// and `53 == "BA"` — bijective base-26, the spreadsheet column scheme.
+    /// Table 159 (`docs/spec/pdf.md`:25614) says "A to Z for the first 26
+    /// pages, AA to ZZ for the next 26, and so on", which gives each band
+    /// exactly 26 labels and makes every label in a band a repeated letter.
+    /// The two schemes agree up to page 27, which is how the old expectations
+    /// looked plausible.
     #[test]
     fn test_to_alpha() {
         assert_eq!(to_alpha(1, true), "A");
         assert_eq!(to_alpha(2, true), "B");
         assert_eq!(to_alpha(26, true), "Z");
         assert_eq!(to_alpha(27, true), "AA");
-        assert_eq!(to_alpha(28, true), "AB");
-        assert_eq!(to_alpha(52, true), "AZ");
-        assert_eq!(to_alpha(53, true), "BA");
+        assert_eq!(to_alpha(28, true), "BB");
+        assert_eq!(to_alpha(52, true), "ZZ");
+        assert_eq!(to_alpha(53, true), "AAA");
         assert_eq!(to_alpha(1, false), "a");
+    }
+
+    /// A `/St` large enough to ask for a preposterous label is truncated
+    /// rather than allowed to allocate. The bound is ours, not Table 159's —
+    /// see `MAX_ALPHA_LABEL_REPEATS`.
+    #[test]
+    fn an_absurd_start_value_does_not_allocate_without_bound() {
+        let label = to_alpha(u64::from(u32::MAX), true);
+        assert_eq!(label.len(), MAX_ALPHA_LABEL_REPEATS as usize);
+        assert!(
+            label.chars().all(|c| c == label.chars().next().unwrap()),
+            "the truncated label is still one repeated letter"
+        );
     }
 
     #[test]
@@ -701,10 +552,22 @@ mod tests {
         assert_eq!(to_alpha(0, false), "");
     }
 
+    /// The band boundaries a long way out.
+    ///
+    /// **This test changed sides in an earlier report for the same reason as
+    /// `test_to_alpha`**: it asserted `to_alpha(702) == "ZZ"`, which is
+    /// bijective base-26's last two-letter value (26 x 27). Under Table 159 a
+    /// band is 26 labels wide, so 702 is in the 27th band and its label is
+    /// twenty-seven `Z`s. `703` opening a new band is common to both schemes,
+    /// which is why only the first line moved.
     #[test]
     fn test_to_alpha_multi_digit() {
-        assert_eq!(to_alpha(702, true), "ZZ");
-        assert_eq!(to_alpha(703, true), "AAA");
+        assert_eq!(to_alpha(702, true), "Z".repeat(27));
+        assert_eq!(to_alpha(703, true), "A".repeat(28));
+        // The band arithmetic, stated directly: label n is letter
+        // ((n - 1) mod 26) repeated ((n - 1) div 26 + 1) times.
+        assert_eq!(to_alpha(26 * 5, true), "Z".repeat(5));
+        assert_eq!(to_alpha(26 * 5 + 1, true), "A".repeat(6));
     }
 
     #[test]
@@ -742,4 +605,11 @@ mod tests {
         let result = PageLabelExtractor::decode_text_string(bytes);
         assert_eq!(result, Some("Hello".to_string()));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Times this thread read a document's page labels, for tests of how often
+    /// they are read.
+    pub(crate) static EXTRACTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

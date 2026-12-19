@@ -15,7 +15,13 @@ fun main() {
     Pdf.fromMarkdown(MD).use { pdf ->
         PdfDocument.open(pdf.save()).use { doc ->
             val tables = doc.page(0).tables()
-            check(tables.size >= 0) { "tables_extraction: expected a list of tables" }
+            check(tables.size == 1) { "tables_extraction: expected one table, got ${tables.size}" }
+            val table = tables.single()
+            check(table.rows() == 3 && table.cols() == 2) {
+                "tables_extraction: expected 3x2, got ${table.rows()}x${table.cols()}"
+            }
+            val cellText = table.cells().map { it.text() }.toSet()
+            check(cellText.containsAll(setOf("alpha", "beta"))) { "tables_extraction: cells were $cellText" }
             println("tables: ${tables.size}")
             tables.forEach { t ->
                 println("  ${t.rows()}x${t.cols()} cells=${t.cells().map { it.text() }}")

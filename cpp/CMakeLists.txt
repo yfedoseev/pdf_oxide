@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(pdf_oxide_cpp VERSION 0.3.78 LANGUAGES CXX)
+project(pdf_oxide_cpp VERSION 0.3.79 LANGUAGES CXX)
 
 # Idiomatic C++17 RAII bindings over the pdf_oxide C ABI (header-only wrapper).
 #
@@ -29,17 +29,22 @@ target_include_directories(pdf_oxide_cpp INTERFACE
   "$<BUILD_INTERFACE:${PDF_OXIDE_INCLUDE_DIR}>"
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 
-find_library(PDF_OXIDE_NATIVE NAMES pdf_oxide libpdf_oxide PATHS "${PDF_OXIDE_LIB_DIR}" NO_DEFAULT_PATH)
-if(NOT PDF_OXIDE_NATIVE)
-  message(FATAL_ERROR "libpdf_oxide not found in ${PDF_OXIDE_LIB_DIR}; set -DPDF_OXIDE_LIB_DIR=...")
-endif()
-# Link the native lib only for the in-tree build (examples/tests). The absolute
-# path is wrapped in BUILD_INTERFACE so it is NOT baked into the installed/export
-# target — find_package() / Conan consumers provide `pdf_oxide` themselves.
-target_link_libraries(pdf_oxide_cpp INTERFACE "$<BUILD_INTERFACE:${PDF_OXIDE_NATIVE}>")
-
 option(PDF_OXIDE_BUILD_EXAMPLES "Build C++ examples" ON)
 option(PDF_OXIDE_BUILD_TESTS "Build C++ tests" ON)
+
+# The header-only interface needs no native library: only the examples and tests
+# that are built here link it, so only they require it at configure time.
+if(PDF_OXIDE_BUILD_EXAMPLES OR PDF_OXIDE_BUILD_TESTS)
+  find_library(PDF_OXIDE_NATIVE NAMES pdf_oxide libpdf_oxide PATHS "${PDF_OXIDE_LIB_DIR}" NO_DEFAULT_PATH)
+  if(NOT PDF_OXIDE_NATIVE)
+    message(FATAL_ERROR "libpdf_oxide not found in ${PDF_OXIDE_LIB_DIR}; set -DPDF_OXIDE_LIB_DIR=... "
+                        "(or -DPDF_OXIDE_BUILD_EXAMPLES=OFF -DPDF_OXIDE_BUILD_TESTS=OFF for the headers only)")
+  endif()
+  # Link the native lib only for the in-tree build (examples/tests). The absolute
+  # path is wrapped in BUILD_INTERFACE so it is NOT baked into the installed/export
+  # target - find_package() / Conan consumers provide `pdf_oxide` themselves.
+  target_link_libraries(pdf_oxide_cpp INTERFACE "$<BUILD_INTERFACE:${PDF_OXIDE_NATIVE}>")
+endif()
 
 if(PDF_OXIDE_BUILD_EXAMPLES)
   file(GLOB EXAMPLES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/examples/*.cpp")

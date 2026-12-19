@@ -1,4 +1,4 @@
-//! AcroForm fill → save → re-read round-trip (#616 mojibake, #617 lost /FT).
+//! AcroForm fill → save → re-read round-trip (mojibake, an earlier report lost /FT).
 //!
 //! Builds a one-field AcroForm with the engine's own `PdfWriter`, fills it via
 //! `DocumentEditor`, saves, and re-parses — asserting the field survives and
@@ -22,7 +22,7 @@ fn one_field_form() -> Vec<u8> {
     w.finish().unwrap()
 }
 
-/// #617: a filled terminal field must remain classifiable after save.
+/// A filled terminal field must remain classifiable after save.
 #[test]
 fn filled_field_survives_save_and_reextract() {
     // Sanity: the freshly-written form has exactly one field.
@@ -48,7 +48,7 @@ fn filled_field_survives_save_and_reextract() {
     );
 }
 
-/// #616 + #617: a Japanese value round-trips without mojibake.
+/// + an earlier report: a Japanese value round-trips without mojibake.
 #[test]
 fn japanese_form_fill_roundtrip_no_mojibake() {
     let mut ed = DocumentEditor::from_bytes(one_field_form()).unwrap();
@@ -56,7 +56,7 @@ fn japanese_form_fill_roundtrip_no_mojibake() {
         .unwrap();
     let out = ed.save_to_bytes().unwrap();
 
-    // #616: /V is serialized as a PDF hex string of UTF-16BE + BOM
+    // /V is serialized as a PDF hex string of UTF-16BE + BOM
     // (`<FEFF5C71753059 2A90CE>`), never the raw UTF-8 (`E5B1B1…`). pdf_oxide
     // writes binary strings in hex form, so check the ASCII hex digits.
     fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
@@ -72,7 +72,7 @@ fn japanese_form_fill_roundtrip_no_mojibake() {
         "raw UTF-8 of the value must NOT appear (mojibake)"
     );
 
-    // #617 + #616: re-read returns the field with the exact value.
+    // + an earlier report: re-read returns the field with the exact value.
     let doc = PdfDocument::from_bytes(out).unwrap();
     let fields = FormExtractor::extract_fields(&doc).unwrap();
     assert_eq!(fields.len(), 1, "field must survive fill+save");

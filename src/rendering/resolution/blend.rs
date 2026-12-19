@@ -35,14 +35,16 @@ impl BlendResolver {
             "SoftLight" => BlendPlan::Native(tiny_skia::BlendMode::SoftLight),
             "Difference" => BlendPlan::Native(tiny_skia::BlendMode::Difference),
             "Exclusion" => BlendPlan::Native(tiny_skia::BlendMode::Exclusion),
-            // ISO 32000-1 §11.3.5 also defines `Hue`, `Saturation`, `Color`,
-            // and `Luminosity` non-separable modes. tiny-skia does not
-            // implement these; the existing renderer silently degrades to
-            // SourceOver. We surface the degradation explicitly so future
-            // backends can opt into simulation.
-            "Hue" | "Saturation" | "Color" | "Luminosity" => {
-                BlendPlan::Native(tiny_skia::BlendMode::SourceOver)
-            },
+            // Table 136: `Compatible` is the same as Normal.
+            "Compatible" => BlendPlan::Native(tiny_skia::BlendMode::SourceOver),
+            // §11.3.5.3: the non-separable modes, which tiny-skia does not
+            // implement. The renderer composites them itself
+            // (`blend_nonsep`); the plan says so rather than claiming
+            // SourceOver.
+            "Hue" => BlendPlan::Simulated("Hue"),
+            "Saturation" => BlendPlan::Simulated("Saturation"),
+            "Color" => BlendPlan::Simulated("Color"),
+            "Luminosity" => BlendPlan::Simulated("Luminosity"),
             _ => BlendPlan::Native(tiny_skia::BlendMode::SourceOver),
         }
     }
@@ -91,18 +93,22 @@ mod tests {
     }
 
     #[test]
-    fn non_separable_modes_degrade_to_source_over_today() {
-        // Hue / Saturation / Color / Luminosity require non-separable
-        // composition that tiny-skia does not implement. The resolver
-        // matches the existing renderer behaviour (silent degrade to
-        // SourceOver). A follow-up can switch these to BlendPlan::Simulated
-        // once a backend opts into per-mode simulation.
+    fn non_separable_modes_are_simulated() {
         for name in ["Hue", "Saturation", "Color", "Luminosity"] {
             let plan = BlendResolver::new().resolve(&gs_with(name));
             match plan {
-                BlendPlan::Native(tiny_skia::BlendMode::SourceOver) => {},
+                BlendPlan::Simulated(mode) => assert_eq!(mode, name),
                 other => panic!("{name} unexpectedly: {other:?}"),
             }
+        }
+    }
+
+    /// Table 136: `Compatible` is the same as Normal.
+    #[test]
+    fn compatible_is_normal() {
+        match BlendResolver::new().resolve(&gs_with("Compatible")) {
+            BlendPlan::Native(tiny_skia::BlendMode::SourceOver) => {},
+            other => panic!("expected SourceOver, got {other:?}"),
         }
     }
 

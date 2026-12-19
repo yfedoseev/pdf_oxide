@@ -103,6 +103,13 @@ pub fn preprocess_for_detection(
     Ok((tensor, ratio))
 }
 
+/// Widest recognition input, in pixels at the target height. A crop's
+/// aspect ratio comes from the PDF; a full text line at 300 dpi is about
+/// 60:1 (2880 px at height 48), so a real line keeps its shape while a
+/// degenerate strip — 65535x1 px would scale to 3.1 M px, a 1.8 GB
+/// tensor — is squeezed to this width.
+pub const MAX_RECOGNITION_WIDTH: u32 = 3200;
+
 /// Preprocess a cropped text region for recognition (SVTR).
 ///
 /// Performs the following operations:
@@ -129,9 +136,9 @@ pub fn preprocess_for_recognition(
         return Err(OcrError::InvalidImage("Crop has zero dimensions".to_string()));
     }
 
-    // Calculate new width maintaining aspect ratio
+    // Calculate new width maintaining aspect ratio, up to the width cap
     let ratio = target_height as f32 / orig_h as f32;
-    let new_w = ((orig_w as f32 * ratio) as u32).max(1);
+    let new_w = ((orig_w as f32 * ratio) as u32).clamp(1, MAX_RECOGNITION_WIDTH);
 
     // Resize image
     let resized = crop.resize_exact(new_w, target_height, image::imageops::FilterType::Lanczos3);
@@ -287,6 +294,29 @@ mod tests {
         assert!(tensor.shape()[3] % 32 == 0);
     }
 
+    /// Automatic OCR's document-scan sizing keeps an image at its own pixel
+    /// size: a one-line image (900×170) is not enlarged, a full A4 page at
+    /// 300 dpi (2480×3508) keeps its resolution, and only a side past 4000 px
+    /// is scaled down to it.
+    #[test]
+    fn test_document_scan_sizing_keeps_an_image_at_its_own_size() {
+        let strategy = crate::ocr::OcrConfig::document_scan().det_resize_strategy;
+        let (tensor, ratio) =
+            preprocess_for_detection(&create_test_image(900, 170), &strategy).unwrap();
+        assert!((ratio - 1.0).abs() < f32::EPSILON, "a one-line image was scaled by {ratio}");
+        assert_eq!(tensor.shape(), &[1, 3, 192, 928]);
+        // A line under 64 px tall is enlarged until it is 64 px tall.
+        let (_, ratio) = preprocess_for_detection(&create_test_image(900, 40), &strategy).unwrap();
+        assert!((ratio - 1.6).abs() < 1e-6, "a 40 px line was scaled by {ratio}");
+        let (_, ratio) =
+            preprocess_for_detection(&create_test_image(2480, 3508), &strategy).unwrap();
+        assert!((ratio - 1.0).abs() < f32::EPSILON, "an A4 page scan was scaled by {ratio}");
+        let (tensor, ratio) =
+            preprocess_for_detection(&create_test_image(2480, 5000), &strategy).unwrap();
+        assert!((ratio - 0.8).abs() < 1e-6, "a 5000 px side was scaled by {ratio}");
+        assert!(tensor.shape()[2] <= 4000 + 31);
+    }
+
     #[test]
     fn test_preprocess_for_detection_min_side_passthrough() {
         let img = create_test_image(2480, 3508);
@@ -332,6 +362,16 @@ mod tests {
         // ImageNet normalization typically produces values in [-3, 3] range
         assert!(min_val >= -5.0);
         assert!(max_val <= 5.0);
+    }
+
+    /// A crop's width is PDF-controlled: a 4000x10 strip scales to 19200 px
+    /// at height 48, and a 65535x1 one to 3.1 M px (a 1.8 GB tensor).
+    /// Recognition caps the width the way it fixes the height.
+    #[test]
+    fn test_recognition_width_is_capped() {
+        let tensor = preprocess_for_recognition(&create_test_image(4000, 10), 48).unwrap();
+        assert_eq!(tensor.shape()[2], 48);
+        assert!(tensor.shape()[3] <= 3200, "width {}", tensor.shape()[3]);
     }
 
     #[test]

@@ -14,6 +14,8 @@
 //! These patterns are non-breaking - they only mark characters as protected,
 //! they don't change the text extraction flow.
 
+#![allow(deprecated)] // the module's own items, deprecated as a whole
+
 use crate::error::Result;
 use crate::text::CharacterInfo;
 
@@ -21,6 +23,10 @@ use crate::text::CharacterInfo;
 ///
 /// Controls which patterns are detected and preserved during text extraction.
 #[derive(Debug, Clone)]
+#[deprecated(
+    since = "0.3.79",
+    note = "word boundaries are not decided by the shape of the text (an address or a link); link areas come from link annotations"
+)]
 pub struct PatternPreservationConfig {
     /// Enable pattern preservation (master switch)
     pub preserve_patterns: bool,
@@ -47,6 +53,10 @@ impl Default for PatternPreservationConfig {
 /// This struct provides methods to detect email and URL patterns in character
 /// sequences and mark them as protected from word boundary splitting.
 #[derive(Debug)]
+#[deprecated(
+    since = "0.3.79",
+    note = "word boundaries are not decided by the shape of the text (an address or a link); link areas come from link annotations"
+)]
 pub struct PatternDetector;
 
 impl PatternDetector {

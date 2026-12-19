@@ -1,20 +1,106 @@
 coverage:
   status:
+    # The 85 % project line and the 80 % patch line are the Rust core's
+    # (the `rust` flag, uploaded by the coverage job). Each binding uploads
+    # under a flag of its own (binding-coverage.json, checked by
+    # scripts/check_binding_coverage.py), reported beside the core and
+    # informational: binding suites test the surface, the core's suite the
+    # semantics.
     project:
       default:
         target: 85%
         threshold: 1%
+        flags:
+          - rust
     patch:
       default:
         target: 80%
+        flags:
+          - rust
+# The renderer is measured (the coverage job builds with `rendering`), so it
+# is not ignored here.
 ignore:
   - "src/fonts/cid_mappings/**"
   - "src/fonts/adobe_glyph_list.rs"
   - "src/python.rs"
   - "src/wasm.rs"
   - "src/ocr/**"
-  - "src/rendering/**"
   - "src/bin/**"
   - "tests/**"
   - "benches/**"
   - "examples/**"
+
+# The module groups scripts/check_coverage_floors.py holds to their floors,
+# shown as components in Codecov's report beside the project line (the
+# floors themselves are enforced by that script in the coverage job).
+component_management:
+  individual_components:
+    - component_id: parser
+      paths:
+        - "src/parser/**"
+        - "src/parser*.rs"
+        - "src/lexer*.rs"
+        - "src/object*.rs"
+        - "src/xref*.rs"
+        - "src/objstm*.rs"
+    - component_id: decoders
+      paths:
+        - "src/decoders/**"
+    - component_id: crypto
+      paths:
+        - "src/crypto/**"
+        - "src/encryption/**"
+    - component_id: extractors
+      paths:
+        - "src/extractors/**"
+
+
+flag_management:
+  default_rules:
+    carryforward: true
+  individual_flags:
+    - name: rust
+      paths:
+        - src/
+    - name: ruby
+      paths:
+        - ruby/lib/
+      statuses:
+        - type: project
+          informational: true
+    - name: python
+      paths:
+        - python/pdf_oxide/
+      statuses:
+        - type: project
+          informational: true
+    - name: node
+      paths:
+        - js/src/
+      statuses:
+        - type: project
+          informational: true
+    - name: go
+      paths:
+        - go/
+      statuses:
+        - type: project
+          informational: true
+    - name: csharp
+      paths:
+        - csharp/PdfOxide/
+      statuses:
+        - type: project
+          informational: true
+    - name: java
+      paths:
+        - java/src/main/java/
+      statuses:
+        - type: project
+          informational: true
+    - name: php
+      paths:
+        - php/src/
+      statuses:
+        - type: project
+          informational: true

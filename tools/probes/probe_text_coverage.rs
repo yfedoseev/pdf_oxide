@@ -11,9 +11,10 @@ use std::collections::HashSet;
 use std::env;
 
 fn main() {
-    let path = env::args().nth(1).unwrap_or_else(|| {
-        "/home/yfedoseev/projects/pdf_oxide_tests/pdfs/academic/arxiv_2510.21165v1.pdf".to_string()
-    });
+    let Some(path) = env::args().nth(1) else {
+        eprintln!("usage: probe_text_coverage <document.pdf>");
+        std::process::exit(2);
+    };
 
     let src_text = extract_pdf_text(&path);
     let src_words = word_set(&src_text);

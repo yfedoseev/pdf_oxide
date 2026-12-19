@@ -1,15 +1,15 @@
 //! Surface structured info about `<img>`, `<a>`, `<picture>`/`<source>`
-//! from a parsed [`Dom`] (HTML-4).
+//! from a parsed [`Dom`].
 //!
-//! The API layer (Phase API) walks these to:
+//! The API layer walks these to:
 //!
 //! - Resolve relative `src`/`href` against a base URL, fetch, embed
 //!   bytes via [`crate::writer::PdfWriter`].
 //! - Generate PDF link annotations for `<a href>` (URI link) and
 //!   internal anchors (`href="#section"`).
 //! - Pick the right `<source>` from a `<picture>` based on density
-//!   descriptors (1x default for v0.3.35; mediaqueries-based selection
-//!   is a v0.3.36 follow-up).
+//!   descriptors (1x default for now; mediaqueries-based selection
+//!   is a follow-up).
 
 use super::dom::{Dom, NodeId, NodeKind};
 
@@ -140,7 +140,7 @@ fn pick_picture_source(dom: &Dom, picture_id: NodeId) -> Option<ImageRef> {
     // <picture> contains zero or more <source srcset="..." [media="..."]
     // [type="..."]> followed by a fallback <img>. Per HTML5 the first
     // matching <source> wins; if none match, the <img> fallback is
-    // used. v0.3.35 ignores media= and type= (mediaqueries-based
+    // used. The current implementation ignores media= and type= (mediaqueries-based
     // selection is a 0.3.36 follow-up); we just pick the first
     // <source> that has a usable srcset, falling back to the last
     // <img>.
@@ -200,10 +200,10 @@ fn pick_picture_source(dom: &Dom, picture_id: NodeId) -> Option<ImageRef> {
     })
 }
 
-/// Pick a single URL from a `srcset` value. v0.3.35 prefers the
+/// Pick a single URL from a `srcset` value. The current implementation prefers the
 /// highest-DPR `<url> Nx` entry (1x default when no descriptor) and
 /// ignores width descriptors (`<url> 800w`) — width-based selection
-/// requires the `<sizes>` viewport-aware logic which lands in v0.3.36.
+/// requires the `<sizes>` viewport-aware logic which lands later.
 fn select_srcset(srcset: &str) -> Option<String> {
     let mut best: Option<(f32, String)> = None;
     for entry in srcset.split(',') {

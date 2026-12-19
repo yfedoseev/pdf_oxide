@@ -22,7 +22,7 @@ import pytest
 import pdf_oxide
 
 
-# ── #230 crypto-governance ───────────────────────────────────────────────────
+# ── an earlier report crypto-governance ───────────────────────────────────────────────────
 
 
 def test_crypto_governance_symbols_are_public():
@@ -49,7 +49,7 @@ def test_crypto_cbom_is_cyclonedx_json():
     assert doc.get("bomFormat") == "CycloneDX"
 
 
-# ── #235 PAdES signing / DSS / B-LTA ─────────────────────────────────────────
+# ── an earlier report PAdES signing / DSS / B-LTA ─────────────────────────────────────────
 
 
 def test_pades_surface_is_public_and_idiomatic():
@@ -85,7 +85,7 @@ def test_has_document_timestamp_returns_bool_for_plain_pdf():
     assert result is False  # a freshly-built PDF has no /DocTimeStamp
 
 
-# ── #231 redaction + standalone sanitize ─────────────────────────────────────
+# ── an earlier report redaction + standalone sanitize ─────────────────────────────────────
 
 
 def test_redaction_and_sanitize_methods_present():
@@ -98,7 +98,7 @@ def test_redaction_and_sanitize_methods_present():
         "apply_redactions_destructive",
         "sanitize_document",
     ):
-        assert hasattr(doc, m), f"PdfDocument.{m} missing (#231)"
+        assert hasattr(doc, m), f"PdfDocument.{m} missing"
 
 
 def test_sanitize_document_runs_and_reports():
@@ -111,7 +111,7 @@ def test_sanitize_document_runs_and_reports():
     assert "annotations_removed" in report
 
 
-# ── #482 split-by-bookmarks ──────────────────────────────────────────────────
+# ── an earlier report split-by-bookmarks ──────────────────────────────────────────────────
 
 
 def test_split_by_bookmarks_symbols_are_public():

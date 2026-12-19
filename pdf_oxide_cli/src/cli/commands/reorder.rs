@@ -1,4 +1,4 @@
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+use pdf_oxide::editor::SaveOptions;
 use std::path::Path;
 
 pub fn run(
@@ -52,8 +52,9 @@ pub fn run(
     }
 
     // Build new document by merging pages in specified order
-    let mut editor = DocumentEditor::open(file)?;
-    editor.merge_pages_from(file, &indices)?;
+    let mut editor = super::open_editor(file, password)?;
+    let mut source = super::open_doc(file, password)?;
+    editor.merge_pages_from_document(&mut source, &indices)?;
 
     // Remove the original pages (they are at indices 0..page_count)
     for i in (0..page_count).rev() {
@@ -73,7 +74,7 @@ pub fn run(
         },
     )?;
 
-    eprintln!("Reordered {page_count} pages → {}", out_path.display());
+    status!("Reordered {page_count} pages → {}", out_path.display());
 
     Ok(())
 }

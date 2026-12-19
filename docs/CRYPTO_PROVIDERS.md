@@ -66,7 +66,8 @@ adds ~5 minutes. Subsequent builds are cached.
 | RSA-PKCS#1-v1.5 sign | ✅ | not yet wired |
 | RSA-PSS verify (SHA-256+) | ✅ | ✅ |
 | RSA-PSS verify (SHA-1) | ❌ | ❌ |
-| ECDSA P-256 / P-384 verify | ✅ | ✅ |
+| RSA-PSS verify, parameters | digest-length salt, MGF1 over the signature's digest | same (any other parameters are reported unknown by the CMS verifier, not judged) |
+| ECDSA P-256 / P-384 verify (SHA-256, SHA-384 or SHA-512, all six pairings) | ✅ | ✅ |
 
 ## What FIPS rejects, in PDF terms
 

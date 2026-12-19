@@ -67,3 +67,28 @@ func TestPurego_SanitizeAndBLtaReader(t *testing.T) {
 		t.Log("PlanSplitByBookmarks returned no error (document had an outline)")
 	}
 }
+
+// The purego backend reads the document's source bytes, which is where a
+// document Sign leaves the signed file.
+func TestPurego_SourceBytesRoundTrip(t *testing.T) {
+	requireLib(t)
+	data, err := os.ReadFile(makePDF(t))
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	doc, err := OpenFromBytes(data)
+	if err != nil {
+		t.Fatalf("OpenFromBytes: %v", err)
+	}
+	b, err := doc.SourceBytes()
+	if err != nil {
+		t.Fatalf("SourceBytes: %v", err)
+	}
+	if !strings.HasPrefix(string(b), "%PDF-") {
+		t.Fatalf("SourceBytes does not start with a PDF header: %.16q", b)
+	}
+	doc.Close()
+	if _, err := doc.SourceBytes(); err == nil {
+		t.Fatal("SourceBytes on a closed document returned no error")
+	}
+}

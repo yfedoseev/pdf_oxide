@@ -1,7 +1,7 @@
 name: Changelog Gate
 
 # Refuses to merge to main / advance a release branch if the CHANGELOG
-# section for the version in Cargo.toml is missing or malformed (issue #506).
+# section for the version in Cargo.toml is missing or malformed.
 # This makes it impossible for the release-publish workflow to ever be
 # triggered against a CHANGELOG that would yield a stale or bare release
 # title.
@@ -22,6 +22,7 @@ permissions:
 jobs:
   validate-changelog:
     name: Validate CHANGELOG for Cargo.toml version
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,9 +39,11 @@ jobs:
           echo "Cargo.toml version: $VERSION"
 
       - name: Validate CHANGELOG section (strict)
+        env:
+          STEP_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           chmod +x .github/scripts/extract-release-notes.sh
-          .github/scripts/extract-release-notes.sh --check "${{ steps.ver.outputs.version }}"
+          .github/scripts/extract-release-notes.sh --check "${STEP_VERSION}"
 
       - name: Run extract-release-notes regression tests
         run: |

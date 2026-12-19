@@ -43,7 +43,11 @@ RSpec.describe 'core parity (Ruby)' do
     expect { PdfOxide::PdfDocument.open('/no/such/file/does/not/exist.pdf') }.to raise_error(StandardError)
   end
 
-  it 'exposes version 0.3.78' do
-    expect(PdfOxide::VERSION).to eq('0.3.78')
+  it 'reports the native library version, and it is the gem version when they are paired' do
+    expect(PdfOxide.native_version).to eq(PdfOxide::VERSION)
+  end
+
+  it 'exposes version 0.3.79' do
+    expect(PdfOxide::VERSION).to eq('0.3.79')
   end
 end

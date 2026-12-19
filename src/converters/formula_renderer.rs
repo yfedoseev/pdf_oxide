@@ -3,6 +3,8 @@
 //! This module provides functionality to extract formula regions from rendered
 //! PDF page images and embed them as base64 data URIs in HTML output.
 
+#![allow(deprecated)]
+
 use crate::layout::TextSpan;
 use crate::structure::{StructChild, StructElem};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -12,6 +14,10 @@ use std::io::Cursor;
 use std::path::Path;
 
 /// Formula rendering context for a document.
+#[deprecated(
+    since = "0.3.79",
+    note = "no converter calls it and its formula bounds are unreliable; formulas are not rendered as images. Removed in 0.4.0"
+)]
 pub struct FormulaRenderer {
     /// Pre-rendered page images
     page_images: Vec<DynamicImage>,
@@ -24,6 +30,10 @@ pub struct FormulaRenderer {
 }
 
 /// Rendered formula with base64 data URI
+#[deprecated(
+    since = "0.3.79",
+    note = "no converter calls it and its formula bounds are unreliable; formulas are not rendered as images. Removed in 0.4.0"
+)]
 #[derive(Debug, Clone)]
 pub struct RenderedFormula {
     /// Base64 data URI (data:image/png;base64,...)
@@ -284,11 +294,15 @@ mod tests {
                 },
             ],
             page: Some(0),
+            lang: None,
             attributes: HashMap::new(),
             alt_text: None,
             expansion: None,
             actual_text: None,
             source_role: None,
+            id: None,
+            title: None,
+            revision: 0,
         };
 
         let mut mcids = Vec::new();

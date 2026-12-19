@@ -1,71 +1,15 @@
-# PDF Oxide for Node.js — The Fastest PDF Toolkit for JavaScript & TypeScript
+# pdf_oxide for Node.js
 
-The fastest Node.js PDF library for text extraction, image extraction, and markdown conversion. Powered by a pure-Rust core, exposed to Node.js through a native N-API addon. 0.8ms mean per document, 5× faster than PyMuPDF, 15× faster than pypdf. 100% pass rate on 3,830 real-world PDFs. MIT / Apache-2.0 licensed.
+Node.js bindings for the pdf_oxide Rust core, through a native N-API addon, with TypeScript types: text, Markdown, HTML and image extraction, search, forms, PDF creation and editing. MIT / Apache-2.0 licensed.
+
+Need to run in browsers, Deno, Bun, or Cloudflare Workers? Use the [WASM build](../wasm-pkg/README.md) instead — no native binaries, and a similar but not identical API (`WasmPdfDocument`).
 
 [![npm](https://img.shields.io/npm/v/pdf-oxide)](https://www.npmjs.com/package/pdf-oxide)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://opensource.org/licenses)
 
-> **Part of the [PDF Oxide](https://github.com/yfedoseev/pdf_oxide) toolkit.** Same Rust core, same speed, same 100% pass rate as the [Rust](https://docs.rs/pdf_oxide), [Python](../python/README.md), [Go](../go/README.md), [C# / .NET](../csharp/README.md), and [WASM](../wasm-pkg/README.md) bindings.
->
-> Need to run in browsers, Deno, Bun, or Cloudflare Workers? Use the [WASM build](../wasm-pkg/README.md) instead — same API, no native binaries.
+Part of [pdf_oxide](https://github.com/yfedoseev/pdf_oxide#readme), a PDF toolkit with one Rust core and bindings for 20 languages. Performance, supported platforms, features and the licence are described there.
 
-## Quick Start
-
-```bash
-npm install pdf-oxide
-```
-
-```javascript
-import { PdfDocument } from "pdf-oxide";
-
-const doc = PdfDocument.open("paper.pdf");
-const text = doc.extractText(0);
-const markdown = doc.toMarkdown(0);
-doc.close();
-```
-
-> `pdf-oxide` is an ES module. Use `import` (shown above). From CommonJS, load it
-> with a dynamic import: `const { PdfDocument } = await import("pdf-oxide");`.
-> Open a file with the `PdfDocument.open(path)` factory — the constructor is
-> internal and does not take a path.
-
-TypeScript:
-
-```typescript
-import { PdfDocument } from "pdf-oxide";
-
-const doc = PdfDocument.open("paper.pdf");
-const text: string = doc.extractText(0);
-const markdown: string = doc.toMarkdown(0);
-doc.close();
-```
-
-## Why pdf_oxide?
-
-- **Fast** — 0.8ms mean per document, 5× faster than PyMuPDF, 15× faster than pypdf, 29× faster than pdfplumber
-- **Reliable** — 100% pass rate on 3,830 test PDFs, zero panics, zero timeouts, no segfaults
-- **Complete** — Text extraction, image extraction, search, form fields, PDF creation, and editing in one package
-- **Permissive license** — MIT / Apache-2.0 — use freely in commercial and closed-source projects
-- **Pure Rust core** — Memory-safe, panic-free, no C dependencies beyond the N-API glue
-- **Native binaries** — Pre-built `.node` addons for Linux, macOS, and Windows (x64 + ARM64)
-- **Full TypeScript support** — Type definitions ship in the package
-
-## Performance
-
-Benchmarked on 3,830 PDFs from three independent public test suites (veraPDF, Mozilla pdf.js, DARPA SafeDocs). Text extraction libraries only. Single-thread, 60s timeout, no warm-up.
-
-| Library | Mean | p99 | Pass Rate | License |
-|---------|------|-----|-----------|---------|
-| **PDF Oxide** | **0.8ms** | **9ms** | **100%** | **MIT / Apache-2.0** |
-| PyMuPDF | 4.6ms | 28ms | 99.3% | AGPL-3.0 |
-| pypdfium2 | 4.1ms | 42ms | 99.2% | Apache-2.0 |
-| pdftext | 7.3ms | 82ms | 99.0% | GPL-3.0 |
-| pdfminer | 16.8ms | 124ms | 98.8% | MIT |
-| pypdf | 12.1ms | 97ms | 98.4% | BSD-3 |
-
-99.5% text parity vs PyMuPDF and pypdfium2 across the full corpus. The Node.js binding adds negligible overhead — extraction stays within ~25% of direct Rust calls on real-world fixtures.
-
-## Installation
+## Install
 
 ```bash
 npm install pdf-oxide
@@ -76,13 +20,50 @@ Pre-built native addons for:
 | Platform | x64 | ARM64 |
 |---|---|---|
 | Linux (glibc) | Yes | Yes |
-| Linux (musl)  | Yes | Yes |
 | macOS         | Yes | Yes (Apple Silicon) |
-| Windows       | Yes | Yes |
+| Windows       | Yes | No |
 
-Requires Node.js 18 or newer. No system dependencies. No Rust toolchain required.
+Alpine and other musl-based Linux, and Windows on ARM64, are not supported
+yet: the package installs there but fails to load. Build the addon from
+source, or use [`pdf-oxide-wasm`](https://www.npmjs.com/package/pdf-oxide-wasm).
 
-## API Tour
+Requires Node.js 22.12 or newer (the package is ES-module only). No system dependencies. No Rust toolchain required.
+
+## Quick start
+
+<!-- quickstart: examples/javascript/01-extract-text/index.js -->
+```javascript
+// Extract text from every page of a PDF and print it.
+// Run: node index.js document.pdf
+
+import { PdfDocument } from "pdf-oxide";
+
+const path = process.argv[2];
+if (!path) {
+  console.error("Usage: node index.js <file.pdf>");
+  process.exit(1);
+}
+
+const doc = PdfDocument.open(path);
+const pages = doc.pageCount();
+console.log(`Opened: ${path}`);
+console.log(`Pages: ${pages}\n`);
+
+for (let i = 0; i < pages; i++) {
+  const text = doc.extractText(i);
+  console.log(`--- Page ${i + 1} ---`);
+  console.log(`${text}\n`);
+}
+
+doc.close();
+process.exit(0);
+```
+
+## API map
+
+Names and shapes follow [`docs/BINDING_API_CONTRACT.md`](../docs/BINDING_API_CONTRACT.md), with JavaScript casing; the TypeScript declarations shipped in the package list every call. The tour below shows the main ones.
+
+## API tour
 
 ### Open a document
 
@@ -133,26 +114,6 @@ for (let i = 0; i < pageCount; i++) {
 doc.close();
 ```
 
-### Async wrapper
-
-```javascript
-async function extractAll(filePath) {
-  const doc = PdfDocument.open(filePath);
-  try {
-    const pageCount = doc.getPageCount();
-    const pages = [];
-    for (let i = 0; i < pageCount; i++) {
-      pages.push(doc.extractText(i));
-    }
-    return pages;
-  } finally {
-    doc.close();
-  }
-}
-
-const pages = await extractAll("document.pdf");
-```
-
 ### Error handling
 
 All methods throw on failure. Catch with try/catch:
@@ -169,18 +130,15 @@ try {
 
 ## OCR & Auto Mode
 
-OCR ships in the prebuilt `pdf-oxide` native addon as of v0.3.52 — no
-`--build-from-source`. Install ONNX Runtime via npm, point at it once,
-then let `pdf_oxide` route per page (native text where present, OCR
-where the page is image-only, graceful fallback when OCR is
+OCR ships in the prebuilt `pdf-oxide` native addon — no
+`--build-from-source` and no native runtime required: the built-in engine
+reads pages on its own, and an installed `onnxruntime-node` (pointed at with
+`ORT_DYLIB_PATH`) is used instead when present, several times faster.
+Provision the models, then let `pdf_oxide` route per page (native text where present,
+OCR where the page is image-only, graceful fallback when OCR is
 unavailable):
 
 ```js
-import { createRequire } from 'node:module';
-const require = createRequire(import.meta.url);
-process.env.ORT_DYLIB_PATH = require.resolve(
-  'onnxruntime-node/bin/napi-v6/linux/x64/libonnxruntime.so.1');
-
 const px = await import('pdf-oxide');
 px.prefetchModels(['english']);                    // one-off provisioning
 
@@ -193,41 +151,39 @@ custom configs, the WebAssembly (`wasm-ocr`) build, and full
 per-binding recipes:
 **[OCR Guide](https://github.com/yfedoseev/pdf_oxide/blob/main/docs/OCR_GUIDE.md)**.
 
-## Other languages
+## Concurrency and async
 
-PDF Oxide ships the same Rust core through six bindings:
+Every `PdfDocument` call runs the native code on the calling thread and blocks it (and so the event loop) until it returns; the addon has no async work items. The `*Async` render methods (`renderPageFitAsync`, `renderPageWithOptionsAsync`, `renderToPixmapAsync`) return promises and serialise calls on one document, but still run on the calling thread.
 
-- **Rust** — `cargo add pdf_oxide` — see [docs.rs/pdf_oxide](https://docs.rs/pdf_oxide)
-- **Python** — `pip install pdf_oxide` — see [python/README.md](../python/README.md)
-- **Go** — `go get github.com/yfedoseev/pdf_oxide/go` — see [go/README.md](../go/README.md)
-- **C# / .NET** — `dotnet add package PdfOxide` — see [csharp/README.md](../csharp/README.md)
-- **WASM (browsers, Deno, Bun, edge runtimes)** — `npm install pdf-oxide-wasm` — see [wasm-pkg/README.md](../wasm-pkg/README.md)
+To keep the event loop free, run the work on `worker_threads`: `WorkerPool` (`js/src/workers/`) runs tasks on a pool of workers, each opening the document from its path, with a per-task timeout. A started native call cannot be cancelled. One document per worker is always safe; never share an editor or a builder across workers. See [`docs/BINDING_API_CONTRACT.md`](../docs/BINDING_API_CONTRACT.md#async-and-concurrency).
 
-A bug fix in the Rust core lands in every binding on the next release.
+## Examples
 
-## Documentation
+<!-- examples:begin -->
+- [`examples/javascript/01-extract-text`](../examples/javascript/01-extract-text) — open, extract-text
+- [`examples/javascript/02-convert-formats`](../examples/javascript/02-convert-formats) — convert
+- [`examples/javascript/03-create-pdf`](../examples/javascript/03-create-pdf) — create
+- [`examples/javascript/04-search-text`](../examples/javascript/04-search-text) — search
+- [`examples/javascript/05-extract-structured`](../examples/javascript/05-extract-structured) — extract-words, structured
+- [`examples/javascript/06-edit-document`](../examples/javascript/06-edit-document) — edit-redact, metadata
+- [`examples/javascript/07-forms-annotations`](../examples/javascript/07-forms-annotations) — forms, annotations
+- [`examples/javascript/09-new-features/encrypted_bytes`](../examples/javascript/09-new-features/encrypted_bytes) — open
+- [`examples/javascript/09-new-features/pkcs12_signing`](../examples/javascript/09-new-features/pkcs12_signing) — sign-verify
+- [`examples/javascript/09-new-features/compliance_validation`](../examples/javascript/09-new-features/compliance_validation) — validate
+- [`examples/javascript/09-new-features/page_extraction`](../examples/javascript/09-new-features/page_extraction) — merge-split
+<!-- examples:end -->
+
+## Platform notes
+
+The package ships a prebuilt addon per platform, so there is nothing to locate at run time; `NODE_ENV=development` or `NAPI_DEV` lets a source checkout fall back to a locally built addon (`build/Release`).
+
+### Documentation
 
 - **[Full Documentation](https://pdf.oxide.fyi)** — Complete documentation site
 - **[JavaScript Getting Started](https://pdf.oxide.fyi/docs/getting-started/javascript)** — Step-by-step Node.js guide
 - **[Main Repository](https://github.com/yfedoseev/pdf_oxide)** — Rust core, CLI, MCP server, all bindings
 - **[Performance Benchmarks](https://pdf.oxide.fyi/docs/performance)** — Full benchmark methodology and results
 - **[GitHub Issues](https://github.com/yfedoseev/pdf_oxide/issues)** — Bug reports and feature requests
-
-## Use Cases
-
-- **RAG / LLM pipelines** — Convert PDFs to clean Markdown for retrieval-augmented generation with LangChain.js, LlamaIndex.js, or any framework
-- **Document processing at scale** — Extract text, images, and metadata from thousands of PDFs in seconds
-- **Server-side PDF rendering** — Extract structured content for search indexing, archival, or transformation pipelines
-- **PDF generation** — Create invoices, reports, certificates, and templated documents programmatically
-- **PyMuPDF alternative** — MIT licensed, 5× faster, no AGPL restrictions, no Python required
-
-## Why I built this
-
-I needed PyMuPDF's speed without its AGPL license, and I needed it in more than one language. Nothing existed that ticked all three boxes — fast, MIT, multi-language — so I wrote it. The Rust core is what does the real work; the bindings for Python, Go, JS/TS, C#, and WASM are thin shells around the same code, so a bug fix in one lands in all of them. It now passes 100% of the veraPDF + Mozilla pdf.js + DARPA SafeDocs test corpora (3,830 PDFs) on every platform I've tested.
-
-If it's useful to you, a star on GitHub genuinely helps. If something's broken or missing, [open an issue](https://github.com/yfedoseev/pdf_oxide/issues) — I read all of them.
-
-— Yury
 
 ## License
 
@@ -243,7 +199,3 @@ Dual-licensed under [MIT](https://github.com/yfedoseev/pdf_oxide/blob/main/LICEN
   url = {https://github.com/yfedoseev/pdf_oxide}
 }
 ```
-
----
-
-**JavaScript** + **TypeScript** + **Rust core** | MIT / Apache-2.0 | 100% pass rate on 3,830 PDFs | 0.8ms mean | 5× faster than the industry leaders

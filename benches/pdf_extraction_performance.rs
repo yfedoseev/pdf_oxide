@@ -8,9 +8,9 @@
 //! ## Baseline Performance
 //!
 //! Baseline measurements before quality improvements:
-//! - arxiv_2510.21165v1.pdf: ~45ms
-//! - arxiv_2510.21912v1.pdf: ~52ms
-//! - arxiv_2510.22293v1.pdf: ~38ms
+//! - paper_1.pdf: ~45ms
+//! - paper_2.pdf: ~52ms
+//! - paper_3.pdf: ~38ms
 //! - cfr_excerpt.pdf: ~15ms
 //! - Mixed PDFs (5 files): ~35ms average
 //!
@@ -31,15 +31,15 @@ fn get_test_pdfs() -> Vec<(String, PathBuf)> {
     vec![
         (
             "academic_1".to_string(),
-            PathBuf::from("tests/fixtures/regression/academic/arxiv_2510.21165v1.pdf"),
+            PathBuf::from("tests/fixtures/regression/academic/paper_1.pdf"),
         ),
         (
             "academic_2".to_string(),
-            PathBuf::from("tests/fixtures/regression/academic/arxiv_2510.21912v1.pdf"),
+            PathBuf::from("tests/fixtures/regression/academic/paper_2.pdf"),
         ),
         (
             "academic_3".to_string(),
-            PathBuf::from("tests/fixtures/regression/academic/arxiv_2510.22293v1.pdf"),
+            PathBuf::from("tests/fixtures/regression/academic/paper_3.pdf"),
         ),
         (
             "government".to_string(),

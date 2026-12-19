@@ -69,13 +69,13 @@ namespace PdfOxide.Tests
         }
 
         [Fact]
-        public void Verify_CurrentlyUnsupported()
+        public void Verify_OfABareTstInfo_HasNoVerdictToGive()
         {
             try
             {
                 using var ts = Timestamp.Parse(BareTstInfo);
-                // Contract pin: TSA-token signature verification is not
-                // yet wired on the Rust side, so Verify() surfaces as
+                // A bare TSTInfo has no CMS wrapper and so no TSA signature to
+                // check: Verify() has no verdict to give and surfaces as
                 // UnsupportedFeatureException via ExceptionMapper.
                 Assert.Throws<UnsupportedFeatureException>(() => ts.Verify());
             }

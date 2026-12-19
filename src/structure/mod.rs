@@ -41,6 +41,8 @@
 
 pub mod article_threads;
 pub mod converter;
+pub mod layout_attributes;
+mod parent_lookup;
 mod parser;
 pub mod spatial_table_detector;
 pub mod table_extractor;
@@ -49,21 +51,25 @@ pub mod types;
 
 pub use article_threads::{parse_article_threads, ArticleThread, Bead};
 pub use converter::StructureConverter;
-pub use parser::{parse_structure_tree, parse_structure_tree_with_budget};
+pub use parent_lookup::ParentElement;
+pub(crate) use parser::parse_structure_tree_of_document_content;
+pub use parser::{parse_structure_tree, parse_structure_tree_with_budget, structure_element_by_id};
 pub use spatial_table_detector::{
     detect_tables_from_spans, DetectedTable, SpatialTableDetector, TableDetectionConfig,
 };
 pub use table_extractor::{
     extract_table, extract_table_from_spans, extract_table_from_spans_on_page,
-    extract_table_on_page, find_table_elements, find_table_elements_all_pages, Table, TableCell,
-    TableRow,
+    extract_table_on_page, find_table_elements, find_table_elements_all_pages, CellScope, Table,
+    TableCell, TableRow, TaggedCellInfo, TaggedTableInfo,
 };
 pub use traversal::{
-    extract_reading_order, traverse_structure_tree, traverse_structure_tree_all_pages, ListRole,
-    OrderedContent,
+    extract_reading_order, traverse_structure_tree, traverse_structure_tree_all_pages, CellBox,
+    Edges4, InlineLayout, ListNumbering, ListRole, OrderedContent, RubyPart, StructContainer,
+    TableBorder,
 };
+pub use types::{is_object_reference_mcid, is_valid_language_tag, object_reference_mcid};
 pub(crate) use types::{resolve_mcid_key, unambiguous_mcid_scopes};
 pub use types::{
-    ActualTextIndex, MarkInfo, McidScope, ParentTree, StructChild, StructElem, StructTreeRoot,
-    StructType,
+    ActualTextIndex, MarkInfo, McidScope, ParentTree, StructChild, StructElem, StructObjectKind,
+    StructTreeRoot, StructType,
 };

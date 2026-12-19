@@ -630,7 +630,7 @@ namespace PdfOxide.Core
             return this;
         }
 
-        // --- v0.3.39 primitives (#393) -------------------------------------
+        // --- v0.3.39 primitives -------------------------------------
 
         /// <summary>
         /// Draw a stroked rectangle with caller-supplied line width
@@ -735,7 +735,7 @@ namespace PdfOxide.Core
         /// the current <see cref="Font(string, float)"/> size and an
         /// average-glyph-width factor of 0.5 (0.6 for monospaced
         /// font names). Accurate per-glyph measurement is tracked as
-        /// a follow-up to #393. The signature is stable — consuming
+        /// a follow-up to the table primitives. The signature is stable — consuming
         /// code will transparently get exact measurements once the
         /// FFI lands.
         /// </remarks>
@@ -759,7 +759,7 @@ namespace PdfOxide.Core
         /// etc.) are NOT tracked. Returns <c>float.NaN</c> if the
         /// caller has not invoked <see cref="At(float, float)"/> yet.
         /// A precise FFI query is planned alongside the streaming
-        /// Table surface (#393 step 6.5).
+        /// Table surface.
         /// </remarks>
         public float RemainingSpace()
         {
@@ -918,6 +918,9 @@ namespace PdfOxide.Core
         {
             ObjectDisposedException.ThrowIf(_done, this);
             var rc = NativeMethods.PdfPageBuilderDone(_handle, out var ec);
+            // A commit that fails leaves the handle ours to free.
+            if (rc != 0)
+                NativeMethods.PdfPageBuilderFree(_handle);
             _done = true;
             _parent.ClearOpenPage();
             _handle = IntPtr.Zero;

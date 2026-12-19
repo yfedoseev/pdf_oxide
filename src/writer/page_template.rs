@@ -336,12 +336,12 @@ pub struct PlaceholderContext {
 impl PlaceholderContext {
     /// Create a new context with current date/time.
     pub fn new(page_number: usize, total_pages: usize) -> Self {
-        let now = chrono::Local::now();
+        let (date, time) = crate::pdf_date::local_date_and_time_now();
         Self {
             page_number,
             total_pages,
-            date: now.format("%Y-%m-%d").to_string(),
-            time: now.format("%H:%M").to_string(),
+            date,
+            time,
             title: String::new(),
             author: String::new(),
         }

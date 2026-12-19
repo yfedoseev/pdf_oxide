@@ -9,6 +9,7 @@ use crate::object::{Object, ObjectRef};
 
 /// A form field extracted from a PDF AcroForm.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct FormField {
     /// Field name from /T key
     pub name: String,
@@ -40,6 +41,55 @@ pub struct FormField {
     pub border_style: Option<BorderStyle>,
     /// Appearance characteristics from /MK key
     pub appearance_chars: Option<AppearanceCharacteristics>,
+    /// A choice field's options from /Opt (Table 231), in order.
+    pub options: Vec<ChoiceOption>,
+    /// A list box's first visible option, from /TI (Table 231).
+    pub top_index: Option<u32>,
+    /// The selected options' indices into `options`, from /I (Table 231).
+    pub selected_indices: Vec<u32>,
+    /// The field's mapping name for data export, from /TM (Table 220).
+    pub mapping_name: Option<String>,
+    /// The rich-text (XHTML) value, from /RV (§12.7.3.4, Table 222), as
+    /// written: a text string, or a stream's text.
+    pub rich_value: Option<String>,
+    /// The default style string for rich text, from /DS (Table 222).
+    pub default_style: Option<String>,
+}
+
+impl FormField {
+    /// The number of cells of a comb field (Table 228: the Comb flag, bit 25
+    /// of `/Ff`, with a `/MaxLen`): the field is that many equally spaced
+    /// positions, one character in each. `None` for any other field, and for a
+    /// field that also sets Multiline, Password or FileSelect, which the Comb
+    /// flag is meaningful only without.
+    pub fn comb_cells(&self) -> Option<u32> {
+        if self.field_type != FieldType::Text {
+            return None;
+        }
+        comb_cells(self.flags.unwrap_or(0), self.max_length)
+    }
+}
+
+/// The cells of a text field with flags `flags` and `/MaxLen` `max_len`
+/// (Table 228), see [`FormField::comb_cells`].
+pub(crate) fn comb_cells(flags: u32, max_len: Option<u32>) -> Option<u32> {
+    use field_flags::{COMB, MULTILINE, PASSWORD};
+    const FILE_SELECT: u32 = 1 << 20;
+    if flags & COMB == 0 || flags & (MULTILINE | PASSWORD | FILE_SELECT) != 0 {
+        return None;
+    }
+    max_len.filter(|&n| n > 0)
+}
+
+/// One option of a choice field (Table 231 /Opt): the value exported when it
+/// is chosen, and the text shown for it. An option given as a single string
+/// is both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceOption {
+    /// The export value.
+    pub export: String,
+    /// The text shown.
+    pub display: String,
 }
 
 /// Field type from /FT key in field dictionary.
@@ -79,8 +129,9 @@ pub struct BorderStyle {
     pub width: f32,
     /// Border style type
     pub style: BorderStyleType,
-    /// Dash pattern for dashed borders
-    pub dash_array: Option<Vec<u32>>,
+    /// Dash pattern for dashed borders, in points (Table 166 `/D`, default
+    /// `[3]` for a dashed style)
+    pub dash_array: Option<Vec<f32>>,
 }
 
 impl Default for BorderStyle {
@@ -198,6 +249,40 @@ pub mod field_flags {
 /// AcroForm extractor.
 pub struct FormExtractor;
 
+/// How deep a form field tree may nest before the walk stops.
+///
+/// **This limit is ours, not the specification's**: §12.7.3.1 does not bound
+/// the depth of `/Kids`. It exists so a tree that reaches itself ends.
+const MAX_FIELD_DEPTH: usize = 64;
+/// The most field-tree nodes one read of a document's fields visits.
+const MAX_FIELD_NODES: usize = 1 << 20;
+
+/// The inheritable entries in force at a field (ISO 32000-1:2008 Table 220,
+/// §12.7.3.3, Table 229): the nearest ancestor's, unless the field sets its
+/// own.
+#[derive(Clone, Default)]
+struct Inherited {
+    values: Vec<(&'static str, Object)>,
+}
+
+impl Inherited {
+    const KEYS: [&'static str; 7] = ["FT", "Ff", "V", "DV", "DA", "Q", "MaxLen"];
+
+    fn get(&self, key: &str) -> Option<&Object> {
+        self.values.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+    }
+
+    fn set(&mut self, key: &str, value: Object) {
+        let Some(&key) = Self::KEYS.iter().find(|k| **k == key) else {
+            return;
+        };
+        match self.values.iter_mut().find(|(k, _)| *k == key) {
+            Some(slot) => slot.1 = value,
+            None => self.values.push((key, value)),
+        }
+    }
+}
+
 impl FormExtractor {
     /// Helper function to resolve an Object (handles indirect references).
     ///
@@ -210,35 +295,9 @@ impl FormExtractor {
         }
     }
 
-    /// Decode a PDF string that may be UTF-16BE (with BOM) or PDFDocEncoding.
-    ///
-    /// Per ISO 32000-1:2008, Section 7.9.2.2 - Text String Type:
-    /// - If bytes start with 0xFE 0xFF, the string is UTF-16BE with BOM
-    /// - Otherwise, it's PDFDocEncoding (superset of ISO Latin-1)
+    /// Decode a text string (§7.9.2.2) with the crate's one decoder.
     fn decode_text_string(bytes: &[u8]) -> Option<String> {
-        if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-            // UTF-16BE with BOM
-            let utf16_bytes = &bytes[2..]; // Skip BOM
-
-            // Convert bytes to u16 pairs (big-endian)
-            let utf16_pairs: Vec<u16> = utf16_bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
-                .collect();
-
-            String::from_utf16(&utf16_pairs).ok()
-        } else {
-            // PDFDocEncoding - use proper character mapping
-            // ISO 32000-1:2008, Appendix D.2, Table D.2
-            Some(
-                bytes
-                    .iter()
-                    .filter_map(|&b| crate::fonts::font_dict::pdfdoc_encoding_lookup(b))
-                    .collect(),
-            )
-        }
+        Some(crate::text_string::decode_text_string(bytes))
     }
 
     /// Extract all form fields from a PDF document.
@@ -272,6 +331,9 @@ impl FormExtractor {
     /// # Ok::<(), pdf_oxide::error::Error>(())
     /// ```
     pub fn extract_fields(doc: &PdfDocument) -> Result<Vec<FormField>> {
+        // Field names and values are encrypted strings: a locked document
+        // refuses.
+        doc.require_strings_readable()?;
         // Get document catalog
         let catalog = doc.catalog()?;
         let catalog_dict = catalog
@@ -308,10 +370,39 @@ impl FormExtractor {
             .as_array()
             .ok_or_else(|| Error::InvalidPdf("AcroForm /Fields is not an array".to_string()))?;
 
-        // Extract fields recursively
+        // §12.7.3.3: the interactive form dictionary's /DA and /Q are the
+        // document-wide defaults for variable text.
+        let mut defaults = Inherited::default();
+        for key in ["DA", "Q"] {
+            if let Some(value) = acroform_dict.get(key) {
+                defaults.set(key, Self::resolve_object(doc, value)?);
+            }
+        }
+
+        // Extract fields recursively, each field once. The fields without a
+        // /Parent are walked first: a field the array also lists beside its
+        // parent is then reached through the parent, which gives its full
+        // name and the values it inherits (§12.7.3.2).
         let mut result = Vec::new();
-        for field_ref in fields_array {
-            Self::extract_field_recursive(doc, field_ref, "", &mut result)?;
+        let mut visited = std::collections::HashSet::new();
+        let has_parent = |f: &Object| {
+            Self::resolve_object(doc, f)
+                .ok()
+                .and_then(|o| o.as_dict().map(|d| d.contains_key("Parent")))
+                .unwrap_or(false)
+        };
+        let mut ordered: Vec<&Object> = fields_array.iter().filter(|f| !has_parent(f)).collect();
+        ordered.extend(fields_array.iter().filter(|f| has_parent(f)));
+        for field_ref in ordered {
+            Self::extract_field_recursive(
+                doc,
+                field_ref,
+                "",
+                &defaults,
+                0,
+                &mut visited,
+                &mut result,
+            )?;
         }
 
         Ok(result)
@@ -335,10 +426,37 @@ impl FormExtractor {
         doc: &PdfDocument,
         field_ref: &Object,
         parent_name: &str,
+        parent: &Inherited,
+        depth: usize,
+        visited: &mut std::collections::HashSet<crate::object::ObjectRef>,
         result: &mut Vec<FormField>,
     ) -> Result<()> {
+        // A /Kids chain that leads back to itself would recurse until the
+        // stack ran out.
+        if depth > MAX_FIELD_DEPTH {
+            log::warn!("form field tree is nested deeper than {MAX_FIELD_DEPTH} levels; skipped");
+            return Ok(());
+        }
         // Capture object reference for later modification support
         let object_ref = field_ref.as_reference();
+        // The field tree is a tree (§12.7.3.1): a field named twice — twice in
+        // one /Kids array, as its own kid, or in /Fields and under a parent —
+        // is read once, where it is first reached. Followed every time, a
+        // field listing itself twice made calls doubling at every level of
+        // the depth cap.
+        if let Some(r) = object_ref {
+            if !visited.insert(r) {
+                return Ok(());
+            }
+        }
+        // A field written inline has no object number to remember; the walk
+        // as a whole is bounded instead, so nesting cannot multiply it.
+        if visited.len() + result.len() > MAX_FIELD_NODES {
+            log::warn!(
+                "form field tree has more than {MAX_FIELD_NODES} nodes; the rest is skipped"
+            );
+            return Ok(());
+        }
 
         // Resolve field dictionary
         let field = Self::resolve_object(doc, field_ref)?;
@@ -346,6 +464,16 @@ impl FormExtractor {
             Some(d) => d,
             None => return Ok(()), // Skip if not a dictionary
         };
+
+        // §12.7.3.1, Table 220, and §12.7.3.3: FT, Ff, V, DV, DA, Q and
+        // MaxLen a field leaves out are its nearest ancestor's (DA and Q
+        // falling back to the AcroForm's).
+        let mut inherited = parent.clone();
+        for key in Inherited::KEYS {
+            if let Some(value) = field_dict.get(key) {
+                inherited.set(key, Self::resolve_object(doc, value)?);
+            }
+        }
 
         // Get field name from /T (partial name)
         let partial_name = field_dict
@@ -371,27 +499,46 @@ impl FormExtractor {
         // AcroForms by 15–30% (parent dictionaries for grouped
         // fields like multi-digit SSN boxes have /T but no /FT —
         // pypdf surfaces them, we did not).
-        let has_kids = if let Some(kids_ref) = field_dict.get("Kids") {
-            let kids = Self::resolve_object(doc, kids_ref)?;
+        if let Some(kids_ref) = field_dict.get("Kids") {
+            // An indirect /Kids array reached again (an inline kid naming its
+            // parent's array) is not walked twice; the field itself is still
+            // read below.
+            let walked_before = kids_ref.as_reference().is_some_and(|r| !visited.insert(r));
+            let kids = if walked_before {
+                Object::Null
+            } else {
+                Self::resolve_object(doc, kids_ref)?
+            };
             if let Some(kids_array) = kids.as_array() {
                 for kid_ref in kids_array {
-                    Self::extract_field_recursive(doc, kid_ref, &full_name, result)?;
+                    Self::extract_field_recursive(
+                        doc,
+                        kid_ref,
+                        &full_name,
+                        &inherited,
+                        depth + 1,
+                        visited,
+                        result,
+                    )?;
                 }
-                true
-            } else {
-                false
             }
-        } else {
-            false
-        };
+        }
 
-        // Extract field type
-        let field_type = field_dict
-            .get("FT")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .and_then(|obj| obj.as_name().map(|s| s.to_string()))
-            .map(|name| Self::parse_field_type(&name))
-            .unwrap_or(FieldType::Unknown("".to_string()));
+        // Extract field type. Whether the dictionary is a field of its own is
+        // decided by its own /FT and /T (a kid with neither is a widget of its
+        // parent); the type it reports is the inherited one.
+        let field_type_of = |ft: Option<&Object>| {
+            ft.and_then(|obj| obj.as_name().map(|s| s.to_string()))
+                .map(|name| Self::parse_field_type(&name))
+                .unwrap_or(FieldType::Unknown("".to_string()))
+        };
+        let own_field_type = field_type_of(
+            field_dict
+                .get("FT")
+                .and_then(|obj| Self::resolve_object(doc, obj).ok())
+                .as_ref(),
+        );
+        let field_type = field_type_of(inherited.get("FT"));
 
         // only skip the parent when it has NEITHER /FT
         // NOR /T. A parent with /T but no /FT (logical grouping like
@@ -399,22 +546,30 @@ impl FormExtractor {
         // results, matching pypdf's behaviour. The terminal kids that
         // already got their own row carry the actual /V (checkbox
         // /Off/Yes state).
-        let no_ft = matches!(field_type, FieldType::Unknown(ref s) if s.is_empty());
-        if no_ft && (has_kids && partial_name.is_empty()) {
-            // Truly anonymous parent with no /T — nothing to surface.
-            return Ok(());
-        }
-        if no_ft && !has_kids && partial_name.is_empty() {
-            // Leaf without /FT or /T — skip.
+        // A dictionary with neither its own /FT nor a /T is not a field of
+        // its own: an anonymous parent, or a widget of its parent field
+        // (which inherits /FT from it but is not a second field).
+        let own_ft = !matches!(own_field_type, FieldType::Unknown(ref s) if s.is_empty());
+        if !own_ft && partial_name.is_empty() {
             return Ok(());
         }
 
         // Extract field value
-        let value = field_dict
+        let value = inherited
             .get("V")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .map(|obj| Self::parse_field_value(&obj, &field_type))
+            .map(|obj| Self::parse_field_value(obj, &field_type))
             .unwrap_or(FieldValue::None);
+        // A button with no /V may still show a state: its widget's /AS is
+        // the appearance the page draws (§12.5.5), and a producer that sets
+        // only that has checked the box all the same.
+        let value = match value {
+            FieldValue::None if field_type == FieldType::Button => {
+                Self::widget_appearance_state(doc, field_dict)
+                    .map(|state| Self::parse_field_value(&Object::Name(state), &field_type))
+                    .unwrap_or(FieldValue::None)
+            },
+            v => v,
+        };
 
         // Extract tooltip
         let tooltip = field_dict
@@ -423,8 +578,26 @@ impl FormExtractor {
             .and_then(|obj| obj.as_string().map(|s| s.to_vec()))
             .and_then(|bytes| Self::decode_text_string(&bytes));
 
+        // §12.7.3.1: /Rect, /BS and /MK are widget entries. A field that is
+        // not its own widget takes them from its first widget kid.
+        let kid_widget: Option<std::collections::HashMap<String, Object>> =
+            if field_dict.contains_key("Rect") {
+                None
+            } else {
+                field_dict
+                    .get("Kids")
+                    .and_then(|k| Self::resolve_object(doc, k).ok())
+                    .and_then(|k| k.as_array().cloned())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|k| Self::resolve_object(doc, k).ok())
+                    .filter_map(|k| k.as_dict().cloned())
+                    .find(|k| k.get("Subtype").and_then(Object::as_name) == Some("Widget"))
+            };
+        let widget_dict = kid_widget.as_ref().unwrap_or(field_dict);
+
         // Extract field bounds from /Rect [x1, y1, x2, y2]
-        let bounds = field_dict
+        let bounds = widget_dict
             .get("Rect")
             .and_then(|obj| Self::resolve_object(doc, obj).ok())
             .and_then(|obj| obj.as_array().cloned())
@@ -439,63 +612,113 @@ impl FormExtractor {
                         }?;
                         coords.push(val);
                     }
-                    Some([coords[0], coords[1], coords[2], coords[3]])
+                    // §7.9.5: a widget's /Rect may give either diagonal, and
+                    // these bounds are public API.
+                    Some(crate::geometry::normalized_corners(
+                        coords[0], coords[1], coords[2], coords[3],
+                    ))
                 } else {
                     None
                 }
             });
 
         // Extract field flags /Ff
-        let flags = field_dict
-            .get("Ff")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .and_then(|obj| match obj {
-                Object::Integer(i) => Some(i as u32),
-                _ => None,
-            });
+        let flags = inherited.get("Ff").and_then(|obj| match obj {
+            Object::Integer(i) => u32::try_from(*i).ok(),
+            _ => None,
+        });
 
         // Extract default value /DV
-        let default_value = field_dict
+        let default_value = inherited
             .get("DV")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .map(|obj| Self::parse_field_value(&obj, &field_type));
+            .map(|obj| Self::parse_field_value(obj, &field_type));
 
         // Extract max length /MaxLen (text fields only)
-        let max_length = field_dict
-            .get("MaxLen")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .and_then(|obj| match obj {
-                Object::Integer(i) => Some(i as u32),
-                _ => None,
-            });
+        let max_length = inherited.get("MaxLen").and_then(|obj| match obj {
+            Object::Integer(i) => u32::try_from(*i).ok(),
+            _ => None,
+        });
 
         // Extract text alignment /Q (0=left, 1=center, 2=right)
-        let alignment = field_dict
-            .get("Q")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .and_then(|obj| match obj {
-                Object::Integer(i) => Some(i as u32),
-                _ => None,
-            });
+        let alignment = inherited.get("Q").and_then(|obj| match obj {
+            Object::Integer(i) => u32::try_from(*i).ok(),
+            _ => None,
+        });
 
         // Extract default appearance /DA
-        let default_appearance = field_dict
+        let default_appearance = inherited
             .get("DA")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
             .and_then(|obj| obj.as_string().map(|s| s.to_vec()))
             .and_then(|bytes| Self::decode_text_string(&bytes));
 
         // Extract border style /BS
-        let border_style = field_dict
+        let border_style = widget_dict
             .get("BS")
             .and_then(|obj| Self::resolve_object(doc, obj).ok())
             .and_then(|obj| Self::parse_border_style(&obj));
 
         // Extract appearance characteristics /MK
-        let appearance_chars = field_dict
+        let appearance_chars = widget_dict
             .get("MK")
             .and_then(|obj| Self::resolve_object(doc, obj).ok())
             .and_then(|obj| Self::parse_appearance_characteristics(doc, &obj));
+
+        // Table 231: /Opt holds text strings or [export display] pairs.
+        let text = |o: &Object| {
+            Self::resolve_object(doc, o)
+                .ok()
+                .and_then(|o| o.as_string().map(|s| s.to_vec()))
+                .and_then(|b| Self::decode_text_string(&b))
+        };
+        let options: Vec<ChoiceOption> = field_dict
+            .get("Opt")
+            .and_then(|obj| Self::resolve_object(doc, obj).ok())
+            .and_then(|obj| obj.as_array().cloned())
+            .map(|opts| {
+                opts.iter()
+                    .filter_map(|opt| match Self::resolve_object(doc, opt).ok()? {
+                        Object::Array(pair) if pair.len() == 2 => Some(ChoiceOption {
+                            export: text(&pair[0])?,
+                            display: text(&pair[1])?,
+                        }),
+                        other => text(&other).map(|t| ChoiceOption {
+                            export: t.clone(),
+                            display: t,
+                        }),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let index = |o: &Object| match o {
+            Object::Integer(i) => u32::try_from(*i).ok(),
+            _ => None,
+        };
+        let top_index = field_dict
+            .get("TI")
+            .and_then(|obj| Self::resolve_object(doc, obj).ok())
+            .and_then(|obj| index(&obj));
+        let selected_indices = field_dict
+            .get("I")
+            .and_then(|obj| Self::resolve_object(doc, obj).ok())
+            .and_then(|obj| obj.as_array().cloned())
+            .map(|a| a.iter().filter_map(index).collect())
+            .unwrap_or_default();
+        let mapping_name = field_dict.get("TM").and_then(text);
+        // §12.7.3.4: /RV is a text string or a stream of text.
+        let rich_value =
+            field_dict
+                .get("RV")
+                .and_then(|obj| match Self::resolve_object(doc, obj).ok()? {
+                    stream @ Object::Stream { .. } => {
+                        let bytes = stream.decode_stream_data().ok()?;
+                        Some(
+                            Self::decode_text_string(&bytes)
+                                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()),
+                        )
+                    },
+                    other => text(&other),
+                });
+        let default_style = field_dict.get("DS").and_then(text);
 
         // Create form field
         let form_field = FormField {
@@ -513,6 +736,12 @@ impl FormExtractor {
             default_appearance,
             border_style,
             appearance_chars,
+            options,
+            top_index,
+            selected_indices,
+            mapping_name,
+            rich_value,
+            default_style,
         };
 
         result.push(form_field);
@@ -544,10 +773,30 @@ impl FormExtractor {
             Object::Name(name) => {
                 // Name value (for radio buttons, choice fields)
                 if *field_type == FieldType::Button {
-                    // For checkboxes, common values are /Yes or /Off
+                    // `/Off` is the only reserved off-state name.
+                    //
+                    // §12.7.4.2.3 (`pdf.md:29113`): "The appearance for the off
+                    // state is optional but, if present, **shall** be stored in
+                    // the appearance dictionary under the name **Off**. **Yes**
+                    // **should** be used as the name for the on state." `Off` is
+                    // a *shall*; `Yes` is only a *should*, so the on-state name
+                    // is the producer's choice.
+                    //
+                    // And `pdf.md:29117`: "The **V** entry … holds a name object
+                    // representing the check box's **appearance state**, which
+                    // shall be used to select the appropriate appearance from
+                    // the appearance dictionary." `/V` is an appearance-state
+                    // selector, not a boolean — the value is meaningful *as a
+                    // name*, which is what `FieldValue::Name` carries.
+                    //
+                    // `"No"` used to sit in the off arm beside `"Off"`, a guess
+                    // at English semantics where the spec reserves exactly one
+                    // name. A checkbox whose on-state export value is `/No` then
+                    // read as `Boolean(false)` — indistinguishable from an
+                    // unanswered field.
                     if name == "Yes" || name == "On" {
                         FieldValue::Boolean(true)
-                    } else if name == "No" || name == "Off" {
+                    } else if name == "Off" {
                         FieldValue::Boolean(false)
                     } else {
                         FieldValue::Name(name.clone())
@@ -576,8 +825,38 @@ impl FormExtractor {
         }
     }
 
+    /// The appearance state a button's widgets show: the first `/AS` that is
+    /// not `Off`, else `Off` when a widget states one. The field may be its
+    /// own widget, or its widgets may be its kids.
+    fn widget_appearance_state(
+        doc: &PdfDocument,
+        field_dict: &std::collections::HashMap<String, Object>,
+    ) -> Option<String> {
+        let own = field_dict
+            .get("AS")
+            .and_then(|a| a.as_name())
+            .map(str::to_string);
+        let kids = field_dict
+            .get("Kids")
+            .and_then(|k| Self::resolve_object(doc, k).ok())
+            .and_then(|k| k.as_array().cloned())
+            .unwrap_or_default();
+        let states = own.into_iter().chain(kids.iter().filter_map(|kid| {
+            let kid = Self::resolve_object(doc, kid).ok()?;
+            kid.as_dict()?.get("AS")?.as_name().map(str::to_string)
+        }));
+        let mut seen_off = false;
+        for state in states {
+            if state != "Off" {
+                return Some(state);
+            }
+            seen_off = true;
+        }
+        seen_off.then(|| "Off".to_string())
+    }
+
     /// Parse border style from /BS dictionary.
-    fn parse_border_style(obj: &Object) -> Option<BorderStyle> {
+    pub(crate) fn parse_border_style(obj: &Object) -> Option<BorderStyle> {
         let dict = obj.as_dict()?;
 
         let width = dict
@@ -595,14 +874,21 @@ impl FormExtractor {
             .map(BorderStyleType::from_pdf_name)
             .unwrap_or(BorderStyleType::Solid);
 
-        let dash_array = dict.get("D").and_then(|o| o.as_array()).map(|arr| {
-            arr.iter()
-                .filter_map(|item| match item {
-                    Object::Integer(i) => Some(*i as u32),
-                    _ => None,
-                })
-                .collect()
-        });
+        // Table 166: dash lengths are numbers, and /D defaults to [3] for a
+        // dashed border.
+        let dash_array = dict
+            .get("D")
+            .and_then(|o| o.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| match item {
+                        Object::Integer(i) => Some(*i as f32),
+                        Object::Real(f) => Some(*f as f32),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .or_else(|| (style == BorderStyleType::Dashed).then(|| vec![3.0]));
 
         Some(BorderStyle {
             width,
@@ -705,9 +991,18 @@ impl FormExtractor {
     /// FormExtractor::export_fdf(&mut doc, "form_data.fdf")?;
     /// ```
     pub fn export_fdf(doc: &PdfDocument, output_path: impl AsRef<std::path::Path>) -> Result<()> {
-        let fields = Self::extract_fields(doc)?;
-        let writer = crate::fdf::FdfWriter::from_fields(fields);
-        writer.write_to_file(output_path)
+        std::fs::write(output_path, Self::fdf_bytes(doc)?)?;
+        Ok(())
+    }
+
+    /// The document's form field data as FDF bytes, built in memory.
+    pub fn fdf_bytes(doc: &PdfDocument) -> Result<Vec<u8>> {
+        crate::fdf::FdfWriter::from_fields(Self::extract_fields(doc)?).to_bytes()
+    }
+
+    /// The document's form field data as XFDF bytes, built in memory.
+    pub fn xfdf_bytes(doc: &PdfDocument) -> Result<Vec<u8>> {
+        Ok(crate::fdf::XfdfWriter::from_fields(Self::extract_fields(doc)?).to_bytes())
     }
 
     /// Export form field data to XFDF format.
@@ -729,15 +1024,61 @@ impl FormExtractor {
     /// FormExtractor::export_xfdf(&mut doc, "form_data.xfdf")?;
     /// ```
     pub fn export_xfdf(doc: &PdfDocument, output_path: impl AsRef<std::path::Path>) -> Result<()> {
-        let fields = Self::extract_fields(doc)?;
-        let writer = crate::fdf::XfdfWriter::from_fields(fields);
-        writer.write_to_file(output_path)
+        std::fs::write(output_path, Self::xfdf_bytes(doc)?)?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A field whose widget is a kid takes /Rect, /MK and /BS from it.
+    #[test]
+    fn test_widget_entries_from_a_kid_widget() {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] /Annots [5 0 R] >>",
+            "<< /FT /Tx /T (f) /Kids [5 0 R] >>",
+            "<< /Parent 4 0 R /Subtype /Widget /Rect [1 2 3 4] /BS << /W 3 >> >>",
+        ];
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        let doc = crate::document::PdfDocument::from_bytes(pdf).unwrap();
+        let fields = FormExtractor::extract_fields(&doc).unwrap();
+        let f = fields.iter().find(|f| f.full_name == "f").unwrap();
+        assert_eq!(f.bounds, Some([1.0, 2.0, 3.0, 4.0]));
+        assert_eq!(f.border_style.as_ref().map(|b| b.width), Some(3.0));
+    }
+
+    /// A field's own entry overrides its ancestor's; the others are kept,
+    /// and keys outside the inheritable set are not recorded.
+    #[test]
+    fn test_inherited_entries_overlay_by_key() {
+        let mut parent = Inherited::default();
+        parent.set("FT", Object::Name("Tx".to_string()));
+        parent.set("Q", Object::Integer(1));
+        let mut child = parent.clone();
+        child.set("Q", Object::Integer(2));
+        child.set("Opt", Object::Integer(9));
+        assert_eq!(child.get("FT"), Some(&Object::Name("Tx".to_string())));
+        assert_eq!(child.get("Q"), Some(&Object::Integer(2)));
+        assert_eq!(parent.get("Q"), Some(&Object::Integer(1)));
+        assert_eq!(child.get("Opt"), None);
+    }
 
     #[test]
     fn test_parse_field_type() {
@@ -746,6 +1087,71 @@ mod tests {
         assert_eq!(FormExtractor::parse_field_type("Ch"), FieldType::Choice);
         assert_eq!(FormExtractor::parse_field_type("Sig"), FieldType::Signature);
         assert!(matches!(FormExtractor::parse_field_type("Unknown"), FieldType::Unknown(_)));
+    }
+
+    /// A selected button whose export value is `/No` reports that value, not
+    /// `Boolean(false)`.
+    ///
+    /// §12.7.4.2.3 reserves exactly one off-state name: the off appearance
+    /// "shall be stored … under the name **Off**", while "**Yes** **should** be
+    /// used as the name for the on state". `Off` is a *shall*, `Yes` only a
+    /// *should* — so `/No` is as legitimate an on-state as `/Yes`, and `/V` is
+    /// an appearance-state selector rather than a boolean.
+    #[test]
+    fn test_a_selected_no_button_reports_its_export_value() {
+        let obj = Object::Name("No".to_string());
+        let value = FormExtractor::parse_field_value(&obj, &FieldType::Button);
+        assert!(
+            matches!(value, FieldValue::Name(ref n) if n == "No"),
+            "a /No on-state must keep its name, not collapse to false: {value:?}"
+        );
+    }
+
+    /// Only `/Off` means unselected. Every other name is an export value.
+    #[test]
+    fn test_only_off_means_unselected() {
+        let off =
+            FormExtractor::parse_field_value(&Object::Name("Off".to_string()), &FieldType::Button);
+        assert!(matches!(off, FieldValue::Boolean(false)), "{off:?}");
+
+        for name in ["No", "Nein", "2", "Choice1", "off"] {
+            let v = FormExtractor::parse_field_value(
+                &Object::Name(name.to_string()),
+                &FieldType::Button,
+            );
+            assert!(
+                matches!(v, FieldValue::Name(ref n) if n == name),
+                "/{name} is an export value, not the reserved off state: {v:?}"
+            );
+        }
+    }
+
+    /// The guard against over-fixing: existing callers depend on the two
+    /// conventional on-state names still reporting true.
+    #[test]
+    fn test_yes_and_on_still_report_true() {
+        for name in ["Yes", "On"] {
+            let v = FormExtractor::parse_field_value(
+                &Object::Name(name.to_string()),
+                &FieldType::Button,
+            );
+            assert!(matches!(v, FieldValue::Boolean(true)), "/{name}: {v:?}");
+        }
+    }
+
+    /// The assertion the issue is actually about: a selected `/No` must be
+    /// distinguishable from a field nobody answered.
+    #[test]
+    fn test_an_unset_button_is_distinguishable_from_a_selected_no() {
+        let selected =
+            FormExtractor::parse_field_value(&Object::Name("No".to_string()), &FieldType::Button);
+        let unset =
+            FormExtractor::parse_field_value(&Object::Name("Off".to_string()), &FieldType::Button);
+        assert_ne!(
+            format!("{selected:?}"),
+            format!("{unset:?}"),
+            "a selected /No and an unanswered field must not read the same"
+        );
     }
 
     #[test]
@@ -799,6 +1205,12 @@ mod tests {
             alignment: None,
             default_appearance: None,
             border_style: None,
+            options: Vec::new(),
+            top_index: None,
+            selected_indices: Vec::new(),
+            mapping_name: None,
+            rich_value: None,
+            default_style: None,
             appearance_chars: None,
         };
         assert_eq!(field.name, "field1");
@@ -826,6 +1238,12 @@ mod tests {
             alignment: Some(1),
             default_appearance: Some("/Helv 12 Tf 0 g".to_string()),
             border_style: Some(BorderStyle::default()),
+            options: Vec::new(),
+            top_index: None,
+            selected_indices: Vec::new(),
+            mapping_name: None,
+            rich_value: None,
+            default_style: None,
             appearance_chars: Some(AppearanceCharacteristics::default()),
         };
         assert_eq!(field.full_name, "form.name");
@@ -921,11 +1339,21 @@ mod tests {
         assert!(matches!(value, FieldValue::Boolean(true)));
     }
 
+    /// This test used to assert `/No` → `Boolean(false)` — it was pinning the
+    /// defect, and it is the likely reason an earlier report was closed
+    /// unmerged: the correct fix turns this red.
+    ///
+    /// §12.7.4.2.3 reserves `Off` with a *shall* and only *should*s `Yes`, so
+    /// `/No` is an on-state name like any other and `/V` is an appearance-state
+    /// selector rather than a boolean.
     #[test]
     fn test_parse_field_value_button_no() {
         let obj = Object::Name("No".to_string());
         let value = FormExtractor::parse_field_value(&obj, &FieldType::Button);
-        assert!(matches!(value, FieldValue::Boolean(false)));
+        assert!(
+            matches!(value, FieldValue::Name(ref n) if n == "No"),
+            "/No is an export value, not the reserved off state: {value:?}"
+        );
     }
 
     #[test]
@@ -1026,11 +1454,11 @@ mod tests {
         let bs = BorderStyle {
             width: 2.5,
             style: BorderStyleType::Dashed,
-            dash_array: Some(vec![3, 2]),
+            dash_array: Some(vec![3.0, 2.0]),
         };
         assert_eq!(bs.width, 2.5);
         assert_eq!(bs.style, BorderStyleType::Dashed);
-        assert_eq!(bs.dash_array.as_ref().unwrap(), &vec![3, 2]);
+        assert_eq!(bs.dash_array.as_ref().unwrap(), &vec![3.0, 2.0]);
     }
 
     #[test]
@@ -1124,7 +1552,7 @@ mod tests {
         let bs = FormExtractor::parse_border_style(&obj).unwrap();
         assert_eq!(bs.width, 2.0);
         assert_eq!(bs.style, BorderStyleType::Dashed);
-        assert_eq!(bs.dash_array.unwrap(), vec![3, 1]);
+        assert_eq!(bs.dash_array.unwrap(), vec![3.0, 1.0]);
     }
 
     #[test]
@@ -1136,6 +1564,20 @@ mod tests {
         let bs = FormExtractor::parse_border_style(&obj).unwrap();
         assert_eq!(bs.width, 3.0);
         assert_eq!(bs.style, BorderStyleType::Solid); // default
+    }
+
+    /// Table 166: a dashed style without /D takes [3]; dash lengths are
+    /// numbers, kept as given.
+    #[test]
+    fn test_parse_border_style_dash_default_and_numbers() {
+        use std::collections::HashMap;
+        let mut d = HashMap::new();
+        d.insert("S".to_string(), Object::Name("D".into()));
+        let bs = FormExtractor::parse_border_style(&Object::Dictionary(d.clone())).unwrap();
+        assert_eq!(bs.dash_array, Some(vec![3.0]));
+        d.insert("D".to_string(), Object::Array(vec![Object::Real(2.5), Object::Integer(1)]));
+        let bs = FormExtractor::parse_border_style(&Object::Dictionary(d)).unwrap();
+        assert_eq!(bs.dash_array, Some(vec![2.5, 1.0]));
     }
 
     #[test]
@@ -1171,6 +1613,18 @@ mod tests {
     #[test]
     fn test_field_flags_no_export() {
         assert_eq!(field_flags::NO_EXPORT, 4);
+    }
+
+    #[test]
+    fn test_a_comb_needs_its_flag_a_max_len_and_no_conflicting_flag() {
+        use field_flags::{COMB, MULTILINE, PASSWORD};
+        assert_eq!(comb_cells(COMB, Some(6)), Some(6));
+        assert_eq!(comb_cells(COMB, None), None);
+        assert_eq!(comb_cells(COMB, Some(0)), None);
+        assert_eq!(comb_cells(0, Some(6)), None);
+        assert_eq!(comb_cells(COMB | MULTILINE, Some(6)), None);
+        assert_eq!(comb_cells(COMB | PASSWORD, Some(6)), None);
+        assert_eq!(comb_cells(COMB | 1 << 20, Some(6)), None, "FileSelect");
     }
 
     #[test]
@@ -1257,6 +1711,12 @@ mod tests {
             alignment: Some(0),
             default_appearance: None,
             border_style: None,
+            options: Vec::new(),
+            top_index: None,
+            selected_indices: Vec::new(),
+            mapping_name: None,
+            rich_value: None,
+            default_style: None,
             appearance_chars: None,
         };
         let cloned = field.clone();
@@ -1281,6 +1741,12 @@ mod tests {
             alignment: None,
             default_appearance: None,
             border_style: None,
+            options: Vec::new(),
+            top_index: None,
+            selected_indices: Vec::new(),
+            mapping_name: None,
+            rich_value: None,
+            default_style: None,
             appearance_chars: None,
         };
         let debug_str = format!("{:?}", field);

@@ -34,16 +34,18 @@ jobs:
   # Check formatting
   fmt:
     name: Format Check
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
           components: rustfmt
+          build-warnings: warn
 
       - name: Check formatting
         run: cargo fmt -- --check
@@ -55,20 +57,22 @@ jobs:
   # `make c-header-check` a real CI guard so it cannot rot again.
   c-header:
     name: C Header Drift
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Install cbindgen
-        run: cargo install cbindgen --version 0.29.4 --locked
+        run: cargo install cbindgen --version 0.29.2 --locked
 
-      - name: Check C header is in sync with src/ffi.rs
+      - name: Check C header, its binding copies, and every binding's C symbols
         run: make c-header-check
 
   # Fixture hygiene: every .pdf under tools/benchmark-harness/fixtures
@@ -77,6 +81,7 @@ jobs:
   # entering the corpus silently. See tools/benchmark-harness/README.md.
   fixture-hygiene:
     name: Fixture Hygiene
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     # Only needs the script + skip-lists, which ARE tracked; the actual
     # fixture corpus is gitignored and fetched separately. If no
@@ -94,57 +99,219 @@ jobs:
         # fails here; the grandfathered ones are listed with a replacement note.
         run: ./tools/check_tracked_fixtures.sh
 
+  # install.sh installs a release archive only when it matches its
+  # published SHA-256.
+  installer:
+    name: Installer verifies downloads
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: install.sh refuses a mismatched or undigested archive
+        run: sh tools/test_install_sh.sh
+
   # Linting with Clippy
   clippy:
     name: Clippy
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
           components: clippy
+          build-warnings: warn
 
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run Clippy on full workspace
         run: cargo clippy --all-targets --workspace -- -D warnings
 
       - name: Advisory lints (counted, not yet gated)
-        # `iter_over_hash_type` and the cast lints at the parse boundary are
-        # not in the gate: 64 hash-iteration sites at v0.3.78, and `-D warnings`
-        # makes a `warn` level fatal, so they are counted here first and go
-        # into the gate once the count is small enough to fix in one change.
+        # The cast lints outside the parse boundary are not in the gate yet:
+        # `-D warnings` makes a `warn` level fatal, so they are counted here
+        # first. The parse boundary (parser, lexer, object, objstm, xref,
+        # xref_reconstruction, decoders) denies them at module level, and
+        # `iter_over_hash_type` is gated through `[workspace.lints.clippy]` in
+        # Cargo.toml.
         continue-on-error: true
         env:
           RUSTFLAGS: ""
         run: |
           cargo clippy --lib --message-format=short -- \
-            -W clippy::iter_over_hash_type \
             -W clippy::cast_possible_truncation \
             -W clippy::cast_sign_loss \
             -W clippy::cast_possible_wrap 2>&1 | tee advisory.txt >/dev/null || true
-          hash=$(grep -c 'iter_over_hash_type' advisory.txt || true)
           casts_all=$(grep -cE 'cast_(possible_truncation|sign_loss|possible_wrap)' advisory.txt || true)
-          casts_parse=$(grep -E 'cast_(possible_truncation|sign_loss|possible_wrap)' advisory.txt | grep -cE '^src/(parser\.rs|lexer\.rs|object\.rs|objstm\.rs|xref\.rs|xref_reconstruction\.rs|decoders/)' || true)
           {
             echo "### Advisory lints (not gated)"
             echo "| lint | sites |"
             echo "|---|---:|"
-            echo "| \`iter_over_hash_type\` | $hash |"
             echo "| cast lints, whole crate | $casts_all |"
-            echo "| cast lints at the parse boundary (parser, lexer, object, objstm, xref, decoders) | $casts_parse |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Spec citations
+        # A fabricated citation is worse than no citation: it looks
+        # authoritative, so the next reader treats the surrounding logic as
+        # spec-mandated and works around it instead of questioning it. This
+        # release found one whose quoted sentence appears nowhere in the spec,
+        # whose clause number pointed at an unrelated subclause, and whose
+        # stated requirement is not in the standard at all — plus a `Table 5.20`
+        # carried over from PDF Reference 1.7 and two mis-numbered inline-image
+        # tables.
+        #
+        # This is now a gate, unlike the advisory lints above. The count went
+        # 28 -> 0 in an earlier report, and zero is the only defensible steady state: unlike
+        # a cast lint, a wrong clause number has no benign reading. It is also
+        # the one class of comment error a machine can settle outright — the
+        # clause either is in the vendored spec or it is not — so leaving it
+        # counted would let the backlog grow back one plausible number at a
+        # time. What the gate cannot check is whether a paraphrase is faithful;
+        # quoting the sentence relied on is the convention that keeps that
+        # reviewable by a human.
+        run: python3 scripts/check_spec_citations.py
+
+      - name: Workflow scripts take expressions through env
+        # GitHub expands `${{ }}` into a `run:` script's text before the shell
+        # reads it, so a branch name, tag, input or step output placed there
+        # becomes part of the program. Such values reach scripts as step `env:`
+        # variables; the check fails on any expression left in a `run:` body
+        # outside the contexts that cannot carry chosen text.
+        run: python3 scripts/check_workflow_expressions.py
+
+      - name: Every dependency manifest has update automation
+        # Dependabot covers the ecosystems it supports; the scheduled reports
+        # in outdated.yml cover sbt and Julia. A new binding's manifest
+        # fails this until it is covered or excluded with a reason.
+        run: python3 scripts/check_dependency_automation.py
+
+      - name: Every committed lockfile reaches the vulnerability scan
+        run: python3 scripts/check_vulnerability_scan_coverage.py
+
+      - name: Pull requests build each binding once
+        run: python3 scripts/check_workflow_triggers.py
+
+      - name: Every numbered example is run
+        run: python3 scripts/check_examples_run.py
+
+      - name: Fetch the commit the binding ratchets compare with
+        # A pull request is compared with its base branch, a push with the
+        # commit the branch pointed to before it (or, when GitHub gives none,
+        # the pushed commit's parent). The ratchets below read that commit,
+        # so neither a pull request nor a direct push can drop an exposed
+        # method, an example or a coverage upload by rewriting the file that
+        # records it.
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ -n "$BASE_REF" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_REF"
+            base="$(git rev-parse FETCH_HEAD)"
+          elif [ -n "$BEFORE" ] && [ -n "${BEFORE//0/}" ]; then
+            git fetch --no-tags --depth=1 origin "$BEFORE"
+            base="$(git rev-parse FETCH_HEAD)"
+          else
+            # A new branch: GitHub reports the commit before as all zeros.
+            git fetch --no-tags --deepen=1 origin "$GITHUB_SHA"
+            base="$(git rev-parse HEAD^)"
+          fi
+          echo "BINDING_BASE=$base" >> "$GITHUB_ENV"
+
+      - name: Every binding keeps the API it exposed
+        # binding-api-manifest.json records the names each binding exposes and
+        # the coverage tier it declares. A name the base commit's sources
+        # expose (read by the same extractors) that is gone fails unless the
+        # manifest moves it to the surface's `removed` with a reason.
+        run: python3 scripts/check_api_parity.py --against "$BINDING_BASE"
+
+      - name: Every binding's examples cover the canonical operations
+        # examples/operations.json lists the canonical operations and, per
+        # binding, the example that shows each one (run by a named CI step
+        # that asserts its output) or why there is none yet; an operation a
+        # binding showed at the base commit stays shown.
+        run: python3 scripts/check_example_matrix.py --against "$BINDING_BASE"
+
+      - name: Every binding's coverage is uploaded or declared unmeasured
+        # binding-coverage.json names, per binding, the workflow that uploads
+        # its coverage under its own Codecov flag, or why it is not measured;
+        # a binding measured at the base commit stays measured.
+        run: python3 scripts/check_binding_coverage.py --against "$BINDING_BASE"
+
+      - name: The binding gates' own tests
+        # Synthetic inputs for the lint and ratchet scripts above and below:
+        # each case a gate must reject or accept.
+        run: python3 -m unittest discover -s scripts -p 'test_check_*.py'
+
+      - name: Bindings coerce to float with one idiom
+        # Elixir writes `x * 1.0`, Zig `@floatFromInt` / `@floatCast`; a
+        # second spelling of the same coercion in a file is rejected.
+        run: python3 scripts/check_float_coercion.py
+
+      - name: Test functions and test files are named test_
+        # Names that predate the rule are listed in
+        # scripts/test_names_allowlist.txt, which may only shrink.
+        run: python3 scripts/check_test_names.py
+
+      - name: Every environment variable read is registered
+        # docs/environment-variables.json names each variable the code reads,
+        # what it does, its default and the files that read it; the doc
+        # docs/ENVIRONMENT_VARIABLES.md is rendered from it.
+        run: python3 scripts/check_env_registry.py
+
+      - name: Binding READMEs follow the shared template
+        # docs/BINDING_README_TEMPLATE.md: required sections in order, a quick
+        # start that is the text of an example this workflow set runs and
+        # checks, an example list rendered from examples/operations.json, and
+        # no install pin older than Cargo.toml's version.
+        run: python3 scripts/check_binding_readmes.py
+
+      - name: No expression inside a run script
+        # A value expanded into a script is shell code; it reaches the
+        # script through the step's env: instead.
+        run: python3 scripts/check_run_expressions.py
+
+  # Workflow audit. zizmor reads every workflow for injection, excessive
+  # permissions and unpinned actions; it reports to the job summary while
+  # its first findings are triaged, then becomes blocking.
+  zizmor:
+    name: Workflow audit (zizmor)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Install zizmor
+        run: python -m pip install zizmor==1.32.0
+      - name: Audit the workflows
+        continue-on-error: true
+        shell: bash
+        run: |
+          {
+            echo "### zizmor (medium severity and above)"
+            echo '```'
+            zizmor --min-severity medium --no-progress .github/workflows 2>&1 | head -300
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
   # Build and test
   test:
     name: Test
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
-    # #522 toolchain-drift policy: `-D warnings` is applied ONLY on the
+    # toolchain-drift policy: `-D warnings` is applied ONLY on the
     # channel we ship (stable). beta/nightly still build/test/doc, so a
     # genuine compile/test/doc regression there still hard-fails (the
     # early warning we want), but a NEW beta/nightly lint can no longer
@@ -157,15 +324,18 @@ jobs:
     # re-blanket-soften warnings.
     env:
       RUSTFLAGS: ${{ matrix.rust == 'stable' && '-D warnings' || '' }}
+    # Two tiers. A pull request runs the toolchain we ship (stable) on the
+    # three OSes; a push to main/develop adds beta on each OS and nightly on
+    # Ubuntu (the early warning for upcoming Rust changes).
+    # Not sharded: a cell is bound by compiling the test binaries (8-16 min
+    # per cell, the library's unit tests run in under 2 min), and each shard
+    # would compile them again.
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        rust: [stable, beta]
-        include:
-          # Nightly on Ubuntu only - catches upcoming Rust changes
-          - os: ubuntu-latest
-            rust: nightly
+        rust: ${{ fromJSON(github.event_name == 'pull_request' && '["stable"]' || '["stable","beta"]') }}
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[]' || '[{"os":"ubuntu-latest","rust":"nightly"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -174,14 +344,15 @@ jobs:
         uses: ./.github/actions/free-disk-space
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
           toolchain: ${{ matrix.rust }}
+          build-warnings: warn
 
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # `cache-bin: false`: rust-cache caches ~/.cargo/bin by default.
           # On the macos-latest beta runner that cache captured a poisoned
@@ -197,20 +368,57 @@ jobs:
         run: cargo build --verbose
         if: runner.os != 'Linux'
 
+      - name: Install reference PDF readers (Linux)
+        # qpdf, poppler (pdftotext) and mupdf (mutool) judge files the library
+        # writes; tests that use them fail rather than skip here.
+        if: runner.os == 'Linux'
+        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y qpdf poppler-utils mupdf-tools
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-nextest
+
+      # One binary per test file outgrew the macOS runner's disk: the test
+      # files are built as a few binaries (scripts/ci_test_binaries.py).
+      - name: Build the integration tests as a few binaries
+        shell: bash
+        run: |
+          "$(command -v python3 || command -v python)" scripts/ci_test_binaries.py
+
+      # cargo-nextest runs each test in its own process, with the per-test
+      # timeout and slow-test report of the `ci` profile (.config/nextest.toml).
       - name: Run tests
-        run: cargo test --verbose
+        run: cargo nextest run --profile ci
         env:
+          PDF_OXIDE_ORACLES_REQUIRED: ${{ runner.os == 'Linux' && '1' || '' }}
           CARGO_INCREMENTAL: "0"
           # Cap parallel link-worker spawns: nightly's bundled rust-lld
           # SIGBUSes when many test/example binaries link at once on
           # resource-constrained runners. Same mitigation as the coverage
-          # job. #399.
+          # job. an earlier report.
           CARGO_BUILD_JOBS: "2"
+
+      # nextest does not run doctests.
+      - name: Run doctests
+        run: cargo test --doc
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_BUILD_JOBS: "2"
+
+      - name: Upload test report
+        if: always()
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: junit-${{ matrix.os }}-${{ matrix.rust }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Build documentation (warnings as errors on stable)
         run: cargo doc --no-deps --workspace
         env:
-          # #522: deny rustdoc warnings only on stable; beta/nightly
+          # deny rustdoc warnings only on stable; beta/nightly
           # still run `cargo doc` (real doc breakage hard-fails) but a
           # new beta/nightly rustdoc lint must not red `main`.
           RUSTDOCFLAGS: ${{ matrix.rust == 'stable' && '-D warnings' || '' }}
@@ -232,7 +440,9 @@ jobs:
   # every `#[cfg(feature = "rendering")]` test file to ZERO tests. Without
   # this job a green CI does not prove the rendering suite passes, and
   # rendering regressions can land on `main` undetected. This job is the
-  # gate that actually executes that tier.
+  # gate that actually executes that tier. `signatures` rides along for the
+  # same reason: no other job runs `cargo test` with it, so the signature,
+  # certificate-encryption and timestamp tests compiled to nothing.
   rendering:
     name: Rendering Tests
     runs-on: ubuntu-latest
@@ -244,25 +454,43 @@ jobs:
         uses: ./.github/actions/free-disk-space
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: rendering-v1
           cache-bin: "false"
 
-      - name: Run rendering + test-support tests
-        run: cargo test --features rendering,test-support,cjk-render-fallback --verbose
+      # One binary per test file outgrew the runner's disk: the test files
+      # are built as a few binaries (scripts/ci_test_binaries.py), and
+      # nextest still runs each test in a process of its own.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-nextest
+
+      - name: Build the integration tests as a few binaries
+        shell: bash
+        run: |
+          "$(command -v python3 || command -v python)" scripts/ci_test_binaries.py
+
+      - name: Run rendering + test-support + signatures tests
+        run: cargo nextest run --profile ci --features rendering,test-support,cjk-render-fallback,signatures
         env:
           CARGO_INCREMENTAL: "0"
           # Cap parallel link-worker spawns: rust-lld can SIGBUS when many
           # test binaries link at once on resource-constrained runners.
-          # Same mitigation as the `test` and coverage jobs (#399).
+          # Same mitigation as the `test` and coverage jobs.
           CARGO_BUILD_JOBS: "2"
+
+      # nextest runs no doc tests; these are what `cargo test` ran beside them.
+      - name: Doc tests (rendering,test-support,cjk-render-fallback,signatures)
+        run: cargo test --doc --features rendering,test-support,cjk-render-fallback,signatures
 
       - name: Reclaim disk before cache save
         run: rm -rf target/doc target/debug/incremental
@@ -270,6 +498,7 @@ jobs:
   # Test Python bindings feature (only production-ready feature in v0.1.0)
   features:
     name: Feature Tests
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -280,13 +509,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build with features
         run: cargo build --no-default-features --features "${{ matrix.features }}"
@@ -296,7 +526,18 @@ jobs:
         run: cargo build --no-default-features
         if: matrix.features == ''
 
-  # FIPS-validated CryptoProvider build + test gate (issue #236).
+      # A headless build leaves the office converters out: no office_oxide in
+      # its dependency tree, and the conversion calls say why they fail.
+      - name: Without the office feature, no office crates and a loud refusal
+        if: matrix.features == ''
+        run: |
+          if cargo tree --no-default-features -e normal -i office_oxide >/dev/null 2>&1; then
+            echo "::error::office_oxide is in the build without default features"
+            exit 1
+          fi
+          cargo test --no-default-features --test test_office_conversion_without_its_feature_fails_loudly
+
+  # FIPS-validated CryptoProvider build + test gate.
   # Confirms `--features fips` compiles, that AwsLcProvider's
   # 11-test policy/round-trip suite passes, and that the cross-provider
   # AES byte-equality assertion catches API drift between
@@ -312,13 +553,14 @@ jobs:
         run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y cmake nasm
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: fips
 
@@ -334,10 +576,17 @@ jobs:
       - name: Clippy under FIPS feature
         run: cargo clippy --no-default-features --features python,fips,icc --lib --tests -- -D warnings
 
+      # Features are additive: a graph that enables `fips` and the default
+      # `legacy-crypto` together must build, and `fips` must still refuse
+      # MD5, RC4 and R<=4 files at run time.
+      - name: fips with legacy-crypto builds and refuses the legacy algorithms
+        run: cargo test --no-default-features --features fips,icc,legacy-crypto --test test_fips_refuses_legacy_crypto_even_when_both_are_enabled
+
   # Rust examples — core scenarios run + assert output on Linux/macOS/Windows
-  # (#648 class: a Linux-only run would miss per-OS path/CRLF/loader regressions).
+  # (class: a Linux-only run would miss per-OS path/CRLF/loader regressions).
   rust-examples:
     name: Rust Examples
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -347,13 +596,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: rust-examples-${{ matrix.os }}
 
@@ -366,25 +616,20 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          PDF=tests/fixtures/simple.pdf
+          . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
+          PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+          # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+          TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+          # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+          FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
           out_dir="${RUNNER_TEMP:-/tmp}"
-          fail() { echo "ASSERT FAILED: $1"; exit 1; }
-          run() { # run <expect-substring> -- <cmd...>
-            local expect="$1"; shift; [ "$1" = "--" ] && shift
-            echo "::group::$*"
-            local out; out="$("$@" 2>&1)" || { echo "$out"; fail "non-zero exit: $*"; }
-            echo "$out"
-            [ -n "$(printf '%s' "$out" | tr -d '[:space:]')" ] || fail "empty output: $*"
-            if [ -n "$expect" ]; then printf '%s' "$out" | grep -qF "$expect" || fail "missing '$expect': $*"; fi
-            echo "::endgroup::"
-          }
-          run "Pages:" -- cargo run --quiet --example tutorial_extract_text -- "$PDF"
-          run ""       -- cargo run --quiet --example tutorial_convert_formats -- "$PDF"
-          run ""       -- cargo run --quiet --example tutorial_create_pdf
-          run ""       -- cargo run --quiet --example tutorial_search_text -- "$PDF" "PDF"
-          run ""       -- cargo run --quiet --example tutorial_extract_structured -- "$PDF"
-          run ""       -- cargo run --quiet --example tutorial_edit_document -- "$PDF" "$out_dir/edited.pdf"
-          run ""       -- cargo run --quiet --example tutorial_forms_annotations -- "$PDF"
+          check tutorial_extract_text "Hello World" -- cargo run --quiet --example tutorial_extract_text -- "$TEXT"
+          check tutorial_convert_formats "Saved: output/page_1.md" -- cargo run --quiet --example tutorial_convert_formats -- "$TEXT"
+          check tutorial_create_pdf "from_markdown.pdf" -- cargo run --quiet --example tutorial_create_pdf
+          check tutorial_search_text "Found 2 total matches" -- cargo run --quiet --example tutorial_search_text -- "$TEXT" "World"
+          check tutorial_extract_structured "World" -- cargo run --quiet --example tutorial_extract_structured -- "$TEXT"
+          check tutorial_edit_document "Set title:" -- cargo run --quiet --example tutorial_edit_document -- "$TEXT" "$out_dir/edited_rust.pdf"
+          check tutorial_forms_annotations "Ada" "Reviewed" -- cargo run --quiet --example tutorial_forms_annotations -- "$FORMS"
 
       # Batch + feature showcases are OS-independent (pure-Rust core) — run once
       # on Linux to bound CI minutes.
@@ -393,26 +638,34 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PDF=tests/fixtures/simple.pdf
-          cargo build --examples --features signatures
-          cargo run --example tutorial_batch_processing -- "$PDF" "$PDF"
-          cargo run --example showcase_barcode_svg --features barcodes
-          cargo run --example showcase_compliance_validation
-          cargo run --example showcase_dashed_stroke
-          cargo run --example showcase_encrypted_bytes
-          cargo run --example showcase_page_extraction
-          cargo run --example showcase_streaming_table
-          cargo run --example showcase_image_embedding
-          cargo run --example showcase_pdf_ua_image
-          cargo run --example showcase_in_memory_roundtrip
-          cargo run --example showcase_pdfa_conversion
-          cargo run --example showcase_office_conversion
-          cargo run --example showcase_pkcs12_signing --features signatures
-          cargo run --example showcase_rfc3161_timestamp --features signatures
+          . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
+          PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+          # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+          TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+          # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+          FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+          out_dir="${RUNNER_TEMP:-/tmp}"
+          # `signatures` and `rendering` gate examples the default-feature build skips.
+          cargo build --examples --features signatures,rendering
+          check tutorial_batch_processing "Done in" -- cargo run --quiet --example tutorial_batch_processing -- "$PDF" "$PDF"
+          check showcase_barcode_svg "All barcode SVG checks passed." -- cargo run --quiet --example showcase_barcode_svg --features barcodes
+          check showcase_compliance_validation "is_compliant:" -- cargo run --quiet --example showcase_compliance_validation
+          check showcase_dashed_stroke "Wrote" -- cargo run --quiet --example showcase_dashed_stroke
+          check showcase_encrypted_bytes "encrypted)" -- cargo run --quiet --example showcase_encrypted_bytes
+          check showcase_page_extraction "Wrote" -- cargo run --quiet --example showcase_page_extraction
+          check showcase_streaming_table "Written:" -- cargo run --quiet --example showcase_streaming_table
+          check showcase_image_embedding "All image embedding checks passed." -- cargo run --quiet --example showcase_image_embedding
+          check showcase_pdf_ua_image "Written:" -- cargo run --quiet --example showcase_pdf_ua_image
+          check showcase_in_memory_roundtrip "chars from in-memory PDF" -- cargo run --quiet --example showcase_in_memory_roundtrip
+          check showcase_pdfa_conversion "All scenarios passed" -- cargo run --quiet --example showcase_pdfa_conversion
+          check showcase_office_conversion "All office conversion checks passed" -- cargo run --quiet --example showcase_office_conversion
+          check showcase_pkcs12_signing "Signature verified: /ByteRange present." -- cargo run --quiet --example showcase_pkcs12_signing --features signatures
+          check showcase_rfc3161_timestamp "TsaClient created" -- cargo run --quiet --example showcase_rfc3161_timestamp --features tsa-client
 
   # CLI build
   cli:
     name: CLI Build
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     strategy:
       # A transient single-OS hiccup (e.g. a Windows cache-save tar
@@ -424,13 +677,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build CLI
         run: cargo build -p pdf_oxide_cli
@@ -441,6 +695,7 @@ jobs:
   # MCP server build
   mcp:
     name: MCP Build
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     strategy:
       # A transient single-OS hiccup must not cancel the other OSes' builds.
@@ -451,70 +706,106 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build MCP server
         run: cargo build -p pdf_oxide_mcp
 
   # OCR auto-surface end-to-end: provisions the models + ONNX Runtime
   # so the AutoExtractor OCR path (image → text) is actually EXERCISED,
-  # not merely built. Closes the #519 gap where OCR tests skipped for
+  # not merely built. Closes the an earlier report gap where OCR tests skipped for
   # lack of a provisioned lane.
   ocr:
     name: OCR (auto image→text)
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Provision OCR models (english + language packs)
-        run: bash scripts/setup_ocr_models.sh "$GITHUB_WORKSPACE/.ocr-models" chinese arabic cyrillic
+        # A block scalar keeps the line break, so the backslash continues the
+        # command; a plain scalar folds it into "\ chinese", one escaped
+        # argument that names no language.
+        run: |
+          bash scripts/setup_ocr_models.sh "$GITHUB_WORKSPACE/.ocr-models" \
+            chinese chinese_cht japan korean arabic cyrillic latin devanagari ta te ka
 
-      - name: Install ONNX Runtime (for ort load-dynamic)
+      - name: Auto OCR-from-image e2e + multi-language, pure-Rust backend
+        env:
+          PDF_OXIDE_MODEL_DIR: ${{ github.workspace }}/.ocr-models
+        run: |
+          cargo test --features ocr,ocr-model-tests,rendering \
+            --test test_auto_ocr_image \
+            --test test_auto_ocr_multilang \
+            --test test_auto_ocr_reads_fine_print \
+            --test test_auto_ocr_reads_a_short_line_image_at_its_own_size \
+            --test test_auto_hybrid_text_image \
+            --test test_ocr_with_models -- --nocapture
+
+      # The opt-in native backend (`ocr-ort`) loads ONNX Runtime dynamically.
+      - name: Install ONNX Runtime (for the ocr-ort backend)
         run: |
           python3 -m pip install --user --quiet onnxruntime
           so=$(python3 -c 'import onnxruntime,glob,os;print(sorted(glob.glob(os.path.join(os.path.dirname(onnxruntime.__file__),"capi","libonnxruntime.so*")))[-1])')
           echo "ORT_DYLIB_PATH=$so" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$(dirname "$so"):${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
-      - name: Auto OCR-from-image e2e + multi-language (#519)
+      - name: Auto OCR-from-image e2e + multi-language, native backend
         env:
           PDF_OXIDE_MODEL_DIR: ${{ github.workspace }}/.ocr-models
         run: |
-          cargo test --features ocr \
-            --test test_auto_ocr_image_519 \
-            --test test_auto_ocr_multilang_519 -- --nocapture
+          cargo test --features ocr-ort,ocr-model-tests,rendering \
+            --test test_auto_ocr_image \
+            --test test_auto_ocr_multilang \
+            --test test_auto_ocr_reads_fine_print \
+            --test test_auto_ocr_reads_a_short_line_image_at_its_own_size \
+            --test test_auto_hybrid_text_image \
+            --test test_ocr_with_models -- --nocapture
+
+      # The OCR module's own tests (configuration, options, exports) need no
+      # models, but compile only with the feature on — so no other lane ran
+      # them, and a stale default assertion failed unseen for seven months.
+      - name: OCR module tests
+        run: |
+          cargo test --features ocr --test test_ocr_module --test test_ffi_ocr_engine_reports_caller_errors_by_kind
+          # The C ABI's own OCR tests: the error a caller's wrong path is reported as.
+          cargo test --features ocr --lib ffi::tests::test_ocr_engine_paths
 
   # Python bindings test
   python:
     name: Python Bindings
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     strategy:
+      # A smoke test on the oldest and newest supported interpreters, which is
+      # also where the feature-guard tests (python/tests) run: python.yml runs
+      # the full matrix (three systems, every supported Python) when the
+      # binding can change. The oldest supported Python is 3.11.
       matrix:
-        os: [ubuntu-latest]
-        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
-        exclude:
-          # ubuntu-latest is 26.04, which has no prebuilt Python 3.9 for
-          # setup-python; run that cell on 24.04 instead of dropping it.
-          - os: ubuntu-latest
-            python-version: "3.9"
         include:
-          - os: ubuntu-24.04
-            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.15"
+            # This cell measures the Python package's coverage.
+            coverage: true
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -525,30 +816,31 @@ jobs:
           tool-cache: 'false'
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install uv
-        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Create virtual environment
         run: uv venv
 
       - name: Install maturin
-        run: uv pip install maturin pytest
+        run: uv pip install maturin pytest pytest-cov
 
       - name: Build Python package
-        run: uv run maturin build --release --features python,ocr,barcodes --out dist
+        run: uv run maturin build --release --features python,ocr-ort,barcodes --out dist
 
       - name: Install wheel
         shell: bash
@@ -559,41 +851,89 @@ jobs:
       - name: Smoke-test Python bindings
         run: uv run python -c "import pdf_oxide; print(pdf_oxide.VERSION)"
 
+      # The marshalling benchmark (bench-marshal) runs the Python runner on
+      # this wheel instead of building the package again.
+      - name: Upload the wheel for the marshalling benchmark
+        if: ${{ matrix.coverage }}
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: python-wheel-bench
+          retention-days: 1
+          path: dist/*.whl
+
       - name: Run Python feature-guard tests
-        run: uv run pytest python/tests/ -v --tb=short
+        env:
+          COVERAGE: ${{ matrix.coverage && '1' || '' }}
+        run: |
+          set -euo pipefail
+          # The measured cell reports the installed package's Python layer
+          # (pdf_oxide/*.py); the native module is Rust, measured by the
+          # coverage job.
+          if [ -n "$COVERAGE" ]; then
+            uv run pytest python/tests/ -v --tb=short \
+              --cov=pdf_oxide --cov-report=xml:coverage-python.xml
+          else
+            uv run pytest python/tests/ -v --tb=short
+          fi
+
+      # pytest-cov names the files where the package was imported from; the
+      # check rewrites them to python/pdf_oxide/... and fails on an empty report.
+      - name: Check the Python coverage report
+        if: ${{ matrix.coverage }}
+        run: python3 scripts/check_coverage_report.py coverage-python.xml python/pdf_oxide/ --rebase pdf_oxide/=python/pdf_oxide/
+
+      - name: Upload Python coverage to Codecov
+        if: ${{ matrix.coverage }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: coverage-python.xml
+          flags: python
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
 
       - name: Run Python examples
-        if: matrix.python-version == '3.11'
         shell: bash
         run: |
+          set -uo pipefail
+          . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
           PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
-          cd examples/python/01-extract-text       && uv run python main.py "$PDF"
-          cd "$GITHUB_WORKSPACE/examples/python/02-convert-formats"  && uv run python main.py "$PDF"
-          cd "$GITHUB_WORKSPACE/examples/python/03-create-pdf"       && uv run python main.py
-          cd "$GITHUB_WORKSPACE/examples/python/04-search-text"      && uv run python main.py "$PDF" "PDF"
-          cd "$GITHUB_WORKSPACE/examples/python/05-extract-structured" && uv run python main.py "$PDF"
-          cd "$GITHUB_WORKSPACE/examples/python/06-edit-document"    && uv run python main.py "$PDF" /tmp/py_edited.pdf
-          cd "$GITHUB_WORKSPACE/examples/python/07-forms-annotations" && uv run python main.py "$PDF"
-          cd "$GITHUB_WORKSPACE/examples/python/08-batch-processing"  && uv run python main.py "$PDF" "$PDF"
-          cd "$GITHUB_WORKSPACE/examples/python/09-new-features/barcode_svg"       && uv run python main.py
-          cd "$GITHUB_WORKSPACE/examples/python/09-new-features/streaming_table"  && uv run python main.py
-          cd "$GITHUB_WORKSPACE/examples/python/09-new-features/pdf_ua_image"     && uv run python main.py
-          cd "$GITHUB_WORKSPACE/examples/python/09-new-features/in_memory_roundtrip" && uv run python main.py
-          cd "$GITHUB_WORKSPACE/examples/python/09-new-features/pkcs12_signing"   && uv run python main.py
-          cd "$GITHUB_WORKSPACE/examples/python/09-new-features/rfc3161_timestamp" && uv run python main.py
-          cd "$GITHUB_WORKSPACE/examples/python/09-new-features/dashed_stroke"    && uv run python main.py
-          cd "$GITHUB_WORKSPACE/examples/python/09-new-features/pdfa_conversion"  && uv run python main.py
-          cd "$GITHUB_WORKSPACE/examples/python/09-new-features/page_extraction"  && uv run python main.py
-          cd "$GITHUB_WORKSPACE/examples/python/09-new-features/encrypted_bytes" && uv run python main.py
-          cd "$GITHUB_WORKSPACE/examples/python/09-new-features/compliance_validation" && uv run python main.py
-          cd "$GITHUB_WORKSPACE/examples/python/09-new-features/image_embedding"    && uv run python main.py
-          cd "$GITHUB_WORKSPACE/examples/python/09-new-features/office_conversion"  && uv run python main.py
-          cd "$GITHUB_WORKSPACE/examples/python/09-new-features/ocr_scanned_pdf"  && uv run python main.py
+          # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+          TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+          # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+          FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+          out_dir="${RUNNER_TEMP:-/tmp}"
+          py() { # py <example dir> <args...>, in a subshell of check
+            local dir="$1"; shift
+            cd "$GITHUB_WORKSPACE/examples/python/$dir" && uv run --project "$GITHUB_WORKSPACE" python main.py "$@"
+          }
+          check 01-extract-text "Hello World" -- py 01-extract-text "$TEXT"
+          check 02-convert-formats "Saved: output/page_1.md" -- py 02-convert-formats "$TEXT"
+          check 03-create-pdf "from_markdown.pdf" -- py 03-create-pdf
+          check 04-search-text "Found 2 total matches" -- py 04-search-text "$TEXT" "World"
+          check 05-extract-structured "World" -- py 05-extract-structured "$TEXT"
+          check 06-edit-document "Set title:" -- py 06-edit-document "$TEXT" "$out_dir/edited_py_all.pdf"
+          check 07-forms-annotations "Ada" "Reviewed" -- py 07-forms-annotations "$FORMS"
+          check 08-batch-processing "Done:" -- py 08-batch-processing "$PDF" "$PDF"
+          check barcode_svg "All barcode SVG checks passed." -- py 09-new-features/barcode_svg
+          check streaming_table "Written:" -- py 09-new-features/streaming_table
+          check pdf_ua_image "Written:" -- py 09-new-features/pdf_ua_image
+          check in_memory_roundtrip "chars from in-memory PDF" -- py 09-new-features/in_memory_roundtrip
+          check pkcs12_signing "Signature verified: /ByteRange present." -- py 09-new-features/pkcs12_signing
+          check rfc3161_timestamp "TsaClient created" -- py 09-new-features/rfc3161_timestamp
+          check dashed_stroke "Written:" -- py 09-new-features/dashed_stroke
+          check pdfa_conversion "Written:" -- py 09-new-features/pdfa_conversion
+          check page_extraction "Single-page file written:" -- py 09-new-features/page_extraction
+          check encrypted_bytes "Encrypted PDF size:" -- py 09-new-features/encrypted_bytes
+          check compliance_validation "is_compliant:" -- py 09-new-features/compliance_validation
+          check image_embedding "All image embedding checks passed." -- py 09-new-features/image_embedding
+          check office_conversion "All office conversion checks passed." -- py 09-new-features/office_conversion
+          check ocr_scanned_pdf "OcrEngine and OcrConfig are available in this build." -- py 09-new-features/ocr_scanned_pdf
 
   # Python examples — core scenarios run + assert output on Linux/macOS/Windows
-  # (the version-matrixed `python` job above runs the full suite on Linux only).
+  # (the `python` job above runs the full suite on Linux, on the oldest and newest interpreters).
   python-examples:
     name: Python Examples (${{ matrix.os }})
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -603,23 +943,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: python-examples-${{ matrix.os }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Build + install wheel
         shell: bash
@@ -635,29 +976,29 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
+          . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
           PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+          # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+          TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+          # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+          FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
           out_dir="${RUNNER_TEMP:-/tmp}"
-          fail() { echo "ASSERT FAILED: $1"; exit 1; }
-          run() { # run <dir> -- <args...>
-            local dir="$1"; shift; [ "$1" = "--" ] && shift
-            echo "::group::python $dir"
-            local out; out="$(cd "$GITHUB_WORKSPACE/examples/python/$dir" && uv run --project "$GITHUB_WORKSPACE" python main.py "$@" 2>&1)" \
-              || { echo "$out"; fail "exit: $dir"; }
-            echo "$out"
-            [ -n "$(printf '%s' "$out" | tr -d '[:space:]')" ] || fail "empty output: $dir"
-            echo "::endgroup::"
+          py() { # py <example dir> <args...>, in a subshell of check
+            local dir="$1"; shift
+            cd "$GITHUB_WORKSPACE/examples/python/$dir" && uv run --project "$GITHUB_WORKSPACE" python main.py "$@"
           }
-          run 01-extract-text       -- "$PDF"
-          run 02-convert-formats    -- "$PDF"
-          run 03-create-pdf         --
-          run 04-search-text        -- "$PDF" "PDF"
-          run 05-extract-structured -- "$PDF"
-          run 06-edit-document      -- "$PDF" "$out_dir/py_edited.pdf"
-          run 07-forms-annotations  -- "$PDF"
+          check 01-extract-text "Hello World" -- py 01-extract-text "$TEXT"
+          check 02-convert-formats "Saved: output/page_1.md" -- py 02-convert-formats "$TEXT"
+          check 03-create-pdf "from_markdown.pdf" -- py 03-create-pdf
+          check 04-search-text "Found 2 total matches" -- py 04-search-text "$TEXT" "World"
+          check 05-extract-structured "World" -- py 05-extract-structured "$TEXT"
+          check 06-edit-document "Set title:" -- py 06-edit-document "$TEXT" "$out_dir/edited_py.pdf"
+          check 07-forms-annotations "Ada" "Reviewed" -- py 07-forms-annotations "$FORMS"
 
   # WASM build check
   wasm-build:
     name: WASM Build
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -668,148 +1009,125 @@ jobs:
           tool-cache: 'false'
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
           target: wasm32-unknown-unknown,wasm32-wasip1
           components: clippy
+          build-warnings: warn
 
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build WASM
-        run: cargo build --lib --target wasm32-unknown-unknown --features wasm,rendering,barcodes
+        run: cargo rustc --lib --crate-type cdylib --target wasm32-unknown-unknown --features wasm,rendering,barcodes
+
+      - name: Type-check both wasm32 targets
+        run: scripts/check_wasm32.sh
 
       - name: Clippy WASM
-        run: cargo clippy --target wasm32-unknown-unknown --no-default-features --features wasm,rendering,barcodes --lib -- -D warnings
-
-      # Generate the Node.js bindings from the debug wasm build and run the
-      # WASM consumer example + the core functional test-parity suite. This is
-      # the WASM leg of the cross-language example/parity verification: it
-      # proves the wasm-bindgen surface actually loads and the same core
-      # behaviors hold as in every other binding. wasm-bindgen-cli is pinned to
-      # the exact `wasm-bindgen` crate version (matching release.yml).
-      - name: Install matching wasm-bindgen-cli
         run: |
-          WASM_BINDGEN_VERSION=$(grep -A1 'name = "wasm-bindgen"' Cargo.lock | grep version | head -1 | sed 's/.*"\(.*\)"/\1/')
-          echo "Installing wasm-bindgen-cli@${WASM_BINDGEN_VERSION}"
-          cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION"
+          cargo clippy --target wasm32-unknown-unknown --no-default-features --features wasm,rendering,barcodes --lib -- -D warnings
+          # The shipped feature set (scripts/build_wasm_release.sh).
+          cargo clippy --target wasm32-unknown-unknown --features wasm,rendering,barcodes --lib -- -D warnings
 
-      - name: WASM example + core-parity suite (Node consumer)
-        run: |
-          set -eux
-          wasm-bindgen --target nodejs \
-            --out-dir examples/wasm_node/ \
-            target/wasm32-unknown-unknown/debug/pdf_oxide.wasm
-          cd examples/wasm_node
-          node extract_text.mjs
-          node --test core_parity.test.mjs
+      # The wasm32 test tier: the crate's tests (host-only modules are gated
+      # off) and the bindings' JS-runtime tests, run in Node by
+      # wasm-bindgen-test-runner, the target's runner in .cargo/config.toml.
+      # The runner must be the wasm-bindgen version the lockfile pins.
+      - name: wasm-bindgen version
+        id: wasm-bindgen
+        run: echo "version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p}' Cargo.lock)" >> "$GITHUB_OUTPUT"
 
-      # WASI build target (issue #214). Used by sandboxed agent /
+      - name: Install wasm-bindgen-test-runner
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
+
+      - name: Test on wasm32 (Node)
+        env:
+          # Debug info makes the test module too large for the runner.
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: cargo test --target wasm32-unknown-unknown --features wasm --lib
+
+      # A crate that depends on pdf_oxide for the browser without the
+      # `wasm` feature still reads the clock and the local offset from the
+      # host's `Date`; check that build compiles.
+      - name: Check wasm32 without the wasm feature
+        run: cargo check --target wasm32-unknown-unknown --no-default-features --lib
+
+      # WASI build target. Used by sandboxed agent /
       # serverless deployments via wasmtime / wasmer / Deno. We only
       # build to keep `cargo +nightly` out of the equation — runtime
       # validation lives in the consumer projects.
       - name: Build WASI (wasm32-wasip1)
-        run: cargo build --lib --target wasm32-wasip1 --no-default-features --features wasm,rendering
+        run: cargo rustc --lib --crate-type cdylib --target wasm32-wasip1 --no-default-features --features wasm,rendering
 
       # Validate the produced module using wasm-tools.
       - name: Install wasm-tools
-        uses: taiki-e/install-action@84f5ac3124727fb3d284d4d22ee9ab3654fd09a6 # v2.87.7
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: wasm-tools
 
       - name: wasm-tools validate (dev build)
         run: wasm-tools validate target/wasm32-unknown-unknown/debug/pdf_oxide.wasm
 
-      # Release build + wasm-opt -Oz --converge shrinks the bundle before we ship it.
+      # wasm-opt for scripts/build_wasm_release.sh. Keep the version in step
+      # with release.yml's build-wasm.
       - name: Install binaryen (wasm-opt)
+        # The version and the SHA-256 of its x86_64-linux tarball (the value
+        # binaryen publishes beside it) change together; a download that does
+        # not match is never extracted.
+        env:
+          BINARYEN_VERSION: "133"
+          BINARYEN_SHA256: "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"
         run: |
           set -eux
-          ver="120"
-          curl --retry 3 --retry-all-errors -fL -o binaryen.tar.gz "https://github.com/WebAssembly/binaryen/releases/download/version_${ver}/binaryen-version_${ver}-x86_64-linux.tar.gz"
+          curl --retry 3 --retry-all-errors -fL -o binaryen.tar.gz "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/binaryen-version_${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          echo "${BINARYEN_SHA256}  binaryen.tar.gz" | sha256sum -c -
           tar -xzf binaryen.tar.gz
-          echo "$PWD/binaryen-version_${ver}/bin" >> "$GITHUB_PATH"
+          echo "$PWD/binaryen-version_${BINARYEN_VERSION}/bin" >> "$GITHUB_PATH"
 
-      - name: Release WASM build
-        run: cargo build --release --lib --target wasm32-unknown-unknown --no-default-features --features wasm,rendering,barcodes
+      # The module the npm package ships: built, optimised and size-gated by
+      # the same script release.yml's build-wasm runs, so the gate measures
+      # the shipped file. The size history lives in the script.
+      - name: Release WASM build + wasm-opt + size gate (the shipped module)
+        run: scripts/build_wasm_release.sh
 
-      - name: wasm-opt -Oz --converge (size gate)
-        shell: bash
+      # Generate the Node.js bindings from that same optimised module and run
+      # the WASM consumer example + the core functional test-parity suite.
+      # This is the WASM leg of the cross-language example/parity
+      # verification: it proves the wasm-bindgen surface of the shipped
+      # module loads and the same core behaviors hold as in every other
+      # binding. wasm-bindgen-cli is pinned to the exact `wasm-bindgen` crate
+      # version (matching release.yml).
+      - name: Install matching wasm-bindgen-cli
         run: |
-          in="target/wasm32-unknown-unknown/release/pdf_oxide.wasm"
-          out="target/wasm32-unknown-unknown/release/pdf_oxide.opt.wasm"
-          # Rustc emits several post-MVP features for wasm32 — enable each
-          # explicitly or wasm-opt's validator rejects the input module.
-          # --enable-simd added: image/rendering code uses v128 SIMD intrinsics.
-          wasm-opt -Oz --converge \
-            --enable-nontrapping-float-to-int \
-            --enable-bulk-memory \
-            --enable-sign-ext \
-            --enable-mutable-globals \
-            --enable-reference-types \
-            --enable-simd \
-            "$in" -o "$out"
-          before_kb=$(( $(stat -c%s "$in") / 1024 ))
-          after_kb=$(( $(stat -c%s "$out") / 1024 ))
-          echo "Before wasm-opt: ${before_kb} KB"
-          echo "After  wasm-opt: ${after_kb} KB"
-          # Size regression gate. History after -Oz:
-          #   v0.3.47 ~11.25 MB (fast_image_resize SIMD + hayro-jbig2).
-          #   v0.3.48 ~13.23 MB: the office-converter integration (#159)
-          #     adds the docx/pptx/xlsx writers + the bundled DejaVu
-          #     Sans/Bold Unicode-fallback faces (~1.5 MB of
-          #     `include_bytes!`). WASM exposes `to_*_bytes` /
-          #     `open_from_*_bytes` so the fallback fonts are a required
-          #     part of that feature, not dead weight — the growth is
-          #     legitimate, so the ceiling is raised rather than the
-          #     fonts gated off wasm32.
-          #   v0.3.52 ~14.15 MB: the #525 Markdown→PDF styling fix
-          #     adds per-run font dispatch — `parse_inline_runs`, an
-          #     extended `map_font_name` covering all twelve Latin
-          #     Standard-14 faces, and per-run measure/position in
-          #     `render_markdown` — plus on-demand Standard-14
-          #     registration in `PdfWriter::finish` (the latter
-          #     actually shrinks image-only PDFs but the markdown
-          #     pipeline still nets larger). The WASM OCR surface
-          #     stubs (`WasmOcrEngine`, `extract_text_ocr`,
-          #     `model_manifest`) compile in even when `ocr-tract`
-          #     is off, since the `#[cfg(not(...))]` stub bodies and
-          #     wasm-bindgen glue still pay a small cost in the
-          #     default wasm build. Both are legitimate user-facing
-          #     improvements (#525, #524), so the ceiling is raised
-          #     rather than the styling fix gated off wasm32 — same
-          #     precedent the v0.3.48 bump followed.
-          #   #674 ~15.05 MB: the §11 transparency surface (isolated /
-          #     knockout groups, the full blend-mode set, soft-mask
-          #     luminosity/alpha compositing) plus the `IccBackend`
-          #     trait land real compositing code on the rendering path,
-          #     which the wasm build compiles in (`--features
-          #     wasm,rendering,barcodes`). The optional lcms2 backend is
-          #     gated off wasm, so this is the pure-Rust compositor, not
-          #     a vendored CMM — legitimate feature growth, so the
-          #     ceiling is raised rather than §11 gated off wasm32, same
-          #     precedent the v0.3.48 / v0.3.52 bumps followed.
-          #   #952 ~16.01 MB: `prepareSearch()`/`clearSearchIndex()` land
-          #     on `WasmPdfDocument` — two new wasm-bindgen exports (thin
-          #     wrappers over the existing core `PdfDocument` methods
-          #     added in #944) so JS callers can control the search-index
-          #     cache like every other binding, not just Rust. Small but
-          #     real growth from the added exports' wasm-bindgen glue —
-          #     same precedent the v0.3.48 / v0.3.52 / #674 bumps followed.
-          #   v0.3.78 ~17.54 MB (17959 KB, measured on CI): the first
-          #     measurement since #952 with the gate reachable on this
-          #     path. The growth over the ~16.01 MB baseline has not been
-          #     attributed to a single change, so the ceiling is raised
-          #     to 18 MB as a stopgap; the next step is to find where
-          #     the ~1.5 MB came from before raising it again.
-          # Ceiling is 18 MB, ~2.6% headroom above the 17959 KB measurement.
-          max_kb=18432
-          if [ "$after_kb" -gt "$max_kb" ]; then
-            echo "::error::wasm bundle ${after_kb} KB exceeds ceiling ${max_kb} KB"
-            exit 1
+          WASM_BINDGEN_VERSION=$(grep -A1 'name = "wasm-bindgen"' Cargo.lock | grep version | head -1 | sed 's/.*"\(.*\)"/\1/')
+          echo "Installing wasm-bindgen-cli@${WASM_BINDGEN_VERSION}"
+          # A runner can already hold a wasm-bindgen (a restored cargo cache, the
+          # image): keep it when it is the locked version, replace it otherwise.
+          if [ "$(wasm-bindgen --version 2>/dev/null | cut -d" " -f2)" != "$WASM_BINDGEN_VERSION" ]; then
+            cargo install --force wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION"
           fi
-          wasm-tools validate "$out"
+
+      - name: WASM example + core-parity suite (Node consumer, shipped module)
+        run: |
+          set -eux
+          wasm-bindgen --target nodejs --out-name pdf_oxide \
+            --out-dir examples/wasm_node/ \
+            target/wasm32-unknown-unknown/release/pdf_oxide.opt.wasm
+          cd examples/wasm_node
+          # The example prints the version and page count of a document it
+          # builds and of a fixture; both must read as numbers.
+          out="$(node extract_text.mjs "$GITHUB_WORKSPACE/tests/fixtures/simple.pdf")"
+          echo "$out"
+          [ "$(printf '%s\n' "$out" | grep -cE '^PDF version: [0-9]+\.[0-9]+$')" = 2 ] \
+            || { echo "ASSERT FAILED: the version of both documents is not printed as major.minor"; exit 1; }
+          printf '%s\n' "$out" | grep -qE '^Pages: [1-9]' \
+            || { echo "ASSERT FAILED: missing 'Pages:'"; exit 1; }
+          node --test core_parity.test.mjs
 
   # Build the native library once per OS × feature-variant, then share the
   # resulting artifact with all binding jobs (Go, Node.js, C#, FFI check).
@@ -821,6 +1139,7 @@ jobs:
   #   go       — same features, but cross-compiled for CGo (aarch64-darwin / mingw64); used by Go
   build-lib:
     name: Build lib (${{ matrix.os }}, ${{ matrix.variant }})
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -862,7 +1181,7 @@ jobs:
           # `Java_fyi_oxide_pdf_*` symbols. Built with the same
           # extended feature set so Java tests can exercise rendering /
           # signatures / TSA. Built on all three host OSes so the Java
-          # binding's JNI surface is exercised cross-OS in PR CI (#458
+          # binding's JNI surface is exercised cross-OS in PR CI (an earlier report
           # follow-up: previously Linux-only). release.yml still fans out
           # to the five JAR-bundled arches for publishing.
           - os: ubuntu-latest
@@ -881,17 +1200,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Add cross-compile target
         if: matrix.extra-target != ''
         run: rustup target add ${{ matrix.extra-target }}
 
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: build-lib-${{ matrix.os }}-${{ matrix.variant }}
 
@@ -908,13 +1228,13 @@ jobs:
           if [ "${{ matrix.variant }}" = "java-jni" ]; then
             cargo build --release -p pdf_oxide_jni $FEATURE_FLAG $TARGET_FLAG
           else
-            cargo build --release --lib $FEATURE_FLAG $TARGET_FLAG
+            cargo rustc --release --lib --crate-type cdylib --crate-type staticlib $FEATURE_FLAG $TARGET_FLAG
           fi
 
       # Upload every lib file that exists — paths vary by OS and target.
       # Downstream jobs download and find the file at its original location.
       - name: Upload native lib artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: native-lib-${{ matrix.os }}-${{ matrix.variant }}
           retention-days: 1
@@ -938,6 +1258,7 @@ jobs:
   # Go bindings build and test
   go:
     name: Go Bindings (${{ matrix.os }})
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     needs: [build-lib]
     strategy:
@@ -948,12 +1269,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          # go.mod's `go 1.21` directive keeps us compatible with older
-          # consumers; CI builds with the newest patched toolchain (>=1.25
-          # required by govulncheck v1.3+). Pinned to 1.26.6 because the
-          # setup-go `stable` alias lagged behind it, which govulncheck flags
+          # go.mod names `go 1.26.0`, the oldest supported Go (purego 0.11
+          # needs 1.25); CI builds with the newest patched toolchain. Pinned
+          # rather than `stable` because the setup-go alias once lagged behind
+          # a patch release, which govulncheck flags
           # for GO-2026-6218 (net/url resolvePath quadratic complexity),
           # GO-2026-6090 (crypto/tls post-handshake message limit),
           # GO-2026-5972 (encoding/asn1 recursion depth), and GO-2026-5026
@@ -961,16 +1282,17 @@ jobs:
           # go1.26.6. Later patch releases (1.26.9, 1.26.10) fix further
           # crypto/x509, crypto/tls, net/http and net/textproto advisories
           # that govulncheck reports against 1.26.6, and 1.26.11 fixes
-          # GO-2026-6859 (net/http), reported against 1.26.10. Bump as new
-          # patch releases land.
-          go-version: '1.26.11'
+          # GO-2026-6859 (net/http), reported against 1.26.10. The newest
+          # release, 1.27.5, carries all of them. Bump as new patch releases
+          # land.
+          go-version: '1.27.5'
 
       # Download the pre-built native lib (extended features: barcodes,
       # rendering, signatures, tsa-client, system-fonts). Artifact preserves
       # the original target/ directory structure so CGo finds it at the
       # expected path without any extra staging.
       - name: Download native lib artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           name: native-lib-${{ matrix.os }}-${{ matrix.os == 'ubuntu-latest' && 'extended' || 'go' }}
 
@@ -1000,13 +1322,15 @@ jobs:
       # `go/.golangci.yml` is the v2 schema; the @v6 action still
       # defaults to pulling golangci-lint 1.x which rejects
       # `linters.default` / `formatters`.
-      # Pin a recent v2 release built with a modern Go toolchain —
-      # v2.0.2 was built with go1.24 and can't typecheck go1.26 stdlib.
+      # Pin a v2 release built with a Go at least as new as the job's
+      # (1.27.5): an older build cannot typecheck the newer stdlib (v2.0.2,
+      # built with go1.24, failed on go1.26). v2.15.0 matches the pre-commit
+      # hook.
       - name: golangci-lint
         if: matrix.os == 'ubuntu-latest'
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
-          version: v2.13.2
+          version: v2.15.0
           working-directory: go
           args: --build-tags pdf_oxide_dev --timeout 5m
 
@@ -1021,52 +1345,85 @@ jobs:
       # Race detector catches data races that survive linting.
       - name: Go test -race
         working-directory: go
-        run: go test -race -count=1 -p 1 -tags pdf_oxide_dev ./...
+        # The coverage profile is uploaded from the Linux cell below. The
+        # flag is quoted: PowerShell splits an unquoted one at its dot.
+        run: go test -race -count=1 -p 1 -tags pdf_oxide_dev -covermode=atomic '-coverprofile=coverage.out' ./...
+
+      - name: Check the Go coverage report (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 scripts/check_coverage_report.py go/coverage.out github.com/yfedoseev/pdf_oxide/go/
+
+      - name: Upload Go coverage to Codecov
+        if: matrix.os == 'ubuntu-latest'
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: go/coverage.out
+          flags: go
+          token: ${{ secrets.CODECOV_TOKEN }}
+          # Binding coverage is informational; never block the matrix.
+          fail_ci_if_error: false
 
       # Core scenarios (01–07): run + assert output on Linux/macOS/Windows.
       - name: Run Go examples (core, cross-OS, with assertions)
         shell: bash
         run: |
           set -uo pipefail
+          . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
           PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+          # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+          TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+          # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+          FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
           out_dir="${RUNNER_TEMP:-/tmp}"
-          fail() { echo "ASSERT FAILED: $1"; exit 1; }
-          run() { # run <dir> -- <args...>
-            local dir="$1"; shift; [ "$1" = "--" ] && shift
-            cd "$GITHUB_WORKSPACE/examples/go/$dir"
-            echo "::group::go $dir"
-            local out; out="$(go run -tags pdf_oxide_dev main.go "$@" 2>&1)" || { echo "$out"; fail "exit: $dir"; }
-            echo "$out"
-            [ -n "$(printf '%s' "$out" | tr -d '[:space:]')" ] || fail "empty output: $dir"
-            echo "::endgroup::"
+          go_ex() { # go_ex <example dir> <args...>, in a subshell of check
+            local dir="$1"; shift
+            cd "$GITHUB_WORKSPACE/examples/go/$dir" && go run -tags pdf_oxide_dev main.go "$@"
           }
-          run 01-extract-text       -- "$PDF"
-          run 02-convert-formats    -- "$PDF"
-          run 03-create-pdf         --
-          run 04-search-text        -- "$PDF" "PDF"
-          run 05-extract-structured -- "$PDF"
-          run 06-edit-document      -- "$PDF" "$out_dir/go_edited.pdf"
-          run 07-forms-annotations  -- "$PDF"
+          check 01-extract-text "Hello World" -- go_ex 01-extract-text "$TEXT"
+          check 02-convert-formats "Saved: output/page_1.md" -- go_ex 02-convert-formats "$TEXT"
+          check 03-create-pdf "from_markdown.pdf" -- go_ex 03-create-pdf
+          check 04-search-text "Found 2 total matches" -- go_ex 04-search-text "$TEXT" "World"
+          check 05-extract-structured "World" -- go_ex 05-extract-structured "$TEXT"
+          check 06-edit-document "Set title:" -- go_ex 06-edit-document "$TEXT" "$out_dir/edited_go.pdf"
+          check 07-forms-annotations "Ada" "Reviewed" -- go_ex 07-forms-annotations "$FORMS"
 
       # Batch + feature showcases are OS-independent — run once on Linux.
       - name: Run Go showcase examples (Linux only)
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
           PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
-          cd "$GITHUB_WORKSPACE/examples/go/08-batch-processing"
-          go run -tags pdf_oxide_dev main.go "$PDF" "$PDF"
-          for feat in barcode_svg streaming_table pdf_ua_image in_memory_roundtrip pkcs12_signing rfc3161_timestamp dashed_stroke encrypted_bytes page_extraction pdfa_conversion compliance_validation image_embedding office_conversion; do
-            cd "$GITHUB_WORKSPACE/examples/go/09-new-features/$feat"
-            go run -tags pdf_oxide_dev main.go
-          done
+          # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+          TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+          # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+          FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+          out_dir="${RUNNER_TEMP:-/tmp}"
+          go_ex() { # go_ex <example dir> <args...>, in a subshell of check
+            local dir="$1"; shift
+            cd "$GITHUB_WORKSPACE/examples/go/$dir" && go run -tags pdf_oxide_dev main.go "$@"
+          }
+          check 08-batch-processing "Done:" -- go_ex 08-batch-processing "$PDF" "$PDF"
+          check barcode_svg "All barcode SVG checks passed." -- go_ex 09-new-features/barcode_svg
+          check streaming_table "Written:" -- go_ex 09-new-features/streaming_table
+          check pdf_ua_image "Written:" -- go_ex 09-new-features/pdf_ua_image
+          check in_memory_roundtrip "chars from in-memory PDF" -- go_ex 09-new-features/in_memory_roundtrip
+          check pkcs12_signing "Signature verified: /ByteRange present." -- go_ex 09-new-features/pkcs12_signing
+          check rfc3161_timestamp "TsaClient created" -- go_ex 09-new-features/rfc3161_timestamp
+          check dashed_stroke "Written:" -- go_ex 09-new-features/dashed_stroke
+          check encrypted_bytes "Encrypted PDF size:" -- go_ex 09-new-features/encrypted_bytes
+          check page_extraction "Extracted PDF size:" -- go_ex 09-new-features/page_extraction
+          check pdfa_conversion "Written:" -- go_ex 09-new-features/pdfa_conversion
+          check compliance_validation "compliant:" -- go_ex 09-new-features/compliance_validation
+          check image_embedding "All image embedding checks passed." -- go_ex 09-new-features/image_embedding
+          check office_conversion "All office conversion checks passed." -- go_ex 09-new-features/office_conversion
 
   # JavaScript/TypeScript bindings build and test
   # Downloads the pre-built Rust staticlib then runs node-gyp rebuild to
   # produce a real .node addon, matching exactly what ships to npm.
   nodejs:
-    name: Node.js Bindings (${{ matrix.os }})
+    name: Node.js Bindings (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
     needs: [build-lib]
     timeout-minutes: 30
@@ -1074,16 +1431,25 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        # The oldest and newest supported Node lines (22 is the floor in
+        # package.json `engines`; 20 reached end of life 2026-04-30). A Linux
+        # cell on Node 24 runs the suite measured; the others run it as
+        # shipped.
+        node: ['22', '26']
+        include:
+          - os: ubuntu-latest
+            node: '24'
+            coverage: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '20'
+          node-version: ${{ matrix.node }}
 
       - name: Download native lib artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           name: native-lib-${{ matrix.os }}-extended
 
@@ -1127,7 +1493,10 @@ jobs:
       - name: Biome lint+format check
         if: matrix.os == 'ubuntu-latest'
         working-directory: js
-        run: npx --yes @biomejs/biome@latest ci .
+        # Pinned to the version js/biome.json is written for, like every
+        # other lint tool: `@latest` let a new Biome
+        # release change the rules a pull request is judged by.
+        run: npx --yes @biomejs/biome@2.6.8 ci .
 
       # publint — validates package.json so the published tarball works in every module system.
       - name: publint
@@ -1209,15 +1578,50 @@ jobs:
           ls -la "$dir"
 
       - name: Run Node.js tests
+        if: ${{ ! matrix.coverage }}
         working-directory: js
         run: npm test
+
+      # lib/ is rebuilt with source maps so the report names the TypeScript
+      # sources (src/..., made repository-relative below), and the file list
+      # is the one `npm test` runs (its script minus `node --test`).
+      - name: Run Node.js tests with coverage (Linux, Node 22)
+        if: ${{ matrix.coverage }}
+        working-directory: js
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx tsc --sourceMap
+          node scripts/fix-esm-imports.js
+          files="$(node -p "require('./package.json').scripts.test.replace(/^node --test /, '')")"
+          # shellcheck disable=SC2086 # the file list is meant to split
+          node --test --enable-source-maps --experimental-test-coverage \
+            --test-coverage-exclude='tests/**' \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=lcov --test-reporter-destination=lcov.info \
+            $files
+          grep -q '^SF:src/' lcov.info || { echo "ASSERT FAILED: the coverage report names no src/ file"; exit 1; }
+          sed -i 's|^SF:src/|SF:js/src/|' lcov.info
+
+      - name: Check the Node.js coverage report
+        if: ${{ matrix.coverage }}
+        run: python3 scripts/check_coverage_report.py js/lcov.info js/src/
+
+      - name: Upload Node.js coverage to Codecov
+        if: ${{ matrix.coverage }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: js/lcov.info
+          flags: node
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
 
       - name: Install examples workspace dependencies
         working-directory: examples/javascript
         run: npm install --ignore-scripts
 
       # Core scenarios (01–07): run + assert output on Linux/macOS/Windows. This
-      # is the direct #648 guard (a Windows-Node ESM/loader regression must fail
+      # is the direct an earlier report guard (a Windows-Node ESM/loader regression must fail
       # CI). No `timeout` — macOS/Windows git-bash lack it; the job timeout covers
       # hangs.
       - name: Run JavaScript examples (core, cross-OS, with assertions)
@@ -1226,26 +1630,21 @@ jobs:
           NODE_PATH: "${{ github.workspace }}/examples/javascript/node_modules"
         run: |
           set -uo pipefail
+          . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
           PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+          # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+          TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+          # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+          FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+          out_dir="${RUNNER_TEMP:-/tmp}"
           cd "$GITHUB_WORKSPACE/examples/javascript"
-          fail() { echo "ASSERT FAILED: $1"; exit 1; }
-          run() { # run <expect> -- node script args...
-            local expect="$1"; shift; [ "$1" = "--" ] && shift
-            echo "::group::$*"
-            local out; out="$("$@" 2>&1)" || { echo "$out"; fail "non-zero exit: $*"; }
-            echo "$out"
-            [ -n "$(printf '%s' "$out" | tr -d '[:space:]')" ] || fail "empty output: $*"
-            [ -z "$expect" ] || printf '%s' "$out" | grep -qF "$expect" || fail "missing '$expect': $*"
-            echo "::endgroup::"
-          }
-          run "" -- node 01-extract-text/index.js "$PDF"
-          run "" -- node 02-convert-formats/index.js "$PDF"
-          run "" -- node 03-create-pdf/index.js
-          run "" -- node 04-search-text/index.js "$PDF" "PDF"
-          run "" -- node 05-extract-structured/index.js "$PDF"
-          # 06 deletes a page, so it needs a multi-page input (simple.pdf is 1 page).
-          run "Deleted" -- node 06-edit-document/index.js "$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf" "${TMPDIR:-/tmp}/js_edited.pdf"
-          run "" -- node 07-forms-annotations/index.js "$PDF"
+          check 01-extract-text "Hello World" -- node 01-extract-text/index.js "$TEXT"
+          check 02-convert-formats "Saved: output/page_1.md" -- node 02-convert-formats/index.js "$TEXT"
+          check 03-create-pdf "from_markdown.pdf" -- node 03-create-pdf/index.js
+          check 04-search-text "Found 2 total matches" -- node 04-search-text/index.js "$TEXT" "World"
+          check 05-extract-structured "World" -- node 05-extract-structured/index.js "$TEXT"
+          check 06-edit-document "Set title:" "Deleted page 2" -- node 06-edit-document/index.js "$TEXT" "$out_dir/edited_js.pdf"
+          check 07-forms-annotations "Ada" "Reviewed" -- node 07-forms-annotations/index.js "$FORMS"
 
       # Batch + feature showcases are OS-independent — run once on Linux.
       - name: Run JavaScript showcase examples (Linux only)
@@ -1254,27 +1653,29 @@ jobs:
         env:
           NODE_PATH: "${{ github.workspace }}/examples/javascript/node_modules"
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
           PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+          # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+          TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+          # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+          FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+          out_dir="${RUNNER_TEMP:-/tmp}"
           cd "$GITHUB_WORKSPACE/examples/javascript"
-          for ex in \
-            "08-batch-processing/index.js $PDF $PDF" \
-            09-new-features/barcode_svg/index.js \
-            09-new-features/streaming_table/index.js \
-            09-new-features/pdf_ua_image/index.js \
-            09-new-features/in_memory_roundtrip/index.js \
-            09-new-features/pkcs12_signing/index.js \
-            09-new-features/rfc3161_timestamp/index.js \
-            09-new-features/dashed_stroke/index.js \
-            09-new-features/encrypted_bytes/index.js \
-            09-new-features/page_extraction/index.js \
-            09-new-features/compliance_validation/index.js \
-            09-new-features/pdfa_conversion/index.js \
-            09-new-features/image_embedding/index.js \
-            09-new-features/office_conversion/index.js; do
-            echo "--- $ex ---"
-            timeout 120 node $ex
-          done
+          check 08-batch-processing "Done:" -- timeout 120 node 08-batch-processing/index.js "$PDF" "$PDF"
+          check barcode_svg "All barcode SVG checks passed." -- timeout 120 node 09-new-features/barcode_svg/index.js
+          check streaming_table "Written:" -- timeout 120 node 09-new-features/streaming_table/index.js
+          check pdf_ua_image "Written:" -- timeout 120 node 09-new-features/pdf_ua_image/index.js
+          check in_memory_roundtrip "chars from in-memory PD" -- timeout 120 node 09-new-features/in_memory_roundtrip/index.js
+          check pkcs12_signing "Signature verified: /ByteRange present." -- timeout 120 node 09-new-features/pkcs12_signing/index.js
+          check rfc3161_timestamp "TsaClient created" -- timeout 120 node 09-new-features/rfc3161_timestamp/index.js
+          check dashed_stroke "Written:" -- timeout 120 node 09-new-features/dashed_stroke/index.js
+          check encrypted_bytes "Encrypted PDF size:" -- timeout 120 node 09-new-features/encrypted_bytes/index.js
+          check page_extraction "Produced" -- timeout 120 node 09-new-features/page_extraction/index.js
+          check compliance_validation "compliant:" -- timeout 120 node 09-new-features/compliance_validation/index.js
+          check pdfa_conversion "Written:" -- timeout 120 node 09-new-features/pdfa_conversion/index.js
+          check image_embedding "All image embedding checks passed." -- timeout 120 node 09-new-features/image_embedding/index.js
+          check office_conversion "All office conversion checks passed." -- timeout 120 node 09-new-features/office_conversion/index.js
 
       - name: Compile TypeScript examples
         if: matrix.os == 'ubuntu-latest'
@@ -1284,6 +1685,7 @@ jobs:
   # C#/.NET bindings build
   csharp:
     name: C# Bindings (${{ matrix.os }})
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     needs: [build-lib]
     strategy:
@@ -1294,15 +1696,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '10.0.x'
 
       # C# tests require the extended-features lib (barcodes, rendering,
       # signatures, tsa-client, system-fonts) so UNSUPPORTED stubs don't
       # shadow the assertions.
       - name: Download native lib artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           name: native-lib-${{ matrix.os }}-extended
 
@@ -1356,19 +1758,48 @@ jobs:
         run: |
           case "${{ matrix.os }}" in
             ubuntu-latest)
-              cp target/release/libpdf_oxide.so csharp/PdfOxide.Tests/bin/Release/net8.0/
+              cp target/release/libpdf_oxide.so csharp/PdfOxide.Tests/bin/Release/net10.0/
               ;;
             macos-latest)
-              cp target/release/libpdf_oxide.dylib csharp/PdfOxide.Tests/bin/Release/net8.0/
+              cp target/release/libpdf_oxide.dylib csharp/PdfOxide.Tests/bin/Release/net10.0/
               ;;
             windows-latest)
-              cp target/release/pdf_oxide.dll csharp/PdfOxide.Tests/bin/Release/net8.0/
+              cp target/release/pdf_oxide.dll csharp/PdfOxide.Tests/bin/Release/net10.0/
               ;;
           esac
 
       - name: Run C# tests
         working-directory: csharp/PdfOxide.Tests
-        run: dotnet test -c Release --no-build --verbosity normal
+        # coverlet.collector (referenced by the test project) writes a
+        # Cobertura report per run; the Linux cell uploads it.
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet test -c Release --no-build --verbosity normal \
+            --collect:"XPlat Code Coverage" --results-directory "$GITHUB_WORKSPACE/coverage-csharp"
+
+      - name: Collect the C# coverage report (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          reports=("$GITHUB_WORKSPACE"/coverage-csharp/*/coverage.cobertura.xml)
+          [ "${#reports[@]}" -eq 1 ] && [ -f "${reports[0]}" ] \
+            || { echo "::error::expected one Cobertura report, found: ${reports[*]}"; exit 1; }
+          cp "${reports[0]}" "$GITHUB_WORKSPACE/coverage-csharp.cobertura.xml"
+
+      - name: Check the C# coverage report (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 scripts/check_coverage_report.py coverage-csharp.cobertura.xml
+
+      - name: Upload C# coverage to Codecov
+        if: matrix.os == 'ubuntu-latest'
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: coverage-csharp.cobertura.xml
+          flags: csharp
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
 
       # Core scenarios (01–07): run + assert output on Linux/macOS/Windows. The
       # native lib is resolved per-OS (LD/DYLD_LIBRARY_PATH on Linux/macOS, PATH
@@ -1380,25 +1811,25 @@ jobs:
           DYLD_LIBRARY_PATH: "${{ github.workspace }}/target/release"
         run: |
           set -uo pipefail
+          . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
           PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+          # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+          TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+          # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+          FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
           out_dir="${RUNNER_TEMP:-/tmp}"
           export PATH="$GITHUB_WORKSPACE/target/release:$PATH" # Windows dll search
-          fail() { echo "ASSERT FAILED: $1"; exit 1; }
-          run() { # run <csproj> -- <args...>
-            local proj="$1"; shift; [ "$1" = "--" ] && shift
-            echo "::group::$proj"
-            local out; out="$(dotnet run --project "$proj" -- "$@" 2>&1)" || { echo "$out"; fail "exit: $proj"; }
-            echo "$out"
-            [ -n "$(printf '%s' "$out" | tr -d '[:space:]')" ] || fail "empty output: $proj"
-            echo "::endgroup::"
+          cs_ex() { # cs_ex <csproj> <args...>
+            local proj="$1"; shift
+            dotnet run --project "$proj" -- "$@"
           }
-          run examples/csharp/01-extract-text/ExtractText.csproj         -- "$PDF"
-          run examples/csharp/02-convert-formats/ConvertFormats.csproj   -- "$PDF"
-          run examples/csharp/03-create-pdf/CreatePdf.csproj             --
-          run examples/csharp/04-search-text/SearchText.csproj           -- "$PDF" "PDF"
-          run examples/csharp/05-extract-structured/ExtractStructured.csproj -- "$PDF"
-          run examples/csharp/06-edit-document/EditDocument.csproj       -- "$PDF" "$out_dir/cs_edited.pdf"
-          run examples/csharp/07-forms-annotations/FormsAnnotations.csproj -- "$PDF"
+          check 01-extract-text "Hello World" -- cs_ex examples/csharp/01-extract-text/ExtractText.csproj "$TEXT"
+          check 02-convert-formats "Saved: output/page_1.md" -- cs_ex examples/csharp/02-convert-formats/ConvertFormats.csproj "$TEXT"
+          check 03-create-pdf "from_markdown.pdf" -- cs_ex examples/csharp/03-create-pdf/CreatePdf.csproj
+          check 04-search-text "Found 2 total matches" -- cs_ex examples/csharp/04-search-text/SearchText.csproj "$TEXT" "World"
+          check 05-extract-structured "World" -- cs_ex examples/csharp/05-extract-structured/ExtractStructured.csproj "$TEXT"
+          check 06-edit-document "Set title:" -- cs_ex examples/csharp/06-edit-document/EditDocument.csproj "$TEXT" "$out_dir/edited_cs.pdf"
+          check 07-forms-annotations "Ada" -- cs_ex examples/csharp/07-forms-annotations/FormsAnnotations.csproj "$FORMS"
 
       # Batch + feature showcases are OS-independent — run once on Linux.
       - name: Run C# showcase examples (Linux only)
@@ -1408,24 +1839,32 @@ jobs:
           LD_LIBRARY_PATH: "${{ github.workspace }}/target/release"
         run: |
           set -euo pipefail
+          . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
           PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
-          dotnet run --project examples/csharp/08-batch-processing/BatchProcessing.csproj -- "$PDF" "$PDF"
-          for proj in \
-            examples/csharp/09-new-features/BarcodeSvg/BarcodeSvg.csproj \
-            examples/csharp/09-new-features/StreamingTable/StreamingTable.csproj \
-            examples/csharp/09-new-features/PdfUaImage/PdfUaImage.csproj \
-            examples/csharp/09-new-features/InMemoryRoundtrip/InMemoryRoundtrip.csproj \
-            examples/csharp/09-new-features/Pkcs12Signing/Pkcs12Signing.csproj \
-            examples/csharp/09-new-features/Rfc3161Timestamp/Rfc3161Timestamp.csproj \
-            examples/csharp/09-new-features/DashedStroke/DashedStroke.csproj \
-            examples/csharp/09-new-features/EncryptedBytes/EncryptedBytes.csproj \
-            examples/csharp/09-new-features/PageExtraction/PageExtraction.csproj \
-            examples/csharp/09-new-features/PdfaConversion/PdfaConversion.csproj \
-            examples/csharp/09-new-features/ComplianceValidation/ComplianceValidation.csproj \
-            examples/csharp/09-new-features/ImageEmbedding/ImageEmbedding.csproj \
-            examples/csharp/09-new-features/OfficeConversion/OfficeConversion.csproj; do
-            dotnet run --project "$proj"
-          done
+          # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+          TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+          # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+          FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+          out_dir="${RUNNER_TEMP:-/tmp}"
+          export PATH="$GITHUB_WORKSPACE/target/release:$PATH" # Windows dll search
+          cs_ex() { # cs_ex <csproj> <args...>
+            local proj="$1"; shift
+            dotnet run --project "$proj" -- "$@"
+          }
+          check 08-batch-processing "Done:" -- cs_ex examples/csharp/08-batch-processing/BatchProcessing.csproj "$PDF" "$PDF"
+          check BarcodeSvg "All barcode SVG checks passed." -- cs_ex examples/csharp/09-new-features/BarcodeSvg/BarcodeSvg.csproj
+          check StreamingTable "Written:" -- cs_ex examples/csharp/09-new-features/StreamingTable/StreamingTable.csproj
+          check PdfUaImage "Written:" -- cs_ex examples/csharp/09-new-features/PdfUaImage/PdfUaImage.csproj
+          check InMemoryRoundtrip "chars from in-memory PDF" -- cs_ex examples/csharp/09-new-features/InMemoryRoundtrip/InMemoryRoundtrip.csproj
+          check Pkcs12Signing "Signature verified: /ByteRange present." -- cs_ex examples/csharp/09-new-features/Pkcs12Signing/Pkcs12Signing.csproj
+          check Rfc3161Timestamp "TsaClient created" -- cs_ex examples/csharp/09-new-features/Rfc3161Timestamp/Rfc3161Timestamp.csproj
+          check DashedStroke "Written:" -- cs_ex examples/csharp/09-new-features/DashedStroke/DashedStroke.csproj
+          check EncryptedBytes "Encrypted:" -- cs_ex examples/csharp/09-new-features/EncryptedBytes/EncryptedBytes.csproj
+          check PageExtraction "Extracted page 0:" -- cs_ex examples/csharp/09-new-features/PageExtraction/PageExtraction.csproj
+          check PdfaConversion "Written:" -- cs_ex examples/csharp/09-new-features/PdfaConversion/PdfaConversion.csproj
+          check ComplianceValidation "is_compliant:" -- cs_ex examples/csharp/09-new-features/ComplianceValidation/ComplianceValidation.csproj
+          check ImageEmbedding "All image embedding checks passed." -- cs_ex examples/csharp/09-new-features/ImageEmbedding/ImageEmbedding.csproj
+          check OfficeConversion "All office conversion checks passed." -- cs_ex examples/csharp/09-new-features/OfficeConversion/OfficeConversion.csproj
 
   # Regression guard: verify binding tests pass against a bare-features
   # native lib (only default "icc" feature, same as the old broken release
@@ -1435,18 +1874,19 @@ jobs:
   # will catch it before the release ships a broken NuGet / .node / .a.
   csharp-bare-features:
     name: C# bindings — bare-features native lib (regression guard)
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: [build-lib]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '10.0.x'
 
       - name: Download native lib artifact (default features)
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           name: native-lib-ubuntu-latest-default
 
@@ -1459,7 +1899,7 @@ jobs:
         run: dotnet build -c Release
 
       - name: Stage bare-features native lib
-        run: cp target/release/libpdf_oxide.so csharp/PdfOxide.Tests/bin/Release/net8.0/
+        run: cp target/release/libpdf_oxide.so csharp/PdfOxide.Tests/bin/Release/net10.0/
 
       - name: Run C# tests against bare-features lib
         working-directory: csharp/PdfOxide.Tests
@@ -1472,6 +1912,7 @@ jobs:
   # (pull pre-built native artifact, stage, build, test).
   java:
     name: Java Bindings (${{ matrix.os }}, JDK ${{ matrix.jdk }})
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     needs: [build-lib]
     strategy:
@@ -1485,6 +1926,7 @@ jobs:
             jdk: '11'
           - os: ubuntu-latest
             jdk: '17'
+            coverage: true
           - os: ubuntu-latest
             jdk: '21'
           - os: macos-latest
@@ -1495,12 +1937,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK ${{ matrix.jdk }}
-        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: 'temurin'
           java-version: ${{ matrix.jdk }}
 
       - name: Cache Maven local repository
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.m2/repository
@@ -1509,7 +1958,7 @@ jobs:
             maven-${{ runner.os }}-
 
       - name: Download Java JNI native lib artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           name: native-lib-${{ matrix.os }}-java-jni
 
@@ -1544,8 +1993,29 @@ jobs:
         run: mvn -B -P!dev compile
 
       - name: mvn test (Surefire — JNI-backed JUnit)
+        if: ${{ ! matrix.coverage }}
         working-directory: java
         run: mvn -B -P!dev test
+
+      # One cell runs the same tests under the JaCoCo agent (profile
+      # `coverage` in pom.xml), which writes target/site/jacoco/jacoco.xml.
+      - name: mvn test with JaCoCo coverage
+        if: ${{ matrix.coverage }}
+        working-directory: java
+        run: mvn -B -P!dev,coverage test
+
+      - name: Check the Java coverage report
+        if: ${{ matrix.coverage }}
+        run: python3 scripts/check_coverage_report.py java/target/site/jacoco/jacoco.xml fyi/oxide/pdf
+
+      - name: Upload Java coverage to Codecov
+        if: ${{ matrix.coverage }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: java/target/site/jacoco/jacoco.xml
+          flags: java
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
 
       - name: mvn package — build publishable JAR
         working-directory: java
@@ -1572,7 +2042,10 @@ jobs:
           esac
           jar tf "$JAR" | grep -q "$NATIVE" \
             || { echo "::error::Native lib ($NATIVE) missing from JAR"; exit 1; }
-          unzip -p "$JAR" META-INF/MANIFEST.MF | grep -q "Automatic-Module-Name: fyi.oxide.pdf" \
+          # The JDK's jar reads the manifest: Windows runners have no unzip.
+          rm -rf target/manifest-check && mkdir -p target/manifest-check
+          (cd target/manifest-check && jar xf "../../$JAR" META-INF/MANIFEST.MF)
+          grep -q "Automatic-Module-Name: fyi.oxide.pdf" target/manifest-check/META-INF/MANIFEST.MF \
             || { echo "::error::Manifest missing Automatic-Module-Name"; exit 1; }
           # Portable file size: GNU stat (-c%s) on Linux, BSD stat (-f%z) on macOS.
           SIZE=$(stat -c%s "$JAR" 2>/dev/null || stat -f%z "$JAR")
@@ -1582,39 +2055,85 @@ jobs:
       # (which self-loads its embedded JNI native lib) and assert output.
       # Runs once per host OS (Linux's JDK 11 row + the single macOS/Windows
       # rows) so the JNI load path is exercised on Linux, macOS, and Windows.
-      - name: Run Java example (01-extract-text, with assertion)
+      - name: Run Java examples (01-07, with assertions)
         if: matrix.jdk == '11' || matrix.os != 'ubuntu-latest'
         shell: bash
         working-directory: java
         run: |
           set -uo pipefail
-          # Classpath separator: ':' on Unix, ';' on Windows (the JDK there is
-          # native Windows even under git-bash).
+          . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
+          PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+          # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+          TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+          # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+          FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+          out_dir="${RUNNER_TEMP:-/tmp}"
           case "${{ runner.os }}" in Windows) SEP=';' ;; *) SEP=':' ;; esac
           JAR=$(ls target/pdf-oxide-*.jar | head -n1)
-          PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
-          # Runtime deps (slf4j-api, org.json) are declared compile-scope and
-          # reach real Maven/Gradle consumers transitively, but the bare JAR
-          # does not bundle them. Resolve the runtime classpath the same way a
-          # consumer would so the smoke test exercises the JAR as published.
           mvn -B -P!dev -q dependency:build-classpath \
             -DincludeScope=runtime -Dmdep.outputFile="$RUNNER_TEMP/cp.txt"
           DEPS=$(cat "$RUNNER_TEMP/cp.txt")
+          EX="$GITHUB_WORKSPACE/examples/java"
           mkdir -p "$RUNNER_TEMP/javaex"
           javac -cp "$JAR" -d "$RUNNER_TEMP/javaex" \
-            "$GITHUB_WORKSPACE/examples/java/01-extract-text/ExtractText.java"
-          out="$(java -cp "$JAR$SEP$RUNNER_TEMP/javaex$SEP$DEPS" ExtractText "$PDF" 2>&1)" \
-            || { echo "$out"; echo "ASSERT FAILED (exit)"; exit 1; }
-          echo "$out"
-          echo "$out" | grep -q "Pages:" || { echo "ASSERT FAILED: missing 'Pages:'"; exit 1; }
+            "$EX/01-extract-text/ExtractText.java" \
+            "$EX/02-convert-formats/ConvertFormats.java" \
+            "$EX/03-create-pdf/CreatePdf.java" \
+            "$EX/04-search-text/SearchText.java" \
+            "$EX/05-extract-structured/ExtractStructured.java" \
+            "$EX/06-edit-document/EditDocument.java" \
+            "$EX/07-forms-annotations/FormsAnnotations.java"
+          java_ex() { java -cp "$JAR$SEP$RUNNER_TEMP/javaex$SEP$DEPS" "$@"; }
+          check ExtractText "Hello World" -- java_ex ExtractText "$TEXT"
+          check ConvertFormats "Hello World" -- java_ex ConvertFormats "$TEXT"
+          check CreatePdf "Text: Hello from pdf_oxide" -- java_ex CreatePdf "$out_dir/java_created.pdf"
+          check SearchText 'page 2: "World"' -- java_ex SearchText "$TEXT" "World"
+          check ExtractStructured '"Hello" at' -- java_ex ExtractStructured "$TEXT"
+          check EditDocument "Redacted regions: 1" "Saved" -- java_ex EditDocument "$TEXT" "$out_dir/java_edited.pdf"
+          check FormsAnnotations "= Ada" "Reviewed" -- java_ex FormsAnnotations "$FORMS"
+
 
       - name: Upload Java JAR artifact
         if: matrix.jdk == '11' || matrix.os != 'ubuntu-latest'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: java-jar-${{ matrix.os }}
           retention-days: 7
           path: java/target/pdf-oxide-*.jar
+
+      # The download path of a release jar: no library in the jar, only the
+      # digest of the one built for this runner. The library moves out of the
+      # jar's resources into a file:// copy of a release, and an example has
+      # to load it from there: fetched, checked against the digest, cached.
+      # (Windows is left out: the file:// URL of a runner temp path is not
+      # what this step tests.)
+      - name: Run an example through the release download path
+        if: runner.os != 'Windows' && (matrix.jdk == '11' || matrix.os != 'ubuntu-latest')
+        shell: bash
+        run: |
+          set -euo pipefail
+          NATIVE_DIR=java/src/main/resources/fyi/oxide/pdf/native
+          LIB=$(find "$NATIVE_DIR" -type f \( -name '*.so' -o -name '*.dylib' \) | head -n1)
+          [ -n "$LIB" ] || { echo "::error::no staged library under $NATIVE_DIR"; exit 1; }
+          mv "$LIB" "$RUNNER_TEMP/$(basename "$LIB")"
+          find "$NATIVE_DIR" -mindepth 1 -type d -empty -delete
+          python3 scripts/stage_jvm_natives.py --host "$RUNNER_TEMP/$(basename "$LIB")" \
+            --digests "$NATIVE_DIR/natives.sha256" \
+            --release-dir "$RUNNER_TEMP/jni-release"
+          # `clean`: the earlier steps compiled the library into target/classes.
+          (cd java && mvn -B -q -P!dev clean -DskipTests package)
+          JAR=$(ls java/target/pdf-oxide-*.jar | grep -v -e '-sources' -e '-javadoc' | head -n1)
+          if unzip -l "$JAR" | grep -E '\.(so|dylib|dll)$'; then
+            echo "::error::$JAR still carries a library"; exit 1
+          fi
+          TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+          OUT=$(java -Dfyi.oxide.pdf.download.url=file://"$RUNNER_TEMP/jni-release" \
+            -Dfyi.oxide.pdf.cache.dir="$RUNNER_TEMP/jni-cache" \
+            -cp "$JAR:$RUNNER_TEMP/javaex:$(cat "$RUNNER_TEMP/cp.txt")" ExtractText "$TEXT")
+          echo "$OUT"
+          grep -q "Hello World" <<<"$OUT" || { echo "::error::the example failed on the download path"; exit 1; }
+          find "$RUNNER_TEMP/jni-cache" -name "$(basename "$LIB")" | grep -q . \
+            || { echo "::error::the library was not downloaded into the cache"; exit 1; }
 
   # Java format + static analysis (parity with the other bindings'
   # fmt+lint gates). Pure-bytecode/source checks — no native lib needed,
@@ -1622,17 +2141,25 @@ jobs:
   # internals access (java/.mvn/jvm.config provides the add-exports).
   java-lint:
     name: Java Lint (Spotless + SpotBugs)
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 17
-        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Cache Maven local repository
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.m2/repository
@@ -1651,6 +2178,7 @@ jobs:
   # Code coverage with enforcement
   coverage:
     name: Code Coverage
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request'
     steps:
@@ -1660,7 +2188,7 @@ jobs:
       # build writes a second full target tree (target/llvm-cov-target/)
       # with much larger object files; ubuntu-latest starts with ~14 GB
       # free and has hit "No space left on device" on the v0.3.38
-      # post-merge run — see #399 Case B. The v0.3.53 PR #533 run also
+      # post-merge run. Case B. The v0.3.53 run also
       # hit a silent OOM kill mid-build because this callsite previously
       # missed the `swap-storage: false` override — fixed via the composite
       # action which locks `swap-storage: false` in (linker needs the
@@ -1669,32 +2197,42 @@ jobs:
         uses: ./.github/actions/free-disk-space
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
           components: llvm-tools-preview
+          build-warnings: warn
 
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-llvm-cov,cargo-nextest
+
+      # The instrumented build of one binary per test file outgrew the
+      # runner's disk: the test files are built as a few binaries here
+      # (scripts/ci_test_binaries.py), and nextest still runs each test in
+      # a process of its own.
+      - name: Build the integration tests as a few binaries
+        run: python3 scripts/ci_test_binaries.py
 
       # Drop the regular target/ before the instrumented build so only
-      # one target/* tree is alive at a time. #399 mitigation.
+      # one target/* tree is alive at a time. an earlier report mitigation.
       - name: Clean target before instrumented build
         run: rm -rf target/
 
       - name: Generate coverage
         env:
           # Cap parallel link-worker spawns to avoid rust-lld SIGBUS
-          # on the instrumented path (object files are larger). #399.
+          # on the instrumented path (object files are larger). an earlier report.
           CARGO_BUILD_JOBS: "2"
         run: |
           # The renderer is measured too: it is behind the `rendering` feature,
           # and excluding `rendering/` by name had left it outside every gate.
-          cargo llvm-cov --lib --tests --features rendering --lcov --output-path lcov.info \
+          cargo llvm-cov nextest --profile ci --lib --tests --features rendering --lcov --output-path lcov.info \
             --ignore-filename-regex '(cid_mappings/|adobe_glyph_list\.rs|python\.rs|wasm\.rs|ffi\.rs|ocr/|bin/)'
 
       - name: Enforce 85% coverage threshold
@@ -1703,36 +2241,164 @@ jobs:
             --ignore-filename-regex '(cid_mappings/|adobe_glyph_list\.rs|python\.rs|wasm\.rs|ffi\.rs|ocr/|bin/)' \
             --fail-under-lines 85
 
+      # The project-wide line can hide a thin module behind well-covered
+      # ones: the parse boundary, the decoders, the crypto and the extractors
+      # are each held to a floor of their own (coverage-floors.json, raised as
+      # their coverage rises, never lowered).
+      - name: Enforce per-module coverage floors
+        run: python3 scripts/check_coverage_floors.py lcov.info
+
+      - name: Check the coverage report before the upload
+        run: python3 scripts/check_coverage_report.py lcov.info
+
       - name: Upload coverage to Codecov
         if: always()
-        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: ./lcov.info
+          flags: rust
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
 
   # Benchmark smoke test
   bench:
     name: Benchmark Smoke Test
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build benchmarks
         run: cargo bench --no-run
 
+  # Cross-language marshalling benchmark (bench/README.md): every runner
+  # reads the same synthetic fixture, written by bench/make_fixture.py, and
+  # bench/check_runs.py fails when two languages read different counts, or
+  # when a binding's word, character, line or table read, or its page
+  # render, takes more than --max-ratio times Rust's — where a per-item
+  # marshalling regression shows.
+  bench-marshal:
+    name: Marshalling Benchmark
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    needs: [build-lib, python]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          build-warnings: warn
+
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: bench-marshal
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: Set up JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+
+      # The actions are pinned by commit, Go modules by go.sum, Maven
+      # plugins and dependencies by the versions pom.xml names (cached in
+      # ~/.m2), and the Python package is the wheel the python job built.
+      # The JS packages install from package.json's ranges, as in every
+      # other JS job: the repository keeps no package-lock.json.
+      - name: Cache Maven local repository
+        continue-on-error: true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ hashFiles('java/pom.xml') }}
+          restore-keys: |
+            maven-${{ runner.os }}-
+
+      - name: Download the JNI library
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: native-lib-ubuntu-latest-java-jni
+
+      - name: Download the Python wheel
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: python-wheel-bench
+          path: dist
+
+      # The Rust runner and the library the Go and JS runners link, with the
+      # features the native-lib artifact the bindings test against carries.
+      - name: Build the Rust runner and the native library
+        run: |
+          cargo build --release --bin rust_bench --features rendering
+          cargo rustc --release --lib --crate-type cdylib --crate-type staticlib --features rendering
+
+      - name: Write the fixture
+        run: python3 bench/make_fixture.py bench_fixtures/dense.pdf --pages 20
+
+      - name: Build the Go, JS and Java runners
+        run: |
+          (cd go && go build -tags pdf_oxide_dev -o ../target/go_bench ./cmd/bench)
+          mkdir -p lib && cp target/release/libpdf_oxide.a lib/
+          (cd js && npm install --ignore-scripts && npx node-gyp rebuild)
+          (cd java && mvn -B -q -P!dev compile dependency:build-classpath \
+            -Dmdep.includeScope=runtime -Dmdep.outputFile="$PWD/../java_cp.txt")
+          python3 -m pip install dist/*.whl
+
+      - name: Run every runner and check them against each other
+        run: |
+          set -euo pipefail
+          F=bench_fixtures/dense.pdf
+          export LD_LIBRARY_PATH="$PWD/target/release"
+          {
+            target/release/rust_bench "$F"
+            target/go_bench "$F"
+            (cd js && node tests/bench.mjs "../$F")
+            python3 bench/python_bench.py "$F"
+            java -cp "java/target/classes:$(cat java_cp.txt)" \
+              -Dfyi.oxide.pdf.lib.path="$PWD/target/release/libpdf_oxide_jni.so" \
+              bench/JavaBench.java "$F"
+          } | tee bench.ndjson
+          # Every runner must report every read; the Python wheel is built
+          # without rendering. One run's ratio to Rust moves by up to twice
+          # between runs on a busy machine, so a binding fails when its
+          # ratio is more than double the committed baseline's (the per-item
+          # marshalling this gate guards cost 5 to 30 times Rust's) or past
+          # 10x Rust's.
+          python3 bench/check_runs.py --expect rust,go,js,python,java --no-render python \
+            --max-ratio 10 --baseline bench/baseline.json --tolerance 1.0 < bench.ndjson
+
   # Security audit
   audit:
     name: Security Audit
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1740,14 +2406,69 @@ jobs:
       - name: Run security audit
         uses: actions-rust-lang/audit@72c09e02f132669d52284a3323acdb503cfc1a24 # v1.2.7
 
+  # OSV-Scanner on every PR. cargo-audit and cargo-deny match advisories by
+  # semver range, which does not match a pre-release pin (rsa, cms, pkcs1, ort
+  # are on release candidates), so an advisory against one would otherwise
+  # surface only in the weekly advisory review. Reviewed advisories are
+  # suppressed, without an expiry, in osv-scanner.toml; anything else fails.
+  osv-scanner:
+    name: Advisory Gate (OSV-Scanner)
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Pull the scanner image (retried)
+        run: |
+          for n in 1 2 3; do
+            if docker pull ghcr.io/google/osv-scanner:v2.3.8; then
+              exit 0
+            fi
+            echo "pull attempt $n failed; retrying in $((n * 10))s"
+            sleep $((n * 10))
+          done
+          echo "::error::could not pull ghcr.io/google/osv-scanner:v2.3.8 after three attempts"
+          exit 1
+      - name: Scan lockfiles
+        # Every lockfile and manifest git tracks in a format OSV-Scanner v2
+        # reads, so a binding's new lockfile is scanned the day it is
+        # committed (scripts/check_vulnerability_scan_coverage.py checks this
+        # step). scripts/requirements.txt lists only lower bounds, which
+        # would be scanned as the floor versions, so it is left out.
+        run: |
+          set -euo pipefail
+          mapfile -d '' -t files < <(git ls-files -z \
+            | grep -zE '(^|/)(Cargo\.lock|go\.mod|uv\.lock|poetry\.lock|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|composer\.lock|Gemfile\.lock|mix\.lock|pubspec\.lock|pom\.xml|gradle\.lockfile|packages\.lock\.json|renv\.lock)$')
+          args=()
+          for f in "${files[@]}"; do args+=("--lockfile=$f"); done
+          docker run --rm -v "$PWD":/src -w /src \
+            ghcr.io/google/osv-scanner:v2.3.8 \
+            --config=osv-scanner.toml \
+            "${args[@]}"
+
+  # A pull request that adds or bumps a dependency with a known vulnerability
+  # fails here, whatever ecosystem the manifest belongs to.
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+
   # cargo-deny: licenses / advisories / bans / sources (single consolidated gate)
   deny:
     name: Dependency Check (cargo-deny)
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check dependencies
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
         with:
           command: check
           arguments: --all-features
@@ -1755,39 +2476,42 @@ jobs:
   # cargo-geiger: report unsafe code in the dependency tree (informational)
   geiger:
     name: Unsafe code audit (cargo-geiger)
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+          build-warnings: warn
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: geiger
       - name: Install cargo-geiger
         run: cargo install --locked cargo-geiger
       - name: Run cargo-geiger
-        # --all-features would activate fips+legacy-crypto simultaneously (compile_error!).
         # Default features give representative unsafe coverage for this informational step.
         run: cargo geiger 2>/dev/null || true
 
   # TOML formatting check (taplo)
   taplo:
     name: TOML format (taplo)
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+          build-warnings: warn
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: taplo
       - name: Install taplo
-        uses: taiki-e/install-action@84f5ac3124727fb3d284d4d22ee9ab3654fd09a6 # v2.87.7
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: taplo-cli
       - name: Check TOML formatting
@@ -1796,18 +2520,20 @@ jobs:
   # Unused dependencies check (cargo-shear)
   shear:
     name: Unused deps (cargo-shear)
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+          build-warnings: warn
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: shear
       - name: Install cargo-shear
-        uses: taiki-e/install-action@84f5ac3124727fb3d284d4d22ee9ab3654fd09a6 # v2.87.7
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-shear
       - name: Check for unused dependencies
@@ -1823,59 +2549,36 @@ jobs:
   # through them.
   features-powerset:
     name: Feature powerset (cargo-hack)
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+          build-warnings: warn
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: hack
       - name: Install cargo-hack
-        uses: taiki-e/install-action@84f5ac3124727fb3d284d4d22ee9ab3654fd09a6 # v2.87.7
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-hack
       - name: Build each feature (singletons + default + all-features)
-        # Exclude `fips` from the powerset: fips+legacy-crypto is a compile_error by design
-        # (FIPS 140-3 forbids MD5). The dedicated `fips` job covers --no-default-features --features fips,icc.
+        # `fips` is left out here: its aws-lc FIPS build needs native build tools, which the
+        # dedicated `fips` job installs and builds with and without legacy-crypto.
         run: cargo hack check --each-feature --no-dev-deps --lib --exclude-features fips
 
-  # Public-API semver check (PR only — compares against base branch).
-  #
-  # Non-blocking while we're pre-1.0: Cargo's 0.y.z rule requires
-  # bumping `y` for any breaking change, and cargo-semver-checks
-  # enforces that strictly. The writer layer's internal types
-  # (ContentStreamOp, ContentStreamBuilder, EmbeddedFont) are still
-  # shaking out across releases — CHANGELOG is the source of truth
-  # for breaking changes until the public surface stabilises and we
-  # cut 1.0.
-  semver-checks:
-    name: Semver check (PR only)
-    runs-on: ubuntu-latest
-    # Disabled pre-1.0. Under Cargo's 0.y.z rule every breaking change
-    # demands a `y` bump and cargo-semver-checks enforces that strictly,
-    # which produces a permanent red FAILURE on the PR check list for
-    # any release bundling writer-layer internal changes (the writer
-    # surface — ContentStreamOp / ContentStreamBuilder / EmbeddedFont —
-    # is still shaking out). `continue-on-error: true` keeps the
-    # workflow green but GitHub still renders the job red in the PR UI,
-    # which is noise. Re-enable by flipping `if:` back to
-    # `github.event_name == 'pull_request'` once the public API
-    # stabilises and we cut 1.0. Until then the CHANGELOG is the
-    # source of truth for breaking changes.
-    if: false
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239 # v2.9
-        with:
-          feature-group: default-features
+  # Public-API semver checking (cargo-semver-checks) is intentionally not run
+  # pre-1.0: under Cargo's 0.y.z rule every breaking change demands a `y` bump,
+  # which would leave a permanently red check. The CHANGELOG is the source of
+  # truth for breaking changes until the public API stabilises.
 
   # MSRV: verify the oldest supported Rust toolchain still builds the library
   msrv:
     name: MSRV build
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1883,13 +2586,19 @@ jobs:
         id: msrv
         run: |
           v=$(grep -E '^rust-version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
-          echo "version=${v:-1.82}" >> "$GITHUB_OUTPUT"
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+          # No fallback: a guessed floor would test a toolchain nobody pinned.
+          if [ -z "$v" ]; then
+            echo "::error::no rust-version in Cargo.toml; the MSRV job has no floor to test"
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
           toolchain: ${{ steps.msrv.outputs.version }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+          build-warnings: warn
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: msrv
       - name: Build with MSRV toolchain
@@ -1897,6 +2606,7 @@ jobs:
 
   dco:
     name: DCO check
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     # Enabled as part of the contribution-policy hardening: every PR commit must
     # carry a Signed-off-by trailer (see CONTRIBUTING.md → Commits, DCO, and review).
@@ -1905,9 +2615,12 @@ jobs:
         with:
           fetch-depth: 0
       - name: Check DCO sign-off
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          BASE="${{ github.event.pull_request.base.sha }}"
-          HEAD="${{ github.event.pull_request.head.sha }}"
+          BASE="${BASE_SHA}"
+          HEAD="${HEAD_SHA}"
           MISSING=0
           while IFS= read -r sha; do
             if ! git log -1 --format=%B "$sha" | grep -q "^Signed-off-by:"; then

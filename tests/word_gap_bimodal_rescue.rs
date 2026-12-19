@@ -1,4 +1,4 @@
-//! Regression coverage for #847 mechanism 2: condensed/tracked lines typeset
+//! Regression coverage for an earlier report mechanism 2: condensed/tracked lines typeset
 //! with NO space glyph (bold headings, running footers) whose inter-word gaps
 //! are narrower than the fixed intra-word kerning guard. Per-line bimodal gap
 //! clustering rescues the genuine word gap without over-splitting.

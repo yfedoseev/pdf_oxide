@@ -1,7 +1,13 @@
 use pdf_oxide::outline::{Destination, OutlineItem};
+use std::fmt::Write as _;
 use std::path::Path;
 
-pub fn run(file: &Path, password: Option<&str>, json: bool) -> pdf_oxide::Result<()> {
+pub fn run(
+    file: &Path,
+    output: Option<&Path>,
+    password: Option<&str>,
+    json: bool,
+) -> pdf_oxide::Result<()> {
     let doc = super::open_doc(file, password)?;
 
     let outline = doc.get_outline()?;
@@ -9,20 +15,25 @@ pub fn run(file: &Path, password: Option<&str>, json: bool) -> pdf_oxide::Result
     match outline {
         None => {
             if json {
-                super::write_output("[]", None)?;
+                super::write_output("[]", output)?;
             } else {
                 eprintln!("No bookmarks found in {}", file.display());
+                if let Some(path) = output {
+                    super::write_output("", Some(path))?;
+                }
             }
         },
         Some(items) => {
             if json {
                 let json_items = outline_to_json(&items);
                 let out = serde_json::to_string_pretty(&json_items).unwrap();
-                super::write_output(&out, None)?;
+                super::write_output(&out, output)?;
             } else {
+                let mut out = String::new();
                 for item in &items {
-                    print_outline(item, 0);
+                    print_outline(&mut out, item, 0);
                 }
+                super::write_output(&out, output)?;
             }
         },
     }
@@ -30,16 +41,16 @@ pub fn run(file: &Path, password: Option<&str>, json: bool) -> pdf_oxide::Result
     Ok(())
 }
 
-fn print_outline(item: &OutlineItem, depth: usize) {
+fn print_outline(out: &mut String, item: &OutlineItem, depth: usize) {
     let indent = "  ".repeat(depth);
     let page = match &item.dest {
         Some(Destination::PageIndex(idx)) => format!(" (p. {})", idx + 1),
         Some(Destination::Named(name)) => format!(" (dest: {name})"),
         None => String::new(),
     };
-    println!("{indent}{}{page}", item.title);
+    let _ = writeln!(out, "{indent}{}{page}", item.title);
     for child in &item.children {
-        print_outline(child, depth + 1);
+        print_outline(out, child, depth + 1);
     }
 }
 

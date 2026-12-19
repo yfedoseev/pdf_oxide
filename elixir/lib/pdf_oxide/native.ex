@@ -1,3 +1,5 @@
+# credo:disable-for-this-file Credo.Check.Refactor.FunctionArity
+# (each takes the arguments of the C ABI function it calls, up to 12, so the arity is fixed by the ABI)
 defmodule PdfOxide.Native do
   @moduledoc false
   # NIF loader. The compiled NIF (priv/pdf_oxide_nif) bridges to the pdf_oxide
@@ -34,12 +36,20 @@ defmodule PdfOxide.Native do
   def doc_to_plain_text_all(_doc), do: nif_error()
   def doc_authenticate(_doc, _pw), do: nif_error()
   def doc_extract_structured_json(_doc, _page), do: nif_error()
+  def doc_page_inks_json(_doc, _page), do: nif_error()
+  def doc_layers_json(_doc), do: nif_error()
+  def library_version, do: nif_error()
   def doc_extract_chars(_doc, _page), do: nif_error()
+  def doc_extract_chars_ordered(_doc, _page, _order), do: nif_error()
+  def doc_spans_json(_doc, _page, _order), do: nif_error()
+  def doc_read_json(_doc, _name, _page, _arg), do: nif_error()
+  def doc_convert_with_options(_doc, _kind, _page, _options, _all), do: nif_error()
   def doc_extract_words(_doc, _page), do: nif_error()
   def doc_extract_text_lines(_doc, _page), do: nif_error()
   def doc_extract_tables(_doc, _page), do: nif_error()
   def doc_embedded_fonts(_doc, _page), do: nif_error()
   def doc_embedded_images(_doc, _page), do: nif_error()
+  def doc_page_image_handles(_doc, _page), do: nif_error()
   def doc_page_annotations(_doc, _page), do: nif_error()
   def doc_extract_paths(_doc, _page), do: nif_error()
   def doc_search_page(_doc, _page, _term, _case_sensitive), do: nif_error()
@@ -119,6 +129,7 @@ defmodule PdfOxide.Native do
   def dbld_language(_db, _lang), do: nif_error()
   def dbld_tagged_pdf_ua1(_db), do: nif_error()
   def dbld_role_map(_db, _custom, _standard), do: nif_error()
+  def dbld_named_destination(_db, _name, _page_index), do: nif_error()
   def dbld_register_embedded_font(_db, _name, _font), do: nif_error()
   def dbld_a4_page(_db), do: nif_error()
   def dbld_letter_page(_db), do: nif_error()
@@ -233,6 +244,7 @@ defmodule PdfOxide.Native do
   def cert_close(_cert), do: nif_error()
 
   def sign_bytes(_pdf, _cert, _reason, _location), do: nif_error()
+  def sign_bytes_into_field(_pdf, _cert, _field, _reason, _location), do: nif_error()
 
   def sign_bytes_pades(_pdf, _cert, _level, _tsa_url, _reason, _location, _certs, _crls, _ocsps),
     do: nif_error()
@@ -308,6 +320,10 @@ defmodule PdfOxide.Native do
   def pdf_x_is_compliant(_results), do: nif_error()
   def pdf_x_error_count(_results), do: nif_error()
   def pdf_x_get_error(_results, _index), do: nif_error()
+  def pdf_x_warning_count(_results), do: nif_error()
+  def pdf_x_get_warning(_results, _index), do: nif_error()
+  def pdf_x_unchecked_rule_count(_results), do: nif_error()
+  def pdf_x_get_unchecked_rule(_results, _index), do: nif_error()
   def pdf_x_close(_results), do: nif_error()
 
   def oxide_set_log_level(_level), do: nif_error()
@@ -384,6 +400,11 @@ defmodule PdfOxide.Native do
   def page_get_width(_doc, _page), do: nif_error()
   def page_get_height(_doc, _page), do: nif_error()
   def page_get_rotation(_doc, _page), do: nif_error()
+  def page_get_media_box(_doc, _page), do: nif_error()
+  def page_get_crop_box(_doc, _page), do: nif_error()
+  def page_get_art_box(_doc, _page), do: nif_error()
+  def page_get_bleed_box(_doc, _page), do: nif_error()
+  def page_get_trim_box(_doc, _page), do: nif_error()
   def page_get_elements(_doc, _page), do: nif_error()
   def elements_count(_elements), do: nif_error()
   def elements_close(_elements), do: nif_error()
@@ -425,15 +446,16 @@ defmodule PdfOxide.Native do
   # phase 8 — forms
   def doc_get_form_fields(_doc), do: nif_error()
   def doc_export_form_data_to_bytes(_doc, _format_type), do: nif_error()
-  def doc_import_form_data(_doc, _data_path), do: nif_error()
   def editor_import_fdf_bytes(_ed, _bytes), do: nif_error()
   def editor_import_xfdf_bytes(_ed, _bytes), do: nif_error()
-  def form_import_from_file(_doc, _filename), do: nif_error()
 
   # phase 8 — document structure / metadata
   def doc_get_outline(_doc), do: nif_error()
   def doc_get_page_labels(_doc), do: nif_error()
   def doc_get_xmp_metadata(_doc), do: nif_error()
+  def doc_get_info_json(_doc), do: nif_error()
+  def doc_get_viewer_settings(_doc), do: nif_error()
+  def doc_get_open_action(_doc), do: nif_error()
   def doc_get_source_bytes(_doc), do: nif_error()
   def doc_has_xfa(_doc), do: nif_error()
   def doc_get_page_count(_pdf), do: nif_error()
@@ -466,6 +488,7 @@ defmodule PdfOxide.Native do
   def element_get_text(_elements, _index), do: nif_error()
   def element_get_rect(_elements, _index), do: nif_error()
   def element_get_page_rect(_elements, _index), do: nif_error()
+  def element_get_provenance(_elements, _index), do: nif_error()
   def elements_to_json(_elements), do: nif_error()
   def font_get_size(_doc, _page, _index), do: nif_error()
   def fonts_to_json(_doc, _page), do: nif_error()

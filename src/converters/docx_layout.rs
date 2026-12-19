@@ -65,7 +65,7 @@ pub fn to_docx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
         let (x1, y1, x2, y2) = doc.get_page_media_box(i)?;
         let w_pt = (x2 - x1).abs();
         let h_pt = (y2 - y1).abs();
-        let mut spans = doc.extract_spans(i).unwrap_or_default();
+        let mut spans = doc.visible_spans_in_rows(i).unwrap_or_default();
         // Drop rotated text (page-edge watermarks like the arxiv
         // ID, rotated table headers). TextSpan carries no rotation
         // field but `extract_chars` does; identify rotated spans by
@@ -73,7 +73,7 @@ pub fn to_docx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
         // Mirrors the same filter in `pdf_to_ir`. Without this the
         // arxiv watermark renders as a horizontal text frame in the
         // wrong place.
-        if let Ok(chars) = doc.extract_chars(i) {
+        if let Ok(chars) = doc.extract_visible_chars(i) {
             let chars_horizontal_dominant = if chars.is_empty() {
                 true
             } else {
@@ -102,10 +102,10 @@ pub fn to_docx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
             spans.retain(|s| {
                 !music_regions
                     .iter()
-                    .any(|r| crate::converters::music_region_finder::rect_contains_bbox(r, &s.bbox))
+                    .any(|r| r.contains_point(&s.bbox.center()))
             });
         }
-        merge_hyphenated_spans(&mut spans);
+        crate::converters::merge_hyphenated_spans(&mut spans);
         // Stamp heading_level on spans whose font size is a heading-class
         // ratio above the page's body text. Tagged-PDF struct_role would
         // be more precise but isn't currently exposed on TextSpan; the
@@ -246,7 +246,7 @@ pub fn to_docx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
                 };
                 !music_regions
                     .iter()
-                    .any(|r| crate::converters::music_region_finder::rect_contains_point(r, cx, cy))
+                    .any(|r| r.contains_point(&crate::geometry::Point::new(cx, cy)))
             });
         }
 
@@ -733,20 +733,41 @@ fn annotate_heading_levels(spans: &mut [crate::layout::text_block::TextSpan]) {
     if spans.is_empty() {
         return;
     }
-    // Modal body size: most-common font_size, rounded to 0.1 pt buckets.
+    // Modal body size: most-common font_size, rounded to 0.1 pt buckets and
+    // weighted by **character mass**, not by span count.
+    //
+    // Counting spans made a page with one 11 pt body span and one 9 pt footnote
+    // span a 1–1 tie, which resolved to 9 pt and emitted the body paragraph as
+    // a Heading 3 — the same wrong answer on every run rather than half the
+    // time (#1170a). A footnote is one short span beside a paragraph of many
+    // characters; by mass there is no contest, and by count they are equal.
+    // `FontStats::dominant_em`, the sibling that answers the same question for
+    // the extraction path, has weighted by characters all along.
     let mut buckets: std::collections::HashMap<i32, usize> = Default::default();
     for s in spans.iter() {
+        let chars = s.text.chars().count();
+        if chars == 0 {
+            continue;
+        }
         let key = (s.font_size * 10.0).round() as i32;
-        *buckets.entry(key).or_default() += 1;
+        *buckets.entry(key).or_default() += chars;
     }
     // Explicit tie-break, not `max_by_key`: it returns the LAST maximal
     // element, and over a `HashMap` that is the per-process-randomized
-    // iteration order, so a page whose two font sizes carry equal span counts
-    // picked a different modal body size per process — which flips the
-    // heading/body ratio test below. Ties resolve to the smaller size.
+    // iteration order, so a page whose two font sizes carry equal mass picked a
+    // different modal body size per process — which flips the heading/body
+    // ratio test below.
+    //
+    // **Ties resolve to the larger size**, which is the opposite of what span
+    // counting used. That direction was argued from "headings are larger", but
+    // the tie that survives character-mass weighting is the other shape:
+    // footnotes are smaller, and a page whose body and notes carry equal mass
+    // is far commoner than one whose headings do. Picking the smaller there
+    // makes the body a heading; picking the larger makes the notes body text,
+    // which is the milder error and the likelier truth (#1170a).
     let body_size_tenth = buckets
         .iter()
-        .max_by(|(a_key, a_c), (b_key, b_c)| a_c.cmp(b_c).then_with(|| b_key.cmp(a_key)))
+        .max_by(|(a_key, a_c), (b_key, b_c)| a_c.cmp(b_c).then_with(|| a_key.cmp(b_key)))
         .map(|(k, _)| *k)
         .unwrap_or(120);
     let body = (body_size_tenth as f32) / 10.0;
@@ -774,7 +795,8 @@ fn annotate_heading_levels(spans: &mut [crate::layout::text_block::TextSpan]) {
 /// letters, ends in body-paragraph period.
 fn looks_like_heading_text(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.len() < 2 || trimmed.len() > 120 {
+    let chars = trimmed.chars().count();
+    if !(2..=120).contains(&chars) {
         return false;
     }
     if !trimmed.chars().any(|c| c.is_alphabetic()) {
@@ -782,81 +804,10 @@ fn looks_like_heading_text(text: &str) -> bool {
     }
     // A long sentence ending in `.` (and not a numbered heading like
     // "1.2.") is body text, not a heading.
-    if trimmed.len() > 60 && trimmed.ends_with('.') {
+    if chars > 60 && trimmed.ends_with(['.', '。', '．', '｡']) {
         return false;
     }
     true
-}
-
-/// Merge end-of-line hyphenated spans. PDF text wraps long words across
-/// lines as `"agree-"` followed by `"laws"` on the next baseline. The
-/// layout writer would otherwise emit them as two adjacent floating
-/// frames whose extracted text concatenates to `"agree-laws"` or
-/// `"agreelaws"` — a word that doesn't exist. We detect:
-///   - prev span text ends in `-`
-///   - next span starts with a lowercase letter
-///   - next span sits on a different baseline (lower y in PDF coords)
-///   - next span begins horizontally near where prev would have
-///
-/// and merge: drop the trailing `-`, splice the next span's text onto
-/// the prev span's text, drop the next span. Keeps the original bbox /
-/// font of the prev span so downstream positioning is unchanged.
-fn merge_hyphenated_spans(spans: &mut Vec<crate::layout::text_block::TextSpan>) {
-    if spans.len() < 2 {
-        return;
-    }
-    // Single forward pass with a running accumulator. The previous version did
-    // `spans.remove(i+1)` (O(n) shift) and did not advance `i` after a merge, so
-    // a long hyphenation chain was O(n^2). Here `cur` accumulates and may chain
-    // into the following span exactly as before, but each span is visited once.
-    let mut out: Vec<crate::layout::text_block::TextSpan> = Vec::with_capacity(spans.len());
-    let mut iter = std::mem::take(spans).into_iter();
-    let mut cur = iter.next().expect("len >= 2 checked above");
-    for next in iter {
-        let merge = {
-            let cur_text = cur.text.trim_end();
-            // Hyphen at end of current span, lowercase letter starting the next.
-            let ends_hyphen = cur_text.ends_with('-')
-                && cur_text.len() >= 2
-                && cur_text
-                    .chars()
-                    .rev()
-                    .nth(1)
-                    .is_some_and(|c| c.is_alphabetic());
-            let starts_lower = next
-                .text
-                .trim_start()
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_lowercase());
-            // Different baseline (a hyphenation continuation lives on a lower line).
-            let cur_cy = cur.bbox.y + cur.bbox.height * 0.5;
-            let next_cy = next.bbox.y + next.bbox.height * 0.5;
-            let line_h = cur.font_size.max(next.font_size).max(1.0);
-            let new_line = (cur_cy - next_cy).abs() > line_h * 0.5;
-            ends_hyphen && starts_lower && new_line
-        };
-        if merge {
-            let next_text = next.text.trim_start().to_string();
-            let mut cur_text = cur.text.trim_end().to_string();
-            cur_text.pop(); // remove '-'
-            cur_text.push_str(&next_text);
-            cur.text = cur_text;
-            let cur_bbox = cur.bbox;
-            let next_bbox = next.bbox;
-            let min_x = cur_bbox.x.min(next_bbox.x);
-            let min_y = cur_bbox.y.min(next_bbox.y);
-            let max_x = (cur_bbox.x + cur_bbox.width).max(next_bbox.x + next_bbox.width);
-            let max_y = (cur_bbox.y + cur_bbox.height).max(next_bbox.y + next_bbox.height);
-            cur.bbox = crate::geometry::Rect::new(min_x, min_y, max_x - min_x, max_y - min_y);
-            // `cur` stays the accumulator — may chain into the next span.
-        } else {
-            out.push(cur);
-            cur = next;
-        }
-    }
-    out.push(cur);
-    *spans = out;
 }
 
 /// Reduce a `PathContent` to one or more `SimpleShape`s.
@@ -957,15 +908,20 @@ mod heading_level_tests {
     }
 
     /// The modal-body-size histogram inside `annotate_heading_levels` ties
-    /// 3-to-3 between 10 pt and 20 pt. `max_by_key` over the backing
-    /// `HashMap` returned whichever bucket the per-process-randomized
+    /// 3-to-3 between 10 pt and 20 pt **by span count**. `max_by_key` over the
+    /// backing `HashMap` returned whichever bucket the per-process-randomized
     /// iteration order visited last, so the body size — and therefore every
-    /// heading/body ratio — flapped between runs. The tie must resolve to the
-    /// SMALLER size (10 pt), which makes the 20 pt spans ratio-2.0 H1s. Had
-    /// it resolved to 20 pt, those same spans would be ratio-1.0 body text
-    /// and get no heading level at all.
+    /// heading/body ratio — flapped between runs.
+    ///
+    /// **Under character-mass weighting this is no longer a tie**, and that is
+    /// worth saying rather than quietly leaving the name: the three body spans
+    /// carry 45 characters against the three headings' 35, so 10 pt wins
+    /// outright and the tie-break is not consulted. The determinism this test
+    /// was written for still holds, by a route that does not need a tie-break
+    /// at all — which is the point of #1170a. The tie-break's own direction is
+    /// pinned by `a_true_mass_tie_resolves_to_the_larger_size` below.
     #[test]
-    fn modal_body_size_tie_resolves_to_smaller_size() {
+    fn modal_body_size_is_decided_by_character_mass() {
         let mut spans = vec![
             span("Chapter One", 20.0),
             span("Chapter Two", 20.0),
@@ -986,6 +942,113 @@ mod heading_level_tests {
         for s in spans.iter().skip(3) {
             assert_eq!(s.heading_level, None, "body-size span must not be a heading: {:?}", s.text);
         }
+    }
+
+    /// A footnote must not turn its page's body text into a heading.
+    ///
+    /// #1170a's reproducer, with the counts made **unequal on purpose** so the
+    /// weighting is what decides it and not the tie-break.
+    ///
+    /// One 11 pt body paragraph against *two* short 9 pt footnotes: by span
+    /// count 9 pt wins 2–1 outright, and the body's ratio becomes 11/9 = 1.22 —
+    /// over the 1.15 threshold — so the body paragraph is emitted as a
+    /// **Heading 3**, on every run. By character mass the paragraph outweighs
+    /// both notes together and 11 pt is the body size.
+    ///
+    /// The issue's own version of this is a 1–1 tie, which the tie-break would
+    /// also fix; that case is `a_true_mass_tie_resolves_to_the_larger_size`.
+    /// Separating them is what makes each assertion attributable to one change.
+    /// Verified by perturbation: restoring `+= 1` reds this and leaves the
+    /// tie-break test green.
+    #[test]
+    fn test_footnote_does_not_make_the_body_a_heading() {
+        // The body span must itself pass `looks_like_heading_text`, or the
+        // assertion holds for a reason unrelated to the size vote — a long
+        // sentence ending in a period is rejected as a heading candidate
+        // outright, and an earlier version of this test passed vacuously that
+        // way. So: under 120 characters, no terminal period, and still heavier
+        // than both footnotes together.
+        let body = "A paragraph of running text with no terminal punctuation";
+        assert!(
+            looks_like_heading_text(body),
+            "premise: the body span must be a heading *candidate*, or the size \
+             vote is never consulted for it"
+        );
+        let mut spans = vec![
+            span(body, 11.0),
+            span("1. See note.", 9.0),
+            span("2. Another.", 9.0),
+        ];
+        assert!(
+            spans[1].text.chars().count() + spans[2].text.chars().count()
+                < spans[0].text.chars().count(),
+            "premise: two footnote spans outnumber the body span but weigh less"
+        );
+        annotate_heading_levels(&mut spans);
+        assert_eq!(
+            spans[0].heading_level, None,
+            "the body paragraph is the page's body text, not a Heading 3 — \
+             two footnote spans outnumber it and cannot outweigh it"
+        );
+        for note in &spans[1..] {
+            assert_eq!(
+                note.heading_level, None,
+                "and a footnote is smaller than the body, so it is not a \
+                 heading either: {:?}",
+                note.text
+            );
+        }
+    }
+
+    /// The genuine heading case must still work — the control that says the
+    /// mass weighting did not simply stop finding headings.
+    #[test]
+    fn test_real_heading_over_a_body_paragraph_is_still_a_heading() {
+        let mut spans = vec![
+            span("Chapter One", 22.0),
+            span(
+                "This is an ordinary paragraph of body text that runs on for a \
+                 while, as body text does.",
+                11.0,
+            ),
+        ];
+        annotate_heading_levels(&mut spans);
+        assert_eq!(spans[0].heading_level, Some(1), "22/11 = 2.0 is an H1");
+        assert_eq!(spans[1].heading_level, None);
+    }
+
+    /// When the mass really is equal, the larger size wins — and the choice is
+    /// deterministic, which is what the tie-break exists for.
+    ///
+    /// The direction is the opposite of the span-counting version's. A tie that
+    /// survives mass weighting means two sizes carrying the same number of
+    /// characters, which is the body-and-notes shape far more often than the
+    /// body-and-headings one. Picking the smaller there makes the body a
+    /// heading; picking the larger makes the notes body text, which is the
+    /// milder error.
+    #[test]
+    fn test_true_mass_tie_resolves_to_the_larger_size() {
+        // Two spans of exactly equal length at 9 pt and 11 pt.
+        let mut spans = vec![span("aaaaaaaaaa", 11.0), span("bbbbbbbbbb", 9.0)];
+        annotate_heading_levels(&mut spans);
+        assert_eq!(
+            spans[0].heading_level, None,
+            "11 pt is the body size, so the 11 pt span is body text"
+        );
+
+        // Stated again as the ratio the choice controls: with 11 pt as body, a
+        // 9 pt span is ratio 0.82 and cannot be a heading. Had the tie resolved
+        // to 9 pt, the 11 pt span would be ratio 1.22 and become an H3.
+        let mut probe = vec![
+            span("aaaaaaaaaa", 11.0),
+            span("bbbbbbbbbb", 9.0),
+            span("A heading here", 11.0),
+        ];
+        annotate_heading_levels(&mut probe);
+        assert_eq!(
+            probe[2].heading_level, None,
+            "an 11 pt span is body text against an 11 pt body size"
+        );
     }
 
     /// The tie-break must not disturb the ordinary case: a clear modal size

@@ -1,6 +1,7 @@
 #include <napi.h>
 #include <string>
 #include <cstring>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <vector>
@@ -11,8 +12,9 @@ extern "C" void pdf_document_free(void*);
 
 // ── Thread-safety wrapper ────────────────────────────────────────────────────
 // Each PdfDocument handle is wrapped in DocumentWrapper so that concurrent
-// worker_threads calls are serialised at the native layer (mirrors Go's
-// sync.Mutex and C#'s ReaderWriterLockSlim).
+// worker_threads calls are serialised at the native layer. This wrapper is
+// deliberately stricter than the Go, Java and C# bindings, which let reads
+// share the document and take an exclusive lock only to close or mutate.
 struct DocumentWrapper {
     void* ptr;
     std::mutex mu;        // exclusive — not movable, always heap-allocated
@@ -41,15 +43,19 @@ struct DocumentWrapper {
 
 extern "C" {
   // Error codes enum
+  // The C ABI's error codes, `ERR_*` in src/ffi.rs. This table was once a
+  // hand-written guess shifted against them (5 read "permission denied",
+  // 6 "unsupported", 8 was missing).
   enum PdfErrorCode {
     PDF_ERROR_SUCCESS = 0,
     PDF_ERROR_INVALID_ARG = 1,
     PDF_ERROR_IO_ERROR = 2,
     PDF_ERROR_PARSE_ERROR = 3,
-    PDF_ERROR_NOT_FOUND = 4,
-    PDF_ERROR_PERMISSION_DENIED = 5,
-    PDF_ERROR_UNSUPPORTED = 6,
-    PDF_ERROR_INTERNAL = 7
+    PDF_ERROR_EXTRACTION = 4,
+    PDF_ERROR_INTERNAL = 5,
+    PDF_ERROR_INVALID_PAGE = 6,
+    PDF_ERROR_SEARCH = 7,
+    PDF_ERROR_UNSUPPORTED = 8
   };
 
   // Image format enum
@@ -83,7 +89,8 @@ extern "C" {
 
   // PDF/UA levels
   enum PdfUaLevel {
-    PDF_UA_LEVEL_1 = 0
+    PDF_UA_LEVEL_1 = 1,
+    PDF_UA_LEVEL_2 = 2
   };
 
   // Barcode formats
@@ -114,12 +121,12 @@ extern "C" {
   extern void pdf_oxide_set_log_level(int level);
   extern int pdf_oxide_get_log_level();
 
-  // OCR model provisioning (#519)
+  // OCR model provisioning
   extern char* pdf_oxide_prefetch_models(const char* languages_csv, int* error_code);
   extern char* pdf_oxide_model_manifest();
   extern int pdf_oxide_prefetch_available();
 
-  // Crypto provider (issue #236)
+  // Crypto provider
   extern char* pdf_oxide_crypto_active_provider();
   extern int pdf_oxide_crypto_fips_available();
   extern int pdf_oxide_crypto_use_fips();
@@ -137,6 +144,10 @@ extern "C" {
   extern void pdf_document_get_version(const void* handle, uint8_t* major, uint8_t* minor);
   extern bool pdf_document_has_structure_tree(void* handle);
   extern char* pdf_document_extract_text(void* handle, int32_t page_index, int* error_code);
+  extern char* pdf_document_extract_text_with_options(void* handle, int32_t page_index, const char* options_json, int* error_code);
+  extern char* pdf_document_extract_structured_to_json(void* handle, int32_t page_index, int* error_code);
+  extern char* pdf_document_get_layers_json(void* handle, int* error_code);
+  extern char* pdf_document_get_page_inks_json(void* handle, int32_t page_index, int* error_code);
   extern char* pdf_document_classify_page(void* handle, int32_t page_index, int* error_code);
   extern char* pdf_document_classify_document(void* handle, int* error_code);
   extern char* pdf_document_structured_warnings(void* handle, int* error_code);
@@ -147,8 +158,8 @@ extern "C" {
   extern char* pdf_document_to_html(void* handle, int32_t page_index, int* error_code);
   extern char* pdf_document_to_plain_text(void* handle, int32_t page_index, int* error_code);
   extern char* pdf_document_to_markdown_all(void* handle, int* error_code);
-  extern void* pdf_document_search_page(void* handle, const char* text, int32_t page_index, int case_sensitive, int* error_code);
-  extern void* pdf_document_search_all(void* handle, const char* text, int case_sensitive, int* error_code);
+  extern void* pdf_document_search_page(void* handle, int32_t page_index, const char* text, bool case_sensitive, int* error_code);
+  extern void* pdf_document_search_all(void* handle, const char* text, bool case_sensitive, int* error_code);
   extern int32_t pdf_document_prepare_search(void* handle, int* error_code);
   extern int32_t pdf_document_clear_search_index(void* handle, int* error_code);
   extern void* pdf_document_get_embedded_fonts(void* handle, int32_t page_index, int* error_code);
@@ -158,12 +169,14 @@ extern "C" {
   // Rendering Operations (real Rust FFI signatures)
   extern void* pdf_render_page(void* document, int32_t page_index, int32_t format, int* error_code);
   extern void* pdf_render_page_thumbnail(void* document, int32_t page_index, int32_t size, int32_t format, int* error_code);
-  // Full RenderOptions surface (dpi, bg, annotations, jpeg quality).
-  extern void* pdf_render_page_with_options(
+  // Full RenderOptions surface (dpi, bg, annotations, jpeg quality) and the
+  // optional-content groups to leave out, by /Name.
+  extern void* pdf_render_page_with_options_ex(
     void* document, int32_t page_index,
     int32_t dpi, int32_t format,
     float bg_r, float bg_g, float bg_b, float bg_a,
     int32_t transparent_background, int32_t render_annotations, int32_t jpeg_quality,
+    const char* const* excluded_layers, size_t excluded_layers_count,
     int* error_code);
   extern int pdf_get_rendered_image_width(const void* image, int* error_code);
   extern int pdf_get_rendered_image_height(const void* image, int* error_code);
@@ -180,16 +193,15 @@ extern "C" {
 
   // Compliance Operations (real Rust FFI signatures)
   extern void* pdf_validate_pdf_a_level(const void* document, int32_t level, int* error_code);
-  extern bool pdf_pdf_a_is_compliant(const void* results);
+  extern bool pdf_pdf_a_is_compliant(const void* results, int* error_code);
   extern int pdf_pdf_a_error_count(const void* results);
   extern int pdf_pdf_a_warning_count(const void* results);
   extern char* pdf_pdf_a_get_error(const void* results, int32_t index, int* error_code);
   extern void pdf_pdf_a_results_free(void* results);
-  extern void* pdf_validate_pdf_x(const void* document, PdfXLevel level, int* error_code);
-  extern bool pdf_pdf_x_is_compliant(const void* results);
+  extern bool pdf_pdf_x_is_compliant(const void* results, int* error_code);
   extern void pdf_pdf_x_results_free(void* results);
   extern void* pdf_validate_pdf_ua(const void* document, PdfUaLevel level, int* error_code);
-  extern bool pdf_pdf_ua_is_accessible(const void* results);
+  extern bool pdf_pdf_ua_is_accessible(const void* results, int* error_code);
   extern void pdf_pdf_ua_results_free(void* results);
   extern bool pdf_convert_to_pdf_a(void* document, int32_t level, int* error_code);
   extern uint8_t* pdf_document_get_source_bytes(void* document, size_t* out_len, int* error_code);
@@ -234,14 +246,13 @@ extern "C" {
   // Barcode Operations
   extern void* pdf_generate_qr_code(const char* data, int error_correction, int size_px, int* error_code);
   extern void* pdf_generate_barcode(const char* data, int format, int size_px, int* error_code);
-  extern uint8_t* pdf_barcode_get_image_png(const void* barcode, int size_px, size_t* out_size, int* error_code);
+  extern uint8_t* pdf_barcode_get_image_png(const void* barcode, int size_px, int32_t* out_len, int* error_code);
   extern char* pdf_barcode_get_svg(const void* barcode, int size_px, int* error_code);
   extern void pdf_barcode_free(void* barcode);
-  extern bool pdf_add_barcode_to_page(void* document, int page_num, const void* barcode, float x, float y, float width, float height, int* error_code);
+  extern int32_t pdf_add_barcode_to_page(void* document, int page_num, const void* barcode, float x, float y, float width, float height, int* error_code);
 
   // XFA Operations (only the real ones that exist in Rust FFI)
-  extern bool pdf_document_has_xfa(const void* document, int* error_code);
-  extern bool pdf_convert_xfa_to_acroform(void* document, int* error_code);
+  extern bool pdf_document_has_xfa(const void* document);
 
 
   // Document Editor Operations
@@ -258,11 +269,13 @@ extern "C" {
   extern int document_editor_delete_page(void* handle, int32_t page_index, int* error_code);
   extern int document_editor_move_page(void* handle, int32_t from, int32_t to, int* error_code);
   extern int document_editor_set_page_rotation(void* handle, int32_t page, int32_t degrees, int* error_code);
+  extern int32_t document_editor_allow_invalidating_signatures(void* handle, bool allow, int* error_code);
+  extern int32_t document_editor_allow_changes_certification_forbids(void* handle, bool allow, int* error_code);
   extern int32_t document_editor_get_page_rotation(void* handle, int32_t page, int* error_code);
   extern int document_editor_erase_region(void* handle, int32_t page, float x, float y, float w, float h, int* error_code);
   extern int document_editor_flatten_annotations(void* handle, int32_t page, int* error_code);
   extern int document_editor_flatten_all_annotations(void* handle, int* error_code);
-  extern int document_editor_crop_margins(void* handle, int32_t page, float top, float right, float bottom, float left, int* error_code);
+  extern int document_editor_crop_margins(void* handle, float left, float right, float top, float bottom, int* error_code);
   extern int document_editor_merge_from(void* handle, const char* source_path, int* error_code);
   extern int document_editor_flatten_forms(void* handle, int* error_code);
   extern int document_editor_flatten_forms_on_page(void* handle, int32_t page, int* error_code);
@@ -315,11 +328,32 @@ extern "C" {
 
   // Advanced Text Extraction (chars, words, lines)
   extern void* pdf_document_extract_chars(void* handle, int32_t page_index, int* error_code);
+  extern void* pdf_document_extract_chars_with_reading_order(void* handle, int32_t page_index, int32_t reading_order, int* error_code);
+  extern float pdf_oxide_char_get_ascent(const void* chars, int32_t index, int* error_code);
+  extern float pdf_oxide_char_get_descent(const void* chars, int32_t index, int* error_code);
+  extern float pdf_oxide_char_get_rendered_advance(const void* chars, int32_t index, int* error_code);
+  extern bool pdf_oxide_char_get_matrix(const void* chars, int32_t index, float* out, int* error_code);
+  extern uint64_t pdf_oxide_char_get_sequence(const void* chars, int32_t index, int* error_code);
+  extern bool pdf_oxide_char_get_font_ascent(const void* chars, int32_t index, float* out, int* error_code);
+  extern bool pdf_oxide_char_get_font_descent(const void* chars, int32_t index, float* out, int* error_code);
+  extern bool pdf_oxide_char_get_color(const void* chars, int32_t index, float* out_rgb, int* error_code);
+  extern bool pdf_oxide_char_get_stroke_color(const void* chars, int32_t index, float* out_rgb, int* error_code);
+  extern uint8_t pdf_oxide_char_get_render_mode(const void* chars, int32_t index, int* error_code);
+  extern void* pdf_page_get_elements_with_reading_order(void* handle, int32_t page_index, int32_t reading_order, int* error_code);
+  extern int64_t pdf_oxide_element_get_sequence(const void* elements, int32_t index, int* error_code);
+  extern char* pdf_document_read_json(void* handle, const char* name, int32_t page_index, const char* arg, int* error_code);
+  extern char* pdf_document_to_markdown_with_options(void* handle, int32_t page_index, const char* options_json, int* error_code);
+  extern char* pdf_document_to_html_with_options(void* handle, int32_t page_index, const char* options_json, int* error_code);
+  extern char* pdf_document_to_plain_text_with_options(void* handle, int32_t page_index, const char* options_json, int* error_code);
+  extern char* pdf_document_to_markdown_all_with_options(void* handle, const char* options_json, int* error_code);
+  extern char* pdf_document_to_html_all_with_options(void* handle, const char* options_json, int* error_code);
+  extern char* pdf_document_to_plain_text_all_with_options(void* handle, const char* options_json, int* error_code);
   extern int32_t pdf_oxide_char_count(const void* chars);
   extern uint32_t pdf_oxide_char_get_char(const void* chars, int32_t index, int* error_code);
   extern void pdf_oxide_char_get_bbox(const void* chars, int32_t index, float* x, float* y, float* w, float* h, int* error_code);
   extern char* pdf_oxide_char_get_font_name(const void* chars, int32_t index, int* error_code);
   extern float pdf_oxide_char_get_font_size(const void* chars, int32_t index, int* error_code);
+  extern bool pdf_oxide_char_get_synthetic(const void* chars, int32_t index, int* error_code);
   extern void pdf_oxide_char_list_free(void* handle);
 
   extern void* pdf_document_extract_words(void* handle, int32_t page_index, int* error_code);
@@ -339,6 +373,52 @@ extern "C" {
   extern void pdf_oxide_line_get_bbox(const void* lines, int32_t index, float* x, float* y, float* w, float* h, int* error_code);
   extern int32_t pdf_oxide_line_get_word_count(const void* lines, int32_t index, int* error_code);
   extern void pdf_oxide_line_list_free(void* handle);
+
+  // Whole-list records: every item of a word, character, line or table list
+  // in one call, its strings borrowed from the list until the list is freed.
+  // The layouts are the C ABI's (PdfOxide*Record in pdf_oxide.h).
+  struct PdfOxideStr { const char* ptr; uintptr_t len; };
+  struct PdfOxideWordRecord {
+    int64_t sequence; PdfOxideStr text; PdfOxideStr font_name;
+    float x, y, width, height, font_size, rotation_degrees; uint8_t is_bold;
+  };
+  struct PdfOxideCharRecord {
+    uint64_t sequence; PdfOxideStr font_name; uint32_t character;
+    float x, y, width, height, font_size, ascent, descent, rendered_advance;
+    float matrix[6]; float font_ascent, font_descent;
+    uint8_t synthetic, has_matrix, has_font_ascent, has_font_descent;
+    float color[3]; float stroke_color[3];
+    uint8_t render_mode, has_stroke_color;
+  };
+  struct PdfOxideLineRecord { PdfOxideStr text; float x, y, width, height; int32_t word_count; };
+  struct PdfOxideTableRecord { const PdfOxideStr* cells; int32_t row_count, col_count; uint8_t has_header; };
+  extern const PdfOxideWordRecord* pdf_oxide_word_list_records(const void* words, int32_t* count, int* error_code);
+  extern const PdfOxideCharRecord* pdf_oxide_char_list_records(const void* chars, int32_t* count, int* error_code);
+  extern const PdfOxideLineRecord* pdf_oxide_line_list_records(const void* lines, int32_t* count, int* error_code);
+  extern const PdfOxideTableRecord* pdf_oxide_table_list_records(const void* tables, int32_t* count, int* error_code);
+  struct PdfOxideElementRecord {
+    int64_t sequence; PdfOxideStr text; PdfOxideStr provenance;
+    float x, y, width, height, page_x, page_y, page_width, page_height;
+  };
+  struct PdfOxideFormFieldRecord {
+    PdfOxideStr name; PdfOxideStr field_type; PdfOxideStr value; uint8_t readonly, required;
+  };
+  extern const PdfOxideElementRecord* pdf_oxide_element_list_records(const void* elements, int32_t* count, int* error_code);
+  extern const PdfOxideFormFieldRecord* pdf_oxide_form_field_list_records(const void* fields, int32_t* count, int* error_code);
+
+  // The layouts the library writes on a 64-bit target (asserted on the Rust
+  // side too): a field reordered on either side fails the build instead of
+  // misreading values. A 32-bit target has 4-byte pointers and other sizes.
+#if UINTPTR_MAX == UINT64_MAX
+  static_assert(sizeof(PdfOxideStr) == 16, "PdfOxideStr layout");
+  static_assert(sizeof(PdfOxideWordRecord) == 72 && offsetof(PdfOxideWordRecord, is_bold) == 64, "word record layout");
+  static_assert(sizeof(PdfOxideCharRecord) == 128 && offsetof(PdfOxideCharRecord, color) == 96 &&
+                offsetof(PdfOxideCharRecord, has_stroke_color) == 121, "char record layout");
+  static_assert(sizeof(PdfOxideLineRecord) == 40 && offsetof(PdfOxideLineRecord, word_count) == 32, "line record layout");
+  static_assert(sizeof(PdfOxideTableRecord) == 24 && offsetof(PdfOxideTableRecord, has_header) == 16, "table record layout");
+  static_assert(sizeof(PdfOxideElementRecord) == 72 && offsetof(PdfOxideElementRecord, page_x) == 56, "element record layout");
+  static_assert(sizeof(PdfOxideFormFieldRecord) == 56 && offsetof(PdfOxideFormFieldRecord, required) == 49, "form field record layout");
+#endif
 
   // Table Extraction
   extern void* pdf_document_extract_tables(void* handle, int32_t page_index, int* error_code);
@@ -363,46 +443,49 @@ extern "C" {
   // Document properties
   extern bool pdf_document_is_encrypted(const void* handle);
   extern bool pdf_document_authenticate(void* handle, const char* password, int* error_code);
+  extern void pdf_page_get_media_box(void* handle, int32_t page_index, float* x, float* y, float* width, float* height, int* error_code);
+  extern void pdf_page_get_crop_box(void* handle, int32_t page_index, float* x, float* y, float* width, float* height, int* error_code);
+  extern void pdf_page_get_art_box(void* handle, int32_t page_index, float* x, float* y, float* width, float* height, int* error_code);
+  extern void pdf_page_get_bleed_box(void* handle, int32_t page_index, float* x, float* y, float* width, float* height, int* error_code);
+  extern void pdf_page_get_trim_box(void* handle, int32_t page_index, float* x, float* y, float* width, float* height, int* error_code);
   // pdf_document_has_xfa is already declared above (line ~226) with the correct signature
   extern char* pdf_document_get_page_labels(void* handle, int* error_code);
   extern char* pdf_document_get_xmp_metadata(void* handle, int* error_code);
+  extern char* pdf_document_get_info_json(void* handle, int* error_code);
+  extern char* pdf_document_get_viewer_settings(void* handle, int* error_code);
+  extern char* pdf_document_get_open_action(void* handle, int* error_code);
   extern char* pdf_document_get_outline(void* handle, int* error_code);
   extern char* pdf_document_plan_split_by_bookmarks(void* handle, const char* options_json, int* error_code);
 
   // Search Result Accessors
   extern int pdf_oxide_search_result_count(const void* results);
   extern char* pdf_oxide_search_result_get_text(const void* results, int32_t index, int* error_code);
-  extern int32_t pdf_oxide_search_result_get_page(const void* results, int32_t index);
-  extern int32_t pdf_oxide_search_result_get_position(const void* results, int32_t index);
-  extern void pdf_oxide_search_result_get_bbox(const void* results, int32_t index, float* x, float* y, float* width, float* height);
+  extern int32_t pdf_oxide_search_result_get_page(const void* results, int32_t index, int* error_code);
+  extern void pdf_oxide_search_result_get_bbox(const void* results, int32_t index, float* x, float* y, float* width, float* height, int* error_code);
   extern void pdf_oxide_search_result_free(void* results);
 
   // Font Accessors
   extern int pdf_oxide_font_count(const void* fonts);
   extern char* pdf_oxide_font_get_name(const void* fonts, int32_t index, int* error_code);
   extern char* pdf_oxide_font_get_type(const void* fonts, int32_t index, int* error_code);
-  extern bool pdf_oxide_font_is_embedded(const void* fonts, int32_t index);
-  extern void pdf_oxide_font_free(void* fonts);
+  extern int32_t pdf_oxide_font_is_embedded(const void* fonts, int32_t index, int* error_code);
 
   // Image Accessors
   extern int pdf_oxide_image_count(const void* images);
-  extern int pdf_oxide_image_get_width(const void* images, int32_t index);
-  extern int pdf_oxide_image_get_height(const void* images, int32_t index);
-  extern char* pdf_oxide_image_get_format(const void* images, int32_t index);
-  extern void pdf_oxide_image_free(void* images);
+  extern int pdf_oxide_image_get_width(const void* images, int32_t index, int* error_code);
+  extern int pdf_oxide_image_get_height(const void* images, int32_t index, int* error_code);
+  extern char* pdf_oxide_image_get_format(const void* images, int32_t index, int* error_code);
 
   // Annotation Accessors
   extern int pdf_oxide_annotation_count(const void* annotations);
-  extern char* pdf_oxide_annotation_get_type(const void* annotations, int32_t index);
-  extern char* pdf_oxide_annotation_get_content(const void* annotations, int32_t index);
-  extern void pdf_oxide_annotation_free(void* annotations);
+  extern char* pdf_oxide_annotation_get_type(const void* annotations, int32_t index, int* error_code);
+  extern char* pdf_oxide_annotation_get_content(const void* annotations, int32_t index, int* error_code);
 
   // PDF Document Editing (artifact removal, signing, form data)
   extern int pdf_document_erase_artifacts(void* handle, int32_t page_index, int* error_code);
   extern int pdf_document_erase_footer(void* handle, int32_t page_index, int* error_code);
   extern int pdf_document_erase_header(void* handle, int32_t page_index, int* error_code);
   extern uint8_t* pdf_document_export_form_data_to_bytes(void* handle, int32_t format_type, size_t* out_len, int* error_code);
-  extern int pdf_document_import_form_data(const void* handle, const char* data_path, int* error_code);
   extern int pdf_document_remove_artifacts(void* handle, float threshold, int* error_code);
   extern int pdf_document_remove_footers(void* handle, float threshold, int* error_code);
   extern int pdf_document_remove_headers(void* handle, float threshold, int* error_code);
@@ -420,7 +503,6 @@ extern "C" {
   // PDF Creation
   extern int pdf_editor_import_fdf_bytes(const void* handle, const uint8_t* data, size_t data_len, int* error_code);
   extern int pdf_editor_import_xfdf_bytes(const void* handle, const uint8_t* data, size_t data_len, int* error_code);
-  extern bool pdf_form_import_from_file(const void* handle, const char* filename, int* error_code);
   extern void* pdf_from_html(const char* html, int* error_code);
   extern void* pdf_from_image(const char* path, int* error_code);
   extern void* pdf_from_image_bytes(const uint8_t* data, int32_t data_len, int* error_code);
@@ -451,8 +533,30 @@ extern "C" {
   extern void pdf_certificate_get_validity(const void* cert, int64_t* not_before, int64_t* not_after, int* error_code);
   extern void* pdf_certificate_load_from_bytes(const uint8_t* data, int32_t len, const char* password, int* error_code);
   extern void* pdf_certificate_load_from_pem(const char* cert_pem, const char* key_pem, int* error_code);
+  extern int32_t pdf_pdf_x_warning_count(const void* results);
+  extern char* pdf_pdf_x_get_warning(const void* results, int32_t index, int* error_code);
+  extern int32_t pdf_pdf_x_unchecked_rule_count(const void* results);
+  extern char* pdf_pdf_x_get_unchecked_rule(const void* results, int32_t index, int* error_code);
   extern uint8_t* pdf_sign_bytes(const uint8_t* pdf_data, size_t pdf_len, const void* cert, const char* reason, const char* location, size_t* out_len, int* error_code);
-  extern uint8_t* pdf_sign_bytes_pades(const uint8_t* pdf, size_t pdf_len, const void* cert, int32_t level, const char* tsa_url, const char* reason, const char* location, const uint8_t* const* certs, const size_t* cert_lens, size_t n_certs, const uint8_t* const* crls, const size_t* crl_lens, size_t n_crls, const uint8_t* const* ocsps, const size_t* ocsp_lens, size_t n_ocsps, size_t* out_len, int* error_code);
+  extern uint8_t* pdf_sign_bytes_into_field(const uint8_t* pdf_data, size_t pdf_len, const void* cert, const char* field_name, const char* reason, const char* location, size_t* out_len, int* error_code);
+  // The PAdES options by name, in the C ABI's PadesSignOptionsC layout.
+  typedef struct {
+    const void* certificate_handle;
+    const uint8_t* const* certs;
+    const size_t* cert_lens;
+    size_t n_certs;
+    const uint8_t* const* crls;
+    const size_t* crl_lens;
+    size_t n_crls;
+    const uint8_t* const* ocsps;
+    const size_t* ocsp_lens;
+    size_t n_ocsps;
+    const char* tsa_url;
+    const char* reason;
+    const char* location;
+    int32_t level;
+  } PadesSignOptionsC;
+  extern uint8_t* pdf_sign_bytes_pades_opts(const uint8_t* pdf_data, size_t pdf_len, const PadesSignOptionsC* options, size_t* out_len, int* error_code);
   extern int32_t pdf_signature_get_pades_level(const void* sig, int* error_code);
   extern void* pdf_document_get_dss(const void* doc, int* error_code);
   extern int pdf_document_has_timestamp(const void* doc, int* error_code);
@@ -507,12 +611,26 @@ extern "C" {
   extern float pdf_oxide_font_get_size(const void* fonts, int32_t index, int* error_code);
   extern int pdf_oxide_font_is_subset(const void* fonts, int32_t index, int* error_code);
   extern void pdf_oxide_font_list_free(void* fonts);
-  extern int32_t pdf_oxide_highlight_annotation_get_quad_point(const void* annotations, int32_t index, int32_t quad_index, float* x1, float* y1, float* x2, float* y2, float* x3, float* y3, float* x4, float* y4, int* error_code);
+  extern void pdf_oxide_highlight_annotation_get_quad_point(const void* annotations, int32_t index, int32_t quad_index, float* x1, float* y1, float* x2, float* y2, float* x3, float* y3, float* x4, float* y4, int* error_code);
   extern int32_t pdf_oxide_highlight_annotation_get_quad_points_count(const void* annotations, int32_t index, int* error_code);
   extern int pdf_oxide_image_get_bits_per_component(const void* images, int32_t index, int* error_code);
   extern char* pdf_oxide_image_get_colorspace(const void* images, int32_t index, int* error_code);
   extern uint8_t* pdf_oxide_image_get_data(const void* images, int32_t index, int32_t* data_len, int* error_code);
+  extern bool pdf_oxide_image_get_bbox(const void* images, int32_t index, float* x, float* y, float* width, float* height, int* error_code);
+  extern int32_t pdf_oxide_image_get_rotation(const void* images, int32_t index, int* error_code);
+  extern void pdf_oxide_image_get_matrix(const void* images, int32_t index, float* matrix, int* error_code);
   extern void pdf_oxide_image_list_free(void* images);
+  extern void* pdf_document_get_image_handles(void* handle, int32_t page_index, int* error_code);
+  extern int32_t pdf_oxide_image_handle_count(const void* list);
+  extern int32_t pdf_oxide_image_handle_get_width(const void* list, int32_t index, int* error_code);
+  extern int32_t pdf_oxide_image_handle_get_height(const void* list, int32_t index, int* error_code);
+  extern char* pdf_oxide_image_handle_get_colorspace(const void* list, int32_t index, int* error_code);
+  extern int32_t pdf_oxide_image_handle_get_bits_per_component(const void* list, int32_t index, int* error_code);
+  extern bool pdf_oxide_image_handle_get_bbox(const void* list, int32_t index, float* x, float* y, float* width, float* height, int* error_code);
+  extern int32_t pdf_oxide_image_handle_get_rotation(const void* list, int32_t index, int* error_code);
+  extern void pdf_oxide_image_handle_get_matrix(const void* list, int32_t index, float* matrix, int* error_code);
+  extern bool pdf_oxide_image_handle_is_inline(const void* list, int32_t index, int* error_code);
+  extern void pdf_oxide_image_handle_list_free(void* list);
   extern char* pdf_oxide_link_annotation_get_uri(const void* annotations, int32_t index, int* error_code);
   extern int32_t pdf_oxide_path_count(const void* paths);
   extern void pdf_oxide_path_get_bbox(const void* paths, int32_t index, float* x, float* y, float* w, float* h, int* error_code);
@@ -524,12 +642,22 @@ extern "C" {
   extern void pdf_oxide_path_list_free(void* paths);
   extern char* pdf_oxide_text_annotation_get_icon_name(const void* annotations, int32_t index, int* error_code);
   extern void* pdf_page_get_elements(void* handle, int32_t page_index, int* error_code);
+  extern char* pdf_oxide_element_get_provenance(const void* elements, int32_t index, int* error_code);
+  // One JSON document per list: a single crossing instead of one per field.
+  extern char* pdf_oxide_elements_to_json(const void* elements, int* error_code);
+  extern char* pdf_oxide_fonts_to_json(const void* fonts, int* error_code);
+  extern char* pdf_oxide_annotations_to_json(const void* annotations, int* error_code);
+  extern char* pdf_oxide_search_results_to_json(const void* results, int* error_code);
+  // Process-wide parsing knobs.
+  extern int64_t pdf_oxide_set_max_ops_per_stream(int64_t limit);
+  extern int32_t pdf_oxide_set_preserve_unmapped_glyphs(int32_t preserve);
   extern float pdf_page_get_height(void* handle, int32_t page_index, int* error_code);
   extern int32_t pdf_page_get_rotation(void* handle, int32_t page_index, int* error_code);
   extern float pdf_page_get_width(void* handle, int32_t page_index, int* error_code);
 
   // Memory Management
   extern void free_string(char* ptr);
+  extern char* pdf_oxide_last_error_message(void);
   extern void free_bytes(uint8_t* bytes);
 
   // Write-side API: DocumentBuilder, PageBuilder, EmbeddedFont, HTML+CSS.
@@ -552,6 +680,8 @@ extern "C" {
   extern int   pdf_document_builder_language(void* handle, const char* lang, int* error_code);
   extern int   pdf_document_builder_role_map(void* handle, const char* custom,
                                               const char* standard, int* error_code);
+  extern int   pdf_document_builder_named_destination(void* handle, const char* name,
+                                                      size_t page_index, int* error_code);
 
   extern int   pdf_document_builder_register_embedded_font(void* handle, const char* name,
                                                            void* font, int* error_code);
@@ -649,7 +779,7 @@ extern "C" {
                                             float r, float g, float b, int* error_code);
   extern int   pdf_page_builder_line(void* page, float x1, float y1, float x2, float y2, int* error_code);
 
-  /* v0.3.39 — buffered Table surface (#393). */
+  /* v0.3.39 — buffered Table surface. */
   extern int   pdf_page_builder_stroke_rect(void* page, float x, float y, float w, float h,
                                             float width, float r, float g, float b,
                                             int* error_code);
@@ -736,22 +866,141 @@ extern "C" {
                                             int* error_code);
 }
 
+// A native handle handed to JavaScript in a box the External owns, with the
+// function that frees it. Freeing (or a call that consumes the handle)
+// empties the box, so a second free is a no-op and a later call throws; the
+// External's finalizer frees a handle that was never freed or consumed.
+struct OwnedHandle {
+  void* p;
+  void (*release)(void*);
+};
+
+static Napi::Value WrapOwned(Napi::Env env, void* p, void (*release)(void*)) {
+  return Napi::External<OwnedHandle>::New(env, new OwnedHandle{p, release}, [](Napi::Env, OwnedHandle* box) {
+    if (box->p) box->release(box->p);
+    delete box;
+  });
+}
+
+// The handle a box holds; a freed one throws.
+static void* HandleOf(const Napi::Value& value) {
+  OwnedHandle* box = value.As<Napi::External<OwnedHandle>>().Data();
+  if (!box || !box->p) throw Napi::Error::New(value.Env(), "The native handle is freed");
+  return box->p;
+}
+
+// Empty a box for a free or a consuming call: the handle, or null when it
+// was freed already.
+static void* TakeOwned(const Napi::Value& value) {
+  OwnedHandle* box = value.As<Napi::External<OwnedHandle>>().Data();
+  if (!box) return nullptr;
+  void* p = box->p;
+  box->p = nullptr;
+  return p;
+}
+
 // ============================================================
 // Helper functions
 // ============================================================
 
+// The description of a C ABI error code, with the code itself, so a caller can
+// match on either: "unsupported operation (error code 8)".
 static std::string getErrorMessage(int errorCode) {
+  const char* what;
   switch (errorCode) {
-    case PDF_ERROR_SUCCESS: return "success";
-    case PDF_ERROR_INVALID_ARG: return "invalid argument";
-    case PDF_ERROR_IO_ERROR: return "I/O error";
-    case PDF_ERROR_PARSE_ERROR: return "parse error";
-    case PDF_ERROR_NOT_FOUND: return "not found";
-    case PDF_ERROR_PERMISSION_DENIED: return "permission denied";
-    case PDF_ERROR_UNSUPPORTED: return "unsupported operation";
-    case PDF_ERROR_INTERNAL: return "internal error";
-    default: return "unknown error code " + std::to_string(errorCode);
+    case PDF_ERROR_SUCCESS: what = "success"; break;
+    case PDF_ERROR_INVALID_ARG: what = "invalid argument"; break;
+    case PDF_ERROR_IO_ERROR: what = "I/O error"; break;
+    case PDF_ERROR_PARSE_ERROR: what = "parse error"; break;
+    case PDF_ERROR_EXTRACTION: what = "extraction failed"; break;
+    case PDF_ERROR_INTERNAL: what = "internal error"; break;
+    case PDF_ERROR_INVALID_PAGE: what = "invalid page index"; break;
+    case PDF_ERROR_SEARCH: what = "search failed"; break;
+    case PDF_ERROR_UNSUPPORTED: what = "unsupported operation"; break;
+    default: what = "unknown error"; break;
   }
+  std::string message = std::string(what) + " (error code " + std::to_string(errorCode) + ")";
+  // The reason the core gave for this failure, when it gave one.
+  if (errorCode != PDF_ERROR_SUCCESS) {
+    if (char* reason = pdf_oxide_last_error_message()) {
+      message += std::string(": ") + reason;
+      free_string(reason);
+    }
+  }
+  return message;
+}
+
+// A C string from the core as a JS string, built from the core's bytes with no
+// intermediate copy, and freed; `fallback` when the core gave none.
+static Napi::String TakeString(Napi::Env env, char* text, const char* fallback) {
+  if (!text) return Napi::String::New(env, fallback);
+  struct Owned { char* p; ~Owned() { free_string(p); } } owned{text};
+  return Napi::String::New(env, text);
+}
+
+// Bytes the core allocated (released with free_bytes) as a Buffer, copied into
+// memory V8 owns and the core's bytes freed. Not handed over as an external
+// buffer: one of those cannot be transferred to a worker (`postMessage` with a
+// transfer list) and V8 does not count its size as memory pressure.
+static Napi::Buffer<uint8_t> TakeBytes(Napi::Env env, uint8_t* data, size_t len) {
+  struct Owned { uint8_t* p; ~Owned() { free_bytes(p); } } owned{data};
+  return Napi::Buffer<uint8_t>::Copy(env, data, len);
+}
+
+// A string borrowed from a native list, as a JS string; null when absent.
+static Napi::Value BorrowedString(Napi::Env env, const PdfOxideStr& s) {
+  // An absent string (a table cell past the end of its row) reads as empty,
+  // in every binding.
+  if (!s.ptr) return Napi::String::New(env, "");
+  return Napi::String::New(env, s.ptr, static_cast<size_t>(s.len));
+}
+
+// The records of a native list (one call for the whole list), or a thrown
+// error. `free_list` releases the list when the call fails.
+template <typename Record>
+static const Record* ListRecords(Napi::Env env, void* list,
+                                 const Record* (*records)(const void*, int32_t*, int*),
+                                 void (*free_list)(void*), int32_t* count) {
+  int errorCode = 0;
+  *count = 0;
+  const Record* r = records(list, count, &errorCode);
+  if (errorCode != 0 || (*count > 0 && !r)) {
+    free_list(list);
+    throw Napi::Error::New(env, getErrorMessage(errorCode));
+  }
+  return r;
+}
+
+// Property names created once per call rather than once per object.
+#define KEY(name) Napi::String k_##name = Napi::String::New(env, #name)
+
+// `{rows, cols, hasHeader, cells}` per table of a native table list; frees
+// the list.
+static Napi::Array TablesToArray(Napi::Env env, void* tables) {
+  int32_t count = 0;
+  const PdfOxideTableRecord* recs = ListRecords(env, tables, pdf_oxide_table_list_records,
+                                                pdf_oxide_table_list_free, &count);
+  KEY(rows); KEY(cols); KEY(hasHeader); KEY(cells);
+  Napi::Array result = Napi::Array::New(env, count);
+  for (int32_t i = 0; i < count; i++) {
+    const PdfOxideTableRecord& t = recs[i];
+    Napi::Object table = Napi::Object::New(env);
+    table.Set(k_rows, Napi::Number::New(env, t.row_count));
+    table.Set(k_cols, Napi::Number::New(env, t.col_count));
+    table.Set(k_hasHeader, Napi::Boolean::New(env, t.has_header != 0));
+    Napi::Array cells = Napi::Array::New(env, t.row_count);
+    for (int32_t r = 0; r < t.row_count; r++) {
+      Napi::Array row = Napi::Array::New(env, t.col_count);
+      for (int32_t c = 0; c < t.col_count; c++) {
+        row.Set(c, BorrowedString(env, t.cells[static_cast<size_t>(r) * t.col_count + c]));
+      }
+      cells.Set(r, row);
+    }
+    table.Set(k_cells, cells);
+    result.Set(i, table);
+  }
+  pdf_oxide_table_list_free(tables);
+  return result;
 }
 
 // ============================================================
@@ -876,7 +1125,7 @@ Napi::Value ExtractText(const Napi::CallbackInfo& info) {
   return Napi::String::New(env, result);
 }
 
-// #517 comprehensive auto extraction — frozen JSON-string envelope.
+// comprehensive auto extraction — frozen JSON-string envelope.
 Napi::Value ClassifyPage(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 2 || !info[0].IsExternal() || !info[1].IsNumber()) {
@@ -1111,13 +1360,13 @@ Napi::Value SearchPage(const Napi::CallbackInfo& info) {
   bool caseSensitive = info[3].As<Napi::Boolean>().Value();
   int errorCode = 0;
 
-  void* results = pdf_document_search_page(handle, text.c_str(), pageIndex, caseSensitive ? 1 : 0, &errorCode);
+  void* results = pdf_document_search_page(handle, pageIndex, text.c_str(), caseSensitive, &errorCode);
 
   if (errorCode != 0) {
     throw Napi::Error::New(env, "Search failed: " + getErrorMessage(errorCode));
   }
 
-  return Napi::External<void>::New(env, results);
+  return WrapOwned(env, results, pdf_oxide_search_result_free);
 }
 
 Napi::Value SearchAll(const Napi::CallbackInfo& info) {
@@ -1132,13 +1381,13 @@ Napi::Value SearchAll(const Napi::CallbackInfo& info) {
   bool caseSensitive = info[2].As<Napi::Boolean>().Value();
   int errorCode = 0;
 
-  void* results = pdf_document_search_all(handle, text.c_str(), caseSensitive ? 1 : 0, &errorCode);
+  void* results = pdf_document_search_all(handle, text.c_str(), caseSensitive, &errorCode);
 
   if (errorCode != 0) {
     throw Napi::Error::New(env, "Search failed: " + getErrorMessage(errorCode));
   }
 
-  return Napi::External<void>::New(env, results);
+  return WrapOwned(env, results, pdf_oxide_search_result_free);
 }
 
 Napi::Value PrepareSearch(const Napi::CallbackInfo& info) {
@@ -1186,10 +1435,59 @@ Napi::Value SearchResultCount(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "results must be an external pointer");
   }
 
-  void* results = info[0].As<Napi::External<void>>().Data();
+  void* results = HandleOf(info[0]);
   int count = pdf_oxide_search_result_count(results);
 
   return Napi::Number::New(env, count);
+}
+
+// One match of a search result list as a plain object:
+// { text, pageIndex, boundingBox: { x, y, width, height } }.
+Napi::Value SearchResultGet(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+
+  if (info.Length() < 2 || !info[0].IsExternal() || !info[1].IsNumber()) {
+    throw Napi::TypeError::New(env, "invalid arguments: (results, index)");
+  }
+
+  void* results = HandleOf(info[0]);
+  int32_t index = info[1].As<Napi::Number>().Int32Value();
+  int count = pdf_oxide_search_result_count(results);
+  if (index < 0 || index >= count) {
+    throw Napi::RangeError::New(env, "search result index out of range");
+  }
+
+  int errorCode = 0;
+  char* text = pdf_oxide_search_result_get_text(results, index, &errorCode);
+  if (errorCode != 0 || !text) {
+    throw Napi::Error::New(env, "Failed to read search result: " + getErrorMessage(errorCode));
+  }
+  std::string textValue(text);
+  free_string(text);
+
+  errorCode = 0;
+  int32_t page = pdf_oxide_search_result_get_page(results, index, &errorCode);
+  if (errorCode != 0) {
+    throw Napi::Error::New(env, "Failed to read search result: " + getErrorMessage(errorCode));
+  }
+
+  float x = 0, y = 0, width = 0, height = 0;
+  errorCode = 0;
+  pdf_oxide_search_result_get_bbox(results, index, &x, &y, &width, &height, &errorCode);
+  if (errorCode != 0) {
+    throw Napi::Error::New(env, "Failed to read search result: " + getErrorMessage(errorCode));
+  }
+
+  Napi::Object box = Napi::Object::New(env);
+  box.Set("x", x);
+  box.Set("y", y);
+  box.Set("width", width);
+  box.Set("height", height);
+  Napi::Object out = Napi::Object::New(env);
+  out.Set("text", textValue);
+  out.Set("pageIndex", page);
+  out.Set("boundingBox", box);
+  return out;
 }
 
 Napi::Value SearchResultFree(const Napi::CallbackInfo& info) {
@@ -1199,8 +1497,8 @@ Napi::Value SearchResultFree(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "results must be an external pointer");
   }
 
-  void* results = info[0].As<Napi::External<void>>().Data();
-  pdf_oxide_search_result_free(results);
+  void* results = TakeOwned(info[0]);
+  if (results) pdf_oxide_search_result_free(results);
 
   return env.Undefined();
 }
@@ -1228,7 +1526,7 @@ Napi::Value RenderPage(const Napi::CallbackInfo& info) {
     throw Napi::Error::New(env, "Failed to render page: " + getErrorMessage(errorCode));
   }
 
-  return Napi::External<void>::New(env, image);
+  return WrapOwned(env, image, pdf_rendered_image_free);
 }
 
 // RenderPageWithOptions exposes the full Rust `RenderOptions` surface
@@ -1254,17 +1552,37 @@ Napi::Value RenderPageWithOptions(const Napi::CallbackInfo& info) {
   int32_t renderAnns  = info[9].As<Napi::Number>().Int32Value();
   int32_t jpegQuality = info[10].As<Napi::Number>().Int32Value();
 
+  // Optional 12th argument: the /Name of each optional-content group to
+  // leave out (ISO 32000-1 §8.11).
+  std::vector<std::string> layers;
+  if (info.Length() > 11 && !info[11].IsUndefined() && !info[11].IsNull()) {
+    if (!info[11].IsArray()) {
+      throw Napi::TypeError::New(env, "excludeLayers must be an array of strings");
+    }
+    Napi::Array arr = info[11].As<Napi::Array>();
+    for (uint32_t i = 0; i < arr.Length(); i++) {
+      Napi::Value v = arr.Get(i);
+      if (!v.IsString()) {
+        throw Napi::TypeError::New(env, "excludeLayers must be an array of strings");
+      }
+      layers.push_back(v.As<Napi::String>().Utf8Value());
+    }
+  }
+  std::vector<const char*> layerPtrs;
+  for (const auto& l : layers) layerPtrs.push_back(l.c_str());
+
   int errorCode = 0;
-  void* image = pdf_render_page_with_options(
+  void* image = pdf_render_page_with_options_ex(
     document, pageIndex,
     dpi, format,
     bgR, bgG, bgB, bgA,
     transparent, renderAnns, jpegQuality,
+    layerPtrs.empty() ? nullptr : layerPtrs.data(), layerPtrs.size(),
     &errorCode);
   if (errorCode != 0 || !image) {
     throw Napi::Error::New(env, "renderPageWithOptions failed: " + getErrorMessage(errorCode));
   }
-  return Napi::External<void>::New(env, image);
+  return WrapOwned(env, image, pdf_rendered_image_free);
 }
 
 Napi::Value RenderThumbnail(const Napi::CallbackInfo& info) {
@@ -1286,7 +1604,7 @@ Napi::Value RenderThumbnail(const Napi::CallbackInfo& info) {
     throw Napi::Error::New(env, "Failed to render thumbnail: " + getErrorMessage(errorCode));
   }
 
-  return Napi::External<void>::New(env, image);
+  return WrapOwned(env, image, pdf_rendered_image_free);
 }
 
 Napi::Value FreeRenderedImage(const Napi::CallbackInfo& info) {
@@ -1296,8 +1614,8 @@ Napi::Value FreeRenderedImage(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "image must be an external pointer");
   }
 
-  void* image = info[0].As<Napi::External<void>>().Data();
-  pdf_rendered_image_free(image);
+  void* image = TakeOwned(info[0]);
+  if (image) pdf_rendered_image_free(image);
 
   return env.Undefined();
 }
@@ -1324,7 +1642,7 @@ Napi::Value CreateOCREngine(const Napi::CallbackInfo& info) {
     throw Napi::Error::New(env, "Failed to create OCR engine: " + getErrorMessage(errorCode));
   }
 
-  return Napi::External<void>::New(env, engine);
+  return WrapOwned(env, engine, pdf_ocr_engine_free);
 }
 
 Napi::Value FreeOCREngine(const Napi::CallbackInfo& info) {
@@ -1334,8 +1652,8 @@ Napi::Value FreeOCREngine(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "engine must be an external pointer");
   }
 
-  void* engine = info[0].As<Napi::External<void>>().Data();
-  pdf_ocr_engine_free(engine);
+  void* engine = TakeOwned(info[0]);
+  if (engine) pdf_ocr_engine_free(engine);
 
   return env.Undefined();
 }
@@ -1369,7 +1687,7 @@ Napi::Value OCRExtractText(const Napi::CallbackInfo& info) {
 
   LOCK_DOC(info, document);
   int32_t pageIndex = info[1].As<Napi::Number>().Int32Value();
-  void* engine = info[2].As<Napi::External<void>>().Data();
+  void* engine = HandleOf(info[2]);
   int errorCode = 0;
 
   char* text = pdf_ocr_extract_text(document, pageIndex, engine, &errorCode);
@@ -1405,7 +1723,7 @@ Napi::Value ValidatePdfA(const Napi::CallbackInfo& info) {
     throw Napi::Error::New(env, "PDF/A validation failed: " + getErrorMessage(errorCode));
   }
 
-  return Napi::External<void>::New(env, results);
+  return WrapOwned(env, results, pdf_pdf_a_results_free);
 }
 
 Napi::Value PdfAIsCompliant(const Napi::CallbackInfo& info) {
@@ -1415,8 +1733,10 @@ Napi::Value PdfAIsCompliant(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "results must be an external pointer");
   }
 
-  void* results = info[0].As<Napi::External<void>>().Data();
-  bool compliant = pdf_pdf_a_is_compliant(results);
+  void* results = HandleOf(info[0]);
+  int errorCode = 0;
+  bool compliant = pdf_pdf_a_is_compliant(results, &errorCode);
+  if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
 
   return Napi::Boolean::New(env, compliant);
 }
@@ -1428,11 +1748,13 @@ Napi::Value PdfAGetReport(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "results must be an external pointer");
   }
 
-  void* results = info[0].As<Napi::External<void>>().Data();
+  void* results = HandleOf(info[0]);
   int ec = 0;
 
   // Build a JSON report by iterating errors and warnings from the real FFI
-  bool compliant = pdf_pdf_a_is_compliant(results);
+  int errorCode = 0;
+  bool compliant = pdf_pdf_a_is_compliant(results, &errorCode);
+  if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
   int errCount = pdf_pdf_a_error_count(results);
   int warnCount = pdf_pdf_a_warning_count(results);
 
@@ -1459,7 +1781,7 @@ Napi::Value PdfAGetReport(const Napi::CallbackInfo& info) {
     }
   }
   json += "],\"warnings\":[";
-  // pdf_pdf_a_get_warning is not in the real FFI, so just report count
+  // The warning texts (pdf_pdf_a_get_warning) are not read here yet; only the count
   json += "],\"warningCount\":";
   json += std::to_string(warnCount);
   json += "}";
@@ -1474,8 +1796,8 @@ Napi::Value FreePdfAResults(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "results must be an external pointer");
   }
 
-  void* results = info[0].As<Napi::External<void>>().Data();
-  pdf_pdf_a_results_free(results);
+  void* results = TakeOwned(info[0]);
+  if (results) pdf_pdf_a_results_free(results);
 
   return env.Undefined();
 }
@@ -1520,7 +1842,7 @@ Napi::Value GetSignature(const Napi::CallbackInfo& info) {
     throw Napi::Error::New(env, "Failed to get signature: " + getErrorMessage(errorCode));
   }
 
-  return Napi::External<void>::New(env, signature);
+  return WrapOwned(env, signature, pdf_signature_free);
 }
 
 Napi::Value SignatureVerify(const Napi::CallbackInfo& info) {
@@ -1530,7 +1852,7 @@ Napi::Value SignatureVerify(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "signature must be an external pointer");
   }
 
-  void* signature = info[0].As<Napi::External<void>>().Data();
+  void* signature = HandleOf(info[0]);
   int errorCode = 0;
 
   int result = pdf_signature_verify(signature, &errorCode);
@@ -1550,7 +1872,7 @@ Napi::Value SignatureVerifyDetached(const Napi::CallbackInfo& info) {
       "expected (signature: external, pdfData: Buffer | Uint8Array)");
   }
 
-  void* signature = info[0].As<Napi::External<void>>().Data();
+  void* signature = HandleOf(info[0]);
   const uint8_t* data;
   size_t length;
   if (info[1].IsBuffer()) {
@@ -1583,8 +1905,8 @@ Napi::Value FreeSignature(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "signature must be an external pointer");
   }
 
-  void* signature = info[0].As<Napi::External<void>>().Data();
-  pdf_signature_free(signature);
+  void* signature = TakeOwned(info[0]);
+  if (signature) pdf_signature_free(signature);
 
   return env.Undefined();
 }
@@ -1610,7 +1932,7 @@ Napi::Value GenerateQRCode(const Napi::CallbackInfo& info) {
     throw Napi::Error::New(env, "Failed to generate QR code: " + getErrorMessage(errorCode));
   }
 
-  return Napi::External<void>::New(env, barcode);
+  return WrapOwned(env, barcode, pdf_barcode_free);
 }
 
 Napi::Value GenerateBarcode(const Napi::CallbackInfo& info) {
@@ -1630,7 +1952,7 @@ Napi::Value GenerateBarcode(const Napi::CallbackInfo& info) {
     throw Napi::Error::New(env, "Failed to generate barcode: " + getErrorMessage(errorCode));
   }
 
-  return Napi::External<void>::New(env, barcode);
+  return WrapOwned(env, barcode, pdf_barcode_free);
 }
 
 Napi::Value BarcodeGetSVG(const Napi::CallbackInfo& info) {
@@ -1640,7 +1962,7 @@ Napi::Value BarcodeGetSVG(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "invalid arguments: (barcode, size)");
   }
 
-  void* barcode = info[0].As<Napi::External<void>>().Data();
+  void* barcode = HandleOf(info[0]);
   int size = info[1].As<Napi::Number>().Int32Value();
   int errorCode = 0;
 
@@ -1663,8 +1985,8 @@ Napi::Value FreeBarcode(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "barcode must be an external pointer");
   }
 
-  void* barcode = info[0].As<Napi::External<void>>().Data();
-  pdf_barcode_free(barcode);
+  void* barcode = TakeOwned(info[0]);
+  if (barcode) pdf_barcode_free(barcode);
 
   return env.Undefined();
 }
@@ -1681,15 +2003,7 @@ Napi::Value HasXFA(const Napi::CallbackInfo& info) {
   }
 
   LOCK_DOC(info, document);
-  int errorCode = 0;
-
-  bool hasXFA = pdf_document_has_xfa(document, &errorCode);
-
-  if (errorCode != 0) {
-    throw Napi::Error::New(env, "Failed to check XFA: " + getErrorMessage(errorCode));
-  }
-
-  return Napi::Boolean::New(env, hasXFA);
+  return Napi::Boolean::New(env, pdf_document_has_xfa(document));
 }
 
 
@@ -1705,20 +2019,20 @@ Napi::Value EditorOpen(const Napi::CallbackInfo& info) {
   int errorCode = 0;
   void* handle = document_editor_open(path.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to open editor: " + getErrorMessage(errorCode));
-  return Napi::External<void>::New(env, handle);
+  return WrapOwned(env, handle, document_editor_free);
 }
 
 Napi::Value EditorFree(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 1 || !info[0].IsExternal()) throw Napi::TypeError::New(env, "handle required");
-  document_editor_free(info[0].As<Napi::External<void>>().Data());
+  if (void* h = TakeOwned(info[0])) document_editor_free(h);
   return env.Undefined();
 }
 
 Napi::Value EditorSave(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 2) throw Napi::TypeError::New(env, "Expected (handle, path)");
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   std::string path = info[1].As<Napi::String>().Utf8Value();
   int errorCode = 0;
   document_editor_save(handle, path.c_str(), &errorCode);
@@ -1728,7 +2042,7 @@ Napi::Value EditorSave(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorGetPageCount(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   int errorCode = 0;
   int32_t count = document_editor_get_page_count(handle, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -1737,13 +2051,13 @@ Napi::Value EditorGetPageCount(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorIsModified(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   return Napi::Boolean::New(env, document_editor_is_modified(handle));
 }
 
 Napi::Value EditorSetTitle(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   std::string val = info[1].As<Napi::String>().Utf8Value();
   int errorCode = 0;
   document_editor_set_title(handle, val.c_str(), &errorCode);
@@ -1753,7 +2067,7 @@ Napi::Value EditorSetTitle(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorSetAuthor(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   std::string val = info[1].As<Napi::String>().Utf8Value();
   int errorCode = 0;
   document_editor_set_author(handle, val.c_str(), &errorCode);
@@ -1763,7 +2077,7 @@ Napi::Value EditorSetAuthor(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorDeletePage(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   int32_t pageIndex = info[1].As<Napi::Number>().Int32Value();
   int errorCode = 0;
   document_editor_delete_page(handle, pageIndex, &errorCode);
@@ -1773,7 +2087,7 @@ Napi::Value EditorDeletePage(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorMovePage(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   int32_t from = info[1].As<Napi::Number>().Int32Value();
   int32_t to = info[2].As<Napi::Number>().Int32Value();
   int errorCode = 0;
@@ -1784,7 +2098,7 @@ Napi::Value EditorMovePage(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorSetPageRotation(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   int32_t page = info[1].As<Napi::Number>().Int32Value();
   int32_t degrees = info[2].As<Napi::Number>().Int32Value();
   int errorCode = 0;
@@ -1793,9 +2107,29 @@ Napi::Value EditorSetPageRotation(const Napi::CallbackInfo& info) {
   return env.Undefined();
 }
 
+Napi::Value EditorAllowInvalidatingSignatures(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  void* handle = HandleOf(info[0]);
+  bool allow = info[1].As<Napi::Boolean>().Value();
+  int errorCode = 0;
+  document_editor_allow_invalidating_signatures(handle, allow, &errorCode);
+  if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
+  return env.Undefined();
+}
+
+Napi::Value EditorAllowChangesCertificationForbids(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  void* handle = HandleOf(info[0]);
+  bool allow = info[1].As<Napi::Boolean>().Value();
+  int errorCode = 0;
+  document_editor_allow_changes_certification_forbids(handle, allow, &errorCode);
+  if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
+  return env.Undefined();
+}
+
 Napi::Value EditorMergeFrom(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   std::string path = info[1].As<Napi::String>().Utf8Value();
   int errorCode = 0;
   document_editor_merge_from(handle, path.c_str(), &errorCode);
@@ -1805,7 +2139,7 @@ Napi::Value EditorMergeFrom(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorFlattenForms(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   int errorCode = 0;
   document_editor_flatten_forms(handle, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -1814,7 +2148,7 @@ Napi::Value EditorFlattenForms(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorFlattenWarnings(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  const void* handle = info[0].As<Napi::External<void>>().Data();
+  const void* handle = HandleOf(info[0]);
   int32_t count = document_editor_flatten_warnings_count(handle);
   auto arr = Napi::Array::New(env, count > 0 ? static_cast<size_t>(count) : 0);
   for (int32_t i = 0; i < count; i++) {
@@ -1830,7 +2164,7 @@ Napi::Value EditorFlattenWarnings(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorFlattenAnnotations(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   int errorCode = 0;
   document_editor_flatten_all_annotations(handle, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -1849,21 +2183,20 @@ Napi::Value GetFormFields(const Napi::CallbackInfo& info) {
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
   if (!fields) return Napi::Array::New(env, 0);
 
-  int32_t count = pdf_oxide_form_field_count(fields);
+  // One native call for the whole list; the strings are borrowed from it.
+  int32_t count = 0;
+  const PdfOxideFormFieldRecord* recs = ListRecords(env, fields, pdf_oxide_form_field_list_records,
+                                                    pdf_oxide_form_field_list_free, &count);
+  KEY(name); KEY(type); KEY(value); KEY(readonly); KEY(required);
   Napi::Array result = Napi::Array::New(env, count);
   for (int32_t i = 0; i < count; i++) {
+    const PdfOxideFormFieldRecord& r = recs[i];
     Napi::Object field = Napi::Object::New(env);
-    char* name = pdf_oxide_form_field_get_name(fields, i, &errorCode);
-    char* type = pdf_oxide_form_field_get_type(fields, i, &errorCode);
-    char* value = pdf_oxide_form_field_get_value(fields, i, &errorCode);
-    field.Set("name", name ? Napi::String::New(env, name) : env.Null());
-    field.Set("type", type ? Napi::String::New(env, type) : env.Null());
-    field.Set("value", value ? Napi::String::New(env, value) : env.Null());
-    field.Set("readonly", Napi::Boolean::New(env, pdf_oxide_form_field_is_readonly(fields, i, &errorCode)));
-    field.Set("required", Napi::Boolean::New(env, pdf_oxide_form_field_is_required(fields, i, &errorCode)));
-    if (name) free_string(name);
-    if (type) free_string(type);
-    if (value) free_string(value);
+    field.Set(k_name, BorrowedString(env, r.name));
+    field.Set(k_type, BorrowedString(env, r.field_type));
+    field.Set(k_value, BorrowedString(env, r.value));
+    field.Set(k_readonly, Napi::Boolean::New(env, r.readonly != 0));
+    field.Set(k_required, Napi::Boolean::New(env, r.required != 0));
     result.Set(i, field);
   }
   pdf_oxide_form_field_list_free(fields);
@@ -1883,29 +2216,142 @@ Napi::Value ExtractWords(const Napi::CallbackInfo& info) {
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
   if (!words) return Napi::Array::New(env, 0);
 
-  int32_t count = pdf_oxide_word_count(words);
+  int32_t count = 0;
+  const PdfOxideWordRecord* recs = ListRecords(env, words, pdf_oxide_word_list_records,
+                                               pdf_oxide_word_list_free, &count);
+  KEY(text); KEY(x); KEY(y); KEY(width); KEY(height); KEY(fontName); KEY(fontSize);
+  KEY(isBold); KEY(sequence); KEY(rotationDegrees);
   Napi::Array result = Napi::Array::New(env, count);
   for (int32_t i = 0; i < count; i++) {
+    const PdfOxideWordRecord& r = recs[i];
     Napi::Object word = Napi::Object::New(env);
-    char* text = pdf_oxide_word_get_text(words, i, &errorCode);
-    float x, y, w, h;
-    pdf_oxide_word_get_bbox(words, i, &x, &y, &w, &h, &errorCode);
-    char* fontName = pdf_oxide_word_get_font_name(words, i, &errorCode);
-    word.Set("text", text ? Napi::String::New(env, text) : env.Null());
-    word.Set("x", Napi::Number::New(env, x));
-    word.Set("y", Napi::Number::New(env, y));
-    word.Set("width", Napi::Number::New(env, w));
-    word.Set("height", Napi::Number::New(env, h));
-    word.Set("fontName", fontName ? Napi::String::New(env, fontName) : env.Null());
-    word.Set("fontSize", Napi::Number::New(env, pdf_oxide_word_get_font_size(words, i, &errorCode)));
-    word.Set("isBold", Napi::Boolean::New(env, pdf_oxide_word_is_bold(words, i, &errorCode)));
-    word.Set("sequence", Napi::Number::New(env, static_cast<double>(pdf_oxide_word_get_sequence(words, i, &errorCode))));
-    word.Set("rotationDegrees", Napi::Number::New(env, pdf_oxide_word_get_rotation(words, i, &errorCode)));
-    if (text) free_string(text);
-    if (fontName) free_string(fontName);
+    word.Set(k_text, BorrowedString(env, r.text));
+    word.Set(k_x, Napi::Number::New(env, r.x));
+    word.Set(k_y, Napi::Number::New(env, r.y));
+    word.Set(k_width, Napi::Number::New(env, r.width));
+    word.Set(k_height, Napi::Number::New(env, r.height));
+    word.Set(k_fontName, BorrowedString(env, r.font_name));
+    word.Set(k_fontSize, Napi::Number::New(env, r.font_size));
+    word.Set(k_isBold, Napi::Boolean::New(env, r.is_bold != 0));
+    word.Set(k_sequence, Napi::Number::New(env, static_cast<double>(r.sequence)));
+    word.Set(k_rotationDegrees, Napi::Number::New(env, r.rotation_degrees));
     result.Set(i, word);
   }
   pdf_oxide_word_list_free(words);
+  return result;
+}
+
+// One record per character of a page: its code point, box, font and whether the
+// library inserted it (the space at a TJ word gap) rather than the content stream.
+// What the addon keeps per N-API environment (the main thread's and each
+// worker's): set as the environment's instance data on first use and freed
+// with it, so environments never share or free each other's references.
+struct AddonData {
+  Napi::FunctionReference charFactory;
+};
+
+static AddonData* GetAddonData(Napi::Env env) {
+  void* data = nullptr;
+  if (napi_get_instance_data(env, &data) == napi_ok && data != nullptr) {
+    return static_cast<AddonData*>(data);
+  }
+  AddonData* fresh = new AddonData();
+  napi_status st = napi_set_instance_data(
+      env, fresh,
+      [](napi_env, void* d, void*) { delete static_cast<AddonData*>(d); },
+      nullptr);
+  if (st != napi_ok) {
+    delete fresh;
+    throw Napi::Error::New(env, "the addon's per-environment data could not be kept");
+  }
+  return fresh;
+}
+
+// The function that builds one character object of extractChars from its
+// values, compiled once per environment and kept in its AddonData.
+static Napi::Function CharFactory(Napi::Env env) {
+  AddonData* data = GetAddonData(env);
+  if (!data->charFactory.IsEmpty()) return data->charFactory.Value();
+  Napi::String source = Napi::String::New(env,
+    "(function (character, x, y, width, height, fontName, fontSize, synthetic, ascent, descent,"
+    " renderedAdvance, sequence, hasMatrix, m0, m1, m2, m3, m4, m5, fontAscent, fontDescent,"
+    " c0, c1, c2, hasStroke, s0, s1, s2, renderMode) {"
+    " return { character, x, y, width, height, fontName, fontSize, synthetic, ascent, descent,"
+    " renderedAdvance, sequence, matrix: hasMatrix ? [m0, m1, m2, m3, m4, m5] : null,"
+    " fontAscent, fontDescent, color: [c0, c1, c2],"
+    " strokeColor: hasStroke ? [s0, s1, s2] : null, renderMode }; })");
+  napi_value fn;
+  if (napi_run_script(env, source, &fn) != napi_ok) {
+    throw Napi::Error::New(env, "extractChars: the character factory did not compile");
+  }
+  data->charFactory = Napi::Persistent(Napi::Function(env, fn));
+  return data->charFactory.Value();
+}
+
+Napi::Value ExtractChars(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  LOCK_DOC(info, handle);
+  int32_t pageIndex = info[1].As<Napi::Number>().Int32Value();
+  // The reading order (the C ABI's PDF_READING_ORDER_* value); top to
+  // bottom when not given.
+  int32_t order = info.Length() > 2 && info[2].IsNumber() ? info[2].As<Napi::Number>().Int32Value() : 0;
+  int errorCode = 0;
+  void* chars = pdf_document_extract_chars_with_reading_order(handle, pageIndex, order, &errorCode);
+  if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
+  if (!chars) return Napi::Array::New(env, 0);
+
+  int32_t count = 0;
+  const PdfOxideCharRecord* recs = ListRecords(env, chars, pdf_oxide_char_list_records,
+                                               pdf_oxide_char_list_free, &count);
+  // A page has thousands of characters of 18 fields: setting each field
+  // with its own N-API call made V8 grow every object one property at a
+  // time. A small JS function builds each character from its values as one
+  // object literal, every object of one shape, the keys in the same order.
+  Napi::Function make = CharFactory(env);
+  Napi::Array result = Napi::Array::New(env, count);
+  napi_value args[32];
+  // The font name of consecutive characters is mostly the same: build its
+  // string once per run of one font.
+  const char* lastFontPtr = nullptr;
+  size_t lastFontLen = 0;
+  Napi::Value fontName = env.Null();
+  for (int32_t i = 0; i < count; i++) {
+    const PdfOxideCharRecord& r = recs[i];
+    if (i == 0 || r.font_name.ptr != lastFontPtr || r.font_name.len != lastFontLen) {
+      fontName = BorrowedString(env, r.font_name);
+      lastFontPtr = r.font_name.ptr;
+      lastFontLen = r.font_name.len;
+    }
+    int k = 0;
+    args[k++] = Napi::Number::New(env, r.character);
+    args[k++] = Napi::Number::New(env, r.x);
+    args[k++] = Napi::Number::New(env, r.y);
+    args[k++] = Napi::Number::New(env, r.width);
+    args[k++] = Napi::Number::New(env, r.height);
+    args[k++] = fontName;
+    args[k++] = Napi::Number::New(env, r.font_size);
+    args[k++] = Napi::Boolean::New(env, r.synthetic != 0);
+    args[k++] = Napi::Number::New(env, r.ascent);
+    args[k++] = Napi::Number::New(env, r.descent);
+    args[k++] = Napi::Number::New(env, r.rendered_advance);
+    args[k++] = Napi::Number::New(env, static_cast<double>(r.sequence));
+    args[k++] = Napi::Boolean::New(env, r.has_matrix != 0);
+    for (int m = 0; m < 6; m++) args[k++] = Napi::Number::New(env, r.matrix[m]);
+    args[k++] = r.has_font_ascent ? Napi::Number::New(env, r.font_ascent) : env.Null();
+    args[k++] = r.has_font_descent ? Napi::Number::New(env, r.font_descent) : env.Null();
+    for (int m = 0; m < 3; m++) args[k++] = Napi::Number::New(env, r.color[m]);
+    args[k++] = Napi::Boolean::New(env, r.has_stroke_color != 0);
+    for (int m = 0; m < 3; m++) args[k++] = Napi::Number::New(env, r.stroke_color[m]);
+    args[k++] = Napi::Number::New(env, r.render_mode);
+    napi_value ch;
+    napi_status st = napi_call_function(env, env.Undefined(), make, k, args, &ch);
+    if (st != napi_ok) {
+      pdf_oxide_char_list_free(chars);
+      throw Napi::Error::New(env, "extractChars: building a character failed");
+    }
+    result.Set(i, Napi::Value(env, ch));
+  }
+  pdf_oxide_char_list_free(chars);
   return result;
 }
 
@@ -1918,20 +2364,20 @@ Napi::Value ExtractTextLines(const Napi::CallbackInfo& info) {
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
   if (!lines) return Napi::Array::New(env, 0);
 
-  int32_t count = pdf_oxide_line_count(lines);
+  int32_t count = 0;
+  const PdfOxideLineRecord* recs = ListRecords(env, lines, pdf_oxide_line_list_records,
+                                               pdf_oxide_line_list_free, &count);
+  KEY(text); KEY(x); KEY(y); KEY(width); KEY(height); KEY(wordCount);
   Napi::Array result = Napi::Array::New(env, count);
   for (int32_t i = 0; i < count; i++) {
+    const PdfOxideLineRecord& r = recs[i];
     Napi::Object line = Napi::Object::New(env);
-    char* text = pdf_oxide_line_get_text(lines, i, &errorCode);
-    float x, y, w, h;
-    pdf_oxide_line_get_bbox(lines, i, &x, &y, &w, &h, &errorCode);
-    line.Set("text", text ? Napi::String::New(env, text) : env.Null());
-    line.Set("x", Napi::Number::New(env, x));
-    line.Set("y", Napi::Number::New(env, y));
-    line.Set("width", Napi::Number::New(env, w));
-    line.Set("height", Napi::Number::New(env, h));
-    line.Set("wordCount", Napi::Number::New(env, pdf_oxide_line_get_word_count(lines, i, &errorCode)));
-    if (text) free_string(text);
+    line.Set(k_text, BorrowedString(env, r.text));
+    line.Set(k_x, Napi::Number::New(env, r.x));
+    line.Set(k_y, Napi::Number::New(env, r.y));
+    line.Set(k_width, Napi::Number::New(env, r.width));
+    line.Set(k_height, Napi::Number::New(env, r.height));
+    line.Set(k_wordCount, Napi::Number::New(env, r.word_count));
     result.Set(i, line);
   }
   pdf_oxide_line_list_free(lines);
@@ -1946,31 +2392,7 @@ Napi::Value ExtractTables(const Napi::CallbackInfo& info) {
   void* tables = pdf_document_extract_tables(handle, pageIndex, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
   if (!tables) return Napi::Array::New(env, 0);
-
-  int32_t count = pdf_oxide_table_count(tables);
-  Napi::Array result = Napi::Array::New(env, count);
-  for (int32_t i = 0; i < count; i++) {
-    Napi::Object table = Napi::Object::New(env);
-    int32_t rows = pdf_oxide_table_get_row_count(tables, i, &errorCode);
-    int32_t cols = pdf_oxide_table_get_col_count(tables, i, &errorCode);
-    table.Set("rows", Napi::Number::New(env, rows));
-    table.Set("cols", Napi::Number::New(env, cols));
-    table.Set("hasHeader", Napi::Boolean::New(env, pdf_oxide_table_has_header(tables, i, &errorCode)));
-    Napi::Array cells = Napi::Array::New(env, rows);
-    for (int32_t r = 0; r < rows; r++) {
-      Napi::Array row = Napi::Array::New(env, cols);
-      for (int32_t c = 0; c < cols; c++) {
-        char* cell = pdf_oxide_table_get_cell_text(tables, i, r, c, &errorCode);
-        row.Set(c, cell ? Napi::String::New(env, cell) : env.Null());
-        if (cell) free_string(cell);
-      }
-      cells.Set(r, row);
-    }
-    table.Set("cells", cells);
-    result.Set(i, table);
-  }
-  pdf_oxide_table_list_free(tables);
-  return result;
+  return TablesToArray(env, tables);
 }
 
 // ============================================================
@@ -1983,9 +2405,7 @@ Napi::Value ExtractAllText(const Napi::CallbackInfo& info) {
   int errorCode = 0;
   char* text = pdf_document_extract_all_text(handle, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
-  std::string result = text ? text : "";
-  if (text) free_string(text);
-  return Napi::String::New(env, result);
+  return TakeString(env, text, "");
 }
 
 Napi::Value ToHtmlAll(const Napi::CallbackInfo& info) {
@@ -1994,9 +2414,7 @@ Napi::Value ToHtmlAll(const Napi::CallbackInfo& info) {
   int errorCode = 0;
   char* text = pdf_document_to_html_all(handle, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
-  std::string result = text ? text : "";
-  if (text) free_string(text);
-  return Napi::String::New(env, result);
+  return TakeString(env, text, "");
 }
 
 Napi::Value ToPlainTextAll(const Napi::CallbackInfo& info) {
@@ -2005,9 +2423,7 @@ Napi::Value ToPlainTextAll(const Napi::CallbackInfo& info) {
   int errorCode = 0;
   char* text = pdf_document_to_plain_text_all(handle, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
-  std::string result = text ? text : "";
-  if (text) free_string(text);
-  return Napi::String::New(env, result);
+  return TakeString(env, text, "");
 }
 
 Napi::Value ToDocxBytes(const Napi::CallbackInfo& info) {
@@ -2024,9 +2440,7 @@ Napi::Value ToDocxBytes(const Napi::CallbackInfo& info) {
     if (data) free_bytes(data);
     return Napi::Buffer<uint8_t>::New(env, 0);
   }
-  auto buf = Napi::Buffer<uint8_t>::Copy(env, data, outLen);
-  free_bytes(data);
-  return buf;
+  return TakeBytes(env, data, outLen);
 }
 
 Napi::Value ToPptxBytes(const Napi::CallbackInfo& info) {
@@ -2043,9 +2457,7 @@ Napi::Value ToPptxBytes(const Napi::CallbackInfo& info) {
     if (data) free_bytes(data);
     return Napi::Buffer<uint8_t>::New(env, 0);
   }
-  auto buf = Napi::Buffer<uint8_t>::Copy(env, data, outLen);
-  free_bytes(data);
-  return buf;
+  return TakeBytes(env, data, outLen);
 }
 
 Napi::Value ToXlsxBytes(const Napi::CallbackInfo& info) {
@@ -2062,9 +2474,7 @@ Napi::Value ToXlsxBytes(const Napi::CallbackInfo& info) {
     if (data) free_bytes(data);
     return Napi::Buffer<uint8_t>::New(env, 0);
   }
-  auto buf = Napi::Buffer<uint8_t>::Copy(env, data, outLen);
-  free_bytes(data);
-  return buf;
+  return TakeBytes(env, data, outLen);
 }
 
 Napi::Value OpenFromDocxBytes(const Napi::CallbackInfo& info) {
@@ -2181,9 +2591,69 @@ Napi::Value GetPageLabels(const Napi::CallbackInfo& info) {
   int errorCode = 0;
   char* text = pdf_document_get_page_labels(handle, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
-  std::string result = text ? text : "";
-  if (text) free_string(text);
-  return Napi::String::New(env, result);
+  return TakeString(env, text, "");
+}
+
+// One string the C ABI returns for a document read: thrown on failure, freed
+// after copying.
+static Napi::Value TakeDocString(Napi::Env env, char* text, int errorCode, const char* what) {
+  if (errorCode != 0 || !text) {
+    if (text) free_string(text);
+    throw Napi::Error::New(env, std::string(what) + ": " + getErrorMessage(errorCode));
+  }
+  return TakeString(env, text, "");
+}
+
+// A page's text with the text-extraction options as a JSON string.
+Napi::Value ExtractTextWithOptions(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 3 || !info[0].IsExternal() || !info[1].IsNumber() || !info[2].IsString()) {
+    throw Napi::TypeError::New(env, "Expected (document, pageIndex, optionsJson)");
+  }
+  LOCK_DOC(info, handle);
+  int32_t pageIndex = info[1].As<Napi::Number>().Int32Value();
+  std::string options = info[2].As<Napi::String>().Utf8Value();
+  int errorCode = 0;
+  char* text = pdf_document_extract_text_with_options(handle, pageIndex, options.c_str(), &errorCode);
+  return TakeDocString(env, text, errorCode, "Failed to extract text");
+}
+
+// A page's structured extraction as the C ABI's JSON string.
+Napi::Value ExtractStructuredJson(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 2 || !info[0].IsExternal() || !info[1].IsNumber()) {
+    throw Napi::TypeError::New(env, "Expected (document, pageIndex)");
+  }
+  LOCK_DOC(info, handle);
+  int32_t pageIndex = info[1].As<Napi::Number>().Int32Value();
+  int errorCode = 0;
+  char* text = pdf_document_extract_structured_to_json(handle, pageIndex, &errorCode);
+  return TakeDocString(env, text, errorCode, "Failed to extract structured content");
+}
+
+// The document's optional-content layer names as a JSON array string.
+Napi::Value GetLayersJson(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsExternal()) {
+    throw Napi::TypeError::New(env, "Expected (document)");
+  }
+  LOCK_DOC(info, handle);
+  int errorCode = 0;
+  char* text = pdf_document_get_layers_json(handle, &errorCode);
+  return TakeDocString(env, text, errorCode, "Failed to read layers");
+}
+
+// The ink names a page uses as a JSON array string.
+Napi::Value GetPageInksJson(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 2 || !info[0].IsExternal() || !info[1].IsNumber()) {
+    throw Napi::TypeError::New(env, "Expected (document, pageIndex)");
+  }
+  LOCK_DOC(info, handle);
+  int32_t pageIndex = info[1].As<Napi::Number>().Int32Value();
+  int errorCode = 0;
+  char* text = pdf_document_get_page_inks_json(handle, pageIndex, &errorCode);
+  return TakeDocString(env, text, errorCode, "Failed to read page inks");
 }
 
 Napi::Value GetXmpMetadata(const Napi::CallbackInfo& info) {
@@ -2192,9 +2662,86 @@ Napi::Value GetXmpMetadata(const Napi::CallbackInfo& info) {
   int errorCode = 0;
   char* text = pdf_document_get_xmp_metadata(handle, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
-  std::string result = text ? text : "";
-  if (text) free_string(text);
-  return Napi::String::New(env, result);
+  return TakeString(env, text, "");
+}
+
+// Document information dictionary (/Info) as the C ABI's JSON object; the
+// TypeScript layer parses it into a record.
+Napi::Value GetDocumentInfoJson(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  LOCK_DOC(info, handle);
+  int errorCode = 0;
+  char* text = pdf_document_get_info_json(handle, &errorCode);
+  if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
+  return TakeString(env, text, "");
+}
+
+// The catalog's viewer settings and /OpenAction as the C ABI's JSON; the
+// TypeScript layer parses them.
+Napi::Value GetViewerSettingsJson(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  LOCK_DOC(info, handle);
+  int errorCode = 0;
+  char* text = pdf_document_get_viewer_settings(handle, &errorCode);
+  if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
+  return TakeString(env, text, "");
+}
+
+Napi::Value GetOpenActionJson(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  LOCK_DOC(info, handle);
+  int errorCode = 0;
+  char* text = pdf_document_get_open_action(handle, &errorCode);
+  if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
+  return TakeString(env, text, "");
+}
+
+// One read of pdf_document_read_json: (document, name, pageIndex, arg|null)
+// -> the JSON text; the TypeScript layer parses it.
+Napi::Value ReadJson(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 4 || !info[1].IsString() || !info[2].IsNumber()) {
+    throw Napi::TypeError::New(env, "invalid arguments: (document, name, pageIndex, arg)");
+  }
+  LOCK_DOC(info, handle);
+  std::string name = info[1].As<Napi::String>().Utf8Value();
+  int32_t pageIndex = info[2].As<Napi::Number>().Int32Value();
+  bool hasArg = info[3].IsString();
+  std::string arg = hasArg ? info[3].As<Napi::String>().Utf8Value() : std::string();
+  int errorCode = 0;
+  char* text = pdf_document_read_json(handle, name.c_str(), pageIndex, hasArg ? arg.c_str() : nullptr, &errorCode);
+  if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
+  return TakeString(env, text, "null");
+}
+
+// One _with_options conversion: (document, kind 0 Markdown | 1 HTML | 2
+// plain text, pageIndex, optionsJson, all). With `all` every page is
+// converted and pageIndex is unused; without it a negative page reaches the
+// C ABI, which refuses it.
+Napi::Value ConvertWithOptions(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 5 || !info[1].IsNumber() || !info[2].IsNumber() || !info[3].IsString() ||
+      !info[4].IsBoolean()) {
+    throw Napi::TypeError::New(env, "invalid arguments: (document, kind, pageIndex, optionsJson, all)");
+  }
+  LOCK_DOC(info, handle);
+  int32_t kind = info[1].As<Napi::Number>().Int32Value();
+  int32_t pageIndex = info[2].As<Napi::Number>().Int32Value();
+  std::string opts = info[3].As<Napi::String>().Utf8Value();
+  bool all = info[4].As<Napi::Boolean>().Value();
+  int errorCode = 0;
+  char* text = nullptr;
+  if (!all) {
+    if (kind == 0) text = pdf_document_to_markdown_with_options(handle, pageIndex, opts.c_str(), &errorCode);
+    else if (kind == 1) text = pdf_document_to_html_with_options(handle, pageIndex, opts.c_str(), &errorCode);
+    else text = pdf_document_to_plain_text_with_options(handle, pageIndex, opts.c_str(), &errorCode);
+  } else {
+    if (kind == 0) text = pdf_document_to_markdown_all_with_options(handle, opts.c_str(), &errorCode);
+    else if (kind == 1) text = pdf_document_to_html_all_with_options(handle, opts.c_str(), &errorCode);
+    else text = pdf_document_to_plain_text_all_with_options(handle, opts.c_str(), &errorCode);
+  }
+  if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
+  return TakeString(env, text, "");
 }
 
 Napi::Value GetOutline(const Napi::CallbackInfo& info) {
@@ -2203,12 +2750,10 @@ Napi::Value GetOutline(const Napi::CallbackInfo& info) {
   int errorCode = 0;
   char* text = pdf_document_get_outline(handle, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
-  std::string result = text ? text : "";
-  if (text) free_string(text);
-  return Napi::String::New(env, result);
+  return TakeString(env, text, "");
 }
 
-// #482 — plan a bookmark split. arg[1] = options JSON string
+// plan a bookmark split. arg[1] = options JSON string
 // ({}-tolerant); returns the segment-array JSON string. Mirrors
 // GetOutline; errors are surfaced (the C ABI sets error_code).
 Napi::Value PlanSplitByBookmarks(const Napi::CallbackInfo& info) {
@@ -2222,9 +2767,7 @@ Napi::Value PlanSplitByBookmarks(const Napi::CallbackInfo& info) {
   char* text =
       pdf_document_plan_split_by_bookmarks(handle, optsJson.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
-  std::string result = text ? text : "";
-  if (text) free_string(text);
-  return Napi::String::New(env, result);
+  return TakeString(env, text, "");
 }
 
 // ============================================================
@@ -2367,12 +2910,12 @@ Napi::Value RenderPageZoom(const Napi::CallbackInfo& info) {
   void* image = pdf_render_page_zoom(handle, pageIndex, zoom, format, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
   if (!image) throw Napi::Error::New(env, "Rendering failed");
-  return Napi::External<void>::New(env, image);
+  return WrapOwned(env, image, pdf_rendered_image_free);
 }
 
 // Render a page to fit inside a target pixel bounding box (preserving
 // aspect ratio). Picks the largest DPI such that both rendered
-// dimensions are ≤ the target box. Issue #448.
+// dimensions are ≤ the target box. Issue an earlier report.
 Napi::Value RenderPageFit(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 4 || !info[0].IsExternal() || !info[1].IsNumber()
@@ -2390,7 +2933,7 @@ Napi::Value RenderPageFit(const Napi::CallbackInfo& info) {
   void* image = pdf_render_page_fit(handle, pageIndex, width, height, format, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
   if (!image) throw Napi::Error::New(env, "Rendering failed");
-  return Napi::External<void>::New(env, image);
+  return WrapOwned(env, image, pdf_rendered_image_free);
 }
 
 // RenderPageRaw — returns { imgHandle, width, height } for raw RGBA pixel access.
@@ -2411,7 +2954,7 @@ Napi::Value RenderPageRaw(const Napi::CallbackInfo& info) {
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
   if (!image) throw Napi::Error::New(env, "RenderPageRaw failed");
   Napi::Object result = Napi::Object::New(env);
-  result.Set("imgHandle", Napi::External<void>::New(env, image));
+  result.Set("imgHandle", WrapOwned(env, image, pdf_rendered_image_free));
   result.Set("width", Napi::Number::New(env, outWidth));
   result.Set("height", Napi::Number::New(env, outHeight));
   return result;
@@ -2419,7 +2962,7 @@ Napi::Value RenderPageRaw(const Napi::CallbackInfo& info) {
 
 Napi::Value SaveRenderedImage(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* image = info[0].As<Napi::External<void>>().Data();
+  void* image = HandleOf(info[0]);
   std::string path = info[1].As<Napi::String>().Utf8Value();
   int errorCode = 0;
   pdf_save_rendered_image(image, path.c_str(), &errorCode);
@@ -2429,7 +2972,7 @@ Napi::Value SaveRenderedImage(const Napi::CallbackInfo& info) {
 
 Napi::Value RenderedImageWidth(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* image = info[0].As<Napi::External<void>>().Data();
+  void* image = HandleOf(info[0]);
   int errorCode = 0;
   int width = pdf_get_rendered_image_width(image, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to get image width: " + getErrorMessage(errorCode));
@@ -2438,7 +2981,7 @@ Napi::Value RenderedImageWidth(const Napi::CallbackInfo& info) {
 
 Napi::Value RenderedImageHeight(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* image = info[0].As<Napi::External<void>>().Data();
+  void* image = HandleOf(info[0]);
   int errorCode = 0;
   int height = pdf_get_rendered_image_height(image, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to get image height: " + getErrorMessage(errorCode));
@@ -2542,7 +3085,7 @@ Napi::Value GetLogLevel(const Napi::CallbackInfo& info) {
   return Napi::Number::New(env, pdf_oxide_get_log_level());
 }
 
-// OCR model provisioning (#519) — build-time / first-run prefetch of
+// OCR model provisioning — build-time / first-run prefetch of
 // the shared detector + per-language recognition model & dict.
 Napi::Value PrefetchModels(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
@@ -2583,7 +3126,7 @@ Napi::Value PrefetchAvailable(const Napi::CallbackInfo& info) {
   return Napi::Boolean::New(env, pdf_oxide_prefetch_available() != 0);
 }
 
-// Crypto provider (issue #236) — runtime opt-in to FIPS-validated
+// Crypto provider — runtime opt-in to FIPS-validated
 // `aws-lc-rs` backend. Build the addon with --features fips
 // for the FIPS path to be available; otherwise UseFipsProvider
 // throws.
@@ -2618,7 +3161,7 @@ Napi::Value UseFipsCryptoProvider(const Napi::CallbackInfo& info) {
   throw Napi::Error::New(env, "pdf_oxide_crypto_use_fips returned unknown error code");
 }
 
-// #230 — install the runtime crypto-governance policy. arg[0] = spec
+// install the runtime crypto-governance policy. arg[0] = spec
 // grammar string. Fail-closed: throws on parse error / already-set.
 Napi::Value SetCryptoPolicy(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
@@ -2670,7 +3213,7 @@ Napi::Value CryptoInventory(const Napi::CallbackInfo& info) {
 }
 
 // CycloneDX 1.6 Cryptographic Bill of Materials (JSON) of algorithms
-// exercised this process (#230 Phase F).
+// exercised this process (Phase F).
 Napi::Value CryptoCbom(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   char* s = pdf_oxide_crypto_cbom();
@@ -2685,7 +3228,7 @@ Napi::Value CryptoCbom(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorGetCreationDate(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   int errorCode = 0;
   char* date = document_editor_get_creation_date(handle, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -2697,7 +3240,7 @@ Napi::Value EditorGetCreationDate(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorGetProducer(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   int errorCode = 0;
   char* producer = document_editor_get_producer(handle, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -2709,7 +3252,7 @@ Napi::Value EditorGetProducer(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorGetVersion(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   uint8_t major = 0, minor = 0;
   document_editor_get_version(handle, &major, &minor);
   Napi::Object version = Napi::Object::New(env);
@@ -2721,7 +3264,7 @@ Napi::Value EditorGetVersion(const Napi::CallbackInfo& info) {
 Napi::Value EditorSaveEncrypted(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 4) throw Napi::TypeError::New(env, "Expected (handle, path, userPassword, ownerPassword)");
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   std::string path = info[1].As<Napi::String>().Utf8Value();
   std::string userPwd = info[2].As<Napi::String>().Utf8Value();
   std::string ownerPwd = info[3].As<Napi::String>().Utf8Value();
@@ -2733,7 +3276,7 @@ Napi::Value EditorSaveEncrypted(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorSetCreationDate(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   std::string date = info[1].As<Napi::String>().Utf8Value();
   int errorCode = 0;
   document_editor_set_creation_date(handle, date.c_str(), &errorCode);
@@ -2744,7 +3287,7 @@ Napi::Value EditorSetCreationDate(const Napi::CallbackInfo& info) {
 Napi::Value EditorSetFormFieldValue(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 3) throw Napi::TypeError::New(env, "Expected (handle, fieldName, value)");
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   std::string name = info[1].As<Napi::String>().Utf8Value();
   std::string value = info[2].As<Napi::String>().Utf8Value();
   int errorCode = 0;
@@ -2776,26 +3319,24 @@ Napi::Value EditorOpenFromBytes(const Napi::CallbackInfo& info) {
   void* handle = document_editor_open_from_bytes(data, length, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to open editor from bytes: " + getErrorMessage(errorCode));
   if (!handle) throw Napi::Error::New(env, "Failed to open editor from bytes: internal error");
-  return Napi::External<void>::New(env, handle);
+  return WrapOwned(env, handle, document_editor_free);
 }
 
 Napi::Value EditorSaveToBytes(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   size_t outLen = 0;
   int errorCode = 0;
   uint8_t* data = document_editor_save_to_bytes(handle, &outLen, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to save editor to bytes: " + getErrorMessage(errorCode));
   if (!data || outLen == 0) return Napi::Buffer<uint8_t>::New(env, 0);
-  auto buf = Napi::Buffer<uint8_t>::Copy(env, data, outLen);
-  free_bytes(data);
-  return buf;
+  return TakeBytes(env, data, outLen);
 }
 
 Napi::Value EditorSaveToBytesWithOptions(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 4) throw Napi::TypeError::New(env, "Expected (handle, compress, garbageCollect, linearize)");
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   bool compress      = info[1].As<Napi::Boolean>().Value();
   bool garbageCollect = info[2].As<Napi::Boolean>().Value();
   bool linearize     = info[3].As<Napi::Boolean>().Value();
@@ -2804,15 +3345,13 @@ Napi::Value EditorSaveToBytesWithOptions(const Napi::CallbackInfo& info) {
   uint8_t* data = document_editor_save_to_bytes_with_options(handle, compress, garbageCollect, linearize, &outLen, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to save editor to bytes: " + getErrorMessage(errorCode));
   if (!data || outLen == 0) return Napi::Buffer<uint8_t>::New(env, 0);
-  auto buf = Napi::Buffer<uint8_t>::Copy(env, data, outLen);
-  free_bytes(data);
-  return buf;
+  return TakeBytes(env, data, outLen);
 }
 
 Napi::Value EditorExtractPagesToBytes(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 2) throw Napi::TypeError::New(env, "Expected (handle, pageIndices: number[])");
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   Napi::Array arr = info[1].As<Napi::Array>();
   uint32_t len = arr.Length();
   std::vector<int32_t> pages(len);
@@ -2824,14 +3363,12 @@ Napi::Value EditorExtractPagesToBytes(const Napi::CallbackInfo& info) {
   uint8_t* data = document_editor_extract_pages_to_bytes(handle, pages.data(), len, &outLen, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "extractPages failed: " + getErrorMessage(errorCode));
   if (!data || outLen == 0) return Napi::Buffer<uint8_t>::New(env, 0);
-  auto buf = Napi::Buffer<uint8_t>::Copy(env, data, outLen);
-  free_bytes(data);
-  return buf;
+  return TakeBytes(env, data, outLen);
 }
 
 Napi::Value EditorGetKeywords(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   int errorCode = 0;
   char* kw = document_editor_get_keywords(handle, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -2843,7 +3380,7 @@ Napi::Value EditorGetKeywords(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorSetKeywords(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   std::string kw = info[1].As<Napi::String>().Utf8Value();
   int errorCode = 0;
   document_editor_set_keywords(handle, kw.c_str(), &errorCode);
@@ -2853,7 +3390,7 @@ Napi::Value EditorSetKeywords(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorSetSubject(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   std::string val = info[1].As<Napi::String>().Utf8Value();
   int errorCode = 0;
   document_editor_set_subject(handle, val.c_str(), &errorCode);
@@ -2863,7 +3400,7 @@ Napi::Value EditorSetSubject(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorSetProducer(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   std::string val = info[1].As<Napi::String>().Utf8Value();
   int errorCode = 0;
   document_editor_set_producer(handle, val.c_str(), &errorCode);
@@ -2873,7 +3410,7 @@ Napi::Value EditorSetProducer(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorMergeFromBytes(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   const uint8_t* data;
   size_t length;
   if (info[1].IsBuffer()) {
@@ -2891,7 +3428,7 @@ Napi::Value EditorMergeFromBytes(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorEmbedFile(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   std::string name = info[1].As<Napi::String>().Utf8Value();
   const uint8_t* data;
   size_t length;
@@ -2910,7 +3447,7 @@ Napi::Value EditorEmbedFile(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorApplyPageRedactions(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   size_t page = (size_t)info[1].As<Napi::Number>().Uint32Value();
   int errorCode = 0;
   document_editor_apply_page_redactions(handle, page, &errorCode);
@@ -2918,11 +3455,11 @@ Napi::Value EditorApplyPageRedactions(const Napi::CallbackInfo& info) {
   return env.Undefined();
 }
 
-// Destructive redaction (#231): true content removal, not a cosmetic
+// Destructive redaction: true content removal, not a cosmetic
 // overlay (ISO 32000-1:2008 §12.5.6.23).
 Napi::Value RedactionAdd(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   size_t page = (size_t)info[1].As<Napi::Number>().Uint32Value();
   double x1 = info[2].As<Napi::Number>().DoubleValue();
   double y1 = info[3].As<Napi::Number>().DoubleValue();
@@ -2939,7 +3476,7 @@ Napi::Value RedactionAdd(const Napi::CallbackInfo& info) {
 
 Napi::Value RedactionCount(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   size_t page = (size_t)info[1].As<Napi::Number>().Uint32Value();
   int errorCode = 0;
   int count = pdf_redaction_count(handle, page, &errorCode);
@@ -2949,7 +3486,7 @@ Napi::Value RedactionCount(const Napi::CallbackInfo& info) {
 
 Napi::Value RedactionApply(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   bool scrub = info[1].As<Napi::Boolean>().Value();
   double r = info[2].As<Napi::Number>().DoubleValue();
   double g = info[3].As<Napi::Number>().DoubleValue();
@@ -2962,7 +3499,7 @@ Napi::Value RedactionApply(const Napi::CallbackInfo& info) {
 
 Napi::Value RedactionScrubMetadata(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   int errorCode = 0;
   pdf_redaction_scrub_metadata(handle, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -2971,7 +3508,7 @@ Napi::Value RedactionScrubMetadata(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorApplyAllRedactions(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   int errorCode = 0;
   document_editor_apply_all_redactions(handle, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -2980,7 +3517,7 @@ Napi::Value EditorApplyAllRedactions(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorRotateAllPages(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   int32_t degrees = info[1].As<Napi::Number>().Int32Value();
   int errorCode = 0;
   document_editor_rotate_all_pages(handle, degrees, &errorCode);
@@ -2990,7 +3527,7 @@ Napi::Value EditorRotateAllPages(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorRotatePageBy(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   size_t page = (size_t)info[1].As<Napi::Number>().Uint32Value();
   int32_t degrees = info[2].As<Napi::Number>().Int32Value();
   int errorCode = 0;
@@ -3001,7 +3538,7 @@ Napi::Value EditorRotatePageBy(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorGetPageMediaBox(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   size_t page = (size_t)info[1].As<Napi::Number>().Uint32Value();
   double x = 0, y = 0, w = 0, h = 0;
   int errorCode = 0;
@@ -3018,7 +3555,7 @@ Napi::Value EditorGetPageMediaBox(const Napi::CallbackInfo& info) {
 Napi::Value EditorSetPageMediaBox(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 6) throw Napi::TypeError::New(env, "Expected (handle, page, x, y, w, h)");
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   size_t page = (size_t)info[1].As<Napi::Number>().Uint32Value();
   double x = info[2].As<Napi::Number>().DoubleValue();
   double y = info[3].As<Napi::Number>().DoubleValue();
@@ -3032,7 +3569,7 @@ Napi::Value EditorSetPageMediaBox(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorGetPageCropBox(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   size_t page = (size_t)info[1].As<Napi::Number>().Uint32Value();
   double x = 0, y = 0, w = 0, h = 0;
   int errorCode = 0;
@@ -3049,7 +3586,7 @@ Napi::Value EditorGetPageCropBox(const Napi::CallbackInfo& info) {
 Napi::Value EditorSetPageCropBox(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 6) throw Napi::TypeError::New(env, "Expected (handle, page, x, y, w, h)");
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   size_t page = (size_t)info[1].As<Napi::Number>().Uint32Value();
   double x = info[2].As<Napi::Number>().DoubleValue();
   double y = info[3].As<Napi::Number>().DoubleValue();
@@ -3064,7 +3601,7 @@ Napi::Value EditorSetPageCropBox(const Napi::CallbackInfo& info) {
 Napi::Value EditorEraseRegions(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 3) throw Napi::TypeError::New(env, "Expected (handle, page, rects[])");
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   size_t page = (size_t)info[1].As<Napi::Number>().Uint32Value();
   Napi::Array rects = info[2].As<Napi::Array>();
   uint32_t count = rects.Length();
@@ -3085,7 +3622,7 @@ Napi::Value EditorEraseRegions(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorClearEraseRegions(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   size_t page = (size_t)info[1].As<Napi::Number>().Uint32Value();
   int errorCode = 0;
   document_editor_clear_erase_regions(handle, page, &errorCode);
@@ -3095,7 +3632,7 @@ Napi::Value EditorClearEraseRegions(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorFlattenFormsOnPage(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   int32_t page = info[1].As<Napi::Number>().Int32Value();
   int errorCode = 0;
   document_editor_flatten_forms_on_page(handle, page, &errorCode);
@@ -3105,7 +3642,7 @@ Napi::Value EditorFlattenFormsOnPage(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorIsPageMarkedForFlatten(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  const void* handle = info[0].As<Napi::External<void>>().Data();
+  const void* handle = HandleOf(info[0]);
   size_t page = (size_t)info[1].As<Napi::Number>().Uint32Value();
   int32_t result = document_editor_is_page_marked_for_flatten(handle, page);
   return Napi::Boolean::New(env, result == 1);
@@ -3113,7 +3650,7 @@ Napi::Value EditorIsPageMarkedForFlatten(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorUnmarkPageForFlatten(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   size_t page = (size_t)info[1].As<Napi::Number>().Uint32Value();
   int errorCode = 0;
   document_editor_unmark_page_for_flatten(handle, page, &errorCode);
@@ -3123,7 +3660,7 @@ Napi::Value EditorUnmarkPageForFlatten(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorIsPageMarkedForRedaction(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  const void* handle = info[0].As<Napi::External<void>>().Data();
+  const void* handle = HandleOf(info[0]);
   size_t page = (size_t)info[1].As<Napi::Number>().Uint32Value();
   int32_t result = document_editor_is_page_marked_for_redaction(handle, page);
   return Napi::Boolean::New(env, result == 1);
@@ -3131,7 +3668,7 @@ Napi::Value EditorIsPageMarkedForRedaction(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorUnmarkPageForRedaction(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   size_t page = (size_t)info[1].As<Napi::Number>().Uint32Value();
   int errorCode = 0;
   document_editor_unmark_page_for_redaction(handle, page, &errorCode);
@@ -3182,19 +3719,7 @@ Napi::Value DocumentExportFormData(const Napi::CallbackInfo& info) {
   uint8_t* data = pdf_document_export_form_data_to_bytes(handle, formatType, &outLen, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to export form data: " + getErrorMessage(errorCode));
   if (!data || outLen == 0) return Napi::Buffer<uint8_t>::New(env, 0);
-  auto buf = Napi::Buffer<uint8_t>::Copy(env, data, outLen);
-  free_bytes(data);
-  return buf;
-}
-
-Napi::Value DocumentImportFormData(const Napi::CallbackInfo& info) {
-  Napi::Env env = info.Env();
-  LOCK_DOC(info, handle);
-  std::string path = info[1].As<Napi::String>().Utf8Value();
-  int errorCode = 0;
-  pdf_document_import_form_data(handle, path.c_str(), &errorCode);
-  if (errorCode != 0) throw Napi::Error::New(env, "Failed to import form data: " + getErrorMessage(errorCode));
-  return env.Undefined();
+  return TakeBytes(env, data, outLen);
 }
 
 Napi::Value DocumentRemoveArtifacts(const Napi::CallbackInfo& info) {
@@ -3227,11 +3752,14 @@ Napi::Value DocumentRemoveHeaders(const Napi::CallbackInfo& info) {
   return Napi::Number::New(env, count);
 }
 
+// Defined with the certificate loaders below.
+static void* CertOf(Napi::Env env, const Napi::Value& value);
+
 Napi::Value DocumentSign(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 2) throw Napi::TypeError::New(env, "Expected (document, certificate, [reason], [location])");
   LOCK_DOC(info, handle);
-  void* cert = info[1].As<Napi::External<void>>().Data();
+  void* cert = CertOf(env, info[1]);
   std::string reason = info.Length() > 2 && info[2].IsString() ? info[2].As<Napi::String>().Utf8Value() : "";
   std::string location = info.Length() > 3 && info[3].IsString() ? info[3].As<Napi::String>().Utf8Value() : "";
   int errorCode = 0;
@@ -3243,6 +3771,36 @@ Napi::Value DocumentSign(const Napi::CallbackInfo& info) {
 // ============================================================
 // Regional Extraction
 // ============================================================
+
+// Sets `bbox` ({x, y, width, height}, or null when the image has no
+// placement), `rotation` and `matrix` on an extracted image record. Returns the
+// first nonzero FFI error code, or 0.
+static int SetImagePlacement(Napi::Env env, Napi::Object& img, const void* images, int32_t i) {
+  int errorCode = 0;
+  float bx = 0, by = 0, bw = 0, bh = 0;
+  bool hasBbox = pdf_oxide_image_get_bbox(images, i, &bx, &by, &bw, &bh, &errorCode);
+  if (errorCode != 0) return errorCode;
+  if (hasBbox) {
+    Napi::Object bbox = Napi::Object::New(env);
+    bbox.Set("x", Napi::Number::New(env, bx));
+    bbox.Set("y", Napi::Number::New(env, by));
+    bbox.Set("width", Napi::Number::New(env, bw));
+    bbox.Set("height", Napi::Number::New(env, bh));
+    img.Set("bbox", bbox);
+  } else {
+    img.Set("bbox", env.Null());
+  }
+  int32_t rotation = pdf_oxide_image_get_rotation(images, i, &errorCode);
+  if (errorCode != 0) return errorCode;
+  img.Set("rotation", Napi::Number::New(env, rotation));
+  float m[6] = {0, 0, 0, 0, 0, 0};
+  pdf_oxide_image_get_matrix(images, i, m, &errorCode);
+  if (errorCode != 0) return errorCode;
+  Napi::Array matrix = Napi::Array::New(env, 6);
+  for (uint32_t k = 0; k < 6; k++) matrix.Set(k, Napi::Number::New(env, m[k]));
+  img.Set("matrix", matrix);
+  return 0;
+}
 
 Napi::Value ExtractImagesInRect(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
@@ -3261,11 +3819,16 @@ Napi::Value ExtractImagesInRect(const Napi::CallbackInfo& info) {
   Napi::Array result = Napi::Array::New(env, count);
   for (int32_t i = 0; i < count; i++) {
     Napi::Object img = Napi::Object::New(env);
-    img.Set("width", Napi::Number::New(env, pdf_oxide_image_get_width(images, i)));
-    img.Set("height", Napi::Number::New(env, pdf_oxide_image_get_height(images, i)));
-    char* fmt = pdf_oxide_image_get_format(images, i);
+    img.Set("width", Napi::Number::New(env, pdf_oxide_image_get_width(images, i, &errorCode)));
+    img.Set("height", Napi::Number::New(env, pdf_oxide_image_get_height(images, i, &errorCode)));
+    char* fmt = pdf_oxide_image_get_format(images, i, &errorCode);
     img.Set("format", fmt ? Napi::String::New(env, fmt) : env.Null());
     if (fmt) free_string(fmt);
+    errorCode = SetImagePlacement(env, img, images, i);
+    if (errorCode != 0) {
+      pdf_oxide_image_list_free(images);
+      throw Napi::Error::New(env, getErrorMessage(errorCode));
+    }
     result.Set(i, img);
   }
   pdf_oxide_image_list_free(images);
@@ -3285,19 +3848,19 @@ Napi::Value ExtractLinesInRect(const Napi::CallbackInfo& info) {
   void* lines = pdf_document_extract_lines_in_rect(handle, pageIndex, x, y, w, h, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
   if (!lines) return Napi::Array::New(env, 0);
-  int32_t count = pdf_oxide_line_count(lines);
+  int32_t count = 0;
+  const PdfOxideLineRecord* recs = ListRecords(env, lines, pdf_oxide_line_list_records,
+                                               pdf_oxide_line_list_free, &count);
+  KEY(text); KEY(x); KEY(y); KEY(width); KEY(height);
   Napi::Array result = Napi::Array::New(env, count);
   for (int32_t i = 0; i < count; i++) {
+    const PdfOxideLineRecord& r = recs[i];
     Napi::Object line = Napi::Object::New(env);
-    char* text = pdf_oxide_line_get_text(lines, i, &errorCode);
-    float lx, ly, lw, lh;
-    pdf_oxide_line_get_bbox(lines, i, &lx, &ly, &lw, &lh, &errorCode);
-    line.Set("text", text ? Napi::String::New(env, text) : env.Null());
-    line.Set("x", Napi::Number::New(env, lx));
-    line.Set("y", Napi::Number::New(env, ly));
-    line.Set("width", Napi::Number::New(env, lw));
-    line.Set("height", Napi::Number::New(env, lh));
-    if (text) free_string(text);
+    line.Set(k_text, BorrowedString(env, r.text));
+    line.Set(k_x, Napi::Number::New(env, r.x));
+    line.Set(k_y, Napi::Number::New(env, r.y));
+    line.Set(k_width, Napi::Number::New(env, r.width));
+    line.Set(k_height, Napi::Number::New(env, r.height));
     result.Set(i, line);
   }
   pdf_oxide_line_list_free(lines);
@@ -3351,30 +3914,7 @@ Napi::Value ExtractTablesInRect(const Napi::CallbackInfo& info) {
   void* tables = pdf_document_extract_tables_in_rect(handle, pageIndex, x, y, w, h, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
   if (!tables) return Napi::Array::New(env, 0);
-  int32_t count = pdf_oxide_table_count(tables);
-  Napi::Array result = Napi::Array::New(env, count);
-  for (int32_t i = 0; i < count; i++) {
-    Napi::Object table = Napi::Object::New(env);
-    int32_t rows = pdf_oxide_table_get_row_count(tables, i, &errorCode);
-    int32_t cols = pdf_oxide_table_get_col_count(tables, i, &errorCode);
-    table.Set("rows", Napi::Number::New(env, rows));
-    table.Set("cols", Napi::Number::New(env, cols));
-    table.Set("hasHeader", Napi::Boolean::New(env, pdf_oxide_table_has_header(tables, i, &errorCode)));
-    Napi::Array cells = Napi::Array::New(env, rows);
-    for (int32_t r = 0; r < rows; r++) {
-      Napi::Array row = Napi::Array::New(env, cols);
-      for (int32_t c = 0; c < cols; c++) {
-        char* cell = pdf_oxide_table_get_cell_text(tables, i, r, c, &errorCode);
-        row.Set(c, cell ? Napi::String::New(env, cell) : env.Null());
-        if (cell) free_string(cell);
-      }
-      cells.Set(r, row);
-    }
-    table.Set("cells", cells);
-    result.Set(i, table);
-  }
-  pdf_oxide_table_list_free(tables);
-  return result;
+  return TablesToArray(env, tables);
 }
 
 Napi::Value ExtractTextInRect(const Napi::CallbackInfo& info) {
@@ -3389,9 +3929,7 @@ Napi::Value ExtractTextInRect(const Napi::CallbackInfo& info) {
   int errorCode = 0;
   char* text = pdf_document_extract_text_in_rect(handle, pageIndex, x, y, w, h, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
-  std::string result = text ? text : "";
-  if (text) free_string(text);
-  return Napi::String::New(env, result);
+  return TakeString(env, text, "");
 }
 
 Napi::Value ExtractWordsInRect(const Napi::CallbackInfo& info) {
@@ -3407,21 +3945,21 @@ Napi::Value ExtractWordsInRect(const Napi::CallbackInfo& info) {
   void* words = pdf_document_extract_words_in_rect(handle, pageIndex, x, y, w, h, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
   if (!words) return Napi::Array::New(env, 0);
-  int32_t count = pdf_oxide_word_count(words);
+  int32_t count = 0;
+  const PdfOxideWordRecord* recs = ListRecords(env, words, pdf_oxide_word_list_records,
+                                               pdf_oxide_word_list_free, &count);
+  KEY(text); KEY(x); KEY(y); KEY(width); KEY(height); KEY(sequence); KEY(rotationDegrees);
   Napi::Array result = Napi::Array::New(env, count);
   for (int32_t i = 0; i < count; i++) {
+    const PdfOxideWordRecord& r = recs[i];
     Napi::Object word = Napi::Object::New(env);
-    char* text = pdf_oxide_word_get_text(words, i, &errorCode);
-    float wx, wy, ww, wh;
-    pdf_oxide_word_get_bbox(words, i, &wx, &wy, &ww, &wh, &errorCode);
-    word.Set("text", text ? Napi::String::New(env, text) : env.Null());
-    word.Set("x", Napi::Number::New(env, wx));
-    word.Set("y", Napi::Number::New(env, wy));
-    word.Set("width", Napi::Number::New(env, ww));
-    word.Set("height", Napi::Number::New(env, wh));
-    word.Set("sequence", Napi::Number::New(env, static_cast<double>(pdf_oxide_word_get_sequence(words, i, &errorCode))));
-    word.Set("rotationDegrees", Napi::Number::New(env, pdf_oxide_word_get_rotation(words, i, &errorCode)));
-    if (text) free_string(text);
+    word.Set(k_text, BorrowedString(env, r.text));
+    word.Set(k_x, Napi::Number::New(env, r.x));
+    word.Set(k_y, Napi::Number::New(env, r.y));
+    word.Set(k_width, Napi::Number::New(env, r.width));
+    word.Set(k_height, Napi::Number::New(env, r.height));
+    word.Set(k_sequence, Napi::Number::New(env, static_cast<double>(r.sequence)));
+    word.Set(k_rotationDegrees, Napi::Number::New(env, r.rotation_degrees));
     result.Set(i, word);
   }
   pdf_oxide_word_list_free(words);
@@ -3440,8 +3978,8 @@ Napi::Value GetPageAnnotations(const Napi::CallbackInfo& info) {
   Napi::Array result = Napi::Array::New(env, count);
   for (int32_t i = 0; i < count; i++) {
     Napi::Object ann = Napi::Object::New(env);
-    char* type = pdf_oxide_annotation_get_type(annotations, i);
-    char* content = pdf_oxide_annotation_get_content(annotations, i);
+    char* type = pdf_oxide_annotation_get_type(annotations, i, &errorCode);
+    char* content = pdf_oxide_annotation_get_content(annotations, i, &errorCode);
     ann.Set("type", type ? Napi::String::New(env, type) : env.Null());
     ann.Set("content", content ? Napi::String::New(env, content) : env.Null());
 
@@ -3479,7 +4017,7 @@ Napi::Value GetPageAnnotations(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorImportFdfBytes(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   auto buf = info[1].As<Napi::Buffer<uint8_t>>();
   int errorCode = 0;
   pdf_editor_import_fdf_bytes(handle, buf.Data(), buf.Length(), &errorCode);
@@ -3489,21 +4027,11 @@ Napi::Value EditorImportFdfBytes(const Napi::CallbackInfo& info) {
 
 Napi::Value EditorImportXfdfBytes(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   auto buf = info[1].As<Napi::Buffer<uint8_t>>();
   int errorCode = 0;
   pdf_editor_import_xfdf_bytes(handle, buf.Data(), buf.Length(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to import XFDF: " + getErrorMessage(errorCode));
-  return env.Undefined();
-}
-
-Napi::Value FormImportFromFile(const Napi::CallbackInfo& info) {
-  Napi::Env env = info.Env();
-  LOCK_DOC(info, handle);
-  std::string filename = info[1].As<Napi::String>().Utf8Value();
-  int errorCode = 0;
-  pdf_form_import_from_file(handle, filename.c_str(), &errorCode);
-  if (errorCode != 0) throw Napi::Error::New(env, "Failed to import form: " + getErrorMessage(errorCode));
   return env.Undefined();
 }
 
@@ -3513,7 +4041,7 @@ Napi::Value PdfFromHtml(const Napi::CallbackInfo& info) {
   int errorCode = 0;
   void* handle = pdf_from_html(html.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to create PDF from HTML: " + getErrorMessage(errorCode));
-  return Napi::External<void>::New(env, handle);
+  return WrapOwned(env, handle, pdf_free);
 }
 
 Napi::Value PdfFromImage(const Napi::CallbackInfo& info) {
@@ -3522,16 +4050,18 @@ Napi::Value PdfFromImage(const Napi::CallbackInfo& info) {
   int errorCode = 0;
   void* handle = pdf_from_image(path.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to create PDF from image: " + getErrorMessage(errorCode));
-  return Napi::External<void>::New(env, handle);
+  return WrapOwned(env, handle, pdf_free);
 }
 
 Napi::Value PdfFromImageBytes(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   auto buf = info[0].As<Napi::Buffer<uint8_t>>();
+  // The C interface takes a 32-bit length: a longer input is refused, not wrapped.
+  if (buf.Length() > static_cast<size_t>(INT32_MAX)) throw Napi::RangeError::New(env, "image is longer than the library accepts");
   int errorCode = 0;
   void* handle = pdf_from_image_bytes(buf.Data(), (int32_t)buf.Length(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to create PDF from image bytes: " + getErrorMessage(errorCode));
-  return Napi::External<void>::New(env, handle);
+  return WrapOwned(env, handle, pdf_free);
 }
 
 Napi::Value PdfFromMarkdown(const Napi::CallbackInfo& info) {
@@ -3540,7 +4070,7 @@ Napi::Value PdfFromMarkdown(const Napi::CallbackInfo& info) {
   int errorCode = 0;
   void* handle = pdf_from_markdown(md.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to create PDF from Markdown: " + getErrorMessage(errorCode));
-  return Napi::External<void>::New(env, handle);
+  return WrapOwned(env, handle, pdf_free);
 }
 
 Napi::Value PdfFromText(const Napi::CallbackInfo& info) {
@@ -3549,7 +4079,7 @@ Napi::Value PdfFromText(const Napi::CallbackInfo& info) {
   int errorCode = 0;
   void* handle = pdf_from_text(text.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to create PDF from text: " + getErrorMessage(errorCode));
-  return Napi::External<void>::New(env, handle);
+  return WrapOwned(env, handle, pdf_free);
 }
 
 Napi::Value PdfMerge(const Napi::CallbackInfo& info) {
@@ -3568,9 +4098,7 @@ Napi::Value PdfMerge(const Napi::CallbackInfo& info) {
   uint8_t* data = pdf_merge(pathPtrs.data(), (int32_t)len, &dataLen, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to merge PDFs: " + getErrorMessage(errorCode));
   if (!data || dataLen == 0) return Napi::Buffer<uint8_t>::New(env, 0);
-  auto buf = Napi::Buffer<uint8_t>::Copy(env, data, dataLen);
-  free_bytes(data);
-  return buf;
+  return TakeBytes(env, data, dataLen);
 }
 
 // ============================================================
@@ -3579,7 +4107,7 @@ Napi::Value PdfMerge(const Napi::CallbackInfo& info) {
 
 Napi::Value PdfSave(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   std::string path = info[1].As<Napi::String>().Utf8Value();
   int errorCode = 0;
   pdf_save(handle, path.c_str(), &errorCode);
@@ -3589,15 +4117,13 @@ Napi::Value PdfSave(const Napi::CallbackInfo& info) {
 
 Napi::Value PdfSaveToBytes(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* handle = info[0].As<Napi::External<void>>().Data();
+  void* handle = HandleOf(info[0]);
   int32_t dataLen = 0;
   int errorCode = 0;
   uint8_t* data = pdf_save_to_bytes(handle, &dataLen, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to save PDF to bytes: " + getErrorMessage(errorCode));
   if (!data || dataLen == 0) return Napi::Buffer<uint8_t>::New(env, 0);
-  auto buf = Napi::Buffer<uint8_t>::Copy(env, data, dataLen);
-  free_bytes(data);
-  return buf;
+  return TakeBytes(env, data, dataLen);
 }
 
 // ============================================================
@@ -3614,25 +4140,23 @@ Napi::Value PdfCreateRenderer(const Napi::CallbackInfo& info) {
   void* renderer = pdf_create_renderer(dpi, format, quality, antiAlias, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to create renderer: " + getErrorMessage(errorCode));
   if (!renderer) return env.Null();
-  return Napi::External<void>::New(env, renderer);
+  return WrapOwned(env, renderer, pdf_renderer_free);
 }
 
 Napi::Value PdfGetRenderedImageData(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* image = info[0].As<Napi::External<void>>().Data();
+  void* image = HandleOf(info[0]);
   int32_t dataLen = 0;
   int errorCode = 0;
   uint8_t* data = pdf_get_rendered_image_data(image, &dataLen, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to get image data: " + getErrorMessage(errorCode));
   if (!data || dataLen == 0) return Napi::Buffer<uint8_t>::New(env, 0);
-  auto buf = Napi::Buffer<uint8_t>::Copy(env, data, dataLen);
-  free_bytes(data);
-  return buf;
+  return TakeBytes(env, data, dataLen);
 }
 
 Napi::Value PdfGetRenderedImageHeight(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* image = info[0].As<Napi::External<void>>().Data();
+  void* image = HandleOf(info[0]);
   int errorCode = 0;
   int height = pdf_get_rendered_image_height(image, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -3641,7 +4165,7 @@ Napi::Value PdfGetRenderedImageHeight(const Napi::CallbackInfo& info) {
 
 Napi::Value PdfGetRenderedImageWidth(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* image = info[0].As<Napi::External<void>>().Data();
+  void* image = HandleOf(info[0]);
   int errorCode = 0;
   int width = pdf_get_rendered_image_width(image, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -3651,8 +4175,8 @@ Napi::Value PdfGetRenderedImageWidth(const Napi::CallbackInfo& info) {
 Napi::Value PdfRendererFree(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 1 || !info[0].IsExternal()) return env.Undefined();
-  void* renderer = info[0].As<Napi::External<void>>().Data();
-  pdf_renderer_free(renderer);
+  void* renderer = TakeOwned(info[0]);
+  if (renderer) pdf_renderer_free(renderer);
   return env.Undefined();
 }
 
@@ -3670,7 +4194,7 @@ Napi::Value PdfRenderPageRegion(const Napi::CallbackInfo& info) {
   void* image = pdf_render_page_region(handle, pageIndex, x, y, w, h, format, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to render page region: " + getErrorMessage(errorCode));
   if (!image) return env.Null();
-  return Napi::External<void>::New(env, image);
+  return WrapOwned(env, image, pdf_rendered_image_free);
 }
 
 // ============================================================
@@ -3679,7 +4203,7 @@ Napi::Value PdfRenderPageRegion(const Napi::CallbackInfo& info) {
 
 Napi::Value BarcodeGetConfidence(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* barcode = info[0].As<Napi::External<void>>().Data();
+  void* barcode = HandleOf(info[0]);
   int errorCode = 0;
   float confidence = pdf_barcode_get_confidence(barcode, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -3688,7 +4212,7 @@ Napi::Value BarcodeGetConfidence(const Napi::CallbackInfo& info) {
 
 Napi::Value BarcodeGetData(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* barcode = info[0].As<Napi::External<void>>().Data();
+  void* barcode = HandleOf(info[0]);
   int errorCode = 0;
   char* data = pdf_barcode_get_data(barcode, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -3700,7 +4224,7 @@ Napi::Value BarcodeGetData(const Napi::CallbackInfo& info) {
 
 Napi::Value BarcodeGetFormat(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* barcode = info[0].As<Napi::External<void>>().Data();
+  void* barcode = HandleOf(info[0]);
   int errorCode = 0;
   int format = pdf_barcode_get_format(barcode, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -3711,9 +4235,32 @@ Napi::Value BarcodeGetFormat(const Napi::CallbackInfo& info) {
 // Timestamp/TSA (missing wrappers)
 // ============================================================
 
+// A loaded certificate is handed to JavaScript in a box the External owns:
+// freeing it empties the box, so a second free (or a free through a copy of
+// the object holding the handle) is a no-op and a call with a freed
+// certificate throws; the External's finalizer frees a certificate that was
+// never freed explicitly.
+struct CertBox {
+  void* cert;
+};
+
+static Napi::Value WrapCert(Napi::Env env, void* cert) {
+  return Napi::External<CertBox>::New(env, new CertBox{cert}, [](Napi::Env, CertBox* box) {
+    if (box->cert) pdf_certificate_free(box->cert);
+    delete box;
+  });
+}
+
+static void* CertOf(Napi::Env env, const Napi::Value& value) {
+  if (!value.IsExternal()) throw Napi::TypeError::New(env, "Expected a certificate handle");
+  CertBox* box = value.As<Napi::External<CertBox>>().Data();
+  if (!box || !box->cert) throw Napi::Error::New(env, "The certificate handle is freed");
+  return box->cert;
+}
+
 Napi::Value CertificateGetValidity(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* cert = info[0].As<Napi::External<void>>().Data();
+  void* cert = CertOf(env, info[0]);
   int64_t notBefore = 0, notAfter = 0;
   int errorCode = 0;
   pdf_certificate_get_validity(cert, &notBefore, &notAfter, &errorCode);
@@ -3728,11 +4275,13 @@ Napi::Value CertificateLoadFromBytes(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   auto buf = info[0].As<Napi::Buffer<uint8_t>>();
   std::string password = info.Length() > 1 && info[1].IsString() ? info[1].As<Napi::String>().Utf8Value() : "";
+  // The C interface takes a 32-bit length: a longer input is refused, not wrapped.
+  if (buf.Length() > static_cast<size_t>(INT32_MAX)) throw Napi::RangeError::New(env, "certificate is longer than the library accepts");
   int errorCode = 0;
   void* cert = pdf_certificate_load_from_bytes(buf.Data(), (int32_t)buf.Length(), password.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to load certificate: " + getErrorMessage(errorCode));
   if (!cert) return env.Null();
-  return Napi::External<void>::New(env, cert);
+  return WrapCert(env, cert);
 }
 
 Napi::Value CertificateLoadFromPem(const Napi::CallbackInfo& info) {
@@ -3745,7 +4294,7 @@ Napi::Value CertificateLoadFromPem(const Napi::CallbackInfo& info) {
   void* cert = pdf_certificate_load_from_pem(certPem.c_str(), keyPem.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to load PEM credentials: " + getErrorMessage(errorCode));
   if (!cert) return env.Null();
-  return Napi::External<void>::New(env, cert);
+  return WrapCert(env, cert);
 }
 
 Napi::Value SignPdfBytes(const Napi::CallbackInfo& info) {
@@ -3759,12 +4308,15 @@ Napi::Value SignPdfBytes(const Napi::CallbackInfo& info) {
     data = buf.Data();
     len = buf.ByteLength();
   } else {
+    // Only a typed array can be read in place: anything else (an ArrayBuffer,
+    // a plain array) is refused rather than misread.
+    if (!info[0].IsTypedArray()) throw Napi::TypeError::New(env, "pdfData must be a Buffer or a typed array");
     auto ta = info[0].As<Napi::TypedArray>();
     data = reinterpret_cast<uint8_t*>(ta.ArrayBuffer().Data()) + ta.ByteOffset();
     len = ta.ByteLength();
   }
 
-  void* cert = info[1].As<Napi::External<void>>().Data();
+  void* cert = CertOf(env, info[1]);
   std::string reason   = (info.Length() > 2 && info[2].IsString()) ? info[2].As<Napi::String>().Utf8Value() : "";
   std::string location = (info.Length() > 3 && info[3].IsString()) ? info[3].As<Napi::String>().Utf8Value() : "";
   const char* reasonPtr   = (info.Length() > 2 && !info[2].IsNull() && !info[2].IsUndefined()) ? reason.c_str()   : nullptr;
@@ -3775,12 +4327,65 @@ Napi::Value SignPdfBytes(const Napi::CallbackInfo& info) {
   uint8_t* out = pdf_sign_bytes(data, len, cert, reasonPtr, locationPtr, &outLen, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "pdf_sign_bytes failed: " + getErrorMessage(errorCode));
   if (!out) return env.Null();
-  auto buf = Napi::Buffer<uint8_t>::New(env, out, outLen,
-    [](Napi::Env, uint8_t* p) { free_bytes(p); });
-  return buf;
+  return TakeBytes(env, out, outLen);
 }
 
-// ─── PAdES LTV (#235) ───────────────────────────────────────────────────────
+// Sign raw PDF bytes into the document's existing, empty signature field
+// named fieldName (its fully qualified name). A field the document does not
+// have, or one that cannot take the signature, throws.
+Napi::Value SignPdfBytesIntoField(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 3 || !info[1].IsExternal() || !info[2].IsString()) {
+    throw Napi::TypeError::New(env, "Expected (pdfData, certificate, fieldName, [reason], [location])");
+  }
+
+  uint8_t* data;
+  size_t len;
+  if (info[0].IsBuffer()) {
+    auto buf = info[0].As<Napi::Buffer<uint8_t>>();
+    data = buf.Data();
+    len = buf.ByteLength();
+  } else if (info[0].IsTypedArray()) {
+    auto ta = info[0].As<Napi::TypedArray>();
+    data = reinterpret_cast<uint8_t*>(ta.ArrayBuffer().Data()) + ta.ByteOffset();
+    len = ta.ByteLength();
+  } else {
+    throw Napi::TypeError::New(env, "pdfData must be a Buffer or Uint8Array");
+  }
+
+  void* cert = CertOf(env, info[1]);
+  std::string field = info[2].As<Napi::String>().Utf8Value();
+  bool hasReason = info.Length() > 3 && info[3].IsString();
+  bool hasLocation = info.Length() > 4 && info[4].IsString();
+  std::string reason = hasReason ? info[3].As<Napi::String>().Utf8Value() : "";
+  std::string location = hasLocation ? info[4].As<Napi::String>().Utf8Value() : "";
+
+  int errorCode = 0;
+  size_t outLen = 0;
+  uint8_t* out = pdf_sign_bytes_into_field(data, len, cert, field.c_str(),
+    hasReason ? reason.c_str() : nullptr, hasLocation ? location.c_str() : nullptr,
+    &outLen, &errorCode);
+  if (errorCode != 0 || !out) {
+    throw Napi::Error::New(env, "pdf_sign_bytes_into_field failed: " + getErrorMessage(errorCode));
+  }
+  return TakeBytes(env, out, outLen);
+}
+
+// Free a certificate handle loaded by certificateLoadFromBytes/FromPem.
+Napi::Value CertificateFree(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsExternal()) {
+    throw Napi::TypeError::New(env, "Expected (certificate)");
+  }
+  CertBox* box = info[0].As<Napi::External<CertBox>>().Data();
+  if (box && box->cert) {
+    pdf_certificate_free(box->cert);
+    box->cert = nullptr;
+  }
+  return env.Undefined();
+}
+
+// ─── PAdES LTV ───────────────────────────────────────────────────────
 
 // Collect a JS value that is (optionally) an Array of Buffers/TypedArrays
 // into parallel pointer/length vectors. The underlying JS buffers stay
@@ -3816,12 +4421,15 @@ Napi::Value SignPdfBytesPades(const Napi::CallbackInfo& info) {
     data = buf.Data();
     len = buf.ByteLength();
   } else {
+    // Only a typed array can be read in place: anything else (an ArrayBuffer,
+    // a plain array) is refused rather than misread.
+    if (!info[0].IsTypedArray()) throw Napi::TypeError::New(env, "pdfData must be a Buffer or a typed array");
     auto ta = info[0].As<Napi::TypedArray>();
     data = reinterpret_cast<uint8_t*>(ta.ArrayBuffer().Data()) + ta.ByteOffset();
     len = ta.ByteLength();
   }
 
-  void* cert = info[1].As<Napi::External<void>>().Data();
+  void* cert = CertOf(env, info[1]);
   int32_t level = (int32_t)info[2].As<Napi::Number>().Int32Value();
 
   std::string tsa      = (info.Length() > 3 && info[3].IsString()) ? info[3].As<Napi::String>().Utf8Value() : "";
@@ -3840,23 +4448,33 @@ Napi::Value SignPdfBytesPades(const Napi::CallbackInfo& info) {
     collectBlobs(rev.Get("ocsps"), oP, oL);
   }
 
+  PadesSignOptionsC opts{};
+  opts.certificate_handle = cert;
+  opts.certs = cP.empty() ? nullptr : cP.data();
+  opts.cert_lens = cL.empty() ? nullptr : cL.data();
+  opts.n_certs = cP.size();
+  opts.crls = rP.empty() ? nullptr : rP.data();
+  opts.crl_lens = rL.empty() ? nullptr : rL.data();
+  opts.n_crls = rP.size();
+  opts.ocsps = oP.empty() ? nullptr : oP.data();
+  opts.ocsp_lens = oL.empty() ? nullptr : oL.data();
+  opts.n_ocsps = oP.size();
+  opts.tsa_url = tsaPtr;
+  opts.reason = reasonPtr;
+  opts.location = locationPtr;
+  opts.level = level;
+
   int errorCode = 0;
   size_t outLen = 0;
-  uint8_t* out = pdf_sign_bytes_pades(
-    data, len, cert, level, tsaPtr, reasonPtr, locationPtr,
-    cP.empty() ? nullptr : cP.data(), cL.empty() ? nullptr : cL.data(), cP.size(),
-    rP.empty() ? nullptr : rP.data(), rL.empty() ? nullptr : rL.data(), rP.size(),
-    oP.empty() ? nullptr : oP.data(), oL.empty() ? nullptr : oL.data(), oP.size(),
-    &outLen, &errorCode);
+  uint8_t* out = pdf_sign_bytes_pades_opts(data, len, &opts, &outLen, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "pdf_sign_bytes_pades failed: " + getErrorMessage(errorCode));
   if (!out) return env.Null();
-  return Napi::Buffer<uint8_t>::New(env, out, outLen,
-    [](Napi::Env, uint8_t* p) { free_bytes(p); });
+  return TakeBytes(env, out, outLen);
 }
 
 Napi::Value SignatureGetPadesLevel(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* sig = info[0].As<Napi::External<void>>().Data();
+  void* sig = HandleOf(info[0]);
   int errorCode = 0;
   int32_t lvl = pdf_signature_get_pades_level(sig, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -3873,14 +4491,16 @@ Napi::Value DocumentGetDss(const Napi::CallbackInfo& info) {
   // the raw DocumentWrapper* straight to the FFI (which expects
   // *const PdfDocument) reinterpreted the wrong struct, so
   // getDocumentSecurityStore() threw a spurious parse/unsupported
-  // error for *every* PDF (#235 Node binding defect).
+  // error for *every* PDF (Node binding defect).
   LOCK_DOC(info, doc);
   int errorCode = 0;
   void* dss = pdf_document_get_dss(doc, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
   if (!dss) return env.Null();
+  // Freed on every way out, a throw included.
+  struct DssGuard { void* p; ~DssGuard() { pdf_dss_free(p); } } guard{dss};
 
-  auto readArr = [&](int32_t (*count)(const void*),
+  auto readArr = [&](const char* what, int32_t (*count)(const void*),
                      uint8_t* (*get)(const void*, int32_t, size_t*, int*)) {
     int32_t n = count(dss);
     auto arr = Napi::Array::New(env, n < 0 ? 0 : (uint32_t)n);
@@ -3888,19 +4508,21 @@ Napi::Value DocumentGetDss(const Napi::CallbackInfo& info) {
       size_t l = 0;
       int ec = 0;
       uint8_t* p = get(dss, i, &l, &ec);
-      if (ec != 0 || !p) continue;
-      arr.Set((uint32_t)i, Napi::Buffer<uint8_t>::New(env, p, l,
-        [](Napi::Env, uint8_t* q) { free_bytes(q); }));
+      // An entry that cannot be read fails the call, not left as a hole; an
+      // empty one (no bytes, no error) is an empty Buffer.
+      if (ec != 0) {
+        throw Napi::Error::New(env, std::string("DSS ") + what + " entry " + std::to_string(i) + ": " + getErrorMessage(ec));
+      }
+      arr.Set((uint32_t)i, p ? TakeBytes(env, p, l) : Napi::Buffer<uint8_t>::New(env, 0));
     }
     return arr;
   };
 
   auto obj = Napi::Object::New(env);
-  obj.Set("certs", readArr(pdf_dss_cert_count, pdf_dss_get_cert));
-  obj.Set("crls",  readArr(pdf_dss_crl_count,  pdf_dss_get_crl));
-  obj.Set("ocsps", readArr(pdf_dss_ocsp_count, pdf_dss_get_ocsp));
+  obj.Set("certs", readArr("certs", pdf_dss_cert_count, pdf_dss_get_cert));
+  obj.Set("crls",  readArr("crls", pdf_dss_crl_count,  pdf_dss_get_crl));
+  obj.Set("ocsps", readArr("ocsps", pdf_dss_ocsp_count, pdf_dss_get_ocsp));
   obj.Set("vriCount", Napi::Number::New(env, pdf_dss_vri_count(dss)));
-  pdf_dss_free(dss);
   return obj;
 }
 
@@ -3910,7 +4532,7 @@ Napi::Value DocumentHasTimestamp(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   // Same DocumentWrapper unwrap bug as DocumentGetDss: the raw wrapper
   // pointer was passed to the FFI, so this silently always returned
-  // false (a hidden B-LTA correctness bug, not just a throw). #235.
+  // false (a hidden B-LTA correctness bug, not just a throw). an earlier report.
   LOCK_DOC(info, doc);
   int errorCode = 0;
   int r = pdf_document_has_timestamp(doc, &errorCode);
@@ -3920,8 +4542,8 @@ Napi::Value DocumentHasTimestamp(const Napi::CallbackInfo& info) {
 
 Napi::Value SignatureAddTimestamp(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* sig = info[0].As<Napi::External<void>>().Data();
-  void* ts = info[1].As<Napi::External<void>>().Data();
+  void* sig = HandleOf(info[0]);
+  void* ts = HandleOf(info[1]);
   int errorCode = 0;
   bool ok = pdf_signature_add_timestamp(sig, ts, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -3930,17 +4552,17 @@ Napi::Value SignatureAddTimestamp(const Napi::CallbackInfo& info) {
 
 Napi::Value SignatureGetTimestamp(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* sig = info[0].As<Napi::External<void>>().Data();
+  void* sig = HandleOf(info[0]);
   int errorCode = 0;
   void* ts = pdf_signature_get_timestamp(sig, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
   if (!ts) return env.Null();
-  return Napi::External<void>::New(env, ts);
+  return WrapOwned(env, ts, pdf_timestamp_free);
 }
 
 Napi::Value SignatureHasTimestamp(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* sig = info[0].As<Napi::External<void>>().Data();
+  void* sig = HandleOf(info[0]);
   int errorCode = 0;
   bool has = pdf_signature_has_timestamp(sig, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -3950,13 +4572,13 @@ Napi::Value SignatureHasTimestamp(const Napi::CallbackInfo& info) {
 Napi::Value TimestampFree(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 1 || !info[0].IsExternal()) return env.Undefined();
-  pdf_timestamp_free(info[0].As<Napi::External<void>>().Data());
+  if (void* h = TakeOwned(info[0])) pdf_timestamp_free(h);
   return env.Undefined();
 }
 
 Napi::Value TimestampGetHashAlgorithm(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* ts = info[0].As<Napi::External<void>>().Data();
+  void* ts = HandleOf(info[0]);
   int errorCode = 0;
   int algo = pdf_timestamp_get_hash_algorithm(ts, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -3965,7 +4587,7 @@ Napi::Value TimestampGetHashAlgorithm(const Napi::CallbackInfo& info) {
 
 Napi::Value TimestampGetMessageImprint(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* ts = info[0].As<Napi::External<void>>().Data();
+  void* ts = HandleOf(info[0]);
   size_t outLen = 0;
   int errorCode = 0;
   const uint8_t* data = pdf_timestamp_get_message_imprint(ts, &outLen, &errorCode);
@@ -3976,7 +4598,7 @@ Napi::Value TimestampGetMessageImprint(const Napi::CallbackInfo& info) {
 
 Napi::Value TimestampGetPolicyOid(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* ts = info[0].As<Napi::External<void>>().Data();
+  void* ts = HandleOf(info[0]);
   int errorCode = 0;
   char* oid = pdf_timestamp_get_policy_oid(ts, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -3988,7 +4610,7 @@ Napi::Value TimestampGetPolicyOid(const Napi::CallbackInfo& info) {
 
 Napi::Value TimestampGetSerial(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* ts = info[0].As<Napi::External<void>>().Data();
+  void* ts = HandleOf(info[0]);
   int errorCode = 0;
   char* serial = pdf_timestamp_get_serial(ts, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -4000,7 +4622,7 @@ Napi::Value TimestampGetSerial(const Napi::CallbackInfo& info) {
 
 Napi::Value TimestampGetTime(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* ts = info[0].As<Napi::External<void>>().Data();
+  void* ts = HandleOf(info[0]);
   int errorCode = 0;
   int64_t time = pdf_timestamp_get_time(ts, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -4009,7 +4631,7 @@ Napi::Value TimestampGetTime(const Napi::CallbackInfo& info) {
 
 Napi::Value TimestampGetToken(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* ts = info[0].As<Napi::External<void>>().Data();
+  void* ts = HandleOf(info[0]);
   size_t outLen = 0;
   int errorCode = 0;
   const uint8_t* data = pdf_timestamp_get_token(ts, &outLen, &errorCode);
@@ -4020,7 +4642,7 @@ Napi::Value TimestampGetToken(const Napi::CallbackInfo& info) {
 
 Napi::Value TimestampGetTsaName(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* ts = info[0].As<Napi::External<void>>().Data();
+  void* ts = HandleOf(info[0]);
   int errorCode = 0;
   char* name = pdf_timestamp_get_tsa_name(ts, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -4032,7 +4654,7 @@ Napi::Value TimestampGetTsaName(const Napi::CallbackInfo& info) {
 
 Napi::Value TimestampVerify(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* ts = info[0].As<Napi::External<void>>().Data();
+  void* ts = HandleOf(info[0]);
   int errorCode = 0;
   bool valid = pdf_timestamp_verify(ts, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -4048,7 +4670,7 @@ Napi::Value TimestampParse(const Napi::CallbackInfo& info) {
   void* ts = pdf_timestamp_parse(buf.Data(), buf.Length(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to parse timestamp: " + getErrorMessage(errorCode));
   if (!ts) return env.Null();
-  return Napi::External<void>::New(env, ts);
+  return WrapOwned(env, ts, pdf_timestamp_free);
 }
 
 Napi::Value TsaClientCreate(const Napi::CallbackInfo& info) {
@@ -4067,37 +4689,37 @@ Napi::Value TsaClientCreate(const Napi::CallbackInfo& info) {
     timeout, hashAlgo, useNonce, certReq, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to create TSA client: " + getErrorMessage(errorCode));
   if (!client) return env.Null();
-  return Napi::External<void>::New(env, client);
+  return WrapOwned(env, client, pdf_tsa_client_free);
 }
 
 Napi::Value TsaClientFree(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 1 || !info[0].IsExternal()) return env.Undefined();
-  pdf_tsa_client_free(info[0].As<Napi::External<void>>().Data());
+  if (void* h = TakeOwned(info[0])) pdf_tsa_client_free(h);
   return env.Undefined();
 }
 
 Napi::Value TsaRequestTimestamp(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* client = info[0].As<Napi::External<void>>().Data();
+  void* client = HandleOf(info[0]);
   auto buf = info[1].As<Napi::Buffer<uint8_t>>();
   int errorCode = 0;
   void* ts = pdf_tsa_request_timestamp(client, buf.Data(), buf.Length(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to request timestamp: " + getErrorMessage(errorCode));
   if (!ts) return env.Null();
-  return Napi::External<void>::New(env, ts);
+  return WrapOwned(env, ts, pdf_timestamp_free);
 }
 
 Napi::Value TsaRequestTimestampHash(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  void* client = info[0].As<Napi::External<void>>().Data();
+  void* client = HandleOf(info[0]);
   auto buf = info[1].As<Napi::Buffer<uint8_t>>();
   int hashAlgo = info.Length() > 2 ? info[2].As<Napi::Number>().Int32Value() : 0;
   int errorCode = 0;
   void* ts = pdf_tsa_request_timestamp_hash(client, buf.Data(), buf.Length(), hashAlgo, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to request timestamp hash: " + getErrorMessage(errorCode));
   if (!ts) return env.Null();
-  return Napi::External<void>::New(env, ts);
+  return WrapOwned(env, ts, pdf_timestamp_free);
 }
 
 // ============================================================
@@ -4115,7 +4737,7 @@ Napi::Value ValidatePdfALevel(const Napi::CallbackInfo& info) {
 
   Napi::Object obj = Napi::Object::New(env);
   int ec2 = 0;
-  obj.Set("compliant", Napi::Boolean::New(env, pdf_pdf_a_is_compliant(results)));
+  obj.Set("compliant", Napi::Boolean::New(env, pdf_pdf_a_is_compliant(results, &errorCode)));
 
   int errCount = pdf_pdf_a_error_count(results);
   Napi::Array errors = Napi::Array::New(env, errCount);
@@ -4151,9 +4773,7 @@ Napi::Value DocumentGetSourceBytes(const Napi::CallbackInfo& info) {
   size_t outLen = 0;
   uint8_t* ptr = pdf_document_get_source_bytes(document, &outLen, &errorCode);
   if (errorCode != 0 || !ptr) throw Napi::Error::New(env, "Failed to get document bytes: " + getErrorMessage(errorCode));
-  auto buf = Napi::Buffer<uint8_t>::Copy(env, ptr, outLen);
-  free_bytes(ptr);
-  return buf;
+  return TakeBytes(env, ptr, outLen);
 }
 
 Napi::Value ValidatePdfXLevel(const Napi::CallbackInfo& info) {
@@ -4167,7 +4787,7 @@ Napi::Value ValidatePdfXLevel(const Napi::CallbackInfo& info) {
 
   Napi::Object obj = Napi::Object::New(env);
   int ec2 = 0;
-  obj.Set("compliant", Napi::Boolean::New(env, pdf_pdf_x_is_compliant(results)));
+  obj.Set("compliant", Napi::Boolean::New(env, pdf_pdf_x_is_compliant(results, &errorCode)));
 
   int errCount = pdf_pdf_x_error_count(results);
   Napi::Array errors = Napi::Array::New(env, errCount);
@@ -4177,7 +4797,24 @@ Napi::Value ValidatePdfXLevel(const Napi::CallbackInfo& info) {
     if (msg) free_string(msg);
   }
   obj.Set("errors", errors);
-  obj.Set("warnings", Napi::Array::New(env, 0));
+
+  int warnCount = pdf_pdf_x_warning_count(results);
+  Napi::Array warnings = Napi::Array::New(env, warnCount);
+  for (int i = 0; i < warnCount; i++) {
+    char* msg = pdf_pdf_x_get_warning(results, i, &ec2);
+    warnings.Set(i, msg ? Napi::String::New(env, msg) : env.Null());
+    if (msg) free_string(msg);
+  }
+  obj.Set("warnings", warnings);
+
+  int uncheckedCount = pdf_pdf_x_unchecked_rule_count(results);
+  Napi::Array unchecked = Napi::Array::New(env, uncheckedCount);
+  for (int i = 0; i < uncheckedCount; i++) {
+    char* rule = pdf_pdf_x_get_unchecked_rule(results, i, &ec2);
+    unchecked.Set(i, rule ? Napi::String::New(env, rule) : env.Null());
+    if (rule) free_string(rule);
+  }
+  obj.Set("uncheckedRules", unchecked);
 
   pdf_pdf_x_results_free(results);
   return obj;
@@ -4194,7 +4831,7 @@ Napi::Value ValidatePdfUA(const Napi::CallbackInfo& info) {
 
   Napi::Object obj = Napi::Object::New(env);
   int ec2 = 0;
-  obj.Set("accessible", Napi::Boolean::New(env, pdf_pdf_ua_is_accessible(results)));
+  obj.Set("accessible", Napi::Boolean::New(env, pdf_pdf_ua_is_accessible(results, &errorCode)));
 
   int errCount = pdf_pdf_ua_error_count(results);
   Napi::Array errors = Napi::Array::New(env, errCount);
@@ -4238,37 +4875,171 @@ Napi::Value GetPageElements(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   LOCK_DOC(info, handle);
   int32_t pageIndex = info[1].As<Napi::Number>().Int32Value();
+  int32_t order = info.Length() > 2 && info[2].IsNumber() ? info[2].As<Napi::Number>().Int32Value() : 0;
   int errorCode = 0;
-  void* elements = pdf_page_get_elements(handle, pageIndex, &errorCode);
+  void* elements = pdf_page_get_elements_with_reading_order(handle, pageIndex, order, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
   if (!elements) return Napi::Array::New(env, 0);
-  int32_t count = pdf_oxide_element_count(elements);
+  // One native call for the whole list; the strings are borrowed from it.
+  int32_t count = 0;
+  const PdfOxideElementRecord* recs = ListRecords(env, elements, pdf_oxide_element_list_records,
+                                                  pdf_oxide_elements_free, &count);
+  KEY(type); KEY(text); KEY(x); KEY(y); KEY(width); KEY(height);
+  KEY(pageX); KEY(pageY); KEY(pageWidth); KEY(pageHeight); KEY(sequence); KEY(provenance);
+  Napi::String textType = Napi::String::New(env, "text");
   Napi::Array result = Napi::Array::New(env, count);
   for (int32_t i = 0; i < count; i++) {
+    const PdfOxideElementRecord& r = recs[i];
     Napi::Object elem = Napi::Object::New(env);
-    char* type = pdf_oxide_element_get_type(elements, i, &errorCode);
-    char* text = pdf_oxide_element_get_text(elements, i, &errorCode);
-    elem.Set("type", type ? Napi::String::New(env, type) : env.Null());
-    elem.Set("text", text ? Napi::String::New(env, text) : env.Null());
-    float ex, ey, ew, eh;
-    pdf_oxide_element_get_rect(elements, i, &ex, &ey, &ew, &eh, &errorCode);
-    elem.Set("x", Napi::Number::New(env, ex));
-    elem.Set("y", Napi::Number::New(env, ey));
-    elem.Set("width", Napi::Number::New(env, ew));
-    elem.Set("height", Napi::Number::New(env, eh));
-    float px, py, pw, ph;
-    pdf_oxide_element_get_page_rect(elements, i, &px, &py, &pw, &ph, &errorCode);
-    elem.Set("pageX", Napi::Number::New(env, px));
-    elem.Set("pageY", Napi::Number::New(env, py));
-    elem.Set("pageWidth", Napi::Number::New(env, pw));
-    elem.Set("pageHeight", Napi::Number::New(env, ph));
-    if (type) free_string(type);
-    if (text) free_string(text);
+    elem.Set(k_type, textType);
+    elem.Set(k_text, BorrowedString(env, r.text));
+    elem.Set(k_x, Napi::Number::New(env, r.x));
+    elem.Set(k_y, Napi::Number::New(env, r.y));
+    elem.Set(k_width, Napi::Number::New(env, r.width));
+    elem.Set(k_height, Napi::Number::New(env, r.height));
+    elem.Set(k_pageX, Napi::Number::New(env, r.page_x));
+    elem.Set(k_pageY, Napi::Number::New(env, r.page_y));
+    elem.Set(k_pageWidth, Napi::Number::New(env, r.page_width));
+    elem.Set(k_pageHeight, Napi::Number::New(env, r.page_height));
+    elem.Set(k_sequence, Napi::Number::New(env, static_cast<double>(r.sequence)));
+    // Absent: the span's font could not be resolved.
+    elem.Set(k_provenance, r.provenance.ptr ? BorrowedString(env, r.provenance) : env.Null());
     result.Set(i, elem);
   }
   pdf_oxide_elements_free(elements);
   return result;
 }
+
+// A C string from a *_to_json call as a JS string; the list is freed by the
+// caller.
+static Napi::Value TakeJson(Napi::Env env, char* json, int errorCode) {
+  if (errorCode != 0 || !json) {
+    if (json) free_string(json);
+    throw Napi::Error::New(env, getErrorMessage(errorCode != 0 ? errorCode : 5));
+  }
+  Napi::String out = Napi::String::New(env, json);
+  free_string(json);
+  return out;
+}
+
+// A page's text spans as the C ABI's JSON array (pdf_oxide_elements_to_json).
+Napi::Value GetPageElementsJson(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  LOCK_DOC(info, handle);
+  int32_t pageIndex = info[1].As<Napi::Number>().Int32Value();
+  int32_t order = info.Length() > 2 && info[2].IsNumber() ? info[2].As<Napi::Number>().Int32Value() : 0;
+  int errorCode = 0;
+  void* elements = pdf_page_get_elements_with_reading_order(handle, pageIndex, order, &errorCode);
+  if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
+  if (!elements) return Napi::String::New(env, "[]");
+  char* json = pdf_oxide_elements_to_json(elements, &errorCode);
+  pdf_oxide_elements_free(elements);
+  return TakeJson(env, json, errorCode);
+}
+
+// A page's fonts as the C ABI's JSON array (pdf_oxide_fonts_to_json).
+Napi::Value GetEmbeddedFontsJson(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  LOCK_DOC(info, handle);
+  int32_t pageIndex = info[1].As<Napi::Number>().Int32Value();
+  int errorCode = 0;
+  void* fonts = pdf_document_get_embedded_fonts(handle, pageIndex, &errorCode);
+  if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
+  if (!fonts) return Napi::String::New(env, "[]");
+  char* json = pdf_oxide_fonts_to_json(fonts, &errorCode);
+  pdf_oxide_font_list_free(fonts);
+  return TakeJson(env, json, errorCode);
+}
+
+// A page's annotations as the C ABI's JSON array (pdf_oxide_annotations_to_json).
+Napi::Value GetPageAnnotationsJson(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  LOCK_DOC(info, handle);
+  int32_t pageIndex = info[1].As<Napi::Number>().Int32Value();
+  int errorCode = 0;
+  void* annotations = pdf_document_get_page_annotations(handle, pageIndex, &errorCode);
+  if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
+  if (!annotations) return Napi::String::New(env, "[]");
+  char* json = pdf_oxide_annotations_to_json(annotations, &errorCode);
+  pdf_oxide_annotation_list_free(annotations);
+  return TakeJson(env, json, errorCode);
+}
+
+// A search result list as the C ABI's JSON array; the list stays the
+// caller's to free.
+Napi::Value SearchResultsToJson(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsExternal()) {
+    throw Napi::TypeError::New(env, "results must be an external pointer");
+  }
+  void* results = HandleOf(info[0]);
+  int errorCode = 0;
+  char* json = pdf_oxide_search_results_to_json(results, &errorCode);
+  return TakeJson(env, json, errorCode);
+}
+
+// The process-wide content-stream operator cap; a negative limit restores
+// the default. Returns the previous cap, -1 for the default.
+Napi::Value SetMaxOpsPerStream(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsNumber()) {
+    throw Napi::TypeError::New(env, "invalid arguments: (limit)");
+  }
+  int64_t previous = pdf_oxide_set_max_ops_per_stream(info[0].As<Napi::Number>().Int64Value());
+  return Napi::Number::New(env, static_cast<double>(previous));
+}
+
+// Whether text reads keep U+FFFD for glyphs that map to no character.
+// Returns the previous setting.
+Napi::Value SetPreserveUnmappedGlyphs(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsBoolean()) {
+    throw Napi::TypeError::New(env, "invalid arguments: (preserve)");
+  }
+  int32_t previous = pdf_oxide_set_preserve_unmapped_glyphs(info[0].As<Napi::Boolean>().Value() ? 1 : 0);
+  return Napi::Boolean::New(env, previous != 0);
+}
+
+Napi::Value Authenticate(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 2 || !info[1].IsString()) {
+    throw Napi::TypeError::New(env, "invalid arguments: (document, password)");
+  }
+  LOCK_DOC(info, handle);
+  std::string password = info[1].As<Napi::String>().Utf8Value();
+  int errorCode = 0;
+  bool ok = pdf_document_authenticate(handle, password.c_str(), &errorCode);
+  if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
+  return Napi::Boolean::New(env, ok);
+}
+
+// A page box as { x, y, width, height }.
+#define PAGE_BOX_FUNCTION(NAME, FFI)                                              \
+  Napi::Value NAME(const Napi::CallbackInfo& info) {                              \
+    Napi::Env env = info.Env();                                                   \
+    if (info.Length() < 2 || !info[1].IsNumber()) {                               \
+      throw Napi::TypeError::New(env, "invalid arguments: (document, pageIndex)"); \
+    }                                                                             \
+    LOCK_DOC(info, handle);                                                       \
+    int32_t pageIndex = info[1].As<Napi::Number>().Int32Value();                  \
+    float x = 0, y = 0, width = 0, height = 0;                                    \
+    int errorCode = 0;                                                            \
+    FFI(handle, pageIndex, &x, &y, &width, &height, &errorCode);                  \
+    if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));  \
+    Napi::Object box = Napi::Object::New(env);                                    \
+    box.Set("x", x);                                                              \
+    box.Set("y", y);                                                              \
+    box.Set("width", width);                                                      \
+    box.Set("height", height);                                                    \
+    return box;                                                                   \
+  }
+
+PAGE_BOX_FUNCTION(GetPageMediaBox, pdf_page_get_media_box)
+PAGE_BOX_FUNCTION(GetPageCropBox, pdf_page_get_crop_box)
+PAGE_BOX_FUNCTION(GetPageArtBox, pdf_page_get_art_box)
+PAGE_BOX_FUNCTION(GetPageBleedBox, pdf_page_get_bleed_box)
+PAGE_BOX_FUNCTION(GetPageTrimBox, pdf_page_get_trim_box)
+#undef PAGE_BOX_FUNCTION
 
 Napi::Value GetPageWidth(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
@@ -4318,7 +5089,7 @@ Napi::Value GetEmbeddedFonts(const Napi::CallbackInfo& info) {
     font.Set("name", name ? Napi::String::New(env, name) : env.Null());
     font.Set("type", type ? Napi::String::New(env, type) : env.Null());
     font.Set("encoding", encoding ? Napi::String::New(env, encoding) : env.Null());
-    font.Set("isEmbedded", Napi::Boolean::New(env, pdf_oxide_font_is_embedded(fonts, i)));
+    font.Set("isEmbedded", Napi::Boolean::New(env, pdf_oxide_font_is_embedded(fonts, i, &errorCode) != 0));
     font.Set("isSubset", Napi::Boolean::New(env, pdf_oxide_font_is_subset(fonts, i, &errorCode) != 0));
     font.Set("size", Napi::Number::New(env, pdf_oxide_font_get_size(fonts, i, &errorCode)));
     if (name) free_string(name);
@@ -4342,18 +5113,85 @@ Napi::Value GetEmbeddedImages(const Napi::CallbackInfo& info) {
   Napi::Array result = Napi::Array::New(env, count);
   for (int32_t i = 0; i < count; i++) {
     Napi::Object img = Napi::Object::New(env);
-    img.Set("width", Napi::Number::New(env, pdf_oxide_image_get_width(images, i)));
-    img.Set("height", Napi::Number::New(env, pdf_oxide_image_get_height(images, i)));
-    char* fmt = pdf_oxide_image_get_format(images, i);
+    img.Set("width", Napi::Number::New(env, pdf_oxide_image_get_width(images, i, &errorCode)));
+    img.Set("height", Napi::Number::New(env, pdf_oxide_image_get_height(images, i, &errorCode)));
+    char* fmt = pdf_oxide_image_get_format(images, i, &errorCode);
     img.Set("format", fmt ? Napi::String::New(env, fmt) : env.Null());
     if (fmt) free_string(fmt);
     char* cs = pdf_oxide_image_get_colorspace(images, i, &errorCode);
     img.Set("colorspace", cs ? Napi::String::New(env, cs) : env.Null());
     if (cs) free_string(cs);
     img.Set("bitsPerComponent", Napi::Number::New(env, pdf_oxide_image_get_bits_per_component(images, i, &errorCode)));
+    errorCode = SetImagePlacement(env, img, images, i);
+    if (errorCode != 0) {
+      pdf_oxide_image_list_free(images);
+      throw Napi::Error::New(env, getErrorMessage(errorCode));
+    }
     result.Set(i, img);
   }
   pdf_oxide_image_list_free(images);
+  return result;
+}
+
+// The images a page paints, read without decoding any of them: the fields
+// getEmbeddedImages gives, but no format or data, and whether each is inline.
+Napi::Value PageImageHandles(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 2 || !info[1].IsNumber()) throw Napi::TypeError::New(env, "Expected (handle, pageIndex)");
+  LOCK_DOC(info, handle);
+  int32_t pageIndex = info[1].As<Napi::Number>().Int32Value();
+  int errorCode = 0;
+  void* list = pdf_document_get_image_handles(handle, pageIndex, &errorCode);
+  if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
+  if (!list) throw Napi::Error::New(env, getErrorMessage(5));
+  // Freed however the function leaves, a JavaScript exception included.
+  struct ListGuard {
+    void* p;
+    ~ListGuard() { pdf_oxide_image_handle_list_free(p); }
+  } guard{list};
+  int32_t count = pdf_oxide_image_handle_count(list);
+  Napi::Array result = Napi::Array::New(env, count);
+  for (int32_t i = 0; i < count && errorCode == 0; i++) {
+    Napi::Object img = Napi::Object::New(env);
+    int32_t width = pdf_oxide_image_handle_get_width(list, i, &errorCode);
+    if (errorCode != 0) break;
+    int32_t height = pdf_oxide_image_handle_get_height(list, i, &errorCode);
+    if (errorCode != 0) break;
+    char* cs = pdf_oxide_image_handle_get_colorspace(list, i, &errorCode);
+    if (errorCode != 0) break;
+    std::string colorspace = cs ? std::string(cs) : std::string();
+    bool hasColorspace = cs != nullptr;
+    if (cs) free_string(cs);
+    img.Set("width", Napi::Number::New(env, width));
+    img.Set("height", Napi::Number::New(env, height));
+    img.Set("colorspace", hasColorspace ? Napi::String::New(env, colorspace) : env.Null());
+    int32_t bpc = pdf_oxide_image_handle_get_bits_per_component(list, i, &errorCode);
+    if (errorCode != 0) break;
+    img.Set("bitsPerComponent", Napi::Number::New(env, bpc));
+    float bx = 0, by = 0, bw = 0, bh = 0;
+    pdf_oxide_image_handle_get_bbox(list, i, &bx, &by, &bw, &bh, &errorCode);
+    if (errorCode != 0) break;
+    Napi::Object bbox = Napi::Object::New(env);
+    bbox.Set("x", Napi::Number::New(env, bx));
+    bbox.Set("y", Napi::Number::New(env, by));
+    bbox.Set("width", Napi::Number::New(env, bw));
+    bbox.Set("height", Napi::Number::New(env, bh));
+    img.Set("bbox", bbox);
+    int32_t rotation = pdf_oxide_image_handle_get_rotation(list, i, &errorCode);
+    if (errorCode != 0) break;
+    img.Set("rotation", Napi::Number::New(env, rotation));
+    float m[6] = {0, 0, 0, 0, 0, 0};
+    pdf_oxide_image_handle_get_matrix(list, i, m, &errorCode);
+    if (errorCode != 0) break;
+    Napi::Array matrix = Napi::Array::New(env, 6);
+    for (uint32_t k = 0; k < 6; k++) matrix.Set(k, Napi::Number::New(env, m[k]));
+    img.Set("matrix", matrix);
+    bool isInline = pdf_oxide_image_handle_is_inline(list, i, &errorCode);
+    if (errorCode != 0) break;
+    img.Set("isInline", Napi::Boolean::New(env, isInline));
+    result.Set(i, img);
+  }
+  if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
   return result;
 }
 
@@ -4369,7 +5207,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("modelManifest", Napi::Function::New(env, ModelManifest));
   exports.Set("prefetchAvailable", Napi::Function::New(env, PrefetchAvailable));
 
-  // Crypto provider (issue #236) — runtime FIPS opt-in.
+  // Crypto provider — runtime FIPS opt-in.
   exports.Set("getActiveCryptoProvider", Napi::Function::New(env, GetActiveCryptoProvider));
   exports.Set("isFipsCryptoAvailable", Napi::Function::New(env, IsFipsCryptoAvailable));
   exports.Set("useFipsCryptoProvider", Napi::Function::New(env, UseFipsCryptoProvider));
@@ -4404,6 +5242,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("prepareSearch", Napi::Function::New(env, PrepareSearch));
   exports.Set("clearSearchIndex", Napi::Function::New(env, ClearSearchIndex));
   exports.Set("searchResultCount", Napi::Function::New(env, SearchResultCount));
+  exports.Set("searchResultGet", Napi::Function::New(env, SearchResultGet));
   exports.Set("searchResultFree", Napi::Function::New(env, SearchResultFree));
 
   // Rendering Operations
@@ -4460,6 +5299,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("editorDeletePage", Napi::Function::New(env, EditorDeletePage));
   exports.Set("editorMovePage", Napi::Function::New(env, EditorMovePage));
   exports.Set("editorSetPageRotation", Napi::Function::New(env, EditorSetPageRotation));
+  exports.Set("editorAllowInvalidatingSignatures", Napi::Function::New(env, EditorAllowInvalidatingSignatures));
+  exports.Set("editorAllowChangesCertificationForbids", Napi::Function::New(env, EditorAllowChangesCertificationForbids));
   exports.Set("editorMergeFrom", Napi::Function::New(env, EditorMergeFrom));
   exports.Set("editorFlattenForms", Napi::Function::New(env, EditorFlattenForms));
   exports.Set("editorFlattenWarnings", Napi::Function::New(env, EditorFlattenWarnings));
@@ -4507,12 +5348,13 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("documentEraseFooter", Napi::Function::New(env, DocumentEraseFooter));
   exports.Set("documentEraseHeader", Napi::Function::New(env, DocumentEraseHeader));
   exports.Set("documentExportFormData", Napi::Function::New(env, DocumentExportFormData));
-  exports.Set("documentImportFormData", Napi::Function::New(env, DocumentImportFormData));
   exports.Set("documentRemoveArtifacts", Napi::Function::New(env, DocumentRemoveArtifacts));
   exports.Set("documentRemoveFooters", Napi::Function::New(env, DocumentRemoveFooters));
   exports.Set("documentRemoveHeaders", Napi::Function::New(env, DocumentRemoveHeaders));
   exports.Set("documentSign", Napi::Function::New(env, DocumentSign));
   exports.Set("signPdfBytes", Napi::Function::New(env, SignPdfBytes));
+  exports.Set("signPdfBytesIntoField", Napi::Function::New(env, SignPdfBytesIntoField));
+  exports.Set("certificateFree", Napi::Function::New(env, CertificateFree));
   exports.Set("signPdfBytesPades", Napi::Function::New(env, SignPdfBytesPades));
   exports.Set("signatureGetPadesLevel", Napi::Function::New(env, SignatureGetPadesLevel));
   exports.Set("documentGetDss", Napi::Function::New(env, DocumentGetDss));
@@ -4530,7 +5372,6 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   // PDF Creation
   exports.Set("editorImportFdfBytes", Napi::Function::New(env, EditorImportFdfBytes));
   exports.Set("editorImportXfdfBytes", Napi::Function::New(env, EditorImportXfdfBytes));
-  exports.Set("formImportFromFile", Napi::Function::New(env, FormImportFromFile));
   exports.Set("pdfFromHtml", Napi::Function::New(env, PdfFromHtml));
   exports.Set("pdfFromImage", Napi::Function::New(env, PdfFromImage));
   exports.Set("pdfFromImageBytes", Napi::Function::New(env, PdfFromImageBytes));
@@ -4542,12 +5383,12 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("pdfSave", Napi::Function::New(env, PdfSave));
   exports.Set("pdfSaveToBytes", Napi::Function::New(env, PdfSaveToBytes));
   exports.Set("pdfFree", Napi::Function::New(env, [](const Napi::CallbackInfo& info) -> Napi::Value {
-    void* handle = info[0].As<Napi::External<void>>().Data();
+    void* handle = TakeOwned(info[0]);
     if (handle) pdf_free(handle);
     return info.Env().Undefined();
   }));
   exports.Set("pdfGetPageCount", Napi::Function::New(env, [](const Napi::CallbackInfo& info) -> Napi::Value {
-    void* handle = info[0].As<Napi::External<void>>().Data();
+    void* handle = HandleOf(info[0]);
     int errorCode = 0;
     int32_t count = pdf_get_page_count(handle, &errorCode);
     if (errorCode != 0) {
@@ -4601,17 +5442,25 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
 
   // Page/Element/Accessor
   exports.Set("getPageElements", Napi::Function::New(env, GetPageElements));
+  exports.Set("getPageElementsJson", Napi::Function::New(env, GetPageElementsJson));
+  exports.Set("getEmbeddedFontsJson", Napi::Function::New(env, GetEmbeddedFontsJson));
+  exports.Set("getPageAnnotationsJson", Napi::Function::New(env, GetPageAnnotationsJson));
+  exports.Set("searchResultsToJson", Napi::Function::New(env, SearchResultsToJson));
+  exports.Set("setMaxOpsPerStream", Napi::Function::New(env, SetMaxOpsPerStream));
+  exports.Set("setPreserveUnmappedGlyphs", Napi::Function::New(env, SetPreserveUnmappedGlyphs));
   exports.Set("getPageWidth", Napi::Function::New(env, GetPageWidth));
   exports.Set("getPageHeight", Napi::Function::New(env, GetPageHeight));
   exports.Set("getPageRotation", Napi::Function::New(env, GetPageRotation));
   exports.Set("getEmbeddedFonts", Napi::Function::New(env, GetEmbeddedFonts));
   exports.Set("getEmbeddedImages", Napi::Function::New(env, GetEmbeddedImages));
+  exports.Set("pageImageHandles", Napi::Function::New(env, PageImageHandles));
 
   // Form Fields
   exports.Set("getFormFields", Napi::Function::New(env, GetFormFields));
 
   // Advanced Extraction
   exports.Set("extractWords", Napi::Function::New(env, ExtractWords));
+  exports.Set("extractChars", Napi::Function::New(env, ExtractChars));
   exports.Set("extractTextLines", Napi::Function::New(env, ExtractTextLines));
   exports.Set("extractTables", Napi::Function::New(env, ExtractTables));
 
@@ -4626,9 +5475,24 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("openFromPptxBytes", Napi::Function::New(env, OpenFromPptxBytes));
   exports.Set("openFromXlsxBytes", Napi::Function::New(env, OpenFromXlsxBytes));
   exports.Set("isEncrypted", Napi::Function::New(env, IsEncrypted));
+  exports.Set("authenticate", Napi::Function::New(env, Authenticate));
+  exports.Set("getPageMediaBox", Napi::Function::New(env, GetPageMediaBox));
+  exports.Set("getPageCropBox", Napi::Function::New(env, GetPageCropBox));
+  exports.Set("getPageArtBox", Napi::Function::New(env, GetPageArtBox));
+  exports.Set("getPageBleedBox", Napi::Function::New(env, GetPageBleedBox));
+  exports.Set("getPageTrimBox", Napi::Function::New(env, GetPageTrimBox));
   exports.Set("getPageLabels", Napi::Function::New(env, GetPageLabels));
   exports.Set("getXmpMetadata", Napi::Function::New(env, GetXmpMetadata));
+  exports.Set("extractTextWithOptions", Napi::Function::New(env, ExtractTextWithOptions));
+  exports.Set("extractStructuredJson", Napi::Function::New(env, ExtractStructuredJson));
+  exports.Set("getLayersJson", Napi::Function::New(env, GetLayersJson));
+  exports.Set("getPageInksJson", Napi::Function::New(env, GetPageInksJson));
+  exports.Set("getDocumentInfoJson", Napi::Function::New(env, GetDocumentInfoJson));
+  exports.Set("getViewerSettingsJson", Napi::Function::New(env, GetViewerSettingsJson));
+  exports.Set("getOpenActionJson", Napi::Function::New(env, GetOpenActionJson));
   exports.Set("getOutline", Napi::Function::New(env, GetOutline));
+  exports.Set("readJson", Napi::Function::New(env, ReadJson));
+  exports.Set("convertWithOptions", Napi::Function::New(env, ConvertWithOptions));
   exports.Set("planSplitByBookmarks", Napi::Function::New(env, PlanSplitByBookmarks));
 
   // XFA Operations
@@ -4651,6 +5515,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   extern Napi::Value DocumentBuilderTaggedPdfUa1(const Napi::CallbackInfo&);
   extern Napi::Value DocumentBuilderLanguage(const Napi::CallbackInfo&);
   extern Napi::Value DocumentBuilderRoleMap(const Napi::CallbackInfo&);
+  extern Napi::Value DocumentBuilderNamedDestination(const Napi::CallbackInfo&);
   extern Napi::Value DocumentBuilderRegisterEmbeddedFont(const Napi::CallbackInfo&);
   extern Napi::Value DocumentBuilderA4Page(const Napi::CallbackInfo&);
   extern Napi::Value DocumentBuilderLetterPage(const Napi::CallbackInfo&);
@@ -4742,6 +5607,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("documentBuilderTaggedPdfUa1", Napi::Function::New(env, DocumentBuilderTaggedPdfUa1));
   exports.Set("documentBuilderLanguage", Napi::Function::New(env, DocumentBuilderLanguage));
   exports.Set("documentBuilderRoleMap", Napi::Function::New(env, DocumentBuilderRoleMap));
+  exports.Set("documentBuilderNamedDestination", Napi::Function::New(env, DocumentBuilderNamedDestination));
   exports.Set("documentBuilderRegisterEmbeddedFont", Napi::Function::New(env, DocumentBuilderRegisterEmbeddedFont));
   exports.Set("documentBuilderA4Page", Napi::Function::New(env, DocumentBuilderA4Page));
   exports.Set("documentBuilderLetterPage", Napi::Function::New(env, DocumentBuilderLetterPage));
@@ -4835,7 +5701,15 @@ static void* externPtr(const Napi::CallbackInfo& info, size_t idx, const char* w
   if (info.Length() <= idx || !info[idx].IsExternal()) {
     throw Napi::TypeError::New(info.Env(), std::string(what) + " must be an external pointer");
   }
-  return info[idx].As<Napi::External<void>>().Data();
+  return HandleOf(info[idx]);
+}
+
+// As externPtr, emptying the handle's box: for a free or a consuming call.
+static void* externTake(const Napi::CallbackInfo& info, size_t idx, const char* what) {
+  if (info.Length() <= idx || !info[idx].IsExternal()) {
+    throw Napi::TypeError::New(info.Env(), std::string(what) + " must be an external pointer");
+  }
+  return TakeOwned(info[idx]);
 }
 
 static std::string requireString(const Napi::CallbackInfo& info, size_t idx, const char* name) {
@@ -4869,7 +5743,7 @@ Napi::Value EmbeddedFontFromFile(const Napi::CallbackInfo& info) {
   void* h = pdf_embedded_font_from_file(path.c_str(), &errorCode);
   throwOnError(env, errorCode, "EmbeddedFont.fromFile");
   if (!h) throw Napi::Error::New(env, "EmbeddedFont.fromFile: null handle");
-  return Napi::External<void>::New(env, h);
+  return WrapOwned(env, h, pdf_embedded_font_free);
 }
 
 Napi::Value EmbeddedFontFromBytes(const Napi::CallbackInfo& info) {
@@ -4887,11 +5761,11 @@ Napi::Value EmbeddedFontFromBytes(const Napi::CallbackInfo& info) {
   int errorCode = 0;
   void* h = pdf_embedded_font_from_bytes(buf.Data(), buf.Length(), name, &errorCode);
   throwOnError(env, errorCode, "EmbeddedFont.fromBytes");
-  return Napi::External<void>::New(env, h);
+  return WrapOwned(env, h, pdf_embedded_font_free);
 }
 
 Napi::Value EmbeddedFontFree(const Napi::CallbackInfo& info) {
-  pdf_embedded_font_free(externPtr(info, 0, "font"));
+  if (void* h = externTake(info, 0, "font")) pdf_embedded_font_free(h);
   return info.Env().Undefined();
 }
 
@@ -4902,11 +5776,11 @@ Napi::Value DocumentBuilderCreate(const Napi::CallbackInfo& info) {
   int errorCode = 0;
   void* h = pdf_document_builder_create(&errorCode);
   throwOnError(env, errorCode, "DocumentBuilder.create");
-  return Napi::External<void>::New(env, h);
+  return WrapOwned(env, h, pdf_document_builder_free);
 }
 
 Napi::Value DocumentBuilderFree(const Napi::CallbackInfo& info) {
-  pdf_document_builder_free(externPtr(info, 0, "builder"));
+  if (void* h = externTake(info, 0, "builder")) pdf_document_builder_free(h);
   return info.Env().Undefined();
 }
 
@@ -4952,6 +5826,20 @@ Napi::Value DocumentBuilderRoleMap(const Napi::CallbackInfo& info) {
   return env.Undefined();
 }
 
+Napi::Value DocumentBuilderNamedDestination(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  void* h = externPtr(info, 0, "builder");
+  std::string name = requireString(info, 1, "name");
+  if (info.Length() < 3 || !info[2].IsNumber() || info[2].As<Napi::Number>().DoubleValue() < 0) {
+    throw Napi::RangeError::New(env, "pageIndex must be a non-negative number");
+  }
+  size_t page = static_cast<size_t>(info[2].As<Napi::Number>().Int64Value());
+  int errorCode = 0;
+  pdf_document_builder_named_destination(h, name.c_str(), page, &errorCode);
+  throwOnError(env, errorCode, "DocumentBuilder.namedDestination");
+  return env.Undefined();
+}
+
 Napi::Value DocumentBuilderRegisterEmbeddedFont(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   void* builder = externPtr(info, 0, "builder");
@@ -4959,6 +5847,9 @@ Napi::Value DocumentBuilderRegisterEmbeddedFont(const Napi::CallbackInfo& info) 
   void* font = externPtr(info, 2, "font");
   int errorCode = 0;
   pdf_document_builder_register_embedded_font(builder, name.c_str(), font, &errorCode);
+  // On success the builder owns the font: its box is emptied so it is not
+  // freed again (on error the font stays the caller's).
+  if (errorCode == 0) TakeOwned(info[2]);
   throwOnError(env, errorCode, "DocumentBuilder.registerEmbeddedFont");
   return env.Undefined();
 }
@@ -4971,7 +5862,7 @@ Napi::Value DocumentBuilderRegisterEmbeddedFont(const Napi::CallbackInfo& info) 
     void* page = rustFn(h, &errorCode);                                                    \
     throwOnError(env, errorCode, "DocumentBuilder.page");                                  \
     if (!page) throw Napi::Error::New(env, "DocumentBuilder.page: null page handle");      \
-    return Napi::External<void>::New(env, page);                                           \
+    return WrapOwned(env, page, pdf_page_builder_free);                                           \
   }
 
 BUILDER_OPEN_PAGE(DocumentBuilderA4Page,     pdf_document_builder_a4_page)
@@ -4987,7 +5878,7 @@ Napi::Value DocumentBuilderPage(const Napi::CallbackInfo& info) {
   void* page = pdf_document_builder_page(h, w, ht, &errorCode);
   throwOnError(env, errorCode, "DocumentBuilder.page");
   if (!page) throw Napi::Error::New(env, "DocumentBuilder.page: null page handle");
-  return Napi::External<void>::New(env, page);
+  return WrapOwned(env, page, pdf_page_builder_free);
 }
 
 // --- PageBuilder ------------------------------------------------------------
@@ -5520,7 +6411,7 @@ Napi::Value PageBuilderLine(const Napi::CallbackInfo& info) {
   return env.Undefined();
 }
 
-// v0.3.39 — buffered Table surface (#393) primitives.
+// v0.3.39 — buffered Table surface primitives.
 
 Napi::Value PageBuilderStrokeRect(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
@@ -5873,12 +6764,15 @@ Napi::Value PageBuilderDone(const Napi::CallbackInfo& info) {
   void* p = externPtr(info, 0, "page");
   int errorCode = 0;
   pdf_page_builder_done(p, &errorCode);
+  // A finished page is consumed by its builder: its box is emptied so it is
+  // not freed again (on error the page stays the caller's).
+  if (errorCode == 0) TakeOwned(info[0]);
   throwOnError(env, errorCode, "PageBuilder.done");
   return env.Undefined();
 }
 
 Napi::Value PageBuilderFree(const Napi::CallbackInfo& info) {
-  pdf_page_builder_free(externPtr(info, 0, "page"));
+  if (void* h = externTake(info, 0, "page")) pdf_page_builder_free(h);
   return info.Env().Undefined();
 }
 
@@ -5894,9 +6788,7 @@ Napi::Value DocumentBuilderBuild(const Napi::CallbackInfo& info) {
     throwOnError(env, errorCode, "DocumentBuilder.build");
     throw Napi::Error::New(env, "DocumentBuilder.build: null output");
   }
-  auto buf = Napi::Buffer<uint8_t>::Copy(env, data, outLen);
-  free_bytes(data);
-  return buf;
+  return TakeBytes(env, data, outLen);
 }
 
 Napi::Value DocumentBuilderSave(const Napi::CallbackInfo& info) {
@@ -5933,9 +6825,7 @@ Napi::Value DocumentBuilderToBytesEncrypted(const Napi::CallbackInfo& info) {
     throwOnError(env, errorCode, "DocumentBuilder.toBytesEncrypted");
     throw Napi::Error::New(env, "DocumentBuilder.toBytesEncrypted: null output");
   }
-  auto buf = Napi::Buffer<uint8_t>::Copy(env, data, outLen);
-  free_bytes(data);
-  return buf;
+  return TakeBytes(env, data, outLen);
 }
 
 // --- HTML+CSS pipeline (Phase 2) -------------------------------------------
@@ -5952,7 +6842,7 @@ Napi::Value PdfFromHtmlCss(const Napi::CallbackInfo& info) {
   void* handle = pdf_from_html_css(html.c_str(), css.c_str(), buf.Data(), buf.Length(), &errorCode);
   throwOnError(env, errorCode, "Pdf.fromHtmlCss");
   if (!handle) throw Napi::Error::New(env, "Pdf.fromHtmlCss: null handle");
-  return Napi::External<void>::New(env, handle);
+  return WrapOwned(env, handle, pdf_free);
 }
 
 // Phase 2 multi-font cascade: expects (html, css, families[], fontBytes[])
@@ -5999,7 +6889,7 @@ Napi::Value PdfFromHtmlCssWithFonts(const Napi::CallbackInfo& info) {
       n, &errorCode);
   throwOnError(env, errorCode, "Pdf.fromHtmlCssWithFonts");
   if (!handle) throw Napi::Error::New(env, "Pdf.fromHtmlCssWithFonts: null handle");
-  return Napi::External<void>::New(env, handle);
+  return WrapOwned(env, handle, pdf_free);
 }
 
 NODE_API_MODULE(pdf_oxide, Init)

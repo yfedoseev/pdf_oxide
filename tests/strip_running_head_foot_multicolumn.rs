@@ -1,7 +1,7 @@
 //! `ConversionOptions::strip_running_headers_footers` must strip only
 //! whole, verbatim-repeated running header/footer **lines**, never a
 //! fragment that merely recurs across pages while its surrounding line
-//! differs (#1022).
+//! differs.
 //!
 //! `repeated_running_head_foot` previously collected repetition
 //! signatures from individual **spans**, not assembled lines. A span is

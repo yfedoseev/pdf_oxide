@@ -50,6 +50,7 @@ fn dispatch(
     quiet: bool,
     json: bool,
 ) -> pdf_oxide::Result<()> {
+    commands::set_quiet(quiet);
     let start = if verbose {
         Some(std::time::Instant::now())
     } else {
@@ -81,14 +82,14 @@ fn dispatch(
             commands::markdown::run(file, pages, output, password, json)
         },
         Command::Html { ref file } => commands::html::run(file, pages, output, password, json),
-        Command::Classify { ref file } => commands::classify::run(file, password, json),
+        Command::Classify { ref file } => commands::classify::run(file, output, password, json),
         Command::Auto {
             ref file,
             ref format,
         } => commands::auto::run(file, format, pages, output, password, json),
         Command::Models { ref action } => commands::models::run(action),
-        Command::Info { ref file } => commands::info::run(file, password, json),
-        Command::Merge { ref files } => commands::merge::run(files, output),
+        Command::Info { ref file } => commands::info::run(file, output, password, json),
+        Command::Merge { ref files } => commands::merge::run(files, output, password),
         Command::Split {
             ref file,
             by_bookmarks,
@@ -118,7 +119,7 @@ fn dispatch(
             ref file,
             ref pattern,
             ignore_case,
-        } => commands::search::run(file, pattern, ignore_case, pages, password, json),
+        } => commands::search::run(file, pattern, ignore_case, pages, output, password, json),
         Command::Images { ref file, ref area } => {
             commands::images::run(file, area.as_deref(), pages, output, password, json)
         },
@@ -166,7 +167,7 @@ fn dispatch(
             output,
             password,
         ),
-        Command::Bookmarks { ref file } => commands::bookmarks::run(file, password, json),
+        Command::Bookmarks { ref file } => commands::bookmarks::run(file, output, password, json),
         Command::Flatten {
             ref file,
             forms,

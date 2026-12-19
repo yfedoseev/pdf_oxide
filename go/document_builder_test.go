@@ -641,7 +641,7 @@ func TestFromHTMLCSS(t *testing.T) {
 // TestDocumentBuilderSaveEncrypted_EmbeddedFont_ContentObjects_Preserved verifies
 // that encrypting a DocumentBuilder PDF with an embedded TrueType font writes all
 // font sub-objects (DescendantFonts, FontFile2, ToUnicode, FontDescriptor) into the
-// encrypted output. Regression test for issue #401.
+// encrypted output. Regression test for an earlier report.
 //
 // Strategy: the embedded DejaVu font program (FontFile2 stream) is several KB even
 // after subsetting. If the object-graph sweep is broken, those sub-objects are
@@ -701,12 +701,12 @@ func TestDocumentBuilderSaveEncrypted_EmbeddedFont_ContentObjects_Preserved(t *t
 
 	// The embedded DejaVu font program adds several KB even when subsetted and
 	// FlateDecode-compressed (SaveOptions::with_encryption sets compress=true).
-	// Without the fix (#401), font sub-objects are missing and the size
+	// Without the fix, font sub-objects are missing and the size
 	// difference is near-zero (<100 B).
 	diff := len(ttfRaw) - len(simpleRaw)
 	if diff < 5_000 {
 		t.Errorf(
-			"issue #401: embedded-font encrypted PDF (%d B) is not substantially "+
+			"embedded-font encrypted PDF (%d B) is not substantially "+
 				"larger than simple encrypted PDF (%d B); diff=%d B; "+
 				"font sub-objects (FontFile2, DescendantFonts, etc.) are likely missing",
 			len(ttfRaw), len(simpleRaw), diff,
@@ -747,7 +747,7 @@ func TestDocumentBuilderToBytesEncrypted_EmbeddedFont_ContentObjects_Preserved(t
 	// adds ~8 KB; an 8 KB floor clearly distinguishes "present" from "missing".
 	if len(data) < 8_000 {
 		t.Errorf(
-			"issue #401: ToBytesEncrypted embedded-font result (%d B) is too small; "+
+			"ToBytesEncrypted embedded-font result (%d B) is too small; "+
 				"font sub-objects are likely missing from encrypted output",
 			len(data),
 		)
@@ -888,5 +888,48 @@ func TestStrokeDashed(t *testing.T) {
 	}
 	if !bytes.Contains(data, []byte(" d\n")) && !bytes.Contains(data, []byte(" d ")) {
 		t.Fatal("dash operator 'd' missing from PDF content")
+	}
+}
+
+func TestDocumentBuilderNamedDestinationResolvesANamedLink(t *testing.T) {
+	b, err := NewDocumentBuilder()
+	if err != nil {
+		t.Skipf("NewDocumentBuilder unavailable: %v", err)
+	}
+	defer b.Close()
+	p, err := b.A4Page()
+	if err != nil {
+		t.Fatalf("A4Page: %v", err)
+	}
+	if _, err := p.At(72, 720).Text("Go to the start").LinkNamed("start").Done(); err != nil {
+		t.Fatalf("chain: %v", err)
+	}
+	if err := b.NamedDestination("start", 0); err != nil {
+		t.Fatalf("NamedDestination: %v", err)
+	}
+	data, err := b.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if !bytes.Contains(data, []byte("/Dests")) || !bytes.Contains(data, []byte("(start)")) {
+		t.Fatalf("the built PDF has no /Dests name tree entry for the destination")
+	}
+}
+
+func TestDocumentBuilderNamedLinkWithoutItsDestinationFailsTheBuild(t *testing.T) {
+	b, err := NewDocumentBuilder()
+	if err != nil {
+		t.Skipf("NewDocumentBuilder unavailable: %v", err)
+	}
+	defer b.Close()
+	p, err := b.A4Page()
+	if err != nil {
+		t.Fatalf("A4Page: %v", err)
+	}
+	if _, err := p.At(72, 720).Text("Dangling").LinkNamed("missing").Done(); err != nil {
+		t.Fatalf("chain: %v", err)
+	}
+	if _, err := b.Build(); err == nil {
+		t.Fatal("Build succeeded with a link to an unregistered destination")
 	}
 }

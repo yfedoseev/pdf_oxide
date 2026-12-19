@@ -18,6 +18,18 @@ use pdf_oxide::optional_content;
 /// a `BDC /OC /MC0` scope whose OCG ("Hidden") is listed in `/D/OFF`. The two
 /// copies sit at different y so neither can be dismissed as a dedup artifact.
 fn pdf_with_default_off_duplicate_layer() -> Vec<u8> {
+    pdf_with_duplicate_layer("/OFF [6 0 R]")
+}
+
+/// The same page with the OCG left ON in `/D`, so both copies are visible by
+/// default. This is the fixture that still exercises the *filter argument*
+/// after an earlier report — see `test_explicitly_excluded_on_layer_is_dropped`.
+fn pdf_with_visible_duplicate_layer() -> Vec<u8> {
+    pdf_with_duplicate_layer("/ON [6 0 R]")
+}
+
+/// `config` is the body of `/OCProperties/D`.
+fn pdf_with_duplicate_layer(config: &str) -> Vec<u8> {
     let mut pdf = Vec::new();
     let mut offsets: Vec<usize> = Vec::new();
     pdf.extend_from_slice(b"%PDF-1.5\n");
@@ -25,8 +37,11 @@ fn pdf_with_default_off_duplicate_layer() -> Vec<u8> {
     // Catalog: the OCG is declared AND explicitly turned off in the default config.
     offsets.push(pdf.len());
     pdf.extend_from_slice(
-        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R\n\
-           /OCProperties << /OCGs [6 0 R] /D << /OFF [6 0 R] >> >> >>\nendobj\n\n",
+        format!(
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R\n\
+             /OCProperties << /OCGs [6 0 R] /D << {config} >> >> >>\nendobj\n\n"
+        )
+        .as_bytes(),
     );
 
     offsets.push(pdf.len());
@@ -75,8 +90,19 @@ fn count_report(spans: &[pdf_oxide::layout::TextSpan]) -> usize {
     spans.iter().filter(|s| s.text.contains("REPORT")).count()
 }
 
-/// The whole point: excluding the document's own default-off layer drops the
-/// duplicate copy, leaving exactly the one the page displays.
+/// The default-off layer's copy is gone on **both** calls.
+///
+/// This test was written when the unfiltered call returned 2, and its first
+/// assertion said so in as many words: *"without a filter BOTH copies are
+/// extracted - this is the bug being fixed."* an earlier report fixed it at the source —
+/// `extract_spans_with_reading_order` now consults `/OCProperties/D` itself, so
+/// a caller no longer has to know to pass the set. Leaving the old
+/// `assert_eq!(…, 2)` in place would have turned this file into a demand for
+/// the defect back, which is why it now asserts 1 on both sides.
+///
+/// What that costs: the filter *argument* is no longer under test here, because
+/// both paths agree for the wrong reason. `test_explicitly_excluded_on_layer_is_dropped`
+/// is the replacement that still exercises it.
 #[test]
 fn excluding_default_off_layer_drops_the_duplicate_copy() {
     let doc = PdfDocument::from_bytes(pdf_with_default_off_duplicate_layer()).expect("parse");
@@ -86,8 +112,9 @@ fn excluding_default_off_layer_drops_the_duplicate_copy() {
         .expect("unfiltered");
     assert_eq!(
         count_report(&unfiltered),
-        2,
-        "without a filter BOTH copies are extracted - this is the bug being fixed"
+        1,
+        "the unfiltered call honours /OCProperties/D on its own, so \
+         it already shows what render_page shows"
     );
 
     let hidden = optional_content::compute_default_off_ocgs(&doc);
@@ -106,6 +133,38 @@ fn excluding_default_off_layer_drops_the_duplicate_copy() {
         1,
         "the default-off layer's copy must be gone, matching what render_page shows"
     );
+}
+
+/// The filter argument, on a layer the document leaves **on**.
+///
+/// With `/D << /ON [6 0 R] >>` both copies are visible by default, so this is
+/// the shape where passing the exclusion set is the only thing that can drop
+/// one — the assertion an earlier report took away from the test above.
+#[test]
+fn test_explicitly_excluded_on_layer_is_dropped() {
+    let doc = PdfDocument::from_bytes(pdf_with_visible_duplicate_layer()).expect("parse");
+
+    let unfiltered = doc
+        .extract_spans_with_reading_order(0, ReadingOrder::ColumnAware)
+        .expect("unfiltered");
+    assert_eq!(
+        count_report(&unfiltered),
+        2,
+        "premise: an ON layer's copy must be extracted, or the filter below \
+         has nothing to remove"
+    );
+
+    let mut exclude = HashSet::new();
+    exclude.insert("Hidden".to_string());
+    let filtered = doc
+        .extract_spans_filtered_with_reading_order(
+            0,
+            ReadingOrder::ColumnAware,
+            exclude,
+            HashSet::new(),
+        )
+        .expect("filtered");
+    assert_eq!(count_report(&filtered), 1, "the caller asked for the layer to be excluded");
 }
 
 /// Empty filter sets must be EXACTLY the unfiltered call - the new method is a

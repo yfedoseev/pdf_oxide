@@ -80,10 +80,12 @@ impl TextPostProcessor {
                 // so only rejoin when BOTH fragments are lowercase-alpha — a
                 // plain line-wrapped word. Otherwise keep the hyphen.
                 let next_lower = next_line.chars().next().is_some_and(|c| c.is_lowercase());
+                // Any lowercase letter, as the continuation is tested: `dé-`
+                // wraps as `modali-` does.
                 let prev_lower = without_hyphen
                     .chars()
                     .next_back()
-                    .is_some_and(|c| c.is_ascii_lowercase());
+                    .is_some_and(|c| c.is_lowercase());
                 let should_rejoin = next_lower && (soft || prev_lower);
 
                 if should_rejoin {
@@ -219,6 +221,10 @@ impl TextPostProcessor {
     /// let output = TextPostProcessor::ensure_special_char_spacing(input);
     /// // Ensures spacing is correct around β character
     /// ```
+    #[deprecated(
+        since = "0.3.79",
+        note = "inserts spaces by character class (Greek, mathematical symbols); word boundaries come from the glyph positions"
+    )]
     pub fn ensure_special_char_spacing(text: &str) -> String {
         let mut result = String::with_capacity(text.len());
         let chars: Vec<char> = text.chars().collect();
@@ -322,6 +328,10 @@ impl TextPostProcessor {
     /// assert_eq!(TextPostProcessor::repair_ligatures("di!erent"), "different");
     /// assert_eq!(TextPostProcessor::repair_ligatures("Hello!"), "Hello!");
     /// ```
+    #[deprecated(
+        since = "0.3.79",
+        note = "rewrites punctuation between lowercase letters as ligatures by spelling; a ligature is recovered from the font mapping"
+    )]
     pub fn repair_ligatures(text: &str) -> String {
         let chars: Vec<char> = text.chars().collect();
         let len = chars.len();
@@ -493,16 +503,19 @@ impl TextPostProcessor {
     ///
     /// Fully processed text with improved extraction quality
     pub fn process(text: &str) -> String {
+        // Only rules that read the text's own characters run here. The
+        // pattern repairs — ligature guesses from punctuation, joining words
+        // around `fi`/`fl`, a space at a lowercase→uppercase seam, spacing by
+        // programming keywords — decide words by spelling and letter case,
+        // which is wrong in some language for each of them (`a fi bine`,
+        // `GreenLeaf`); word boundaries come from the page's geometry.
         let unicode_normalized = Self::normalize_unicode_spaces(text);
-        let ligatures_fixed = Self::repair_ligatures(&unicode_normalized);
-        let ligature_split_fixed = Self::repair_ligature_intra_space(&ligatures_fixed);
-        let combining_composed = Self::compose_combining_marks(&ligature_split_fixed);
-        let run_boundary_repaired = Self::repair_run_boundary_space(&combining_composed);
-        let hyphenated_fixed = Self::rejoin_hyphenated_words(&run_boundary_repaired);
-        let monospace_fixed = Self::repair_monospace_punctuation_spacing(&hyphenated_fixed);
-        let whitespace_normalized = Self::normalize_whitespace(&monospace_fixed);
-        let leaders_normalized = Self::normalize_leader_dots(&whitespace_normalized);
-        Self::ensure_special_char_spacing(&leaders_normalized)
+        let combining_composed = Self::compose_combining_marks(&unicode_normalized);
+        let hyphenated_fixed = Self::rejoin_hyphenated_words(&combining_composed);
+        let whitespace_normalized = Self::normalize_whitespace(&hyphenated_fixed);
+        // Spacing is not added around typographic quotes, dashes or Greek
+        // letters: the text keeps the spaces the page put there.
+        Self::normalize_leader_dots(&whitespace_normalized)
     }
 
     /// collapse intra-expansion whitespace inside AGL
@@ -706,6 +719,10 @@ impl TextPostProcessor {
     /// (e.g., `HashMap`, `PdfDocument`) when surrounding context
     /// suggests code.
     ///
+    #[deprecated(
+        since = "0.3.79",
+        note = "inserts spaces at letter-case changes, which is wrong in some language for each case pattern; word boundaries come from the glyph positions"
+    )]
     pub fn repair_run_boundary_space(text: &str) -> String {
         static RE_LOWERCASE_THEN_TITLE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"([a-z]{2,})([A-Z][a-z])").unwrap());
@@ -757,6 +774,10 @@ impl TextPostProcessor {
     /// it contains at least one of `{`/`}`/`(`/`)`/`;` AND a token
     /// like `function`/`return`/`let`/`var`/`const`/`if`/`while`/`for`.
     ///
+    #[deprecated(
+        since = "0.3.79",
+        note = "removes spaces around punctuation by pattern; spacing in a listing comes from the glyph positions"
+    )]
     pub fn repair_monospace_punctuation_spacing(text: &str) -> String {
         static RE_SPACE_BEFORE_PUNCT: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r" ([,;.:)\]}])").unwrap());
@@ -801,6 +822,7 @@ impl TextPostProcessor {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // tests the deprecated repairs
 mod tests {
     use super::*;
 

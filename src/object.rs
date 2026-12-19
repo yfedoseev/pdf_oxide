@@ -1,5 +1,12 @@
 //! PDF object types.
 
+// Values read from the file enter here: a cast that truncates, wraps or drops
+// a sign turns an out-of-range value into a plausible wrong one.
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
 use crate::error::{Error, Result};
 
 /// PDF object representation.
@@ -56,16 +63,20 @@ impl std::fmt::Display for ObjectRef {
 
 /// Encode a Rust `&str` as a PDF text string byte sequence.
 ///
-/// Uses PDFDocEncoding (direct code-point byte) for strings whose characters
-/// all fall within U+0000–U+00FF.  Falls back to UTF-16BE with leading BOM
-/// (`0xFE 0xFF`) for any string that contains a code point above U+00FF.
+/// Uses PDFDocEncoding (Annex D.2) when every character has a code there,
+/// and UTF-16BE with a leading BOM (`0xFE 0xFF`) otherwise. PDFDocEncoding is
+/// not Latin-1: 0xA0 is `€`, 0xAD is undefined, and 0x18–0x1F and 0x80–0x9F
+/// hold accents and punctuation, so a code point's own byte is not its code.
 ///
-/// This is the encoding required by ISO 32000-2 §7.9.2 for all PDF text
+/// This is the encoding ISO 32000-1:2008 §7.9.2.2 requires for all PDF text
 /// strings (metadata fields, annotation text, bookmark titles, form field
 /// values, page-label prefixes, etc.).
+/// Table 34: "These strings shall be encoded using either PDFDocEncoding or
+/// UTF-16BE with a leading byte-order marker."
 pub fn encode_pdf_text_string(s: &str) -> Vec<u8> {
-    if s.chars().all(|c| (c as u32) <= 0x00FF) {
-        s.chars().map(|c| c as u8).collect()
+    let pdfdoc: Option<Vec<u8>> = s.chars().map(pdfdoc_code).collect();
+    if let Some(bytes) = pdfdoc {
+        bytes
     } else {
         let mut buf = vec![0xFE_u8, 0xFF];
         for unit in s.encode_utf16() {
@@ -74,6 +85,20 @@ pub fn encode_pdf_text_string(s: &str) -> Vec<u8> {
         }
         buf
     }
+}
+
+/// The PDFDocEncoding code for `c` (Annex D.2), if it has one.
+fn pdfdoc_code(c: char) -> Option<u8> {
+    static CODES: std::sync::OnceLock<std::collections::HashMap<char, u8>> =
+        std::sync::OnceLock::new();
+    CODES
+        .get_or_init(|| {
+            (0..=255u8)
+                .filter_map(|b| crate::fonts::font_dict::pdfdoc_encoding_lookup(b).map(|c| (c, b)))
+                .collect()
+        })
+        .get(&c)
+        .copied()
 }
 
 impl Object {
@@ -183,7 +208,12 @@ impl Object {
     /// # Returns
     ///
     /// The decoded stream data, or an error if this is not a stream object
-    /// or if decoding fails.
+    /// or if decoding fails. A stream whose last filter is an image codec
+    /// (`DCTDecode`, `JBIG2Decode`, `JPXDecode`, `CCITTFaxDecode`) comes back
+    /// as that codec's still-encoded bytes, which the image path decodes
+    /// (ISO 32000-1:2008 §7.4.1, Table 6): they are not samples. The functions
+    /// of [`crate::decoders`] that take the bytes and the filter names refuse
+    /// such a chain instead.
     ///
     /// # Examples
     ///
@@ -220,6 +250,17 @@ impl Object {
         gen_num: u32,
     ) -> Result<Vec<u8>> {
         match self {
+            // Table 5: with /F the stream's data is in an external file, and
+            // "the bytes between stream and endstream shall be ignored".
+            // Loading another file is not done (it would read local paths or
+            // URLs a document names); decoding the in-file bytes instead would
+            // present them as the stream.
+            Object::Stream { dict, .. } if dict.contains_key("F") => {
+                Err(Error::Unsupported(format!(
+                    "stream {obj_num} {gen_num} keeps its data in an external file (/F), \
+                     which is not loaded"
+                )))
+            },
             Object::Stream { dict, data } => {
                 // Step 1: Decrypt stream data BEFORE applying filters
                 // PDF Spec: Section 7.6.2 - Encryption must be applied before compression
@@ -238,7 +279,7 @@ impl Object {
                     match decrypt(data) {
                         Ok(data) => {
                             log::debug!("Decryption successful: {} bytes", data.len());
-                            data
+                            std::borrow::Cow::Owned(data)
                         },
                         Err(e) => {
                             log::error!(
@@ -258,50 +299,55 @@ impl Object {
                     // CR/LF here would corrupt binary streams that
                     // legitimately start with 0x0A or 0x0D — e.g. an
                     // Indexed palette whose first CMYK byte is 0x0D.
-                    data.to_vec()
+                    // Borrowed: the filters read the stream's own bytes, and
+                    // only a stream with no filter is copied, as its result.
+                    std::borrow::Cow::Borrowed(&data[..])
                 };
 
-                // Step 2: Apply filters (decompression)
-                // PDF Spec: ISO 32000-1:2008, Section 7.3.8.2 - Stream Objects
-                let filters = dict
-                    .get("Filter")
-                    .map(extract_filter_names)
-                    .unwrap_or_default();
-
-                if filters.is_empty() {
-                    // No filters, return decrypted data
-                    Ok(decrypted_data)
+                // Step 2: Apply filters (decompression), each with the
+                // parameters paired with it (§7.3.8.2, Table 5).
+                let chain = filter_chain(dict)?;
+                if chain.is_empty() {
+                    Ok(decrypted_data.into_owned())
                 } else {
-                    // Get decode parameters if present
-                    // PDF Spec: ISO 32000-1:2008, Section 7.4.2 - DecodeParms
-                    let decode_params = extract_decode_params(dict.get("DecodeParms"));
-
-                    // Decode using filter pipeline with parameters
-                    crate::decoders::decode_stream_with_params(
+                    let decoded = crate::decoders::decode_stream_chain_with_early_change(
                         &decrypted_data,
-                        &filters,
-                        decode_params.as_ref(),
-                    )
+                        &chain,
+                        &lzw_early_changes(dict),
+                    )?;
+                    finish_image_filter(dict, &chain, decoded)
                 }
             },
             Object::Dictionary(dict) => {
                 // Per ISO 32000, every stream is a dictionary. Some PDFs (e.g.,
                 // SafeDocs Dialect-StreamIsDict.pdf) store objects as plain
                 // dictionaries where a stream is expected. Treat as empty stream.
-                log::warn!("Dictionary used where Stream expected, treating as empty stream");
-                let filters = dict
-                    .get("Filter")
-                    .map(extract_filter_names)
-                    .unwrap_or_default();
-                if filters.is_empty() {
+                // Reported where a caller reads warnings, not only logged: the
+                // stream's content is missing from whatever reads it.
+                // Object 0 is never a real object: a caller that does not
+                // know the number passes it.
+                let which = if obj_num == 0 {
+                    "an object".to_string()
+                } else {
+                    format!("object {obj_num} {gen_num}")
+                };
+                let message = format!(
+                    "{which} is a dictionary where a stream is expected; read as an empty stream"
+                );
+                log::warn!("{message}");
+                crate::extractors::warnings::push_global_warning(
+                    crate::extractors::warnings::Warning {
+                        category: crate::extractors::warnings::WarningCategory::SpecViolation,
+                        page: None,
+                        message,
+                        spec_section: Some("7.3.8"),
+                    },
+                );
+                let chain = filter_chain(dict)?;
+                if chain.is_empty() {
                     Ok(Vec::new())
                 } else {
-                    let decode_params = extract_decode_params(dict.get("DecodeParms"));
-                    crate::decoders::decode_stream_with_params(
-                        &[],
-                        &filters,
-                        decode_params.as_ref(),
-                    )
+                    crate::decoders::decode_stream_chain_with_early_change(&[], &chain, &[])
                 }
             },
             _ => Err(Error::InvalidObjectType {
@@ -312,62 +358,208 @@ impl Object {
     }
 }
 
-/// Extract filter names from a Filter object.
-///
-/// The Filter entry can be either:
-/// - A single Name (e.g., /FlateDecode)
-/// - An Array of Names (e.g., [/ASCII85Decode /FlateDecode])
-fn extract_filter_names(filter_obj: &Object) -> Vec<String> {
-    match filter_obj {
-        Object::Name(name) => vec![name.clone()],
-        Object::Array(arr) => arr
-            .iter()
-            .filter_map(|obj| obj.as_name().map(|s| s.to_string()))
-            .collect(),
-        _ => vec![],
+/// Whether a stream dictionary describes an image: an image XObject or
+/// soft mask, a thumbnail, or an inline image's expanded dictionary.
+fn is_image_stream(dict: &std::collections::HashMap<String, Object>) -> bool {
+    dict.get("Subtype").and_then(Object::as_name) == Some("Image")
+        || dict.contains_key("ImageMask")
+        || (dict.contains_key("Width") && dict.contains_key("Height"))
+        || (dict.contains_key("W") && dict.contains_key("H"))
+}
+
+/// §7.4.1, Table 6: the image filters restore samples on any stream. The
+/// chain passes them through so the image path can decode an image with its
+/// own dictionary; a stream that is not an image whose last filter is one of
+/// them is decoded here, to the samples the filter defines.
+fn finish_image_filter(
+    dict: &std::collections::HashMap<String, Object>,
+    chain: &[(String, Option<crate::decoders::DecodeParams>)],
+    decoded: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let Some((last, _)) = chain.last() else {
+        return Ok(decoded);
+    };
+    let name = match last.as_str() {
+        "DCT" => "DCTDecode",
+        "CCF" => "CCITTFaxDecode",
+        other => other,
+    };
+    if !matches!(name, "DCTDecode" | "CCITTFaxDecode" | "JPXDecode" | "JBIG2Decode")
+        || is_image_stream(dict)
+    {
+        return Ok(decoded);
+    }
+    // The last filter's own /DecodeParms entry.
+    let params = match dict.get("DecodeParms") {
+        Some(Object::Array(a)) => a.get(chain.len() - 1),
+        other => other.filter(|_| chain.len() == 1),
+    };
+    match name {
+        "DCTDecode" => crate::extractors::images::dct_stream_samples(&decoded),
+        "CCITTFaxDecode" => {
+            let ccitt = extract_ccitt_params(params).ok_or_else(|| {
+                Error::Decode("CCITTFaxDecode: /DecodeParms is not a dictionary".to_string())
+            })?;
+            let (rows, rows_valid) =
+                crate::extractors::ccitt_bilevel::decompress_ccitt_reporting(&decoded, &ccitt)?;
+            if rows_valid == 0 && !decoded.is_empty() {
+                return Err(Error::Decode("CCITTFaxDecode: no row decoded".to_string()));
+            }
+            // The decoder writes 1 for black (0 under /BlackIs1 true); Table
+            // 11's samples are the reverse: 0 is black unless /BlackIs1.
+            Ok(rows.into_iter().map(|b| !b).collect())
+        },
+        "JPXDecode" => jpx_stream_samples(&decoded),
+        _ => Err(Error::UnsupportedFilter(
+            "JBIG2Decode on a stream that is not an image: its page size and globals are \
+             an image's"
+                .to_string(),
+        )),
     }
 }
 
-/// Extract decode parameters from a DecodeParms object.
+#[cfg(feature = "jpeg2000")]
+fn jpx_stream_samples(codestream: &[u8]) -> Result<Vec<u8>> {
+    Ok(crate::decoders::jpx::decode_jpx_at(codestream, None)?.samples)
+}
+
+#[cfg(not(feature = "jpeg2000"))]
+fn jpx_stream_samples(_codestream: &[u8]) -> Result<Vec<u8>> {
+    Err(Error::UnsupportedFilter(
+        "JPXDecode (JPEG 2000) — rebuild with the `jpeg2000` feature to decode".to_string(),
+    ))
+}
+
+/// The filters of a stream dictionary, in order, each with the decode
+/// parameters that belong to it.
 ///
-/// PDF Spec: ISO 32000-1:2008, Section 7.4.2 - LZWDecode and FlateDecode Parameters
-///
-/// The DecodeParms entry can be:
-/// - A dictionary (for single filter)
-/// - An array of dictionaries (for multiple filters)
-/// - Null or absent (no parameters)
-///
-/// This function extracts predictor parameters used for PNG/TIFF encoding.
-fn extract_decode_params(params_obj: Option<&Object>) -> Option<crate::decoders::DecodeParams> {
-    let dict = match params_obj? {
-        Object::Dictionary(d) => d,
-        Object::Array(arr) => {
-            // For array, take the first non-null dictionary
-            arr.iter().filter_map(|obj| obj.as_dict()).next()?
+/// ISO 32000-1:2008 Table 5: `/Filter` is a name or an array of names;
+/// `/DecodeParms` is the parameter dictionary of a single filter, or an
+/// array of them, one per filter, `null` where a filter takes none. The
+/// values are taken as they stand — the document resolves indirect ones
+/// before decoding. A `/Filter` entry that is neither a name nor an array of
+/// names is an error, not an empty pipeline.
+pub(crate) fn filter_chain(
+    dict: &std::collections::HashMap<String, Object>,
+) -> Result<Vec<(String, Option<crate::decoders::DecodeParams>)>> {
+    let names: Vec<String> = match dict.get("Filter") {
+        None | Some(Object::Null) => return Ok(Vec::new()),
+        Some(Object::Name(name)) => vec![name.clone()],
+        Some(Object::Array(arr)) => arr
+            .iter()
+            .map(|f| {
+                f.as_name().map(str::to_string).ok_or_else(|| {
+                    Error::InvalidPdf(format!("/Filter array entry {f:?} is not a name"))
+                })
+            })
+            .collect::<Result<_>>()?,
+        Some(other) => {
+            return Err(Error::InvalidPdf(format!("/Filter {other:?} is not a name or an array")))
         },
+    };
+    let names_ref: Vec<&str> = names.iter().map(String::as_str).collect();
+    Ok(names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let params = decode_parms_at(dict, &names_ref, i).and_then(predictor_params);
+            (name.clone(), params)
+        })
+        .collect())
+}
+
+/// The `/EarlyChange` of each filter of a stream dictionary, in order
+/// (ISO 32000-1:2008 Table 8: 0 or 1, default 1; only LZW reads it). A
+/// value other than 0 is taken as the default.
+fn lzw_early_changes(dict: &std::collections::HashMap<String, Object>) -> Vec<bool> {
+    let names: Vec<&str> = match dict.get("Filter") {
+        Some(Object::Name(name)) => vec![name.as_str()],
+        Some(Object::Array(arr)) => arr.iter().filter_map(Object::as_name).collect(),
+        _ => return Vec::new(),
+    };
+    (0..names.len())
+        .map(|i| {
+            decode_parms_at(dict, &names, i)
+                .and_then(|p| p.get("EarlyChange"))
+                .and_then(Object::as_integer)
+                != Some(0)
+        })
+        .collect()
+}
+
+/// The `/DecodeParms` dictionary of the filter at `index` of `filters`.
+///
+/// An array pairs by position. A single dictionary belongs to the single
+/// filter; when there are several filters (which Table 5 does not allow),
+/// it is taken to belong to the filter that takes parameters of that kind —
+/// the Flate or LZW filter for predictor parameters, else the last filter.
+pub(crate) fn decode_parms_at<'a>(
+    dict: &'a std::collections::HashMap<String, Object>,
+    filters: &[&str],
+    index: usize,
+) -> Option<&'a std::collections::HashMap<String, Object>> {
+    match dict.get("DecodeParms")? {
+        Object::Array(entries) => entries.get(index)?.as_dict(),
+        Object::Dictionary(params) => {
+            let owner = if filters.len() <= 1 {
+                0
+            } else {
+                filters
+                    .iter()
+                    .position(|f| matches!(*f, "FlateDecode" | "Fl" | "LZWDecode" | "LZW"))
+                    .unwrap_or(filters.len() - 1)
+            };
+            (owner == index).then_some(params)
+        },
+        _ => None,
+    }
+}
+
+/// The `/DecodeParms` dictionary of the first filter named one of `names`
+/// in `dict`'s `/Filter` (e.g. `["CCITTFaxDecode", "CCF"]`), paired by
+/// position as `decode_parms_at` pairs it.
+pub fn decode_parms_for_filter<'a>(
+    dict: &'a std::collections::HashMap<String, Object>,
+    names: &[&str],
+) -> Option<&'a std::collections::HashMap<String, Object>> {
+    let filters: Vec<&str> = match dict.get("Filter")? {
+        Object::Name(name) => vec![name.as_str()],
+        Object::Array(arr) => arr.iter().filter_map(Object::as_name).collect(),
         _ => return None,
     };
+    let index = filters.iter().position(|f| names.contains(f))?;
+    decode_parms_at(dict, &filters, index)
+}
 
-    // Extract predictor parameters per PDF Spec Table 3.7
+/// The predictor parameters (Table 8) of one filter's parameter dictionary.
+fn predictor_params(
+    dict: &std::collections::HashMap<String, Object>,
+) -> Option<crate::decoders::DecodeParams> {
+    // ISO 32000-1:2008 Table 8, "Optional parameters for LZWDecode and
+    // FlateDecode filters" (`docs/spec/pdf.md:2465`), which is where these four
+    // keys and their defaults are defined. (This cited `Table 3.7`, that
+    // table's number in PDF Reference 1.7 — ISO 32000-1 numbers its tables
+    // 1..370 with no dot, and its Table 10 is the *Predictor values*
+    // enumeration, not this parameter dictionary.)
     let predictor = dict
         .get("Predictor")
         .and_then(|obj| obj.as_integer())
         .unwrap_or(1); // Default: no prediction
 
-    let columns = dict
-        .get("Columns")
-        .and_then(|obj| obj.as_integer())
-        .unwrap_or(1) as usize;
-
-    let colors = dict
-        .get("Colors")
-        .and_then(|obj| obj.as_integer())
-        .unwrap_or(1) as usize;
-
-    let bits_per_component = dict
-        .get("BitsPerComponent")
-        .and_then(|obj| obj.as_integer())
-        .unwrap_or(8) as usize;
+    // Table 8: positive integers. One out of range is kept as the largest
+    // value, which the predictor refuses, rather than wrapped onto a small
+    // one it would decode wrongly.
+    let param = |key: &str, default: i64| {
+        usize::try_from(
+            dict.get(key)
+                .and_then(|obj| obj.as_integer())
+                .unwrap_or(default),
+        )
+        .unwrap_or(usize::MAX)
+    };
+    let columns = param("Columns", 1);
+    let colors = param("Colors", 1);
+    let bits_per_component = param("BitsPerComponent", 8);
 
     Some(crate::decoders::DecodeParams {
         predictor,
@@ -375,6 +567,79 @@ fn extract_decode_params(params_obj: Option<&Object>) -> Option<crate::decoders:
         colors,
         bits_per_component,
     })
+}
+
+/// Reject a CCITT `/DecodeParms` dimension that contradicts the image's own.
+///
+/// ISO 32000-1:2008 Table 11 (`docs/spec/pdf.md:2692`) defines `/Columns` as
+///
+/// > **The width of the image in pixels.**
+///
+/// and `/Rows` (`docs/spec/pdf.md:2693`) as
+///
+/// > **The height of the image in scan lines.**
+///
+/// Definite article, singular referent: `/Columns` and `/Width` name the same
+/// quantity, as do `/Rows` and `/Height`. A `/Rows` orders of magnitude from
+/// `/Height` is not a different-but-legal value — it is a malformed file, and
+/// honouring it is how an earlier report turned an **800-byte** PDF into a 1,493 MB
+/// allocation.
+///
+/// `/Rows` is the one asymmetry: Table 11 says that if it "is 0 or absent, the
+/// image's height is not predetermined", so both are legal and are left to
+/// the caller to default from `/Height`.
+///
+/// **This existed already, and only on one surface.** It was
+/// `PageRenderer::validate_ccitt_mask_dimension`, reached for CCITT
+/// `/ImageMask`s through the renderer and by nothing on the extraction path —
+/// An earlier report's shape: one question, two answers, depending on which surface asks.
+/// It lives here now, beside [`extract_ccitt_params`], so both callers get the
+/// same answer. `what` names the caller's surface for the message only.
+pub fn validate_ccitt_dimension(
+    params: Option<&std::collections::HashMap<String, Object>>,
+    key: &str,
+    expected: u32,
+    what: &str,
+) -> Result<()> {
+    let Some(value) = params.and_then(|decode_params| decode_params.get(key)) else {
+        return Ok(());
+    };
+    let integer = value.as_integer().ok_or_else(|| {
+        Error::Image(format!("CCITT {what} /DecodeParms /{key} must be an integer"))
+    })?;
+    let actual = u32::try_from(integer)
+        .map_err(|_| Error::Image(format!("CCITT {what} /DecodeParms /{key} must be positive")))?;
+    // Table 11: `/Rows` 0 is the same as an absent `/Rows` — the height is
+    // not predetermined — and the caller sizes from `/Height` as it does
+    // for an absent one.
+    if actual == 0 && key == "Rows" {
+        return Ok(());
+    }
+    if actual == 0 {
+        return Err(Error::Image(format!("CCITT {what} /DecodeParms /{key} must be positive")));
+    }
+    if actual != expected {
+        return Err(Error::Image(format!(
+            "CCITT {what} /DecodeParms /{key} {actual} does not match image dimension {expected}"
+        )));
+    }
+    Ok(())
+}
+
+/// The `/DecodeParms` dictionary a CCITT filter's parameters live in.
+///
+/// §7.3.10 lets any object be an indirect reference and `/DecodeParms` routinely
+/// is, so callers pass the **resolved** object. A filter array carries one
+/// dictionary per filter; the first dictionary is the one
+/// [`extract_ccitt_params_with_width`] reads, so it is the one validated.
+pub fn ccitt_decode_parms_dict(
+    params_obj: Option<&Object>,
+) -> Option<&std::collections::HashMap<String, Object>> {
+    match params_obj? {
+        Object::Dictionary(dict) => Some(dict),
+        Object::Array(entries) => entries.iter().filter_map(Object::as_dict).next(),
+        _ => None,
+    }
 }
 
 /// Extract CCITT-specific decode parameters from a DecodeParms object.
@@ -394,6 +659,7 @@ fn extract_decode_params(params_obj: Option<&Object>) -> Option<crate::decoders:
 /// - /EndOfLine: Include EOL code (default false)
 /// - /EncodedByteAlign: Byte-aligned encoding (default false)
 /// - /EndOfBlock: Include RTC code (default true)
+/// - /DamagedRowsBeforeError: Damaged rows tolerated (default 0)
 pub fn extract_ccitt_params(params_obj: Option<&Object>) -> Option<crate::decoders::CcittParams> {
     extract_ccitt_params_with_width(params_obj, None)
 }
@@ -414,13 +680,13 @@ pub fn extract_ccitt_params_with_width(
     params_obj: Option<&Object>,
     image_width: Option<u32>,
 ) -> Option<crate::decoders::CcittParams> {
-    let dict = match params_obj? {
-        Object::Dictionary(d) => d,
-        Object::Array(arr) => {
-            // For array, take the first non-null dictionary
-            arr.iter().filter_map(|obj| obj.as_dict()).next()?
-        },
-        _ => return None,
+    // Table 11: every parameter is optional, so no /DecodeParms (or a null
+    // entry for this filter) means all the defaults.
+    let empty = std::collections::HashMap::new();
+    let dict = match params_obj {
+        Some(Object::Dictionary(d)) => d,
+        Some(Object::Array(arr)) => arr.iter().find_map(|obj| obj.as_dict()).unwrap_or(&empty),
+        _ => &empty,
     };
 
     // Extract CCITT parameters with PDF defaults.
@@ -428,17 +694,21 @@ pub fn extract_ccitt_params_with_width(
     // not Group 4 (-2) or mixed Group 3/4 (K > 0).
     let k = dict.get("K").and_then(|obj| obj.as_integer()).unwrap_or(0); // Default: Group 3, 1-D
 
+    // Table 11: positive integers. One out of range is kept as the largest
+    // value, which the decoder refuses, rather than wrapped onto a small one.
     let columns = dict
         .get("Columns")
         .and_then(|obj| obj.as_integer())
-        .map(|v| v as u32)
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
         .or(image_width)
-        .unwrap_or(1);
+        .unwrap_or(1728); // Table 11's default
 
+    // Table 11: 0, like an absent /Rows, is a height not predetermined.
     let rows = dict
         .get("Rows")
         .and_then(|obj| obj.as_integer())
-        .map(|v| v as u32);
+        .filter(|&v| v != 0)
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX));
 
     let black_is_1 = dict
         .get("BlackIs1")
@@ -460,6 +730,11 @@ pub fn extract_ccitt_params_with_width(
         .and_then(|obj| obj.as_bool())
         .unwrap_or(true); // PDF default: RTC code present
 
+    let damaged_rows_before_error = dict
+        .get("DamagedRowsBeforeError")
+        .and_then(|obj| obj.as_integer())
+        .map_or(0, |v| u32::try_from(v).unwrap_or(0)); // PDF default: 0
+
     Some(crate::decoders::CcittParams {
         k,
         columns,
@@ -468,6 +743,7 @@ pub fn extract_ccitt_params_with_width(
         end_of_line,
         encoded_byte_align,
         end_of_block,
+        damaged_rows_before_error,
     })
 }
 
@@ -475,6 +751,87 @@ pub fn extract_ccitt_params_with_width(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// A dictionary where a stream is expected reads as an empty stream and
+    /// is reported with its object number.
+    #[test]
+    fn test_a_dictionary_read_as_a_stream_is_reported_with_its_object() {
+        let _ = crate::extractors::warnings::drain_global_warnings();
+        let dict = Object::Dictionary(HashMap::new());
+        assert_eq!(dict.decode_stream_data_with_decryption(None, 7, 0).unwrap(), b"");
+        let warnings = crate::extractors::warnings::drain_global_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.message.starts_with("object 7 0 is a dictionary")),
+            "{warnings:?}"
+        );
+    }
+
+    /// An image's dictionary keeps the image filters for the image path.
+    #[test]
+    fn test_image_streams_are_recognised() {
+        let d = |pairs: &[(&str, Object)]| -> HashMap<String, Object> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect()
+        };
+        assert!(is_image_stream(&d(&[("Subtype", Object::Name("Image".into()))])));
+        assert!(is_image_stream(&d(&[
+            ("Width", Object::Integer(1)),
+            ("Height", Object::Integer(1))
+        ])));
+        assert!(is_image_stream(&d(&[("W", Object::Integer(1)), ("H", Object::Integer(1))])));
+        assert!(is_image_stream(&d(&[("ImageMask", Object::Boolean(true))])));
+        assert!(!is_image_stream(&d(&[("Type", Object::Name("EmbeddedFile".into()))])));
+    }
+
+    /// A JBIG2 stream that is not an image is refused, not passed through.
+    #[test]
+    fn test_jbig2_on_a_stream_that_is_not_an_image_is_refused() {
+        let dict: HashMap<String, Object> =
+            [("Filter".to_string(), Object::Name("JBIG2Decode".into()))]
+                .into_iter()
+                .collect();
+        let s = Object::Stream {
+            dict,
+            data: vec![0u8; 4].into(),
+        };
+        assert!(matches!(s.decode_stream_data(), Err(Error::UnsupportedFilter(_))));
+    }
+
+    /// Table 11: `/DamagedRowsBeforeError` is read, defaulting to 0.
+    #[test]
+    fn test_ccitt_damaged_rows_before_error_is_read() {
+        let mut dict = HashMap::new();
+        dict.insert("EndOfLine".to_string(), Object::Boolean(true));
+        dict.insert("DamagedRowsBeforeError".to_string(), Object::Integer(3));
+        let params = extract_ccitt_params(Some(&Object::Dictionary(dict))).unwrap();
+        assert_eq!(params.damaged_rows_before_error, 3);
+        let params = extract_ccitt_params(Some(&Object::Dictionary(HashMap::new()))).unwrap();
+        assert_eq!(params.damaged_rows_before_error, 0);
+    }
+
+    /// Table 5: a stream whose dictionary has /F keeps its data in an
+    /// external file, and "the bytes between stream and endstream shall be
+    /// ignored". Those bytes were decoded as if they were the stream.
+    #[test]
+    fn test_an_external_file_stream_is_not_decoded_from_its_in_file_bytes() {
+        let mut dict = std::collections::HashMap::new();
+        dict.insert("F".to_string(), Object::String(b"data.bin".to_vec()));
+        dict.insert("Length".to_string(), Object::Integer(11));
+        let stream = Object::Stream {
+            dict,
+            data: bytes::Bytes::from_static(b"placeholder"),
+        };
+        match stream.decode_stream_data_with_decryption(None, 1, 0) {
+            Err(crate::error::Error::Unsupported(msg)) => {
+                assert!(msg.contains("external"), "{msg}")
+            },
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
 
     #[test]
     fn test_object_integer() {
@@ -661,28 +1018,119 @@ mod tests {
         assert!(decoded.is_empty());
     }
 
-    #[test]
-    fn test_extract_filter_names_single() {
-        let filter = Object::Name("FlateDecode".to_string());
-        let names = extract_filter_names(&filter);
-        assert_eq!(names, vec!["FlateDecode"]);
+    /// A stream dictionary with `/Filter` and, optionally, `/DecodeParms`.
+    fn stream_dict(filter: Object, parms: Option<Object>) -> HashMap<String, Object> {
+        let mut d = HashMap::new();
+        d.insert("Filter".to_string(), filter);
+        if let Some(p) = parms {
+            d.insert("DecodeParms".to_string(), p);
+        }
+        d
+    }
+
+    fn name(n: &str) -> Object {
+        Object::Name(n.to_string())
+    }
+
+    fn predictor(p: i64, columns: i64) -> Object {
+        let mut d = HashMap::new();
+        d.insert("Predictor".to_string(), Object::Integer(p));
+        d.insert("Columns".to_string(), Object::Integer(columns));
+        Object::Dictionary(d)
     }
 
     #[test]
-    fn test_extract_filter_names_array() {
-        let filter = Object::Array(vec![
-            Object::Name("ASCII85Decode".to_string()),
-            Object::Name("FlateDecode".to_string()),
-        ]);
-        let names = extract_filter_names(&filter);
+    fn test_filter_chain_single_name() {
+        let chain = filter_chain(&stream_dict(name("FlateDecode"), None)).unwrap();
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].0, "FlateDecode");
+        assert!(chain[0].1.is_none());
+    }
+
+    #[test]
+    fn test_filter_chain_array_keeps_order() {
+        let chain = filter_chain(&stream_dict(
+            Object::Array(vec![name("ASCII85Decode"), name("FlateDecode")]),
+            None,
+        ))
+        .unwrap();
+        let names: Vec<&str> = chain.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, vec!["ASCII85Decode", "FlateDecode"]);
     }
 
+    /// Table 5: `/Filter` is a name or an array of names; anything else is an
+    /// error, not an empty pipeline that would hand back the encoded bytes.
     #[test]
-    fn test_extract_filter_names_invalid() {
-        let filter = Object::Integer(42);
-        let names = extract_filter_names(&filter);
-        assert!(names.is_empty());
+    fn test_filter_chain_refuses_a_filter_that_is_not_a_name() {
+        assert!(filter_chain(&stream_dict(Object::Integer(42), None)).is_err());
+        assert!(filter_chain(&stream_dict(
+            Object::Array(vec![name("FlateDecode"), Object::Integer(42)]),
+            None,
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn test_filter_chain_empty_or_null_filter_is_no_pipeline() {
+        assert!(filter_chain(&stream_dict(Object::Array(vec![]), None))
+            .unwrap()
+            .is_empty());
+        assert!(filter_chain(&stream_dict(Object::Null, None))
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Table 5: an array of parameters pairs with the filters by position.
+    #[test]
+    fn test_decode_parms_array_pairs_by_position() {
+        let chain = filter_chain(&stream_dict(
+            Object::Array(vec![name("ASCIIHexDecode"), name("FlateDecode")]),
+            Some(Object::Array(vec![Object::Dictionary(HashMap::new()), predictor(12, 5)])),
+        ))
+        .unwrap();
+        assert_eq!(chain[0].1.as_ref().map(|p| p.predictor), Some(1));
+        let flate = chain[1].1.as_ref().expect("the Flate filter's parameters");
+        assert_eq!((flate.predictor, flate.columns), (12, 5));
+    }
+
+    #[test]
+    fn test_decode_parms_null_entry_is_no_parameters() {
+        let chain = filter_chain(&stream_dict(
+            Object::Array(vec![name("ASCII85Decode"), name("FlateDecode")]),
+            Some(Object::Array(vec![Object::Null, predictor(15, 640)])),
+        ))
+        .unwrap();
+        assert!(chain[0].1.is_none());
+        assert_eq!(chain[1].1.as_ref().map(|p| p.columns), Some(640));
+    }
+
+    /// A single dictionary with several filters (outside Table 5) goes to the
+    /// filter that takes predictor parameters.
+    #[test]
+    fn test_single_decode_parms_dictionary_with_several_filters() {
+        let chain = filter_chain(&stream_dict(
+            Object::Array(vec![name("ASCII85Decode"), name("FlateDecode")]),
+            Some(predictor(12, 5)),
+        ))
+        .unwrap();
+        assert!(chain[0].1.is_none());
+        assert_eq!(chain[1].1.as_ref().map(|p| p.predictor), Some(12));
+    }
+
+    #[test]
+    fn test_decode_parms_for_filter_finds_its_position() {
+        let mut ccitt = HashMap::new();
+        ccitt.insert("K".to_string(), Object::Integer(-1));
+        let dict = stream_dict(
+            Object::Array(vec![name("ASCII85Decode"), name("CCITTFaxDecode")]),
+            Some(Object::Array(vec![
+                Object::Dictionary(HashMap::new()),
+                Object::Dictionary(ccitt),
+            ])),
+        );
+        let p = decode_parms_for_filter(&dict, &["CCITTFaxDecode", "CCF"]).unwrap();
+        assert_eq!(p.get("K"), Some(&Object::Integer(-1)));
+        assert!(decode_parms_for_filter(&dict, &["JBIG2Decode"]).is_none());
     }
 
     // ---- Tests for type_name ----
@@ -826,53 +1274,11 @@ mod tests {
         assert_eq!(a.id, 10);
     }
 
-    // ---- Tests for extract_filter_names edge cases ----
+    // ---- Tests for predictor_params ----
 
     #[test]
-    fn test_extract_filter_names_array_with_non_names() {
-        let filter = Object::Array(vec![
-            Object::Name("FlateDecode".to_string()),
-            Object::Integer(42),
-            Object::Name("LZWDecode".to_string()),
-        ]);
-        let names = extract_filter_names(&filter);
-        assert_eq!(names, vec!["FlateDecode", "LZWDecode"]);
-    }
-
-    #[test]
-    fn test_extract_filter_names_empty_array() {
-        let filter = Object::Array(vec![]);
-        let names = extract_filter_names(&filter);
-        assert!(names.is_empty());
-    }
-
-    #[test]
-    fn test_extract_filter_names_null() {
-        let filter = Object::Null;
-        let names = extract_filter_names(&filter);
-        assert!(names.is_empty());
-    }
-
-    #[test]
-    fn test_extract_filter_names_boolean() {
-        let filter = Object::Boolean(true);
-        let names = extract_filter_names(&filter);
-        assert!(names.is_empty());
-    }
-
-    // ---- Tests for extract_decode_params ----
-
-    #[test]
-    fn test_extract_decode_params_none() {
-        let result = extract_decode_params(None);
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_extract_decode_params_defaults() {
-        // Empty dictionary should yield default params
-        let dict = Object::Dictionary(HashMap::new());
-        let result = extract_decode_params(Some(&dict)).unwrap();
+    fn test_predictor_params_defaults() {
+        let result = predictor_params(&HashMap::new()).unwrap();
         assert_eq!(result.predictor, 1);
         assert_eq!(result.columns, 1);
         assert_eq!(result.colors, 1);
@@ -880,14 +1286,13 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_decode_params_custom_values() {
+    fn test_predictor_params_custom_values() {
         let mut d = HashMap::new();
         d.insert("Predictor".to_string(), Object::Integer(12));
         d.insert("Columns".to_string(), Object::Integer(800));
         d.insert("Colors".to_string(), Object::Integer(3));
         d.insert("BitsPerComponent".to_string(), Object::Integer(16));
-        let dict = Object::Dictionary(d);
-        let result = extract_decode_params(Some(&dict)).unwrap();
+        let result = predictor_params(&d).unwrap();
         assert_eq!(result.predictor, 12);
         assert_eq!(result.columns, 800);
         assert_eq!(result.colors, 3);
@@ -895,52 +1300,32 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_decode_params_from_array() {
-        // Array of dictionaries - should take the first non-null
-        let mut d = HashMap::new();
-        d.insert("Predictor".to_string(), Object::Integer(15));
-        d.insert("Columns".to_string(), Object::Integer(640));
-        let dict = Object::Dictionary(d);
-        let arr = Object::Array(vec![dict]);
-        let result = extract_decode_params(Some(&arr)).unwrap();
-        assert_eq!(result.predictor, 15);
-        assert_eq!(result.columns, 640);
+    fn test_decode_parms_array_shorter_than_the_filters_leaves_the_rest_bare() {
+        let chain = filter_chain(&stream_dict(
+            Object::Array(vec![name("ASCII85Decode"), name("FlateDecode")]),
+            Some(Object::Array(vec![])),
+        ))
+        .unwrap();
+        assert!(chain.iter().all(|(_, p)| p.is_none()));
     }
 
     #[test]
-    fn test_extract_decode_params_invalid_type() {
-        let obj = Object::Integer(42);
-        let result = extract_decode_params(Some(&obj));
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_extract_decode_params_null_object() {
-        let obj = Object::Null;
-        let result = extract_decode_params(Some(&obj));
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_extract_decode_params_empty_array() {
-        let arr = Object::Array(vec![]);
-        let result = extract_decode_params(Some(&arr));
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_extract_decode_params_array_with_only_non_dicts() {
-        let arr = Object::Array(vec![Object::Integer(1), Object::Null]);
-        let result = extract_decode_params(Some(&arr));
-        assert!(result.is_none());
+    fn test_decode_parms_entries_that_are_not_dictionaries_are_no_parameters() {
+        let chain = filter_chain(&stream_dict(
+            Object::Array(vec![name("ASCII85Decode"), name("FlateDecode")]),
+            Some(Object::Array(vec![Object::Integer(1), Object::Null])),
+        ))
+        .unwrap();
+        assert!(chain.iter().all(|(_, p)| p.is_none()));
     }
 
     // ---- Tests for extract_ccitt_params ----
 
     #[test]
     fn test_extract_ccitt_params_none() {
-        let result = extract_ccitt_params(None);
-        assert!(result.is_none());
+        // Table 11: no /DecodeParms is every default.
+        let result = extract_ccitt_params(None).unwrap();
+        assert_eq!((result.k, result.columns), (0, 1728));
     }
 
     #[test]
@@ -948,7 +1333,7 @@ mod tests {
         let dict = Object::Dictionary(HashMap::new());
         let result = extract_ccitt_params(Some(&dict)).unwrap();
         assert_eq!(result.k, 0); // ISO 32000-1 Table 11 default: Group 3, 1-D
-        assert_eq!(result.columns, 1);
+        assert_eq!(result.columns, 1728);
         assert!(result.rows.is_none());
         assert!(!result.black_is_1);
         assert!(!result.end_of_line);
@@ -977,11 +1362,27 @@ mod tests {
         assert!(!result.end_of_block);
     }
 
+    /// Table 11: `/Rows 0` means the height is not predetermined, as an
+    /// absent `/Rows` does; it is not an error.
+    #[test]
+    fn test_ccitt_rows_zero_is_not_predetermined() {
+        let d = HashMap::from([
+            ("K".to_string(), Object::Integer(-1)),
+            ("Columns".to_string(), Object::Integer(8)),
+            ("Rows".to_string(), Object::Integer(0)),
+        ]);
+        assert!(validate_ccitt_dimension(Some(&d), "Rows", 1, "image").is_ok());
+        let result = extract_ccitt_params(Some(&Object::Dictionary(d))).unwrap();
+        assert_eq!(result.rows, None);
+    }
+
     #[test]
     fn test_extract_ccitt_params_invalid_type() {
+        // A /DecodeParms that is not a dictionary gives no parameters, so
+        // each takes its Table 11 default.
         let obj = Object::Integer(42);
-        let result = extract_ccitt_params(Some(&obj));
-        assert!(result.is_none());
+        let result = extract_ccitt_params(Some(&obj)).unwrap();
+        assert_eq!((result.k, result.columns), (0, 1728));
     }
 
     #[test]
@@ -1016,18 +1417,30 @@ mod tests {
         assert_eq!(result.columns, 1000);
     }
 
+    /// Table 11: no /DecodeParms means every default, with the image's
+    /// width as /Columns.
     #[test]
     fn test_extract_ccitt_params_with_width_none_params() {
-        let result = extract_ccitt_params_with_width(None, Some(200));
-        assert!(result.is_none());
+        let result = extract_ccitt_params_with_width(None, Some(200)).unwrap();
+        assert_eq!(result.k, 0);
+        assert_eq!(result.columns, 200);
+        assert_eq!(result.rows, None);
+        assert!(!result.black_is_1 && !result.end_of_line && !result.encoded_byte_align);
+        assert!(result.end_of_block);
     }
 
+    /// Table 11: /Columns defaults to 1728 when nothing else gives it.
     #[test]
     fn test_extract_ccitt_params_with_width_no_override_no_columns() {
-        // Neither Columns nor width override: should default to 1
         let dict = Object::Dictionary(HashMap::new());
         let result = extract_ccitt_params_with_width(Some(&dict), None).unwrap();
-        assert_eq!(result.columns, 1);
+        assert_eq!(result.columns, 1728);
+        assert_eq!(
+            extract_ccitt_params_with_width(Some(&Object::Null), None)
+                .unwrap()
+                .columns,
+            1728
+        );
     }
 
     // ---- Tests for decode_stream_data_with_decryption ----
@@ -1200,7 +1613,7 @@ mod tests {
 
     #[test]
     fn test_encode_pdf_text_string_portuguese_accents() {
-        // "Lógico" from issue #402
+        // "Lógico" from an earlier report
         let bytes = encode_pdf_text_string("Lógico");
         // L=0x4C  ó=0xF3  g=0x67  i=0x69  c=0x63  o=0x6F
         assert_eq!(bytes, vec![0x4C, 0xF3, 0x67, 0x69, 0x63, 0x6F]);
@@ -1208,12 +1621,13 @@ mod tests {
 
     #[test]
     fn test_encode_pdf_text_string_all_latin1_supplement() {
-        // Verify every character U+0080–U+00FF maps to its code-point byte
-        for cp in 0x80_u32..=0xFF {
-            let ch = char::from_u32(cp).unwrap();
+        // Every character U+00A1–U+00FF but U+00AD has the same code in
+        // PDFDocEncoding (Annex D.2) and is written as that one byte.
+        for cp in (0xA1_u8..=0xFF).filter(|&cp| cp != 0xAD) {
+            let ch = char::from(cp);
             let s: String = ch.into();
             let bytes = encode_pdf_text_string(&s);
-            assert_eq!(bytes, vec![cp as u8], "failed for U+{:04X}", cp);
+            assert_eq!(bytes, vec![cp], "failed for U+{:04X}", cp);
         }
     }
 

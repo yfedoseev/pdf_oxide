@@ -77,11 +77,11 @@ fn text_of(pdf: &[u8]) -> String {
     doc.extract_text(0).expect("page extracts")
 }
 
-/// The measured geometry from the page that exposed this: two 7.24 pt labels
-/// 7.97 pt apart, the upper one starting 0.02 pt after the lower one ends.
+/// The shape that exposed this: two 7 pt labels 8 pt apart, the upper one
+/// starting where the lower one ends.
 #[test]
 fn stacked_labels_a_line_apart_do_not_concatenate() {
-    let pdf = two_run_page(("Latency", 417.34, 650.76, 7.24), ("Efficiency", 442.31, 658.73, 7.24));
+    let pdf = two_run_page(("Latency", 400.0, 650.0, 7.0), ("Efficiency", 424.6, 658.0, 7.0));
     let text = text_of(&pdf);
     assert!(
         !text.contains("LatencyEfficiency") && !text.contains("EfficiencyLatency"),
@@ -107,13 +107,12 @@ fn test_superscript_stays_attached_to_its_word() {
     );
 }
 
-/// A footnote marker raised over a same-size comma. Measured from the page
-/// that exposed the over-split: the comma and the marker are both 7.04 pt and
-/// the marker sits 5.78 pt higher — 0.82 em, which an earlier 0.8 em bound
-/// treated as a line advance. It is a decoration of the line, not a new one.
+/// A footnote marker raised over a same-size comma: the comma and the marker
+/// are both 10 pt and the marker sits 8.2 pt higher — 0.82 em, which an
+/// earlier 0.8 em bound treated as a line advance. It is a decoration of the line, not a new one.
 #[test]
 fn test_footnote_marker_over_a_small_comma_stays_on_its_line() {
-    let pdf = two_run_page((",", 318.05, 550.26, 7.04), ("*", 320.20, 556.04, 7.04));
+    let pdf = two_run_page((",", 300.0, 550.0, 10.0), ("*", 303.0, 558.2, 10.0));
     let text = text_of(&pdf);
     assert!(
         !text.contains(",\n*") && !text.trim_end().ends_with(','),

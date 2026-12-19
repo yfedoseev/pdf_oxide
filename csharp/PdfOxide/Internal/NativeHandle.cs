@@ -38,6 +38,61 @@ namespace PdfOxide.Internal
         }
 
         /// <summary>
+        /// This handle, owning its pointer with <paramref name="free"/>: a handle the
+        /// marshaller built for an import's result has no free function, so disposing it
+        /// (or its finalizer) freed nothing. Its pointer moves to a new handle that frees
+        /// it with <paramref name="free"/>, and this one is left invalid, so the pointer is
+        /// freed exactly once. A handle that already frees its pointer, or holds none, is
+        /// returned as it is.
+        /// </summary>
+        internal NativeHandle Owning(Action<IntPtr> free)
+        {
+            ArgumentNullException.ThrowIfNull(free);
+            if (_finalizer != null || IsInvalid || IsClosed)
+            {
+                return this;
+            }
+            var owned = new NativeHandle(handle, free);
+            SetHandleAsInvalid();
+            ReleasesForTests.Owned();
+            return owned;
+        }
+
+        /// <summary>
+        /// The pointer, held for the length of a native call: the handle is not released
+        /// (by its finalizer or a concurrent Dispose) until the returned lease is
+        /// disposed, so a raw pointer passed to the native side stays valid for the call.
+        /// </summary>
+        internal Lease LeasePointer() => new Lease(this);
+
+        /// <summary>A reference held on a <see cref="NativeHandle"/>; disposing it releases it.</summary>
+        internal readonly struct Lease : IDisposable
+        {
+            private readonly NativeHandle _owner;
+            private readonly bool _added;
+
+            internal Lease(NativeHandle owner)
+            {
+                ObjectDisposedException.ThrowIf(owner.IsInvalid || owner.IsClosed, owner);
+                _owner = owner;
+                bool added = false;
+                owner.DangerousAddRef(ref added);
+                _added = added;
+            }
+
+            /// <summary>The pointer, valid until this lease is disposed.</summary>
+            internal IntPtr Ptr => _owner.DangerousGetHandle();
+
+            public void Dispose()
+            {
+                if (_added)
+                {
+                    _owner.DangerousRelease();
+                }
+            }
+        }
+
+        /// <summary>
         /// Gets the underlying pointer value.
         /// </summary>
         /// <value>The native pointer.</value>
@@ -69,6 +124,7 @@ namespace PdfOxide.Internal
                 try
                 {
                     _finalizer(handle);
+                    ReleasesForTests.Released();
                 }
                 catch
                 {
@@ -80,5 +136,23 @@ namespace PdfOxide.Internal
             }
             return true;
         }
+    }
+
+    /// <summary>
+    /// Counts the native pointers handed to an owning handle and freed by one, so a test
+    /// can see a dispose free its pointer.
+    /// </summary>
+    internal static class ReleasesForTests
+    {
+        private static long _owned;
+        private static long _released;
+
+        internal static long OwnedCount => System.Threading.Interlocked.Read(ref _owned);
+
+        internal static long ReleasedCount => System.Threading.Interlocked.Read(ref _released);
+
+        internal static void Owned() => System.Threading.Interlocked.Increment(ref _owned);
+
+        internal static void Released() => System.Threading.Interlocked.Increment(ref _released);
     }
 }

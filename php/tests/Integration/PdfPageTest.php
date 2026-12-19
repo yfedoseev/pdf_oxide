@@ -29,16 +29,16 @@ final class PdfPageTest extends IntegrationTestCase
         }
     }
 
-    public function testMediaBoxThrowsUntilCAbiLands(): void
+    public function testThePageReadsItsBoxesFromTheDocument(): void
     {
-        // v0.3.55 limitation: no read-side C ABI for page boxes —
-        // `mediaBoxNotYetSupported()` throws BadMethodCall to make the
-        // limitation explicit. Tracked for a follow-up.
         $doc = PdfDocument::open($this->fixture('simple.pdf'));
         try {
             $page = $doc->page(0);
-            $this->expectException(\BadMethodCallException::class);
-            $page->mediaBoxNotYetSupported();
+            self::assertSame($doc->mediaBox(0), $page->mediaBox());
+            self::assertSame($doc->cropBox(0), $page->cropBox());
+            self::assertSame($doc->artBox(0), $page->artBox());
+            self::assertSame($doc->bleedBox(0), $page->bleedBox());
+            self::assertSame($doc->trimBox(0), $page->trimBox());
         } finally {
             $doc->close();
         }

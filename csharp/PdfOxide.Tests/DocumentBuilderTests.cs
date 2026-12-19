@@ -25,7 +25,7 @@ namespace PdfOxide.Tests
             get
             {
                 // The test runner's working directory is something like
-                // .../csharp/PdfOxide.Tests/bin/Release/net8.0/. Walk up
+                // .../csharp/PdfOxide.Tests/bin/Release/net10.0/. Walk up
                 // until we find the repo root (the one with the tests/
                 // directory containing fonts/).
                 var dir = AppContext.BaseDirectory;
@@ -51,6 +51,29 @@ namespace PdfOxide.Tests
             var bytes = builder.Build();
             Assert.StartsWith("%PDF-", System.Text.Encoding.ASCII.GetString(bytes.Take(8).ToArray()));
             Assert.True(bytes.Length > 256);
+        }
+
+        [Fact]
+        public void DocumentBuilder_NamedDestination_ResolvesANamedLink()
+        {
+            using var builder = DocumentBuilder.Create();
+            builder.A4Page()
+                .At(72, 720).Text("Go to the start").LinkNamed("start")
+                .Done();
+            builder.NamedDestination("start", 0);
+            var text = System.Text.Encoding.Latin1.GetString(builder.Build());
+            Assert.Contains("/Dests", text);
+            Assert.Contains("(start)", text);
+        }
+
+        [Fact]
+        public void DocumentBuilder_NamedLinkWithoutItsDestination_FailsTheBuild()
+        {
+            using var builder = DocumentBuilder.Create();
+            builder.A4Page()
+                .At(72, 720).Text("Dangling").LinkNamed("missing")
+                .Done();
+            Assert.ThrowsAny<Exception>(() => builder.Build());
         }
 
         [Fact]
@@ -281,7 +304,7 @@ namespace PdfOxide.Tests
             return new TempFile(path);
         }
 
-        // ── Issue #401 regression tests ───────────────────────────────────────
+        // ── Encrypted embedded-font regression tests ─────────────────────────────
 
         /// <summary>
         /// Verifies that <see cref="DocumentBuilder.SaveEncrypted"/> writes all
@@ -289,7 +312,7 @@ namespace PdfOxide.Tests
         /// into the encrypted output when an embedded TrueType font is used.
         ///
         /// Strategy: the embedded DejaVu font program is several KB even after
-        /// subsetting. Without the fix (issue #401) those sub-objects are silently
+        /// subsetting. Without the fix those sub-objects are silently
         /// dropped and the file barely differs from a base-14-font encrypted PDF.
         /// With the fix the embedded-font file must be ≥10 KB larger.
         /// </summary>
@@ -336,7 +359,7 @@ namespace PdfOxide.Tests
             var diff = ttfSize - simpleSize;
             Assert.True(
                 diff >= 5_000,
-                $"issue #401: embedded-font encrypted PDF ({ttfSize} B) is not " +
+                $"Embedded-font encrypted PDF ({ttfSize} B) is not " +
                 $"substantially larger than simple encrypted PDF ({simpleSize} B); " +
                 $"diff={diff} B — font sub-objects likely missing from encrypted output");
         }
@@ -366,7 +389,7 @@ namespace PdfOxide.Tests
             // from "missing" (no-font output is <2 KB).
             Assert.True(
                 bytes.Length > 8_000,
-                $"issue #401: ToBytesEncrypted embedded-font result ({bytes.Length} B) " +
+                $"ToBytesEncrypted embedded-font result ({bytes.Length} B) " +
                 "is too small; font sub-objects likely missing from encrypted output");
         }
 

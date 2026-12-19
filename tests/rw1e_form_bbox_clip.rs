@@ -119,7 +119,7 @@ fn in_bbox_form_label_duplicating_page_word_is_kept() {
 fn out_of_bbox_form_text_is_clipped_from_the_char_layer_too() {
     let doc = PdfDocument::from_bytes(form_bbox_pdf()).expect("parse");
     let chars: String = doc
-        .extract_chars(0)
+        .extract_visible_chars(0)
         .expect("extract_chars")
         .iter()
         .map(|c| c.char)
@@ -145,7 +145,7 @@ fn char_layer_and_text_layer_agree_on_clipped_form_content() {
     let doc = PdfDocument::from_bytes(form_bbox_pdf()).expect("parse");
     let text = doc.extract_text(0).expect("extract_text");
     let chars: String = doc
-        .extract_chars(0)
+        .extract_visible_chars(0)
         .expect("extract_chars")
         .iter()
         .map(|c| c.char)
@@ -161,28 +161,15 @@ fn char_layer_and_text_layer_agree_on_clipped_form_content() {
     }
 }
 
-/// Two pages of different sizes, where the wrapper escape must reach
-/// OPPOSITE verdicts per page.
-///
-/// The clip has an escape: a form whose clip area is >= 60% of the page is a
-/// content wrapper, not a figure, so its marks are kept unclipped
-/// (`clip_area >= 0.6 * page_area`, measured against the page's MediaBox).
-/// Resolving "the page" needs the page index the extractor was given.
-///
-/// Page 0 is 1224x1584. Page 1 is 612x792 — a quarter of the area. Page 1's
-/// form has /BBox [0 0 560 740], which is 85% of page 1 (a wrapper: keep) but
-/// only 21% of page 0 (a figure: clip). The form paints one run OUTSIDE its
-/// own BBox, so the two verdicts produce visibly different output.
-///
-/// Without the page index, page 1 is measured against page 0 and the escape
-/// reaches the figure verdict, clipping away content a conformant renderer
-/// paints.
+/// Two pages of different sizes. Page 1's form has /BBox [0 0 560 740], 85%
+/// of page 1 and 21% of page 0, and paints one run outside its own box: a
+/// form is clipped to its box whatever share of the page it covers (Table
+/// 95), so that run is hidden on page 1 as on any page.
 fn two_pages_different_sizes_pdf() -> Vec<u8> {
     let p0_content = b"BT /F1 10 Tf 1 0 0 1 50 1500 Tm (LargePageBody) Tj ET\n";
     let p1_content = b"BT /F1 10 Tf 1 0 0 1 50 60 Tm (SmallPageBody) Tj ET\n\
                        q 1 0 0 1 0 0 cm /Fm1 Do Q\n";
-    // Painted OUTSIDE the form's own /BBox (y=760 > 740): kept only if the
-    // wrapper escape fires, which requires page 1's own MediaBox.
+    // Painted OUTSIDE the form's own /BBox (y=760 > 740): hidden.
     let f1_content = b"BT /F1 10 Tf 1 0 0 1 40 760 Tm (WrapperOutsideBBox) Tj ET\n";
 
     let mut buf: Vec<u8> = Vec::new();
@@ -241,18 +228,18 @@ fn two_pages_different_sizes_pdf() -> Vec<u8> {
 }
 
 #[test]
-fn wrapper_escape_uses_each_pages_own_mediabox_not_page_zeros() {
+fn test_a_page_covering_form_clips_its_text_on_a_page_of_any_size() {
     let doc = PdfDocument::from_bytes(two_pages_different_sizes_pdf()).expect("parse");
     let chars: String = doc
-        .extract_chars(1)
+        .extract_visible_chars(1)
         .expect("extract_chars")
         .iter()
         .map(|c| c.char)
         .collect();
     assert!(chars.contains("SmallPageBody"), "page 1 body lost:\n{chars}");
     assert!(
-        chars.contains("WrapperOutsideBBox"),
-        "page 1's near-full-page wrapper was clipped — the >=60% escape measured \
-         its form against page 0's MediaBox instead of page 1's:\n{chars}"
+        !chars.contains("WrapperOutsideBBox"),
+        "text outside a form's /BBox was read; Table 95 clips a form to its box \
+         whatever share of the page it covers:\n{chars}"
     );
 }

@@ -1,11 +1,11 @@
-//! Regression tests for GitHub issue #307.
+//! Regression tests for GitHub an earlier report.
 //!
 //! Text rendered as garbled symbols when system fonts are missing.
 //! The font parsing failure was silent, and the fallback font list
 //! lacked common Linux alternatives.
 
 use pdf_oxide::document::PdfDocument;
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+use pdf_oxide::editor::{DocumentEditor, SaveOptions};
 use tempfile::tempdir;
 
 /// Create a minimal PDF with a Type1 font and text content.

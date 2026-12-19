@@ -1,13 +1,14 @@
 .{
     .name = .pdf_oxide,
-    .version = "0.3.78",
+    .version = "0.3.79",
     .fingerprint = 0x991319f35cdc7f8a,
-    .minimum_zig_version = "0.15.0",
+    .minimum_zig_version = "0.17.0",
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "lib",
         "examples",
         "README.md",
+        "LICENSE",
     },
 }

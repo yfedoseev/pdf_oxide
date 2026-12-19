@@ -1,4 +1,4 @@
-//! Regression tests for issue #386 — `DocumentBuilder` encryption.
+//! Regression tests for `DocumentBuilder` encryption.
 //!
 //! v0.3.37 had `Pdf::save_encrypted` but it only worked for PDFs
 //! *opened* via `DocumentEditor` (see
@@ -15,7 +15,7 @@
 
 use pdf_oxide::editor::{EncryptionAlgorithm, EncryptionConfig, Permissions};
 use pdf_oxide::writer::{DocumentBuilder, DocumentMetadata, PageSize};
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 use pdf_oxide::PdfDocument;
 use std::fs;
 use tempfile::tempdir;
@@ -37,7 +37,7 @@ fn save_encrypted_produces_aes256_encrypt_dict() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("out.pdf");
 
-    make_builder("confidential content for #386")
+    make_builder("confidential content for the encryption test")
         .save_encrypted(&path, "userpw", "ownerpw")
         .expect("save_encrypted should succeed");
 
@@ -71,7 +71,7 @@ fn to_bytes_encrypted_includes_encrypt_dict() {
 }
 
 /// `save_with_encryption` honours a custom algorithm choice.
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 #[test]
 fn save_with_encryption_respects_aes128_config() {
     let dir = tempdir().unwrap();
@@ -129,8 +129,8 @@ fn save_with_encryption_respects_restricted_permissions() {
 }
 
 /// Encrypting a document that also embeds a custom font exercises both
-/// v0.3.38 changes end to end: #385 (font subsetting) produces the
-/// bytes, #386 (encryption) wraps them. This guards against any
+/// changes end to end: font subsetting produces the
+/// bytes, encryption wraps them. This guards against any
 /// layering bug where the encryption path re-parses the build output
 /// and fails to handle the new content-stream ops.
 #[test]
@@ -183,7 +183,7 @@ fn save_encrypted_works_with_embedded_font_subsetting() {
     );
 }
 
-// ── Content round-trip tests (issue #401) ─────────────────────────────────
+// ── Content round-trip tests ─────────────────────────────────
 //
 // These tests confirm that content is READABLE after encryption, not just
 // that the /Encrypt dictionary is structurally present.  They were all RED
@@ -192,7 +192,7 @@ fn save_encrypted_works_with_embedded_font_subsetting() {
 
 /// Helper: open an encrypted PDF with the given password and extract text
 /// from page 0. Returns the extracted string.
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 fn open_encrypted_and_extract(path: &std::path::Path, password: &str) -> String {
     let doc = PdfDocument::open(path).expect("encrypted PDF should open");
     let authenticated = doc
@@ -204,7 +204,7 @@ fn open_encrypted_and_extract(path: &std::path::Path, password: &str) -> String 
 }
 
 /// Helper: write encrypted bytes to a temp file and open+extract.
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 fn bytes_open_encrypted_and_extract(bytes: &[u8], password: &str) -> String {
     let dir = tempdir().unwrap();
     let path = dir.path().join("from_bytes.pdf");
@@ -216,12 +216,12 @@ fn bytes_open_encrypted_and_extract(bytes: &[u8], password: &str) -> String {
 /// Content must survive the encryption round-trip.
 /// Note: AES-256 (V=5, R=6) round-trips require /UE//OE unwrap support
 /// on the read side; use AES-128 (V=4, R=4) which fully round-trips today.
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 #[test]
 fn save_encrypted_content_preserved_ascii() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("ascii_encrypted.pdf");
-    let expected = "Hello from #401 fix";
+    let expected = "Hello from the encryption fix";
 
     let config =
         EncryptionConfig::new("user123", "owner456").with_algorithm(EncryptionAlgorithm::Aes128);
@@ -234,7 +234,7 @@ fn save_encrypted_content_preserved_ascii() {
 }
 
 /// to_bytes_with_encryption (AES-128) must also preserve content end-to-end.
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 #[test]
 fn to_bytes_encrypted_content_preserved() {
     let expected = "bytes round-trip content";
@@ -248,7 +248,7 @@ fn to_bytes_encrypted_content_preserved() {
 }
 
 /// AES-128 round-trip preserves content.
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 #[test]
 fn save_with_encryption_aes128_content_preserved() {
     let dir = tempdir().unwrap();
@@ -269,7 +269,7 @@ fn save_with_encryption_aes128_content_preserved() {
 
 /// Read-only permissions should not prevent content from being readable.
 /// Uses AES-128 which fully round-trips today.
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 #[test]
 fn save_encrypted_read_only_permissions_content_preserved() {
     let dir = tempdir().unwrap();
@@ -292,9 +292,9 @@ fn save_encrypted_read_only_permissions_content_preserved() {
 
 /// Embedded TrueType font — full object graph (DescendantFonts /
 /// FontFile2 / ToUnicode / FontDescriptor) must survive the encryption
-/// pipeline.  This is the core regression for issue #401.
+/// pipeline.  This is the core regression.
 /// Uses AES-128 which fully round-trips today.
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 #[test]
 fn save_encrypted_embedded_ttf_content_preserved() {
     use pdf_oxide::writer::EmbeddedFont;
@@ -307,7 +307,7 @@ fn save_encrypted_embedded_ttf_content_preserved() {
     let font = EmbeddedFont::from_file(Path::new("tests/fixtures/fonts/DejaVuSans.ttf"))
         .expect("DejaVuSans.ttf fixture must be present");
     let mut builder = DocumentBuilder::new()
-        .metadata(DocumentMetadata::new().title("issue-401 regression"))
+        .metadata(DocumentMetadata::new().title("encryption regression"))
         .register_embedded_font("DejaVu", font);
     builder
         .a4_page()
@@ -325,7 +325,7 @@ fn save_encrypted_embedded_ttf_content_preserved() {
     let text = open_encrypted_and_extract(&path, "ttfuser");
     assert!(
         !text.is_empty(),
-        "text extracted from embedded-font encrypted PDF must not be empty (issue #401)"
+        "text extracted from embedded-font encrypted PDF must not be empty"
     );
     assert!(
         text.contains("Hello") || text.contains("embedded") || text.contains("font"),
@@ -334,19 +334,19 @@ fn save_encrypted_embedded_ttf_content_preserved() {
 }
 
 /// Two embedded fonts (regular + bold) with multiple pages — mirrors
-/// the exact scenario from issue #401 as closely as possible without
+/// the exact reported scenario as closely as possible without
 /// requiring Chinese-specific font files in the test fixtures.
 ///
 /// The user reported that `save_with_encryption` with AES-128 produced
 /// a blank PDF when the builder used embedded TrueType fonts.
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 #[test]
 fn two_embedded_fonts_aes128_content_preserved() {
     use pdf_oxide::writer::EmbeddedFont;
     use std::path::Path;
 
     let dir = tempdir().unwrap();
-    let path = dir.path().join("issue_401.pdf");
+    let path = dir.path().join("encrypted_subset.pdf");
 
     // Register two fonts (regular + bold) mirroring the issue report.
     let font_regular = EmbeddedFont::from_file(Path::new("tests/fixtures/fonts/DejaVuSans.ttf"))
@@ -358,7 +358,7 @@ fn two_embedded_fonts_aes128_content_preserved() {
         .register_embedded_font("Regular", font_regular)
         .register_embedded_font("Bold", font_bold);
 
-    // First page: bold heading + regular body, mirroring the issue #401 code.
+    // First page: bold heading + regular body, mirroring the reported code.
     {
         let page = builder.a4_page();
         page.font("Bold", 14.5)
@@ -382,16 +382,17 @@ fn two_embedded_fonts_aes128_content_preserved() {
             .done();
     }
 
-    // Mirror the exact API pattern from issue #401.
+    // Mirror the exact reported API pattern.
     let encryption_config = EncryptionConfig {
         user_password: "123456".to_string(),
         owner_password: "123456".to_string(),
         algorithm: EncryptionAlgorithm::Aes128,
         permissions: Permissions::all(),
+        encrypt_metadata: true,
     };
     builder
         .save_with_encryption(&path, encryption_config)
-        .expect("save_with_encryption should succeed (issue #401)");
+        .expect("save_with_encryption should succeed");
 
     // The encrypted file must exist and contain an /Encrypt dict.
     assert!(path.exists(), "encrypted PDF must be written to disk");
@@ -405,12 +406,12 @@ fn two_embedded_fonts_aes128_content_preserved() {
     let text = open_encrypted_and_extract(&path, "123456");
     assert!(
         !text.is_empty(),
-        "issue #401: content must not be empty after encryption with embedded fonts; \
+        "content must not be empty after encryption with embedded fonts; \
          got empty string — the write_full_to_writer object sweep is broken"
     );
     assert!(
         text.contains("Rust") || text.contains("Performance") || text.contains("Reliability"),
-        "issue #401: extracted text {text:?} should contain recognisable words \
+        "extracted text {text:?} should contain recognisable words \
          from the page content"
     );
 }
@@ -434,9 +435,6 @@ fn save_encrypted_aes256_embedded_font_size_check() {
 
     // Embedded font, AES-256 (same as saveEncrypted in all language bindings)
     let font_path = Path::new("tests/fixtures/fonts/DejaVuSans.ttf");
-    if !font_path.exists() {
-        return; // fixture not available; skip silently
-    }
     let font = EmbeddedFont::from_file(font_path).expect("DejaVuSans.ttf must be loadable");
     let mut ttf_builder = DocumentBuilder::new().register_embedded_font("DejaVu", font);
     ttf_builder
@@ -474,9 +472,6 @@ fn save_encrypted_aes256_ffi_sequence_embedded_font() {
 
     let dir = tempdir().unwrap();
     let font_path = Path::new("tests/fixtures/fonts/DejaVuSans.ttf");
-    if !font_path.exists() {
-        return;
-    }
 
     // Simulate the FFI: create builder, register font, build page, save_encrypted
     let font = EmbeddedFont::from_file(font_path).expect("font");
@@ -524,17 +519,12 @@ fn save_encrypted_aes256_ffi_sequence_embedded_font() {
 /// preserves all objects from the built PDF.
 #[test]
 fn debug_trace_editor_from_bytes_size() {
-    use pdf_oxide::editor::{
-        DocumentEditor, EditableDocument, EncryptionAlgorithm, EncryptionConfig, SaveOptions,
-    };
+    use pdf_oxide::editor::{DocumentEditor, EncryptionAlgorithm, EncryptionConfig, SaveOptions};
     use pdf_oxide::writer::{DocumentBuilder, EmbeddedFont, PageSize};
     use std::path::Path;
 
     let dir = tempdir().unwrap();
     let font_path = Path::new("tests/fixtures/fonts/DejaVuSans.ttf");
-    if !font_path.exists() {
-        return;
-    }
 
     let font = EmbeddedFont::from_file(font_path).expect("font");
     let mut builder = DocumentBuilder::new().register_embedded_font("DejaVu", font);
@@ -581,9 +571,6 @@ fn all_object_ids_returns_complete_set_for_built_pdf() {
     use std::path::Path;
 
     let font_path = Path::new("tests/fixtures/fonts/DejaVuSans.ttf");
-    if !font_path.exists() {
-        return;
-    }
 
     let font = EmbeddedFont::from_file(font_path).expect("font");
     let mut builder = DocumentBuilder::new().register_embedded_font("DejaVu", font);

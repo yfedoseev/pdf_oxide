@@ -151,7 +151,8 @@ impl FreeTextAnnotation {
         } else {
             "0 0 0 rg".to_string()
         };
-        self.default_appearance = format!("/{} {} Tf {}", pdf_font, size, color_spec);
+        self.default_appearance =
+            format!("{} {} Tf {}", crate::lexer::name_token(pdf_font), size, color_spec);
         self
     }
 

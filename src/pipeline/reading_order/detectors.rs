@@ -87,7 +87,7 @@ pub fn detect_dramatic_script(row_first_glyphs: &[DetectorGlyph], row_texts: &[&
         let trimmed = row.trim_start();
         if let Some(dot_pos) = trimmed.find('.') {
             let token = &trimmed[..=dot_pos];
-            if token.len() <= 12 && !token.is_empty() {
+            if token.chars().count() <= 12 && !token.is_empty() {
                 let first_glyph = &row_first_glyphs[row_idx];
                 match leftmost_x {
                     None => leftmost_x = Some(first_glyph.x),
@@ -143,8 +143,7 @@ pub fn detect_dense_single_line(glyphs: &[DetectorGlyph]) -> bool {
         return false;
     }
     let max_gap = gaps.iter().cloned().fold(0.0f32, f32::max);
-    gaps.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
-    let median_gap = gaps[gaps.len() / 2];
+    let median_gap = crate::utils::median_upper(&mut gaps);
     // Bimodal: one gap is much larger than the typical (median)
     // intra-glyph gap. Ratio > 4 catches the SEC DEF 14A case
     // (45pt outlier vs ~5pt intra-band) while suppressing
@@ -212,9 +211,8 @@ pub fn detect_narrow_tracked(glyphs: &[DetectorGlyph]) -> bool {
     if gaps.is_empty() {
         return false;
     }
-    gaps.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
     // Median gap.
-    let median = gaps[gaps.len() / 2];
+    let median = crate::utils::median_upper(&mut gaps);
     // Expected intra-word gap for proportional font @ avg font_size:
     // typically ~0.05-0.1 × font_size. For monospace, ~0.0.
     let avg_fs: f32 = glyphs.iter().map(|g| g.font_size).sum::<f32>() / glyphs.len() as f32;

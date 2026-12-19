@@ -1,4 +1,4 @@
-use pdf_oxide::editor::{DocumentEditor, EditableDocument, SaveOptions};
+use pdf_oxide::editor::SaveOptions;
 use std::path::Path;
 
 pub fn run(
@@ -8,8 +8,7 @@ pub fn run(
     output: Option<&Path>,
     password: Option<&str>,
 ) -> pdf_oxide::Result<()> {
-    let _ = password;
-    let mut editor = DocumentEditor::open(file)?;
+    let mut editor = super::open_editor(file, password)?;
 
     // Default to annotations if neither flag is set
     let do_annotations = annotations || !forms;
@@ -17,12 +16,12 @@ pub fn run(
 
     if do_annotations {
         editor.flatten_all_annotations()?;
-        eprintln!("Flattened annotations");
+        status!("Flattened annotations");
     }
 
     if do_forms {
         editor.flatten_forms()?;
-        eprintln!("Flattened form fields");
+        status!("Flattened form fields");
     }
 
     let out_path = output
@@ -38,7 +37,7 @@ pub fn run(
         },
     )?;
 
-    eprintln!("Saved to {}", out_path.display());
+    status!("Saved to {}", out_path.display());
 
     Ok(())
 }

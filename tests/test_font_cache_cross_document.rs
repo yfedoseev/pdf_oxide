@@ -1,7 +1,7 @@
-//! Cross-document font-cache collision regression (completes #595, #597, #598).
+//! Cross-document font-cache collision regression (completes earlier reports).
 //!
 //! The process-global font cache (`fonts::global_cache`) is keyed by a font
-//! *identity hash*. The #595 hardening folds the `/ToUnicode` *reference*
+//! *identity hash*. The an earlier report hardening folds the `/ToUnicode` *reference*
 //! (object id/gen) into that hash and keeps *canonical* subset fonts
 //! (`AAAAAA+`) out of the cache. A non-canonical subset tag such as
 //! `/CIDFont+F1` falls outside that exclusion, and template-emitted PDFs reuse
@@ -215,7 +215,7 @@ fn identical_fonts_dedup_while_distinct_fonts_get_separate_entries() {
 /// A *stream*-form `/CIDToGIDMap` remaps CID→glyph (ISO 32000-1 §9.7.4.3), so
 /// two embedded CIDFontType2 fonts identical in name, `/ToUnicode`, and metrics
 /// but differing in that stream are not interchangeable and must get separate
-/// cache entries. (PR #733 review: the `/Identity` name, the default, still
+/// cache entries. (review: the `/Identity` name, the default, still
 /// folds nothing — that case is covered by the tests above.)
 #[test]
 fn stream_cid_to_gid_map_distinguishes_otherwise_identical_fonts() {

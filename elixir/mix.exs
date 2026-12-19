@@ -4,8 +4,8 @@ defmodule PdfOxide.MixProject do
   def project do
     [
       app: :pdf_oxide,
-      version: "0.3.78",
-      elixir: "~> 1.15",
+      version: "0.3.79",
+      elixir: "~> 1.16",
       compilers: [:elixir_make | Mix.compilers()],
       make_targets: ["all"],
       make_clean: ["clean"],
@@ -14,7 +14,7 @@ defmodule PdfOxide.MixProject do
       description:
         "Idiomatic Elixir bindings for pdf_oxide — fast PDF text/Markdown/HTML extraction.",
       package: [
-        licenses: ["MIT"],
+        licenses: ["MIT", "Apache-2.0"],
         links: %{"GitHub" => "https://github.com/yfedoseev/pdf_oxide"},
         # Hex's default file set omits c_src/ and the Makefile — without them
         # elixir_make has nothing to build on the consumer's machine. List the
@@ -29,6 +29,10 @@ defmodule PdfOxide.MixProject do
   defp deps do
     [
       {:elixir_make, "~> 0.10", runtime: false},
+      # warnings cross the NIF as JSON (the frozen wire contract) and are
+      # parsed here into structs. OTP 27's built-in :json cannot be used — this
+      # package targets ~> 1.16, which supports older OTP.
+      {:jason, "~> 1.4"},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev], runtime: false}
     ]

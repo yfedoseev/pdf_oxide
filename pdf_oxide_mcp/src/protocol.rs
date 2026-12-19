@@ -19,17 +19,11 @@ pub fn handle_message(line: &str) -> Option<String> {
         },
     };
 
-    let id = msg.get("id").cloned();
+    // A request without an `id` member is a notification, whatever its
+    // method: "The Server MUST NOT reply to a Notification" (JSON-RPC 2.0
+    // §4.1). An `id` of null is still a request and is answered.
+    let id = msg.get("id").cloned()?;
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
-
-    // Notifications (no id) don't get responses
-    if method == "notifications/initialized" || method == "initialized" {
-        return None;
-    }
-    // Any notification (no id field) → no response
-    if id.is_none() && method.starts_with("notifications/") {
-        return None;
-    }
 
     let result = match method {
         "initialize" => handle_initialize(),
@@ -99,10 +93,15 @@ fn handle_tools_list() -> Result<Value, (i32, String)> {
                             "default": false,
                             "description": "Extract images to files alongside the output"
                         },
+                        "include_images": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Include the pages' images in markdown/html output"
+                        },
                         "embed_images": {
                             "type": "boolean",
                             "default": true,
-                            "description": "Embed images as base64 data URIs in markdown/html output (true) or save as separate files (false)"
+                            "description": "With include_images: embed images as base64 data URIs (true) or save them beside output_path and link them (false)"
                         },
                         "column_mode": {
                             "type": "string",
@@ -139,6 +138,10 @@ fn handle_tools_list() -> Result<Value, (i32, String)> {
                             "default": "text",
                             "description": "text (assembled) or json (rich PageExtraction[] with typed reasons)"
                         },
+                        "pages": {
+                            "type": "string",
+                            "description": "Page range to extract, e.g. \"1-3,7,10-12\". Defaults to all pages."
+                        },
                         "password": { "type": "string", "description": "Password for encrypted PDFs" }
                     }
                 }
@@ -152,11 +155,24 @@ fn handle_tools_call(msg: &Value) -> Result<Value, (i32, String)> {
     let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
     let arguments = params.get("arguments").unwrap_or(&Value::Null);
 
-    match tool_name {
+    let outcome = match tool_name {
         "extract" => extract::run(arguments),
         "classify" => extract::classify(arguments),
         "auto" => extract::auto(arguments),
         _ => Err((-32602, format!("Unknown tool: {tool_name}"))),
+    };
+    // An unknown tool or invalid arguments (-32602) is a protocol error. A
+    // failure while the tool runs — the PDF does not open, the password is
+    // wrong, extraction or the write fails (-32603) — is the tool's result,
+    // marked `isError`, so the model sees it and can act on it: MCP "tool
+    // errors should be reported in the result object, not as MCP
+    // protocol-level errors".
+    match outcome {
+        Err((-32603, message)) => Ok(json!({
+            "content": [{ "type": "text", "text": message }],
+            "isError": true
+        })),
+        other => other,
     }
 }
 
@@ -227,6 +243,19 @@ mod tests {
         assert!(resp.is_none());
     }
 
+    /// A message without an `id` is a notification, whatever its method, and
+    /// JSON-RPC 2.0 §4.1 says the server must not reply to one.
+    #[test]
+    fn test_a_notification_gets_no_response_whatever_its_method() {
+        for line in [
+            r#"{"jsonrpc":"2.0","method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","method":"foo/bar"}"#,
+        ] {
+            assert!(handle_message(line).is_none(), "replied to {line}");
+        }
+    }
+
     #[test]
     fn test_unknown_tool() {
         let resp = parse_response(
@@ -261,12 +290,15 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_nonexistent_pdf() {
+    fn test_a_pdf_that_does_not_open_is_a_tool_error() {
         let resp = parse_response(
             r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"extract","arguments":{"file_path":"/nonexistent/file.pdf","output_path":"/tmp/out.txt"}}}"#,
         );
-        assert_eq!(resp["error"]["code"], -32603);
-        assert!(resp["error"]["message"]
+        // A failure inside the tool is a tool result with `isError`, which
+        // the model sees and can act on, not a JSON-RPC error.
+        assert!(resp.get("error").is_none(), "reported as a protocol error: {resp}");
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(resp["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("Failed to open PDF"));

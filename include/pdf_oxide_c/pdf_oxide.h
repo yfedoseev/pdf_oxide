@@ -19,6 +19,14 @@
  *   - Strings returned as `char*` must be freed with `free_string()`.
  *   - Byte buffers returned as `uint8_t*` must be freed with `free_bytes()`.
  *   - Opaque handles must be freed with their corresponding `*_free()`.
+ *
+ * Threads:
+ *   A `PdfDocument` may be read from several threads at once. These calls
+ *   change or replace the document and need it to themselves (no other call
+ *   on the same document may run beside them): `pdf_document_sign`,
+ *   `pdf_convert_to_pdf_a`, `pdf_document_set_strict`, and
+ *   `pdf_document_free`. A pointer borrowed from the document (a
+ *   `*_borrowed` getter) is invalid after any of them.
  */
 
 
@@ -29,6 +37,39 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+
+/**
+ * The largest packed CCITT buffer this decoder will allocate.
+ *
+ * **This is ours, not the spec's.** ISO 32000-1:2008 Table 11
+ * (`docs/spec/pdf.md:2692`) puts no ceiling on `/Columns` or `/Rows`, and
+ * Annex C.3 (`docs/spec/pdf.md:41253`) is explicit that implementation limits
+ * belong to the implementation. So it is written down with its arithmetic
+ * rather than left implied.
+ *
+ * Sizing, in packed bytes for a bilevel page:
+ *
+ * | page | dpi | pixels | packed |
+ * |---|---:|---|---:|
+ * | A4 | 600 | 4,960 x 7,016 | 4.4 MB |
+ * | A4 | 1200 | 9,920 x 14,032 | 17.4 MB |
+ * | A0 | 600 | 19,860 x 28,080 | 69.7 MB |
+ *
+ * 128 MiB clears the largest of those by 1.8x, and a 600 dpi A4 fax — which
+ * is what CCITT is for — by 29x.
+ *
+ * Reached **1,493 MB of peak RSS from an 800-byte file** by declaring
+ * `/Rows` with no relation to `/Height`. The guards already here were
+ * overflow-safe and allocation-failure-safe but had no cap: `checked_mul`
+ * catches `usize` overflow and `try_reserve_exact` catches OOM, so a 1.5 GB
+ * reserve on a 14 GB box simply *succeeds*. Four reference implementations
+ * stayed between 14 MB and 52 MB on the same fixtures.
+ *
+ * The cap lives inside the allocation helper, not at its callers, so no
+ * future caller can route around it — which is how the cross-check in
+ * `PageRenderer` came to protect one surface and not the other.
+ */
+#define MAX_CCITT_PACKED_BYTES ((128 * 1024) * 1024)
 
 /**
  * Default cap for [`FlateDecoder`]: 256 MB per stream.
@@ -71,6 +112,42 @@
  * budget return [`Error::Type4Runtime`].
  */
 #define MAX_INSTRUCTIONS 100000
+
+/**
+ * Y-band tolerance used by `row_aware_span_cmp`.
+ *
+ * Two spans whose top-Y differs by less than this amount are treated
+ * as lying on the same row. Chosen to absorb typographic baseline
+ * jitter for 10-12pt body text and glyph-cluster offsets in CJK
+ * fonts without merging adjacent 14pt-leading lines.
+ */
+#define ROW_BAND_TOLERANCE_PT 3.0
+
+/**
+ * How small a script is set against its base, at least. TeX sets a
+ * first-level script at 0.7 of its base and a second-level one at 0.5 of
+ * the text, 0.7 of the first; a word processor's at about 0.6. A run at
+ * under half its neighbour's size is no script of it: a calendar's 10 pt
+ * `3:00 Study Session` beside a 22 pt day number `4` is the cell's text.
+ */
+#define SCRIPT_MIN_SIZE_RATIO 0.5
+
+/**
+ * The deepest the graphics-state stack grows. Annex C gives 28 as the
+ * least nesting a reader supports; a page's own content nests a few
+ * levels, a generated one a few dozen. Each saved level holds a copy of
+ * the state (its style shared with the saves of the same style), so a
+ * stream of nested saves without a bound held a copy per save.
+ */
+#define MAX_SAVE_DEPTH 1024
+
+/**
+ * The longest dash array a graphics state records (§8.4.3.6 sets no
+ * limit). A save shares it with the saves of the same dash array; a
+ * pattern longer than this repeats
+ * faster than any output resolves. The path extractor records the same.
+ */
+#define MAX_DASH_ENTRIES 256
 
 /**
  * Field is read-only (bit 1)
@@ -158,6 +235,17 @@
 #define COMMIT_ON_SEL_CHANGE (1 << 26)
 
 /**
+ * How deep a rendition tree is read: selector renditions inside selector
+ * renditions, media-clip sections inside sections.
+ */
+#define MAX_RENDITION_DEPTH 32
+
+/**
+ * How many renditions and media clips one tree may hold in all.
+ */
+#define MAX_RENDITION_NODES 1024
+
+/**
  * Invisible flag (bit 1) - If set, do not display if no AP.
  */
 #define AnnotationFlags_INVISIBLE (1 << 0)
@@ -221,12 +309,59 @@
 #define DEFAULT_EDGE_PADDING 0.5
 
 /**
+ * The most runs a row may hold for `reading_x_in_rows` to look for
+ * stacks on it. A printed line holds a few hundred runs at most, even
+ * set one glyph per run; past this the row is a table's or a hostile
+ * page's, and its runs keep their left edges.
+ */
+#define STACK_ROW_MAX_RUNS 4096
+
+/**
+ * How many runs ahead, in x order, `reading_x_in_rows` looks for the
+ * run continuing a piece, and how many pieces starting inside a piece it
+ * pairs it with. A run continues another within a fraction of an em of
+ * its end, where a line sets a handful of runs; this keeps the pass
+ * linear in the row however many runs are drawn at one place.
+ */
+#define STACK_SCAN_RUNS 32
+
+/**
+ * The deepest blocks (`{}`, `()`, `[]`) and functions may nest in CSS.
+ *
+ * Component values are parsed recursively, one frame per open bracket, and
+ * so is everything built from them — `calc()`, `var()` substitution,
+ * `:is()` selectors. Real stylesheets nest a handful of levels; a source that
+ * nests past this is refused rather than overflow the stack.
+ */
+#define MAX_CSS_NESTING 256
+
+/**
+ * The deepest an element may be nested in a parsed [`Dom`].
+ *
+ * Box-tree construction, layout and painting each walk the tree recursively,
+ * one stack frame per level, so an unbounded depth is a stack overflow. An
+ * element opened deeper than this is attached to the deepest element allowed
+ * — its content is kept, one level up — as browsers' HTML parsers cap their
+ * tree depth (Blink at 512).
+ */
+#define MAX_DOM_DEPTH 256
+
+/**
+ * The most pages one document may paginate into.
+ *
+ * Every page a box reaches gets its own fragment, so the page count follows
+ * from the tallest box, and a box's height comes from its CSS: without a
+ * limit, one `height` declaration decides how many pages are allocated.
+ */
+#define MAX_HTML_PAGES 100000
+
+/**
  * Default output-raster budget: 16 megapixels, i.e. a 64 MB RGBA pixmap.
  *
  * Sized to clear any realistic page while still bounding the pathological
  * ones. A 4K display is 8.3 Mpx and A4 at 300 dpi is 8.7 Mpx, both well
- * inside it; across a 2007-document corpus the largest page rasterises to
- * 8.03 Mpx at 72 dpi, so nothing real is touched by this cap.
+ * inside it, and real pages rasterise well under it at 72 dpi, so nothing
+ * real is touched by this cap.
  *
  * It is also the knob for constrained hosts, because it bounds the decode as
  * well as the raster: on a 12608 x 16806 page carrying a JPEG 2000 image of
@@ -236,23 +371,80 @@
 #define DEFAULT_MAX_OUTPUT_PIXELS 16000000
 
 /**
- * Y-band tolerance used by `row_aware_span_cmp`.
- *
- * Two spans whose top-Y differs by less than this amount are treated
- * as lying on the same row. Chosen to absorb typographic baseline
- * jitter for 10-12pt body text and glyph-cluster offsets in CJK
- * fonts without merging adjacent 14pt-leading lines.
+ * Widest recognition input, in pixels at the target height. A crop's
+ * aspect ratio comes from the PDF; a full text line at 300 dpi is about
+ * 60:1 (2880 px at height 48), so a real line keeps its shape while a
+ * degenerate strip — 65535x1 px would scale to 3.1 M px, a 1.8 GB
+ * tensor — is squeezed to this width.
  */
-#define ROW_BAND_TOLERANCE_PT 3.0
+#define MAX_RECOGNITION_WIDTH 3200
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * `tables` of the `_with_tables` conversions: read every table as flow text.
+ */
+#define PDF_TABLES_OFF 0
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * `tables` of the `_with_tables` conversions: tagged tables and tables
+ * bounded by drawn rules only, as plain text reads them.
+ */
+#define PDF_TABLES_RULED_ONLY 1
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * `tables` of the `_with_tables` conversions: tagged and ruled tables and
+ * grids of aligned text drawn without rules (the default of the conversions
+ * without `_with_tables`).
+ */
+#define PDF_TABLES_FULL 2
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * `reading_order` of the `_with_reading_order` calls: top to bottom, left
+ * to right (the order of the calls without `_with_reading_order`).
+ */
+#define PDF_READING_ORDER_TOP_TO_BOTTOM 0
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * `reading_order` of the `_with_reading_order` calls: columns found by an
+ * XY-cut, each read top to bottom before the next. Spans only.
+ */
+#define PDF_READING_ORDER_COLUMN_AWARE 1
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * `reading_order` of the `_with_reading_order` calls: the tagged structure
+ * tree's order for table cells, columns elsewhere. Spans only.
+ */
+#define PDF_READING_ORDER_STRUCTURE 2
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * `reading_order` of the `_with_reading_order` calls: the order the content
+ * stream draws in. Spans come one per text run, unmerged; characters are
+ * sorted by their sequence.
+ */
+#define PDF_READING_ORDER_CONTENT_STREAM 3
+#endif
 
 /**
- * A cryptographic primitive `pdf_oxide` can be asked to perform.
- *
- * `#[non_exhaustive]` so post-quantum ids (`MlKem*`, `MlDsa*`,
- * `SlhDsa*`) are an additive, non-breaking future change (CNSA 2.0
- * roadmap — see the #230 plan).
+ * One side of a box's border.
  */
-typedef struct AlgorithmId AlgorithmId;
+typedef struct BorderSide BorderSide;
+
+/**
+ * Border style from /BS dictionary (PDF Table 166).
+ */
+typedef struct BorderStyle BorderStyle;
 
 /**
  * RGB color representation.
@@ -312,14 +504,21 @@ typedef struct FfiFormFieldList FfiFormFieldList;
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The images a page paints, as `pdf_document_get_image_handles` reads them
+ * without decoding any of them.
+ */
+typedef struct FfiImageHandleList FfiImageHandleList;
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
 typedef struct FfiImageList FfiImageList;
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
- * Page sub-handle. Holds a raw back-pointer to the parent; the parent
- * must outlive this handle (enforced by the one-page-at-a-time
- * invariant documented above).
+ * Page sub-handle. Finds its parent through a liveness link, so a page
+ * freed or finished after its parent was freed sees that the parent is gone.
  */
 typedef struct FfiPageBuilder FfiPageBuilder;
 #endif
@@ -481,6 +680,273 @@ typedef struct {
 } PadesSignOptionsC;
 #endif
 
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * A UTF-8 string borrowed from the list it was read from: `len` bytes at
+ * `ptr`, without a terminating NUL, valid until that list is freed. `ptr`
+ * is null for a string that is absent (a table cell past the end of its
+ * row); an empty string has a non-null `ptr` and `len` 0. A NUL byte in
+ * the text is left out, as the per-item getters' C strings leave it out.
+ */
+typedef struct {
+    /**
+     * The first byte, or null for an absent string.
+     */
+    const char *ptr;
+    /**
+     * The number of bytes at `ptr`.
+     */
+    uintptr_t len;
+} PdfOxideStr;
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * One word of a word list, as the `pdf_oxide_word_get_*` getters give it.
+ */
+typedef struct {
+    /**
+     * `pdf_oxide_word_get_sequence`.
+     */
+    int64_t sequence;
+    /**
+     * `pdf_oxide_word_get_text`.
+     */
+    PdfOxideStr text;
+    /**
+     * `pdf_oxide_word_get_font_name`.
+     */
+    PdfOxideStr font_name;
+    /**
+     * `pdf_oxide_word_get_bbox`.
+     */
+    float x;
+    float y;
+    float width;
+    float height;
+    /**
+     * `pdf_oxide_word_get_font_size`.
+     */
+    float font_size;
+    /**
+     * `pdf_oxide_word_get_rotation`.
+     */
+    float rotation_degrees;
+    /**
+     * `pdf_oxide_word_is_bold`: 1 or 0.
+     */
+    uint8_t is_bold;
+} PdfOxideWordRecord;
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * One character of a character list, as the `pdf_oxide_char_get_*` getters
+ * give it.
+ */
+typedef struct {
+    /**
+     * `pdf_oxide_char_get_sequence`.
+     */
+    uint64_t sequence;
+    /**
+     * `pdf_oxide_char_get_font_name`.
+     */
+    PdfOxideStr font_name;
+    /**
+     * `pdf_oxide_char_get_char`: the Unicode scalar value.
+     */
+    uint32_t character;
+    /**
+     * `pdf_oxide_char_get_bbox`.
+     */
+    float x;
+    float y;
+    float width;
+    float height;
+    /**
+     * `pdf_oxide_char_get_font_size`.
+     */
+    float font_size;
+    /**
+     * `pdf_oxide_char_get_ascent`.
+     */
+    float ascent;
+    /**
+     * `pdf_oxide_char_get_descent`.
+     */
+    float descent;
+    /**
+     * `pdf_oxide_char_get_rendered_advance`.
+     */
+    float rendered_advance;
+    /**
+     * `pdf_oxide_char_get_matrix` when `has_matrix` is 1; zeros otherwise.
+     */
+    float matrix[6];
+    /**
+     * `pdf_oxide_char_get_font_ascent` when `has_font_ascent` is 1; 0
+     * otherwise.
+     */
+    float font_ascent;
+    /**
+     * `pdf_oxide_char_get_font_descent` when `has_font_descent` is 1; 0
+     * otherwise.
+     */
+    float font_descent;
+    /**
+     * `pdf_oxide_char_get_synthetic`: 1 or 0.
+     */
+    uint8_t synthetic;
+    /**
+     * 1 when the character has a text rendering matrix.
+     */
+    uint8_t has_matrix;
+    /**
+     * 1 when the font declares its ascent.
+     */
+    uint8_t has_font_ascent;
+    /**
+     * 1 when the font declares its descent.
+     */
+    uint8_t has_font_descent;
+    /**
+     * `pdf_oxide_char_get_color`: the fill colour, RGB 0 to 1.
+     */
+    float color[3];
+    /**
+     * `pdf_oxide_char_get_stroke_color` when `has_stroke_color` is 1; zeros
+     * otherwise.
+     */
+    float stroke_color[3];
+    /**
+     * `pdf_oxide_char_get_render_mode`.
+     */
+    uint8_t render_mode;
+    /**
+     * 1 when the character records its stroke colour.
+     */
+    uint8_t has_stroke_color;
+} PdfOxideCharRecord;
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * One line of a text-line list, as the `pdf_oxide_line_get_*` getters give
+ * it.
+ */
+typedef struct {
+    /**
+     * `pdf_oxide_line_get_text`.
+     */
+    PdfOxideStr text;
+    /**
+     * `pdf_oxide_line_get_bbox`.
+     */
+    float x;
+    float y;
+    float width;
+    float height;
+    /**
+     * `pdf_oxide_line_get_word_count`.
+     */
+    int32_t word_count;
+} PdfOxideLineRecord;
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * One table of a table list, as the `pdf_oxide_table_*` getters give it.
+ */
+typedef struct {
+    /**
+     * `row_count × col_count` cells, row by row: the cell at (`r`, `c`)
+     * is `cells[r * col_count + c]`, the text of
+     * `pdf_oxide_table_get_cell_text`. A cell past the end of its row,
+     * for which that getter fails, has a null `ptr`. Null when the table
+     * has no cells.
+     */
+    const PdfOxideStr *cells;
+    /**
+     * `pdf_oxide_table_get_row_count`.
+     */
+    int32_t row_count;
+    /**
+     * `pdf_oxide_table_get_col_count`.
+     */
+    int32_t col_count;
+    /**
+     * `pdf_oxide_table_has_header`: 1 or 0.
+     */
+    uint8_t has_header;
+} PdfOxideTableRecord;
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * One text span of an element list, as the `pdf_oxide_element_get_*`
+ * getters give it (`pdf_oxide_element_get_type` is always `"text"`).
+ */
+typedef struct {
+    /**
+     * `pdf_oxide_element_get_sequence`.
+     */
+    int64_t sequence;
+    /**
+     * `pdf_oxide_element_get_text`.
+     */
+    PdfOxideStr text;
+    /**
+     * `pdf_oxide_element_get_provenance`; absent (null `ptr`) when the
+     * font could not be resolved.
+     */
+    PdfOxideStr provenance;
+    /**
+     * `pdf_oxide_element_get_rect`.
+     */
+    float x;
+    float y;
+    float width;
+    float height;
+    /**
+     * `pdf_oxide_element_get_page_rect`.
+     */
+    float page_x;
+    float page_y;
+    float page_width;
+    float page_height;
+} PdfOxideElementRecord;
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * One field of a form-field list, as the `pdf_oxide_form_field_get_*`
+ * getters give it.
+ */
+typedef struct {
+    /**
+     * `pdf_oxide_form_field_get_name`.
+     */
+    PdfOxideStr name;
+    /**
+     * `pdf_oxide_form_field_get_type`.
+     */
+    PdfOxideStr field_type;
+    /**
+     * `pdf_oxide_form_field_get_value`.
+     */
+    PdfOxideStr value;
+    /**
+     * `pdf_oxide_form_field_is_readonly`: 1 or 0.
+     */
+    uint8_t readonly;
+    /**
+     * `pdf_oxide_form_field_is_required`: 1 or 0.
+     */
+    uint8_t required;
+} PdfOxideFormFieldRecord;
+#endif
+
 /**
  * Index into [`Dom::nodes`].
  */
@@ -495,12 +961,12 @@ typedef uint32_t BoxId;
 
 
 
-
-
 /**
  * Document root.
  */
 #define Dom_ROOT 0
+
+
 
 /**
  * Root box id.
@@ -510,6 +976,27 @@ typedef uint32_t BoxId;
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Return the message of the last failure this thread reported through an
+ * `error_code` out-parameter, as a caller-owned C string, or null when that
+ * call succeeded (every export that reports through `error_code` clears it) or
+ * its failure carries no message beyond the code.
+ * Free with [`free_string`]. Read it right after the failing call: any later
+ * call on the thread replaces it.
+ */
+char *pdf_oxide_last_error_message(void);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The version of the library this binding is linked or loaded against, as a
+ * caller-owned C string. Free with [`free_string`]. A binding compares it with
+ * its own version to notice a package that was paired with the wrong library.
+ */
+char *pdf_oxide_version(void);
+#endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
@@ -630,7 +1117,7 @@ char *pdf_oxide_crypto_inventory(void);
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
  * A CycloneDX 1.6 Cryptographic Bill of Materials (JSON) of the
- * algorithms exercised so far this process (#230 Phase F). Caller
+ * algorithms exercised so far this process (Phase F). Caller
  * frees via [`free_string`].
  */
 char *pdf_oxide_crypto_cbom(void);
@@ -698,6 +1185,22 @@ bool pdf_document_has_structure_tree(PdfDocument *handle);
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
+ * Read the document in strict mode (`strict` true) or the default lenient
+ * mode. In strict mode a page whose form XObject `/Resources` does not
+ * resolve to a dictionary, or whose font cannot be built, is refused: the
+ * extraction calls return their failure value with `ERR_PARSE` (3) and a
+ * message naming the page and the resource, where lenient mode extracts the
+ * page with the enclosing resources or substitute metrics and records a
+ * warning. Pages read before the switch are read again under the new mode.
+ * The call changes the document, so it must not run while another thread
+ * uses the same document handle. Returns `false` with `ERR_INVALID_ARG` (1)
+ * for a null document.
+ */
+bool pdf_document_set_strict(PdfDocument *handle, bool strict, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
  * Extract text from a single page.
  */
 char *pdf_document_extract_text(PdfDocument *handle, int32_t page_index, int32_t *error_code);
@@ -705,7 +1208,7 @@ char *pdf_document_extract_text(PdfDocument *handle, int32_t page_index, int32_t
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
- * Extract a page as structured typed regions (issue #536), returned as a JSON
+ * Extract a page as structured typed regions, returned as a JSON
  * string (a serialized `StructuredPage`: `page_index`, `page_width`,
  * `page_height`, and `regions[]` with `kind` / `text` / `bbox` / `spans` /
  * `column_index`). Bindings deserialize the JSON into their native types.
@@ -857,6 +1360,48 @@ int32_t document_editor_get_page_count(DocumentEditor *handle, int32_t *error_co
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
+ * The document's `/Title` (ISO 32000-1:2008 §14.3.3), or `NULL`.
+ */
+char *document_editor_get_title(const DocumentEditor *handle, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Set the document's `/Title`.
+ */
+int32_t document_editor_set_title(DocumentEditor *handle, const char *value, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The document's `/Author` (ISO 32000-1:2008 §14.3.3), or `NULL`.
+ */
+char *document_editor_get_author(const DocumentEditor *handle, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Set the document's `/Author`.
+ */
+int32_t document_editor_set_author(DocumentEditor *handle, const char *value, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The document's `/Subject` (ISO 32000-1:2008 §14.3.3), or `NULL`.
+ */
+char *document_editor_get_subject(const DocumentEditor *handle, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Set the document's `/Subject`.
+ */
+int32_t document_editor_set_subject(DocumentEditor *handle, const char *value, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
  * Producer — reads from `/Info.Producer`. Returns a C string owned by
  * the caller (must be freed with `free_string`); returns null if no
  * producer is set.
@@ -882,6 +1427,22 @@ char *document_editor_get_creation_date(DocumentEditor *handle, int32_t *error_c
 int32_t document_editor_set_creation_date(DocumentEditor *handle,
                                           const char *date_str,
                                           int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The document's `/Keywords` (ISO 32000-1:2008 §14.3.3), or `NULL`.
+ */
+char *document_editor_get_keywords(const DocumentEditor *handle, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Set the document's `/Keywords`.
+ */
+int32_t document_editor_set_keywords(DocumentEditor *handle,
+                                     const char *value,
+                                     int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
@@ -914,7 +1475,8 @@ uint8_t *document_editor_save_to_bytes(DocumentEditor *handle,
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
- * Save the editor contents to bytes with compression / GC / linearize options.
+ * Save the editor contents to bytes with compression / GC / linearize options
+ * (`linearize` writes a linearized file, ISO 32000-1 Annex F).
  */
 uint8_t *document_editor_save_to_bytes_with_options(DocumentEditor *handle,
                                                     bool compress,
@@ -922,6 +1484,46 @@ uint8_t *document_editor_save_to_bytes_with_options(DocumentEditor *handle,
                                                     bool linearize,
                                                     uintptr_t *out_len,
                                                     int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Save the editor contents to bytes like
+ * `document_editor_save_to_bytes_with_options`, and with `object_streams`
+ * pack the objects into compressed object streams indexed by a
+ * cross-reference stream (PDF 1.5, ISO 32000-1 §7.5.7). `linearize` writes
+ * a linearized file (Annex F); the two together are refused.
+ */
+uint8_t *document_editor_save_to_bytes_with_object_streams(DocumentEditor *handle,
+                                                           bool compress,
+                                                           bool garbage_collect,
+                                                           bool linearize,
+                                                           bool object_streams,
+                                                           uintptr_t *out_len,
+                                                           int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Allow (true) or stop allowing a full rewrite of a document with signed
+ * signature fields, which invalidates its signatures. By default such a
+ * save is written as an incremental update, or refused when its edits need
+ * a full rewrite. Returns 0, or -1 with `error_code` set.
+ */
+int32_t document_editor_allow_invalidating_signatures(DocumentEditor *handle,
+                                                      bool allow,
+                                                      int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Allow (true) or stop allowing changes the document's certification
+ * (DocMDP) or signed-field locks (FieldMDP) forbid. Returns 0, or -1 with
+ * `error_code` set.
+ */
+int32_t document_editor_allow_changes_certification_forbids(DocumentEditor *handle,
+                                                            bool allow,
+                                                            int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
@@ -950,6 +1552,9 @@ int32_t document_editor_convert_to_pdf_a(DocumentEditor *handle,
 /**
  * Save the edited document with AES-256 encryption and return bytes.
  * The returned pointer must be freed with `free_bytes`.
+ * `owner_password` may be null, which uses the user password as the owner
+ * password too; an owner password that is not valid UTF-8 is refused with
+ * `ERR_INVALID_ARG` and nothing is written.
  */
 uint8_t *document_editor_save_encrypted_to_bytes(DocumentEditor *handle,
                                                  const char *user_password,
@@ -997,8 +1602,8 @@ int32_t document_editor_apply_all_redactions(DocumentEditor *handle, int32_t *er
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
- * Queue an explicit destructive redaction rectangle on `page`
- * (#231). Coordinates and colour are page user-space / DeviceRGB.
+ * Queue an explicit destructive redaction rectangle on `page`.
+ * Coordinates and colour are page user-space / DeviceRGB.
  * Returns 0 on success, -1 on error. Matches the symbol the Node
  * `editing-manager` already calls.
  */
@@ -1039,8 +1644,8 @@ int32_t pdf_redaction_apply(DocumentEditor *handle,
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
- * Standalone document sanitization without geometric redaction
- * (#231 T10): strips `/Info`, catalog XMP `/Metadata`, document
+ * Standalone document sanitization without geometric redaction:
+ * strips `/Info`, catalog XMP `/Metadata`, document
  * JavaScript (`/OpenAction`, `/AA`, `/Names/JavaScript`)
  * `/Names/EmbeddedFiles`; the removed subtrees are hard-excluded from
  * the output (G6). Returns the number of top-level constructs removed,
@@ -1122,7 +1727,18 @@ int32_t document_editor_set_page_crop_box(DocumentEditor *handle,
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
- * Erase multiple rectangular regions on a page.
+ * Mask multiple rectangular regions on a page.
+ *
+ * **This masks; it does not redact.** The region is excluded from text
+ * extraction and painted over with white on the rendered page and in the saved
+ * file — but the glyphs remain in the content stream. Anyone reading the saved
+ * bytes, or running a different extractor over them, can still recover the
+ * content. Do not use this to remove secrets.
+ *
+ * The name says *erase* and the previous version of this comment said only
+ * "Erase multiple rectangular regions on a page", which is why the caveat is
+ * spelled out here rather than left to the Rust method's doc.
+ *
  * `rects` is a flat array of [x, y, w, h] quads (f64).
  * `rects_count` is the number of rectangles (not the array length).
  */
@@ -1262,6 +1878,43 @@ void pdf_oxide_search_result_get_bbox(const FfiSearchResults *results,
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The number of per-run boxes of search result `index`: one for each text
+ * run the match touches, so a match across lines has one on each line.
+ * `-1` on error.
+ */
+int32_t pdf_oxide_search_result_get_span_box_count(const FfiSearchResults *results,
+                                                   int32_t index,
+                                                   int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Box `box_index` of search result `index`: the part of one text run the
+ * match covers (see [`crate::search::SearchResult::span_boxes`]).
+ */
+void pdf_oxide_search_result_get_span_box(const FfiSearchResults *results,
+                                          int32_t index,
+                                          int32_t box_index,
+                                          float *x,
+                                          float *y,
+                                          float *width,
+                                          float *height,
+                                          int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Whether every box of search result `index` was measured from the matched
+ * glyphs; `false` when a run kept its whole box (see
+ * [`crate::search::SearchResult::bbox_from_glyphs`]), and on error.
+ */
+bool pdf_oxide_search_result_get_bbox_from_glyphs(const FfiSearchResults *results,
+                                                  int32_t index,
+                                                  int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
 void pdf_oxide_search_result_free(FfiSearchResults *handle);
 #endif
 
@@ -1322,6 +1975,12 @@ int32_t pdf_oxide_image_get_height(const FfiImageList *images, int32_t index, in
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * How the bytes `pdf_oxide_image_get_data` returns are encoded: `"jpeg"` for
+ * the JPEG stream of a `/DCTDecode` image (ISO 32000-1:2008 §7.4.8), passed
+ * through undecoded, and `"raw"` for decoded samples, laid out as
+ * `pdf_oxide_image_get_colorspace` and `_bits_per_component` describe.
+ */
 char *pdf_oxide_image_get_format(const FfiImageList *images, int32_t index, int32_t *error_code);
 #endif
 
@@ -1345,7 +2004,175 @@ uint8_t *pdf_oxide_image_get_data(const FfiImageList *images,
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The bytes of the image at `index`, as `pdf_oxide_image_get_data` gives
+ * them, borrowed from the list instead of copied: `*data_len` bytes at the
+ * answer, valid until `images` is freed, and not the caller's to free. A
+ * caller that copies the bytes into its own memory copies them once this
+ * way, where `pdf_oxide_image_get_data` copies them first into a buffer of
+ * its own. Null with `*data_len` 0 for an image with no bytes.
+ */
+const uint8_t *pdf_oxide_image_get_data_borrowed(const FfiImageList *images,
+                                                 int32_t index,
+                                                 uintptr_t *data_len,
+                                                 int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Where the image is drawn on the page, in PDF user space, as origin
+ * `(x, y)` and size `(width, height)` — the unit square of image space
+ * mapped through the transformation matrix in force when `Do` painted it
+ * (ISO 32000-1:2008 §8.9.4).
+ *
+ * Returns `true` and writes the box when the image has a placement, and
+ * `false` with `ERR_SUCCESS` when it has none (the out-parameters are then
+ * left untouched). Returns `false` with an error code for a null list, a
+ * null out-parameter or an index outside the list.
+ */
+bool pdf_oxide_image_get_bbox(const FfiImageList *images,
+                              int32_t index,
+                              float *x,
+                              float *y,
+                              float *width,
+                              float *height,
+                              int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The image's rotation on the page in degrees, taken from its placement
+ * matrix; 0 for an image drawn upright.
+ */
+int32_t pdf_oxide_image_get_rotation(const FfiImageList *images,
+                                     int32_t index,
+                                     int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The transformation matrix `[a b c d e f]` in force when the image was
+ * painted (§8.9.4), written to `matrix`, which must hold six floats.
+ */
+void pdf_oxide_image_get_matrix(const FfiImageList *images,
+                                int32_t index,
+                                float *matrix,
+                                int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
 void pdf_oxide_image_list_free(FfiImageList *handle);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The images page `page_index` paints, in paint order, read from their
+ * dictionaries and the content stream without decoding a sample: width,
+ * height, colour space and bits per component as the image dictionary
+ * declares them (§8.9.5), and the box, rotation and matrix it is painted
+ * under (§8.9.4), as `pdf_document_get_embedded_images` reports them. An
+ * Indexed image reports the colour space `Indexed`, where a decoded one
+ * reports its base. Free the list with `pdf_oxide_image_handle_list_free`.
+ */
+FfiImageHandleList *pdf_document_get_image_handles(PdfDocument *handle,
+                                                   int32_t page_index,
+                                                   int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * How many images the list holds; 0 for a null list.
+ */
+int32_t pdf_oxide_image_handle_count(const FfiImageHandleList *list);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The image's `/Width` in samples.
+ */
+int32_t pdf_oxide_image_handle_get_width(const FfiImageHandleList *list,
+                                         int32_t index,
+                                         int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The image's `/Height` in samples.
+ */
+int32_t pdf_oxide_image_handle_get_height(const FfiImageHandleList *list,
+                                          int32_t index,
+                                          int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The image's colour space by name (`DeviceRGB`, `ICCBased`, `Indexed`, …).
+ * Free the string with `free_string`.
+ */
+char *pdf_oxide_image_handle_get_colorspace(const FfiImageHandleList *list,
+                                            int32_t index,
+                                            int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The image's `/BitsPerComponent`.
+ */
+int32_t pdf_oxide_image_handle_get_bits_per_component(const FfiImageHandleList *list,
+                                                      int32_t index,
+                                                      int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Where the image is drawn on the page, in PDF user space, as origin
+ * `(x, y)` and size `(width, height)`: the unit square mapped through the
+ * image's matrix (§8.9.4). Returns `false` with an error code for a null
+ * list, a null out-parameter or an index outside the list.
+ */
+bool pdf_oxide_image_handle_get_bbox(const FfiImageHandleList *list,
+                                     int32_t index,
+                                     float *x,
+                                     float *y,
+                                     float *width,
+                                     float *height,
+                                     int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The image's rotation on the page in degrees, taken from its matrix; 0 for
+ * an image drawn upright.
+ */
+int32_t pdf_oxide_image_handle_get_rotation(const FfiImageHandleList *list,
+                                            int32_t index,
+                                            int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The matrix `[a b c d e f]` the image is painted under (§8.9.4), composed
+ * through any form XObjects around it, written to `matrix`, which must hold
+ * six floats.
+ */
+void pdf_oxide_image_handle_get_matrix(const FfiImageHandleList *list,
+                                       int32_t index,
+                                       float *matrix,
+                                       int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Whether the image is an inline image (`BI` … `EI`, §8.9.7) rather than an
+ * image XObject.
+ */
+bool pdf_oxide_image_handle_is_inline(const FfiImageHandleList *list,
+                                      int32_t index,
+                                      int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+void pdf_oxide_image_handle_list_free(FfiImageHandleList *handle);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
@@ -1391,8 +2218,14 @@ char *pdf_oxide_annotation_get_subtype(const FfiAnnotationList *annotations,
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
-bool pdf_oxide_annotation_is_marked_deleted(const FfiAnnotationList *_annotations,
-                                            int32_t _index,
+/**
+ * Whether the annotation is marked deleted. A PDF annotation has no deleted
+ * state (ISO 32000-1 §12.5.2 and its review and marked state models name
+ * others), so this answers `false` for every annotation that exists; an index
+ * past the end is an error.
+ */
+bool pdf_oxide_annotation_is_marked_deleted(const FfiAnnotationList *annotations,
+                                            int32_t index,
                                             int32_t *error_code);
 #endif
 
@@ -1451,8 +2284,8 @@ char *pdf_oxide_link_annotation_get_uri(const FfiAnnotationList *annotations,
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
-char *pdf_oxide_text_annotation_get_icon_name(const FfiAnnotationList *_annotations,
-                                              int32_t _index,
+char *pdf_oxide_text_annotation_get_icon_name(const FfiAnnotationList *annotations,
+                                              int32_t index,
                                               int32_t *error_code);
 #endif
 
@@ -1478,19 +2311,121 @@ void pdf_oxide_highlight_annotation_get_quad_point(const FfiAnnotationList *anno
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Width of the page's media box, in points.
+ */
 float pdf_page_get_width(PdfDocument *handle, int32_t page_index, int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Height of the page's media box, in points.
+ */
 float pdf_page_get_height(PdfDocument *handle, int32_t page_index, int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
-int32_t pdf_page_get_rotation(PdfDocument *_handle, int32_t _page_index, int32_t *error_code);
+/**
+ * The page's `/Rotate` (ISO 32000-1:2008 §7.7.3.3, inherited through the
+ * page tree), normalised to 0, 90, 180 or 270.
+ */
+int32_t pdf_page_get_rotation(PdfDocument *handle, int32_t page_index, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The page's `/MediaBox` as origin `(x, y)` and size `(width, height)`.
+ */
+void pdf_page_get_media_box(PdfDocument *handle,
+                            int32_t page_index,
+                            float *x,
+                            float *y,
+                            float *width,
+                            float *height,
+                            int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The page's `/CropBox` (default: the media box), within the media box.
+ */
+void pdf_page_get_crop_box(PdfDocument *handle,
+                           int32_t page_index,
+                           float *x,
+                           float *y,
+                           float *width,
+                           float *height,
+                           int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The page's `/ArtBox` (default: the crop box), within the media box.
+ */
+void pdf_page_get_art_box(PdfDocument *handle,
+                          int32_t page_index,
+                          float *x,
+                          float *y,
+                          float *width,
+                          float *height,
+                          int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The page's `/BleedBox` (default: the crop box), within the media box.
+ */
+void pdf_page_get_bleed_box(PdfDocument *handle,
+                            int32_t page_index,
+                            float *x,
+                            float *y,
+                            float *width,
+                            float *height,
+                            int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The page's `/TrimBox` (default: the crop box), within the media box.
+ */
+void pdf_page_get_trim_box(PdfDocument *handle,
+                           int32_t page_index,
+                           float *x,
+                           float *y,
+                           float *width,
+                           float *height,
+                           int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 FfiElementList *pdf_page_get_elements(PdfDocument *handle, int32_t page_index, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The text spans of page `page_index` in `reading_order`, one of the
+ * `PDF_READING_ORDER_*` values (`PDF_READING_ORDER_TOP_TO_BOTTOM` is the
+ * order of `pdf_page_get_elements`; `PDF_READING_ORDER_CONTENT_STREAM`
+ * gives one span per text run, unmerged, in drawing order). Any other value
+ * is `ERR_INVALID_ARG`. Free with `pdf_oxide_elements_free`.
+ */
+FfiElementList *pdf_page_get_elements_with_reading_order(PdfDocument *handle,
+                                                         int32_t page_index,
+                                                         int32_t reading_order,
+                                                         int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The place of the span at `index` in the content stream: the order in
+ * which the page draws its runs. A span the default orders merged from
+ * several runs keeps the place of one of them; ask for
+ * `PDF_READING_ORDER_CONTENT_STREAM` for one span per run. -1 with an error
+ * code on a null list or an index out of range.
+ */
+int64_t pdf_oxide_element_get_sequence(const FfiElementList *elements,
+                                       int32_t index,
+                                       int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
@@ -1658,6 +2593,34 @@ uint8_t *pdf_sign_bytes(const uint8_t *pdf_data,
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Sign raw PDF bytes into the document's existing, empty signature field
+ * named `field_name` (its fully qualified name, ISO 32000-1:2008 §12.7.3.2:
+ * the names of its ancestors and its own, joined by periods), and return the
+ * signed PDF as a newly allocated buffer. The field's seed value dictionary
+ * (`/SV`, §12.7.4.5) is checked against the signing and its lock dictionary
+ * (`/Lock`) is recorded in the signature, as `sign_pdf_bytes_targeted` does
+ * in Rust.
+ *
+ * `field_name` is required (NUL-terminated UTF-8); `reason` and `location`
+ * may be NULL. A field the document does not have, one that is not a
+ * signature field, one already signed, or a seed value the signing cannot
+ * meet is an error, never a signature in a new field.
+ *
+ * The caller frees the returned buffer with `free_bytes`; `*out_len` is its
+ * length. Returns `NULL` on failure (check `*error_code`).
+ */
+uint8_t *pdf_sign_bytes_into_field(const uint8_t *pdf_data,
+                                   uintptr_t pdf_len,
+                                   const void *certificate_handle,
+                                   const char *field_name,
+                                   const char *reason,
+                                   const char *location,
+                                   uintptr_t *out_len,
+                                   int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
 int32_t pdf_document_get_signature_count(const void *document_handle, int32_t *error_code);
 #endif
 
@@ -1667,8 +2630,8 @@ void *pdf_document_get_signature(const void *document_handle, int32_t index, int
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
- * Run the signer-attributes crypto check (RSA-PKCS#1 v1.5 over
- * `signed_attrs`) on the CMS blob carried by a signature handle.
+ * Run the signer-attributes crypto check (RSA PKCS#1 v1.5, RSA-PSS or
+ * ECDSA over `signed_attrs`) on the CMS blob carried by a signature handle.
  *
  * Returns:
  * - `1` — Valid: signer held the private key matching the embedded
@@ -1676,11 +2639,17 @@ void *pdf_document_get_signature(const void *document_handle, int32_t index, int
  *           `messageDigest` attribute against their document content
  *           hash for a full detached-signature claim — use
  *           `pdf_signature_verify_detached` which runs both checks.
- * - `0` — Invalid: CMS parsed but the RSA check failed (tampered
+ * - `0` — Invalid: CMS parsed but the signature check failed (tampered
  *           attributes or wrong key).
- * - `-1` — Unknown or not supported: PSS / ECDSA / unrecognised
- *           digest OID / missing signed_attrs / structurally
- *           unparseable / feature not compiled.
+ * - `-1` — Unknown (error code 8): unrecognised digest OID or signature
+ *           algorithm OID, no signer certificate, an ECDSA curve other
+ *           than P-256 or P-384 (each is verified with SHA-256, SHA-384
+ *           or SHA-512), SHA-1 with RSA-PSS, RSA-PSS with a salt length
+ *           other than the digest's or a different mask hash, missing
+ *           signed_attrs, or feature not compiled. A CMS blob that does
+ *           not parse at all is also `-1`, with an invalid-argument
+ *           error code. (RSA PKCS#1 v1.5, RSA-PSS and ECDSA P-256/P-384
+ *           signers are verified.)
  */
 int32_t pdf_signature_verify(const void *signature_handle, int32_t *error_code);
 #endif
@@ -1694,15 +2663,25 @@ int32_t pdf_signature_verify(const void *signature_handle, int32_t *error_code);
  * the segments that were actually signed.
  *
  * Returns:
- * - `1` — Valid: both the RSA-PKCS#1 v1.5 check and the messageDigest
- *           check passed. The signer is authentic and the document has
+ * - `1` — Valid: both the signature check (RSA PKCS#1 v1.5, RSA-PSS or
+ *           ECDSA) and the messageDigest check passed. The signer is authentic and the document has
  *           not been tampered with since signing.
- * - `0` — Invalid: either the signer check or the messageDigest check
- *           failed. Callers can't distinguish "wrong signer" from
- *           "document tampered after signing" from this code alone.
- * - `-1` — Unknown or not supported: signer uses PSS / ECDSA / unknown
- *           digest, blob lacks `signed_attrs` / `messageDigest`,
- *           `/ByteRange` is malformed, or the feature is not compiled.
+ * - `2` — Valid for the revision it signs, and the file has been updated
+ *           since (§12.8.1, §7.5.6): the range does not reach the end of
+ *           `pdf_data`. Usual for every signature but the last of a file
+ *           signed more than once, and for long-term validation updates;
+ *           what was added after is not covered by this signature.
+ * - `0` — Invalid: the signer check or the messageDigest check failed,
+ *           or the `/ByteRange` does not start the file and leave out
+ *           exactly this signature's `/Contents` string. A CMS blob that
+ *           does not parse is `-1` with an invalid-argument error code.
+ * - `-1` — Unknown (error code 8): unrecognised digest OID or signature
+ *           algorithm OID, no signer certificate, an
+ *           ECDSA curve other than P-256 or P-384, SHA-1 with RSA-PSS,
+ *           RSA-PSS with a salt length other than the digest's or a
+ *           different mask hash, blob lacks `signed_attrs` / `messageDigest`, or the feature
+ *           is not compiled. (RSA PKCS#1 v1.5, RSA-PSS and ECDSA signers
+ *           are verified.)
  */
 int32_t pdf_signature_verify_detached(const void *signature_handle,
                                       const uint8_t *pdf_data,
@@ -1711,7 +2690,22 @@ int32_t pdf_signature_verify_detached(const void *signature_handle,
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
-int32_t pdf_document_verify_all_signatures(const void *_document_handle, int32_t *error_code);
+/**
+ * Verify every signature of a document against the document's own bytes
+ * (the per-signature rules of `pdf_signature_verify_detached`) and combine
+ * the verdicts.
+ *
+ * Returns:
+ * - `1` — every signature holds and the latest covers the whole file.
+ * - `2` — every signature holds for the revision it covers, and the file was
+ *           updated after the latest one.
+ * - `0` — at least one signature does not hold.
+ * - `-1` — not decided: the document has no signature (`error_code` is
+ *           success), or a signature uses an algorithm or lacks a part this
+ *           reader cannot check (`error_code` is unsupported), or the feature
+ *           is not compiled.
+ */
+int32_t pdf_document_verify_all_signatures(const void *document_handle, int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
@@ -1839,8 +2833,9 @@ void *pdf_document_get_dss(const void *document_handle, int32_t *error_code);
  * §12.8.5). This is the document-level reader signal that
  * `pdf_signature_get_pades_level` cannot report — that call is
  * signature-scoped and tops out at B-LT by design. Returns `1` when a
- * document timestamp is present, `0` when not, `-1` on a null handle
- * or when the `signatures` feature is disabled.
+ * document timestamp is present, `0` when not, `-1` on a null handle,
+ * when the document's file cannot be read (or changed since it was
+ * opened), or when the `signatures` feature is disabled.
  */
 int32_t pdf_document_has_timestamp(const void *document_handle, int32_t *error_code);
 #endif
@@ -1894,7 +2889,7 @@ void pdf_certificate_free(void *handle);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
-int32_t pdf_estimate_render_time(const void *_doc, int32_t _page_index, int32_t *error_code);
+int32_t pdf_estimate_render_time(const void *doc, int32_t _page_index, int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
@@ -2043,6 +3038,20 @@ uint8_t *pdf_get_rendered_image_data(const FfiRenderedImage *img,
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The image's bytes, as `pdf_get_rendered_image_data` gives them, borrowed
+ * from the image instead of copied: `*data_len` bytes at the answer, valid
+ * until `img` is freed, and not the caller's to free. A caller that copies
+ * the bytes into its own memory copies them once this way, where
+ * `pdf_get_rendered_image_data` copies them first into a buffer of its own.
+ * Null with `*data_len` 0 for an image with no bytes.
+ */
+const uint8_t *pdf_get_rendered_image_data_borrowed(const FfiRenderedImage *img,
+                                                    uintptr_t *data_len,
+                                                    int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
 int32_t pdf_save_rendered_image(const FfiRenderedImage *img,
                                 const char *file_path,
                                 int32_t *error_code);
@@ -2096,6 +3105,15 @@ void *pdf_timestamp_parse(const uint8_t *bytes, uintptr_t len, int32_t *error_co
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The DER bytes of the timestamp token.
+ *
+ * **Borrowed, not copied.** The returned pointer addresses memory owned by the
+ * `ts` handle and is valid only until `pdf_timestamp_free(ts)`; do not free it,
+ * and copy the bytes out before the handle is released. `out_len` receives the
+ * length on success. Unlike every other byte return in this file, the
+ * caller must not pass it to `free_bytes`.
+ */
 const uint8_t *pdf_timestamp_get_token(const void *ts, uintptr_t *out_len, int32_t *error_code);
 #endif
 
@@ -2120,16 +3138,37 @@ int32_t pdf_timestamp_get_hash_algorithm(const void *ts, int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The message-imprint digest bytes of the timestamp.
+ *
+ * **Borrowed, not copied**, exactly like [`pdf_timestamp_get_token`]: valid only
+ * until `pdf_timestamp_free(ts)`, never freed by the caller.
+ */
 const uint8_t *pdf_timestamp_get_message_imprint(const void *ts,
                                                  uintptr_t *out_len,
                                                  int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Verify an RFC 3161 timestamp token: the TSA's signature (RSA PKCS#1 v1.5,
+ * RSA-PSS or ECDSA, as for a document signature) and the token's
+ * `messageDigest`. Returns `true` when both pass and `false` with error code
+ * 0 when a check fails (a tampered token or the wrong key). When no verdict
+ * can be reached it returns `false` with error code 8: a bare TSTInfo with no
+ * CMS wrapper, a token whose signed content is not a TSTInfo, or a signer the
+ * verifier cannot judge (see `pdf_signature_verify`). A caller must read the
+ * error code to tell the two `false` answers apart.
+ */
 bool pdf_timestamp_verify(const void *ts, int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Free a timestamp handle. Pointers returned by `pdf_timestamp_get_token` and
+ * `pdf_timestamp_get_message_imprint` point into the handle and are invalid
+ * from this call on.
+ */
 void pdf_timestamp_free(void *ts);
 #endif
 
@@ -2156,6 +3195,12 @@ bool pdf_add_timestamp(const uint8_t *_pdf_data,
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Validate against PDF/UA: `level` 1 is PDF/UA-1 (ISO 14289-1), 2 is
+ * PDF/UA-2 (ISO 14289-2). Any other level is `ERR_INVALID_ARG` — it used to
+ * be read as PDF/UA-1, so a caller passing 0 validated against a standard it
+ * did not name. Free the result with `pdf_pdf_ua_results_free`.
+ */
 FfiUaResults *pdf_validate_pdf_ua(PdfDocument *document, int32_t level, int32_t *error_code);
 #endif
 
@@ -2195,26 +3240,49 @@ void pdf_pdf_ua_results_free(FfiUaResults *results);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * **Deprecated: always fails.** A `PdfDocument` is read-only, so it cannot
+ * take form data. Use [`pdf_editor_import_fdf_bytes`] or
+ * [`pdf_editor_import_xfdf_bytes`] on a `DocumentEditor`. Sets
+ * `_ERR_UNSUPPORTED`, names the editor in the error message and returns
+ * `false`. The symbol stays for ABI compatibility; the language bindings do
+ * not expose it.
+ */
 bool pdf_form_import_from_file(const void *_document, const char *_filename, int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * **Deprecated: always fails.** See [`pdf_form_import_from_file`]; import
+ * form data through a `DocumentEditor` instead. Sets `_ERR_UNSUPPORTED` and
+ * returns -1. The symbol stays for ABI compatibility; the language bindings
+ * do not expose it.
+ */
 int32_t pdf_document_import_form_data(const void *_document,
                                       const char *_data_path,
                                       int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
-int32_t pdf_editor_import_fdf_bytes(const void *_document,
-                                    const uint8_t *_data,
-                                    uintptr_t _data_len,
+/**
+ * Fill the form fields of an editor from FDF bytes. Returns 0 on success; a
+ * field the file names that the form lacks is skipped, one the field refuses
+ * is an error. The handle is a `DocumentEditor`.
+ */
+int32_t pdf_editor_import_fdf_bytes(const void *document,
+                                    const uint8_t *data,
+                                    uintptr_t data_len,
                                     int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
-int32_t pdf_editor_import_xfdf_bytes(const void *_document,
-                                     const uint8_t *_data,
-                                     uintptr_t _data_len,
+/**
+ * Fill the form fields of an editor from XFDF bytes; see
+ * [`pdf_editor_import_fdf_bytes`].
+ */
+int32_t pdf_editor_import_xfdf_bytes(const void *document,
+                                     const uint8_t *data,
+                                     uintptr_t data_len,
                                      int32_t *error_code);
 #endif
 
@@ -2237,7 +3305,10 @@ PdfDocument *pdf_document_open_from_bytes(const uint8_t *data, uintptr_t len, in
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
- * Open a PDF with password.
+ * Open a PDF with password: the user or the owner password. A password
+ * that opens neither is refused with `ERR_INVALID_ARG` (1) and a message,
+ * and no handle is returned; a NULL password, or a document that is not
+ * encrypted, opens as `pdf_document_open` does.
  */
 PdfDocument *pdf_document_open_with_password(const char *path,
                                              const char *password,
@@ -2249,6 +3320,30 @@ PdfDocument *pdf_document_open_with_password(const char *path,
  * Check if the document is encrypted.
  */
 bool pdf_document_is_encrypted(const PdfDocument *handle);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Open a document encrypted for certificate holders (`/Filter
+ * /Adobe.PubSec`, ISO 32000-1 §7.6.4) with a recipient's DER X.509
+ * certificate and its RSA private key in PKCS#8 DER.
+ *
+ * Returns `true` with `*error_code` 0 once the document is readable (and
+ * for a document that is not encrypted). Returns `false` with a non-zero
+ * code otherwise, never a quiet `false`: `ERR_INVALID_ARG` (1) when an
+ * argument is null or empty or no recipient envelope is addressed to the
+ * certificate, the classified code when the key does not open the
+ * envelope, and 8 (unsupported) when built without `signatures`. The
+ * reason is in `pdf_oxide_last_error_message`; it never holds key bytes.
+ * The library does not keep the caller's buffers; the caller owns and
+ * clears them.
+ */
+bool pdf_document_authenticate_with_certificate(PdfDocument *handle,
+                                                const uint8_t *certificate,
+                                                uintptr_t certificate_len,
+                                                const uint8_t *private_key,
+                                                uintptr_t private_key_len,
+                                                int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
@@ -2271,9 +3366,172 @@ char *pdf_document_to_plain_text_all(PdfDocument *handle, int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Convert a page to Markdown, looking for the tables `tables` names:
+ * `PDF_TABLES_OFF`, `PDF_TABLES_RULED_ONLY` or `PDF_TABLES_FULL`. Any other
+ * value sets `ERR_INVALID_ARG` and returns null.
+ */
+char *pdf_document_to_markdown_with_tables(PdfDocument *handle,
+                                           int32_t page_index,
+                                           int32_t tables,
+                                           int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Convert a page to HTML, looking for the tables `tables` names (see
+ * `pdf_document_to_markdown_with_tables`).
+ */
+char *pdf_document_to_html_with_tables(PdfDocument *handle,
+                                       int32_t page_index,
+                                       int32_t tables,
+                                       int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Convert all pages to Markdown, looking for the tables `tables` names (see
+ * `pdf_document_to_markdown_with_tables`).
+ */
+char *pdf_document_to_markdown_all_with_tables(PdfDocument *handle,
+                                               int32_t tables,
+                                               int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Convert all pages to HTML, looking for the tables `tables` names (see
+ * `pdf_document_to_markdown_with_tables`).
+ */
+char *pdf_document_to_html_all_with_tables(PdfDocument *handle,
+                                           int32_t tables,
+                                           int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Convert a page to Markdown with the conversion options `options_json`,
+ * a JSON object of `ConversionOptions` fields (`preserve_layout`,
+ * `detect_headings`, `extract_tables`, `table_mode`, `include_images`,
+ * `image_output_dir`, `embed_images`, `include_form_fields`,
+ * `include_artifacts`, `strip_running_headers_footers`, `expand_ligatures`,
+ * `max_image_pixels`, `reading_order`); a key left out keeps its default,
+ * and a null pointer is the defaults of `pdf_document_to_markdown`. An
+ * unknown key, a value of the wrong type or text that is not JSON is
+ * `ERR_INVALID_ARG`. Free the result with `free_string`.
+ */
+char *pdf_document_to_markdown_with_options(PdfDocument *handle,
+                                            int32_t page_index,
+                                            const char *options_json,
+                                            int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Convert a page to HTML with the conversion options `options_json` (see
+ * `pdf_document_to_markdown_with_options`).
+ */
+char *pdf_document_to_html_with_options(PdfDocument *handle,
+                                        int32_t page_index,
+                                        const char *options_json,
+                                        int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Convert a page to plain text with the conversion options `options_json`
+ * (see `pdf_document_to_markdown_with_options`).
+ */
+char *pdf_document_to_plain_text_with_options(PdfDocument *handle,
+                                              int32_t page_index,
+                                              const char *options_json,
+                                              int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Convert all pages to Markdown with the conversion options `options_json`
+ * (see `pdf_document_to_markdown_with_options`).
+ */
+char *pdf_document_to_markdown_all_with_options(PdfDocument *handle,
+                                                const char *options_json,
+                                                int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Convert all pages to HTML with the conversion options `options_json`
+ * (see `pdf_document_to_markdown_with_options`).
+ */
+char *pdf_document_to_html_all_with_options(PdfDocument *handle,
+                                            const char *options_json,
+                                            int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Convert all pages to plain text with the conversion options
+ * `options_json` (see `pdf_document_to_markdown_with_options`).
+ */
+char *pdf_document_to_plain_text_all_with_options(PdfDocument *handle,
+                                                  const char *options_json,
+                                                  int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Extract a page's text with `options_json`, a JSON object with any of
+ * `region` (`[x, y, width, height]`: the text intersecting it),
+ * `exclude_layers` and `exclude_inks` (arrays of optional-content group and
+ * ink names whose content is left out), `extract_tables` and
+ * `include_artifacts` (booleans, default `true`, for whole-page extraction
+ * only: turning one off together with a region or an exclusion is
+ * `ERR_INVALID_ARG`, not an option silently ignored). A null pointer is
+ * `pdf_document_extract_text`. An unknown key, a value of
+ * the wrong type or text that is not JSON is `ERR_INVALID_ARG`. Free the
+ * result with `free_string`.
+ */
+char *pdf_document_extract_text_with_options(PdfDocument *handle,
+                                             int32_t page_index,
+                                             const char *options_json,
+                                             int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The names of the document's optional-content groups (layers, ISO
+ * 32000-1:2008 §8.11.2) as a JSON array of strings. Free the result with
+ * `free_string`.
+ */
+char *pdf_document_get_layers_json(PdfDocument *handle, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The Separation and DeviceN ink names a page's content uses (§8.6.6.4,
+ * §8.6.6.5) as a JSON array of strings. Free the result with `free_string`.
+ */
+char *pdf_document_get_page_inks_json(PdfDocument *handle, int32_t page_index, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
 FfiCharList *pdf_document_extract_chars(PdfDocument *handle,
                                         int32_t page_index,
                                         int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The characters of page `page_index` in `reading_order`:
+ * `PDF_READING_ORDER_TOP_TO_BOTTOM` (as `pdf_document_extract_chars`) or
+ * `PDF_READING_ORDER_CONTENT_STREAM` (sorted by each character's sequence,
+ * the order the page draws them). Any other value is `ERR_INVALID_ARG`:
+ * characters have no column or structure order of their own.
+ */
+FfiCharList *pdf_document_extract_chars_with_reading_order(PdfDocument *handle,
+                                                           int32_t page_index,
+                                                           int32_t reading_order,
+                                                           int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
@@ -2300,6 +3558,140 @@ char *pdf_oxide_char_get_font_name(const FfiCharList *chars, int32_t index, int3
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 float pdf_oxide_char_get_font_size(const FfiCharList *chars, int32_t index, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Whether the character at `index` was inserted by the library rather than
+ * shown by the content stream: the space `extract_chars` adds at a `TJ` word
+ * gap. `false` for every character the stream draws, and on error.
+ */
+bool pdf_oxide_char_get_synthetic(const FfiCharList *chars, int32_t index, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Distance from the baseline to the top of the glyph box of the character at `index`, in points; 0 on error.
+ */
+float pdf_oxide_char_get_ascent(const FfiCharList *chars,
+                                int32_t index,
+                                int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Distance from the baseline to the bottom of the glyph box (negative below the baseline) of the character at `index`, in points; 0 on error.
+ */
+float pdf_oxide_char_get_descent(const FfiCharList *chars,
+                                 int32_t index,
+                                 int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The advance from the character at `index` to the next glyph's origin, with character and word spacing, in points; 0 on error.
+ */
+float pdf_oxide_char_get_rendered_advance(const FfiCharList *chars,
+                                          int32_t index,
+                                          int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The text rendering matrix `[a b c d e f]` of the character at `index`,
+ * written to `out` (six floats). Returns `false` when the character has no
+ * matrix, and on an ordinary error; `out` is then untouched. When the call
+ * panics (`error_code` is `ERR_INTERNAL`), `out` is set to zeros.
+ */
+bool pdf_oxide_char_get_matrix(const FfiCharList *chars,
+                               int32_t index,
+                               float *out,
+                               int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The font's own ascent for the character at `index`, as a fraction of the
+ * em (its descriptor's `/Ascent` ÷ 1000, or a standard 14 font's built-in
+ * metric), written to `out`. Returns `false` with `error_code` 0 when the
+ * font declares none (`pdf_oxide_char_get_ascent` is then the library's
+ * default), and `false` with a non-zero `error_code` on an error; `out` is
+ * untouched in both cases. When the call panics (`error_code` is
+ * `ERR_INTERNAL`), `out` is set to zero.
+ */
+bool pdf_oxide_char_get_font_ascent(const FfiCharList *chars,
+                                    int32_t index,
+                                    float *out,
+                                    int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The font's own descent for the character at `index`, as a fraction of the
+ * em (its descriptor's `/Descent` ÷ 1000 as written, or a standard 14 font's
+ * built-in metric), written to `out`. Returns `false` with `error_code` 0
+ * when the font declares none (`pdf_oxide_char_get_descent` is then the
+ * library's default), and `false` with a non-zero `error_code` on an error;
+ * `out` is untouched in both cases. When the call panics (`error_code` is
+ * `ERR_INTERNAL`), `out` is set to zero.
+ */
+bool pdf_oxide_char_get_font_descent(const FfiCharList *chars,
+                                     int32_t index,
+                                     float *out,
+                                     int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The place of the character at `index` in the content stream (0 for the
+ * first one the page draws, counting into form XObjects in the order they are
+ * invoked). The list itself is top to bottom; sorting by this value gives the
+ * drawing order. 0 is a valid answer (the first character drawn), so an
+ * error is told only by a non-zero `error_code`; the value is 0 then too.
+ */
+uint64_t pdf_oxide_char_get_sequence(const FfiCharList *chars, int32_t index, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The fill (nonstroking) colour of the character at `index` as RGB, 0 to 1,
+ * written to `out_rgb[0..3]`. Returns `true` on success; `false` with a
+ * non-zero `error_code` on an error, `out_rgb` untouched. When the call
+ * panics (`error_code` is `ERR_INTERNAL`), `out_rgb` is set to zero.
+ */
+bool pdf_oxide_char_get_color(const FfiCharList *chars,
+                              int32_t index,
+                              float *out_rgb,
+                              int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The stroke colour the character at `index` was shown with, as RGB, 0 to
+ * 1, written to `out_rgb[0..3]` (ISO 32000-1:2008 §8.6.8; a glyph in
+ * rendering mode 1, 2, 5 or 6 is painted in it). Returns `false` with
+ * `error_code` 0 when the character does not record one (it was built from
+ * a span), and `false` with a non-zero `error_code` on an error; `out_rgb`
+ * is untouched in both cases. When the call panics (`error_code` is
+ * `ERR_INTERNAL`), `out_rgb` is set to zero.
+ */
+bool pdf_oxide_char_get_stroke_color(const FfiCharList *chars,
+                                     int32_t index,
+                                     float *out_rgb,
+                                     int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The text rendering mode `Tr` the character at `index` was shown with
+ * (ISO 32000-1:2008 Table 106): 0 fill, 1 stroke, 2 fill and stroke, 3
+ * invisible, 4–7 the same adding it to the clipping path. 0 is a valid
+ * answer, so an error is told only by a non-zero `error_code`; the value is
+ * 0 then too.
+ */
+uint8_t pdf_oxide_char_get_render_mode(const FfiCharList *chars,
+                                       int32_t index,
+                                       int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
@@ -2426,6 +3818,14 @@ int32_t pdf_oxide_table_get_col_count(const FfiTableList *tables,
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The text of the cell at (`row`, `col`) of table `table_index`. A row can
+ * hold fewer cells than the table has columns (a merged cell spanning
+ * several); for a cell past the end of its row this answers null with
+ * `error_code` 6 (`ERR_INVALID_PAGE`, an index out of range), where
+ * `pdf_oxide_table_list_records` gives an absent string and every binding's
+ * table read an empty cell. Free the answer with `free_string`.
+ */
 char *pdf_oxide_table_get_cell_text(const FfiTableList *tables,
                                     int32_t table_index,
                                     int32_t row,
@@ -2439,6 +3839,78 @@ bool pdf_oxide_table_has_header(const FfiTableList *tables, int32_t index, int32
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 void pdf_oxide_table_list_free(FfiTableList *handle);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Every word of `words` in one call: `*count` records, in list order,
+ * valid until `words` is freed. The strings are borrowed from the list
+ * (see [`PdfOxideStr`]); nothing in the answer is the caller's to free.
+ * With `*count` 0 the pointer must not be read.
+ */
+const PdfOxideWordRecord *pdf_oxide_word_list_records(const FfiWordList *words,
+                                                      int32_t *count,
+                                                      int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Every character of `chars` in one call: `*count` records, in list order,
+ * valid until `chars` is freed. The font names are borrowed from the list
+ * (see [`PdfOxideStr`]); nothing in the answer is the caller's to free.
+ * With `*count` 0 the pointer must not be read.
+ */
+const PdfOxideCharRecord *pdf_oxide_char_list_records(const FfiCharList *chars,
+                                                      int32_t *count,
+                                                      int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Every line of `lines` in one call: `*count` records, in list order,
+ * valid until `lines` is freed. The texts are borrowed from the list (see
+ * [`PdfOxideStr`]); nothing in the answer is the caller's to free. With
+ * `*count` 0 the pointer must not be read.
+ */
+const PdfOxideLineRecord *pdf_oxide_line_list_records(const FfiTextLineList *lines,
+                                                      int32_t *count,
+                                                      int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Every table of `tables` in one call, cells included: `*count` records,
+ * in list order, valid until `tables` is freed. The cell texts are
+ * borrowed from the list (see [`PdfOxideStr`]); nothing in the answer is
+ * the caller's to free. With `*count` 0 the pointer must not be read.
+ */
+const PdfOxideTableRecord *pdf_oxide_table_list_records(const FfiTableList *tables,
+                                                        int32_t *count,
+                                                        int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Every span of `elements` in one call: `*count` records, in list order,
+ * valid until `elements` is freed. The strings are borrowed from the list
+ * (see [`PdfOxideStr`]); nothing in the answer is the caller's to free.
+ * With `*count` 0 the pointer must not be read.
+ */
+const PdfOxideElementRecord *pdf_oxide_element_list_records(const FfiElementList *elements,
+                                                            int32_t *count,
+                                                            int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Every field of `fields` in one call: `*count` records, in list order,
+ * valid until `fields` is freed. The strings are kept by the list (see
+ * [`PdfOxideStr`]); nothing in the answer is the caller's to free. With
+ * `*count` 0 the pointer must not be read.
+ */
+const PdfOxideFormFieldRecord *pdf_oxide_form_field_list_records(const FfiFormFieldList *fields,
+                                                                 int32_t *count,
+                                                                 int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
@@ -2635,6 +4107,20 @@ Pdf *pdf_from_image_bytes(const uint8_t *data, int32_t data_len, int32_t *error_
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
+ * A PDF with one page per image, in order, each page sized to its image.
+ * `images` holds `count` pointers to encoded images (JPEG or PNG) and
+ * `lens` their lengths. Any image that is absent, empty or cannot be read
+ * fails the whole call with its error: the result is never the PDF of the
+ * readable ones. Free the result with `pdf_free`.
+ */
+Pdf *pdf_from_images_bytes(const uint8_t *const *images,
+                           const uintptr_t *lens,
+                           uintptr_t count,
+                           int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
  * Merge multiple PDFs. paths is a null-terminated array of C strings.
  */
 uint8_t *pdf_merge(const char *const *paths,
@@ -2678,6 +4164,16 @@ int32_t pdf_pdf_a_warning_count(const FfiPdfAResults *results);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The message of PDF/A warning `index` of `results`, as a caller-owned C
+ * string (free with [`free_string`]). `index` runs from 0 to
+ * [`pdf_pdf_a_warning_count`] − 1; an index past the end is
+ * `ERR_INVALID_PAGE`, a negative one or a null `results` `ERR_INVALID_ARG`.
+ */
+char *pdf_pdf_a_get_warning(const FfiPdfAResults *results, int32_t index, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
 void pdf_pdf_a_results_free(FfiPdfAResults *results);
 #endif
 
@@ -2698,10 +4194,38 @@ char *pdf_pdf_x_get_error(const FfiPdfXResults *results, int32_t index, int32_t 
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+int32_t pdf_pdf_x_warning_count(const FfiPdfXResults *results);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+char *pdf_pdf_x_get_warning(const FfiPdfXResults *results, int32_t index, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The number of PDF/X rules the validator did not check, whose absence from
+ * the errors is therefore no pass.
+ */
+int32_t pdf_pdf_x_unchecked_rule_count(const FfiPdfXResults *results);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+char *pdf_pdf_x_get_unchecked_rule(const FfiPdfXResults *results,
+                                   int32_t index,
+                                   int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
 void pdf_pdf_x_results_free(FfiPdfXResults *results);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Save the edited document to `path` with AES-256 encryption; 0 on success.
+ * `owner_password` may be null, which uses the user password as the owner
+ * password too; an owner password that is not valid UTF-8 is refused with
+ * `ERR_INVALID_ARG` and nothing is written.
+ */
 int32_t document_editor_save_encrypted(DocumentEditor *handle,
                                        const char *path,
                                        const char *user_password,
@@ -2778,9 +4302,69 @@ char *pdf_document_get_page_labels(PdfDocument *handle, int32_t *error_code);
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
+ * The document information dictionary (ISO 32000-1:2008 §14.3.3) as a JSON
+ * object with the keys `title`, `author`, `subject`, `keywords`, `creator`,
+ * `producer`, `creation_date` and `mod_date`; each is a string, or `null`
+ * when the document does not carry it. Dates are the raw PDF date strings.
+ *
+ * Returns a `malloc`'d string (free with `free_string`), or `NULL` with
+ * `*error_code` set.
+ */
+char *pdf_document_get_info_json(PdfDocument *handle, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
  * Get XMP metadata as JSON
  */
 char *pdf_document_get_xmp_metadata(PdfDocument *handle, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The catalog's viewer settings (page mode and layout, viewer preferences,
+ * URI base, NeedsRendering, requirements) as a JSON object. Free with
+ * `free_string`.
+ */
+char *pdf_document_get_viewer_settings(PdfDocument *handle, int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * One of the document and page reads of [`crate::read_json`] as JSON, by
+ * `name` (`effective_metadata`, `file_identifier`, `optional_content`,
+ * `document_actions`, `signature_field_constraints`, `extensions`,
+ * `collection_items`, `alternate_presentations`, `related_files`,
+ * `document_javascript`, `web_capture`, `name_tree`, `structure_element`,
+ * `associated_files`, `piece_info`, `xmp_metadata`, `thumbnail`,
+ * `transition`, `user_unit`, `tab_order`, `display_duration`,
+ * `last_modified`, `font_descriptors`, `viewports`, `separation_info`,
+ * `box_color_info`, `page_actions`, `three_d`, `rich_media`).
+ *
+ * `page_index` is the page of a page read and -1 for a document read;
+ * `associated_files` and `piece_info` take either (-1 for the document's
+ * own). `arg` is the tree key of `name_tree` and the `/ID` of
+ * `structure_element`, and null for every other read. Byte strings in the
+ * answer are base64. An unknown name, a page index or `arg` given where the
+ * read takes none or missing where it needs one is `ERR_INVALID_ARG`; a
+ * page out of range, or a read that fails, is the read's error. Free with
+ * `free_string`.
+ */
+char *pdf_document_read_json(PdfDocument *handle,
+                             const char *name,
+                             int32_t page_index,
+                             const char *arg,
+                             int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * What the document does when opened (the catalog's `/OpenAction`) as
+ * JSON: `null` when it has none, else `{"kind": "destination",
+ * "destination"}` or `{"kind": "action", "action"}`, in the shapes
+ * [`crate::action_json`] documents. Free with `free_string`.
+ */
+char *pdf_document_get_open_action(PdfDocument *handle, int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
@@ -2863,7 +4447,7 @@ char *pdf_document_classify_document(PdfDocument *handle, int32_t *error_code);
 /**
  * One-shot auto text extraction (`AutoExtractor::new()`): per-page,
  * auto-routed text-vs-OCR with graceful native fallback (never the
- * opaque OCR error — #513). Malloc'd UTF-8 string; free via the
+ * opaque OCR error). Malloc'd UTF-8 string; free via the
  * string-free.
  */
 char *pdf_document_extract_text_auto(PdfDocument *handle, int32_t page_index, int32_t *error_code);
@@ -2886,7 +4470,7 @@ char *pdf_document_extract_page_auto(PdfDocument *handle,
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
- * Build-time OCR model provisioning (#519, cross-binding). Downloads
+ * Build-time OCR model provisioning (cross-binding). Downloads
  * the shared detector + the recognition model/dict for each requested
  * language into the model cache dir (`$PDF_OXIDE_MODEL_DIR` / the
  * platform cache) and returns that dir as a malloc'd UTF-8 string
@@ -2926,6 +4510,20 @@ int32_t document_editor_set_form_field_value(DocumentEditor *handle,
                                              const char *name,
                                              const char *value,
                                              int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Tick (`checked = true`) or clear a check box on a DocumentEditor.
+ *
+ * ISO 32000-1:2008 §12.7.4.2.3: a check box's value is the name of its on
+ * state or `/Off`, which a text value cannot express — so a check box has a
+ * setter of its own. Returns 0, or -1 with `*error_code` set.
+ */
+int32_t document_editor_set_form_field_checked(DocumentEditor *handle,
+                                               const char *name,
+                                               bool checked,
+                                               int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
@@ -3175,6 +4773,19 @@ void pdf_document_builder_free(FfiDocumentBuilder *handle);
 int32_t pdf_document_builder_set_title(FfiDocumentBuilder *handle,
                                        const char *title,
                                        int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * Register a named destination: `name` goes to page `page_index` (0-based).
+ * A `pdf_page_builder_link_named` link must name a registered destination,
+ * or building fails rather than write a dead link. Returns 0 on success, -1
+ * on error.
+ */
+int32_t pdf_document_builder_named_destination(FfiDocumentBuilder *handle,
+                                               const char *name,
+                                               uintptr_t page_index,
+                                               int32_t *error_code);
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
@@ -3960,7 +5571,7 @@ int32_t pdf_page_builder_new_page_same_size(FfiPageBuilder *handle, int32_t *err
  * first row to a header (bold + default background).
  *
  * The streaming variant (row-at-a-time, O(cols) memory) is tracked
- * separately — see issue #393 step 6.5.
+ * separately. step 6.5.
  */
 int32_t pdf_page_builder_table(FfiPageBuilder *handle,
                                uintptr_t n_columns,
@@ -3986,7 +5597,7 @@ int32_t pdf_page_builder_table(FfiPageBuilder *handle,
  * In v0.3.39 the FFI layer buffers rows until `_done` replays them
  * against the live Rust `StreamingTable` — true O(cols) memory lives
  * in the Rust core; the FFI replay holds `Vec<Vec<String>>` temporarily.
- * Row-by-row FFI streaming is tracked under #400 v0.3.40.
+ * Row-by-row FFI streaming is not implemented yet.
  */
 int32_t pdf_page_builder_streaming_table_begin(FfiPageBuilder *handle,
                                                uintptr_t n_columns,
@@ -4095,9 +5706,12 @@ int32_t pdf_page_builder_streaming_table_finish(FfiPageBuilder *handle, int32_t 
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
- * Commit this page's buffered operations to its parent builder
+ * Commit this page's buffered operations to its parent builder and
  * **consume** the page handle. After a successful call the handle is
- * invalid; do not call `_free`.
+ * invalid; do not call `_free`. When the call fails the handle is still
+ * the caller's: free it with `pdf_page_builder_free`. Its buffered
+ * operations are spent either way, and the parent's page slot is released
+ * so another page can be opened.
  */
 int32_t pdf_page_builder_done(FfiPageBuilder *handle, int32_t *error_code);
 #endif

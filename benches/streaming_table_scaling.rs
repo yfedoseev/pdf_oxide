@@ -1,25 +1,23 @@
-//! Streaming-table scaling benchmark (issue #393 release gate).
+//! Streaming-table scaling benchmark.
 //!
-//! Validates that `StreamingTable::push_row` is **O(1) amortized per row**
-//! — i.e. the Rust implementation does not regress to MigraDoc's O(rows²)
-//! failure mode at 30 k rows. The decision doc
-//! (`docs/v0.3.39/design/393_tables_decision.md`) commits to this as the
-//! release gate.
+//! Measures whether `StreamingTable::push_row` stays **O(1) amortized per
+//! row**, i.e. the cost of a table grows linearly with its rows instead of
+//! quadratically, up to 30 k rows.
 //!
 //! We run `StreamingTable` at 1 k, 5 k, 10 k, 30 k rows and expose each
-//! measurement via criterion. A follow-up analysis step (not enforced
-//! here — CI gate is the fact that all four scale points complete in
-//! bounded time; the ratio is verified by `#[test]` in
-//! `src/writer/streaming_table.rs::tests::test_streaming_table_*`) can
-//! read the target JSON and assert scaling ratio < ~1.5× per 10 k rows.
+//! measurement via criterion. **Nothing enforces the ratio.** CI only
+//! compiles this benchmark (`cargo bench --no-run`), and the unit test
+//! `test_streaming_table_thirty_thousand_rows_bounded_memory` checks only
+//! that 30 k rows complete. Check the scaling by hand before a release that
+//! touches the streaming table: run
+//! `cargo bench --bench streaming_table_scaling` and compare the per-row
+//! times across the four sizes.
 //!
 //! Row payload: 5 columns (SKU text, name text, qty integer right-aligned,
 //! price currency right-aligned, status text). Widths are explicit
 //! (`TableMode::Fixed`) so no content-driven autofit pass runs.
 //!
-//! Designed to complete locally in <10 s and in CI (bench smoke job) in
-//! <30 s at the 5 k size. The 30 k size is `--bench`-only; CI runs the
-//! 5 k variant for regression gating.
+//! Designed to complete locally in <10 s at the 5 k size.
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use pdf_oxide::writer::{CellAlign, DocumentBuilder, StreamingColumn, StreamingTableConfig};

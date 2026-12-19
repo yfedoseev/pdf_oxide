@@ -15,7 +15,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
 
 /**
- * Tests the global crypto-governance policy (v0.3.50 #230). pdf_oxide
+ * Tests the global crypto-governance policy (v0.3.50). pdf_oxide
  * is **set-once**: a single {@link PdfPolicy#set(PolicyMode)} call at
  * process startup, before any other crypto operation, is permitted.
  * Subsequent {@code set} calls throw. The default lazy initialisation

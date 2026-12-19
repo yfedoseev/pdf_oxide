@@ -1,4 +1,4 @@
-//! Inference-backend seam for OCR (#524).
+//! Inference-backend seam for OCR.
 //!
 //! `TextDetector` / `TextRecognizer` used to call `ort` (native ONNX
 //! Runtime) inline, which has no `wasm32` story. This module isolates
@@ -10,7 +10,7 @@
 //! * [`TractBackend`] — pure-Rust `tract` (`ocr-tract` feature, which
 //!   `ml` implies), the path the browser/Deno/edge `wasm32` build uses
 //!   since it needs no native library and no JS bridge. Validated to
-//!   load + run the PaddleOCR det/rec graphs (issue #524 Approach-B
+//!   load + run the PaddleOCR det/rec graphs (Approach-B
 //!   gate).
 //!
 //! Both consume ONNX model **bytes** and expose one call: a single
@@ -27,12 +27,21 @@ use super::error::{OcrError, OcrResult};
 pub(crate) trait InferenceBackend: Send + Sync {
     /// Run the graph on `input` and return the first output tensor.
     fn run(&self, input: &ndarray::Array4<f32>) -> OcrResult<ndarray::ArrayD<f32>>;
+
+    /// How many recognition crops this backend runs together in one call.
+    /// One, unless batching was measured to pay on it: on the pure-Rust
+    /// backend a batch of same-width crops cost more work than the crops
+    /// one by one, so it reads them one at a time.
+    fn recognition_batch(&self) -> usize {
+        1
+    }
 }
 
-/// Build the backend appropriate for the current build: native ONNX
-/// Runtime when the `ocr` feature is on, otherwise the pure-Rust
-/// `tract` backend (`ocr-tract`, which `ml` implies and `wasm-ocr`
-/// uses). `num_threads` is honoured only by the native backend.
+/// Build the backend appropriate for the current build: with the opt-in
+/// `ocr-ort` feature, native ONNX Runtime when its library loads and the
+/// pure-Rust `tract` backend when it does not; otherwise `tract` (which
+/// `ocr`, `ml` and `wasm-ocr` bring). `num_threads` is honoured only by the
+/// native backend.
 #[allow(unused_variables)]
 pub(crate) fn build_backend(
     model_bytes: &[u8],
@@ -40,18 +49,28 @@ pub(crate) fn build_backend(
 ) -> OcrResult<Box<dyn InferenceBackend>> {
     // Exactly one of these cfg blocks is compiled, and it is the
     // function's tail expression — no `return` needed (clippy-clean).
-    #[cfg(feature = "ocr")]
+    // The native backend when its library loads; otherwise the pure-Rust
+    // one, so a build that opted into ONNX Runtime still reads a page on a
+    // machine without it, only more slowly.
+    #[cfg(feature = "ocr-ort")]
     {
-        Ok(Box::new(OrtBackend::from_bytes(model_bytes, num_threads)?))
+        match load_onnx_runtime() {
+            Ok(_) => Ok(Box::new(OrtBackend::from_bytes(model_bytes, num_threads)?)),
+            Err(e) => {
+                log::warn!("{e}; running OCR on the pure-Rust backend instead");
+                Ok(Box::new(TractBackend::from_bytes(model_bytes)?))
+            },
+        }
     }
-    #[cfg(all(not(feature = "ocr"), feature = "ocr-tract"))]
+    #[cfg(all(not(feature = "ocr-ort"), feature = "ocr-tract"))]
     {
         Ok(Box::new(TractBackend::from_bytes(model_bytes)?))
     }
-    #[cfg(all(not(feature = "ocr"), not(feature = "ocr-tract")))]
+    #[cfg(all(not(feature = "ocr-ort"), not(feature = "ocr-tract")))]
     {
         Err(OcrError::ModelLoadError(
-            "no OCR inference backend compiled in (enable `ocr` or `ocr-tract`)".to_string(),
+            "no OCR inference backend compiled in (enable `ocr`, `ocr-tract` or `ocr-ort`)"
+                .to_string(),
         ))
     }
 }
@@ -60,7 +79,67 @@ pub(crate) fn build_backend(
 // Native ONNX Runtime backend (`ort`).
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "ocr")]
+/// How to make `libonnxruntime` loadable, for a load failure's message.
+#[cfg(feature = "ocr-ort")]
+const ORT_INSTALL_HINT: &str = "Install onnxruntime, then set ORT_DYLIB_PATH to the \
+     library FILE (e.g. .../libonnxruntime.dylib) — not a directory — or add its \
+     directory to DYLD_LIBRARY_PATH (macOS) / LD_LIBRARY_PATH (Linux).";
+
+/// Load `libonnxruntime` through `ort`'s fallible entry point.
+///
+/// Left to itself, `ort` loads the library on first use through an
+/// `expect`, so a missing library is a panic — which a `panic = "abort"`
+/// build (the consumer's profile decides) cannot catch. Loading it here
+/// first, from the same place `ort` would look, makes it an error under
+/// any panic strategy. A library already loaded is not loaded again.
+///
+/// The load is tried once per process and its answer kept: after a failed
+/// attempt `ort` reports a second one as a success and then resolves its
+/// symbols in the wrong library, so a second engine (the recognizer after the
+/// detector) took the native path without a runtime.
+///
+/// The answer is the runtime's environment, kept for the process: sessions
+/// are built in it, and it lives as long as the process does.
+#[cfg(feature = "ocr-ort")]
+fn load_onnx_runtime() -> OcrResult<ort::environment::Environment> {
+    static LOADED: std::sync::OnceLock<Result<ort::environment::Environment, String>> =
+        std::sync::OnceLock::new();
+    LOADED
+        .get_or_init(|| {
+            try_load_onnx_runtime().map_err(|e| match e {
+                OcrError::ModelLoadError(message) => message,
+                other => other.to_string(),
+            })
+        })
+        .clone()
+        .map_err(OcrError::ModelLoadError)
+}
+
+/// One attempt to load `libonnxruntime` and build its environment; see
+/// [`load_onnx_runtime`].
+#[cfg(feature = "ocr-ort")]
+fn try_load_onnx_runtime() -> OcrResult<ort::environment::Environment> {
+    let path = match std::env::var("ORT_DYLIB_PATH") {
+        Ok(path) if !path.is_empty() => path,
+        _ if cfg!(target_os = "windows") => "onnxruntime.dll".to_string(),
+        _ if cfg!(any(target_os = "macos", target_os = "ios")) => {
+            "libonnxruntime.dylib".to_string()
+        },
+        _ => "libonnxruntime.so".to_string(),
+    };
+    let builder = ort::init_from(&path).map_err(|e| {
+        OcrError::ModelLoadError(format!(
+            "ONNX Runtime could not be loaded from `{path}`: {e}. {ORT_INSTALL_HINT}"
+        ))
+    })?;
+    builder.build().map_err(|e| {
+        OcrError::ModelLoadError(format!(
+            "ONNX Runtime loaded from `{path}` could not start its environment: {e}"
+        ))
+    })
+}
+
+#[cfg(feature = "ocr-ort")]
 pub(crate) struct OrtBackend {
     // `Mutex` because `ort::Session::run` needs `&mut` while the
     // detector/recognizer are shared `&self` across threads — exactly
@@ -68,32 +147,27 @@ pub(crate) struct OrtBackend {
     session: std::sync::Mutex<ort::session::Session>,
 }
 
-#[cfg(feature = "ocr")]
+#[cfg(feature = "ocr-ort")]
 impl OrtBackend {
     pub(crate) fn from_bytes(model_bytes: &[u8], num_threads: usize) -> OcrResult<Self> {
-        // wrap `ort::Session::builder()` (and the
-        // builder chain) in `std::panic::catch_unwind` so a missing
-        // `libonnxruntime.so` / `.dylib` / `.dll` (the default-wheel
-        // case where ORT is not bundled) does NOT propagate as an
-        // uncatchable `PanicException` across the PyO3 / JNI / N-API /
-        // cgo / FFI boundary. The catch produces a clean
-        // `OcrError::ModelLoadError` instead, which each binding's
-        // wrapper translates to the appropriate language-native
-        // exception (`OcrUnavailable` in Python / Java / Ruby / PHP /
-        // Go / C# / Node / WASM per
-        // `research-typed-signals-cross-lang.md` §13).
+        // A missing `libonnxruntime` (the default-wheel case where ORT is
+        // not bundled) is reported by `load_onnx_runtime` as a clean
+        // `OcrError::ModelLoadError`, which each binding's wrapper
+        // translates to its language-native exception (`OcrUnavailable`
+        // in Python / Java / Ruby / PHP / Go / C# / Node / WASM per
+        // `research-typed-signals-cross-lang.md` §13). The builder chain
+        // stays under `catch_unwind` so any other panic inside `ort` does
+        // not cross the PyO3 / JNI / N-API / cgo / FFI boundary where
+        // unwinding is available.
         //
-        // Without this, ORT's lazy dylib load fires through
-        // `ort::api()` inside `Session::builder()` and panics at
-        // `.../ort-2.0.0-rc.11/src/lib.rs:191:41` with
-        // "Failed to load ONNX Runtime dylib".
         // `&[u8]` is already `UnwindSafe`, and `AssertUnwindSafe`
         // additionally allows borrowing it through the closure without
         // an owned copy. A previous revision called `.to_vec()` first,
         // which copied the full 50-100 MB PaddleOCR detection model on
         // the OCR hot path for no safety benefit.
+        let environment = load_onnx_runtime()?;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ort::session::Session::builder()
+            ort::session::Session::builder(&environment)
                 .map_err(|e| {
                     OcrError::ModelLoadError(format!("Failed to create session builder: {}", e))
                 })?
@@ -115,13 +189,7 @@ impl OrtBackend {
                             .unwrap_or_else(|_| "unknown panic".to_string())
                     });
                 return Err(OcrError::ModelLoadError(format!(
-                    "ONNX Runtime initialisation panicked (typically: \
-                     libonnxruntime failed to load). Install onnxruntime, then set \
-                     ORT_DYLIB_PATH to the library FILE (e.g. \
-                     .../libonnxruntime.dylib) — not a directory — or add its \
-                     directory to DYLD_LIBRARY_PATH (macOS) / LD_LIBRARY_PATH \
-                     (Linux). Detail: {}",
-                    detail
+                    "ONNX Runtime initialisation panicked. {ORT_INSTALL_HINT} Detail: {detail}"
                 )));
             },
         };
@@ -131,8 +199,14 @@ impl OrtBackend {
     }
 }
 
-#[cfg(feature = "ocr")]
+#[cfg(feature = "ocr-ort")]
 impl InferenceBackend for OrtBackend {
+    /// ONNX Runtime runs a batch of same-width crops in less work than the
+    /// crops one by one.
+    fn recognition_batch(&self) -> usize {
+        crate::ocr::recognizer::MAX_RECOGNITION_BATCH
+    }
+
     fn run(&self, input: &ndarray::Array4<f32>) -> OcrResult<ndarray::ArrayD<f32>> {
         use ort::value::TensorRef;
 
@@ -173,22 +247,62 @@ impl InferenceBackend for OrtBackend {
 // `wasm-ocr` build (`ocr` off) it *is* constructed, so the allow is
 // scoped to the combined-feature case only.
 #[cfg(feature = "ocr-tract")]
-#[cfg_attr(feature = "ocr", allow(dead_code))]
+#[cfg_attr(feature = "ocr-ort", allow(dead_code))]
 pub(crate) struct TractBackend {
     // The unoptimized inference graph. PaddleOCR det/rec have dynamic
     // H/W, so a plan is specialised + cached per concrete input shape
-    // on first use (recognizer height is fixed at 48; detector pads to
-    // /32, so distinct shapes are bounded in practice).
+    // on first use. The shapes follow the page images, so the cache
+    // keeps the most recently used plans only.
     model: tract_onnx::prelude::InferenceModel,
-    plans: std::sync::Mutex<std::collections::HashMap<Vec<usize>, std::sync::Arc<TractPlan>>>,
+    plans: std::sync::Mutex<PlanCache<TractPlan>>,
+}
+
+/// Most tract plans kept at once: one per recent input shape.
+#[cfg(feature = "ocr-tract")]
+const MAX_CACHED_PLANS: usize = 32;
+
+/// Runnable plans keyed by input shape, least recently used first.
+#[cfg(feature = "ocr-tract")]
+#[cfg_attr(feature = "ocr-ort", allow(dead_code))]
+struct PlanCache<V> {
+    capacity: usize,
+    entries: std::collections::VecDeque<(Vec<usize>, std::sync::Arc<V>)>,
 }
 
 #[cfg(feature = "ocr-tract")]
-#[cfg_attr(feature = "ocr", allow(dead_code))]
+#[cfg_attr(feature = "ocr-ort", allow(dead_code))]
+impl<V> PlanCache<V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: std::collections::VecDeque::with_capacity(capacity),
+        }
+    }
+
+    /// The plan for `shape`, now the most recently used.
+    fn get(&mut self, shape: &[usize]) -> Option<std::sync::Arc<V>> {
+        let i = self.entries.iter().position(|(key, _)| key == shape)?;
+        let entry = self.entries.remove(i)?;
+        let plan = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(plan)
+    }
+
+    /// Add a plan, evicting the least recently used one when full.
+    fn insert(&mut self, shape: Vec<usize>, plan: std::sync::Arc<V>) {
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((shape, plan));
+    }
+}
+
+#[cfg(feature = "ocr-tract")]
+#[cfg_attr(feature = "ocr-ort", allow(dead_code))]
 type TractPlan = tract_onnx::prelude::TypedRunnableModel;
 
 #[cfg(feature = "ocr-tract")]
-#[cfg_attr(feature = "ocr", allow(dead_code))]
+#[cfg_attr(feature = "ocr-ort", allow(dead_code))]
 impl TractBackend {
     pub(crate) fn from_bytes(model_bytes: &[u8]) -> OcrResult<Self> {
         use tract_onnx::prelude::*;
@@ -197,7 +311,7 @@ impl TractBackend {
             .map_err(|e| OcrError::ModelLoadError(format!("tract: parse ONNX: {}", e)))?;
         Ok(Self {
             model,
-            plans: std::sync::Mutex::new(std::collections::HashMap::new()),
+            plans: std::sync::Mutex::new(PlanCache::new(MAX_CACHED_PLANS)),
         })
     }
 
@@ -205,18 +319,17 @@ impl TractBackend {
     fn plan_for(&self, shape: &[usize]) -> OcrResult<std::sync::Arc<TractPlan>> {
         use tract_onnx::prelude::*;
 
-        let key = shape.to_vec();
         let mut plans = self
             .plans
             .lock()
             .map_err(|e| OcrError::InferenceError(format!("tract: plan lock: {}", e)))?;
-        if let Some(p) = plans.get(&key) {
-            return Ok(p.clone());
+        if let Some(p) = plans.get(shape) {
+            return Ok(p);
         }
         // `into_optimized()` is mandatory, not a nicety: with only
         // `into_typed()` the DBNet detector graph is so slow on a
         // full-page image that a single inference effectively hangs
-        // (empirically >5 min vs sub-second optimized — #524 task 5).
+        // (empirically >5 min vs sub-second optimized — an earlier report task 5).
         let runnable = self
             .model
             .clone()
@@ -227,7 +340,7 @@ impl TractBackend {
             .into_runnable()
             .map_err(|e| OcrError::InferenceError(format!("tract: runnable: {}", e)))?;
         // tract 0.23's `into_runnable()` already hands back an `Arc`.
-        plans.insert(key, runnable.clone());
+        plans.insert(shape.to_vec(), runnable.clone());
         Ok(runnable)
     }
 }
@@ -274,7 +387,7 @@ impl InferenceBackend for TractBackend {
 }
 
 // ---------------------------------------------------------------------------
-// #524 task 5 — ort↔tract numerical-equivalence harness.
+// Task 5 — ort↔tract numerical-equivalence harness.
 //
 // Feeds an *identical* deterministic input tensor through both backends
 // for the real PaddleOCR graphs and reports the output divergence. A
@@ -284,7 +397,7 @@ impl InferenceBackend for TractBackend {
 //   ORT_DYLIB_PATH=/path/libonnxruntime.so \
 //   cargo test --features ocr,ml --lib backend::parity -- --ignored --nocapture
 // ---------------------------------------------------------------------------
-#[cfg(all(test, feature = "ocr", feature = "ocr-tract"))]
+#[cfg(all(test, feature = "ocr-ort", feature = "ocr-tract"))]
 mod parity {
     use super::*;
 
@@ -350,5 +463,27 @@ mod parity {
         let (mx, mean) = diff(&o, &t);
         println!("REC  shape={:?}  max_abs_diff={mx:.6}  mean_abs_diff={mean:.6}", o.shape());
         assert!(mx < 1e-2, "recognizer ort/tract diverge: max_abs_diff={mx}");
+    }
+}
+
+#[cfg(all(test, feature = "ocr-tract"))]
+mod plan_cache_tests {
+    use super::PlanCache;
+    use std::sync::Arc;
+
+    /// Every distinct input shape optimises its own plan, and the shapes
+    /// are PDF-controlled; the cache keeps the most recently used plans
+    /// and evicts the rest.
+    #[test]
+    fn test_plan_cache_evicts_the_least_recently_used_shape() {
+        let mut cache = PlanCache::new(2);
+        cache.insert(vec![1, 3, 48, 100], Arc::new(1));
+        cache.insert(vec![1, 3, 48, 200], Arc::new(2));
+        assert_eq!(cache.get(&[1, 3, 48, 100]).as_deref(), Some(&1));
+        cache.insert(vec![1, 3, 48, 300], Arc::new(3));
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.get(&[1, 3, 48, 200]), None);
+        assert_eq!(cache.get(&[1, 3, 48, 100]).as_deref(), Some(&1));
+        assert_eq!(cache.get(&[1, 3, 48, 300]).as_deref(), Some(&3));
     }
 }

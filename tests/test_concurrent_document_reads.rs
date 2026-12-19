@@ -1,13 +1,13 @@
 //! Thread-safety tests: concurrent reads and renders on shared PdfDocument.
 //!
-//! * `concurrent_document_reads_no_panic` — original test from #398: 8 threads
+//! * `concurrent_document_reads_no_panic` — original test from an earlier report: 8 threads
 //!   each open-and-extract via FFI.
-//! * `concurrent_renders_no_panic` — regression for #481: 8 threads render the
+//! * `concurrent_renders_no_panic` — regression for an earlier report: 8 threads render the
 //!   same page simultaneously via the high-level Rust API.  The Rust API
 //!   serialises render state via an internal Mutex, so this must never crash.
 //! * `concurrent_render_page_fit_one_shared_handle_no_spurious_parse` —
-//!   regression for #507: many threads call `pdf_render_page_fit` on a *single
-//!   shared* FFI handle, exactly as the C# binding does.  Reproduces the #398
+//!   regression for an earlier report: many threads call `pdf_render_page_fit` on a *single
+//!   shared* FFI handle, exactly as the C# binding does.  Reproduces the an earlier report
 //!   Race A split-lock bug (seek and read on the shared reader split across two
 //!   lock acquisitions) that surfaced as a spurious `[1000] invalid PDF
 //!   structure or content stream` parse error.  Runs on every CI run, so the
@@ -72,7 +72,7 @@ fn concurrent_document_reads_no_panic() {
     }
 }
 
-/// Regression test for #481: concurrent render calls must not crash.
+/// Regression test for an earlier report: concurrent render calls must not crash.
 ///
 /// The C# and JS bindings had a race condition where they released a lock before
 /// the native render call completed, allowing two threads to call into the same
@@ -121,13 +121,13 @@ fn concurrent_renders_no_panic() {
     }
 }
 
-/// Regression test for #507: concurrent `pdf_render_page_fit` on ONE shared
+/// Regression test for an earlier report: concurrent `pdf_render_page_fit` on ONE shared
 /// FFI document handle must never return a spurious parse error.
 ///
 /// The C# binding (and the extended-features C# CI job: barcodes, rendering,
 /// signatures, tsa-client, system-fonts) keeps a single native
 /// `*mut PdfDocument` and calls render from multiple managed threads.  Before
-/// the #398 Race A fix in `PdfDocument`, the object-header probe on the render
+/// the an earlier report Race A fix in `PdfDocument`, the object-header probe on the render
 /// path acquired the shared reader lock twice — once to `seek`, once to
 /// `read` — so a second thread could re-seek the shared file between the two,
 /// making the first thread read a different object's bytes.  That produced an
@@ -160,7 +160,7 @@ fn concurrent_render_page_fit_one_shared_handle_no_spurious_parse() {
     assert!(!doc.is_null(), "open_from_bytes returned null");
 
     // Raw pointers are !Send; pass the address as usize and cast back. This is
-    // sound precisely because the #398/#507 contract makes shared `&`-access to
+    // sound precisely because the an earlier report/an earlier report contract makes shared `&`-access to
     // `PdfDocument` safe (the reader is Mutex-guarded via `lock_or_recover`).
     let doc_addr = doc as usize;
 
@@ -207,10 +207,10 @@ fn concurrent_render_page_fit_one_shared_handle_no_spurious_parse() {
 
     unsafe { pdf_document_free(doc) };
 
-    assert!(failures.is_empty(), "shared-handle render race (#507): {failures:?}");
+    assert!(failures.is_empty(), "shared-handle render race: {failures:?}");
 }
 
-/// Regression for #505: concurrent renders of an **embedded-font** PDF must
+/// Regression for an earlier report: concurrent renders of an **embedded-font** PDF must
 /// never raise a spurious `[1000]` parse error.
 ///
 /// The C# `ThreadSafetyTests.RenderPageFit_ParallelForEach_DoesNotThrow` /
@@ -222,11 +222,11 @@ fn concurrent_render_page_fit_one_shared_handle_no_spurious_parse() {
 /// has_unicode_cmap)` flipped the render branch and surfaced as
 /// `ParseException [1000]`.
 ///
-/// The existing #507 guard above uses `Pdf::from_text` (Helvetica, no
+/// The existing an earlier report guard above uses `Pdf::from_text` (Helvetica, no
 /// embedded font) so it never reached the classifier. This test mirrors the
 /// C# fixture exactly — `Pdf::from_markdown(...)`, which embeds a font — and
 /// hammers a single shared FFI handle so the classifier runs on every render
-/// across all threads. Any `ERR_PARSE` is the #505 regression.
+/// across all threads. Any `ERR_PARSE` is the an earlier report regression.
 #[cfg(feature = "rendering")]
 #[test]
 fn concurrent_render_embedded_font_no_spurious_parse_505() {
@@ -238,7 +238,7 @@ fn concurrent_render_embedded_font_no_spurious_parse_505() {
 
     // Identical to the C# CreateTestDoc(): a 3-page markdown PDF. Markdown
     // rendering embeds a font, so every render exercises the embedded-font
-    // cmap classifier that #505 is about.
+    // cmap classifier that an earlier report is about.
     let bytes: Vec<u8> =
         Pdf::from_markdown("# Thread Safety\n\nPage 1.\n\n---\n\nPage 2.\n\n---\n\nPage 3.")
             .expect("build markdown PDF")
@@ -258,7 +258,7 @@ fn concurrent_render_embedded_font_no_spurious_parse_505() {
     assert!(pages >= 1, "expected at least one page, got {pages}");
     let pages = pages as usize;
 
-    // Keep 8 threads — concurrency is the point: the #505 race only
+    // Keep 8 threads — concurrency is the point: the an earlier report race only
     // manifests with simultaneous font alloc/drop across threads. Half the
     // iterations use `pdf_render_page`, which is a full-page 150-DPI render
     // (not a small target), so ITERS is kept modest to bound CI cost: 8×16
@@ -286,7 +286,7 @@ fn concurrent_render_embedded_font_no_spurious_parse_505() {
                     if ec == ERR_PARSE {
                         return Err(format!(
                             "thread {t} iter {i} page {page}: spurious ERR_PARSE \
-                             ([1000]) — embedded-font classifier race (#505) regressed"
+                             ([1000]) — embedded-font classifier race regressed"
                         ));
                     }
                     if ec != ERR_SUCCESS || img.is_null() {
@@ -313,5 +313,5 @@ fn concurrent_render_embedded_font_no_spurious_parse_505() {
 
     unsafe { pdf_document_free(doc) };
 
-    assert!(failures.is_empty(), "embedded-font render race (#505): {failures:?}");
+    assert!(failures.is_empty(), "embedded-font render race: {failures:?}");
 }

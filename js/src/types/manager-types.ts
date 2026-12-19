@@ -263,7 +263,11 @@ export abstract class BaseManager<T extends PdfDocumentHandle = PdfDocumentHandl
 
   protected recordError(error: Error): void {
     this.errorCount++;
-    this.emit('error', { error, timestamp: Date.now() });
+    // With no 'error' listener, emit('error') would throw a generic
+    // "Unhandled error" in place of the typed error the caller rethrows.
+    if (this.listenerCount('error') > 0) {
+      this.emit('error', { error, timestamp: Date.now() });
+    }
   }
 
   protected getCached<V>(key: string): V | undefined {

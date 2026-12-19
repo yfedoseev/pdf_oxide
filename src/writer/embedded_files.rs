@@ -25,6 +25,8 @@ use crate::object::{Object, ObjectRef};
 use std::collections::HashMap;
 
 /// Represents an embedded file to be included in a PDF.
+///
+/// Build one with [`EmbeddedFile::new`] and the `with_*` methods, or with a struct literal.
 #[derive(Debug, Clone)]
 pub struct EmbeddedFile {
     /// The file name (used as the key in the EmbeddedFiles name tree)
@@ -79,6 +81,22 @@ impl AFRelationship {
             AFRelationship::Unspecified => "Unspecified",
         }
     }
+}
+
+/// An ISO 8601 date (`2024-01-15T10:30:00Z`) as a PDF date string
+/// (§7.9.4), keeping its zone (`Z`, `+02'00'`). A value that is not an ISO
+/// date is assumed to be in PDF form already.
+fn pdf_date_from_iso(date: &str) -> String {
+    let iso = date.as_bytes().get(4) == Some(&b'-');
+    iso.then(|| crate::compliance::dates::xmp_date_to_pdf(date))
+        .flatten()
+        .unwrap_or_else(|| {
+            if date.starts_with("D:") {
+                date.to_string()
+            } else {
+                format!("D:{date}")
+            }
+        })
 }
 
 impl EmbeddedFile {
@@ -155,24 +173,20 @@ impl EmbeddedFile {
         if let Some(ref creation) = self.creation_date {
             params.insert(
                 "CreationDate".to_string(),
-                Object::String(
-                    format!("D:{}", creation.replace(['-', ':', 'T', 'Z'], "")).into_bytes(),
-                ),
+                Object::String(pdf_date_from_iso(creation).into_bytes()),
             );
         }
 
         if let Some(ref modification) = self.modification_date {
             params.insert(
                 "ModDate".to_string(),
-                Object::String(
-                    format!("D:{}", modification.replace(['-', ':', 'T', 'Z'], "")).into_bytes(),
-                ),
+                Object::String(pdf_date_from_iso(modification).into_bytes()),
             );
         }
 
         // CheckSum: MD5 per PDF spec (ISO 32000-1 §7.11.4). When legacy-crypto
         // is disabled we omit the optional field rather than fail.
-        #[cfg(feature = "legacy-crypto")]
+        #[cfg(legacy_crypto)]
         params.insert("CheckSum".to_string(), Object::String(md5_hash(&self.data)));
 
         dict.insert("Params".to_string(), Object::Dictionary(params));
@@ -258,17 +272,23 @@ impl EmbeddedFilesBuilder {
     /// The Names array alternates between file names (as strings) and
     /// file specification references.
     ///
-    /// Returns: Vec of (name, filespec_ref) pairs sorted by name.
+    /// Each name is written as a text string (§7.9.2.2): PDFDocEncoding when
+    /// it fits, UTF-16BE with a byte order mark otherwise. The keys of a name
+    /// tree are "ordered lexically" by those written bytes (ISO 32000-1
+    /// §7.9.6: "keys shall be sorted in lexical order"), so the pairs are
+    /// sorted after encoding, not by the Rust strings: a non-ASCII name's
+    /// UTF-8 order can differ from its UTF-16BE order.
     pub fn build_names_array(&self, filespec_refs: &[(String, ObjectRef)]) -> Object {
-        let mut names_array = Vec::new();
+        let mut encoded: Vec<(Vec<u8>, ObjectRef)> = filespec_refs
+            .iter()
+            .map(|(name, ref_)| (crate::object::encode_pdf_text_string(name), *ref_))
+            .collect();
+        encoded.sort_by(|a, b| a.0.cmp(&b.0));
 
-        // Sort by name for proper name tree ordering
-        let mut sorted_refs: Vec<_> = filespec_refs.iter().collect();
-        sorted_refs.sort_by(|a, b| a.0.cmp(&b.0));
-
-        for (name, ref_) in sorted_refs {
-            names_array.push(Object::text_string(name));
-            names_array.push(Object::Reference(*ref_));
+        let mut names_array = Vec::with_capacity(encoded.len() * 2);
+        for (key, ref_) in encoded {
+            names_array.push(Object::String(key));
+            names_array.push(Object::Reference(ref_));
         }
 
         Object::Array(names_array)
@@ -287,12 +307,12 @@ impl EmbeddedFilesBuilder {
 
 /// MD5 hash function for embedded-file checksum (PDF spec §7.11.4).
 ///
-/// #230 Phase C: intentionally a *direct* MD5 — the `/CheckSum` is a
+/// Phase C: intentionally a *direct* MD5 — the `/CheckSum` is a
 /// non-security integrity tag fixed by ISO 32000-1 §7.11.4, not a
 /// key-derivation, so it is NOT routed through
 /// `encryption::md5_kdf_hasher` (gating it would make a strict policy
 /// refuse to embed a file even in an AES-256 document).
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 fn md5_hash(data: &[u8]) -> Vec<u8> {
     use md5::{Digest, Md5};
 
@@ -368,11 +388,43 @@ mod tests {
 
         if let Some(Object::Dictionary(params)) = dict.get("Params") {
             assert!(params.contains_key("Size"));
-            #[cfg(feature = "legacy-crypto")]
+            #[cfg(legacy_crypto)]
             assert!(params.contains_key("CheckSum"));
         } else {
             panic!("Params should be a dictionary");
         }
+    }
+
+    #[test]
+    fn test_names_array_is_sorted_by_written_key_bytes() {
+        // U+FF5E sorts before U+1F600 in UTF-8 (EF.. < F0..) but after it in
+        // UTF-16BE (FF 5E > D8 3D), which is how the keys are written.
+        let builder = EmbeddedFilesBuilder::new();
+        let refs = vec![
+            ("\u{FF5E}.txt".to_string(), ObjectRef { id: 10, gen: 0 }),
+            ("\u{1F600}.txt".to_string(), ObjectRef { id: 11, gen: 0 }),
+            ("plain.txt".to_string(), ObjectRef { id: 12, gen: 0 }),
+        ];
+        let Object::Array(arr) = builder.build_names_array(&refs) else {
+            panic!("the Names entry is an array");
+        };
+        let keys: Vec<Vec<u8>> = arr
+            .iter()
+            .step_by(2)
+            .map(|k| match k {
+                Object::String(b) => b.clone(),
+                other => panic!("a name tree key is a string, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(keys.len(), 3);
+        assert!(keys.windows(2).all(|w| w[0] <= w[1]), "keys are not in byte order: {keys:?}");
+        // Each key still sits next to its own file specification.
+        let smile = crate::object::encode_pdf_text_string("\u{1F600}.txt");
+        let pos = arr
+            .iter()
+            .position(|o| matches!(o, Object::String(b) if *b == smile))
+            .expect("the key is written");
+        assert_eq!(arr[pos + 1], Object::Reference(ObjectRef { id: 11, gen: 0 }));
     }
 
     #[test]
@@ -382,7 +434,7 @@ mod tests {
         assert!(result.len() > 2);
     }
 
-    #[cfg(feature = "legacy-crypto")]
+    #[cfg(legacy_crypto)]
     #[test]
     fn test_md5_hash() {
         let hash = md5_hash(b"test data");

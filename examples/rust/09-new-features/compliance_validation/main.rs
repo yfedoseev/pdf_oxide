@@ -23,8 +23,8 @@ fn main() -> Result<()> {
     let pdf_bytes = builder.build()?;
 
     println!("Validating PDF/A-2b compliance...");
-    let mut doc = PdfDocument::from_bytes(pdf_bytes.clone())?;
-    let a = validate_pdf_a(&mut doc, PdfALevel::A2b)?;
+    let doc = PdfDocument::from_bytes(pdf_bytes.clone())?;
+    let a = validate_pdf_a(&doc, PdfALevel::A2b)?;
     println!(
         "  is_compliant: {}  errors: {}  warnings: {}",
         a.is_compliant,
@@ -33,13 +33,13 @@ fn main() -> Result<()> {
     );
 
     println!("Validating PDF/X-4 compliance...");
-    let mut doc = PdfDocument::from_bytes(pdf_bytes.clone())?;
-    let x = validate_pdf_x(&mut doc, PdfXLevel::X4)?;
+    let doc = PdfDocument::from_bytes(pdf_bytes.clone())?;
+    let x = validate_pdf_x(&doc, PdfXLevel::X4)?;
     println!("  is_compliant: {}  errors: {}", x.is_compliant, x.errors.len());
 
     println!("Validating PDF/UA-1 compliance...");
-    let mut doc = PdfDocument::from_bytes(pdf_bytes)?;
-    let ua = validate_pdf_ua(&mut doc, PdfUaLevel::Ua1)?;
+    let doc = PdfDocument::from_bytes(pdf_bytes)?;
+    let ua = validate_pdf_ua(&doc, PdfUaLevel::Ua1)?;
     println!("  is_compliant: {}  errors: {}", ua.is_compliant, ua.errors.len());
 
     Ok(())

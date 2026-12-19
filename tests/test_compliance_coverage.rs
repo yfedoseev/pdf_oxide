@@ -66,10 +66,8 @@ fn test_pdf_x_validator_new_x1a2001() {
     // Construction should succeed without panic; validate against a document to
     // confirm the level is wired through.
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
-    let result = validator
-        .validate(&mut doc)
-        .expect("validate must not fail");
+    let doc = open_document(&pdf);
+    let result = validator.validate(&doc).expect("validate must not fail");
     assert_eq!(result.level, PdfXLevel::X1a2001);
 }
 
@@ -77,10 +75,8 @@ fn test_pdf_x_validator_new_x1a2001() {
 fn test_pdf_x_validator_new_x32003() {
     let validator = PdfXValidator::new(PdfXLevel::X32003);
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
-    let result = validator
-        .validate(&mut doc)
-        .expect("validate must not fail");
+    let doc = open_document(&pdf);
+    let result = validator.validate(&doc).expect("validate must not fail");
     assert_eq!(result.level, PdfXLevel::X32003);
 }
 
@@ -88,10 +84,8 @@ fn test_pdf_x_validator_new_x32003() {
 fn test_pdf_x_validator_new_x4() {
     let validator = PdfXValidator::new(PdfXLevel::X4);
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
-    let result = validator
-        .validate(&mut doc)
-        .expect("validate must not fail");
+    let doc = open_document(&pdf);
+    let result = validator.validate(&doc).expect("validate must not fail");
     assert_eq!(result.level, PdfXLevel::X4);
 }
 
@@ -99,10 +93,8 @@ fn test_pdf_x_validator_new_x4() {
 fn test_pdf_x_validator_new_x6() {
     let validator = PdfXValidator::new(PdfXLevel::X6);
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
-    let result = validator
-        .validate(&mut doc)
-        .expect("validate must not fail");
+    let doc = open_document(&pdf);
+    let result = validator.validate(&doc).expect("validate must not fail");
     assert_eq!(result.level, PdfXLevel::X6);
 }
 
@@ -113,19 +105,19 @@ fn test_pdf_x_validator_new_x6() {
 #[test]
 fn test_pdf_x_validator_builder_stop_on_first_error() {
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
     // Default: collect all errors.
     let result_all = PdfXValidator::new(PdfXLevel::X1a2003)
-        .validate(&mut doc)
+        .validate(&doc)
         .expect("validate must not fail");
     let all_error_count = result_all.errors.len();
 
     // With stop_on_first_error: should have fewer or equal errors.
-    let mut doc2 = open_document(&pdf);
+    let doc2 = open_document(&pdf);
     let result_stop = PdfXValidator::new(PdfXLevel::X1a2003)
         .stop_on_first_error(true)
-        .validate(&mut doc2)
+        .validate(&doc2)
         .expect("validate must not fail");
 
     assert!(
@@ -147,17 +139,17 @@ fn test_pdf_x_validator_builder_include_warnings() {
     let pdf = build_minimal_pdf();
 
     // With warnings.
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
     let result_with = PdfXValidator::new(PdfXLevel::X4)
         .include_warnings(true)
-        .validate(&mut doc)
+        .validate(&doc)
         .expect("validate must not fail");
 
     // Without warnings.
-    let mut doc2 = open_document(&pdf);
+    let doc2 = open_document(&pdf);
     let result_without = PdfXValidator::new(PdfXLevel::X4)
         .include_warnings(false)
-        .validate(&mut doc2)
+        .validate(&doc2)
         .expect("validate must not fail");
 
     assert!(
@@ -179,10 +171,10 @@ fn test_pdf_x_validator_builder_include_warnings() {
 #[test]
 fn test_pdf_x_validate_minimal_pdf_reports_output_intent_missing() {
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
     let result = PdfXValidator::new(PdfXLevel::X1a2003)
-        .validate(&mut doc)
+        .validate(&doc)
         .expect("validate must not fail");
 
     assert!(!result.is_compliant, "Minimal PDF must not be PDF/X compliant");
@@ -203,10 +195,10 @@ fn test_pdf_x_validate_minimal_pdf_reports_output_intent_missing() {
 #[test]
 fn test_pdf_x_validate_minimal_pdf_reports_metadata_issues() {
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
     let result = PdfXValidator::new(PdfXLevel::X4)
-        .validate(&mut doc)
+        .validate(&doc)
         .expect("validate must not fail");
 
     // Check for XMP metadata or GTS_PDFXVersion errors/warnings.
@@ -235,10 +227,10 @@ fn test_pdf_x_validate_minimal_pdf_reports_metadata_issues() {
 #[test]
 fn test_pdf_x_validate_minimal_pdf_reports_trim_or_art_box_missing() {
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
     let result = PdfXValidator::new(PdfXLevel::X4)
-        .validate(&mut doc)
+        .validate(&doc)
         .expect("validate must not fail");
 
     let has_box_error = result
@@ -260,10 +252,9 @@ fn test_pdf_x_validate_minimal_pdf_reports_trim_or_art_box_missing() {
 #[test]
 fn test_validate_pdf_x_convenience_function() {
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
-    let result =
-        validate_pdf_x(&mut doc, PdfXLevel::X1a2003).expect("convenience fn must not fail");
+    let result = validate_pdf_x(&doc, PdfXLevel::X1a2003).expect("convenience fn must not fail");
 
     assert!(!result.is_compliant, "Minimal PDF must not be PDF/X compliant");
     assert!(result.has_errors());
@@ -277,9 +268,9 @@ fn test_validate_pdf_x_convenience_function() {
 #[test]
 fn test_pdf_x_error_has_meaningful_message() {
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
-    let result = validate_pdf_x(&mut doc, PdfXLevel::X4).expect("validate must not fail");
+    let result = validate_pdf_x(&doc, PdfXLevel::X4).expect("validate must not fail");
 
     for error in &result.errors {
         assert!(
@@ -316,9 +307,9 @@ fn test_pdf_x_error_has_meaningful_message() {
 #[test]
 fn test_pdf_x_page_box_errors_carry_page_number() {
     let pdf = build_multi_page_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
-    let result = validate_pdf_x(&mut doc, PdfXLevel::X4).expect("validate must not fail");
+    let result = validate_pdf_x(&doc, PdfXLevel::X4).expect("validate must not fail");
 
     let box_errors: Vec<&XComplianceError> = result
         .errors
@@ -357,9 +348,9 @@ fn test_pdf_x_all_levels_validate_without_panic() {
     let pdf = build_minimal_pdf();
 
     for level in &levels {
-        let mut doc = open_document(&pdf);
+        let doc = open_document(&pdf);
         let result = PdfXValidator::new(*level)
-            .validate(&mut doc)
+            .validate(&doc)
             .unwrap_or_else(|e| panic!("Validation failed for {:?}: {}", level, e));
 
         assert!(!result.is_compliant, "Minimal PDF should not be compliant for {:?}", level);
@@ -393,9 +384,9 @@ fn test_pdf_x_level_properties_consistency() {
 #[test]
 fn test_pdf_x_validate_builder_pdf_with_metadata() {
     let pdf = build_pdf_with_metadata_and_text();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
-    let result = validate_pdf_x(&mut doc, PdfXLevel::X4).expect("validate must not fail");
+    let result = validate_pdf_x(&doc, PdfXLevel::X4).expect("validate must not fail");
 
     // Should still fail compliance (no OutputIntents, no TrimBox, etc.)
     assert!(!result.is_compliant);
@@ -418,9 +409,9 @@ fn test_pdf_x_validate_builder_pdf_with_metadata() {
 #[test]
 fn test_pdf_x_validate_multi_page_counts_all_pages() {
     let pdf = build_multi_page_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
-    let result = validate_pdf_x(&mut doc, PdfXLevel::X1a2003).expect("validate must not fail");
+    let result = validate_pdf_x(&doc, PdfXLevel::X1a2003).expect("validate must not fail");
 
     // The validator should check all 3 pages.
     assert_eq!(
@@ -437,11 +428,11 @@ fn test_pdf_x_validate_multi_page_counts_all_pages() {
 #[test]
 fn test_pdf_a_validator_on_minimal_pdf() {
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
     let validator = PdfAValidator::new();
     let result = validator
-        .validate(&mut doc, PdfALevel::A2b)
+        .validate(&doc, PdfALevel::A2b)
         .expect("PDF/A validation must not fail");
 
     assert!(!result.is_compliant, "Minimal PDF should not be PDF/A-2b compliant");
@@ -454,10 +445,10 @@ fn test_pdf_a_validator_builder_methods() {
     let pdf = build_minimal_pdf();
 
     // include_warnings(false) suppresses warnings.
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
     let result = PdfAValidator::new()
         .include_warnings(false)
-        .validate(&mut doc, PdfALevel::A1b)
+        .validate(&doc, PdfALevel::A1b)
         .expect("PDF/A validation must not fail");
     assert!(
         result.warnings.is_empty(),
@@ -465,10 +456,10 @@ fn test_pdf_a_validator_builder_methods() {
     );
 
     // stop_on_first_error limits errors.
-    let mut doc2 = open_document(&pdf);
+    let doc2 = open_document(&pdf);
     let result_stop = PdfAValidator::new()
         .stop_on_first_error(true)
-        .validate(&mut doc2, PdfALevel::A2b)
+        .validate(&doc2, PdfALevel::A2b)
         .expect("PDF/A validation must not fail");
     assert!(
         !result_stop.errors.is_empty(),
@@ -492,9 +483,9 @@ fn test_pdf_a_multiple_levels() {
     let pdf = build_minimal_pdf();
 
     for level in &levels {
-        let mut doc = open_document(&pdf);
+        let doc = open_document(&pdf);
         let result = PdfAValidator::new()
-            .validate(&mut doc, *level)
+            .validate(&doc, *level)
             .unwrap_or_else(|e| panic!("PDF/A validation failed for {:?}: {}", level, e));
 
         assert!(!result.is_compliant, "Minimal PDF should not be compliant for {:?}", level);
@@ -509,10 +500,9 @@ fn test_pdf_a_multiple_levels() {
 #[test]
 fn test_pdf_ua_validator_on_minimal_pdf() {
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
-    let result =
-        validate_pdf_ua(&mut doc, PdfUaLevel::Ua1).expect("PDF/UA validation must not fail");
+    let result = validate_pdf_ua(&doc, PdfUaLevel::Ua1).expect("PDF/UA validation must not fail");
 
     assert!(!result.is_compliant, "Minimal PDF should not be PDF/UA-1 compliant");
     assert!(result.has_errors(), "Should produce at least one error");
@@ -537,9 +527,9 @@ fn test_pdf_ua_validator_on_minimal_pdf() {
 #[test]
 fn test_x_validation_result_total_issues() {
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
-    let result = validate_pdf_x(&mut doc, PdfXLevel::X4).expect("validate must not fail");
+    let result = validate_pdf_x(&doc, PdfXLevel::X4).expect("validate must not fail");
 
     assert_eq!(
         result.total_issues(),
@@ -703,11 +693,11 @@ fn test_pdf_x_level_display_and_debug() {
 #[test]
 fn test_x_validation_result_has_errors_and_warnings() {
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
     let result = PdfXValidator::new(PdfXLevel::X4)
         .include_warnings(true)
-        .validate(&mut doc)
+        .validate(&doc)
         .unwrap();
 
     assert!(result.has_errors());
@@ -718,9 +708,9 @@ fn test_x_validation_result_has_errors_and_warnings() {
 #[test]
 fn test_x_validation_result_display() {
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
-    let result = validate_pdf_x(&mut doc, PdfXLevel::X1a2003).unwrap();
+    let result = validate_pdf_x(&doc, PdfXLevel::X1a2003).unwrap();
     let display = format!("{:?}", result);
     assert!(!display.is_empty());
 }
@@ -734,10 +724,10 @@ fn test_pdf_x_validate_x1a_disallows_rgb() {
     // X-1a doesn't allow RGB. Our minimal PDF has no RGB explicitly,
     // but the validator should still check for it.
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
     let result = PdfXValidator::new(PdfXLevel::X1a2001)
-        .validate(&mut doc)
+        .validate(&doc)
         .unwrap();
 
     // Should not have RgbColorNotAllowed since minimal PDF has no color spaces
@@ -753,11 +743,9 @@ fn test_pdf_x_validate_x1a_disallows_rgb() {
 fn test_pdf_x_validate_encryption_check() {
     // A minimal PDF should not be encrypted
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
-    let result = PdfXValidator::new(PdfXLevel::X4)
-        .validate(&mut doc)
-        .unwrap();
+    let result = PdfXValidator::new(PdfXLevel::X4).validate(&doc).unwrap();
 
     let has_encryption = result
         .errors
@@ -769,10 +757,10 @@ fn test_pdf_x_validate_encryption_check() {
 #[test]
 fn test_pdf_x_validate_font_checking() {
     let pdf = build_pdf_with_metadata_and_text();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
     let result = PdfXValidator::new(PdfXLevel::X1a2003)
-        .validate(&mut doc)
+        .validate(&doc)
         .unwrap();
 
     // Builder PDFs should have fonts - check that stats track them
@@ -784,11 +772,11 @@ fn test_pdf_x_validate_font_checking() {
 #[test]
 fn test_pdf_x_validate_transparency_x1a_no_transparency() {
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
     // X-1a doesn't allow transparency
     let result = PdfXValidator::new(PdfXLevel::X1a2001)
-        .validate(&mut doc)
+        .validate(&doc)
         .unwrap();
     // Minimal PDF has no transparency groups, so this should not trigger
     let has_transparency = result
@@ -802,11 +790,9 @@ fn test_pdf_x_validate_transparency_x1a_no_transparency() {
 #[test]
 fn test_pdf_x_validate_annotations_checking() {
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
-    let result = PdfXValidator::new(PdfXLevel::X4)
-        .validate(&mut doc)
-        .unwrap();
+    let result = PdfXValidator::new(PdfXLevel::X4).validate(&doc).unwrap();
     // Minimal PDF has no annotations, so annotations_checked should be 0
     assert_eq!(result.stats.annotations_checked, 0);
 }
@@ -814,11 +800,9 @@ fn test_pdf_x_validate_annotations_checking() {
 #[test]
 fn test_pdf_x_validate_actions_checking() {
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
-    let result = PdfXValidator::new(PdfXLevel::X4)
-        .validate(&mut doc)
-        .unwrap();
+    let result = PdfXValidator::new(PdfXLevel::X4).validate(&doc).unwrap();
     // Minimal PDF has no JavaScript or Actions
     let has_js = result
         .errors
@@ -858,10 +842,9 @@ fn test_pdf_a_level_display_and_debug() {
 #[test]
 fn test_pdf_ua_level_ua2() {
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
-    let result =
-        validate_pdf_ua(&mut doc, PdfUaLevel::Ua2).expect("PDF/UA-2 validation must not fail");
+    let result = validate_pdf_ua(&doc, PdfUaLevel::Ua2).expect("PDF/UA-2 validation must not fail");
     assert!(!result.is_compliant);
     assert_eq!(result.level, PdfUaLevel::Ua2);
 }
@@ -869,9 +852,9 @@ fn test_pdf_ua_level_ua2() {
 #[test]
 fn test_pdf_ua_has_errors_with_meaningful_messages() {
     let pdf = build_minimal_pdf();
-    let mut doc = open_document(&pdf);
+    let doc = open_document(&pdf);
 
-    let result = validate_pdf_ua(&mut doc, PdfUaLevel::Ua1).unwrap();
+    let result = validate_pdf_ua(&doc, PdfUaLevel::Ua1).unwrap();
     for error in &result.errors {
         assert!(!error.message.is_empty());
     }

@@ -184,6 +184,19 @@ export class DocumentBuilder {
   }
 
   /**
+   * Register a named destination: `name` goes to the 0-based page
+   * `pageIndex`. A page's `linkNamed` link must name a registered
+   * destination, or `build()` throws.
+   */
+  namedDestination(name: string, pageIndex: number): this {
+    if (!Number.isInteger(pageIndex) || pageIndex < 0) {
+      throw new RangeError(`pageIndex must be a non-negative integer, got ${pageIndex}`);
+    }
+    native.documentBuilderNamedDestination(this.checkUsable(), name, pageIndex);
+    return this;
+  }
+
+  /**
    * Add a role-map entry: custom structure type → standard PDF structure type.
    *
    * Emitted in `/RoleMap` inside the StructTreeRoot when `taggedPdfUa1()` is
@@ -690,7 +703,7 @@ export class PageBuilder {
     return this;
   }
 
-  // --- v0.3.39 primitives (#393) -------------------------------------
+  // --- v0.3.39 primitives -------------------------------------
 
   /**
    * Draw a stroked rectangle outline with caller-supplied width + RGB

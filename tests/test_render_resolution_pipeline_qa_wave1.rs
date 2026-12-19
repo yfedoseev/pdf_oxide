@@ -16,6 +16,8 @@
 
 #![cfg(feature = "rendering")]
 
+mod common;
+
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::rendering::{render_page, ImageFormat, RenderOptions};
 
@@ -979,9 +981,9 @@ fn qa_perf_thousand_fills_within_bound() {
     // Warm up to amortise tiny_skia init.
     let _ = render_with_pipeline(&doc, true);
 
-    let t = std::time::Instant::now();
+    let t = common::cost::thread_cpu();
     let _ = render_with_pipeline(&doc, true);
-    let d = t.elapsed();
+    let d = common::cost::thread_cpu().saturating_sub(t);
 
     println!("perf-1000-fills: {:?}", d);
 

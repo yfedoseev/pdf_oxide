@@ -1,6 +1,6 @@
 //! System font discovery + CSS-style `font-family` matching.
 //!
-//! For HTML+CSS→PDF (issue #248) we need to take a CSS declaration like
+//! For HTML+CSS→PDF we need to take a CSS declaration like
 //!
 //! ```css
 //! font-family: "Helvetica Neue", Arial, sans-serif;

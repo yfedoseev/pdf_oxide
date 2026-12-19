@@ -1,4 +1,4 @@
-//! #230 — process-wide policy registry: explicit set + set-once.
+//! Process-wide policy registry: explicit set + set-once.
 //!
 //! Own integration binary (per-process `OnceLock`). Installs a policy
 //! BEFORE any `active_policy()` call, then asserts it is reflected and

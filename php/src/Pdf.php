@@ -45,7 +45,7 @@ final class Pdf
      * Create a PDF from a Markdown source. Heading levels,
      * bold/italic, monospace code, lists, links, and inline images
      * (data: URIs) are rendered per pdf_oxide's markdown pipeline
-     * (v0.3.52 markdown→PDF styling restored, #525).
+     * (v0.3.52 markdown→PDF styling restored).
      *
      * @throws ParseException when markdown cannot be parsed
      */
@@ -152,7 +152,7 @@ final class Pdf
      * pdf_oxide library version. Kept in sync with `Cargo.toml` by the
      * release tooling (see `docs/releases/RELEASE_PROCESS.md`).
      */
-    public const VERSION = '0.3.78';
+    public const VERSION = '0.3.79';
 
     /** Whether OCR-model prefetch + cache are available on this build. */
     public static function prefetchAvailable(): bool

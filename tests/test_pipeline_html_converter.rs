@@ -36,6 +36,7 @@ fn make_span(text: &str, x: f32, y: f32, font_size: f32, weight: FontWeight) -> 
             mcid: None,
             mcid_scope: None,
             sequence: 0,
+            bdc_seq: 0,
             offset_semantic: false,
             split_boundary_before: false,
             char_spacing: 0.0,
@@ -46,11 +47,20 @@ fn make_span(text: &str, x: f32, y: f32, font_size: f32, weight: FontWeight) -> 
             char_x_offsets: Vec::new(),
             heading_level: None,
             rotation_degrees: 0.0,
+            bidi_settled: false,
             wmode: 0,
+            snap_shift: 0.0,
+            drawn_parts: Vec::new(),
             text_rise: 0.0,
             rtl_draw_logical: false,
+            visual_order: false,
             mirrored: false,
             page_rotation_applied: 0,
+            render_mode: 0,
+            replacement_text: false,
+            caps: Default::default(),
+            clipped: false,
+            font_key: 0,
         },
         0,
     )
@@ -80,6 +90,7 @@ fn make_span_with_color(
             mcid: None,
             mcid_scope: None,
             sequence: 0,
+            bdc_seq: 0,
             offset_semantic: false,
             split_boundary_before: false,
             char_spacing: 0.0,
@@ -90,11 +101,20 @@ fn make_span_with_color(
             char_x_offsets: Vec::new(),
             heading_level: None,
             rotation_degrees: 0.0,
+            bidi_settled: false,
             wmode: 0,
+            snap_shift: 0.0,
+            drawn_parts: Vec::new(),
             text_rise: 0.0,
             rtl_draw_logical: false,
+            visual_order: false,
             mirrored: false,
             page_rotation_applied: 0,
+            render_mode: 0,
+            replacement_text: false,
+            caps: Default::default(),
+            clipped: false,
+            font_key: 0,
         },
         0,
     )
@@ -124,6 +144,7 @@ fn make_span_italic(
             mcid: None,
             mcid_scope: None,
             sequence: 0,
+            bdc_seq: 0,
             offset_semantic: false,
             split_boundary_before: false,
             char_spacing: 0.0,
@@ -134,11 +155,20 @@ fn make_span_italic(
             char_x_offsets: Vec::new(),
             heading_level: None,
             rotation_degrees: 0.0,
+            bidi_settled: false,
             wmode: 0,
+            snap_shift: 0.0,
+            drawn_parts: Vec::new(),
             text_rise: 0.0,
             rtl_draw_logical: false,
+            visual_order: false,
             mirrored: false,
             page_rotation_applied: 0,
+            render_mode: 0,
+            replacement_text: false,
+            caps: Default::default(),
+            clipped: false,
+            font_key: 0,
         },
         0,
     )
@@ -436,7 +466,7 @@ fn test_html_image_output_directory() {
     // Given: Configuration with image output directory
     let mut config = TextPipelineConfig::default();
     config.output.include_images = true;
-    config.output.image_output_dir = Some("/tmp/images".to_string());
+    config.output.image_output_dir = Some("target/test-images".to_string());
 
     // When: Converter processes configuration
     let _converter = HtmlOutputConverter::new();
@@ -444,7 +474,7 @@ fn test_html_image_output_directory() {
     // Then: Image directory should be set
     assert_eq!(
         config.output.image_output_dir,
-        Some("/tmp/images".to_string()),
+        Some("target/test-images".to_string()),
         "Image output directory should be set"
     );
 }
@@ -561,8 +591,9 @@ fn test_html_whitespace_only() {
     let converter = HtmlOutputConverter::new();
     let output = converter.convert(&[span], &config).unwrap();
 
-    // Then: Should handle gracefully
-    assert!(!output.is_empty(), "Should produce output for whitespace");
+    // Then: no text, no element — an empty paragraph is not "output"
+    assert!(!output.contains("<p>"), "a whitespace-only run is no paragraph: {output:?}");
+    assert!(output.trim().is_empty(), "nothing to write: {output:?}");
 }
 
 #[test]

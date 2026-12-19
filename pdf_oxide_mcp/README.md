@@ -102,7 +102,7 @@ The server exposes an `extract` tool with the following parameters:
 
 ## Performance
 
-Built on pdf_oxide, which processes PDFs at 0.8ms mean per document with a 100% pass rate on 3,830 test PDFs. The MCP server adds minimal overhead — PDF processing is the same high-performance Rust core used by the library and CLI.
+Built on pdf_oxide, which processes PDFs at a median 0.8 ms per document on a conformance corpus with a 100% pass rate on 3,830 test PDFs. The MCP server adds minimal overhead — PDF processing is the same high-performance Rust core used by the library and CLI.
 
 ## Protocol
 

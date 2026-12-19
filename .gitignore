@@ -1,5 +1,11 @@
 # Rust
 /target/
+# cargo-fuzz build output, working corpus and crash artifacts (fuzz/ is its
+# own workspace, so the root /target/ rule does not cover it).
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/
 /target-wheel/
 **/*.rs.bk
 *.pdb
@@ -226,7 +232,7 @@ node_modules/
 *.dll
 *.dylib
 # …but the Go binding ships prebuilt native libs committed via CI.
-# See .githooks/pre-commit for the safety net that prevents humans
+# See hooks/pre-commit for the safety net that prevents humans
 # from accidentally committing a local dev build here.
 !go/lib/**/*.so
 !go/lib/**/*.dylib
@@ -267,6 +273,8 @@ CLAUDE.md
 stdout
 
 # Debug/profiling example scripts (local development only)
+# Scratch probes written while diagnosing (local only, never committed)
+examples/zz_*.rs
 examples/bench_*.rs
 examples/debug_*.rs
 examples/profile_*.rs
@@ -371,8 +379,8 @@ workdir_pdfs/
 verifications/
 debug_tools/
 
-# Cross-language benchmark fixtures (large PDFs staged locally from
-# pdf_oxide_tests; developers copy their own set into this dir)
+# Cross-language benchmark fixtures (large PDFs staged locally from a
+# developer's own corpus; see bench/README.md)
 bench_fixtures/
 
 # .NET build artifacts
@@ -400,6 +408,12 @@ tests/fixtures/ocr/models/
 # Ruby binding (gem build artifacts and locks — generated, never committed)
 ruby/Gemfile.lock
 ruby/coverage/
+# Binding coverage reports (binding-coverage.json)
+/go/coverage.out
+/coverage-python.xml
+/coverage-csharp/
+/coverage-csharp.cobertura.xml
+/php/coverage/
 ruby/*.gem
 ruby/.bundle/
 
@@ -446,7 +460,10 @@ r/*.tar.gz
 /objc/basic_extraction
 /objc/*.o
 
-# Swift binding artifacts
+# Swift binding artifacts (the manifest is at the repository root)
+/.build/
+/.swiftpm/
+/Package.resolved
 /swift/.build/
 /swift/Package.resolved
 
@@ -465,3 +482,8 @@ viewer/**/.gradle/
 
 # Erlang/Elixir VM crash dumps (the Elixir binding runs under BEAM)
 erl_crash.dump
+sbom.cdx.json
+
+# Binaries `go build` leaves beside the runnable Go examples
+examples/go/**/tutorial_*
+!examples/go/**/tutorial_*.go

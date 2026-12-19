@@ -74,7 +74,7 @@ def test_render_rejects_bad_background_tuple(one_page_doc):
         one_page_doc.render_page(0, background=(1.0, 1.0))  # not 4 channels
 
 
-# ── Raw RGBA pixel buffer tests (issue #446) ─────────────────────────────────
+# ── Raw RGBA pixel buffer tests ─────────────────────────────────
 
 
 def test_render_pixmap_size(one_page_doc):

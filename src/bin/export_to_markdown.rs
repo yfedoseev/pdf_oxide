@@ -12,7 +12,7 @@
 //!   cargo run --release --bin export_to_markdown -- --output-dir custom/path
 
 use pdf_oxide::content::{parse_content_stream, Operator};
-use pdf_oxide::converters::{ConversionOptions, MarkdownConverter};
+use pdf_oxide::converters::ConversionOptions;
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::extractors::forms::{FieldValue, FormExtractor};
 use pdf_oxide::layout::{FontWeight, TextBlock, TextChar};
@@ -387,12 +387,7 @@ fn export_to_markdown(
                     } else {
                         field.full_name.clone()
                     };
-                    let checked = match &field.value {
-                        FieldValue::Boolean(true) => "☑",
-                        FieldValue::Boolean(false) => "☐",
-                        FieldValue::Name(n) if n == "Yes" || n == "On" => "☑",
-                        _ => "☐",
-                    };
+                    let checked = checkbox_mark(&field.value);
                     markdown.push_str(&format!("| {} | {} |\n", name.replace('|', "\\|"), checked));
                 }
                 markdown.push('\n');
@@ -487,32 +482,18 @@ fn export_to_markdown(
             }
         }
 
-        // Use span-based markdown conversion which preserves BOTH reading order AND formatting (bold, etc.)
-        // This fixes both the GDPR ordering issue AND preserves bold text detection
-        match pdf.extract_spans(page_num) {
-            Ok(spans) => {
-                let converter = MarkdownConverter::new();
-                let options = ConversionOptions::default();
-
-                match converter.convert_page_from_spans(&spans, &options) {
-                    Ok(page_markdown) => {
-                        markdown.push_str(&page_markdown);
-                        markdown.push_str("\n\n");
-                    },
-                    Err(e) => {
-                        if verbose {
-                            markdown.push_str(&format!(
-                                "*[Error converting page {} to markdown: {}]*\n\n",
-                                page_num, e
-                            ));
-                        }
-                    },
-                }
+        // The page's markdown, from the maintained conversion path.
+        match pdf.to_markdown(page_num, &ConversionOptions::default()) {
+            Ok(page_markdown) => {
+                markdown.push_str(&page_markdown);
+                markdown.push_str("\n\n");
             },
             Err(e) => {
                 if verbose {
-                    markdown
-                        .push_str(&format!("*[Error extracting page {}: {}]*\n\n", page_num, e));
+                    markdown.push_str(&format!(
+                        "*[Error converting page {} to markdown: {}]*\n\n",
+                        page_num, e
+                    ));
                 }
             },
         }
@@ -745,6 +726,18 @@ fn group_chars_into_blocks(chars: &[TextChar]) -> Vec<TextBlock> {
     blocks
 }
 
+/// The mark a button field's value gets in the export table.
+fn checkbox_mark(value: &FieldValue) -> &'static str {
+    match value {
+        FieldValue::Boolean(true) => "☑",
+        FieldValue::Boolean(false) => "☐",
+        // `Off` is the one reserved off state; every other name is the
+        // producer's on state, an export value such as `/MFJ` included.
+        FieldValue::Name(n) if n != "Off" => "☑",
+        _ => "☐",
+    }
+}
+
 fn main() {
     env_logger::init();
 
@@ -809,5 +802,20 @@ fn main() {
 
     if failed > 0 {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A radio's on state is its export value — `/MFJ`, `/1` — and any
+    /// name but `Off` is a selected state (ISO 32000-1 §12.7.4.2.3).
+    #[test]
+    fn test_a_radio_selected_with_a_custom_export_value_is_checked() {
+        assert_eq!(checkbox_mark(&FieldValue::Name("MFJ".into())), "☑");
+        assert_eq!(checkbox_mark(&FieldValue::Name("1".into())), "☑");
+        assert_eq!(checkbox_mark(&FieldValue::Name("Off".into())), "☐");
+        assert_eq!(checkbox_mark(&FieldValue::None), "☐");
     }
 }

@@ -3,12 +3,13 @@ mod ccitt_edge_cases {
     use pdf_oxide::document::PdfDocument;
 
     #[test]
+    #[ignore] // the scanned_samples corpus is not distributed
     fn test_ccitt_decoding_with_leading_zeros() {
         let pdf_path = "scanned_samples/pride_prejudice.pdf";
-        if !std::path::Path::new(pdf_path).exists() {
-            println!("PDF not found: {}", pdf_path);
-            return;
-        }
+        assert!(
+            std::path::Path::new(pdf_path).exists(),
+            "the scanned_samples corpus is not distributed; run with --ignored where it is present"
+        );
 
         println!("\n╔═══════════════════════════════════════════════════════════════╗");
         println!("║  CCITT EDGE CASES TEST - Leading Zeros Handling              ║");
@@ -103,12 +104,13 @@ mod ccitt_edge_cases {
     }
 
     #[test]
+    #[ignore] // the scanned_samples corpus is not distributed
     fn test_ccitt_params_mismatch_count() {
         let pdf_path = "scanned_samples/pride_prejudice.pdf";
-        if !std::path::Path::new(pdf_path).exists() {
-            println!("PDF not found: {}", pdf_path);
-            return;
-        }
+        assert!(
+            std::path::Path::new(pdf_path).exists(),
+            "the scanned_samples corpus is not distributed; run with --ignored where it is present"
+        );
 
         println!("\n╔═══════════════════════════════════════════════════════════════╗");
         println!("║  JBIG2/CCITT MISMATCH INVENTORY                             ║");

@@ -21,10 +21,6 @@ namespace PdfOxide.Core
     /// <remarks>
     /// Instances are mutable value-equivalent: create once, set what you need,
     /// pass to <see cref="PdfDocument.RenderPage(int, RenderOptions)"/>.
-    ///
-    /// Filed as gap B in the cross-binding API audit and reported by
-    /// u/gevorgter on Reddit on 2026-04-21 ("I can't figure out how to do
-    /// it with C#").
     /// </remarks>
     public sealed class RenderOptions
     {

@@ -96,15 +96,19 @@ pub enum FormAction {
 pub struct SubmitFormFlags {
     /// Include all fields, not just those with values
     pub include_no_value_fields: bool,
-    /// Submit as FDF (Forms Data Format) - default is HTML
-    pub export_format_fdf: bool,
+    /// Submit as HTML form format (ExportFormat, bit 3). Clear means FDF
+    /// (Forms Data Format), the default when no format flag is set.
+    pub export_format_html: bool,
     /// Get method instead of POST
     pub get_method: bool,
     /// Submit coordinates of mouse click
     pub submit_coordinates: bool,
     /// Submit as XFDF (XML FDF)
     pub xfdf: bool,
-    /// Include annotations
+    /// Include the incremental changes made since the document was opened
+    /// (IncludeAppendSaves, bit 7)
+    pub include_append_saves: bool,
+    /// Include annotations (IncludeAnnotations, bit 8)
     pub include_annotations: bool,
     /// Submit as PDF
     pub submit_pdf: bool,
@@ -119,17 +123,17 @@ pub struct SubmitFormFlags {
 }
 
 impl SubmitFormFlags {
-    /// Create flags for HTML form submission (default).
+    /// Create flags for HTML form submission (ExportFormat set).
     pub fn html() -> Self {
-        Self::default()
-    }
-
-    /// Create flags for FDF submission.
-    pub fn fdf() -> Self {
         Self {
-            export_format_fdf: true,
+            export_format_html: true,
             ..Default::default()
         }
+    }
+
+    /// Create flags for FDF submission (ExportFormat clear, the default).
+    pub fn fdf() -> Self {
+        Self::default()
     }
 
     /// Create flags for XFDF submission.
@@ -149,42 +153,28 @@ impl SubmitFormFlags {
     }
 
     /// Convert to PDF integer flags value.
+    ///
+    /// Bit `n` of Table 237 (ISO 32000-1 §12.7.5.2, bits counted from 1) has
+    /// the value `1 << (n - 1)`.
     pub fn to_bits(&self) -> i64 {
-        let mut bits = 0i64;
-        if self.include_no_value_fields {
-            bits |= 1 << 1;
-        }
-        if self.export_format_fdf {
-            bits |= 1 << 2;
-        }
-        if self.get_method {
-            bits |= 1 << 3;
-        }
-        if self.submit_coordinates {
-            bits |= 1 << 4;
-        }
-        if self.xfdf {
-            bits |= 1 << 5;
-        }
-        if self.include_annotations {
-            bits |= 1 << 6;
-        }
-        if self.submit_pdf {
-            bits |= 1 << 7;
-        }
-        if self.canonical_format {
-            bits |= 1 << 8;
-        }
-        if self.excl_non_user_annots {
-            bits |= 1 << 9;
-        }
-        if self.excl_f_key {
-            bits |= 1 << 10;
-        }
-        if self.embed_form {
-            bits |= 1 << 13;
-        }
-        bits
+        let table = [
+            (self.include_no_value_fields, 2),
+            (self.export_format_html, 3),
+            (self.get_method, 4),
+            (self.submit_coordinates, 5),
+            (self.xfdf, 6),
+            (self.include_append_saves, 7),
+            (self.include_annotations, 8),
+            (self.submit_pdf, 9),
+            (self.canonical_format, 10),
+            (self.excl_non_user_annots, 11),
+            (self.excl_f_key, 12),
+            (self.embed_form, 14),
+        ];
+        table
+            .iter()
+            .filter(|(set, _)| *set)
+            .fold(0i64, |bits, (_, bit)| bits | (1i64 << (bit - 1)))
     }
 }
 
@@ -305,12 +295,60 @@ impl PushButtonWidget {
                     dict.insert("URI".to_string(), Object::text_string(uri));
                 },
                 FormAction::GoToNamed { name } => {
-                    dict.insert("S".to_string(), Object::Name("GoToR".to_string()));
-                    dict.insert("D".to_string(), Object::Name(name.clone()));
+                    // A go-to action in this document (Table 199); the remote
+                    // form, `GoToR`, would need an /F file specification.
+                    dict.insert("S".to_string(), Object::Name("GoTo".to_string()));
+                    // A byte string is looked up in the `/Names /Dests` name
+                    // tree (§12.3.2.3); a name object would be looked up in
+                    // the catalog's `/Dests` dictionary, which the writer does
+                    // not write. A link's named destination is written the
+                    // same way.
+                    dict.insert("D".to_string(), Object::text_string(name));
                 },
             }
 
             dict
+        })
+    }
+
+    /// The button's normal appearance (§12.7.4.2): its border, background
+    /// and centred caption.
+    /// The button's normal appearance (§12.7.4.2): its border, background
+    /// and centred caption.
+    pub(crate) fn appearance(
+        &self,
+    ) -> Result<super::form_appearance::WidgetAppearance, super::form_appearance::AppearanceFault>
+    {
+        use super::form_appearance::{
+            font_advance, winansi_operand, AppearanceFault, WidgetAppearance, WidgetStyle,
+        };
+        let (base, size, gen) = WidgetStyle {
+            rect: self.rect,
+            font_name: &self.font_name,
+            font_size: self.font_size,
+            text_color: self.text_color,
+            border: self.border_color,
+            border_width: self.border_width,
+            background: self.background_color,
+        }
+        .check()?;
+        if winansi_operand(&self.caption).is_none() {
+            return Err(AppearanceFault::Unencodable(
+                "its caption has a character the WinAnsi font has no code for".into(),
+            ));
+        }
+        let content = gen.button_appearance_with(
+            Rect::new(0.0, 0.0, self.rect.width, self.rect.height),
+            &self.caption,
+            &crate::lexer::name_token(&self.font_name),
+            size,
+            self.text_color,
+            &font_advance(base),
+        );
+        Ok(WidgetAppearance {
+            content,
+            font_resource: self.font_name.clone(),
+            base_font: base,
         })
     }
 
@@ -475,16 +513,6 @@ mod tests {
     }
 
     #[test]
-    fn test_submit_form_flags() {
-        let flags = SubmitFormFlags::fdf();
-        assert!(flags.export_format_fdf);
-        assert!(!flags.get_method);
-
-        let bits = flags.to_bits();
-        assert!(bits & (1 << 2) != 0); // FDF flag
-    }
-
-    #[test]
     fn test_push_button_with_javascript() {
         let button = PushButtonWidget::new("calc", Rect::new(72.0, 100.0, 80.0, 25.0))
             .with_caption("Calculate")
@@ -539,18 +567,52 @@ mod tests {
         assert!(button.field_flags() & ButtonFieldFlags::PUSHBUTTON.bits() != 0);
     }
 
+    /// Table 237 (ISO 32000-1 §12.7.5.2): every flag at the value of its bit
+    /// position, bits counted from 1.
     #[test]
-    fn test_submit_flags_defaults() {
-        let html = SubmitFormFlags::html();
-        assert_eq!(html.to_bits(), 0);
+    fn test_each_submit_flag_is_written_at_the_bit_the_table_gives_it() {
+        let single: [(fn(&mut SubmitFormFlags), u32); 12] = [
+            (|f| f.include_no_value_fields = true, 2),
+            (|f| f.export_format_html = true, 3),
+            (|f| f.get_method = true, 4),
+            (|f| f.submit_coordinates = true, 5),
+            (|f| f.xfdf = true, 6),
+            (|f| f.include_append_saves = true, 7),
+            (|f| f.include_annotations = true, 8),
+            (|f| f.submit_pdf = true, 9),
+            (|f| f.canonical_format = true, 10),
+            (|f| f.excl_non_user_annots = true, 11),
+            (|f| f.excl_f_key = true, 12),
+            (|f| f.embed_form = true, 14),
+        ];
+        for (set, bit) in single {
+            let mut flags = SubmitFormFlags::default();
+            set(&mut flags);
+            assert_eq!(flags.to_bits(), 1i64 << (bit - 1), "table bit {bit}");
+        }
+    }
 
-        let fdf = SubmitFormFlags::fdf();
-        assert!(fdf.to_bits() & (1 << 2) != 0);
+    /// `html()` sets ExportFormat, `fdf()` leaves it clear (the FDF state),
+    /// `xfdf()` sets bit 6 and `pdf()` bit 9.
+    #[test]
+    fn test_submit_format_constructors_set_the_format_bits() {
+        assert_eq!(SubmitFormFlags::html().to_bits(), 1 << 2);
+        assert_eq!(SubmitFormFlags::fdf().to_bits() & (1 << 2), 0);
+        assert_eq!(SubmitFormFlags::fdf().to_bits(), 0);
+        assert_eq!(SubmitFormFlags::xfdf().to_bits(), 1 << 5);
+        assert_eq!(SubmitFormFlags::pdf().to_bits(), 1 << 8);
+    }
 
-        let xfdf = SubmitFormFlags::xfdf();
-        assert!(xfdf.to_bits() & (1 << 5) != 0);
-
-        let pdf = SubmitFormFlags::pdf();
-        assert!(pdf.to_bits() & (1 << 7) != 0);
+    #[test]
+    fn test_goto_named_action_is_a_same_document_goto() {
+        let button = PushButtonWidget::new("go", Rect::new(72.0, 100.0, 80.0, 25.0)).with_action(
+            FormAction::GoToNamed {
+                name: "chapter1".to_string(),
+            },
+        );
+        let dict = button.build_action_dict().unwrap();
+        assert_eq!(dict.get("S"), Some(&Object::Name("GoTo".to_string())));
+        assert_eq!(dict.get("D"), Some(&Object::text_string("chapter1")));
+        assert!(!dict.contains_key("F"));
     }
 }

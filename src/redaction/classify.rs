@@ -1,4 +1,4 @@
-//! Classify content marks against redaction regions in page space (#231, T3).
+//! Classify content marks against redaction regions in page space (T3).
 //!
 //! A content stream is a sequence of operators drawn in *local* coordinate
 //! systems nested by `q … cm … Q`. Deciding whether a mark (glyph run,

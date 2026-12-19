@@ -1,5 +1,5 @@
 /**
- * Issue #401 regression tests: DocumentBuilder encryption content preservation.
+ * Issue an earlier report regression tests: DocumentBuilder encryption content preservation.
  *
  * Verifies that `saveEncrypted` and `toBytesEncrypted` write ALL font sub-objects
  * (DescendantFonts, FontFile2, ToUnicode, FontDescriptor) into the encrypted
@@ -42,7 +42,7 @@ function skip(reason) {
   console.log(`  SKIPPED: ${reason}`);
 }
 
-describe('DocumentBuilder encryption — issue #401 regression', () => {
+describe('DocumentBuilder encryption regression', () => {
   it('saveEncrypted with embedded font includes font sub-objects', async () => {
     let DocumentBuilder, EmbeddedFont;
     try {
@@ -87,7 +87,7 @@ describe('DocumentBuilder encryption — issue #401 regression', () => {
       const diff = ttfSize - simpleSize;
       assert.ok(
         diff >= 10_000,
-        `issue #401: embedded-font encrypted PDF (${ttfSize} B) is not substantially ` +
+        `embedded-font encrypted PDF (${ttfSize} B) is not substantially ` +
           `larger than simple encrypted PDF (${simpleSize} B); diff=${diff} B — ` +
           `font sub-objects (FontFile2, DescendantFonts, etc.) are likely missing`
       );
@@ -125,12 +125,12 @@ describe('DocumentBuilder encryption — issue #401 regression', () => {
     // Font program must be present: result must be >15 KB.
     assert.ok(
       bytes.length > 15_000,
-      `issue #401: toBytesEncrypted embedded-font result (${bytes.length} B) is too small; ` +
+      `toBytesEncrypted embedded-font result (${bytes.length} B) is too small; ` +
         'font sub-objects likely missing from encrypted output'
     );
   });
 
-  it('issue #401 exact scenario: two embedded fonts + AES-128 config', async () => {
+  it('exact scenario: two embedded fonts + AES-128 config', async () => {
     let DocumentBuilder, EmbeddedFont;
     try {
       ({ DocumentBuilder, EmbeddedFont } = await import('../lib/index.js').catch(
@@ -175,7 +175,7 @@ describe('DocumentBuilder encryption — issue #401 regression', () => {
       // Two embedded fonts → even more font program data → must be >25 KB total.
       assert.ok(
         raw.length > 25_000,
-        `issue #401: two-font encrypted PDF (${raw.length} B) is too small; ` +
+        `two-font encrypted PDF (${raw.length} B) is too small; ` +
           'font sub-objects for both fonts are likely missing'
       );
     } finally {

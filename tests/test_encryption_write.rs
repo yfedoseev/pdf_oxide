@@ -7,8 +7,7 @@
 //! - Encrypt dictionary structure validation
 
 use pdf_oxide::editor::{
-    DocumentEditor, EditableDocument, EncryptionAlgorithm, EncryptionConfig, Permissions,
-    SaveOptions,
+    DocumentEditor, EncryptionAlgorithm, EncryptionConfig, Permissions, SaveOptions,
 };
 use pdf_oxide::writer::{DocumentBuilder, DocumentMetadata, PageSize};
 use std::fs;
@@ -209,7 +208,7 @@ mod aes256_encryption_tests {
     // For now, we test that encrypted PDFs are created with correct structure.
 }
 
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 mod aes128_encryption_tests {
     use super::*;
 
@@ -240,7 +239,7 @@ mod aes128_encryption_tests {
     // full password verification implementation on the read side.
 }
 
-#[cfg(feature = "legacy-crypto")]
+#[cfg(legacy_crypto)]
 mod rc4_encryption_tests {
     use super::*;
 
@@ -404,7 +403,7 @@ mod api_encryption_tests {
         assert!(output_str.contains("/Encrypt"));
     }
 
-    #[cfg(feature = "legacy-crypto")]
+    #[cfg(legacy_crypto)]
     #[test]
     fn test_pdf_api_save_with_encryption_config() {
         let dir = tempdir().unwrap();

@@ -1,4 +1,4 @@
-//! Integration coverage for #750: extracting an image whose
+//! Integration coverage for an earlier report: extracting an image whose
 //! `/BitsPerComponent` is 16 must not panic.
 //!
 //! PDF stores 16-bit colour samples as big-endian pairs (ISO 32000-1
@@ -86,7 +86,7 @@ fn sixteen_bit_image_extracts_to_png_without_panicking() {
     assert_eq!(images.len(), 1, "the 16-bit image must be found");
     let img = &images[0];
     assert_eq!((img.width(), img.height()), (330, 95));
-    // The crux of #750: encoding must succeed (recoverable Result), not panic.
+    // The crux of an earlier report: encoding must succeed (recoverable Result), not panic.
     let png = img
         .to_png_bytes()
         .expect("16-bit image must encode to PNG, not panic");

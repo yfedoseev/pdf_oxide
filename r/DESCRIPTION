@@ -1,17 +1,24 @@
 Package: pdfoxide
 Type: Package
-Title: Fast PDF Text, Markdown and HTML Extraction (pdf_oxide)
-Version: 0.3.78
-Authors@R: person("Yury", "Fedoseev", email = "yfedoseev@gmail.com", role = c("aut", "cre"))
-Author: Yury Fedoseev [aut, cre]
-Maintainer: Yury Fedoseev <yfedoseev@gmail.com>
-Description: The fastest PDF library for R: 0.8ms mean, 5x faster than the
-    industry leaders, 100% pass rate on 3,830 real-world PDFs. Idiomatic R
-    bindings for fast extraction of reading-order text, Markdown and HTML from
-    PDF documents, plus building PDFs from Markdown, HTML or text. Wraps the
-    pdf_oxide Rust core via its C ABI.
+Title: Extract Text, Markdown and HTML from PDF Documents
+Version: 0.3.79
+Authors@R: c(
+    person("Yury", "Fedoseev", email = "yfedoseev@gmail.com",
+           role = c("aut", "cre", "cph")),
+    person("Authors of the bundled Rust crates", role = "cph",
+           comment = "see inst/AUTHORS"))
+Description: Reads PDF documents and extracts their text in reading order,
+    as plain text, Markdown or HTML, together with words, lines, tables,
+    fonts, images and annotations; also builds PDF documents from Markdown,
+    HTML or text, edits pages and validates PDF/A, PDF/UA and PDF/X
+    conformance. Wraps the 'pdf_oxide' 'Rust' library through its C
+    interface; the library is built from source when the package is
+    installed.
 License: MIT + file LICENSE
 URL: https://github.com/yfedoseev/pdf_oxide
+BugReports: https://github.com/yfedoseev/pdf_oxide/issues
 Encoding: UTF-8
+SystemRequirements: Cargo (Rust's package manager), rustc (>= 1.88), xz or a tar that reads xz
+Imports: jsonlite
 Suggests: tinytest
 Config/roxygen2/version: 8.1.0

@@ -121,12 +121,12 @@ fn test_reversed_bbox_describes_the_same_region() {
     assert!(!is_dark_at(&pdf, 150, 150));
 }
 
-/// A degenerate box cannot be honoured; refusing to clip keeps the content
-/// rather than erasing the form entirely.
+/// A box of zero area bounds no region: as a clip (Table 95) it hides the
+/// whole form, as poppler, pdf.js and MuPDF paint it.
 #[test]
-fn test_degenerate_bbox_does_not_erase_the_form() {
+fn test_degenerate_bbox_clips_the_whole_form() {
     let pdf = form_pdf("/BBox [0 0 0 0]", "");
-    assert!(is_dark_at(&pdf, 25, 25), "a zero-area /BBox should not clip the form away");
+    assert!(!is_dark_at(&pdf, 25, 25), "a zero-area /BBox clips the form away");
 }
 
 /// The mechanism that makes this safe, pinned.

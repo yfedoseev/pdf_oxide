@@ -9,3 +9,5 @@ Checks: >
   -bugprone-exception-escape
 WarningsAsErrors: '*'
 HeaderFilterRegex: 'pdf_oxide/.*\.hpp'
+# Third-party headers are kept as their authors ship them.
+ExcludeHeaderFilterRegex: '.*/vendor/.*'

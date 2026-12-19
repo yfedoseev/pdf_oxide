@@ -9,7 +9,7 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * Configuration for {@link fyi.oxide.pdf.Pdf#splitByBookmarks} per
- * v0.3.50 #482.
+ * v0.3.50.
  */
 public final class SplitByBookmarksOptions {
 

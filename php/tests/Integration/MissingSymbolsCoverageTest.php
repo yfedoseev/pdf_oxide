@@ -145,4 +145,92 @@ final class MissingSymbolsCoverageTest extends IntegrationTestCase
             $bindings->pdfDocumentFree($handle);
         }
     }
+
+    /**
+     * The data accessor passes the length out-parameter the header declares,
+     * an int32_t*. It passed a size_t*, which PHP's FFI refuses to convert,
+     * so reading any image's bytes failed.
+     */
+    public function testImageDataIsReadable(): void
+    {
+        $bindings = new FunctionBindings();
+        $handle = $bindings->pdfDocumentOpen($this->fixture('ocr/auto_image_text_en.pdf'));
+        try {
+            $images = $bindings->pdfDocumentGetEmbeddedImages($handle, 0);
+            try {
+                $this->assertGreaterThanOrEqual(1, $bindings->pdfOxideImageCount($images));
+                $this->assertNotSame('', $bindings->pdfOxideImageGetData($images, 0));
+            } finally {
+                $bindings->pdfOxideImageListFree($images);
+            }
+        } finally {
+            $bindings->pdfDocumentFree($handle);
+        }
+    }
+
+    /**
+     * A built PDF's bytes come back through the length out-parameter the
+     * header declares, an int32_t*; a size_t* was refused by PHP's FFI.
+     */
+    public function testSavedPdfBytesAreReadable(): void
+    {
+        $bindings = new FunctionBindings();
+        $pdf = $bindings->pdfFromMarkdown("# Title\n\nBody.");
+        $this->assertNotNull($pdf);
+        try {
+            $this->assertStringStartsWith('%PDF-', $bindings->pdfSaveToBytes($pdf));
+        } finally {
+            $bindings->pdfFree($pdf);
+        }
+    }
+
+    /**
+     * A barcode's PNG comes back through an int32_t* length too.
+     */
+    public function testBarcodePngIsReadable(): void
+    {
+        $bindings = new FunctionBindings();
+        $barcode = $bindings->pdfGenerateQrCode('png length', 1, 128);
+        try {
+            $this->assertStringStartsWith("\x89PNG", $bindings->pdfBarcodeGetImagePng($barcode, 128));
+        } finally {
+            $bindings->pdfBarcodeFree($barcode);
+        }
+    }
+
+    /**
+     * Surface only: the image placement accessors answer with their shape
+     * over a real image list. What the values mean is tested in Rust.
+     */
+    public function testImagePlacementAccessorsReturnTheirShape(): void
+    {
+        $bindings = new FunctionBindings();
+        $handle = $bindings->pdfDocumentOpen($this->fixture('ocr/auto_image_text_en.pdf'));
+        try {
+            $images = $bindings->pdfDocumentGetEmbeddedImages($handle, 0);
+            try {
+                $this->assertGreaterThanOrEqual(1, $bindings->pdfOxideImageCount($images));
+
+                $bbox = $bindings->pdfOxideImageGetBbox($images, 0);
+                if ($bbox !== null) {
+                    $this->assertSame(['x', 'y', 'width', 'height'], array_keys($bbox));
+                    foreach ($bbox as $v) {
+                        $this->assertIsFloat($v);
+                    }
+                }
+
+                $this->assertIsInt($bindings->pdfOxideImageGetRotation($images, 0));
+
+                $matrix = $bindings->pdfOxideImageGetMatrix($images, 0);
+                $this->assertCount(6, $matrix);
+                foreach ($matrix as $v) {
+                    $this->assertIsFloat($v);
+                }
+            } finally {
+                $bindings->pdfOxideImageListFree($images);
+            }
+        } finally {
+            $bindings->pdfDocumentFree($handle);
+        }
+    }
 }

@@ -1,7 +1,12 @@
-use pdf_oxide::editor::{DocumentEditor, EditableDocument};
 use std::path::Path;
 
-pub fn run(files: &[std::path::PathBuf], output: Option<&Path>) -> pdf_oxide::Result<()> {
+/// Merge `files` into `-o`. `password` opens every file that needs one — the
+/// first, which the others are appended to, and each source.
+pub fn run(
+    files: &[std::path::PathBuf],
+    output: Option<&Path>,
+    password: Option<&str>,
+) -> pdf_oxide::Result<()> {
     if files.len() < 2 {
         return Err(pdf_oxide::Error::InvalidOperation(
             "Merge requires at least 2 PDF files".to_string(),
@@ -17,15 +22,16 @@ pub fn run(files: &[std::path::PathBuf], output: Option<&Path>) -> pdf_oxide::Re
         )
     })?;
 
-    let mut editor = DocumentEditor::open(&files[0])?;
+    let mut editor = super::open_editor(&files[0], password)?;
 
     for source in &files[1..] {
-        let pages_added = editor.merge_from(source)?;
-        eprintln!("Merged {} pages from {}", pages_added, source.display());
+        let mut source_doc = super::open_doc(source, password)?;
+        let pages_added = editor.merge_from_document(&mut source_doc)?;
+        status!("Merged {} pages from {}", pages_added, source.display());
     }
 
     editor.save(out_path)?;
-    eprintln!("Saved to {}", out_path.display());
+    status!("Saved to {}", out_path.display());
 
     Ok(())
 }
@@ -38,7 +44,7 @@ mod tests {
     #[test]
     fn run_without_output_returns_invalid_operation() {
         let files = vec![PathBuf::from("a.pdf"), PathBuf::from("b.pdf")];
-        let err = run(&files, None).expect_err("merge with no -o should fail");
+        let err = run(&files, None, None).expect_err("merge with no -o should fail");
         match err {
             pdf_oxide::Error::InvalidOperation(msg) => {
                 assert!(

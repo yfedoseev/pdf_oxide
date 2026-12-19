@@ -85,6 +85,14 @@ export class PdfException extends Error {
   public readonly category: ErrorCategory;
   public readonly severity: ErrorSeverity;
   public readonly recovery: ErrorRecovery;
+  /** The name of the native operation that failed (the addon function, e.g.
+   *  `extractText`), or `undefined` for an error raised in JavaScript. */
+  public op: string | undefined;
+  /** The C ABI error code of the failure (1 invalid argument, 2 I/O, 3 parse,
+   *  4 extraction, 5 internal, 6 invalid page, 7 search, 8 unsupported), the
+   *  same code every other binding reports; `undefined` for an error raised
+   *  in JavaScript. {@link code} is this binding's own 4-digit code. */
+  public ffiCode: number | undefined;
 
   /**
    * Creates a new PdfException.
@@ -1009,16 +1017,18 @@ export function mapError(
  * Maps a numeric FFI error code from the Rust layer to a JavaScript exception.
  *
  * FFI Error Codes:
- * - 0: Success (no error)
- * - 1: I/O error
- * - 2: Parse error
- * - 3: Encryption error
- * - 4: Invalid state error
- * - 5: Rendering unsupported
- * - 6: OCR unsupported
- * - 7: Invalid argument
- * - 8: Signature error
- * - 100: Internal/generic error
+ * - 0: success
+ * - 1: invalid argument
+ * - 2: I/O error
+ * - 3: parse error
+ * - 4: extraction failed
+ * - 5: internal error
+ * - 6: invalid page index
+ * - 7: search failed
+ * - 8: unsupported (feature not compiled in, or not implemented)
+ *
+ * These are the C ABI's codes (`ERR_*` in `src/ffi.rs`); the table used to be
+ * shifted by one against them, so a bad argument surfaced as an I/O error.
  *
  * @param errorCode - Numeric FFI error code from native layer
  * @param message - Optional error message override
@@ -1035,51 +1045,22 @@ export function mapFfiErrorCode(errorCode: number, message?: string): PdfExcepti
     case 0:
       return new UnknownError(message ?? 'Success (no error)');
     case 1:
-      return new IoException(
-        message ?? 'I/O error: File not found, permission denied, or read/write failed'
-      );
+      return new InvalidParameter(message ?? 'Invalid argument');
     case 2:
-      return new ParseException(message ?? 'Parse error: Invalid PDF structure or content stream');
+      return new IoException(message ?? 'I/O error');
     case 3:
-      return new EncryptionException(
-        message ?? 'Encryption error: Incorrect password or unsupported encryption'
-      );
+      return new ParseException(message ?? 'Parse error: invalid PDF structure');
     case 4:
-      return new InvalidStateException(
-        message ?? 'Invalid state: Operation not allowed in current document state'
-      );
+      return new ParseException(message ?? 'Extraction failed');
     case 5:
-      return new UnsupportedFeatureException(
-        message ?? 'Feature not enabled: Rendering support not compiled in'
-      );
+      return new UnknownError(message ?? 'Internal error');
     case 6:
-      return new UnsupportedFeatureException(
-        message ?? 'Feature not enabled: OCR support not compiled in'
-      );
+      return new InvalidParameter(message ?? 'Invalid page index');
     case 7:
-      return new InvalidParameter(
-        message ?? 'Invalid argument: Null pointer or invalid parameter passed'
-      );
+      return new SearchException(message ?? 'Search failed');
     case 8:
-      return new SignatureException(
-        message ?? 'Signature error: Certificate loading, signing, or verification failed'
-      );
-    case 9:
-      return new RedactionException(
-        message ?? 'Redaction error: Content redaction or metadata scrubbing failed'
-      );
-    case 10:
-      return new ComplianceException(
-        message ?? 'Compliance error: PDF/A, PDF/X, or PDF/UA conversion or validation failed'
-      );
-    case 11:
-      return new AccessibilityException(
-        message ?? 'Accessibility error: Tagging, structure tree, or alt text operation failed'
-      );
-    case 12:
-      return new OptimizationException(
-        message ??
-          'Optimization error: Font subsetting, image downsampling, or deduplication failed'
+      return new UnsupportedFeatureException(
+        message ?? 'Unsupported: feature not compiled in or not implemented'
       );
     default:
       return new UnknownError(message ?? `Unknown error (code: ${errorCode})`);
@@ -1255,6 +1236,9 @@ type AsyncMethodFunction = (...args: any[]) => Promise<any>;
  * @example
  * const wrapped = wrapMethod(nativeMethod, this);
  * const result = wrapped(arg1, arg2); // Throws PdfException on error
+ *
+ * @deprecated Native calls already throw typed exceptions through the shared
+ * loader, and nothing in the library uses this. Removed in 0.4.0.
  */
 export function wrapMethod<T extends MethodFunction>(fn: T, thisArg: any = null): T {
   return function (this: any, ...args: any[]) {
@@ -1276,6 +1260,9 @@ export function wrapMethod<T extends MethodFunction>(fn: T, thisArg: any = null)
  * @example
  * const wrapped = wrapAsyncMethod(nativeAsyncMethod, this);
  * const result = await wrapped(arg1, arg2); // Throws PdfException on error
+ *
+ * @deprecated Native calls already throw typed exceptions through the shared
+ * loader, and nothing in the library uses this. Removed in 0.4.0.
  */
 export function wrapAsyncMethod<T extends AsyncMethodFunction>(fn: T, thisArg: any = null): T {
   return async function (this: any, ...args: any[]) {

@@ -103,4 +103,18 @@ final class ErrorHandlerMappingTest extends TestCase
         $this->assertStringContainsString('Search error', ErrorHandler::getErrorMessage(7));
         $this->assertStringContainsString('Unsupported', ErrorHandler::getErrorMessage(8));
     }
+
+    public function testTheOperationIsAStructuredFieldNotOnlyPartOfTheMessage(): void
+    {
+        $e = ErrorHandler::createException(ErrorHandler::PARSE_ERROR, 'pdf_document_open');
+        $this->assertSame('pdf_document_open', $e->getOperation());
+        $this->assertSame('pdf_document_open', $e->getContext()['op']);
+    }
+
+    public function testAnErrorRaisedWithoutAnOperationReportsNone(): void
+    {
+        $e = ErrorHandler::createException(ErrorHandler::PARSE_ERROR);
+        $this->assertSame('', $e->getOperation());
+        $this->assertArrayNotHasKey('op', $e->getContext());
+    }
 }

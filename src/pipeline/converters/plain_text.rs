@@ -16,6 +16,10 @@ use super::OutputConverter;
 pub struct PlainTextConverter {
     /// Line spacing threshold ratio for paragraph detection.
     paragraph_gap_ratio: f32,
+    /// The spans arrive column by column from a page confirmed to be set in
+    /// columns of prose: lines that share a baseline across columns are not
+    /// rows of one table and are not merged.
+    keep_columns: bool,
 }
 
 impl PlainTextConverter {
@@ -23,14 +27,33 @@ impl PlainTextConverter {
     pub fn new() -> Self {
         Self {
             paragraph_gap_ratio: 1.5,
+            keep_columns: false,
         }
     }
 
+    /// Read the spans as columns of prose, each in turn, instead of setting
+    /// out the lines that share a baseline across columns as rows.
+    #[must_use]
+    pub(crate) fn with_columns_kept(mut self, kept: bool) -> Self {
+        self.keep_columns = kept;
+        self
+    }
+
     /// Detect paragraph breaks between spans based on vertical spacing.
-    fn is_paragraph_break(&self, current: &OrderedTextSpan, previous: &OrderedTextSpan) -> bool {
+    fn is_paragraph_break(
+        &self,
+        current: &OrderedTextSpan,
+        previous: &OrderedTextSpan,
+        rhythm: &super::PageRhythm,
+    ) -> bool {
+        if super::chrome_meets_content(&current.span, &previous.span) {
+            return true;
+        }
         let line_height = current.span.font_size.max(previous.span.font_size);
-        let gap = (previous.span.bbox.y - current.span.bbox.y).abs();
-        gap > line_height * self.paragraph_gap_ratio
+        let gap = super::line_separation_y(&previous.span, &current.span);
+        gap > rhythm.gap_limit(line_height, self.paragraph_gap_ratio)
+            || rhythm.indent_opens(&current.span, &previous.span)
+            || rhythm.short_title_before_number(&current.span, &previous.span)
     }
 }
 
@@ -311,6 +334,18 @@ impl PlainTextConverter {
         if sorted.len() < 2 {
             return;
         }
+        // Vertical writing (ISO 32000-1 §9.7.4.3) reads down a column, and
+        // the glyphs a row apart across columns belong to different lines:
+        // clustering them by y re-read a vertical page row by row. The
+        // extractor has already ordered a mostly-vertical page by column.
+        let vertical = sorted.iter().filter(|s| s.span.wmode == 1).count();
+        if vertical * 2 >= sorted.len()
+            && !crate::extractors::text::vertical_glyphs_laid_in_rows(
+                sorted.iter().map(|s| &s.span),
+            )
+        {
+            return;
+        }
 
         // Spans already handled by reorder_columnar_groups() are excluded via
         // the `columnar_indices` set — no additional group-pair check is
@@ -394,17 +429,27 @@ impl PlainTextConverter {
 
         let mut sorted: Vec<_> = spans.iter().collect();
         sorted.sort_by_key(|s| s.reading_order);
+        let rhythm = super::PageRhythm::of(spans);
 
         // Detect and fix columnar groups that should read row-by-row.
-        let columnar_indices = Self::reorder_columnar_groups(&mut sorted);
+        let columnar_indices = if self.keep_columns {
+            std::collections::HashSet::new()
+        } else {
+            Self::reorder_columnar_groups(&mut sorted)
+        };
 
         // Merge spans from different groups that share the same Y-position.
         // This handles label-value pairs that share a Y-coordinate but live in
         // different reading-order groups (they would otherwise be separated).
         // Only applies when columnar reordering didn't already handle the spans.
-        Self::merge_same_y_across_groups(&mut sorted, &columnar_indices);
+        if !self.keep_columns {
+            Self::merge_same_y_across_groups(&mut sorted, &columnar_indices);
+        }
 
         let mut tables_rendered = vec![false; tables.len()];
+        // Which table holds each span, asked of an index of the tables built
+        // once for the page's spans.
+        let ownership = super::TableOwnership::new(tables);
         // Pre-render table text so we can check for orphaned spans.
         let table_texts: Vec<String> = tables.iter().map(Self::render_table_text).collect();
         // Collect spans skipped because they are in a table region, keyed by table index.
@@ -419,7 +464,7 @@ impl PlainTextConverter {
         for (span_idx, span) in sorted.iter().enumerate() {
             // Check if span is in a table region
             if !tables.is_empty() {
-                if let Some(table_idx) = super::span_in_table(span, tables) {
+                if let Some(table_idx) = ownership.owner(span) {
                     if !tables_rendered[table_idx] {
                         // Add blank line before table
                         if !result.is_empty() && !result.ends_with("\n\n") {
@@ -444,7 +489,7 @@ impl PlainTextConverter {
                 // NOT get paragraph breaks at group boundaries — they use normal
                 // line-break logic instead.
                 let in_columnar = columnar_indices.contains(&span_idx);
-                let y_diff = (span.span.bbox.y - prev.span.bbox.y).abs();
+                let y_diff = super::line_separation_y(&prev.span, &span.span);
                 let same_y = y_diff < span.span.font_size.max(1.0) * 0.5;
                 let group_changed = if in_columnar || same_y {
                     false // suppress group-change breaks for reordered columnar spans
@@ -456,11 +501,14 @@ impl PlainTextConverter {
                     }
                 };
 
-                if group_changed || self.is_paragraph_break(span, prev) {
+                if group_changed || self.is_paragraph_break(span, prev, &rhythm) {
                     result.push_str("\n\n");
                 } else {
                     let same_line = same_y;
-                    if !same_line {
+                    if !same_line && super::continues_vertical_column(&prev.span, &span.span) {
+                        // The next glyph down a vertical-writing column: the
+                        // same word, not a new line.
+                    } else if !same_line {
                         // For columnar spans, a row transition should produce a
                         // newline rather than a space.
                         if in_columnar {
@@ -649,7 +697,8 @@ impl PlainTextConverter {
         result = super::merge_key_value_pairs(&result);
 
         if config.enable_hyphenation_reconstruction {
-            let handler = HyphenationHandler::new();
+            let handler =
+                HyphenationHandler::new().with_compounds(config.output.hyphenated_words.clone());
             result = handler.process_text(&result);
         }
 
@@ -668,6 +717,8 @@ mod tests {
         OrderedTextSpan::new(
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: text.to_string(),
@@ -681,6 +732,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 0,
+                bdc_seq: 0,
                 offset_semantic: false,
                 split_boundary_before: false,
                 char_spacing: 0.0,
@@ -691,10 +743,17 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
             0,
         )
@@ -729,6 +788,32 @@ mod tests {
 
         let result = converter.convert(&spans, &config).unwrap();
         assert!(result.contains("\n\n"));
+    }
+
+    /// Two columns that arrive one after the other, their lines aligned row
+    /// for row: set out as rows by default (a table's shape), kept as columns
+    /// when the page is known to be columns of prose.
+    #[test]
+    fn test_columns_of_prose_are_not_set_out_as_rows_when_kept() {
+        let mut spans = Vec::new();
+        for (g, x) in [(0usize, 0.0f32), (1, 300.0)] {
+            for row in 0..3 {
+                let mut s = make_span(&format!("c{g}r{row}"), x, 100.0 - 14.0 * row as f32);
+                s.reading_order = g * 3 + row;
+                s.group_id = Some(g);
+                spans.push(s);
+            }
+        }
+        let config = TextPipelineConfig::default();
+        let rows = PlainTextConverter::new().convert(&spans, &config).unwrap();
+        assert!(rows.contains("c0r0 c1r0"), "default sets out rows: {rows:?}");
+        let columns = PlainTextConverter::new()
+            .with_columns_kept(true)
+            .convert(&spans, &config)
+            .unwrap();
+        let at = |t: &str| columns.find(t).unwrap();
+        assert!(at("c0r2") < at("c1r0"), "{columns:?}");
+        assert!(!columns.contains("c0r0 c1r0"), "{columns:?}");
     }
 
     // ============================================================================
@@ -859,6 +944,8 @@ mod tests {
         OrderedTextSpan::new(
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: text.to_string(),
@@ -872,6 +959,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 0,
+                bdc_seq: 0,
                 offset_semantic: false,
                 split_boundary_before: false,
                 char_spacing: 0.0,
@@ -882,10 +970,17 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
             0,
         )
@@ -1636,7 +1731,7 @@ mod tests {
     }
 
     /// Bidi-isolation markers (UAX #9 §2.4) are a markdown-only
-    /// concern (#537 follow-up). Plain-text consumers do not honour
+    /// concern (follow-up). Plain-text consumers do not honour
     /// UAX #9 — the markers would appear as literal garbage glyphs
     /// in terminals, grep output, RAG ingestion. The plain-text
     /// converter MUST NOT emit U+2066 / U+2067 / U+2068 / U+2069

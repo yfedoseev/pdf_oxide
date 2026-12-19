@@ -107,18 +107,21 @@ end";
     pdf
 }
 
-/// All six spans must carry `wmode == 1` because the font's /Encoding is
+/// Every span must carry `wmode == 1` because the font's /Encoding is
 /// /Identity-V. This is the per-span tag the reading-order sort consults.
+/// Each column is drawn glyph by glyph, one `Tm` each, down the column: a
+/// column is one run, so two spans, each holding its three glyphs in order.
 #[test]
 fn vertical_spans_tag_wmode_1() {
     let pdf = build_tategaki_two_columns_pdf();
     let doc = PdfDocument::from_bytes(pdf).expect("parse tategaki PDF");
     let spans = doc.extract_spans(0).expect("extract spans");
+    let mut texts: Vec<&str> = spans.iter().map(|s| s.text.as_str()).collect();
+    texts.sort_unstable();
     assert_eq!(
-        spans.len(),
-        6,
-        "expected 6 glyph spans (2 columns x 3 glyphs); got {} (texts={:?})",
-        spans.len(),
+        texts,
+        ["ABC", "DEF"],
+        "expected one span per column (2 columns x 3 glyphs); got {:?}",
         spans.iter().map(|s| s.text.clone()).collect::<Vec<_>>()
     );
     for s in &spans {

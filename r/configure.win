@@ -1,0 +1,10 @@
+#!/bin/sh
+# Windows (Rtools): build the library for the GNU target of this R and use
+# the Windows system libraries the Rust standard library links.
+case "${R_ARCH:-/x64}" in
+  *aarch64*) PDF_OXIDE_CARGO_TARGET=aarch64-pc-windows-gnullvm ;;
+  *) PDF_OXIDE_CARGO_TARGET=x86_64-pc-windows-gnu ;;
+esac
+export PDF_OXIDE_CARGO_TARGET
+sh ./configure || exit 1
+mv src/Makevars src/Makevars.win

@@ -3,147 +3,140 @@
 declare(strict_types=1);
 
 /**
- * Composer post-install / post-update hook: download the platform-
- * appropriate `libpdf_oxide` native library from the corresponding
- * GitHub Release.
+ * Download, verify and install the platform's `libpdf_oxide` native library
+ * from the GitHub Release matching this package's version.
  *
- * Distribution model mirrors Python (where `pip install pdf_oxide`
- * pulls a wheel bundling the cdylib): a pure-PHP Composer package
- * wraps the same `libpdf_oxide` cdylib used by every other binding;
- * this hook downloads the platform binary on install.
+ * Run by the package's Composer plugin after `composer install` /
+ * `composer update`, by `NativeLibrary` on first use when the library is
+ * missing, or by hand:
  *
- * Lookup logic:
- *   - Detect (os, arch) via `php_uname('s')` + `php_uname('m')`.
- *   - Map to one of `linux-x86_64`, `linux-aarch64`, `darwin-x86_64`,
- *     `darwin-arm64`, `windows-x64`.
- *   - Compose the GitHub Releases URL for the package's version.
- *   - Stream the archive to a temp file (`curl` shell-out preferred,
- *     `file_get_contents` fallback for environments without curl).
- *   - SHA256-verify against the manifest sibling-shipped with the
- *     package (`scripts/native-manifest.json`).
- *   - Extract `libpdf_oxide.{so,dylib,dll}` into
- *     `<package-root>/lib/<platform>/`.
- *   - `NativeLibrary::findLibrary()` already searches
- *     `<package-root>/lib/`.
+ *     php vendor/oxide/pdf-oxide/scripts/download-native-lib.php
  *
- * Failure mode: print a clear advisory + manual install instructions
- * to stderr and exit 1. Per
- * `feedback_extraction_graceful_fallback`, install-time download
- * failure is acceptable to fail loud (this isn't extraction runtime).
+ * Steps:
+ *   1. Detect (os, arch) and map it to one of `linux-x86_64`,
+ *      `linux-aarch64`, `darwin-x86_64`, `darwin-arm64`, `windows-x64`.
+ *   2. Download `native-manifest.json` from the release. The release
+ *      workflow writes it from the archives it uploads
+ *      (`scripts/generate_native_manifest.py`).
+ *   3. Download `libpdf_oxide-<tag>-<platform>.tar.gz` and compare its
+ *      SHA-256 with the manifest entry for this platform.
+ *   4. Extract only the library file into a staging directory, then move it
+ *      to `<package-root>/lib/<platform>/`, where
+ *      `NativeLibrary::getSearchPaths()` looks first.
  *
- * Per-package overrides:
- *   - Set `PDF_OXIDE_SKIP_DOWNLOAD=1` to skip the post-install download
- *     entirely (CI / offline / corp-proxy use case).
- *   - Set `PDF_OXIDE_NATIVE_VERSION=vX.Y.Z` to pin a specific release.
+ * Every failure — no manifest, a manifest for another version, no entry for
+ * this platform, a malformed or mismatching checksum, a failed download or
+ * extraction — exits non-zero with the reason and manual-install
+ * instructions, and leaves nothing in `lib/`. There is no way to skip
+ * verification: an unverified binary is never installed.
+ *
+ * Environment:
+ *   PDF_OXIDE_SKIP_DOWNLOAD=1          do nothing (install the library yourself)
+ *   PDF_OXIDE_NATIVE_VERSION=vX.Y.Z    fetch another release
+ *   PDF_OXIDE_NATIVE_BASE_URL=<url>    fetch from a mirror laid out as
+ *                                      `<url>/<tag>/<asset>` (default: the
+ *                                      project's GitHub Releases)
  */
 
-const PACKAGE_VERSION_DEFAULT = 'v0.3.78';
+const PACKAGE_VERSION_DEFAULT = 'v0.3.79';
 const RELEASE_BASE_URL = 'https://github.com/yfedoseev/pdf_oxide/releases/download';
-// Path is relative to the package root (parent-of-php in the new
-// root-composer.json layout); see comment on $packageRoot below.
-const MANIFEST_RELATIVE = 'php/scripts/native-manifest.json';
+const MANIFEST_NAME = 'native-manifest.json';
 
 /**
  * Top-level entry point.
  */
 function main(): int
 {
-    if (getenv('PDF_OXIDE_SKIP_DOWNLOAD') === '1') {
-        fwrite(STDOUT, "[pdf_oxide] PDF_OXIDE_SKIP_DOWNLOAD=1 — skipping native-lib download.\n");
+    $skip = getenv('PDF_OXIDE_SKIP_DOWNLOAD');
+    $skip = is_string($skip) ? strtolower(trim($skip)) : '';
+    if ($skip === '1' || $skip === 'true') {
+        say(STDOUT, "[pdf_oxide] PDF_OXIDE_SKIP_DOWNLOAD={$skip} — skipping native-lib download.\n");
         return 0;
     }
+    if (!in_array($skip, ['', '0', 'false'], true)) {
+        say(STDERR, "[pdf_oxide] error: PDF_OXIDE_SKIP_DOWNLOAD is set to {$skip}; use 1 or true to skip "
+            . "the download, 0 or false (or leave it unset) to download.\n");
+        return 1;
+    }
 
-    // Two-levels-up so the lib lands at `<package-root>/lib/<platform>/`
-    // where `<package-root>` is the COMPOSER package root (either
-    // `vendor/oxide/pdf-oxide/` for end-user installs, or the repo
-    // root for local dev). One level up would put the lib at
-    // `<package-root>/php/lib/…`, but `NativeLibrary::getSearchPaths()`
-    // resolves the search root via `dirname(__DIR__, 3)` from
-    // `php/src/FFI/NativeLibrary.php` which already lands at
-    // `<package-root>`, not `<package-root>/php`. Keep these two
-    // path computations in sync — they describe the same directory
-    // tree from opposite ends.
-    $packageRoot = dirname(__DIR__, 2);
+    // `<package-root>` is the Composer package root: `vendor/oxide/pdf-oxide/`
+    // for a consumer (the package is published from a split of `php/`), and
+    // `php/` in a checkout of the monorepo. This file is
+    // `<package-root>/scripts/download-native-lib.php`.
+    // `NativeLibrary::getSearchPaths()` reaches the same directory as
+    // two levels up from `src/FFI/NativeLibrary.php`.
+    $packageRoot = dirname(__DIR__);
     $version = getenv('PDF_OXIDE_NATIVE_VERSION') ?: PACKAGE_VERSION_DEFAULT;
+    $baseUrl = rtrim(getenv('PDF_OXIDE_NATIVE_BASE_URL') ?: RELEASE_BASE_URL, '/');
 
     try {
         $platform = detectPlatform();
     } catch (RuntimeException $e) {
-        fwrite(STDERR, "[pdf_oxide] Platform detection failed: " . $e->getMessage() . "\n");
+        say(STDERR, "[pdf_oxide] Platform detection failed: " . $e->getMessage() . "\n");
         printManualInstall($version);
         return 1;
     }
 
-    fwrite(STDOUT, "[pdf_oxide] Detected platform: {$platform['key']} (lib: {$platform['lib_name']})\n");
+    say(STDOUT, "[pdf_oxide] Detected platform: {$platform['key']} (lib: {$platform['lib_name']})\n");
 
     $libDir = $packageRoot . '/lib/' . $platform['key'];
     $libPath = $libDir . '/' . $platform['lib_name'];
 
     if (is_file($libPath)) {
-        fwrite(STDOUT, "[pdf_oxide] Native library already present at {$libPath} — nothing to do.\n");
+        say(STDOUT, "[pdf_oxide] Native library already present at {$libPath} — nothing to do.\n");
         return 0;
-    }
-
-    // Try to load the SHA256 manifest if it exists; absence is non-fatal
-    // (we still attempt the download — the verify step is best-effort).
-    $manifest = loadManifest($packageRoot, $version);
-
-    $archive = sprintf(
-        '%s/%s/libpdf_oxide-%s-%s.tar.gz',
-        RELEASE_BASE_URL,
-        $version,
-        $version,
-        $platform['key']
-    );
-
-    fwrite(STDOUT, "[pdf_oxide] Downloading: {$archive}\n");
-
-    $tmpFile = tempnam(sys_get_temp_dir(), 'pdf_oxide_');
-    if ($tmpFile === false) {
-        fwrite(STDERR, "[pdf_oxide] Could not create temp file.\n");
-        return 1;
     }
 
     try {
-        if (! downloadFile($archive, $tmpFile)) {
-            fwrite(STDERR, "[pdf_oxide] Download failed.\n");
-            printManualInstall($version);
-            return 1;
+        $work = makeWorkDir();
+    } catch (RuntimeException $e) {
+        say(STDERR, "[pdf_oxide] " . $e->getMessage() . "\n");
+        return 1;
+    }
+    try {
+        $expected = fetchExpectedEntry($baseUrl, $version, $platform['key'], $work);
+        $archiveUrl = "{$baseUrl}/{$version}/{$expected['file']}";
+        $archive = $work . '/archive.tar.gz';
+
+        say(STDOUT, "[pdf_oxide] Downloading: {$archiveUrl}\n");
+        if (! downloadFile($archiveUrl, $archive)) {
+            throw new RuntimeException("download failed: {$archiveUrl}");
         }
 
-        if ($manifest !== null && isset($manifest[$platform['key']])) {
-            $expectedSha = $manifest[$platform['key']]['sha256'] ?? null;
-            if ($expectedSha !== null && ! verifySha256($tmpFile, $expectedSha)) {
-                fwrite(STDERR, "[pdf_oxide] SHA256 mismatch — refusing to install.\n");
-                unlink($tmpFile);
-                return 1;
-            }
-        } else {
-            fwrite(STDOUT, "[pdf_oxide] (no manifest entry for {$platform['key']}; skipping SHA256 verification)\n");
+        $actual = hash_file('sha256', $archive);
+        if ($actual === false || ! hash_equals($expected['sha256'], $actual)) {
+            throw new RuntimeException(sprintf(
+                "checksum mismatch for %s — refusing to install.\n  expected %s\n  got      %s",
+                $expected['file'],
+                $expected['sha256'],
+                $actual === false ? '(unreadable)' : $actual,
+            ));
+        }
+        say(STDOUT, "[pdf_oxide] sha256 ok ({$actual})\n");
+
+        $stage = $work . '/stage';
+        if (! mkdir($stage, 0o700, true)) {
+            throw new RuntimeException("could not create {$stage}");
+        }
+        if (! extractLibrary($archive, $stage, $platform['lib_name'])) {
+            throw new RuntimeException("archive {$expected['file']} does not contain {$platform['lib_name']}");
         }
 
-        if (! is_dir($libDir) && ! mkdir($libDir, 0755, true) && ! is_dir($libDir)) {
-            fwrite(STDERR, "[pdf_oxide] Could not create {$libDir}\n");
-            return 1;
+        if (! is_dir($libDir) && ! mkdir($libDir, 0o755, true) && ! is_dir($libDir)) {
+            throw new RuntimeException("could not create {$libDir}");
+        }
+        if (! rename($stage . '/' . $platform['lib_name'], $libPath)) {
+            throw new RuntimeException("could not move the library into {$libDir}");
         }
 
-        if (! extractArchive($tmpFile, $libDir, $platform['lib_name'])) {
-            fwrite(STDERR, "[pdf_oxide] Archive extraction failed.\n");
-            printManualInstall($version);
-            return 1;
-        }
-
-        if (! is_file($libPath)) {
-            fwrite(STDERR, "[pdf_oxide] Native library not present after extraction: {$libPath}\n");
-            return 1;
-        }
-
-        fwrite(STDOUT, "[pdf_oxide] Installed native library to {$libPath}\n");
+        say(STDOUT, "[pdf_oxide] Installed native library to {$libPath}\n");
         return 0;
+    } catch (RuntimeException $e) {
+        say(STDERR, "[pdf_oxide] error: " . $e->getMessage() . "\n");
+        printManualInstall($version);
+        return 1;
     } finally {
-        if (is_file($tmpFile)) {
-            @unlink($tmpFile);
-        }
+        removeTree($work);
     }
 }
 
@@ -194,50 +187,84 @@ function detectPlatform(): array
 }
 
 /**
- * Load the optional SHA256 manifest. Format:
- *   { "linux-x86_64": { "sha256": "abc..." }, ... }
+ * Download the release's checksum manifest and return the entry for
+ * `$platformKey`. Format (see scripts/generate_native_manifest.py):
  *
- * @return array<string,array<string,string>>|null null if absent.
+ *   {"version": "vX.Y.Z",
+ *    "platforms": {"linux-x86_64": {"file": "...tar.gz", "sha256": "<hex>"}, ...}}
+ *
+ * @return array{file:string, sha256:string}
+ * @throws RuntimeException when the manifest is missing, unreadable, for
+ *         another version, or has no well-formed entry for the platform.
  */
-function loadManifest(string $packageRoot, string $version): ?array
+function fetchExpectedEntry(string $baseUrl, string $version, string $platformKey, string $work): array
 {
-    $path = $packageRoot . '/' . MANIFEST_RELATIVE;
-    if (! is_file($path)) {
-        return null;
+    $url = "{$baseUrl}/{$version}/" . MANIFEST_NAME;
+    $path = $work . '/' . MANIFEST_NAME;
+    say(STDOUT, "[pdf_oxide] Fetching checksums: {$url}\n");
+    if (! downloadFile($url, $path)) {
+        throw new RuntimeException(
+            "could not download the checksum manifest " . MANIFEST_NAME . " from {$url}; "
+            . "the native library cannot be verified, so it is not installed",
+        );
     }
+    $raw = file_get_contents($path);
     try {
-        $raw = file_get_contents($path);
-        if ($raw === false) {
-            return null;
-        }
-        $manifest = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
-        if (! is_array($manifest)) {
-            return null;
-        }
-        // Manifests may be top-level platform-keyed, OR keyed by version:
-        if (isset($manifest[$version]) && is_array($manifest[$version])) {
-            return $manifest[$version];
-        }
-        return $manifest;
-    } catch (\JsonException) {
-        return null;
+        $manifest = json_decode($raw === false ? '' : $raw, true, 512, JSON_THROW_ON_ERROR);
+    } catch (\JsonException $e) {
+        throw new RuntimeException(MANIFEST_NAME . " from {$url} is not valid JSON: " . $e->getMessage());
     }
+    if (! is_array($manifest) || ! isset($manifest['platforms']) || ! is_array($manifest['platforms'])) {
+        throw new RuntimeException(MANIFEST_NAME . " from {$url} has no `platforms` table");
+    }
+    $published = $manifest['version'] ?? null;
+    if ($published !== $version) {
+        throw new RuntimeException(sprintf(
+            "%s from %s is for %s, not %s",
+            MANIFEST_NAME,
+            $url,
+            is_string($published) ? $published : '(no version)',
+            $version,
+        ));
+    }
+    $entry = $manifest['platforms'][$platformKey] ?? null;
+    if (! is_array($entry)) {
+        throw new RuntimeException(MANIFEST_NAME . " for {$version} has no entry for {$platformKey}");
+    }
+    $file = $entry['file'] ?? null;
+    $sha = $entry['sha256'] ?? null;
+    $expectedFile = "libpdf_oxide-{$version}-{$platformKey}.tar.gz";
+    if ($file !== $expectedFile) {
+        throw new RuntimeException(sprintf(
+            "%s entry for %s names %s, expected %s",
+            MANIFEST_NAME,
+            $platformKey,
+            is_string($file) ? $file : '(nothing)',
+            $expectedFile,
+        ));
+    }
+    if (! is_string($sha) || preg_match('/\A[0-9a-f]{64}\z/', $sha) !== 1) {
+        throw new RuntimeException(
+            MANIFEST_NAME . " entry for {$platformKey} has no valid sha256 (want 64 lowercase hex digits)",
+        );
+    }
+    return ['file' => $file, 'sha256' => $sha];
 }
 
 /**
- * Download a URL to a local file. Uses `curl` when available for
- * better progress / cert handling; falls back to `file_get_contents`.
+ * Download a URL to a local file. Uses `curl` when available (`-f` fails on
+ * HTTP errors); falls back to PHP's `https` / `file` stream wrappers. Only
+ * `https` and `file` URLs are fetched, redirects included.
  */
 function downloadFile(string $url, string $dest): bool
 {
-    // Try curl first.
-    $curlBin = trim((string)@shell_exec('command -v curl'));
+    $curlBin = trim((string) @shell_exec('command -v curl'));
     if ($curlBin !== '') {
         $cmd = sprintf(
-            '%s -fLso %s %s',
+            '%s -fsSL --proto =https,file --proto-redir =https --retry 3 -o %s %s',
             escapeshellarg($curlBin),
             escapeshellarg($dest),
-            escapeshellarg($url)
+            escapeshellarg($url),
         );
         $rc = 0;
         $out = [];
@@ -245,105 +272,167 @@ function downloadFile(string $url, string $dest): bool
         if ($rc === 0 && is_file($dest) && filesize($dest) > 0) {
             return true;
         }
-        fwrite(STDERR, "[pdf_oxide] curl failed (rc={$rc}): " . implode("\n", $out) . "\n");
+        say(STDERR, "[pdf_oxide] curl failed (rc={$rc}) for {$url}: " . implode("\n", $out) . "\n");
+        @unlink($dest);
+        return false;
     }
 
-    // Fallback: file_get_contents with TLS context.
+    $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+    if ($scheme !== 'https' && $scheme !== 'file') {
+        say(STDERR, "[pdf_oxide] refusing to download over {$scheme}: {$url}\n");
+        return false;
+    }
+    // Redirects are followed here, one at a time, so that every hop is
+    // checked: PHP's own redirect handling would follow https to plain http.
     $ctx = stream_context_create([
         'http' => [
-            'follow_location' => 1,
+            'follow_location' => 0,
+            'ignore_errors' => true,
             'timeout' => 60,
-            'user_agent' => 'pdf_oxide-php-installer/0.3.78',
-        ],
-        'https' => [
-            'follow_location' => 1,
-            'timeout' => 60,
-            'user_agent' => 'pdf_oxide-php-installer/0.3.78',
+            'user_agent' => 'pdf_oxide-php-installer/0.3.79',
         ],
     ]);
-    $data = @file_get_contents($url, false, $ctx);
-    if ($data === false) {
-        return false;
+    for ($hop = 0; $hop <= 5; $hop++) {
+        $data = @file_get_contents($url, false, $ctx);
+        $headers = function_exists('http_get_last_response_headers')
+            ? (http_get_last_response_headers() ?? [])
+            : ($http_response_header ?? []);
+        $status = 0;
+        $location = null;
+        foreach ($headers as $line) {
+            if (preg_match('#^HTTP/\S+\s+(\d{3})#', $line, $m)) {
+                $status = (int) $m[1];
+                $location = null;
+            } elseif (stripos($line, 'Location:') === 0) {
+                $location = trim(substr($line, 9));
+            }
+        }
+        if ($status >= 300 && $status < 400 && $location !== null) {
+            if (!preg_match('#^[a-zA-Z][a-zA-Z0-9+.-]*://#', $location)) {
+                $parts = parse_url($url);
+                $origin = $parts['scheme'] . '://' . $parts['host']
+                    . (isset($parts['port']) ? ':' . $parts['port'] : '');
+                $location = str_starts_with($location, '/')
+                    ? $origin . $location
+                    : $origin . '/' . $location;
+            }
+            if (strtolower((string) parse_url($location, PHP_URL_SCHEME)) !== 'https') {
+                say(STDERR, "[pdf_oxide] refusing a redirect that leaves https: {$location}\n");
+                return false;
+            }
+            $url = $location;
+            continue;
+        }
+        if ($scheme === 'https' && $status !== 200) {
+            return false;
+        }
+        if ($data === false || $data === '') {
+            return false;
+        }
+        return file_put_contents($dest, $data) === strlen($data);
     }
-    return file_put_contents($dest, $data) === strlen($data);
+    say(STDERR, "[pdf_oxide] too many redirects for {$url}\n");
+    return false;
 }
 
 /**
- * Verify SHA256 of a downloaded file.
+ * Extract only `$libName` from the archive into `$destDir`. The release
+ * archives hold the library at their root; nothing else in an archive is
+ * written to disk.
  */
-function verifySha256(string $path, string $expectedHex): bool
+function extractLibrary(string $archive, string $destDir, string $libName): bool
 {
-    $actual = hash_file('sha256', $path);
-    if ($actual === false) {
-        return false;
-    }
-    return hash_equals(strtolower(trim($expectedHex)), $actual);
-}
-
-/**
- * Extract a tar.gz archive and place the named library file into the
- * destination directory. Strips any leading directory components in
- * the archive.
- */
-function extractArchive(string $archive, string $destDir, string $libName): bool
-{
-    // Prefer system `tar` (universal on Linux/macOS).
-    $tarBin = trim((string)@shell_exec('command -v tar'));
+    $tarBin = trim((string) @shell_exec('command -v tar'));
     if ($tarBin !== '') {
         $cmd = sprintf(
-            '%s -xzf %s -C %s --strip-components=1 2>&1',
+            '%s -xzf %s -C %s %s 2>&1',
             escapeshellarg($tarBin),
             escapeshellarg($archive),
-            escapeshellarg($destDir)
+            escapeshellarg($destDir),
+            escapeshellarg($libName),
         );
         $rc = 0;
         $out = [];
         exec($cmd, $out, $rc);
         if ($rc === 0) {
-            // Validate the expected file landed where we expected.
-            return is_file($destDir . '/' . $libName);
+            $lib = $destDir . '/' . $libName;
+            return is_file($lib) && ! is_link($lib);
         }
-        // Some archive layouts don't use a leading directory; retry without strip.
-        $cmd = sprintf(
-            '%s -xzf %s -C %s 2>&1',
-            escapeshellarg($tarBin),
-            escapeshellarg($archive),
-            escapeshellarg($destDir)
-        );
-        exec($cmd, $out, $rc);
-        if ($rc === 0) {
-            return is_file($destDir . '/' . $libName);
-        }
+        say(STDERR, "[pdf_oxide] tar failed (rc={$rc}): " . implode("\n", $out) . "\n");
+        return false;
     }
 
-    // PharData fallback (works on Windows where `tar` isn't always present).
+    // PharData fallback (Windows hosts without `tar`).
     try {
-        $pharPath = $archive . '.tmp.tar';
-        copy($archive, $pharPath);
-        $phar = new \PharData($pharPath);
-        $phar->decompress();
-        $tar = new \PharData(substr($pharPath, 0, -3) . 'tar');
-        $tar->extractTo($destDir, null, true);
-        @unlink($pharPath);
+        $phar = new \PharData($archive);
+        $phar->extractTo($destDir, $libName, true);
         return is_file($destDir . '/' . $libName);
     } catch (\Throwable $e) {
-        fwrite(STDERR, "[pdf_oxide] PharData extract failed: " . $e->getMessage() . "\n");
+        say(STDERR, "[pdf_oxide] PharData extract failed: " . $e->getMessage() . "\n");
         return false;
     }
 }
 
+/**
+ * Write to a stream with any credentials removed from URLs in the text.
+ *
+ * A mirror URL may carry a user and password or a token in its query; this
+ * script's output is shown by Composer, logged by CI, and summarised into
+ * the exception `NativeLibrary` throws, so none of it may contain them.
+ *
+ * @param resource $stream
+ */
+function say($stream, string $text): void
+{
+    fwrite($stream, scrubSecrets($text));
+}
+
+/**
+ * Remove the userinfo (`user:pass@`) and the query and fragment of every
+ * URL in `$text`.
+ */
+function scrubSecrets(string $text): string
+{
+    $text = (string) preg_replace('~\b([a-z][a-z0-9+.-]*://)[^/\s@]*@~i', '$1', $text);
+    return (string) preg_replace('~\b([a-z][a-z0-9+.-]*://[^\s?#]*)[?#]\S*~i', '$1', $text);
+}
+
+function makeWorkDir(): string
+{
+    $dir = sys_get_temp_dir() . '/pdf_oxide_' . bin2hex(random_bytes(8));
+    if (! mkdir($dir, 0o700, true)) {
+        throw new RuntimeException("could not create a temporary directory in " . sys_get_temp_dir());
+    }
+    return $dir;
+}
+
+function removeTree(string $path): void
+{
+    if (is_link($path) || is_file($path)) {
+        @unlink($path);
+        return;
+    }
+    if (! is_dir($path)) {
+        return;
+    }
+    foreach (scandir($path) ?: [] as $entry) {
+        if ($entry !== '.' && $entry !== '..') {
+            removeTree($path . '/' . $entry);
+        }
+    }
+    @rmdir($path);
+}
+
 function printManualInstall(string $version): void
 {
-    fwrite(STDERR, "\n[pdf_oxide] Manual install instructions:\n");
-    fwrite(STDERR, "  1. Download libpdf_oxide for your platform:\n");
-    fwrite(STDERR, "       https://github.com/yfedoseev/pdf_oxide/releases/tag/{$version}\n");
-    fwrite(STDERR, "  2. Extract the cdylib (libpdf_oxide.so / .dylib / pdf_oxide.dll)\n");
-    fwrite(STDERR, "     into one of:\n");
-    fwrite(STDERR, "       vendor/oxide/pdf-oxide/lib/<platform>/\n");
-    fwrite(STDERR, "       /usr/local/lib\n");
-    fwrite(STDERR, "       /usr/lib\n");
-    fwrite(STDERR, "  3. NativeLibrary::findLibrary() will discover it on next use.\n");
-    fwrite(STDERR, "  Or set PDF_OXIDE_SKIP_DOWNLOAD=1 to silence this hook entirely.\n\n");
+    say(STDERR, "\n[pdf_oxide] Manual install instructions:\n");
+    say(STDERR, "  1. Download libpdf_oxide-{$version}-<platform>.tar.gz and native-manifest.json from\n");
+    say(STDERR, "       https://github.com/yfedoseev/pdf_oxide/releases/tag/{$version}\n");
+    say(STDERR, "     and check the archive's SHA-256 against the manifest.\n");
+    say(STDERR, "  2. Extract the library (libpdf_oxide.so / .dylib / pdf_oxide.dll) into\n");
+    say(STDERR, "       vendor/oxide/pdf-oxide/lib/<platform>/\n");
+    say(STDERR, "     or point PDF_OXIDE_LIB_PATH at it.\n");
+    say(STDERR, "  Set PDF_OXIDE_SKIP_DOWNLOAD=1 to stop this installer from running.\n\n");
 }
 
 // Only run main() when invoked as the entry script (allows the file to

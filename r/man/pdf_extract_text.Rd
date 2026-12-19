@@ -8,18 +8,20 @@
 \alias{pdf_extract_structured_json}
 \title{Extract reading-order text for one (0-based) page.}
 \usage{
-pdf_extract_text(doc, page = 0L)
+pdf_extract_text(doc, page)
 
-pdf_to_plain_text(doc, page = 0L)
+pdf_to_plain_text(doc, page)
 
-pdf_to_markdown(doc, page = 0L)
+pdf_to_markdown(doc, page)
 
-pdf_to_html(doc, page = 0L)
+pdf_to_html(doc, page)
 
-pdf_extract_structured_json(doc, page = 0L)
+pdf_extract_structured_json(doc, page)
 }
 \arguments{
-\item{doc}{A `pdfoxide_document`. @param page 0-based page index.}
+\item{doc}{A `pdfoxide_document`.}
+
+\item{page}{0-based page index.}
 }
 \description{
 Extract reading-order text for one (0-based) page.

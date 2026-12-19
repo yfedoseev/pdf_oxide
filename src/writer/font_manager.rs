@@ -287,7 +287,7 @@ impl FontInfo {
             weight: FontWeight::Normal,
             italic: false,
             is_base14: true,
-            widths: FontWidths::Symbol,
+            widths: FontWidths::for_base14(name),
             ascender: 800.0,
             descender: -200.0,
             line_gap: 0.0,
@@ -323,12 +323,11 @@ impl FontInfo {
 /// Font width data.
 #[derive(Debug, Clone)]
 enum FontWidths {
-    /// Proportional font with per-character widths
-    Proportional(HashMap<char, f32>),
+    /// Proportional font: the width of each byte of its simple encoding,
+    /// indexed by that byte.
+    Proportional(Box<[f32; 256]>),
     /// Monospace font with fixed width
     Monospace(f32),
-    /// Symbol font (use default width)
-    Symbol,
 }
 
 impl FontWidths {
@@ -338,7 +337,6 @@ impl FontWidths {
             "Courier" | "Courier-Bold" | "Courier-Oblique" | "Courier-BoldOblique" => {
                 FontWidths::Monospace(600.0)
             },
-            "Symbol" | "ZapfDingbats" => FontWidths::Symbol,
             _ => FontWidths::Proportional(get_base14_widths(name)),
         }
     }
@@ -346,11 +344,8 @@ impl FontWidths {
     /// Get width for a character.
     fn width_for_char(&self, ch: char) -> f32 {
         match self {
-            FontWidths::Proportional(widths) => {
-                *widths.get(&ch).unwrap_or(&500.0) // Default to 500 for unknown chars
-            },
+            FontWidths::Proportional(widths) => widths[usize::from(written_byte(ch))],
             FontWidths::Monospace(width) => *width,
-            FontWidths::Symbol => 500.0,
         }
     }
 }
@@ -368,359 +363,32 @@ fn base14_metrics(name: &str) -> (f32, f32, f32, f32, f32) {
     }
 }
 
-/// Get character widths for Base-14 proportional fonts.
+/// The byte a base-14 show string carries for `ch`, as
+/// `ContentStreamBuilder` writes it: a mathematical alphanumeric folded to its
+/// base letter, then the WinAnsi byte (Annex D.2), and `?` for a character
+/// WinAnsi cannot encode.
+fn written_byte(ch: char) -> u8 {
+    let cp = u32::from(ch);
+    let cp = crate::fonts::encoding::math_alphanumeric_base(cp).unwrap_or(cp);
+    crate::fonts::encoding::unicode_to_winansi(cp).unwrap_or(b'?')
+}
+
+/// Byte widths for a Base-14 proportional font: the Adobe Core-14 AFM widths
+/// the extractor reads the same bytes with (§9.6.2.2), over every code the
+/// writer's simple fonts can show. A code the AFM has no glyph for keeps 500.
 ///
-/// These are standard PostScript/PDF metrics in units of 1/1000 em.
-fn get_base14_widths(name: &str) -> HashMap<char, f32> {
-    let mut widths = HashMap::new();
-
-    // Common ASCII characters with approximate standard widths
-    // These are based on standard PostScript font metrics
-
-    let (space_w, period_w, comma_w, hyphen_w, colon_w) = match name {
-        "Helvetica" | "Helvetica-Oblique" => (278.0, 278.0, 278.0, 333.0, 278.0),
-        "Helvetica-Bold" | "Helvetica-BoldOblique" => (278.0, 278.0, 278.0, 333.0, 333.0),
-        "Times-Roman" | "Times-Italic" => (250.0, 250.0, 250.0, 333.0, 278.0),
-        "Times-Bold" | "Times-BoldItalic" => (250.0, 250.0, 250.0, 333.0, 333.0),
-        _ => (250.0, 250.0, 250.0, 333.0, 278.0),
-    };
-
-    // Whitespace and punctuation
-    widths.insert(' ', space_w);
-    widths.insert('.', period_w);
-    widths.insert(',', comma_w);
-    widths.insert('-', hyphen_w);
-    widths.insert(':', colon_w);
-    widths.insert(';', 278.0);
-    widths.insert('!', 333.0);
-    widths.insert('?', 500.0);
-    widths.insert('\'', 222.0);
-    widths.insert('"', 400.0);
-    widths.insert('(', 333.0);
-    widths.insert(')', 333.0);
-    widths.insert('[', 333.0);
-    widths.insert(']', 333.0);
-    widths.insert('{', 333.0);
-    widths.insert('}', 333.0);
-    widths.insert('/', 278.0);
-    widths.insert('\\', 278.0);
-    widths.insert('@', 800.0);
-    widths.insert('#', 556.0);
-    widths.insert('$', 556.0);
-    widths.insert('%', 889.0);
-    widths.insert('^', 500.0);
-    widths.insert('&', 722.0);
-    widths.insert('*', 389.0);
-    widths.insert('+', 584.0);
-    widths.insert('=', 584.0);
-    widths.insert('<', 584.0);
-    widths.insert('>', 584.0);
-    widths.insert('|', 280.0);
-    widths.insert('`', 333.0);
-    widths.insert('~', 584.0);
-    widths.insert('_', 556.0);
-
-    // Numbers (fairly consistent across fonts)
-    for digit in '0'..='9' {
-        widths.insert(digit, 556.0);
+/// This was a hand-written table that gave every face Helvetica's digits
+/// (556, where Times' are 500), the right quote's width to the straight quote
+/// and 800 to `@`, so text laid out here measured differently when read back.
+/// It then covered printable ASCII only, so `é`, `©` or an en dash measured
+/// 500 whatever the face.
+fn get_base14_widths(name: &str) -> Box<[f32; 256]> {
+    let mut widths = Box::new([500.0; 256]);
+    for code in 0x20u8..=0xFF {
+        if let Some(w) = crate::fonts::font_dict::standard14_width(name, code) {
+            widths[usize::from(code)] = w;
+        }
     }
-
-    // Uppercase letters - Helvetica-style widths
-    let uppercase_widths = match name {
-        "Helvetica" | "Helvetica-Oblique" => [
-            ('A', 722.0),
-            ('B', 722.0),
-            ('C', 722.0),
-            ('D', 722.0),
-            ('E', 667.0),
-            ('F', 611.0),
-            ('G', 778.0),
-            ('H', 722.0),
-            ('I', 278.0),
-            ('J', 556.0),
-            ('K', 722.0),
-            ('L', 611.0),
-            ('M', 833.0),
-            ('N', 722.0),
-            ('O', 778.0),
-            ('P', 667.0),
-            ('Q', 778.0),
-            ('R', 722.0),
-            ('S', 667.0),
-            ('T', 611.0),
-            ('U', 722.0),
-            ('V', 667.0),
-            ('W', 944.0),
-            ('X', 667.0),
-            ('Y', 667.0),
-            ('Z', 611.0),
-        ],
-        "Helvetica-Bold" | "Helvetica-BoldOblique" => [
-            ('A', 722.0),
-            ('B', 722.0),
-            ('C', 722.0),
-            ('D', 722.0),
-            ('E', 667.0),
-            ('F', 611.0),
-            ('G', 778.0),
-            ('H', 722.0),
-            ('I', 278.0),
-            ('J', 556.0),
-            ('K', 722.0),
-            ('L', 611.0),
-            ('M', 833.0),
-            ('N', 722.0),
-            ('O', 778.0),
-            ('P', 667.0),
-            ('Q', 778.0),
-            ('R', 722.0),
-            ('S', 667.0),
-            ('T', 611.0),
-            ('U', 722.0),
-            ('V', 667.0),
-            ('W', 944.0),
-            ('X', 667.0),
-            ('Y', 667.0),
-            ('Z', 611.0),
-        ],
-        "Times-Roman" | "Times-Italic" => [
-            ('A', 722.0),
-            ('B', 667.0),
-            ('C', 667.0),
-            ('D', 722.0),
-            ('E', 611.0),
-            ('F', 556.0),
-            ('G', 722.0),
-            ('H', 722.0),
-            ('I', 333.0),
-            ('J', 389.0),
-            ('K', 722.0),
-            ('L', 611.0),
-            ('M', 889.0),
-            ('N', 722.0),
-            ('O', 722.0),
-            ('P', 556.0),
-            ('Q', 722.0),
-            ('R', 667.0),
-            ('S', 556.0),
-            ('T', 611.0),
-            ('U', 722.0),
-            ('V', 722.0),
-            ('W', 944.0),
-            ('X', 722.0),
-            ('Y', 722.0),
-            ('Z', 611.0),
-        ],
-        "Times-Bold" | "Times-BoldItalic" => [
-            ('A', 722.0),
-            ('B', 667.0),
-            ('C', 722.0),
-            ('D', 722.0),
-            ('E', 667.0),
-            ('F', 611.0),
-            ('G', 778.0),
-            ('H', 778.0),
-            ('I', 389.0),
-            ('J', 500.0),
-            ('K', 778.0),
-            ('L', 667.0),
-            ('M', 944.0),
-            ('N', 722.0),
-            ('O', 778.0),
-            ('P', 611.0),
-            ('Q', 778.0),
-            ('R', 722.0),
-            ('S', 556.0),
-            ('T', 667.0),
-            ('U', 722.0),
-            ('V', 722.0),
-            ('W', 1000.0),
-            ('X', 722.0),
-            ('Y', 722.0),
-            ('Z', 667.0),
-        ],
-        _ => [
-            ('A', 722.0),
-            ('B', 667.0),
-            ('C', 667.0),
-            ('D', 722.0),
-            ('E', 611.0),
-            ('F', 556.0),
-            ('G', 722.0),
-            ('H', 722.0),
-            ('I', 333.0),
-            ('J', 389.0),
-            ('K', 722.0),
-            ('L', 611.0),
-            ('M', 889.0),
-            ('N', 722.0),
-            ('O', 722.0),
-            ('P', 556.0),
-            ('Q', 722.0),
-            ('R', 667.0),
-            ('S', 556.0),
-            ('T', 611.0),
-            ('U', 722.0),
-            ('V', 722.0),
-            ('W', 944.0),
-            ('X', 722.0),
-            ('Y', 722.0),
-            ('Z', 611.0),
-        ],
-    };
-
-    for (ch, w) in uppercase_widths {
-        widths.insert(ch, w);
-    }
-
-    // Lowercase letters - Helvetica-style widths
-    let lowercase_widths = match name {
-        "Helvetica" | "Helvetica-Oblique" => [
-            ('a', 556.0),
-            ('b', 611.0),
-            ('c', 556.0),
-            ('d', 611.0),
-            ('e', 556.0),
-            ('f', 278.0),
-            ('g', 611.0),
-            ('h', 611.0),
-            ('i', 222.0),
-            ('j', 222.0),
-            ('k', 556.0),
-            ('l', 222.0),
-            ('m', 833.0),
-            ('n', 611.0),
-            ('o', 611.0),
-            ('p', 611.0),
-            ('q', 611.0),
-            ('r', 389.0),
-            ('s', 556.0),
-            ('t', 333.0),
-            ('u', 611.0),
-            ('v', 556.0),
-            ('w', 778.0),
-            ('x', 556.0),
-            ('y', 556.0),
-            ('z', 500.0),
-        ],
-        "Helvetica-Bold" | "Helvetica-BoldOblique" => [
-            ('a', 556.0),
-            ('b', 611.0),
-            ('c', 556.0),
-            ('d', 611.0),
-            ('e', 556.0),
-            ('f', 333.0),
-            ('g', 611.0),
-            ('h', 611.0),
-            ('i', 278.0),
-            ('j', 278.0),
-            ('k', 556.0),
-            ('l', 278.0),
-            ('m', 889.0),
-            ('n', 611.0),
-            ('o', 611.0),
-            ('p', 611.0),
-            ('q', 611.0),
-            ('r', 389.0),
-            ('s', 556.0),
-            ('t', 333.0),
-            ('u', 611.0),
-            ('v', 556.0),
-            ('w', 778.0),
-            ('x', 556.0),
-            ('y', 556.0),
-            ('z', 500.0),
-        ],
-        "Times-Roman" | "Times-Italic" => [
-            ('a', 444.0),
-            ('b', 500.0),
-            ('c', 444.0),
-            ('d', 500.0),
-            ('e', 444.0),
-            ('f', 333.0),
-            ('g', 500.0),
-            ('h', 500.0),
-            ('i', 278.0),
-            ('j', 278.0),
-            ('k', 500.0),
-            ('l', 278.0),
-            ('m', 778.0),
-            ('n', 500.0),
-            ('o', 500.0),
-            ('p', 500.0),
-            ('q', 500.0),
-            ('r', 333.0),
-            ('s', 389.0),
-            ('t', 278.0),
-            ('u', 500.0),
-            ('v', 500.0),
-            ('w', 722.0),
-            ('x', 500.0),
-            ('y', 500.0),
-            ('z', 444.0),
-        ],
-        "Times-Bold" | "Times-BoldItalic" => [
-            ('a', 500.0),
-            ('b', 556.0),
-            ('c', 444.0),
-            ('d', 556.0),
-            ('e', 444.0),
-            ('f', 333.0),
-            ('g', 500.0),
-            ('h', 556.0),
-            ('i', 278.0),
-            ('j', 333.0),
-            ('k', 556.0),
-            ('l', 278.0),
-            ('m', 833.0),
-            ('n', 556.0),
-            ('o', 500.0),
-            ('p', 556.0),
-            ('q', 556.0),
-            ('r', 444.0),
-            ('s', 389.0),
-            ('t', 333.0),
-            ('u', 556.0),
-            ('v', 500.0),
-            ('w', 722.0),
-            ('x', 500.0),
-            ('y', 500.0),
-            ('z', 444.0),
-        ],
-        _ => [
-            ('a', 444.0),
-            ('b', 500.0),
-            ('c', 444.0),
-            ('d', 500.0),
-            ('e', 444.0),
-            ('f', 333.0),
-            ('g', 500.0),
-            ('h', 500.0),
-            ('i', 278.0),
-            ('j', 278.0),
-            ('k', 500.0),
-            ('l', 278.0),
-            ('m', 778.0),
-            ('n', 500.0),
-            ('o', 500.0),
-            ('p', 500.0),
-            ('q', 500.0),
-            ('r', 333.0),
-            ('s', 389.0),
-            ('t', 278.0),
-            ('u', 500.0),
-            ('v', 500.0),
-            ('w', 722.0),
-            ('x', 500.0),
-            ('y', 500.0),
-            ('z', 444.0),
-        ],
-    };
-
-    for (ch, w) in lowercase_widths {
-        widths.insert(ch, w);
-    }
-
     widths
 }
 
@@ -875,17 +543,46 @@ pub struct EmbeddedFont {
     /// Units per em
     #[allow(dead_code)]
     units_per_em: u16,
+    /// Whether the font's licence allows subsetting (OS/2 fsType 0x0100
+    /// clear). When it does not, the whole font is embedded.
+    subsetting_allowed: bool,
 }
 
 impl EmbeddedFont {
     /// Create an embedded font from raw TTF/OTF data.
     ///
+    /// The font's licence, as its OS/2 fsType states it, is honoured (§9.9):
+    /// a restricted-license (0x0002) or bitmap-only (0x0200) font is refused
+    /// with an error, and a no-subsetting (0x0100) font is embedded whole.
+    /// A caller who holds a licence that permits embedding uses
+    /// [`Self::from_data_ignoring_license`].
+    ///
     /// # Arguments
     /// * `name` - Font name to use (if None, uses PostScript name from font)
     /// * `data` - Raw TTF/OTF file data
     pub fn from_data(name: Option<String>, data: Vec<u8>) -> Result<Self, String> {
+        Self::from_data_checked(name, data, true)
+    }
+
+    /// [`Self::from_data`] without the licence check: for a caller whose own
+    /// licence for the font permits embedding what fsType restricts. A
+    /// no-subsetting font is still embedded whole.
+    pub fn from_data_ignoring_license(name: Option<String>, data: Vec<u8>) -> Result<Self, String> {
+        Self::from_data_checked(name, data, false)
+    }
+
+    fn from_data_checked(
+        name: Option<String>,
+        data: Vec<u8>,
+        check_license: bool,
+    ) -> Result<Self, String> {
         let font =
             TrueTypeFont::parse(&data).map_err(|e| format!("Failed to parse font: {}", e))?;
+        let subsetting_allowed = match font.embedding_permission() {
+            Ok(subset) => subset,
+            Err(reason) if check_license => return Err(reason),
+            Err(_) => true,
+        };
 
         let font_name = name.unwrap_or_else(|| {
             font.postscript_name()
@@ -906,11 +603,17 @@ impl EmbeddedFont {
             }
         }
 
+        // The subset tag hashes this program with the used glyph ids, so
+        // two fonts sharing a name and glyph ids still get different tags
+        // (§9.6.4).
+        let mut subsetter = FontSubsetter::new();
+        subsetter.set_source_font(&data);
+
         Ok(Self {
             name: font_name,
             subset_name: None,
             font_data: Arc::new(data),
-            subsetter: FontSubsetter::new(),
+            subsetter,
             encoder: UnicodeEncoder::new(),
             glyph_lookup,
             glyph_widths,
@@ -923,6 +626,7 @@ impl EmbeddedFont {
             stem_v: metrics.stem_v,
             italic_angle: metrics.italic_angle,
             units_per_em: metrics.units_per_em,
+            subsetting_allowed,
         })
     }
 
@@ -956,6 +660,10 @@ impl EmbeddedFont {
     pub fn extend_glyph_lookup(&mut self, mapping: HashMap<u32, u16>) {
         // Re-parse once so we can pull widths only for newly-introduced GIDs.
         let face = TrueTypeFont::parse(self.font_data.as_ref()).ok();
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "the code points are distinct keys, and a glyph's width depends only on the glyph"
+        )]
         for (codepoint, gid) in mapping {
             self.glyph_lookup.insert(codepoint, gid);
             self.glyph_widths.entry(gid).or_insert_with(|| {
@@ -1066,9 +774,58 @@ impl EmbeddedFont {
     /// renumber the GIDs into their subset-local indices.
     pub fn encode_string(&mut self, text: &str) -> Vec<u16> {
         self.use_string(text);
-        text.chars()
-            .map(|ch| self.glyph_id(ch as u32).unwrap_or(0))
-            .collect()
+        let mut uncovered = Vec::new();
+        let gids = text
+            .chars()
+            .map(|ch| match self.glyph_id(ch as u32) {
+                Some(g) => g,
+                None => {
+                    uncovered.push(ch);
+                    0
+                },
+            })
+            .collect();
+        self.report_uncovered(&uncovered);
+        gids
+    }
+
+    /// Report characters this font has no glyph for, which are written as
+    /// GID 0 (`.notdef`): a reader shows and extracts nothing for them, so
+    /// the caller must hear of it. Once per string, naming up to eight, as
+    /// the base-14 path reports its unencodable characters.
+    fn report_uncovered(&self, uncovered: &[char]) {
+        let mut distinct: Vec<char> = uncovered
+            .iter()
+            .copied()
+            .filter(|c| !c.is_control())
+            .collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        if distinct.is_empty() {
+            return;
+        }
+        let listed: Vec<String> = distinct
+            .iter()
+            .take(8)
+            .map(|c| format!("U+{:04X}", *c as u32))
+            .collect();
+        let more = distinct.len().saturating_sub(8);
+        crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
+            category: crate::extractors::warnings::WarningCategory::GlyphDropped,
+            page: None,
+            message: format!(
+                "font {} has no glyph for {}{}; written as .notdef, which shows and extracts as \
+                 nothing — register a font that covers them",
+                self.name,
+                listed.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            ),
+            spec_section: None,
+        });
     }
 
     /// Encode a [`crate::writer::font_shaping::ShapedRun`] as a sequence
@@ -1093,6 +850,7 @@ impl EmbeddedFont {
         source_text: &str,
     ) -> Vec<u16> {
         let mut glyph_ids = Vec::with_capacity(shaped.glyphs.len());
+        let mut uncovered = Vec::new();
         for g in &shaped.glyphs {
             // Some glyphs (e.g. notdef fallbacks) may map to an empty
             // cluster or off the end of the string — fall back to
@@ -1106,8 +864,15 @@ impl EmbeddedFont {
             } else {
                 self.subsetter.use_glyph(g.glyph_id);
             }
+            // The shaper gives GID 0 for a character the font lacks.
+            if g.glyph_id == 0 {
+                if let Some(ch) = codepoint.and_then(char::from_u32) {
+                    uncovered.push(ch);
+                }
+            }
             glyph_ids.push(g.glyph_id);
         }
+        self.report_uncovered(&uncovered);
         glyph_ids
     }
 
@@ -1119,8 +884,21 @@ impl EmbeddedFont {
         self.subset_name.as_ref().unwrap()
     }
 
+    /// Whether the font's licence allows it to be subset (OS/2 fsType
+    /// 0x0100 clear).
+    pub fn subsetting_allowed(&self) -> bool {
+        self.subsetting_allowed
+    }
+
     /// Get the raw font data for embedding.
     pub fn font_data(&self) -> &[u8] {
+        &self.font_data
+    }
+
+    /// The raw font data, shared: for readers that keep it, such as the
+    /// shaper, without a copy.
+    #[cfg(feature = "system-fonts")]
+    pub(crate) fn font_data_shared(&self) -> &Arc<Vec<u8>> {
         &self.font_data
     }
 
@@ -1246,7 +1024,12 @@ impl EmbeddedFont {
                 (key, unicode)
             })
             .collect();
-        mappings.sort_by_key(|&(gid, _)| gid);
+        // One entry per code (§9.10.3 gives a code one Unicode value), in a
+        // stable order: `used_chars` is a HashMap, and code points sharing a
+        // glyph otherwise came out in its iteration order, each as a bfchar
+        // for the same code. The glyph keeps its lowest code point.
+        mappings.sort_unstable();
+        mappings.dedup_by_key(|&mut (gid, _)| gid);
 
         // Write bfchar entries (max 100 per section per PDF spec)
         let chunks: Vec<_> = mappings.chunks(100).collect();
@@ -1730,9 +1513,10 @@ mod tests {
     fn test_symbol_font_char_width() {
         let manager = FontManager::new();
         let sym = manager.get_font("Symbol").unwrap();
-        // Symbol uses fixed 500 width for all chars
-        assert!((sym.char_width('A') - 500.0).abs() < 0.001);
-        assert!((sym.char_width('z') - 500.0).abs() < 0.001);
+        // Symbol's AFM advances by its built-in encoding: `A` is Alpha,
+        // `z` zeta.
+        assert!((sym.char_width('A') - 722.0).abs() < 0.001);
+        assert!((sym.char_width('z') - 494.0).abs() < 0.001);
     }
 
     #[test]
@@ -1784,9 +1568,10 @@ mod tests {
     fn test_font_info_char_width_unknown_char() {
         let manager = FontManager::new();
         let font = manager.get_font("Helvetica").unwrap();
-        // Unknown character should return 500 (default)
+        // A character WinAnsi cannot encode is written as `?`, so it
+        // advances by `?` (556 in Helvetica's AFM).
         let width = font.char_width('\u{FFFF}');
-        assert!((width - 500.0).abs() < 0.001);
+        assert!((width - 556.0).abs() < 0.001);
     }
 
     #[test]
@@ -1798,9 +1583,10 @@ mod tests {
         let space_w = font.char_width(' ');
         assert!((space_w - 278.0).abs() < 0.001);
 
-        // 'A' for Helvetica = 722
+        // 'A' for Helvetica = 667 (Helvetica.afm `C 65 ; WX 667 ; N A`; 722 is
+        // Helvetica-Bold's, which the old hand-written table gave both faces)
         let a_w = font.char_width('A');
-        assert!((a_w - 722.0).abs() < 0.001);
+        assert!((a_w - 667.0).abs() < 0.001);
 
         // 'a' for Helvetica = 556
         let a_lower_w = font.char_width('a');
@@ -1971,7 +1757,7 @@ mod tests {
     #[test]
     fn test_font_widths_for_base14_symbol() {
         let widths = FontWidths::for_base14("Symbol");
-        assert!((widths.width_for_char('A') - 500.0).abs() < 0.001);
+        assert!((widths.width_for_char('A') - 722.0).abs() < 0.001); // Alpha
     }
 
     #[test]
@@ -2020,9 +1806,9 @@ mod tests {
     fn test_helvetica_oblique_widths() {
         let manager = FontManager::new();
         let font = manager.get_font("Helvetica-Oblique").unwrap();
-        // Same widths as Helvetica
+        // Same widths as Helvetica: 'A' is 667 in Helvetica.afm
         let a_w = font.char_width('A');
-        assert!((a_w - 722.0).abs() < 0.001);
+        assert!((a_w - 667.0).abs() < 0.001);
     }
 
     #[test]

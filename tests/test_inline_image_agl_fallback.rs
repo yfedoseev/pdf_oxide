@@ -1,8 +1,8 @@
-//! #535 follow-up — unified ToUnicode / AGL fallback chain reaches every
+//! Follow-up — unified ToUnicode / AGL fallback chain reaches every
 //! glyph-name lookup site, including any future inline-image font-resolution
 //! callsite (PDF spec §8.9.7).
 //!
-//! v0.3.54's #535 fix introduced a robust ToUnicode + embedded-TrueType
+//! v0.3.54's an earlier report fix introduced a robust ToUnicode + embedded-TrueType
 //! `cmap` + Adobe Glyph List + synthetic `uniXXXX` / `uXXXXX` fallback chain
 //! in `src/fonts/character_mapper.rs::glyph_name_to_unicode`. The original
 //! consumer was the full-document Type0 / Identity-H path in
@@ -33,6 +33,9 @@
 //! covered by the unit tests in `src/fonts/font_dict.rs::tests`. The
 //! inline-image case is documented here for the future maintainer.
 
+// Exercises an API deprecated until its removal in 0.4.0.
+#![allow(deprecated)]
+
 use pdf_oxide::fonts::CharacterMapper;
 
 /// `CharacterMapper::map_glyph_name` is the public AGL lookup. It hits the
@@ -41,7 +44,7 @@ use pdf_oxide::fonts::CharacterMapper;
 #[test]
 fn inline_image_text_with_no_tounicode_resolves_via_agl() {
     let mapper = CharacterMapper::new();
-    // Bullets and ligatures — the v0.3.54 #535 motivating case.
+    // Bullets and ligatures — the v0.3.54 an earlier report motivating case.
     assert_eq!(mapper.map_glyph_name("bullet"), Some("\u{2022}".to_string()));
     assert_eq!(mapper.map_glyph_name("fi"), Some("\u{FB01}".to_string()));
     assert_eq!(mapper.map_glyph_name("fl"), Some("\u{FB02}".to_string()));

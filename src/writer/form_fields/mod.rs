@@ -42,7 +42,8 @@ pub use choice_fields::{ChoiceOption, ComboBoxWidget, ListBoxWidget};
 pub use field_flags::{
     ButtonFieldFlags, ChoiceFieldFlags, FieldFlags, TextAlignment, TextFieldFlags,
 };
-pub use form_appearance::FormAppearanceGenerator;
+pub(crate) use form_appearance::{AppearanceFault, WidgetAppearance};
+pub use form_appearance::{FormAppearanceGenerator, VariableText};
 pub use push_button::{FormAction, PushButtonWidget, SubmitFormFlags};
 pub use radio_button::{RadioButtonGroup, RadioButtonWidget};
 pub use signature::SignatureWidget;

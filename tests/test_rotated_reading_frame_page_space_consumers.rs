@@ -187,19 +187,37 @@ fn layout_mode_positions_in_display_space() {
 /// A page with two labelled text fields, whose widget rectangles sit where the
 /// values read next to their own labels once the page is turned upright.
 fn form_page(rotated: bool) -> Vec<u8> {
-    let tm = if rotated { "0 1 -1 0" } else { "1 0 0 1" };
+    form_page_with(rotated, false)
+}
+
+/// [`form_page`]; with `overlapping`, an upright page whose two labels share a
+/// line and whose two field rects overlap, the first covering the second
+/// label.
+fn form_page_with(rotated: bool, overlapping: bool) -> Vec<u8> {
+    // The upright page is the rotated one turned upright: under the 90° map
+    // (x, y) -> (y, 612 - x) each label lands on a line of its own with its
+    // field beside it, and the upright page draws exactly that.
+    let (tm, labels) = if rotated {
+        ("0 1 -1 0", [(120, 320, "Name"), (170, 320, "Date")])
+    } else if overlapping {
+        ("1 0 0 1", [(120, 320, "Name"), (170, 320, "Date")])
+    } else {
+        ("1 0 0 1", [(320, 492, "Name"), (320, 442, "Date")])
+    };
     let mut content = String::new();
-    for (x, y, t) in [(120, 320, "Name"), (170, 320, "Date")] {
+    for (x, y, t) in labels {
         content.push_str(&format!("BT /F1 10 Tf {tm} {x} {y} Tm ({t}) Tj ET\n"));
     }
     let content = content.into_bytes();
 
-    // Page-space rectangles. Under the 90° map (x, y) -> (y, 612 - x), the
-    // rotated page's two rects land to the right of their own labels.
+    // Page-space rectangles: to the right of their own labels on the page as
+    // it is read.
     let (r1, r2) = if rotated {
         ("[115 395 135 460]", "[165 395 185 460]")
-    } else {
+    } else if overlapping {
         ("[160 315 260 335]", "[210 315 310 335]")
+    } else {
+        ("[395 477 460 497]", "[395 427 460 447]")
     };
 
     let mut buf: Vec<u8> = Vec::new();
@@ -264,6 +282,20 @@ fn form_text(rotated: bool) -> String {
         ..Default::default()
     };
     doc.extract_text_with_options(0, &opts).expect("text")
+}
+
+/// Two fields whose rects overlap, the first covering the second field's
+/// label: their values read as two words, not run together.
+#[test]
+fn test_the_values_of_two_overlapping_fields_read_as_two_words() {
+    let doc = PdfDocument::from_bytes(form_page_with(false, true)).expect("parse");
+    let opts = ConversionOptions {
+        include_form_fields: true,
+        ..Default::default()
+    };
+    let t = doc.extract_text_with_options(0, &opts).expect("text");
+    let words: Vec<&str> = t.split_whitespace().collect();
+    assert!(words.contains(&"ADA") && words.contains(&"ZULU"), "{t}");
 }
 
 /// Control: on an upright page each value reads after its own label.

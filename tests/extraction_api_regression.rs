@@ -38,6 +38,7 @@
 //! `detect_dramatic_script`'s sibling, `detect_sub_super_glyphs`).
 
 #![allow(clippy::needless_return)]
+#![allow(deprecated)] // checks that the deprecated text repairs still behave
 
 use pdf_oxide::converters::text_post_processor::TextPostProcessor;
 use pdf_oxide::encryption::PdfPermissions;
@@ -60,29 +61,26 @@ static GLOBAL_FLAG_LOCK: Mutex<()> = Mutex::new(());
 // ROOT-CAUSE FIXES — actual upstream behaviour changed
 // ===========================================================================
 
-/// `PdfDocument.page_count` works as both
-/// attribute and method via `PyPageCount` PyClass (`__call__` +
-/// `__index__`). The `TypeError` on `range(doc.page_count)`
-/// no longer reproduces.
+/// `PdfDocument.page_count` is an attribute that is a real `int`, and the old
+/// call form still works. The `int` subclass lives in Python (`PageCount`), so
+/// `range(doc.page_count)`, arithmetic and hashing work; the native getter hands
+/// the count to it.
 #[test]
-fn page_count_dual_shape_present_in_pyclass() {
-    // The PyO3 PyClass landed in src/python.rs; this test verifies
-    // the source carries the fix by inspection (Python-side
-    // verification requires running the wheel).
+fn test_page_count_is_an_int_subclass_exposed_as_a_getter() {
+    // Python-side behaviour is tested in python/tests; this pins, by inspection,
+    // that the source keeps the shape those tests rely on.
     let source = include_str!("../src/python.rs");
-    assert!(source.contains("struct PyPageCount"), "PyPageCount class must be defined",);
     assert!(
         source.contains("#[getter(page_count)]"),
         "page_count must be exposed as a getter (attribute access)",
     );
     assert!(
-        source.contains("fn __index__"),
-        "PyPageCount must implement __index__ so range(doc.page_count) works",
+        !source.contains("struct PyPageCount"),
+        "the native look-alike class is gone: the count is a Python int subclass",
     );
-    assert!(
-        source.contains("fn __call__"),
-        "PyPageCount must implement __call__ so doc.page_count() still works",
-    );
+    let compat = include_str!("../python/pdf_oxide/_compat.py");
+    assert!(compat.contains("class PageCount(int)"), "PageCount must subclass int");
+    assert!(compat.contains("def __call__"), "the old call form must keep working");
 }
 
 /// The per-target Python log-level downgrade at module import is
@@ -922,9 +920,6 @@ fn font_size_boundary_lowers_space_threshold() {
 #[test]
 fn has_text_layer_returns_true_for_text_pdf() {
     let path = "tests/fixtures/1008.3918v2.pdf";
-    if !std::path::Path::new(path).exists() {
-        return; // fixture not available; skip
-    }
     let doc = pdf_oxide::document::PdfDocument::open(path).expect("open simple.pdf");
     assert!(
         doc.has_text_layer(0).expect("has_text_layer call succeeds"),
@@ -941,9 +936,6 @@ fn has_text_layer_returns_true_for_text_pdf() {
 fn max_ops_setter_affects_parse_runtime() {
     let _guard = GLOBAL_FLAG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let path = "tests/fixtures/1008.3918v2.pdf";
-    if !std::path::Path::new(path).exists() {
-        return;
-    }
     // Save current state
     let original = pdf_oxide::content::parser::set_max_ops_per_stream(Some(1));
     let doc = pdf_oxide::document::PdfDocument::open(path).expect("open simple.pdf");
@@ -965,9 +957,6 @@ fn max_ops_setter_affects_parse_runtime() {
 #[test]
 fn permissions_none_on_unencrypted_pdf() {
     let path = "tests/fixtures/1008.3918v2.pdf";
-    if !std::path::Path::new(path).exists() {
-        return;
-    }
     let doc = pdf_oxide::document::PdfDocument::open(path).expect("open simple.pdf");
     assert!(!doc.is_encrypted(), "simple.pdf must NOT be encrypted",);
     assert!(
@@ -990,9 +979,6 @@ fn permissions_none_on_unencrypted_pdf() {
 #[cfg(not(feature = "fips"))]
 fn permissions_some_on_encrypted_pdf() {
     let path = "tests/fixtures/encrypted_needs_password.pdf";
-    if !std::path::Path::new(path).exists() {
-        return;
-    }
     let doc = pdf_oxide::document::PdfDocument::open(path).expect("open encrypted PDF");
     assert!(doc.is_encrypted(), "fixture must report encrypted=true");
     let perms = doc.permissions();
@@ -1007,9 +993,6 @@ fn permissions_some_on_encrypted_pdf() {
 #[test]
 fn assemble_via_reading_order_returns_class_and_spans() {
     let path = "tests/fixtures/1008.3918v2.pdf";
-    if !std::path::Path::new(path).exists() {
-        return;
-    }
     let doc = pdf_oxide::document::PdfDocument::open(path).expect("open simple.pdf");
     let (spans, class) = doc
         .assemble_text_via_reading_order(0)
@@ -1030,9 +1013,6 @@ fn get_form_fields_works_on_no_form_pdf() {
     // Many test fixtures don't have AcroForms; this test mostly
     // verifies the API doesn't panic on a no-form PDF.
     let path = "tests/fixtures/1008.3918v2.pdf";
-    if !std::path::Path::new(path).exists() {
-        return;
-    }
     let doc = pdf_oxide::document::PdfDocument::open(path).expect("open simple.pdf");
     let fields = pdf_oxide::extractors::FormExtractor::extract_fields(&doc)
         .expect("get_form_fields must succeed on no-form PDF");
@@ -1071,9 +1051,6 @@ fn preserve_unmapped_glyphs_flag_toggles() {
 #[test]
 fn structured_warnings_round_trip_on_real_document() {
     let path = "tests/fixtures/1008.3918v2.pdf";
-    if !std::path::Path::new(path).exists() {
-        return;
-    }
     let doc = pdf_oxide::document::PdfDocument::open(path).expect("open fixture");
     const SENTINEL: &str = "round-trip-sentinel-warning-7c3f0a";
     doc.push_structured_warning(Warning {

@@ -3,7 +3,7 @@
 same public symbols, in both directions.
 
 Exit 1 if any stub symbol is absent from the module — stubs generated with
-wider Cargo features than the installed wheel (issue #464) — or if any public
+wider Cargo features than the installed wheel — or if any public
 module export is absent from the stub.
 
 Usage:
@@ -24,7 +24,7 @@ def pyi_top_level_names(pyi_path: str) -> set[str]:
     stdlib helpers (``from __future__ import annotations``,
     ``from pathlib import Path``, ``from typing import ...``) purely for
     type-annotation purposes.  Those names are not module exports and
-    should not be checked against ``dir(module)`` (issue #464).
+    should not be checked against ``dir(module)``.
     """
     with open(pyi_path, encoding="utf-8") as f:
         source = f.read()

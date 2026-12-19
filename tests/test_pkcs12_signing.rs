@@ -1,4 +1,4 @@
-//! PKCS#12 sign and verify round-trip test (#208 / #411).
+//! PKCS#12 sign and verify round-trip test.
 //!
 //! Loads `tests/fixtures/test_signing.p12`, builds a minimal PDF, signs it
 //! with `pdf_sign_bytes`, then verifies that the output contains the expected

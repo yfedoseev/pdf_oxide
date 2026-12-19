@@ -124,6 +124,13 @@ impl RadioButtonGroup {
         self
     }
 
+    /// Radio buttons with the same export value turn on and off together
+    /// (`RadiosInUnison`, Table 226 bit 26).
+    pub fn radios_in_unison(mut self) -> Self {
+        self.flags |= ButtonFieldFlags::RADIOS_IN_UNISON;
+        self
+    }
+
     /// Make the field read-only.
     pub fn read_only(mut self) -> Self {
         self.flags |= ButtonFieldFlags::READ_ONLY;
@@ -453,5 +460,16 @@ mod tests {
             .required();
 
         assert!(group.flags.contains(ButtonFieldFlags::REQUIRED));
+    }
+
+    #[test]
+    fn test_radios_in_unison_sets_its_bit() {
+        let group = RadioButtonGroup::new("g").radios_in_unison();
+        assert!(group.flags.contains(ButtonFieldFlags::RADIOS_IN_UNISON));
+        let (parent, _) = group.build_entries(ObjectRef::new(0, 0));
+        match parent.get("Ff") {
+            Some(Object::Integer(f)) => assert!(*f & (1 << 25) != 0),
+            other => panic!("Ff: {other:?}"),
+        }
     }
 }

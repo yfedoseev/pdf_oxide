@@ -44,11 +44,14 @@ namespace PdfOxide.Core
     public sealed class DocumentEditor : IDisposable
     {
         private NativeHandle _handle;
-        private bool _disposed;
+        private readonly object _gate = new();
+        private volatile bool _disposed;
 
         private DocumentEditor(NativeHandle handle)
         {
-            _handle = handle ?? throw new ArgumentNullException(nameof(handle));
+            // The handle an import returned frees nothing on its own: it is given the
+            // free function, so Dispose (or the finalizer) frees the native object.
+            _handle = (handle ?? throw new ArgumentNullException(nameof(handle))).Owning(NativeMethods.DocumentEditorFree);
         }
 
         /// <summary>
@@ -87,8 +90,8 @@ namespace PdfOxide.Core
         {
             get
             {
-                ThrowIfDisposed();
-                return NativeMethods.DocumentEditorIsModified(_handle.DangerousGetHandle());
+                using var gate = EnterGate();
+                return NativeMethods.DocumentEditorIsModified(_handle);
             }
         }
 
@@ -101,8 +104,8 @@ namespace PdfOxide.Core
         {
             get
             {
-                ThrowIfDisposed();
-                var ptr = NativeMethods.DocumentEditorGetSourcePath(_handle.DangerousGetHandle(), out var errorCode);
+                using var gate = EnterGate();
+                var ptr = NativeMethods.DocumentEditorGetSourcePath(_handle, out var errorCode);
                 ExceptionMapper.ThrowIfError(errorCode);
 
                 try
@@ -125,8 +128,8 @@ namespace PdfOxide.Core
         {
             get
             {
-                ThrowIfDisposed();
-                NativeMethods.DocumentEditorGetVersion(_handle.DangerousGetHandle(),
+                using var gate = EnterGate();
+                NativeMethods.DocumentEditorGetVersion(_handle,
                     out var major, out var minor);
                 return (major, minor);
             }
@@ -142,8 +145,8 @@ namespace PdfOxide.Core
         {
             get
             {
-                ThrowIfDisposed();
-                var count = NativeMethods.DocumentEditorGetPageCount(_handle.DangerousGetHandle(), out var errorCode);
+                using var gate = EnterGate();
+                var count = NativeMethods.DocumentEditorGetPageCount(_handle, out var errorCode);
                 ExceptionMapper.ThrowIfError(errorCode);
                 return count;
             }
@@ -155,12 +158,13 @@ namespace PdfOxide.Core
         /// <value>The document title, or <c>null</c> if not set.</value>
         /// <exception cref="ObjectDisposedException">Thrown if the document has been disposed.</exception>
         /// <exception cref="PdfException">Thrown if the title cannot be retrieved or set.</exception>
+        /// <exception cref="ArgumentNullException">Thrown when the value set is null.</exception>
         public string? Title
         {
             get
             {
-                ThrowIfDisposed();
-                var ptr = NativeMethods.DocumentEditorGetTitle(_handle.DangerousGetHandle(), out var errorCode);
+                using var gate = EnterGate();
+                var ptr = NativeMethods.DocumentEditorGetTitle(_handle, out var errorCode);
                 ExceptionMapper.ThrowIfError(errorCode);
 
                 if (ptr == IntPtr.Zero)
@@ -177,8 +181,10 @@ namespace PdfOxide.Core
             }
             set
             {
-                ThrowIfDisposed();
-                NativeMethods.DocumentEditorSetTitle(_handle.DangerousGetHandle(), value, out var errorCode);
+                // The native setter has no "clear" form; null would fail there as an invalid argument.
+                ArgumentNullException.ThrowIfNull(value);
+                using var gate = EnterGate();
+                NativeMethods.DocumentEditorSetTitle(_handle, value, out var errorCode);
                 ExceptionMapper.ThrowIfError(errorCode);
             }
         }
@@ -189,12 +195,13 @@ namespace PdfOxide.Core
         /// <value>The document author, or <c>null</c> if not set.</value>
         /// <exception cref="ObjectDisposedException">Thrown if the document has been disposed.</exception>
         /// <exception cref="PdfException">Thrown if the author cannot be retrieved or set.</exception>
+        /// <exception cref="ArgumentNullException">Thrown when the value set is null.</exception>
         public string? Author
         {
             get
             {
-                ThrowIfDisposed();
-                var ptr = NativeMethods.DocumentEditorGetAuthor(_handle.DangerousGetHandle(), out var errorCode);
+                using var gate = EnterGate();
+                var ptr = NativeMethods.DocumentEditorGetAuthor(_handle, out var errorCode);
                 ExceptionMapper.ThrowIfError(errorCode);
 
                 if (ptr == IntPtr.Zero)
@@ -211,8 +218,10 @@ namespace PdfOxide.Core
             }
             set
             {
-                ThrowIfDisposed();
-                NativeMethods.DocumentEditorSetAuthor(_handle.DangerousGetHandle(), value, out var errorCode);
+                // The native setter has no "clear" form; null would fail there as an invalid argument.
+                ArgumentNullException.ThrowIfNull(value);
+                using var gate = EnterGate();
+                NativeMethods.DocumentEditorSetAuthor(_handle, value, out var errorCode);
                 ExceptionMapper.ThrowIfError(errorCode);
             }
         }
@@ -223,12 +232,13 @@ namespace PdfOxide.Core
         /// <value>The document subject, or <c>null</c> if not set.</value>
         /// <exception cref="ObjectDisposedException">Thrown if the document has been disposed.</exception>
         /// <exception cref="PdfException">Thrown if the subject cannot be retrieved or set.</exception>
+        /// <exception cref="ArgumentNullException">Thrown when the value set is null.</exception>
         public string? Subject
         {
             get
             {
-                ThrowIfDisposed();
-                var ptr = NativeMethods.DocumentEditorGetSubject(_handle.DangerousGetHandle(), out var errorCode);
+                using var gate = EnterGate();
+                var ptr = NativeMethods.DocumentEditorGetSubject(_handle, out var errorCode);
                 ExceptionMapper.ThrowIfError(errorCode);
 
                 if (ptr == IntPtr.Zero)
@@ -245,8 +255,10 @@ namespace PdfOxide.Core
             }
             set
             {
-                ThrowIfDisposed();
-                NativeMethods.DocumentEditorSetSubject(_handle.DangerousGetHandle(), value, out var errorCode);
+                // The native setter has no "clear" form; null would fail there as an invalid argument.
+                ArgumentNullException.ThrowIfNull(value);
+                using var gate = EnterGate();
+                NativeMethods.DocumentEditorSetSubject(_handle, value, out var errorCode);
                 ExceptionMapper.ThrowIfError(errorCode);
             }
         }
@@ -271,9 +283,9 @@ namespace PdfOxide.Core
         {
             ArgumentNullException.ThrowIfNull(path);
 
-            ThrowIfDisposed();
+            using var gate = EnterGate();
 
-            var result = NativeMethods.DocumentEditorSave(_handle.DangerousGetHandle(), path, out var errorCode);
+            var result = NativeMethods.DocumentEditorSave(_handle, path, out var errorCode);
             if (result != 0)
             {
                 ExceptionMapper.ThrowIfError(errorCode);
@@ -291,7 +303,7 @@ namespace PdfOxide.Core
         {
             ArgumentNullException.ThrowIfNull(name);
             ArgumentNullException.ThrowIfNull(value);
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             int rc = NativeMethods.document_editor_set_form_field_value(_handle, name, value, out int err);
             if (rc != 0)
                 ExceptionMapper.ThrowIfError(err != 0 ? err : 11);
@@ -304,7 +316,7 @@ namespace PdfOxide.Core
         /// <exception cref="PdfException">Thrown if the native call fails.</exception>
         public void FlattenForms()
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             int rc = NativeMethods.document_editor_flatten_forms(_handle, out int err);
             if (rc != 0)
                 ExceptionMapper.ThrowIfError(err != 0 ? err : 11);
@@ -313,6 +325,12 @@ namespace PdfOxide.Core
         /// <summary>
         /// Asynchronously saves the document to a file.
         /// </summary>
+        /// <remarks>
+        /// This runs the blocking native call on a thread-pool thread for the whole
+        /// call, so budget pool threads when many run at once. The token is checked
+        /// before the call starts only: the library has no cancellation, so a call
+        /// that has begun runs to completion and its result is then discarded.
+        /// </remarks>
         /// <param name="path">The output file path.</param>
         /// <param name="cancellationToken">A cancellation token.</param>
         /// <returns>A task that completes when the file is saved.</returns>
@@ -341,7 +359,7 @@ namespace PdfOxide.Core
         public void MergeFrom(string sourcePath)
         {
             ArgumentNullException.ThrowIfNull(sourcePath);
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_merge_from(_handle, sourcePath, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -351,7 +369,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void DeletePage(int pageIndex)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_delete_page(_handle, pageIndex, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -363,7 +381,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void MovePage(int fromIndex, int toIndex)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_move_page(_handle, fromIndex, toIndex, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -373,7 +391,7 @@ namespace PdfOxide.Core
         /// </summary>
         public int GetPageRotation(int pageIndex)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             int degrees = NativeMethods.document_editor_get_page_rotation(_handle, pageIndex, out int err);
             ExceptionMapper.ThrowIfError(err);
             return degrees;
@@ -384,7 +402,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void SetPageRotation(int pageIndex, int degrees)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_set_page_rotation(_handle, pageIndex, degrees, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -394,7 +412,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void CropMargins(float left, float right, float top, float bottom)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_crop_margins(_handle, left, right, top, bottom, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -405,7 +423,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void EraseRegion(int pageIndex, float x, float y, float width, float height)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_erase_region(_handle, pageIndex, x, y, width, height, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -417,7 +435,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void FlattenAnnotations(int pageIndex)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_flatten_annotations(_handle, pageIndex, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -427,7 +445,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void FlattenAllAnnotations()
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_flatten_all_annotations(_handle, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -438,7 +456,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void FlattenFormsOnPage(int pageIndex)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_flatten_forms_on_page(_handle, pageIndex, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -452,7 +470,7 @@ namespace PdfOxide.Core
         {
             get
             {
-                ThrowIfDisposed();
+                using var gate = EnterGate();
                 int count = NativeMethods.document_editor_flatten_warnings_count(_handle);
                 if (count <= 0) return Array.Empty<string>();
                 var result = new string[count];
@@ -478,7 +496,7 @@ namespace PdfOxide.Core
             ArgumentNullException.ThrowIfNull(path);
             ArgumentNullException.ThrowIfNull(userPassword);
             ArgumentNullException.ThrowIfNull(ownerPassword);
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_save_encrypted(_handle, path, userPassword, ownerPassword, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -492,7 +510,7 @@ namespace PdfOxide.Core
         {
             get
             {
-                ThrowIfDisposed();
+                using var gate = EnterGate();
                 var ptr = NativeMethods.document_editor_get_producer(_handle, out int err);
                 ExceptionMapper.ThrowIfError(err);
                 if (ptr == IntPtr.Zero) return null;
@@ -501,7 +519,7 @@ namespace PdfOxide.Core
             }
             set
             {
-                ThrowIfDisposed();
+                using var gate = EnterGate();
                 NativeMethods.document_editor_set_producer(_handle, value ?? string.Empty, out int err);
                 ExceptionMapper.ThrowIfError(err);
             }
@@ -515,7 +533,7 @@ namespace PdfOxide.Core
         {
             get
             {
-                ThrowIfDisposed();
+                using var gate = EnterGate();
                 var ptr = NativeMethods.document_editor_get_creation_date(_handle, out int err);
                 ExceptionMapper.ThrowIfError(err);
                 if (ptr == IntPtr.Zero) return null;
@@ -524,7 +542,7 @@ namespace PdfOxide.Core
             }
             set
             {
-                ThrowIfDisposed();
+                using var gate = EnterGate();
                 NativeMethods.document_editor_set_creation_date(_handle, value ?? string.Empty, out int err);
                 ExceptionMapper.ThrowIfError(err);
             }
@@ -552,14 +570,19 @@ namespace PdfOxide.Core
         /// </summary>
         public byte[] SaveToBytes()
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             var ptr = NativeMethods.document_editor_save_to_bytes(_handle, out nuint outLen, out int errorCode);
             ExceptionMapper.ThrowIfError(errorCode);
-            if (ptr == IntPtr.Zero || outLen == 0) return Array.Empty<byte>();
+            if (ptr == IntPtr.Zero || outLen == 0)
+            {
+                if (ptr != IntPtr.Zero)
+                    NativeMethods.FreeBytes(ptr);
+                return Array.Empty<byte>();
+            }
             try
             {
-                var bytes = new byte[(int)outLen];
-                System.Runtime.InteropServices.Marshal.Copy(ptr, bytes, 0, (int)outLen);
+                var bytes = new byte[NativeLength.ToInt32(outLen)];
+                System.Runtime.InteropServices.Marshal.Copy(ptr, bytes, 0, bytes.Length);
                 return bytes;
             }
             finally
@@ -569,12 +592,44 @@ namespace PdfOxide.Core
         }
 
         /// <summary>
+        /// Writes the saved document into <paramref name="writer"/>.
+        /// </summary>
+        /// <remarks>
+        /// The document is saved to an array first and written after the editor is
+        /// released, so a writer that waits on code using this editor (a pipe under
+        /// backpressure) cannot deadlock against it.
+        /// </remarks>
+        /// <param name="writer">The destination, e.g. an <see cref="System.Buffers.ArrayBufferWriter{T}"/> or a pipe writer.</param>
+        /// <returns>The number of bytes written.</returns>
+        /// <exception cref="ArgumentNullException">Thrown if <paramref name="writer"/> is null.</exception>
+        public int SaveTo(System.Buffers.IBufferWriter<byte> writer)
+        {
+            ArgumentNullException.ThrowIfNull(writer);
+            var bytes = SaveToBytes();
+            System.Buffers.BuffersExtensions.Write(writer, bytes);
+            return bytes.Length;
+        }
+
+        /// <summary>
+        /// Writes the saved document to <paramref name="stream"/>, after the editor is
+        /// released (see <see cref="SaveTo"/>).
+        /// </summary>
+        /// <param name="stream">The output stream.</param>
+        /// <exception cref="ArgumentNullException">Thrown if <paramref name="stream"/> is null.</exception>
+        public void SaveToStream(Stream stream)
+        {
+            ArgumentNullException.ThrowIfNull(stream);
+            var bytes = SaveToBytes();
+            stream.Write(bytes, 0, bytes.Length);
+        }
+
+        /// <summary>
         /// Extracts a subset of pages into a new in-memory PDF.
         /// </summary>
         /// <param name="pageIndices">Zero-based page indices to extract.</param>
         public unsafe byte[] ExtractPages(int[] pageIndices)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             ArgumentNullException.ThrowIfNull(pageIndices);
             if (pageIndices.Length == 0) return Array.Empty<byte>();
             fixed (int* pPages = pageIndices)
@@ -585,8 +640,8 @@ namespace PdfOxide.Core
                 if (ptr == IntPtr.Zero || outLen == 0) return Array.Empty<byte>();
                 try
                 {
-                    var bytes = new byte[(int)outLen];
-                    System.Runtime.InteropServices.Marshal.Copy(ptr, bytes, 0, (int)outLen);
+                    var bytes = new byte[NativeLength.ToInt32(outLen)];
+                    System.Runtime.InteropServices.Marshal.Copy(ptr, bytes, 0, NativeLength.ToInt32(outLen));
                     return bytes;
                 }
                 finally
@@ -602,7 +657,7 @@ namespace PdfOxide.Core
         /// <param name="level">PDF/A conformance level (default A2b).</param>
         public void ConvertToPdfA(PdfALevel level = PdfALevel.A2b)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_convert_to_pdf_a(_handle, (int)level, out int errorCode);
             ExceptionMapper.ThrowIfError(errorCode);
         }
@@ -612,7 +667,7 @@ namespace PdfOxide.Core
         /// </summary>
         public byte[] SaveEncryptedToBytes(string userPassword, string ownerPassword)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             ArgumentNullException.ThrowIfNull(userPassword);
             if (string.IsNullOrEmpty(ownerPassword)) ownerPassword = userPassword;
             var ptr = NativeMethods.document_editor_save_encrypted_to_bytes(
@@ -621,8 +676,35 @@ namespace PdfOxide.Core
             if (ptr == IntPtr.Zero || outLen == 0) return Array.Empty<byte>();
             try
             {
-                var bytes = new byte[(int)outLen];
-                System.Runtime.InteropServices.Marshal.Copy(ptr, bytes, 0, (int)outLen);
+                var bytes = new byte[NativeLength.ToInt32(outLen)];
+                System.Runtime.InteropServices.Marshal.Copy(ptr, bytes, 0, NativeLength.ToInt32(outLen));
+                return bytes;
+            }
+            finally
+            {
+                NativeMethods.FreeBytes(ptr);
+            }
+        }
+
+        /// <summary>
+        /// Saves the editor contents to bytes as a full rewrite with <paramref name="options"/>.
+        /// </summary>
+        /// <param name="options">Compression, garbage-collection and linearization choices.</param>
+        /// <exception cref="ArgumentNullException">Thrown if <paramref name="options"/> is null.</exception>
+        /// <exception cref="PdfException">Thrown if the save fails.</exception>
+        public byte[] SaveToBytes(SaveOptions options)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+            using var gate = EnterGate();
+            var ptr = NativeMethods.document_editor_save_to_bytes_with_options(
+                _handle, options.Compress, options.GarbageCollect, options.Linearize,
+                out nuint outLen, out int errorCode);
+            ExceptionMapper.ThrowIfError(errorCode);
+            if (ptr == IntPtr.Zero || outLen == 0) return Array.Empty<byte>();
+            try
+            {
+                var bytes = new byte[NativeLength.ToInt32(outLen)];
+                System.Runtime.InteropServices.Marshal.Copy(ptr, bytes, 0, NativeLength.ToInt32(outLen));
                 return bytes;
             }
             finally
@@ -634,24 +716,9 @@ namespace PdfOxide.Core
         /// <summary>
         /// Saves the editor contents to bytes with compression / garbage-collection / linearize flags.
         /// </summary>
-        public byte[] SaveToBytesWithOptions(bool compress, bool garbageCollect, bool linearize)
-        {
-            ThrowIfDisposed();
-            var ptr = NativeMethods.document_editor_save_to_bytes_with_options(
-                _handle, compress, garbageCollect, linearize, out nuint outLen, out int errorCode);
-            ExceptionMapper.ThrowIfError(errorCode);
-            if (ptr == IntPtr.Zero || outLen == 0) return Array.Empty<byte>();
-            try
-            {
-                var bytes = new byte[(int)outLen];
-                System.Runtime.InteropServices.Marshal.Copy(ptr, bytes, 0, (int)outLen);
-                return bytes;
-            }
-            finally
-            {
-                NativeMethods.FreeBytes(ptr);
-            }
-        }
+        [Obsolete("Positional bool flags are easy to swap; use SaveToBytes(SaveOptions). Removed in 0.4.0.")]
+        public byte[] SaveToBytesWithOptions(bool compress, bool garbageCollect, bool linearize) =>
+            SaveToBytes(new SaveOptions { Compress = compress, GarbageCollect = garbageCollect, Linearize = linearize });
 
         /// <summary>
         /// Gets or sets the document keywords metadata.
@@ -660,7 +727,7 @@ namespace PdfOxide.Core
         {
             get
             {
-                ThrowIfDisposed();
+                using var gate = EnterGate();
                 var ptr = NativeMethods.document_editor_get_keywords(_handle, out int err);
                 ExceptionMapper.ThrowIfError(err);
                 if (ptr == IntPtr.Zero) return null;
@@ -669,7 +736,7 @@ namespace PdfOxide.Core
             }
             set
             {
-                ThrowIfDisposed();
+                using var gate = EnterGate();
                 NativeMethods.document_editor_set_keywords(_handle, value ?? string.Empty, out int err);
                 ExceptionMapper.ThrowIfError(err);
             }
@@ -684,10 +751,41 @@ namespace PdfOxide.Core
             ArgumentNullException.ThrowIfNull(data);
             if (data.Length == 0)
                 throw new ArgumentException("Data must not be empty.", nameof(data));
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             int n = NativeMethods.document_editor_merge_from_bytes(_handle, data, (nuint)data.Length, out int err);
             ExceptionMapper.ThrowIfError(err);
             return n;
+        }
+
+        /// <summary>
+        /// Fills the form fields an FDF file names. Names the form lacks are
+        /// skipped; a value a field refuses stops the import with the earlier
+        /// entries applied.
+        /// </summary>
+        /// <exception cref="ParseException">The bytes are not FDF.</exception>
+        public void ImportFdfBytes(byte[] data)
+        {
+            ArgumentNullException.ThrowIfNull(data);
+            if (data.Length == 0)
+                throw new ArgumentException("Data must not be empty.", nameof(data));
+            using var gate = EnterGate();
+            NativeMethods.pdf_editor_import_fdf_bytes(_handle, data, (nuint)data.Length, out int err);
+            ExceptionMapper.ThrowIfError(err);
+        }
+
+        /// <summary>
+        /// Fills the form fields an XFDF file (the XML form of FDF) names; see
+        /// <see cref="ImportFdfBytes"/>.
+        /// </summary>
+        /// <exception cref="ParseException">The bytes are not XFDF.</exception>
+        public void ImportXfdfBytes(byte[] data)
+        {
+            ArgumentNullException.ThrowIfNull(data);
+            if (data.Length == 0)
+                throw new ArgumentException("Data must not be empty.", nameof(data));
+            using var gate = EnterGate();
+            NativeMethods.pdf_editor_import_xfdf_bytes(_handle, data, (nuint)data.Length, out int err);
+            ExceptionMapper.ThrowIfError(err);
         }
 
         /// <summary>
@@ -697,7 +795,7 @@ namespace PdfOxide.Core
         {
             ArgumentNullException.ThrowIfNull(name);
             ArgumentNullException.ThrowIfNull(data);
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_embed_file(_handle, name, data, (nuint)data.Length, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -707,7 +805,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void ApplyPageRedactions(int pageIndex)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_apply_page_redactions(_handle, (nuint)pageIndex, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -717,7 +815,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void ApplyAllRedactions()
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_apply_all_redactions(_handle, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -731,7 +829,7 @@ namespace PdfOxide.Core
         public void AddRedaction(int pageIndex, double x1, double y1, double x2, double y2,
             double r = 0, double g = 0, double b = 0)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.pdf_redaction_add(_handle, (nuint)pageIndex, x1, y1, x2, y2, r, g, b, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -742,7 +840,7 @@ namespace PdfOxide.Core
         /// </summary>
         public int RedactionCount(int pageIndex)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             int n = NativeMethods.pdf_redaction_count(_handle, (nuint)pageIndex, out int err);
             ExceptionMapper.ThrowIfError(err);
             return n;
@@ -755,7 +853,7 @@ namespace PdfOxide.Core
         public int ApplyRedactions(bool scrubMetadata = true,
             double r = 0, double g = 0, double b = 0)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             int removed = NativeMethods.pdf_redaction_apply(_handle, scrubMetadata, r, g, b, out int err);
             ExceptionMapper.ThrowIfError(err);
             return removed;
@@ -766,12 +864,11 @@ namespace PdfOxide.Core
         /// the /Info dictionary, the catalog XMP /Metadata stream, document
         /// JavaScript (/OpenAction, /AA, /Names/JavaScript) and
         /// /Names/EmbeddedFiles, hard-excluding the removed object subtrees
-        /// from the rewritten file. Returns the number of annotations removed
-        /// (issue #231).
+        /// from the rewritten file. Returns the number of annotations removed.
         /// </summary>
         public int SanitizeDocument()
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             int removed = NativeMethods.pdf_redaction_scrub_metadata(_handle, out int err);
             ExceptionMapper.ThrowIfError(err);
             return removed;
@@ -782,7 +879,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void RotateAllPages(int degrees)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_rotate_all_pages(_handle, degrees, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -792,7 +889,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void RotatePageBy(int pageIndex, int degrees)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_rotate_page_by(_handle, (nuint)pageIndex, degrees, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -802,7 +899,7 @@ namespace PdfOxide.Core
         /// </summary>
         public (double X, double Y, double Width, double Height) GetPageMediaBox(int pageIndex)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_get_page_media_box(
                 _handle, (nuint)pageIndex, out double x, out double y, out double w, out double h, out int err);
             ExceptionMapper.ThrowIfError(err);
@@ -814,7 +911,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void SetPageMediaBox(int pageIndex, double x, double y, double width, double height)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_set_page_media_box(
                 _handle, (nuint)pageIndex, x, y, width, height, out int err);
             ExceptionMapper.ThrowIfError(err);
@@ -826,7 +923,7 @@ namespace PdfOxide.Core
         /// </summary>
         public (double X, double Y, double Width, double Height) GetPageCropBox(int pageIndex)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_get_page_crop_box(
                 _handle, (nuint)pageIndex, out double x, out double y, out double w, out double h, out int err);
             ExceptionMapper.ThrowIfError(err);
@@ -838,7 +935,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void SetPageCropBox(int pageIndex, double x, double y, double width, double height)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_set_page_crop_box(
                 _handle, (nuint)pageIndex, x, y, width, height, out int err);
             ExceptionMapper.ThrowIfError(err);
@@ -851,7 +948,7 @@ namespace PdfOxide.Core
         public void EraseRegions(int pageIndex, double[][] rects)
         {
             ArgumentNullException.ThrowIfNull(rects);
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             if (rects.Length == 0) return;
             var flat = new double[rects.Length * 4];
             for (int i = 0; i < rects.Length; i++)
@@ -873,7 +970,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void ClearEraseRegions(int pageIndex)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_clear_erase_regions(_handle, (nuint)pageIndex, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -883,7 +980,7 @@ namespace PdfOxide.Core
         /// </summary>
         public bool IsPageMarkedForFlatten(int pageIndex)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             return NativeMethods.document_editor_is_page_marked_for_flatten(_handle, (nuint)pageIndex) == 1;
         }
 
@@ -892,7 +989,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void UnmarkPageForFlatten(int pageIndex)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_unmark_page_for_flatten(_handle, (nuint)pageIndex, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -902,7 +999,7 @@ namespace PdfOxide.Core
         /// </summary>
         public bool IsPageMarkedForRedaction(int pageIndex)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             return NativeMethods.document_editor_is_page_marked_for_redaction(_handle, (nuint)pageIndex) == 1;
         }
 
@@ -911,7 +1008,7 @@ namespace PdfOxide.Core
         /// </summary>
         public void UnmarkPageForRedaction(int pageIndex)
         {
-            ThrowIfDisposed();
+            using var gate = EnterGate();
             NativeMethods.document_editor_unmark_page_for_redaction(_handle, (nuint)pageIndex, out int err);
             ExceptionMapper.ThrowIfError(err);
         }
@@ -921,16 +1018,37 @@ namespace PdfOxide.Core
         /// </summary>
         public void Dispose()
         {
-            if (!_disposed)
+            lock (_gate)
             {
-                _handle?.Dispose();
-                _disposed = true;
+                if (!_disposed)
+                {
+                    _handle?.Dispose();
+                    _disposed = true;
+                }
             }
         }
 
-        private void ThrowIfDisposed()
+        // The native editor is mutated through every call, so calls run one at a time and
+        // Dispose waits for the one in flight. The monitor is reentrant, so members may
+        // call each other.
+        private Gate EnterGate()
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            Monitor.Enter(_gate);
+            if (_disposed)
+            {
+                Monitor.Exit(_gate);
+                throw new ObjectDisposedException(GetType().FullName);
+            }
+            return new Gate(_gate);
+        }
+
+        private readonly struct Gate : IDisposable
+        {
+            private readonly object _owner;
+
+            internal Gate(object owner) => _owner = owner;
+
+            public void Dispose() => Monitor.Exit(_owner);
         }
     }
 }

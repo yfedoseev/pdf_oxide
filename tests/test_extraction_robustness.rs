@@ -10,8 +10,8 @@
 //!
 //! * Correct error surfacing on pathological inputs:
 //!   - Encrypted PDFs must return `Err(EncryptedPdf)` from `page_count()`,
-//!     not `Ok(0)` (which silently produced empty output). Text extraction,
-//!     by contrast, degrades to empty output rather than erroring.
+//!     not `Ok(0)` (which silently produced empty output). Text extraction
+//!     fails the same way.
 //!   - Rotated pages and annotation-heavy pages must not panic.
 
 use pdf_oxide::document::PdfDocument;
@@ -280,13 +280,22 @@ fn encrypted_pdf_page_count_returns_encrypted_error() {
         },
     }
 
-    // Text extraction degrades to empty output (warn + empty) rather than
-    // erroring, matching pdftotext/PyMuPDF. `page_count` (above) still surfaces
-    // the encryption to callers that ask for the structure.
-    assert_eq!(
-        doc.extract_text(0).ok(),
-        Some(String::new()),
-        "extract_text on an undecryptable PDF returns empty, not an error"
+    // Text extraction fails as `page_count` does: empty text would read as a
+    // blank page, which a caller cannot tell from one.
+    let err = doc
+        .extract_text(0)
+        .expect_err("extract_text on an undecryptable PDF fails");
+    #[cfg(legacy_crypto)]
+    assert!(
+        matches!(err, pdf_oxide::error::Error::EncryptedPdf),
+        "extract_text on an undecryptable PDF is an encryption error: {err:?}"
+    );
+    // A build without the legacy algorithms refuses an RC4 file before any
+    // decryption is tried, and its error names what is missing.
+    #[cfg(not(legacy_crypto))]
+    assert!(
+        err.to_string().contains("legacy"),
+        "the refusal names the legacy algorithms: {err}"
     );
 }
 
@@ -377,13 +386,13 @@ fn rotate_90_keeps_raw_coords_and_does_not_fuse_rows() {
     );
 }
 
-/// Issue #804 (case 2): text drawn with a rotated text matrix — `Tm = [0 1 -1 0
+/// An earlier report (case 2): text drawn with a rotated text matrix — `Tm = [0 1 -1 0
 /// e f]` — models vertical table-column headers / chart-axis labels. Such a run's
 /// glyphs advance along a rotated axis, but the extractor stores a span bbox
 /// FLATTENED onto the x-axis (width = Σ advances, height = font). Two adjacent
 /// rotated columns therefore get overlapping flattened bboxes, and the
 /// reading-order word-merge (and the y-band line grouping) would fuse the columns
-/// into one giant token / line — the dominant #804 failure on real documents
+/// into one giant token / line — the dominant an earlier report failure on real documents
 /// (whole rotated columns returned as 300–3400 char "words"). Each rotated run
 /// must remain its own word(s) and its own line.
 #[test]
@@ -429,7 +438,7 @@ fn rotated_text_matrix_columns_do_not_fuse() {
     }
 }
 
-/// Issue #804 follow-up — a page whose `/Rotate` and content rotation must
+/// Issue follow-up — a page whose `/Rotate` and content rotation must
 /// COMBINE. A landscape document authored by drawing every glyph sideways
 /// (`rotation_degrees = 90`, a rotated text matrix) inside a PORTRAIT MediaBox
 /// with `/Rotate 90` reads upright only when the page rotation is applied to the

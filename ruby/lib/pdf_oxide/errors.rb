@@ -4,7 +4,17 @@ module PdfOxide
   # Base error class for all PdfOxide exceptions.  Mirrors the Java
   # exception hierarchy at fyi.oxide.pdf.exception.* — every native
   # error maps to one of the subclasses below.
-  class Error < StandardError; end
+  class Error < StandardError
+    # The native error code (`ERR_*` in src/ffi.rs) and the operation that
+    # failed, both nil for an error raised before any native call.
+    attr_reader :code, :op
+
+    def initialize(message = nil, code: nil, op: nil)
+      super(message)
+      @code = code
+      @op = op
+    end
+  end
 
   # Raised when the host platform isn't supported by the bundled cdylib.
   class UnsupportedPlatformError < Error; end
@@ -32,7 +42,8 @@ module PdfOxide
   # Encryption / wrong-password failures.
   class EncryptedError < Error; end
 
-  # Permission denied (encrypted PDF lacking extract / sign perm).
+  # Never raised: the C ABI has no permission failure code. Kept so an existing
+  # `rescue PdfOxide::PermissionError` still resolves.
   class PermissionError < Error; end
 
   # Feature requested but not compiled into this cdylib build
@@ -42,7 +53,7 @@ module PdfOxide
   # Digital-signature failure (PAdES B/T/LT signing / verifying).
   class SignatureError < Error; end
 
-  # Destructive-redaction failure (#231).  Security op: fails closed.
+  # Destructive-redaction failure.  Security op: fails closed.
   class RedactionError < Error; end
 
   # PDF/A · PDF/X · PDF/UA compliance failure.

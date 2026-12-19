@@ -1,12 +1,28 @@
 name = "PdfOxide"
 uuid = "b0c1d2e3-4f56-47a8-9b0c-1d2e3f4a5b6c"
 authors = ["Yury Fedoseev <yfedoseev@gmail.com>"]
-version = "0.3.78"
+version = "0.3.79"
+
+[deps]
+# Warnings cross the C ABI as JSON (the frozen wire contract) and are
+# parsed here into records. This is the package's only runtime dependency.
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+# Standard libraries used by the native-library installer (src/install.jl,
+# run by deps/build.jl) and the loader.
+Downloads = "f43a241f-c20a-4ad4-852c-f6b1247861c6"
+Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
+SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
+TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 
 [compat]
 Aqua = "0.8"
+Downloads = "1"
+JSON = "0.21, 1"
+Libdl = "<0.0.1, 1"
+SHA = "0.7, 1"
+TOML = "1"
 Test = "<0.0.1, 1"
-julia = "1.6"
+julia = "1.10"
 
 [extras]
 Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"

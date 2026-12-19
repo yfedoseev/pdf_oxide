@@ -172,7 +172,7 @@ fn c1_c2_extractor_multi_tj_vertical_advances_along_y() {
     // …and the second glyph's Y is ~12 units below the first. The first
     // glyph starts at y=700; after a w1y=-1000 advance at fs=12 we expect
     // the cursor at y ≈ 688.
-    let dy = a.bbox.y - b.bbox.y;
+    let dy = a.origin_y - b.origin_y;
     assert!(
         (dy - 12.0).abs() < 0.5,
         "vertical multi-Tj Y delta should be ~12; got {} (A.y={}, B.y={})",
@@ -493,7 +493,7 @@ fn per_cid_w2_overrides_dw2_for_listed_cids() {
 
     // A starts at y=700. After CID 1 (per-CID w1y=-500) advances the
     // cursor by 6 units, B sits at y=694.
-    let dy = a.bbox.y - b.bbox.y;
+    let dy = a.origin_y - b.origin_y;
     assert!(
         (dy - 6.0).abs() < 0.5,
         "per-CID /W2 must override /DW2 for CID 1: expected dy ~6, got {} (A.y={}, B.y={})",
@@ -681,7 +681,7 @@ end";
         .expect("expected B from CID 0x0501");
     // CID 1280 (0x0500) has per-CID w1y=-500 ⇒ advance 6.0.
     // CID 1281 (0x0501) falls back to /DW2 ⇒ advance 12.0.
-    let dy = a.bbox.y - b.bbox.y;
+    let dy = a.origin_y - b.origin_y;
     assert!(
         (dy - 6.0).abs() < 0.5,
         "high-CID /W2 lookup must use per-CID metric; expected dy ~6, got {}",
@@ -797,7 +797,7 @@ fn i2_tz_does_not_scale_vertical_advance() {
 
     let a = chars.iter().find(|c| c.char == 'A').unwrap();
     let b = chars.iter().find(|c| c.char == 'B').unwrap();
-    let dy = a.bbox.y - b.bbox.y;
+    let dy = a.origin_y - b.origin_y;
     // Exactly font_size × |w1y|/1000 = 12 × 1 = 12.0. Th would give 18.0.
     assert!(
         (dy - 12.0).abs() < 0.5,

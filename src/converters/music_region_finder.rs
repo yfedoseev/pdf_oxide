@@ -67,7 +67,7 @@ pub(crate) fn find_music_regions(doc: &PdfDocument, page_idx: usize) -> Vec<Rect
     // through `page_font_face_lookups` to the actual BaseFont before
     // checking. Without this step the music-font allowlist never
     // matches because resource ids look nothing like font names.
-    let spans = match doc.extract_spans(page_idx) {
+    let spans = match doc.visible_spans_in_rows(page_idx) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
@@ -223,11 +223,11 @@ pub(crate) fn rasterize_music_regions(
     // Re-open the source bytes as a mutable doc — `render_page`
     // takes `&mut PdfDocument` because rendering mutates internal
     // caches. Same pattern as the form-xobject rasterizer.
-    let bytes = doc.source_bytes.clone();
-    if bytes.is_empty() {
+    // A second document over the same bytes or file, shared, not copied.
+    if doc.source_len() == 0 {
         return Vec::new();
     }
-    let doc_mut = match crate::document::PdfDocument::from_bytes(bytes) {
+    let doc_mut = match doc.reopen() {
         Ok(d) => d,
         Err(_) => return Vec::new(),
     };
@@ -266,44 +266,13 @@ pub(crate) fn rasterize_music_regions(
             continue;
         }
         let cropped = full_img.crop_imm(x, y, cw, ch);
-        let mut buf = Vec::new();
-        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-        use image::ImageEncoder;
-        if PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::Sub)
-            .write_image(cropped.as_bytes(), cw, ch, cropped.color().into())
-            .is_err()
-        {
+        let Some(buf) = crate::converters::form_xobject_finder::office_picture_png(&cropped) else {
             continue;
-        }
-        if buf.is_empty() {
-            continue;
-        }
+        };
         out.push(((x_pdf, y_pdf, w, h), buf));
     }
     out
 }
-
-/// Returns `true` when the centre point `(cx, cy)` falls inside `region`.
-pub(crate) fn rect_contains_point(region: &Rect, cx: f32, cy: f32) -> bool {
-    cx >= region.x
-        && cx <= region.x + region.width
-        && cy >= region.y
-        && cy <= region.y + region.height
-}
-
-/// Returns `true` when the centre of `bbox` falls inside `region`.
-/// Centre-point containment (not full-bbox-inside) — lyrics that
-/// extend partly under a staff are kept, while noteheads / glyphs
-/// whose centre lies inside the staff region are suppressed.
-pub(crate) fn rect_contains_bbox(region: &Rect, bbox: &Rect) -> bool {
-    let cx = bbox.x + bbox.width * 0.5;
-    let cy = bbox.y + bbox.height * 0.5;
-    cx >= region.x
-        && cx <= region.x + region.width
-        && cy >= region.y
-        && cy <= region.y + region.height
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

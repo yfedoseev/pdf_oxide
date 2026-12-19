@@ -52,10 +52,10 @@ pub fn to_xlsx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
         let (x1, y1, x2, y2) = doc.get_page_media_box(page_idx)?;
         let page_w_pt = (x2 - x1).abs();
         let page_h_pt = (y2 - y1).abs();
-        let mut spans = doc.extract_spans(page_idx).unwrap_or_default();
+        let mut spans = doc.visible_spans_in_rows(page_idx).unwrap_or_default();
         // Drop rotated text (page-edge watermarks, rotated table
         // headers). Mirrors the filter in `pdf_to_ir`.
-        if let Ok(chars) = doc.extract_chars(page_idx) {
+        if let Ok(chars) = doc.extract_visible_chars(page_idx) {
             let chars_horizontal_dominant = if chars.is_empty() {
                 true
             } else {
@@ -81,10 +81,10 @@ pub fn to_xlsx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
             spans.retain(|s| {
                 !music_regions
                     .iter()
-                    .any(|r| crate::converters::music_region_finder::rect_contains_bbox(r, &s.bbox))
+                    .any(|r| r.contains_point(&s.bbox.center()))
             });
         }
-        merge_hyphenated_spans(&mut spans);
+        crate::converters::merge_hyphenated_spans(&mut spans);
 
         let font_lookup = lookups.get(page_idx).cloned().unwrap_or_default();
 
@@ -298,37 +298,4 @@ pub fn to_xlsx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
         .write_to(&mut buf)
         .map_err(|e| Error::InvalidOperation(format!("XLSX layout export: {e}")))?;
     Ok(buf.into_inner())
-}
-
-/// Merge consecutive spans that form a hyphenated word at a line
-/// boundary. Mirrors the helper in `docx_layout` / `pptx_layout`.
-fn merge_hyphenated_spans(spans: &mut Vec<crate::layout::text_block::TextSpan>) {
-    if spans.len() < 2 {
-        return;
-    }
-    // Single forward pass with a running accumulator (was O(n^2) via
-    // Vec::remove + no-advance re-scan). Byte-identical to the loop above.
-    let mut out: Vec<crate::layout::text_block::TextSpan> = Vec::with_capacity(spans.len());
-    let mut iter = std::mem::take(spans).into_iter();
-    let mut cur = iter.next().expect("len >= 2 checked above");
-    for next in iter {
-        let curr_ends_hyphen = cur.text.ends_with('-');
-        let same_size = (cur.font_size - next.font_size).abs() < 0.01;
-        let next_starts_lower = next
-            .text
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_lowercase())
-            .unwrap_or(false);
-        if curr_ends_hyphen && same_size && next_starts_lower {
-            let merged_text = format!("{}{}", &cur.text[..cur.text.len() - 1], next.text);
-            cur.text = merged_text;
-            cur.bbox.width += next.bbox.width;
-        } else {
-            out.push(cur);
-            cur = next;
-        }
-    }
-    out.push(cur);
-    *spans = out;
 }

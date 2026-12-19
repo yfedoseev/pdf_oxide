@@ -31,6 +31,7 @@ concurrency:
 jobs:
   review:
     name: Review suppressed advisories
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,3 +98,33 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           cargo audit --color never 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      # RUSTSEC-2026-0192 (`ttf-parser` unmaintained) retires when the crate's
+      # own font code is ported to skrifa, already in the tree via subsetter
+      # and harfrust. Each week: which crates still pull ttf-parser in, and
+      # how many of our call sites remain. No path but our own, and no call
+      # site left, means the dependency and its suppression can go. The
+      # listing resolves every feature of every workspace member: a path that
+      # exists only under `rendering` still ships in the bindings. `cargo tree`
+      # only resolves the graph, so `--all-features` builds nothing (the fips
+      # caveat for test runs does not apply).
+      - name: ttf-parser retirement status
+        run: |
+          {
+            echo
+            echo '## ttf-parser (RUSTSEC-2026-0192) retirement'
+            echo
+            echo 'Crates that depend on `ttf-parser`, resolved for every feature of'
+            echo 'every workspace member (only `pdf_oxide` means no third-party path'
+            echo 'is left):'
+            echo
+            echo '```'
+            cargo tree -q -i ttf-parser -e normal --workspace --all-features --prefix none 2>&1 | sort -u
+            echo '```'
+            echo
+            echo "Call sites of \`ttf_parser::\` under \`src/\`: $(grep -rn 'ttf_parser::' src | wc -l)"
+            echo
+            echo '```'
+            grep -rn 'ttf_parser::' src | cut -d: -f1 | sort | uniq -c
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

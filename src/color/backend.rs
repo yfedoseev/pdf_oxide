@@ -4,10 +4,10 @@
 //!
 //!  - `QcmsBackend` (`icc-qcms`, the default): Firefox's pure-Rust
 //!    qcms 0.3 engine. Covers source-profile → sRGB conversion for
-//!    every ICC class real PDFs ship (CMYK / RGB / Gray inputs).
-//!    Cannot do CMYK → CMYK retargeting (qcms 0.3 has no CMYK output
-//!    path) and silently ignores the rendering-intent parameter for
-//!    CMYK sources.
+//!    every ICC class real PDFs ship (CMYK / RGB / Gray inputs). qcms
+//!    has no CMYK output path, so CMYK → CMYK retargeting and sRGB →
+//!    CMYK are the library's own (`crate::color::press`): the profiles'
+//!    lookup tables read by intent, with black-point compensation.
 //!
 //!  - `Lcms2Backend` (`icc-lcms2`, opt-in): Little CMS via the
 //!    `lcms2` crate. Press-grade — CMYK→CMYK profile retargeting
@@ -65,8 +65,8 @@ impl TransformFlags {
 ///
 /// Builders return `None` (rather than panic) when the backend
 /// cannot construct a transform for the requested shape. Call sites
-/// then fall through to the ISO 32000-1 §10.3.5 additive-clamp
-/// formula or the round-5 "natural-form" reading, depending on the
+/// then fall through to the process-ink model
+/// (`crate::color::cmyk_to_rgb`) or the "natural-form" reading, depending on the
 /// context.
 pub trait IccBackend {
     /// Backend-specific opaque source-to-sRGB transform handle.
@@ -147,6 +147,14 @@ pub trait IccBackend {
     /// — the press pipeline serialises plate values as 8-bit.
     fn convert_srgb_to_cmyk_pixel(transform: &Self::SrgbToCmykTransform, rgb: [f32; 3])
         -> [f32; 4];
+
+    /// How many CMYK colours the source profile has been evaluated at to
+    /// build `transform` and convert through it so far. `None` when the
+    /// backend does not tell.
+    #[cfg(any(test, feature = "test-support"))]
+    fn cmyk_profile_evaluations(_transform: &Self::SrgbTransform) -> Option<usize> {
+        None
+    }
 }
 
 // ============================================================================
@@ -164,23 +172,33 @@ pub struct QcmsBackend;
 mod qcms_impl {
     use super::*;
 
-    /// Holder so the public trait can stay backend-agnostic. The
-    /// inner `qcms::Transform` is the compiled CLUT.
+    /// Holder so the public trait can stay backend-agnostic: the compiled
+    /// `qcms::Transform`, or for a CMYK profile with a lookup table for the
+    /// intent (or `A2B0`) its grid, filled as colours need it (see
+    /// `CmykGrid`).
     pub struct SrgbTransform {
-        pub(super) inner: qcms::Transform,
+        pub(super) inner: Converter,
         pub(super) source_components: u8,
     }
 
-    /// qcms has no CMYK→CMYK path, so the retarget transform is a
-    /// permanent never-constructed marker. We use `core::convert::Infallible`
-    /// as the type so it can't be instantiated at runtime — every
-    /// `build_cmyk_retarget` call on `QcmsBackend` returns `None`.
-    pub struct CmykRetarget(pub(super) core::convert::Infallible);
+    /// What converts a colour through the source profile.
+    pub(super) enum Converter {
+        /// The CMM's compiled transform.
+        Cmm(qcms::Transform),
+        /// A CMYK lookup table's grid, evaluated a node at a time.
+        Grid(Box<CmykGrid>),
+    }
 
-    /// qcms has no CMYK output path so RGB → CMYK is also unsupported.
-    /// `core::convert::Infallible` makes the type uninhabited so the
-    /// `convert_srgb_to_cmyk_pixel` arm is unreachable at runtime.
-    pub struct SrgbToCmykTransform(pub(super) core::convert::Infallible);
+    use crate::color::cmyk_grid::{CmykGrid, CmykLut};
+
+    /// qcms has no CMYK output path; the CMYK→CMYK transform is the
+    /// library's own (`crate::color::press`), which reads the two
+    /// profiles' lookup tables by intent and compensates black points.
+    pub struct CmykRetarget(pub(super) std::sync::Arc<crate::color::press::CmykToCmyk>);
+
+    /// sRGB → CMYK through the destination profile's `B2An` table, by the
+    /// library's own reading of it (`crate::color::press`).
+    pub struct SrgbToCmykTransform(pub(super) std::sync::Arc<crate::color::press::SrgbToCmyk>);
 
     fn qcms_intent(intent: RenderingIntent) -> qcms::Intent {
         match intent {
@@ -202,6 +220,18 @@ mod qcms_impl {
             _flags: TransformFlags,
         ) -> Option<Self::SrgbTransform> {
             let src = qcms::Profile::new_from_slice(profile.bytes(), false)?;
+            // A CMYK profile the CMM reads converts through its lookup table
+            // a grid colour at a time, rather than through a table of every
+            // grid colour built here. The CMM builds a transform for every
+            // such profile, so which profiles have one does not change.
+            if profile.n_components() == 4 {
+                if let Some(lut) = CmykLut::parse(profile.bytes(), intent) {
+                    return Some(SrgbTransform {
+                        inner: Converter::Grid(Box::new(CmykGrid::new(lut))),
+                        source_components: 4,
+                    });
+                }
+            }
             let dst = qcms::Profile::new_sRGB();
             let src_ty = match profile.n_components() {
                 1 => qcms::DataType::Gray8,
@@ -211,7 +241,7 @@ mod qcms_impl {
             };
             qcms::Transform::new_to(&src, &dst, src_ty, qcms::DataType::RGB8, qcms_intent(intent))
                 .map(|inner| SrgbTransform {
-                    inner,
+                    inner: Converter::Cmm(inner),
                     source_components: profile.n_components(),
                 })
         }
@@ -220,9 +250,25 @@ mod qcms_impl {
             if transform.source_components != 4 {
                 return None;
             }
-            let mut dst = [0u8; 3];
-            transform.inner.convert(&cmyk, &mut dst);
-            Some(dst)
+            Some(match &transform.inner {
+                Converter::Grid(grid) => grid.convert(cmyk),
+                Converter::Cmm(cmm) => {
+                    let mut dst = [0u8; 3];
+                    cmm.convert(&cmyk, &mut dst);
+                    dst
+                },
+            })
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        fn cmyk_profile_evaluations(transform: &Self::SrgbTransform) -> Option<usize> {
+            Some(match &transform.inner {
+                Converter::Grid(grid) => grid.nodes_evaluated(),
+                // The CMM evaluates a CMYK profile at every node of its
+                // 17 × 17 × 17 × 17 interpolation table when it builds it.
+                Converter::Cmm(_) if transform.source_components == 4 => 17usize.pow(4),
+                Converter::Cmm(_) => 0,
+            })
         }
 
         fn convert_cmyk_buffer(transform: &Self::SrgbTransform, cmyk: &[u8]) -> Option<Vec<u8>> {
@@ -230,17 +276,47 @@ mod qcms_impl {
                 return None;
             }
             let pixels = cmyk.len() / 4;
-            let mut out = vec![0u8; pixels * 3];
-            transform.inner.convert(cmyk, &mut out);
-            Some(out)
+            // Only whole pixels reach the CMM, which panics on a partial
+            // one; a short buffer is the caller's to reject.
+            let cmyk = &cmyk[..pixels * 4];
+            match &transform.inner {
+                Converter::Grid(grid) => {
+                    // A run of one colour, common in an image, is converted
+                    // once.
+                    let mut out = Vec::with_capacity(pixels * 3);
+                    let mut last: Option<([u8; 4], [u8; 3])> = None;
+                    for &px in cmyk.as_chunks::<4>().0 {
+                        let rgb = match last {
+                            Some((seen, rgb)) if seen == px => rgb,
+                            _ => {
+                                let rgb = grid.convert(px);
+                                last = Some((px, rgb));
+                                rgb
+                            },
+                        };
+                        out.extend_from_slice(&rgb);
+                    }
+                    Some(out)
+                },
+                Converter::Cmm(cmm) => {
+                    let mut out = vec![0u8; pixels * 3];
+                    cmm.convert(cmyk, &mut out);
+                    Some(out)
+                },
+            }
         }
 
         fn convert_rgb_buffer(transform: &Self::SrgbTransform, rgb: &[u8]) -> Option<Vec<u8>> {
             if transform.source_components != 3 {
                 return None;
             }
+            // Whole pixels only, as for CMYK above.
+            let Converter::Cmm(cmm) = &transform.inner else {
+                return None;
+            };
+            let rgb = &rgb[..rgb.len() - rgb.len() % 3];
             let mut out = vec![0u8; rgb.len()];
-            transform.inner.convert(rgb, &mut out);
+            cmm.convert(rgb, &mut out);
             Some(out)
         }
 
@@ -248,50 +324,57 @@ mod qcms_impl {
             if transform.source_components != 1 {
                 return None;
             }
+            let Converter::Cmm(cmm) = &transform.inner else {
+                return None;
+            };
             let mut out = vec![0u8; gray.len() * 3];
-            transform.inner.convert(gray, &mut out);
+            cmm.convert(gray, &mut out);
             Some(out)
         }
 
         fn build_cmyk_retarget(
-            _src_profile: &IccProfile,
-            _dst_profile: &IccProfile,
-            _intent: RenderingIntent,
-            _flags: TransformFlags,
+            src_profile: &IccProfile,
+            dst_profile: &IccProfile,
+            intent: RenderingIntent,
+            flags: TransformFlags,
         ) -> Option<Self::CmykRetarget> {
-            // qcms 0.3 has no CMYK output path. This is the canonical
-            // "no" answer that HONEST_GAP_DEVICEN_PROCESS_ICC_PROFILE
-            // _MISMATCH documents under the icc-qcms-only build. Call
-            // sites fall through to the round-5 "natural form" reading
-            // or the §10.3.5 additive-clamp formula.
-            None
+            // qcms has no CMYK output path: the transform is read from the
+            // profiles here. A profile that cannot be read gives none, and
+            // the caller keeps its profile-less reading of the colour.
+            // An unusable profile is reported once, where it is first built.
+            crate::color::press::CmykToCmyk::shared(
+                src_profile,
+                dst_profile,
+                intent,
+                flags.black_point_compensation,
+            )
+            .ok()
+            .map(CmykRetarget)
         }
 
-        fn retarget_cmyk_pixel(transform: &Self::CmykRetarget, _cmyk: [f32; 4]) -> [f32; 4] {
-            // Uninhabited: `build_cmyk_retarget` always returns None
-            // on QcmsBackend, so this branch is unreachable. We match
-            // on the Infallible inhabitant to teach the compiler that.
-            match transform.0 {}
+        fn retarget_cmyk_pixel(transform: &Self::CmykRetarget, cmyk: [f32; 4]) -> [f32; 4] {
+            transform.0.convert(cmyk)
         }
 
         fn build_srgb_to_cmyk(
-            _dst_profile: &IccProfile,
-            _intent: RenderingIntent,
-            _flags: TransformFlags,
+            dst_profile: &IccProfile,
+            intent: RenderingIntent,
+            flags: TransformFlags,
         ) -> Option<Self::SrgbToCmykTransform> {
-            // qcms 0.3 has no CMYK output path. Call sites fall through
-            // to the §10.3.5 inverse `(C, M, Y) = (1-R, 1-G, 1-B)`,
-            // `K = 0` formula at the caller.
-            None
+            crate::color::press::SrgbToCmyk::shared(
+                dst_profile,
+                intent,
+                flags.black_point_compensation,
+            )
+            .ok()
+            .map(SrgbToCmykTransform)
         }
 
         fn convert_srgb_to_cmyk_pixel(
             transform: &Self::SrgbToCmykTransform,
-            _rgb: [f32; 3],
+            rgb: [f32; 3],
         ) -> [f32; 4] {
-            // Uninhabited under qcms — `build_srgb_to_cmyk` always
-            // returns None.
-            match transform.0 {}
+            transform.0.convert(rgb)
         }
     }
 }
@@ -450,6 +533,9 @@ mod lcms2_impl {
                 return None;
             }
             let pixels = cmyk.len() / 4;
+            // Only whole pixels reach the CMM, which panics on a partial
+            // one; a short buffer is the caller's to reject.
+            let cmyk = &cmyk[..pixels * 4];
             let mut out = vec![0u8; pixels * 3];
             transform.inner.transform_pixels(cmyk, &mut out);
             Some(out)
@@ -459,6 +545,8 @@ mod lcms2_impl {
             if transform.source_components != 3 {
                 return None;
             }
+            // Whole pixels only, as for CMYK above.
+            let rgb = &rgb[..rgb.len() - rgb.len() % 3];
             let mut out = vec![0u8; rgb.len()];
             transform.inner.transform_pixels(rgb, &mut out);
             Some(out)
@@ -593,8 +681,8 @@ pub use lcms2_impl::{
 // ============================================================================
 
 /// No-CMM backend. Every `build_*` returns `None` so call sites in
-/// [`crate::color::Transform`] fall straight through to the §10.3.5
-/// additive-clamp formula. This is the path WASM / C# AOT consumers
+/// [`crate::color::Transform`] fall straight through to the process-ink
+/// model ([`crate::color::cmyk_to_rgb`]). This is the path WASM / C# AOT consumers
 /// hit when they build with `--no-default-features` and don't opt
 /// into either ICC feature.
 #[cfg(not(any(feature = "icc-qcms", feature = "icc-lcms2")))]

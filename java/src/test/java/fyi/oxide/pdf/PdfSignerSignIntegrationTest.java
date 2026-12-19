@@ -134,4 +134,46 @@ class PdfSignerSignIntegrationTest {
                 .as("B_T signature should classify as B_T (timestamp-token present)")
                 .isEqualTo(fyi.oxide.pdf.signature.SignatureLevel.B_T);
     }
+
+    private byte[] signedCopy() {
+        PdfSigner signer = PdfSigner.fromPkcs12(p12Bytes, P12_PASSWORD);
+        return signer.sign(
+                pdfBytes,
+                SignOptions.builder()
+                        .withLevel(fyi.oxide.pdf.signature.SignatureLevel.B_B)
+                        .build());
+    }
+
+    @Test
+    void verifyAcceptsAFreshlySignedFile() {
+        byte[] signed = signedCopy();
+        assertThat(PdfSigner.verifyAll(signed)).isEqualTo(fyi.oxide.pdf.signature.SignatureVerdict.INTACT);
+        assertThat(PdfSigner.fromPkcs12(p12Bytes, P12_PASSWORD).verify(signed)).isTrue();
+    }
+
+    @Test
+    void verifyRejectsAFileChangedInsideTheSignedRange() {
+        byte[] signed = signedCopy().clone();
+        // The page's media box is inside the range the signature covers; the
+        // new digit keeps the length and the file's structure.
+        String text = new String(signed, java.nio.charset.StandardCharsets.ISO_8859_1);
+        int at = text.indexOf("612");
+        assertThat(at).isGreaterThan(0);
+        signed[at + 2] = (byte) '3';
+        assertThat(PdfSigner.verifyAll(signed)).isEqualTo(fyi.oxide.pdf.signature.SignatureVerdict.INVALID);
+        assertThat(PdfSigner.fromPkcs12(p12Bytes, P12_PASSWORD).verify(signed)).isFalse();
+    }
+
+    @Test
+    void verifyAllNamesAFileWithNoSignatureAndOneChangedAfterSigning() {
+        assertThat(PdfSigner.verifyAll(pdfBytes)).isEqualTo(fyi.oxide.pdf.signature.SignatureVerdict.NO_SIGNATURES);
+        assertThat(PdfSigner.fromPkcs12(p12Bytes, P12_PASSWORD).verify(pdfBytes))
+                .isFalse();
+        byte[] signed = signedCopy();
+        byte[] grown = java.util.Arrays.copyOf(signed, signed.length + 12);
+        System.arraycopy(
+                "\n% appended\n".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1), 0, grown, signed.length, 12);
+        assertThat(PdfSigner.verifyAll(grown)).isEqualTo(fyi.oxide.pdf.signature.SignatureVerdict.MODIFIED);
+        assertThat(PdfSigner.fromPkcs12(p12Bytes, P12_PASSWORD).verify(grown)).isFalse();
+    }
 }

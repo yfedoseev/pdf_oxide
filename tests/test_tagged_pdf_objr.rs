@@ -116,7 +116,7 @@ mod tests {
         );
     }
 
-    /// Regression test for issue #486: text-only spatial table fallback must NOT fire
+    /// Regression test for text-only spatial table fallback must NOT fire
     /// on tagged PDFs.  Before the guard was added, `to_markdown` with text_fallback=true
     /// detected the "Goodbye Cruel World" heading (page 1) as a table row and emitted
     /// `| | Goodbye | Cruel | World... |` instead of `# Goodbye Cruel World...`.
@@ -149,7 +149,7 @@ mod tests {
         );
     }
 
-    /// Regression test for issue #486: text-only spatial table fallback must NOT fire
+    /// Regression test for text-only spatial table fallback must NOT fire
     /// on pages where more than 30% of spans are RTL (Arabic / Hebrew).
     ///
     /// The fix: `extract_page_tables` computes `rtl_fraction` over `input_spans` and

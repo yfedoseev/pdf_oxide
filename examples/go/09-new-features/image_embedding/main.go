@@ -4,9 +4,9 @@
 // No pixel dimensions needed — the library auto-detects them from the
 // image header. Just supply the display rectangle in PDF points (72 pt = 1 inch).
 //
-// Addresses issue #425: ImageContent::new() required explicit width/height;
+// Unlike ImageContent::new(), which needs explicit width/height,
 // image_from_bytes() / Image() do not.
-// Addresses issue #450: PNG images with an alpha channel previously displayed
+// PNG images with an alpha channel previously displayed
 // a diagonal stripe; fixed by adding DecodeParms to the soft-mask XObject.
 //
 // Run: go run main.go
@@ -32,7 +32,7 @@ var whitePng = []byte{
 	0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
 }
 
-// 1×1 semi-transparent red PNG (RGBA, color type 6) — #450 regression check.
+// 1×1 semi-transparent red PNG (RGBA, color type 6) — alpha-channel regression check.
 // Previously a diagonal stripe appeared due to missing DecodeParms in the SMask XObject.
 var rgbaPng = []byte{
 	0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
@@ -70,7 +70,7 @@ func main() {
 		At(72, 690).Paragraph("No pixel dims needed — the library reads them from the image header.").
 		Image(whitePng, 72, 480, 200, 200).
 		At(72, 460).Paragraph("Image displayed 200×200 pt — pixel resolution is auto-detected.").
-		At(72, 420).Paragraph("Transparent PNG below — rendered without diagonal-line artifact (#450).").
+		At(72, 420).Paragraph("Transparent PNG below — rendered without diagonal-line artifact.").
 		Image(rgbaPng, 72, 200, 200, 200).
 		Done()
 	must(err)

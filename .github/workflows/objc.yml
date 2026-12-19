@@ -35,26 +35,37 @@ env:
 jobs:
   test:
     name: Objective-C on macOS
+    # A cold cache (any Cargo.toml change) builds the release library from
+    # nothing: on a macOS or Windows runner that alone takes most of half an hour.
+    timeout-minutes: 60
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Cache Cargo build
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: ${{ runner.os }}-cargo-build-release-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-build-release-objc-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-build-release-
+            ${{ runner.os }}-cargo-build-release-objc-
 
       - name: Build cdylib (release, shipped binding feature set)
-        run: cargo build --release --lib --features ocr,rendering,signatures,barcodes,tsa-client,system-fonts
+        run: cargo rustc --release --lib --crate-type cdylib --crate-type staticlib --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
 
       - name: Install clang-format + scan-build (macOS runner lacks them on PATH)
         # scan-build ships inside the `llvm` formula, not as a standalone tool.

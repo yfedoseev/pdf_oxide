@@ -17,10 +17,14 @@ use crate::error::throw_pdf;
 
 /// SAFETY: see [`crate::pdf_document::doc_ref`].
 #[inline]
-unsafe fn doc_ref<'h>(handle: jlong) -> &'h PdfDocument {
-    debug_assert!(handle != 0, "JNI: MarkdownConverter handle was 0");
+unsafe fn doc_ref<'h>(handle: jlong) -> Result<&'h PdfDocument, JniError> {
+    // Checked in every build: a `debug_assert!` compiled out of the shipped
+    // release library, which then dereferenced a zero handle.
+    if handle == 0 {
+        return Err(JniError::NullPtr("MarkdownConverter handle"));
+    }
     // SAFETY: caller upholds the unsafe fn contract — handle was checked by the JNI panic-barrier and Java's checked-handle pattern guarantees non-null + valid lifetime.
-    unsafe { &*(handle as *const PdfDocument) }
+    Ok(unsafe { &*(handle as *const PdfDocument) })
 }
 
 #[no_mangle]
@@ -32,10 +36,10 @@ pub extern "system" fn Java_fyi_oxide_pdf_MarkdownConverter_nativeToMarkdownPage
 ) -> JString<'local> {
     env.with_env(|env| -> Result<JString<'local>, JniError> {
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         let opts = ConversionOptions::default();
         match doc.to_markdown(page_index as usize, &opts) {
-            Ok(s) => Ok(env.new_string(s)?),
+            Ok(s) => Ok(crate::java_string(env, s)?),
             Err(e) => {
                 throw_pdf(env, &e)?;
                 Ok(JString::default())
@@ -53,10 +57,10 @@ pub extern "system" fn Java_fyi_oxide_pdf_MarkdownConverter_nativeToMarkdownAll<
 ) -> JString<'local> {
     env.with_env(|env| -> Result<JString<'local>, JniError> {
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         let opts = ConversionOptions::default();
         match doc.to_markdown_all(&opts) {
-            Ok(s) => Ok(env.new_string(s)?),
+            Ok(s) => Ok(crate::java_string(env, s)?),
             Err(e) => {
                 throw_pdf(env, &e)?;
                 Ok(JString::default())
@@ -75,10 +79,10 @@ pub extern "system" fn Java_fyi_oxide_pdf_MarkdownConverter_nativeToHtmlPage<'lo
 ) -> JString<'local> {
     env.with_env(|env| -> Result<JString<'local>, JniError> {
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         let opts = ConversionOptions::default();
         match doc.to_html(page_index as usize, &opts) {
-            Ok(s) => Ok(env.new_string(s)?),
+            Ok(s) => Ok(crate::java_string(env, s)?),
             Err(e) => {
                 throw_pdf(env, &e)?;
                 Ok(JString::default())
@@ -96,10 +100,10 @@ pub extern "system" fn Java_fyi_oxide_pdf_MarkdownConverter_nativeToHtmlAll<'loc
 ) -> JString<'local> {
     env.with_env(|env| -> Result<JString<'local>, JniError> {
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-        let doc = unsafe { doc_ref(handle) };
+        let doc = unsafe { doc_ref(handle) }?;
         let opts = ConversionOptions::default();
         match doc.to_html_all(&opts) {
-            Ok(s) => Ok(env.new_string(s)?),
+            Ok(s) => Ok(crate::java_string(env, s)?),
             Err(e) => {
                 throw_pdf(env, &e)?;
                 Ok(JString::default())

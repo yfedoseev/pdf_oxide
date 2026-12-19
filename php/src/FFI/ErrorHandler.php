@@ -81,6 +81,12 @@ class ErrorHandler
         $message = self::getErrorMessage($errorCode);
         if ($operation !== '') {
             $message .= " (during {$operation})";
+            $context['op'] = $operation;
+        }
+        $reason = self::nativeReason();
+        if ($reason !== '') {
+            $message .= ": {$reason}";
+            $context['reason'] = $reason;
         }
 
         // 1-to-1 mapping matching csharp/PdfOxide/Internal/ExceptionMapper.cs.
@@ -99,6 +105,20 @@ class ErrorHandler
                 $context
             ),
         };
+    }
+
+    /**
+     * The reason the core gave for the last failure on this thread, or an
+     * empty string when it gave none or the library is not loaded. Read it
+     * right after the failing call: the next native call replaces it.
+     */
+    public static function nativeReason(): string
+    {
+        if (!NativeLibrary::isLoaded()) {
+            return '';
+        }
+        $reason = NativeLibrary::getInstance()->pdf_oxide_last_error_message();
+        return StringMarshaller::fromCString($reason);
     }
 
     /**

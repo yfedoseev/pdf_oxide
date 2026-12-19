@@ -29,7 +29,9 @@
 //! ```
 
 mod fdf_writer;
+mod reader;
 mod xfdf_writer;
 
 pub use fdf_writer::{FdfField, FdfValue, FdfWriter};
+pub use reader::{read_fdf, read_xfdf, FdfEntry};
 pub use xfdf_writer::XfdfWriter;

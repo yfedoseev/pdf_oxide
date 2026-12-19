@@ -50,9 +50,9 @@ Run `--strict` in CI to catch new corruption as it enters the corpus.
 
 ## Consumers
 
-- `benches/streaming_table_scaling.rs` — the #393 release-gate
-  benchmark; synthesises its own content, does not depend on
-  `fixtures/`.
+- `benches/streaming_table_scaling.rs` — the streaming-table scaling
+  benchmark (run by hand; CI only compiles it); synthesises its own
+  content, does not depend on `fixtures/`.
 - A/B regression scripts at `/tmp/regress/ab_*.sh` (unpacked from
   release-validation sessions; not committed).
 

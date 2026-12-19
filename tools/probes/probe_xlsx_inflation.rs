@@ -10,7 +10,7 @@
 ///
 /// Usage:
 ///   cargo run --release --features rendering --example probe_xlsx_inflation -- \
-///     /home/yfedoseev/projects/pdf_oxide_tests/pdfs/academic/arxiv_2510.21165v1.pdf
+///     <document.pdf>
 use office_oxide::ir::{DocumentIR, Element, InlineContent};
 use office_oxide::{Document, DocumentFormat};
 use pdf_oxide::{
@@ -25,10 +25,10 @@ use std::env;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let default_path =
-        "/home/yfedoseev/projects/pdf_oxide_tests/pdfs/academic/arxiv_2510.21165v1.pdf"
-            .to_string();
-    let path = args.get(1).cloned().unwrap_or(default_path);
+    let Some(path) = args.get(1).cloned() else {
+        eprintln!("usage: probe_xlsx_inflation <document.pdf>");
+        std::process::exit(2);
+    };
 
     println!("=== probe_xlsx_inflation: {path} ===");
 

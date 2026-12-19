@@ -69,6 +69,12 @@ export class SearchManager {
     this._document = document;
   }
 
+  /** The document's page count, whether it exposes a method or a property. */
+  pageCount(): number {
+    const count = this._document.pageCount;
+    return typeof count === 'function' ? this._document.pageCount() : count;
+  }
+
   /**
    * Searches for text in a specific page.
    * Results are automatically cached at the FFI layer.
@@ -95,12 +101,16 @@ export class SearchManager {
       throw new Error('Page index must be a non-negative number');
     }
 
-    if (pageIndex >= this._document.pageCount) {
+    if (pageIndex >= this.pageCount()) {
       throw new Error(`Page index ${pageIndex} out of range`);
     }
 
+    if (options?.wholeWords) {
+      throw new Error('wholeWords search is not supported by the native search');
+    }
+
     try {
-      return this._document.search(searchText, pageIndex, options) || [];
+      return this._document.searchMatches(searchText, options?.caseSensitive ?? false, pageIndex);
     } catch (error) {
       throw new Error(`Search failed: ${(error as Error).message}`);
     }
@@ -126,7 +136,7 @@ export class SearchManager {
     const allResults: SearchResult[] = [];
 
     try {
-      for (let i = 0; i < this._document.pageCount; i++) {
+      for (let i = 0, n = this.pageCount(); i < n; i++) {
         const results = this.search(searchText, i, options);
         results.forEach((result) => {
           result.pageIndex = i;

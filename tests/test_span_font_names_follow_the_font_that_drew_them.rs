@@ -599,8 +599,10 @@ fn test_a_run_a_form_leaves_open_is_clipped_to_the_forms_box() {
         type1("Courier"),
     ]))
     .unwrap();
+    // A clipped run stays in the spans, flagged, and out of the text.
     let spans = doc.extract_spans(0).unwrap();
-    let texts: Vec<&str> = spans.iter().map(|s| s.text.as_str()).collect();
-    assert!(texts.iter().any(|t| t.contains("Inside")), "{texts:?}");
-    assert!(!texts.iter().any(|t| t.contains("Outside")), "{texts:?}");
+    let shown = |w: &str| spans.iter().any(|s| s.text.contains(w) && !s.clipped);
+    assert!(shown("Inside"), "{spans:?}");
+    assert!(!shown("Outside"), "{spans:?}");
+    assert!(!doc.extract_text(0).unwrap().contains("Outside"));
 }

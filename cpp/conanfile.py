@@ -23,7 +23,7 @@ from conan.tools.files import copy
 
 class PdfOxideCppConan(ConanFile):
     name = "pdf_oxide_cpp"
-    version = "0.3.69"
+    version = "0.3.79"
     license = "MIT"
     url = "https://github.com/yfedoseev/pdf_oxide"
     homepage = "https://github.com/yfedoseev/pdf_oxide"
@@ -36,7 +36,13 @@ class PdfOxideCppConan(ConanFile):
 
     # Ship both the C++ wrapper headers (cpp/include) and the C ABI header that
     # they #include (repo-root include). recipe_folder is cpp/.
-    exports_sources = "include/*", "../include/*", "README.md"
+    exports_sources = (
+        "include/*",
+        "../include/*",
+        "README.md",
+        "../LICENSE-MIT",
+        "../LICENSE-APACHE",
+    )
 
     def package_id(self):
         self.info.clear()  # header-only: identical package for all configs
@@ -56,6 +62,14 @@ class PdfOxideCppConan(ConanFile):
             src=os.path.join(self.source_folder, os.pardir, "include"),
             dst=os.path.join(self.package_folder, "include"),
         )
+        # Both license texts of the dual MIT OR Apache-2.0 licence.
+        for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            copy(
+                self,
+                name,
+                src=os.path.join(self.source_folder, os.pardir),
+                dst=os.path.join(self.package_folder, "licenses"),
+            )
 
     def package_info(self):
         # Header-only: no own libs to link, but expose the include dir and the

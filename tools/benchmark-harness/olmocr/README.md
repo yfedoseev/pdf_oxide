@@ -1,4 +1,4 @@
-# olmOCR-bench regression harness (#567)
+# olmOCR-bench regression harness
 
 [`allenai/olmOCR-bench`](https://huggingface.co/datasets/allenai/olmOCR-bench)
 (ODC-BY) as a second public regression corpus for pdf_oxide, alongside the
@@ -39,7 +39,7 @@ emits plain text, not LaTeX). Consequently:
 
 - `arxiv_math` ≈ 0% checkable is **expected**, not a regression (math is OOS).
 - `multi_column` is the meaningful reading-order signal.
-- `headers_footers` exercises chrome handling (#553).
+- `headers_footers` exercises chrome handling.
 
 Pass a `--baseline subset=pct` floor per subset to make the run a CI gate; it
 exits non-zero if a subset drops below its recorded floor. It is **opt-in**

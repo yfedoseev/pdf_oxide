@@ -19,7 +19,7 @@ use super::{ReadingOrderContext, ReadingOrderStrategy};
 /// Right-to-left, top-to-bottom reading order for vertical writing
 /// (CJK tategaki).
 ///
-/// Delegates to `crate::utils::sort_vertical_tategaki`: spans are
+/// Delegates to `crate::utils::sort_vertical_columns`: spans are
 /// clustered into columns by X-center proximity (single-linkage, median
 /// span width as the tolerance), then ordered rightmost column first,
 /// top-to-bottom within each column.
@@ -35,7 +35,13 @@ impl ReadingOrderStrategy for TategakiStrategy {
             return Ok(Vec::new());
         }
 
-        let sorted = crate::utils::sort_vertical_tategaki(spans, |s| &s.bbox);
+        let left_to_right = crate::utils::vertical_columns_run_left_to_right(
+            spans
+                .iter()
+                .filter(|s| s.wmode == 1)
+                .map(|s| s.text.as_str()),
+        );
+        let sorted = crate::utils::sort_vertical_columns(spans, |s| &s.bbox, left_to_right);
 
         Ok(sorted
             .into_iter()

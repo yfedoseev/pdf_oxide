@@ -38,13 +38,13 @@
 //!   per-plate routing convention.
 //! - **Image masks** (`/ImageMask true`): the 1-bpc samples are a
 //!   stencil through which the current non-stroking colour is painted.
-//!   Per-plate routing uses the same `tint_for_ink` decision tree as
+//!   Per-plate routing uses the same `resolve_side` decision tree as
 //!   vector fills, so `/All`, `/None`, and spot/process semantics match
 //!   the rest of the renderer.
 //! - **DeviceRGB / DeviceGray / ICCBased N∈{1,3}** images: skipped.
 //!   RGB/Gray have no declared ink-coverage intent in the subtractive
 //!   output model, so they neither paint nor knock out plates. Matches
-//!   `tint_for_ink`'s vector handling.
+//!   `resolve_side`'s vector handling.
 //! - **JPX (JPEG 2000) image XObjects**: logged and skipped. No pure-
 //!   Rust JP2 decoder is bundled.
 //! - **Indexed images** (`[/Indexed …]`): expanded to RGB upstream and
@@ -83,12 +83,12 @@
 //!
 //! # Transparency
 //!
-//! Plate output is opaque: the renderer treats `fill_alpha` / `stroke_alpha`
-//! from ExtGState (`/CA`, `/ca`) and the blend mode (`/BM`) as if both were
-//! `1.0` / `Normal`. This is intentional — a separation plate represents ink
-//! coverage on the press, not transparent compositing. Callers who need the
-//! transparent intent (e.g. a 50%-alpha spot text overlay) should evaluate it
-//! against the underlying content with [`super::page_renderer`] first.
+//! A page that declares any transparency (`/CA`, `/ca`, a blend mode other
+//! than `Normal`, a soft mask or a transparency group) is rendered through
+//! the composite renderer, which evaluates the transparency model, and its
+//! plates are separated from that result (`render_plates_via_composite`).
+//! Only a page with no transparency trigger takes the per-plate walker
+//! below, where every paint is opaque ink coverage.
 //!
 //! # Overprint
 //!
@@ -117,7 +117,7 @@
 //!
 //! Overprint state participates in `q`/`Q` save/restore via the existing
 //! graphics-state stack and propagates into Form XObjects per §8.10.1.
-//! The decision happens in `tint_for_ink`, which returns either
+//! The decision happens in `resolve_side`, which returns either
 //! `PaintAction::Paint(tint)` (write tint into the plate; 0.0 = knockout)
 //! or `PaintAction::Skip` (leave the plate untouched). Spot/DeviceN
 //! sources route to their named plates regardless of overprint, matching
@@ -139,7 +139,7 @@ use crate::content::parser::parse_content_stream;
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
 use crate::fonts::FontInfo;
-use crate::object::Object;
+use crate::object::{Object, ObjectRef};
 
 use super::ext_gstate::{parse_ext_g_state_inner, ParsedExtGState};
 use super::resolution::{
@@ -170,6 +170,9 @@ pub struct SeparationPlate {
     pub height: u32,
 }
 
+/// Plates [`render_separations`] makes for one page.
+const MAX_SEPARATION_PLATES: usize = 256;
+
 /// Render all separation plates for a page.
 ///
 /// Returns one [`SeparationPlate`] per ink. Process inks (Cyan, Magenta,
@@ -192,9 +195,46 @@ pub fn render_separations(
     page_num: usize,
     dpi: u32,
 ) -> Result<Vec<SeparationPlate>> {
-    let inks = collect_page_inks(doc, page_num)?;
+    let mut inks = collect_page_inks(doc, page_num)?;
     if inks.is_empty() {
         return Ok(Vec::new());
+    }
+    // With overprint off, painting in one ink erases the painted area on
+    // every other plate (§11.7.4), so a page costs its paint operators times
+    // its inks. Annex C limits `DeviceN` to 32 colorants and a press prints a
+    // handful; the plates past `MAX_SEPARATION_PLATES` are left out, loudly.
+    if inks.len() > MAX_SEPARATION_PLATES {
+        // The process plates are kept whatever their place in the list; the
+        // spot plates past the limit are the ones left out.
+        let is_process =
+            |ink: &String| matches!(ink.as_str(), "Cyan" | "Magenta" | "Yellow" | "Black");
+        let process = inks.iter().filter(|i| is_process(i)).count();
+        let mut spots_kept = 0;
+        let mut dropped = Vec::new();
+        inks.retain(|ink| {
+            if is_process(ink) {
+                return true;
+            }
+            spots_kept += 1;
+            let keep = process + spots_kept <= MAX_SEPARATION_PLATES;
+            if !keep {
+                dropped.push(ink.clone());
+            }
+            keep
+        });
+        let message = format!(
+            "page {page_num} names {} inks; plates are made for the first \
+             {MAX_SEPARATION_PLATES}, and these are left out: {}",
+            MAX_SEPARATION_PLATES + dropped.len(),
+            dropped.join(", ")
+        );
+        log::warn!("{message}");
+        doc.push_structured_warning(crate::extractors::warnings::Warning {
+            category: crate::extractors::warnings::WarningCategory::ContentSkipped,
+            page: Some(page_num),
+            message,
+            spec_section: Some("11.7.4"),
+        });
     }
 
     // Pre-parse the content stream once to detect which inks are actually
@@ -256,12 +296,13 @@ fn render_plates_for_inks(
     inks: &[String],
     referenced: &[String],
 ) -> Result<Vec<SeparationPlate>> {
+    let _plate_work = PlateWorkScope::begin();
     // Detection-gate dispatch: route detection-ON (transparency-only)
     // pages through the page renderer's composite path so the §11.4
     // transparency model produces the per-plate buffer the per-plate
     // walker (which is SMask-blind, /K-blind, and BM-blind by design)
     // cannot. Pure-overprint pages without any transparency trigger
-    // stay on the per-plate walker — its `tint_for_ink` already
+    // stay on the per-plate walker — its `resolve_side` already
     // implements §11.7.4 OP / OPM correctly per-plate, and the
     // composite path's overprint handler is RGB-composite-oriented
     // (its OPM=0 rule additively merges plates, which is wrong for
@@ -272,7 +313,7 @@ fn render_plates_for_inks(
         return render_plates_via_composite(doc, page_num, dpi, inks, referenced);
     }
 
-    let (width, height, base_transform) = compute_page_extent(doc, page_num, dpi)?;
+    let (width, height, base_transform) = compute_page_extent(doc, page_num, dpi, inks.len())?;
 
     // Partition inks into "needs rendering" vs "short-circuit to empty plate".
     // We track the original index so the output order matches `inks`.
@@ -301,7 +342,7 @@ fn render_plates_for_inks(
         let fonts = load_fonts(doc, &resources);
         let text_rasterizer = TextRasterizer::new();
 
-        let content_data = doc.get_page_content_data(page_num)?;
+        let content_data = doc.cached_page_content(page_num)?;
         let operators = parse_content_stream(&content_data)?;
 
         // Same baseline the composite renderer uses (§8.11.4): the document's
@@ -309,13 +350,25 @@ fn render_plates_for_inks(
         // rather than passed in, because the separation entry points take no
         // render options — and the defect this closes is a layer the *document*
         // hides being counted as ink.
-        let excluded_layers = crate::optional_content::compute_default_off_ocgs(doc);
+        let excluded_layers = crate::optional_content::default_off_groups(doc);
 
         let mut ctx = SeparationContext {
             doc,
             text_rasterizer: &text_rasterizer,
             fonts: &fonts,
             excluded_layers: &excluded_layers,
+            text_clip: None,
+            clip_levels: 0,
+            form_depth: 0,
+            forms_drawn: 0,
+            active_forms: Vec::new(),
+            form_skip_reported: false,
+            type3_depth: 0,
+            type3_glyphs_drawn: 0,
+            type3_budget_reported: false,
+            type3_depth_reported: false,
+            type3_fonts: HashMap::new(),
+            page_resources: &resources,
         };
 
         execute_separation_operators(
@@ -327,6 +380,7 @@ fn render_plates_for_inks(
             &color_spaces,
             None,
             &target_inks,
+            None,
         )?;
     }
 
@@ -395,7 +449,12 @@ fn render_plates_via_composite(
 ) -> Result<Vec<SeparationPlate>> {
     use crate::rendering::page_renderer::{PageRenderer, RenderOptions};
 
-    let mut renderer = PageRenderer::new(RenderOptions::with_dpi(dpi).as_raw());
+    // Every ink becomes a plate the size of the raster, so the raster budget
+    // is shared among them, as on the per-plate path.
+    let mut options = RenderOptions::with_dpi(dpi).as_raw();
+    options.max_output_pixels =
+        crate::rendering::page_renderer::DEFAULT_MAX_OUTPUT_PIXELS / inks.len().max(1) as u64;
+    let mut renderer = PageRenderer::new(options);
     renderer.force_cmyk_sidecar = true;
     let rendered = renderer.render_page(doc, page_num)?;
     let width = rendered.width;
@@ -473,10 +532,11 @@ fn collect_page_inks(doc: &PdfDocument, page_num: usize) -> Result<Vec<String>> 
 fn collect_referenced_inks(doc: &PdfDocument, page_num: usize) -> Result<Vec<String>> {
     let resources = doc.get_page_resources(page_num)?;
     let color_spaces = load_color_spaces(doc, &resources)?;
-    let content_data = doc.get_page_content_data(page_num)?;
+    let content_data = doc.cached_page_content(page_num)?;
     let operators = parse_content_stream(&content_data)?;
     let mut referenced: Vec<String> = Vec::new();
     let mut visited: Vec<String> = Vec::new();
+    let mut colour_set = vec![ColourSet::default()];
     scan_operators_for_inks(
         &operators,
         doc,
@@ -484,9 +544,21 @@ fn collect_referenced_inks(doc: &PdfDocument, page_num: usize) -> Result<Vec<Str
         &color_spaces,
         &mut referenced,
         &mut visited,
+        &mut colour_set,
     )?;
     Ok(referenced)
 }
+
+/// Whether the fill and the stroke colour have been set since the page
+/// began. Until one is, it is the initial DeviceGray black (Table 52), which
+/// separates into process ink.
+#[derive(Clone, Copy, Default)]
+struct ColourSet {
+    fill: bool,
+    stroke: bool,
+}
+
+const PROCESS_INKS: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
 
 fn scan_operators_for_inks(
     operators: &[Operator],
@@ -495,6 +567,7 @@ fn scan_operators_for_inks(
     color_spaces: &HashMap<String, Object>,
     referenced: &mut Vec<String>,
     visited: &mut Vec<String>,
+    colour_set: &mut Vec<ColourSet>,
 ) -> Result<()> {
     let xobjects = match resources {
         Object::Dictionary(rd) => rd.get("XObject").and_then(|o| doc.resolve_object(o).ok()),
@@ -508,12 +581,62 @@ fn scan_operators_for_inks(
     };
 
     for op in operators {
+        // A paint in a colour still the initial black lays process ink.
+        let (fills, strokes) = match op {
+            Operator::Fill
+            | Operator::FillEvenOdd
+            | Operator::Tj { .. }
+            | Operator::TJ { .. }
+            | Operator::Quote { .. }
+            | Operator::DoubleQuote { .. } => (true, false),
+            Operator::Stroke | Operator::CloseAndStroke => (false, true),
+            Operator::FillStroke
+            | Operator::FillStrokeEvenOdd
+            | Operator::CloseFillStroke
+            | Operator::CloseFillStrokeEvenOdd => (true, true),
+            _ => (false, false),
+        };
+        if let Some(set) = colour_set.last() {
+            if (fills && !set.fill) || (strokes && !set.stroke) {
+                for ink in PROCESS_INKS {
+                    push(referenced, ink);
+                }
+            }
+        }
+        if let Some(set) = colour_set.last_mut() {
+            match op {
+                Operator::SetFillRgb { .. }
+                | Operator::SetFillGray { .. }
+                | Operator::SetFillCmyk { .. }
+                | Operator::SetFillColorSpace { .. } => set.fill = true,
+                Operator::SetStrokeRgb { .. }
+                | Operator::SetStrokeGray { .. }
+                | Operator::SetStrokeCmyk { .. }
+                | Operator::SetStrokeColorSpace { .. } => set.stroke = true,
+                _ => {},
+            }
+        }
         match op {
-            Operator::SetFillCmyk { .. } | Operator::SetStrokeCmyk { .. } => {
-                push(referenced, "Cyan");
-                push(referenced, "Magenta");
-                push(referenced, "Yellow");
-                push(referenced, "Black");
+            Operator::SaveState => {
+                let top = colour_set.last().copied().unwrap_or_default();
+                colour_set.push(top);
+            },
+            Operator::RestoreState => {
+                if colour_set.len() > 1 {
+                    colour_set.pop();
+                }
+            },
+            Operator::SetFillCmyk { .. }
+            | Operator::SetStrokeCmyk { .. }
+            // §10.3.4–§10.3.5: an RGB or gray colour separates into process
+            // ink.
+            | Operator::SetFillRgb { .. }
+            | Operator::SetStrokeRgb { .. }
+            | Operator::SetFillGray { .. }
+            | Operator::SetStrokeGray { .. } => {
+                for ink in PROCESS_INKS {
+                    push(referenced, ink);
+                }
             },
             Operator::SetFillColorSpace { name } | Operator::SetStrokeColorSpace { name } => {
                 inks_from_space(name, color_spaces, resources, doc, referenced);
@@ -543,6 +666,11 @@ fn scan_operators_for_inks(
                                     let mut merged_cs = color_spaces.clone();
                                     merged_cs.extend(form_cs);
                                     if let Ok(form_ops) = parse_content_stream(&stream_data) {
+                                        // `Do` saves and restores the state
+                                        // around the form (§8.10.1).
+                                        let depth = colour_set.len();
+                                        let top = colour_set.last().copied().unwrap_or_default();
+                                        colour_set.push(top);
                                         scan_operators_for_inks(
                                             &form_ops,
                                             doc,
@@ -550,7 +678,9 @@ fn scan_operators_for_inks(
                                             &merged_cs,
                                             referenced,
                                             visited,
+                                            colour_set,
                                         )?;
+                                        colour_set.truncate(depth);
                                     }
                                 } else if subtype == Some("Image") {
                                     // §8.9: image XObjects carry their own
@@ -659,20 +789,68 @@ fn inks_from_space(
                 }
             }
         },
+        // §10.3.4–§10.3.5: separated into process ink.
         ResolvedSpace::Rgb
         | ResolvedSpace::Gray
         | ResolvedSpace::IccRgb
         | ResolvedSpace::IccGray
-        | ResolvedSpace::Unknown => {},
+        | ResolvedSpace::CalGray
+        | ResolvedSpace::CalRgb
+        | ResolvedSpace::Lab { .. } => {
+            for ink in PROCESS_INKS {
+                if !out.iter().any(|s| s == ink) {
+                    out.push(ink.to_string());
+                }
+            }
+        },
+        // An Indexed colour inks what its base inks.
+        ResolvedSpace::Indexed { base, .. } => {
+            push_inks_of(&base, out);
+        },
+        ResolvedSpace::Unknown => {},
+    }
+}
+
+/// The plates a resolved space's paint reaches (the classification half of
+/// `inks_from_space`, for an Indexed base).
+fn push_inks_of(space: &ResolvedSpace, out: &mut Vec<String>) {
+    let mut push = |ink: &str| {
+        if !out.iter().any(|s| s == ink) {
+            out.push(ink.to_string());
+        }
+    };
+    match space {
+        ResolvedSpace::Separation(name) if name == "All" => {
+            PROCESS_INKS.iter().for_each(|i| push(i))
+        },
+        ResolvedSpace::Separation(name) if name != "None" => push(name),
+        ResolvedSpace::Separation(_) => {},
+        ResolvedSpace::DeviceN(names) => {
+            for n in names {
+                if n == "All" {
+                    PROCESS_INKS.iter().for_each(|i| push(i));
+                } else if n != "None" {
+                    push(n);
+                }
+            }
+        },
+        ResolvedSpace::Indexed { base, .. } => push_inks_of(base, out),
+        ResolvedSpace::Unknown => {},
+        _ => PROCESS_INKS.iter().for_each(|i| push(i)),
     }
 }
 
 /// Page extent computation (width/height in pixels and the base
 /// transform that maps PDF user space into the pixmap).
+///
+/// Every plate is a raster of this size, so the page renderer's pixel budget
+/// is shared among the `plates`: a large page, or many inks, otherwise asked
+/// for the budget once per plate.
 fn compute_page_extent(
     doc: &PdfDocument,
     page_num: usize,
     dpi: u32,
+    plates: usize,
 ) -> Result<(u32, u32, Transform)> {
     let page_info = doc.get_page_info(page_num)?;
     // Same page rectangle the composite renderer uses — §14.11.2 crop box
@@ -684,7 +862,12 @@ fn compute_page_extent(
     // which way a rotated page faces — see `page_base_transform`.
     let rotation = page_info.rotation;
     let (page_w, page_h) = super::rotated_page_extent(&media_box, rotation);
-    let scale = dpi as f32 / 72.0;
+    let scale = super::page_renderer::fit_scale_to_budget(
+        page_w,
+        page_h,
+        dpi as f32 / 72.0 * doc.page_user_unit(page_num)?,
+        super::page_renderer::DEFAULT_MAX_OUTPUT_PIXELS / plates.max(1) as u64,
+    );
     let width = (page_w * scale).ceil() as u32;
     let height = (page_h * scale).ceil() as u32;
     let base_transform = super::page_base_transform(&media_box, rotation, scale);
@@ -706,7 +889,116 @@ enum ResolvedSpace {
     IccRgb,
     /// ICCBased with 1 component (Gray).
     IccGray,
+    /// `CalGray` (§8.6.5.2): its A component is the gray level.
+    CalGray,
+    /// `CalRGB` (§8.6.5.3): separated as RGB.
+    CalRgb,
+    /// `Lab` (§8.6.5.4): its white point and the a*, b* range.
+    Lab {
+        white: [f32; 3],
+        range: [f32; 4],
+    },
+    /// `Indexed` (§8.6.6.3): a component is an index into `lookup`, `hival`
+    /// the highest, each entry the base space's components as bytes.
+    Indexed {
+        base: Box<ResolvedSpace>,
+        hival: usize,
+        lookup: Vec<u8>,
+    },
     Unknown,
+}
+
+impl ResolvedSpace {
+    /// The number of colour components of the space, where it is known.
+    fn components(&self) -> Option<usize> {
+        Some(match self {
+            Self::Cmyk | Self::IccCmyk => 4,
+            Self::Rgb | Self::IccRgb | Self::CalRgb | Self::Lab { .. } => 3,
+            Self::Gray
+            | Self::IccGray
+            | Self::CalGray
+            | Self::Separation(_)
+            | Self::Indexed { .. } => 1,
+            Self::DeviceN(names) => names.len(),
+            Self::Unknown => return None,
+        })
+    }
+
+    /// A colour in a space the plates take as it is (process, spot or
+    /// device) for one given in a calibrated, Lab or Indexed space: CalGray
+    /// as its gray level, CalRGB as RGB, Lab through CIE XYZ to sRGB, an
+    /// index through its lookup table to its base. `None` when the colour
+    /// cannot be resolved (a short lookup table, an unknown base).
+    fn to_plate_space(
+        &self,
+        components: &[f32],
+        depth: usize,
+    ) -> Option<(ResolvedSpace, Vec<f32>)> {
+        if depth > 8 {
+            return None;
+        }
+        match self {
+            Self::CalGray => Some((Self::Gray, vec![components.first().copied()?.clamp(0.0, 1.0)])),
+            Self::CalRgb => {
+                let c = |i: usize| components.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                Some((Self::Rgb, vec![c(0), c(1), c(2)]))
+            },
+            Self::Lab { white, range } => {
+                // §8.6.5.4: a* and b* are clipped to the space's /Range; the
+                // colour is carried from its own white point to sRGB's.
+                let l = components.first().copied().unwrap_or(0.0).clamp(0.0, 100.0);
+                let a = components
+                    .get(1)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .max(range[0])
+                    .min(range[1]);
+                let b = components
+                    .get(2)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .max(range[2])
+                    .min(range[3]);
+                let rgb = crate::extractors::images::lab_star_to_rgb(
+                    f64::from(l),
+                    f64::from(a),
+                    f64::from(b),
+                    white.map(f64::from),
+                    [0.0; 3],
+                );
+                Some((Self::Rgb, rgb.iter().map(|&c| f32::from(c) / 255.0).collect()))
+            },
+            Self::Indexed {
+                base,
+                hival,
+                lookup,
+            } => {
+                let n = base.components()?;
+                let index = (components.first().copied()?.round().max(0.0) as usize).min(*hival);
+                let bytes = lookup.get(index * n..index * n + n)?;
+                // §8.6.6.3: each byte maps linearly onto the base component's
+                // range; Lab's are L 0..100 and its a*, b* range.
+                let comps: Vec<f32> = bytes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &b)| {
+                        let t = b as f32 / 255.0;
+                        match (&**base, i) {
+                            (Self::Lab { .. }, 0) => t * 100.0,
+                            (Self::Lab { range, .. }, 1) => range[0] + t * (range[1] - range[0]),
+                            (Self::Lab { range, .. }, 2) => range[2] + t * (range[3] - range[2]),
+                            _ => t,
+                        }
+                    })
+                    .collect();
+                match base.to_plate_space(&comps, depth + 1) {
+                    Some(resolved) => Some(resolved),
+                    None => Some(((**base).clone(), comps)),
+                }
+            },
+            _ => None,
+        }
+    }
 }
 
 /// Resolve a colour-space name to a known classification.
@@ -751,6 +1043,35 @@ fn resolve_color_space(
 /// lookup and recursively when an array starts with a name that is
 /// itself a device alias.
 fn classify_resolved(
+    cs_obj: &Object,
+    color_spaces: &HashMap<String, Object>,
+    resources: &Object,
+    doc: &PdfDocument,
+) -> ResolvedSpace {
+    // A colour space may name another (a Default* remap, a Pattern's or an
+    // Indexed space's base); a file whose names refer to one another in a
+    // ring is cut off rather than followed until the stack runs out.
+    thread_local! {
+        static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    if DEPTH.with(|d| {
+        d.set(d.get() + 1);
+        d.get() > 16
+    }) {
+        DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        return ResolvedSpace::Unknown;
+    }
+    let _guard = Guard;
+    classify_resolved_inner(cs_obj, color_spaces, resources, doc)
+}
+
+fn classify_resolved_inner(
     cs_obj: &Object,
     color_spaces: &HashMap<String, Object>,
     resources: &Object,
@@ -822,11 +1143,62 @@ fn classify_resolved(
                 ResolvedSpace::Unknown
             }
         },
+        "CalGray" => ResolvedSpace::CalGray,
+        "CalRGB" => ResolvedSpace::CalRgb,
+        "Lab" => {
+            let dict = arr.get(1).and_then(|o| doc.resolve_object(o).ok());
+            let nums = |key: &str, n: usize| -> Option<Vec<f32>> {
+                let a = dict.as_ref()?.as_dict()?.get(key)?.as_array()?.clone();
+                let v: Vec<f32> = a
+                    .iter()
+                    .filter_map(|o| {
+                        o.as_real()
+                            .map(|r| r as f32)
+                            .or_else(|| o.as_integer().map(|i| i as f32))
+                    })
+                    .collect();
+                (v.len() == n).then_some(v)
+            };
+            let white = nums("WhitePoint", 3).map_or([0.9505, 1.0, 1.089], |v| [v[0], v[1], v[2]]);
+            let range = nums("Range", 4)
+                .map_or([-100.0, 100.0, -100.0, 100.0], |v| [v[0], v[1], v[2], v[3]]);
+            ResolvedSpace::Lab { white, range }
+        },
+        "Indexed" | "I" => {
+            let base = match arr.get(1) {
+                Some(b) => {
+                    let b = doc.resolve_object(b).unwrap_or_else(|_| b.clone());
+                    classify_resolved(&b, color_spaces, resources, doc)
+                },
+                None => return ResolvedSpace::Unknown,
+            };
+            let hival = arr
+                .get(2)
+                .and_then(|o| o.as_integer())
+                .unwrap_or(0)
+                .clamp(0, 255) as usize;
+            let lookup = match arr
+                .get(3)
+                .map(|o| doc.resolve_object(o).unwrap_or_else(|_| o.clone()))
+            {
+                Some(Object::String(bytes)) => bytes,
+                Some(stream @ Object::Stream { .. }) => match stream.decode_stream_data() {
+                    Ok(bytes) => bytes,
+                    Err(_) => return ResolvedSpace::Unknown,
+                },
+                _ => return ResolvedSpace::Unknown,
+            };
+            ResolvedSpace::Indexed {
+                base: Box::new(base),
+                hival,
+                lookup,
+            }
+        },
         "ICCBased" => {
             // ICCBased: read /N from the stream dict to pick the component-count
             // interpretation. Unknown / unreachable / unsupported N → Unknown,
             // since fabricating CMYK plate values from an N=2 or N=5 profile
-            // would silently corrupt output. tint_for_ink skips Unknown spaces.
+            // would silently corrupt output. resolve_side skips Unknown spaces.
             if let Some(stream_obj) = arr.get(1) {
                 if let Ok(resolved) = doc.resolve_object(stream_obj) {
                     if let Object::Stream { ref dict, .. } = resolved {
@@ -854,6 +1226,10 @@ fn load_color_spaces(doc: &PdfDocument, resources: &Object) -> Result<HashMap<St
         if let Some(cs_obj) = res_dict.get("ColorSpace") {
             let cs_dict_obj = doc.resolve_object(cs_obj)?;
             if let Some(cs_dict) = cs_dict_obj.as_dict() {
+                #[expect(
+                    clippy::iter_over_hash_type,
+                    reason = "each colour space is inserted into a map under its own name"
+                )]
                 for (name, o) in cs_dict {
                     if let Ok(resolved_cs) = doc.resolve_object(o) {
                         color_spaces.insert(name.clone(), resolved_cs);
@@ -875,6 +1251,10 @@ fn load_fonts(doc: &PdfDocument, resources: &Object) -> HashMap<String, Arc<Font
         if let Some(font_obj) = res_dict.get("Font") {
             if let Ok(font_dict_obj) = doc.resolve_object(font_obj) {
                 if let Some(font_dict) = font_dict_obj.as_dict() {
+                    #[expect(
+                        clippy::iter_over_hash_type,
+                        reason = "each font is inserted into a map under its own name"
+                    )]
                     for (name, f_obj) in font_dict {
                         if let Ok(info) = doc.get_or_load_font_for_rendering(f_obj) {
                             fonts.insert(name.clone(), info);
@@ -899,12 +1279,226 @@ fn load_fonts(doc: &PdfDocument, resources: &Object) -> HashMap<String, Arc<Font
 ///   overprint is enabled, or (b) the source is DeviceCMYK with OPM=1
 ///   and the component is exactly 0.0 (the "Adobe nonzero overprint"
 ///   rule, §11.7.4).
+#[derive(Debug, Clone, Copy)]
 enum PaintAction {
     Paint(f32),
     Skip,
 }
 
-/// Decide how the current paint operation contributes to `target_ink`,
+/// Knockouts over ink one plate render may draw per paint operation on
+/// average, past the first [`KNOCKOUT_ALLOWANCE`]. A paint erases every plate
+/// its colour does not name (§11.7.4); where such a plate is bare the knockout
+/// is skipped as the no-op it is ([`plate_visit`]), so only knockouts over ink
+/// count. A press page has a handful of plates, and separating engines keep
+/// about this many colorants, so no page of up to this many plates reaches the
+/// budget. A page that asks for more (up to [`MAX_SEPARATION_PLATES`] plates,
+/// each inked across the page, then thousands of paints) has the knockouts
+/// past it left undrawn and the render says so once: its cost stays linear in
+/// its paints, at most one visit per plate per paint.
+const KNOCKOUTS_PER_PAINT: u64 = 64;
+/// Knockouts any plate render may draw before [`KNOCKOUTS_PER_PAINT`] applies.
+const KNOCKOUT_ALLOWANCE: u64 = 65_536;
+
+/// The plate work of the render on this thread: paints and knockouts drawn,
+/// and whether the budget's report was made.
+#[derive(Default)]
+struct PlateWork {
+    paints: u64,
+    knockouts: u64,
+    reported: bool,
+    /// Each plate's inked device box so far, by ink: outside it the plate is
+    /// bare, so a knockout there changes nothing.
+    inked: HashMap<String, (f32, f32, f32, f32)>,
+}
+
+thread_local! {
+    static PLATE_WORK: std::cell::RefCell<PlateWork> = std::cell::RefCell::new(PlateWork::default());
+}
+
+/// While alive, the plate work on this thread is one render's; it starts
+/// from zero and is cleared when the render ends.
+struct PlateWorkScope;
+
+impl PlateWorkScope {
+    fn begin() -> Self {
+        PLATE_WORK.with(|w| *w.borrow_mut() = PlateWork::default());
+        Self
+    }
+}
+
+impl Drop for PlateWorkScope {
+    fn drop(&mut self) {
+        PLATE_WORK.with(|w| *w.borrow_mut() = PlateWork::default());
+    }
+}
+
+/// A paint operation is about to visit the plates.
+pub(crate) fn plate_paint_begins() {
+    PLATE_WORK.with(|w| w.borrow_mut().paints += 1);
+}
+
+/// The device box a paint of `path` under `transform` can touch: its bounds,
+/// widened by the stroke's reach for a stroke (half the width at most, up to
+/// the miter limit at a join) and two pixels for anti-aliasing. `None` when
+/// it is not finite (the paint may reach anywhere).
+pub(crate) fn paint_box(
+    path: &tiny_skia::Path,
+    transform: tiny_skia::Transform,
+    stroke: Option<(f32, f32)>,
+) -> Option<(f32, f32, f32, f32)> {
+    let reach = stroke.map_or(0.0, |(width, miter)| {
+        width.abs().max(1.0) * crate::rendering::device_stretch(transform) * miter.max(1.0)
+    });
+    crate::rendering::device_box(path.bounds(), transform, 2.0 + reach)
+}
+
+/// Record that something other than a routed paint (an image's samples)
+/// may have inked `ink`'s plate anywhere.
+fn mark_plate_inked(ink: &str) {
+    plate_visit(ink, 1.0, None);
+}
+
+/// Whether a visit of `ink`'s plate at `tint` is drawn. An inking paint
+/// always is, and widens the plate's inked box by `bbox` (`None`: anywhere).
+/// A knockout (tint 0) whose box misses the plate's inked box is not drawn:
+/// the plate is bare there, so erasing it changes nothing (§11.7.4). Any
+/// other knockout is drawn while the render is within its knockout budget.
+pub(crate) fn plate_visit(ink: &str, tint: f32, bbox: Option<(f32, f32, f32, f32)>) -> bool {
+    const EVERYWHERE: (f32, f32, f32, f32) =
+        (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY);
+    let allowed = PLATE_WORK.with(|w| {
+        let mut w = w.borrow_mut();
+        let b = bbox.unwrap_or(EVERYWHERE);
+        if tint != 0.0 {
+            let grown = match w.inked.get(ink) {
+                Some(&(x0, y0, x1, y1)) => (x0.min(b.0), y0.min(b.1), x1.max(b.2), y1.max(b.3)),
+                None => b,
+            };
+            w.inked.insert(ink.to_string(), grown);
+            return true;
+        }
+        let touches_ink = w
+            .inked
+            .get(ink)
+            .is_some_and(|&(x0, y0, x1, y1)| b.0 < x1 && x0 < b.2 && b.1 < y1 && y0 < b.3);
+        if !touches_ink {
+            return false;
+        }
+        if w.knockouts < KNOCKOUT_ALLOWANCE + KNOCKOUTS_PER_PAINT * w.paints {
+            w.knockouts += 1;
+            return true;
+        }
+        if !w.reported {
+            w.reported = true;
+            super::page_renderer::report_skipped(format!(
+                "a separation render past {} knockouts over ink for {} paints left the further \
+                 knockouts undrawn: the page asks every paint to erase more inked plates than a \
+                 plate render draws",
+                w.knockouts, w.paints
+            ));
+        }
+        false
+    });
+    if allowed {
+        crate::work::add(crate::work::Work::SeparationPlateVisits, 1);
+    }
+    allowed
+}
+
+thread_local! {
+    /// The sRGB-to-OutputIntent transforms the plate walker converts RGB and
+    /// gray paints with, built once per profile on each thread.
+    static PLATE_ICC_TRANSFORMS: crate::rendering::resolution::IccTransformCache =
+        crate::rendering::resolution::IccTransformCache::new();
+}
+
+/// One side of a paint's colour, resolved for the plates once per paint:
+/// what each plate takes is then a match on its ink name
+/// ([`ResolvedSide::route`]), however many plates the page has.
+struct ResolvedSide {
+    plates: SidePlates,
+    /// What a plate the colour does not name takes: under overprint, it is
+    /// left alone; without (the spec default), erased to 0.0 ("areas of
+    /// unspecified colorants are erased" — §11.7.4).
+    other: PaintAction,
+}
+
+/// [`ResolvedSide`]'s colour, by the plates it reaches.
+enum SidePlates {
+    /// No plate is painted.
+    Nothing,
+    /// Process colorants (DeviceCMYK, or gray or RGB converted to them);
+    /// with `zero_untouched`, a zero component leaves its plate alone (§11.7.4
+    /// OPM 1 nonzero overprint on a DeviceCMYK source).
+    Process {
+        cmyk: [f32; 4],
+        zero_untouched: bool,
+    },
+    /// Every plate takes this tint (`/All`, §8.6.6.4).
+    All(f32),
+    /// One named ink.
+    Separation(String, f32),
+    /// Named inks and their tints (§8.6.6.5), in the space's order.
+    DeviceN(Vec<String>, Vec<f32>),
+}
+
+impl PaintAction {
+    /// The tint painted, if the plate is painted.
+    fn tint(self) -> Option<f32> {
+        match self {
+            PaintAction::Paint(t) => Some(t),
+            PaintAction::Skip => None,
+        }
+    }
+}
+
+impl ResolvedSide {
+    /// How the paint contributes to `target_ink`'s plate.
+    fn route(&self, target_ink: &str) -> PaintAction {
+        match &self.plates {
+            SidePlates::Nothing => PaintAction::Skip,
+            SidePlates::Process {
+                cmyk,
+                zero_untouched,
+            } => {
+                let tint = match target_ink {
+                    "Cyan" => cmyk[0],
+                    "Magenta" => cmyk[1],
+                    "Yellow" => cmyk[2],
+                    "Black" => cmyk[3],
+                    // Spot plate — not a process colorant.
+                    _ => return self.other,
+                };
+                if *zero_untouched && tint == 0.0 {
+                    PaintAction::Skip
+                } else {
+                    PaintAction::Paint(tint)
+                }
+            },
+            SidePlates::All(tint) => PaintAction::Paint(*tint),
+            SidePlates::Separation(ink, tint) => {
+                if ink == target_ink {
+                    PaintAction::Paint(*tint)
+                } else {
+                    self.other
+                }
+            },
+            SidePlates::DeviceN(names, components) => {
+                for (i, n) in names.iter().enumerate() {
+                    if n == "None" {
+                        continue;
+                    }
+                    if (n == "All" || n == target_ink) && i < components.len() {
+                        return PaintAction::Paint(components[i]);
+                    }
+                }
+                self.other
+            },
+        }
+    }
+}
+
+/// Resolve one side of the current paint for the plates, honoring
 /// honoring ISO 32000-1 §11.7.4 (Overprint Control).
 ///
 /// The decision tree:
@@ -928,18 +1522,19 @@ enum PaintAction {
 ///         else:                                            // spot plate
 ///             overprint? Skip : Paint(0.0)                 // §11.7.4 default knockout
 ///
-///   if S = RGB/Gray/IccRgb/IccGray:                       Skip
+///   if S = RGB/Gray/IccRgb/IccGray:
+///         if P in {C, M, Y, K}: Paint(process colorant P of the colour)
+///         else:                  overprint? Skip : Paint(0.0)
 /// ```
-fn tint_for_ink(
+fn resolve_side(
     fill: bool,
     gs: &GraphicsState,
     color_spaces: &HashMap<String, Object>,
     resources: &Object,
     doc: &PdfDocument,
-    target_ink: &str,
     fill_components: &[f32],
     stroke_components: &[f32],
-) -> PaintAction {
+) -> ResolvedSide {
     let space_name = if fill {
         &gs.fill_color_space
     } else {
@@ -969,74 +1564,106 @@ fn tint_for_ink(
         PaintAction::Paint(0.0)
     };
 
-    let resolved = resolve_color_space(space_name, color_spaces, resources, doc);
-    match resolved {
+    let space = resolve_color_space(space_name, color_spaces, resources, doc);
+    // A calibrated, Lab or Indexed colour takes the plates as the colour it
+    // resolves to (§8.6.5.2-4, §8.6.6.3); the graphics state's device
+    // colours describe the original, not it.
+    let normalised = space.to_plate_space(components, 0);
+    let from_device = normalised.is_none();
+    let (resolved, owned) = match normalised {
+        Some((plate_space, comps)) => (plate_space, comps),
+        None => (space, components.to_vec()),
+    };
+    let components: &[f32] = &owned;
+    let plates = match resolved {
         ResolvedSpace::Cmyk | ResolvedSpace::IccCmyk => {
-            let cmyk_state = if fill {
+            let cmyk_state = if !from_device {
+                None
+            } else if fill {
                 gs.fill_color_cmyk
             } else {
                 gs.stroke_color_cmyk
             };
-            let (c, m, y, k) = if let Some(v) = cmyk_state {
-                v
+            let cmyk = if let Some((c, m, y, k)) = cmyk_state {
+                Some([c, m, y, k])
             } else if components.len() >= 4 {
-                (components[0], components[1], components[2], components[3])
+                Some([components[0], components[1], components[2], components[3]])
             } else {
-                return PaintAction::Skip;
+                None
             };
-            let tint = match target_ink {
-                "Cyan" => c,
-                "Magenta" => m,
-                "Yellow" => y,
-                "Black" => k,
-                // Spot plate — not in DeviceCMYK's colorant set.
-                _ => return other_plate_action,
-            };
-            // §11.7.4 OPM=1 nonzero overprint: zero source components on
-            // DeviceCMYK are treated as "not specified" — leave the
-            // matching plate untouched. OPM=0 (default) paints zero,
-            // which erases (knocks out) the plate.
-            if overprint && opm == 1 && tint == 0.0 {
-                PaintAction::Skip
-            } else {
-                PaintAction::Paint(tint)
+            match cmyk {
+                // §11.7.4 OPM=1 nonzero overprint: zero source components on
+                // DeviceCMYK are treated as "not specified" — leave the
+                // matching plate untouched. OPM=0 (default) paints zero,
+                // which erases (knocks out) the plate.
+                Some(cmyk) => SidePlates::Process {
+                    cmyk,
+                    zero_untouched: overprint && opm == 1,
+                },
+                None => SidePlates::Nothing,
             }
         },
-        ResolvedSpace::Rgb
-        | ResolvedSpace::Gray
-        | ResolvedSpace::IccRgb
-        | ResolvedSpace::IccGray => {
-            // §11.7.4: overprint is a separation-space concept. RGB / Gray
-            // sources do not route to ink plates at all. Converting them
-            // would require a tint transform and is intentionally not done.
-            PaintAction::Skip
+        ResolvedSpace::Gray => {
+            // §10.3.3: a gray level "shall be" the CMYK colour c = m = y = 0,
+            // k = 1.0 - gray: gray ink is black ink only, as the composite
+            // path's sidecar separates it. Converting it as RGB made a rich
+            // black that inked the cyan, magenta and yellow plates too.
+            let gray = match components {
+                [g, ..] => *g,
+                _ => {
+                    let (r, g, b) = if fill {
+                        gs.fill_color_rgb
+                    } else {
+                        gs.stroke_color_rgb
+                    };
+                    (r + g + b) / 3.0
+                },
+            };
+            SidePlates::Process {
+                cmyk: [0.0, 0.0, 0.0, (1.0 - gray).clamp(0.0, 1.0)],
+                zero_untouched: false,
+            }
+        },
+        ResolvedSpace::Rgb | ResolvedSpace::IccRgb | ResolvedSpace::IccGray => {
+            // §10.3.4–§10.3.5: an RGB colour painted on a CMYK device is
+            // converted to process colorants — the conversion the composite
+            // path takes, so a page separates alike with or without
+            // transparency. A calibrated (ICCBased) gray goes the same way,
+            // through colour management, as RGB with equal components.
+            let rgb = match components {
+                [r, g, b, ..] => (*r, *g, *b),
+                [g] => (*g, *g, *g),
+                _ if fill => gs.fill_color_rgb,
+                _ => gs.stroke_color_rgb,
+            };
+            let (c, m, y, k) = PLATE_ICC_TRANSFORMS.with(|icc| {
+                crate::rendering::page_renderer::device_rgb_to_process(rgb, gs, doc, icc)
+            });
+            SidePlates::Process {
+                cmyk: [c, m, y, k],
+                zero_untouched: false,
+            }
         },
         ResolvedSpace::Separation(ink) => {
             // §8.6.6.4: /All paints to every plate; /None paints nothing.
             if components.is_empty() || ink == "None" {
-                return PaintAction::Skip;
-            }
-            if ink == "All" {
-                return PaintAction::Paint(components[0]);
-            }
-            if ink == target_ink {
-                PaintAction::Paint(components[0])
+                SidePlates::Nothing
+            } else if ink == "All" {
+                SidePlates::All(components[0])
             } else {
-                other_plate_action
+                SidePlates::Separation(ink, components[0])
             }
         },
-        ResolvedSpace::DeviceN(names) => {
-            for (i, n) in names.iter().enumerate() {
-                if n == "None" {
-                    continue;
-                }
-                if (n == "All" || n == target_ink) && i < components.len() {
-                    return PaintAction::Paint(components[i]);
-                }
-            }
-            other_plate_action
-        },
-        ResolvedSpace::Unknown => PaintAction::Skip,
+        ResolvedSpace::DeviceN(names) => SidePlates::DeviceN(names, components.to_vec()),
+        ResolvedSpace::CalGray
+        | ResolvedSpace::CalRgb
+        | ResolvedSpace::Lab { .. }
+        | ResolvedSpace::Indexed { .. }
+        | ResolvedSpace::Unknown => SidePlates::Nothing,
+    };
+    ResolvedSide {
+        plates,
+        other: other_plate_action,
     }
 }
 
@@ -1114,7 +1741,7 @@ fn logical_color_for_side<'a>(
 
 /// Dispatch a single paint operation through the resolution pipeline
 /// and the [`SeparationBackend`]. Used for the spot / DeviceN / ICCBased
-/// cases the inline `tint_for_ink` path can't resolve (notably Type-4
+/// cases the inline `resolve_side` path can't resolve (notably Type-4
 /// tint transforms on Separation/DeviceN sources). Returns `true` on a
 /// successful pipeline dispatch; `false` if the colour can't be made
 /// into a logical colour (caller falls back to the inline path).
@@ -1210,7 +1837,7 @@ fn paint_through_pipeline(
 
 /// Decide whether the current paint at `gs.{fill,stroke}_color_space`
 /// should route through the [`ResolutionPipeline`] or stay on the
-/// inline `tint_for_ink` fast path.
+/// inline `resolve_side` fast path.
 ///
 /// The pipeline is the only path that handles Type-4 tint transforms,
 /// Separation reserved colorant names (`/All`, `/None`), and the OPM=1
@@ -1266,7 +1893,47 @@ struct SeparationContext<'a> {
     /// computes its baseline. Without this the plates counted ink for layers
     /// the page render omits, so the two disagreed about the same page.
     excluded_layers: &'a HashSet<String>,
+    /// The glyph silhouettes shown in a clipping render mode (Tr 4-7) since
+    /// `BT`, as alpha coverage; intersected into the clip at `ET` (§9.3.6).
+    text_clip: Option<Pixmap>,
+    /// The clip levels alive across all frames of the walk: a Form XObject starts
+    /// a stack of its own, so the cap on how many masks are kept is counted here,
+    /// over the whole render, and not per frame.
+    clip_levels: usize,
+    /// How many Form XObjects the walk is inside of at this moment.
+    form_depth: u32,
+    /// Forms drawn so far in this render, against [`MAX_FORMS_DRAWN`].
+    forms_drawn: u32,
+    /// The forms being drawn now, innermost last: a form already on this stack is
+    /// not drawn inside itself (ISO 32000-1 8.10.1: a form shall not invoke itself).
+    active_forms: Vec<ObjectRef>,
+    /// Whether a skipped form has been reported: one report per render.
+    form_skip_reported: bool,
+    /// How many Type 3 glyph descriptions the walk is inside of at this moment.
+    type3_depth: u32,
+    /// Type 3 glyph descriptions run so far in this render, against
+    /// [`MAX_TYPE3_GLYPHS_DRAWN`](super::page_renderer::MAX_TYPE3_GLYPHS_DRAWN).
+    type3_glyphs_drawn: u32,
+    /// Whether the spent Type 3 budget has been reported: once per render.
+    type3_budget_reported: bool,
+    /// Whether a Type 3 glyph nested past the depth bound has been reported.
+    type3_depth_reported: bool,
+    /// The fonts of the resources walked so far, by object, parsed once:
+    /// `Some` (the parsed font and its dictionary) for a Type 3 font, `None`
+    /// for any other.
+    type3_fonts: HashMap<ObjectRef, Option<(Arc<FontInfo>, Arc<Object>)>>,
+    /// The page's resources, where a name a form's own resources do not define
+    /// is looked up, as the composite renderer looks it up.
+    page_resources: &'a Object,
 }
+
+/// How many Form XObject invocations one plate render draws in all (ours; ISO
+/// 32000-1 Annex C sets none). Depth alone does not bound the work: a form that
+/// invokes two others, to a depth of sixteen, is 2^16 invocations of the deepest
+/// one. Each invocation costs a clip mask of the page's size for its /BBox (about
+/// 4 ms in a debug build), so the bound is a few seconds of work in a release
+/// build; a page of map symbols or icons draws a few thousand forms.
+const MAX_FORMS_DRAWN: u32 = 10_000;
 
 /// Color state tracked alongside the graphics state for separation rendering.
 #[derive(Clone, Debug)]
@@ -1305,6 +1972,9 @@ fn initial_components_for_space(
             let n = names.len().max(1);
             (vec![1.0; n], None)
         },
+        // §8.6.4.2: CalGray, Lab and Indexed start at 0 in each component (Lab's a*, b* at 0 too); CalRGB at 0 0 0.
+        ResolvedSpace::CalGray | ResolvedSpace::Indexed { .. } => (vec![0.0], None),
+        ResolvedSpace::CalRgb | ResolvedSpace::Lab { .. } => (vec![0.0, 0.0, 0.0], None),
         ResolvedSpace::Unknown => (Vec::new(), None),
     }
 }
@@ -1342,6 +2012,7 @@ fn execute_separation_operators(
     color_spaces: &HashMap<String, Object>,
     inherited: Option<&InheritedState>,
     target_inks: &[&str],
+    initial_clip: Option<Arc<Mask>>,
 ) -> Result<()> {
     debug_assert_eq!(pixmaps.len(), target_inks.len());
     let mut gs_stack = GraphicsStateStack::new();
@@ -1379,7 +2050,9 @@ fn execute_separation_operators(
     let mut color_state_stack: Vec<SeparationColorState> = vec![initial_cs];
     let mut current_path = PathBuilder::new();
     let mut pending_clip: Option<(tiny_skia::Path, FillRule)> = None;
-    let mut clip_stack: Vec<Option<Mask>> = vec![None];
+    // §8.10.1: a form (or a Type 3 glyph) is painted under the clip in force
+    // where it is invoked; its own clips intersect that one.
+    let mut clip_stack: Vec<Option<std::sync::Arc<Mask>>> = vec![initial_clip];
     let mut in_text_object = false;
 
     // Pre-resolve ExtGState for the gs cache.
@@ -1409,7 +2082,7 @@ fn execute_separation_operators(
     let pixmap_height = pixmaps.first().map(|p| p.height()).unwrap_or(0);
 
     // Pipeline-driven dispatch state. The pipeline replaces the inline
-    // `tint_for_ink` decision tree for Separation / DeviceN / ICCBased
+    // `resolve_side` decision tree for Separation / DeviceN / ICCBased
     // sources — it's the only path that evaluates Type-4 tint
     // transforms, honours §8.6.6.3 `/All` and `/None`, and routes via
     // the §11.7.4 / §11.7.4.3 InkRouter rules. Process colour direct
@@ -1507,6 +2180,7 @@ fn execute_separation_operators(
                     .unwrap_or_else(SeparationColorState::new);
                 color_state_stack.push(cs);
                 clip_stack.push(clip_stack.last().cloned().unwrap_or(None));
+                ctx.clip_levels += 1;
             },
             Operator::RestoreState => {
                 gs_stack.restore();
@@ -1515,6 +2189,7 @@ fn execute_separation_operators(
                 }
                 if clip_stack.len() > 1 {
                     clip_stack.pop();
+                    ctx.clip_levels = ctx.clip_levels.saturating_sub(1);
                 }
             },
 
@@ -1635,8 +2310,9 @@ fn execute_separation_operators(
                 }
             },
 
+            // §8.4.3.2: a width below 0 is forced into range (Annex C).
             Operator::SetLineWidth { width } => {
-                gs_stack.current_mut().line_width = *width;
+                gs_stack.current_mut().line_width = width.max(0.0);
             },
             Operator::SetLineCap { cap_style } => {
                 gs_stack.current_mut().line_cap = *cap_style;
@@ -1648,7 +2324,7 @@ fn execute_separation_operators(
                 gs_stack.current_mut().miter_limit = *limit;
             },
             Operator::SetDash { array, phase } => {
-                gs_stack.current_mut().dash_pattern = (array.clone(), *phase);
+                gs_stack.current_mut().set_dash_pattern(array, *phase);
             },
             Operator::SetRenderingIntent { intent } => {
                 // §10.7.3 — mirror the composite renderer's dispatch.
@@ -1713,20 +2389,12 @@ fn execute_separation_operators(
                 if matches!(op, Operator::CloseAndStroke) {
                     current_path.close();
                 }
-                apply_separation_clip(
-                    &mut pending_clip,
-                    &mut clip_stack,
-                    pixmap_width,
-                    pixmap_height,
-                    base_transform,
-                    &gs_stack,
-                );
                 if let Some(path) = current_path.finish() {
                     let gs = gs_stack.current();
                     let empty = SeparationColorState::new();
                     let cs = color_state_stack.last().unwrap_or(&empty);
                     let transform = combine_transforms(base_transform, &gs.ctm);
-                    let clip = clip_stack.last().and_then(|c| c.as_ref());
+                    let clip = clip_stack.last().and_then(|c| c.as_deref());
                     if side_uses_pipeline(false, gs, color_spaces, resources, ctx.doc) {
                         paint_through_pipeline(
                             false,
@@ -1745,17 +2413,24 @@ fn execute_separation_operators(
                             &mut backend,
                         )?;
                     } else {
+                        let side = resolve_side(
+                            false,
+                            gs,
+                            color_spaces,
+                            resources,
+                            ctx.doc,
+                            &cs.fill_components,
+                            &cs.stroke_components,
+                        );
+                        let bbox =
+                            paint_box(&path, transform, Some((gs.line_width, gs.miter_limit)));
+                        plate_paint_begins();
                         for (i, &ink) in target_inks.iter().enumerate() {
-                            if let PaintAction::Paint(tint) = tint_for_ink(
-                                false,
-                                gs,
-                                color_spaces,
-                                resources,
-                                ctx.doc,
-                                ink,
-                                &cs.fill_components,
-                                &cs.stroke_components,
-                            ) {
+                            if let Some(tint) = side
+                                .route(ink)
+                                .tint()
+                                .filter(|&t| plate_visit(ink, t, bbox))
+                            {
                                 stroke_separation(
                                     &mut pixmaps[i],
                                     &path,
@@ -1768,23 +2443,27 @@ fn execute_separation_operators(
                         }
                     }
                 }
+                // ISO 32000-1 §8.5.4: `W` / `W*` take effect once the painting
+                // operator has painted, so the new clip is applied after the
+                // paint above used the clip that was in force before it.
+                apply_separation_clip(
+                    &mut pending_clip,
+                    &mut clip_stack,
+                    ctx.clip_levels + 1,
+                    pixmap_width,
+                    pixmap_height,
+                    base_transform,
+                    &gs_stack,
+                );
                 current_path = PathBuilder::new();
             },
             Operator::Fill => {
-                apply_separation_clip(
-                    &mut pending_clip,
-                    &mut clip_stack,
-                    pixmap_width,
-                    pixmap_height,
-                    base_transform,
-                    &gs_stack,
-                );
                 if let Some(path) = current_path.finish() {
                     let gs = gs_stack.current();
                     let empty = SeparationColorState::new();
                     let cs = color_state_stack.last().unwrap_or(&empty);
                     let transform = combine_transforms(base_transform, &gs.ctm);
-                    let clip = clip_stack.last().and_then(|c| c.as_ref());
+                    let clip = clip_stack.last().and_then(|c| c.as_deref());
                     if side_uses_pipeline(true, gs, color_spaces, resources, ctx.doc) {
                         paint_through_pipeline(
                             true,
@@ -1803,17 +2482,23 @@ fn execute_separation_operators(
                             &mut backend,
                         )?;
                     } else {
+                        let side = resolve_side(
+                            true,
+                            gs,
+                            color_spaces,
+                            resources,
+                            ctx.doc,
+                            &cs.fill_components,
+                            &cs.stroke_components,
+                        );
+                        let bbox = paint_box(&path, transform, None);
+                        plate_paint_begins();
                         for (i, &ink) in target_inks.iter().enumerate() {
-                            if let PaintAction::Paint(tint) = tint_for_ink(
-                                true,
-                                gs,
-                                color_spaces,
-                                resources,
-                                ctx.doc,
-                                ink,
-                                &cs.fill_components,
-                                &cs.stroke_components,
-                            ) {
+                            if let Some(tint) = side
+                                .route(ink)
+                                .tint()
+                                .filter(|&t| plate_visit(ink, t, bbox))
+                            {
                                 fill_separation(
                                     &mut pixmaps[i],
                                     &path,
@@ -1826,23 +2511,27 @@ fn execute_separation_operators(
                         }
                     }
                 }
+                // ISO 32000-1 §8.5.4: `W` / `W*` take effect once the painting
+                // operator has painted, so the new clip is applied after the
+                // paint above used the clip that was in force before it.
+                apply_separation_clip(
+                    &mut pending_clip,
+                    &mut clip_stack,
+                    ctx.clip_levels + 1,
+                    pixmap_width,
+                    pixmap_height,
+                    base_transform,
+                    &gs_stack,
+                );
                 current_path = PathBuilder::new();
             },
             Operator::FillEvenOdd => {
-                apply_separation_clip(
-                    &mut pending_clip,
-                    &mut clip_stack,
-                    pixmap_width,
-                    pixmap_height,
-                    base_transform,
-                    &gs_stack,
-                );
                 if let Some(path) = current_path.finish() {
                     let gs = gs_stack.current();
                     let empty = SeparationColorState::new();
                     let cs = color_state_stack.last().unwrap_or(&empty);
                     let transform = combine_transforms(base_transform, &gs.ctm);
-                    let clip = clip_stack.last().and_then(|c| c.as_ref());
+                    let clip = clip_stack.last().and_then(|c| c.as_deref());
                     if side_uses_pipeline(true, gs, color_spaces, resources, ctx.doc) {
                         paint_through_pipeline(
                             true,
@@ -1861,17 +2550,23 @@ fn execute_separation_operators(
                             &mut backend,
                         )?;
                     } else {
+                        let side = resolve_side(
+                            true,
+                            gs,
+                            color_spaces,
+                            resources,
+                            ctx.doc,
+                            &cs.fill_components,
+                            &cs.stroke_components,
+                        );
+                        let bbox = paint_box(&path, transform, None);
+                        plate_paint_begins();
                         for (i, &ink) in target_inks.iter().enumerate() {
-                            if let PaintAction::Paint(tint) = tint_for_ink(
-                                true,
-                                gs,
-                                color_spaces,
-                                resources,
-                                ctx.doc,
-                                ink,
-                                &cs.fill_components,
-                                &cs.stroke_components,
-                            ) {
+                            if let Some(tint) = side
+                                .route(ink)
+                                .tint()
+                                .filter(|&t| plate_visit(ink, t, bbox))
+                            {
                                 fill_separation(
                                     &mut pixmaps[i],
                                     &path,
@@ -1884,23 +2579,27 @@ fn execute_separation_operators(
                         }
                     }
                 }
-                current_path = PathBuilder::new();
-            },
-            Operator::FillStroke | Operator::CloseFillStroke => {
+                // ISO 32000-1 §8.5.4: `W` / `W*` take effect once the painting
+                // operator has painted, so the new clip is applied after the
+                // paint above used the clip that was in force before it.
                 apply_separation_clip(
                     &mut pending_clip,
                     &mut clip_stack,
+                    ctx.clip_levels + 1,
                     pixmap_width,
                     pixmap_height,
                     base_transform,
                     &gs_stack,
                 );
+                current_path = PathBuilder::new();
+            },
+            Operator::FillStroke | Operator::CloseFillStroke => {
                 if let Some(path) = current_path.finish() {
                     let gs = gs_stack.current();
                     let empty = SeparationColorState::new();
                     let cs = color_state_stack.last().unwrap_or(&empty);
                     let transform = combine_transforms(base_transform, &gs.ctm);
-                    let clip = clip_stack.last().and_then(|c| c.as_ref());
+                    let clip = clip_stack.last().and_then(|c| c.as_deref());
                     // Fill side.
                     if side_uses_pipeline(true, gs, color_spaces, resources, ctx.doc) {
                         paint_through_pipeline(
@@ -1920,17 +2619,23 @@ fn execute_separation_operators(
                             &mut backend,
                         )?;
                     } else {
+                        let side = resolve_side(
+                            true,
+                            gs,
+                            color_spaces,
+                            resources,
+                            ctx.doc,
+                            &cs.fill_components,
+                            &cs.stroke_components,
+                        );
+                        let bbox = paint_box(&path, transform, None);
+                        plate_paint_begins();
                         for (i, &ink) in target_inks.iter().enumerate() {
-                            if let PaintAction::Paint(tint) = tint_for_ink(
-                                true,
-                                gs,
-                                color_spaces,
-                                resources,
-                                ctx.doc,
-                                ink,
-                                &cs.fill_components,
-                                &cs.stroke_components,
-                            ) {
+                            if let Some(tint) = side
+                                .route(ink)
+                                .tint()
+                                .filter(|&t| plate_visit(ink, t, bbox))
+                            {
                                 fill_separation(
                                     &mut pixmaps[i],
                                     &path,
@@ -1961,17 +2666,24 @@ fn execute_separation_operators(
                             &mut backend,
                         )?;
                     } else {
+                        let side = resolve_side(
+                            false,
+                            gs,
+                            color_spaces,
+                            resources,
+                            ctx.doc,
+                            &cs.fill_components,
+                            &cs.stroke_components,
+                        );
+                        let bbox =
+                            paint_box(&path, transform, Some((gs.line_width, gs.miter_limit)));
+                        plate_paint_begins();
                         for (i, &ink) in target_inks.iter().enumerate() {
-                            if let PaintAction::Paint(tint) = tint_for_ink(
-                                false,
-                                gs,
-                                color_spaces,
-                                resources,
-                                ctx.doc,
-                                ink,
-                                &cs.fill_components,
-                                &cs.stroke_components,
-                            ) {
+                            if let Some(tint) = side
+                                .route(ink)
+                                .tint()
+                                .filter(|&t| plate_visit(ink, t, bbox))
+                            {
                                 stroke_separation(
                                     &mut pixmaps[i],
                                     &path,
@@ -1984,23 +2696,27 @@ fn execute_separation_operators(
                         }
                     }
                 }
-                current_path = PathBuilder::new();
-            },
-            Operator::FillStrokeEvenOdd | Operator::CloseFillStrokeEvenOdd => {
+                // ISO 32000-1 §8.5.4: `W` / `W*` take effect once the painting
+                // operator has painted, so the new clip is applied after the
+                // paint above used the clip that was in force before it.
                 apply_separation_clip(
                     &mut pending_clip,
                     &mut clip_stack,
+                    ctx.clip_levels + 1,
                     pixmap_width,
                     pixmap_height,
                     base_transform,
                     &gs_stack,
                 );
+                current_path = PathBuilder::new();
+            },
+            Operator::FillStrokeEvenOdd | Operator::CloseFillStrokeEvenOdd => {
                 if let Some(path) = current_path.finish() {
                     let gs = gs_stack.current();
                     let empty = SeparationColorState::new();
                     let cs = color_state_stack.last().unwrap_or(&empty);
                     let transform = combine_transforms(base_transform, &gs.ctm);
-                    let clip = clip_stack.last().and_then(|c| c.as_ref());
+                    let clip = clip_stack.last().and_then(|c| c.as_deref());
                     // Fill side.
                     if side_uses_pipeline(true, gs, color_spaces, resources, ctx.doc) {
                         paint_through_pipeline(
@@ -2020,17 +2736,23 @@ fn execute_separation_operators(
                             &mut backend,
                         )?;
                     } else {
+                        let side = resolve_side(
+                            true,
+                            gs,
+                            color_spaces,
+                            resources,
+                            ctx.doc,
+                            &cs.fill_components,
+                            &cs.stroke_components,
+                        );
+                        let bbox = paint_box(&path, transform, None);
+                        plate_paint_begins();
                         for (i, &ink) in target_inks.iter().enumerate() {
-                            if let PaintAction::Paint(tint) = tint_for_ink(
-                                true,
-                                gs,
-                                color_spaces,
-                                resources,
-                                ctx.doc,
-                                ink,
-                                &cs.fill_components,
-                                &cs.stroke_components,
-                            ) {
+                            if let Some(tint) = side
+                                .route(ink)
+                                .tint()
+                                .filter(|&t| plate_visit(ink, t, bbox))
+                            {
                                 fill_separation(
                                     &mut pixmaps[i],
                                     &path,
@@ -2061,17 +2783,24 @@ fn execute_separation_operators(
                             &mut backend,
                         )?;
                     } else {
+                        let side = resolve_side(
+                            false,
+                            gs,
+                            color_spaces,
+                            resources,
+                            ctx.doc,
+                            &cs.fill_components,
+                            &cs.stroke_components,
+                        );
+                        let bbox =
+                            paint_box(&path, transform, Some((gs.line_width, gs.miter_limit)));
+                        plate_paint_begins();
                         for (i, &ink) in target_inks.iter().enumerate() {
-                            if let PaintAction::Paint(tint) = tint_for_ink(
-                                false,
-                                gs,
-                                color_spaces,
-                                resources,
-                                ctx.doc,
-                                ink,
-                                &cs.fill_components,
-                                &cs.stroke_components,
-                            ) {
+                            if let Some(tint) = side
+                                .route(ink)
+                                .tint()
+                                .filter(|&t| plate_visit(ink, t, bbox))
+                            {
                                 stroke_separation(
                                     &mut pixmaps[i],
                                     &path,
@@ -2084,12 +2813,25 @@ fn execute_separation_operators(
                         }
                     }
                 }
+                // ISO 32000-1 §8.5.4: `W` / `W*` take effect once the painting
+                // operator has painted, so the new clip is applied after the
+                // paint above used the clip that was in force before it.
+                apply_separation_clip(
+                    &mut pending_clip,
+                    &mut clip_stack,
+                    ctx.clip_levels + 1,
+                    pixmap_width,
+                    pixmap_height,
+                    base_transform,
+                    &gs_stack,
+                );
                 current_path = PathBuilder::new();
             },
             Operator::EndPath => {
                 apply_separation_clip(
                     &mut pending_clip,
                     &mut clip_stack,
+                    ctx.clip_levels + 1,
                     pixmap_width,
                     pixmap_height,
                     base_transform,
@@ -2098,26 +2840,76 @@ fn execute_separation_operators(
                 current_path = PathBuilder::new();
             },
 
+            // A clipping path made of a single `m` is empty, not absent.
+            //
+            // ISO 32000-1:2008 §8.5.3.3.1: "A single-point open subpath
+            // (specified by a trailing m operator) shall produce no output",
+            // and §8.5.4 sets the clip to the *intersection* of the current
+            // clip with the new path — an intersection with an empty region is
+            // empty, never "leave the old clip alone". `PathBuilder::finish`
+            // rejects a lone move-to and returns `None`, and reading that as
+            // "no clip was asked for" leaves the previous, far larger clip in
+            // force; a following unbounded `sh` then floods it.
+            //
+            // The RGB renderer received this in an earlier report and this one did not, so
+            // the ink plates disagreed with the page on every document
+            // carrying such a clip — 66 of 3,485 in the measurement that issue
+            // recorded. Same helper, so the two cannot diverge again.
             Operator::ClipNonZero => {
                 if let Some(path) = current_path.clone().finish() {
                     pending_clip = Some((path, FillRule::Winding));
+                } else if let Some(empty) =
+                    crate::rendering::page_renderer::degenerate_clip_path(&current_path)
+                {
+                    pending_clip = Some((empty, FillRule::Winding));
                 }
             },
             Operator::ClipEvenOdd => {
                 if let Some(path) = current_path.clone().finish() {
                     pending_clip = Some((path, FillRule::EvenOdd));
+                } else if let Some(empty) =
+                    crate::rendering::page_renderer::degenerate_clip_path(&current_path)
+                {
+                    pending_clip = Some((empty, FillRule::EvenOdd));
                 }
             },
 
             // Text object
             Operator::BeginText => {
                 in_text_object = true;
+                ctx.text_clip = None;
                 let gs = gs_stack.current_mut();
                 gs.text_matrix = Matrix::identity();
                 gs.text_line_matrix = Matrix::identity();
             },
             Operator::EndText => {
                 in_text_object = false;
+                // §9.3.6: the outlines shown in modes 4-7 become the clip, the
+                // intersection with the clip in force. Glyphs with no outline
+                // leave it unchanged.
+                if let Some(coverage) = ctx.text_clip.take() {
+                    let data = coverage.data();
+                    let depth = ctx.clip_levels + 1;
+                    let may_clip = match clip_stack.last_mut() {
+                        Some(slot) => {
+                            may_take_new_clip_mask(slot, depth, coverage.width(), coverage.height())
+                        },
+                        None => false,
+                    };
+                    if may_clip && data.as_chunks::<4>().0.iter().any(|px| px[3] != 0) {
+                        if let Some(mut mask) = Mask::new(coverage.width(), coverage.height()) {
+                            let current = clip_stack.last().and_then(|c| c.as_deref());
+                            for (i, d) in mask.data_mut().iter_mut().enumerate() {
+                                let text = u16::from(data[i * 4 + 3]);
+                                let clip = current.map_or(255, |c| u16::from(c.data()[i]));
+                                *d = (text * clip / 255) as u8;
+                            }
+                            if let Some(slot) = clip_stack.last_mut() {
+                                *slot = Some(std::sync::Arc::new(mask));
+                            }
+                        }
+                    }
+                }
             },
 
             // Text state
@@ -2212,7 +3004,10 @@ fn execute_separation_operators(
             },
             Operator::TJ { array } => {
                 if in_text_object {
-                    let advance = render_tj_to_plate(
+                    // `render_tj_to_plate` moves the text matrix element by
+                    // element; applying its total again advanced every TJ
+                    // twice.
+                    render_tj_to_plate(
                         pixmaps,
                         array,
                         base_transform,
@@ -2224,7 +3019,6 @@ fn execute_separation_operators(
                         clip_stack.last().and_then(|c| c.as_ref()),
                         target_inks,
                     )?;
-                    gs_stack.current_mut().advance_text_matrix(advance);
                 }
             },
             Operator::Quote { text } => {
@@ -2319,11 +3113,38 @@ fn execute_separation_operators(
                                             color_spaces,
                                             resources,
                                             ctx,
-                                            clip_stack.last().and_then(|c| c.as_ref()),
+                                            clip_stack.last().and_then(|c| c.as_deref()),
                                             target_inks,
                                         )?;
                                     } else if subtype == "Form" {
                                         let xobj_ref = xobj_ref_obj.as_reference();
+                                        // A form that reaches itself, one nested too deep, or
+                                        // one past the render's budget is not drawn, and the
+                                        // render says so once. Decided before the stream is
+                                        // decoded or parsed.
+                                        let refusal = if xobj_ref
+                                            .is_some_and(|r| ctx.active_forms.contains(&r))
+                                        {
+                                            Some("a form XObject that invokes itself is not drawn inside itself")
+                                        } else if ctx.form_depth
+                                            >= super::page_renderer::MAX_FORM_DEPTH
+                                        {
+                                            Some("a form XObject nested past the depth that is drawn is not drawn")
+                                        } else if ctx.forms_drawn >= MAX_FORMS_DRAWN {
+                                            Some("a form XObject past the number a plate render draws is not drawn")
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(why) = refusal {
+                                            if !ctx.form_skip_reported {
+                                                ctx.form_skip_reported = true;
+                                                super::page_renderer::report_skipped(
+                                                    why.to_string(),
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                        ctx.forms_drawn += 1;
                                         let stream_data = if let Some(r) = xobj_ref {
                                             ctx.doc.decode_stream_with_encryption(&xobj, r)?
                                         } else {
@@ -2341,7 +3162,7 @@ fn execute_separation_operators(
                                         let mut merged_cs = color_spaces.clone();
                                         merged_cs.extend(form_cs);
 
-                                        let form_matrix = parse_form_matrix(dict);
+                                        let form_matrix = parse_form_matrix(dict, ctx.doc);
                                         let gs = gs_stack.current();
                                         let combined = combine_transforms(base_transform, &gs.ctm)
                                             .pre_concat(form_matrix);
@@ -2362,8 +3183,15 @@ fn execute_separation_operators(
                                             overprint_mode: gs.overprint_mode,
                                         };
 
-                                        let form_ops = parse_content_stream(&stream_data)?;
-                                        execute_separation_operators(
+                                        // Table 95: after /Matrix, the form is
+                                        // clipped to /BBox (§7.3.10: it may be
+                                        // indirect) — the box as a `re W n` clip
+                                        // ahead of the form's own operators.
+                                        let mut form_ops = form_bbox_clip_ops(dict, ctx.doc);
+                                        form_ops.extend(parse_content_stream(&stream_data)?);
+                                        ctx.form_depth += 1;
+                                        ctx.active_forms.extend(xobj_ref);
+                                        let drawn = execute_separation_operators(
                                             pixmaps,
                                             combined,
                                             &form_ops,
@@ -2372,7 +3200,13 @@ fn execute_separation_operators(
                                             &merged_cs,
                                             Some(&inherited),
                                             target_inks,
-                                        )?;
+                                            clip_stack.last().cloned().flatten(),
+                                        );
+                                        ctx.form_depth -= 1;
+                                        if xobj_ref.is_some() {
+                                            ctx.active_forms.pop();
+                                        }
+                                        drawn?;
                                     }
                                 }
                             }
@@ -2384,6 +3218,8 @@ fn execute_separation_operators(
             _ => {},
         }
     }
+    // Levels this frame left open (a stream may end inside `q`).
+    ctx.clip_levels = ctx.clip_levels.saturating_sub(clip_stack.len() - 1);
     Ok(())
 }
 
@@ -2393,12 +3229,8 @@ fn execute_separation_operators(
 /// reuse the standard [`TextRasterizer`]. This preserves glyph shape,
 /// kerning, and anti-aliasing — the same fidelity as the page renderer.
 ///
-/// The returned advance is shared across all plates (the rasteriser is
-/// deterministic for a given font/text/state, so each plate's advance
-/// agrees) — we use the last computed value, matching the single-plate
-/// behaviour. If no plate is touched (every plate's [`PaintAction`] is
-/// `Skip`, or render mode 3) the advance is computed from the font
-/// metrics so the text matrix still progresses correctly.
+/// The returned advance is the string's §9.4.4 displacement, measured from
+/// the font metrics and the text state, the same whichever plates paint.
 #[allow(clippy::too_many_arguments)]
 fn render_text_to_plate(
     pixmaps: &mut [Pixmap],
@@ -2409,45 +3241,122 @@ fn render_text_to_plate(
     color_spaces: &HashMap<String, Object>,
     resources: &Object,
     ctx: &mut SeparationContext<'_>,
-    clip: Option<&Mask>,
+    clip: Option<&Arc<Mask>>,
     target_inks: &[&str],
 ) -> Result<f32> {
     let gs = gs_stack.current();
     let empty = SeparationColorState::new();
     let cs = color_state_stack.last().unwrap_or(&empty);
+    let transform = combine_transforms(base_transform, &gs.ctm);
+
+    // §9.6.5: a Type 3 glyph is a content stream, run here as the page
+    // renderer runs it; the text rasteriser has no outline for it. The font is
+    // the one the resources of the stream being walked name (§8.10.1: a form's
+    // own resources, when it has them), not the page's font of that name.
+    if let Some((font_info, font_dict)) = type3_font_of(gs, resources, ctx) {
+        let gs = gs.clone();
+        let cs = cs.clone();
+        render_type3_to_plates(
+            pixmaps,
+            text,
+            base_transform,
+            &gs,
+            &cs,
+            color_spaces,
+            resources,
+            ctx,
+            target_inks,
+            clip.cloned(),
+            &font_info,
+            &font_dict,
+        )?;
+        return Ok(super::text_rasterizer::measure_text_bytes(text, &gs, Some(&font_info)));
+    }
+
+    // §9.3.6: modes 4-7 add the glyph outlines to the clip applied at ET,
+    // whatever the plates paint; the coverage is the glyphs filled opaque.
+    if gs.render_mode >= 4 {
+        if let Some(first) = pixmaps.first() {
+            if ctx.text_clip.is_none() {
+                ctx.text_clip = Pixmap::new(first.width(), first.height());
+            }
+            if let Some(scratch) = ctx.text_clip.as_mut() {
+                let mut cov = gs.clone();
+                cov.render_mode = 0;
+                cov.fill_alpha = 1.0;
+                cov.fill_color_rgb = (0.0, 0.0, 0.0);
+                cov.blend_mode = "Normal".to_string();
+                let _ = ctx.text_rasterizer.render_text(
+                    scratch, text, transform, &cov, None, resources, ctx.doc, None, ctx.fonts,
+                );
+            }
+        }
+    }
 
     // Render mode 3 = invisible text; mode 7 = clip-only, no paint (§9.3.6,
     // WS1.5). Both advance the text matrix but skip painting.
     if gs.render_mode == 3 || gs.render_mode == 7 {
-        return measure_text_advance(text, gs, ctx.fonts);
+        return Ok(ctx.text_rasterizer.measure_text(text, gs, ctx.fonts));
     }
 
-    let transform = combine_transforms(base_transform, &gs.ctm);
-    let mut painted_advance: Option<f32> = None;
-
-    for (i, &ink) in target_inks.iter().enumerate() {
-        let tint = match tint_for_ink(
-            true,
+    // §9.3.6: the render mode says which sides paint; each side reaches a
+    // plate with its own colour's share of that plate's ink (§11.7.4).
+    let fills = matches!(gs.render_mode, 0 | 2 | 4 | 6);
+    let strokes = matches!(gs.render_mode, 1 | 2 | 5 | 6);
+    let clips = gs.render_mode >= 4;
+    let resolve = |fill: bool| {
+        resolve_side(
+            fill,
             gs,
             color_spaces,
             resources,
             ctx.doc,
-            ink,
             &cs.fill_components,
             &cs.stroke_components,
-        ) {
-            PaintAction::Paint(t) => t,
-            PaintAction::Skip => continue,
-        };
+        )
+    };
+    let fill_side = fills.then(|| resolve(true));
+    let stroke_side = strokes.then(|| resolve(false));
+    let tint_of = |side: &Option<ResolvedSide>, ink: &str| match side.as_ref().map(|s| s.route(ink))
+    {
+        Some(PaintAction::Paint(t)) => Some(t),
+        _ => None,
+    };
+    plate_paint_begins();
+    for (i, &ink) in target_inks.iter().enumerate() {
+        let fill_tint = tint_of(&fill_side, ink);
+        let stroke_tint = tint_of(&stroke_side, ink);
+        // A knockout on both sides is one visit, as a paint on either is.
+        let visit = fill_tint
+            .into_iter()
+            .chain(stroke_tint)
+            .fold(None, |a: Option<f32>, t| Some(a.map_or(t, |a| a.max(t))));
+        if visit.is_some_and(|t| !plate_visit(ink, t, None)) {
+            continue;
+        }
+        // The sides that reach this plate, as a render mode of their own.
+        let mode = match (fill_tint.is_some(), stroke_tint.is_some()) {
+            (true, true) => 2,
+            (true, false) => 0,
+            (false, true) => 1,
+            (false, false) => continue,
+        } + if clips { 4 } else { 0 };
 
         // Build a faked-grayscale GraphicsState so the rasteriser paints in
         // (tint, tint, tint) which becomes the plate value in the R channel.
         let mut faux = gs.clone();
-        faux.fill_color_rgb = (tint, tint, tint);
+        faux.render_mode = mode;
+        if let Some(tint) = fill_tint {
+            faux.fill_color_rgb = (tint, tint, tint);
+        }
+        if let Some(tint) = stroke_tint {
+            faux.stroke_color_rgb = (tint, tint, tint);
+        }
         faux.fill_alpha = 1.0;
+        faux.stroke_alpha = 1.0;
         faux.blend_mode = "Normal".to_string();
 
-        let advance = ctx.text_rasterizer.render_text(
+        ctx.text_rasterizer.render_text(
             &mut pixmaps[i],
             text,
             transform,
@@ -2458,23 +3367,253 @@ fn render_text_to_plate(
             None,
             resources,
             ctx.doc,
-            clip,
+            clip.map(|c| c.as_ref()),
             ctx.fonts,
         )?;
-        painted_advance = Some(advance);
     }
 
-    match painted_advance {
-        Some(a) => Ok(a),
-        // No plate was touched by this text — still advance the matrix so
-        // subsequent glyphs land at the correct position.
-        None => measure_text_advance(text, gs, ctx.fonts),
+    // §9.4.4: the text position moves by the string's displacement whatever
+    // the plates paint. The painter's own advance does not follow a Type 3
+    // font's glyph widths, so a run that inked some plate put the next
+    // string short of its place.
+    Ok(ctx.text_rasterizer.measure_text(text, gs, ctx.fonts))
+}
+
+/// Run the glyph description of each code of `text`, in the Type 3 font of
+/// `gs`, into every target plate (ISO 32000-1:2008 §9.6.5), each glyph placed
+/// by §9.4.4's text rendering matrix and the font's `/FontMatrix`, as the
+/// composite renderer places it.
+///
+/// A `d1` glyph is a mask for the text's colour: it inherits the text's paint
+/// (the stroke colour for text that is only stroked, Tr 1 and 5; the fill
+/// colour otherwise) on both sides and its own colour operators are dropped,
+/// so each plate takes that colour's tint. A `d0` glyph starts from the text's
+/// colours and may set its own. Only render mode 3 hides a Type 3 glyph
+/// (§9.3.6). A glyph description nested past [`MAX_TYPE3_DEPTH`] levels is not
+/// run, and the render says so once.
+///
+/// [`MAX_TYPE3_DEPTH`]: super::page_renderer::MAX_TYPE3_DEPTH
+#[allow(clippy::too_many_arguments)]
+fn render_type3_to_plates(
+    pixmaps: &mut [Pixmap],
+    text: &[u8],
+    base_transform: Transform,
+    gs: &GraphicsState,
+    cs: &SeparationColorState,
+    color_spaces: &HashMap<String, Object>,
+    resources: &Object,
+    ctx: &mut SeparationContext<'_>,
+    target_inks: &[&str],
+    clip: Option<Arc<Mask>>,
+    font_info: &FontInfo,
+    font_dict: &Object,
+) -> Result<()> {
+    if gs.render_mode == 3 {
+        return Ok(());
     }
+    let doc = ctx.doc;
+    let Some(font_dict) = font_dict.as_dict() else {
+        return Ok(());
+    };
+    let char_procs_obj = font_dict
+        .get("CharProcs")
+        .and_then(|o| doc.resolve_object(o).ok());
+    let Some(char_procs) = char_procs_obj.as_ref().and_then(|o| o.as_dict()) else {
+        return Ok(());
+    };
+    if ctx.type3_depth >= super::page_renderer::MAX_TYPE3_DEPTH {
+        if !ctx.type3_depth_reported {
+            ctx.type3_depth_reported = true;
+            super::page_renderer::report_skipped(
+                "a Type 3 glyph nested past the depth that is drawn is not drawn on the plates"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    }
+    let font_matrix = super::page_renderer::type3_font_matrix(font_dict);
+    let font_resources = font_dict
+        .get("Resources")
+        .and_then(|o| doc.resolve_object(o).ok())
+        .unwrap_or_else(|| resources.clone());
+    let mut glyph_cs = color_spaces.clone();
+    glyph_cs.extend(load_color_spaces(doc, &font_resources)?);
+
+    let tm = &gs.text_matrix;
+    let combined_base = combine_transforms(base_transform, &gs.ctm)
+        .pre_concat(Transform::from_row(tm.a, tm.b, tm.c, tm.d, tm.e, tm.f));
+    let h_scale = gs.horizontal_scaling / 100.0;
+    // The text's paint, for a d1 glyph's fills and strokes alike.
+    let stroked_only = matches!(gs.render_mode, 1 | 5);
+    let (paint_space, paint_cmyk, paint_components) = if stroked_only {
+        (
+            gs.stroke_color_space.clone(),
+            gs.stroke_color_cmyk,
+            cs.stroke_components.clone(),
+        )
+    } else {
+        (gs.fill_color_space.clone(), gs.fill_color_cmyk, cs.fill_components.clone())
+    };
+
+    let mut x_cursor = 0.0f32;
+    for &code in text {
+        let glyph_adv =
+            font_info.get_glyph_width(u16::from(code)) * gs.font_size * font_info.font_matrix_a;
+        let budget = super::page_renderer::MAX_TYPE3_GLYPHS_DRAWN;
+        let stream = font_info
+            .diff_glyph_names
+            .get(&code)
+            .and_then(|name| char_procs.get(name));
+        // The budget is charged before the description is decoded or parsed.
+        let stream = stream.filter(|_| {
+            if ctx.type3_glyphs_drawn < budget {
+                ctx.type3_glyphs_drawn += 1;
+                return true;
+            }
+            if !ctx.type3_budget_reported {
+                ctx.type3_budget_reported = true;
+                super::page_renderer::report_skipped(format!(
+                    "the plate render's budget of {budget} Type 3 glyph descriptions is \
+                     spent; the remaining Type 3 glyphs are not drawn"
+                ));
+            }
+            false
+        });
+        let data =
+            stream.and_then(|stream| super::page_renderer::decode_type3_charproc(doc, stream));
+        if let Some(data) = data {
+            // A malformed description is left out, as on the composite page;
+            // its advance is still taken.
+            if let Ok(mut ops) = parse_content_stream(&data) {
+                let is_d1 = ops
+                    .iter()
+                    .find_map(|op| match op {
+                        Operator::Other { name, .. } if name == "d1" => Some(true),
+                        Operator::Other { name, .. } if name == "d0" => Some(false),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                let inherited = if is_d1 {
+                    ops.retain(|op| !is_colour_operator(op));
+                    InheritedState {
+                        fill_color_space: paint_space.clone(),
+                        stroke_color_space: paint_space.clone(),
+                        fill_color_cmyk: paint_cmyk,
+                        stroke_color_cmyk: paint_cmyk,
+                        fill_components: paint_components.clone(),
+                        stroke_components: paint_components.clone(),
+                        fill_overprint: gs.fill_overprint,
+                        stroke_overprint: gs.stroke_overprint,
+                        overprint_mode: gs.overprint_mode,
+                    }
+                } else {
+                    InheritedState {
+                        fill_color_space: gs.fill_color_space.clone(),
+                        stroke_color_space: gs.stroke_color_space.clone(),
+                        fill_color_cmyk: gs.fill_color_cmyk,
+                        stroke_color_cmyk: gs.stroke_color_cmyk,
+                        fill_components: cs.fill_components.clone(),
+                        stroke_components: cs.stroke_components.clone(),
+                        fill_overprint: gs.fill_overprint,
+                        stroke_overprint: gs.stroke_overprint,
+                        overprint_mode: gs.overprint_mode,
+                    }
+                };
+                let glyph_transform = combined_base
+                    .pre_translate(x_cursor * h_scale, gs.text_rise)
+                    .pre_scale(gs.font_size * h_scale, gs.font_size)
+                    .pre_concat(font_matrix);
+                ctx.type3_depth += 1;
+                let drawn = execute_separation_operators(
+                    pixmaps,
+                    glyph_transform,
+                    &ops,
+                    ctx,
+                    &font_resources,
+                    &glyph_cs,
+                    Some(&inherited),
+                    target_inks,
+                    clip.clone(),
+                );
+                ctx.type3_depth -= 1;
+                drawn?;
+            }
+        }
+        x_cursor += glyph_adv + gs.char_space;
+        if code == 0x20 {
+            x_cursor += gs.word_space;
+        }
+    }
+    Ok(())
+}
+
+/// The Type 3 font `gs` shows text in, and its dictionary, read from
+/// `resources` (the resources of the stream being walked, §8.10.1), or from the
+/// page's resources when `resources` do not name it (as the composite renderer
+/// resolves it). A font that is an indirect object is parsed once per render.
+fn type3_font_of(
+    gs: &GraphicsState,
+    resources: &Object,
+    ctx: &mut SeparationContext<'_>,
+) -> Option<(Arc<FontInfo>, Arc<Object>)> {
+    let name = gs.font_name.as_deref()?;
+    let doc = ctx.doc;
+    let entry_in = |res: &Object| {
+        res.as_dict()
+            .and_then(|rd| rd.get("Font"))
+            .and_then(|f| doc.resolve_object(f).ok())
+            .and_then(|fonts| fonts.as_dict().and_then(|fd| fd.get(name)).cloned())
+    };
+    let entry = entry_in(resources).or_else(|| entry_in(ctx.page_resources))?;
+    if let Some(r) = entry.as_reference() {
+        if let Some(f) = ctx.type3_fonts.get(&r) {
+            return f.clone();
+        }
+    }
+    let dict = doc.resolve_object(&entry).ok()?;
+    let is_type3 = dict
+        .as_dict()
+        .and_then(|d| d.get("Subtype"))
+        .and_then(Object::as_name)
+        == Some("Type3");
+    let font = if is_type3 {
+        FontInfo::from_dict(&dict, doc)
+            .ok()
+            .map(|info| (Arc::new(info), Arc::new(dict)))
+    } else {
+        None
+    };
+    if let Some(r) = entry.as_reference() {
+        ctx.type3_fonts.insert(r, font.clone());
+    }
+    font
+}
+
+/// Whether `op` sets a colour or a colour space (§8.6.8, Table 74): the
+/// operators a `d1` glyph description's colour is not taken from (§9.6.5).
+fn is_colour_operator(op: &Operator) -> bool {
+    matches!(
+        op,
+        Operator::SetFillRgb { .. }
+            | Operator::SetStrokeRgb { .. }
+            | Operator::SetFillGray { .. }
+            | Operator::SetStrokeGray { .. }
+            | Operator::SetFillCmyk { .. }
+            | Operator::SetStrokeCmyk { .. }
+            | Operator::SetFillColorSpace { .. }
+            | Operator::SetStrokeColorSpace { .. }
+            | Operator::SetFillColor { .. }
+            | Operator::SetStrokeColor { .. }
+            | Operator::SetFillColorN { .. }
+            | Operator::SetStrokeColorN { .. }
+    )
 }
 
 /// Render a TJ array (sequence of strings + offsets) into all target
 /// plates. Walks the array applying offsets between strings, painting
-/// each string component via [`render_text_to_plate`].
+/// each string component via [`render_text_to_plate`]. The text matrix in
+/// `gs_stack` is advanced here, element by element; the returned total is
+/// informational and must not be applied again.
 #[allow(clippy::too_many_arguments)]
 fn render_tj_to_plate(
     pixmaps: &mut [Pixmap],
@@ -2485,7 +3624,7 @@ fn render_tj_to_plate(
     color_spaces: &HashMap<String, Object>,
     resources: &Object,
     ctx: &mut SeparationContext<'_>,
-    clip: Option<&Mask>,
+    clip: Option<&Arc<Mask>>,
     target_inks: &[&str],
 ) -> Result<f32> {
     let mut total_advance = 0.0;
@@ -2508,61 +3647,13 @@ fn render_tj_to_plate(
                 total_advance += advance;
             },
             TextElement::Offset(offset) => {
-                let shift = (-*offset / 1000.0) * gs_stack.current().font_size;
+                let shift = gs_stack.current().tj_adjustment(*offset);
                 gs_stack.current_mut().advance_text_matrix(shift);
                 total_advance += shift;
             },
         }
     }
     Ok(total_advance)
-}
-
-/// Compute the horizontal advance a [`TextRasterizer`] call would
-/// produce, without painting. Used for invisible/skipped text so the
-/// text matrix stays consistent with the painted ink plates.
-///
-/// Best-effort: when an embedded width table is unavailable we fall
-/// back to `font_size * len * 0.5` — close enough to keep glyph
-/// positions inside the rest of the line.
-fn measure_text_advance(
-    text: &[u8],
-    gs: &GraphicsState,
-    fonts: &HashMap<String, Arc<FontInfo>>,
-) -> Result<f32> {
-    let font_info = gs
-        .font_name
-        .as_ref()
-        .and_then(|n| fonts.get(n))
-        .map(Arc::clone);
-
-    // Sum widths from the font's width table (in glyph units / 1000)
-    // multiplied by font_size, plus per-char Tc spacing.
-    let mut units: f32 = 0.0;
-    let mut count: usize = 0;
-    if let Some(info) = font_info.as_ref() {
-        if info.subtype != "Type0" {
-            for &b in text {
-                units += info.get_glyph_width(b as u16);
-                count += 1;
-            }
-        } else {
-            // Type0: iterate 2-byte codes (approx).
-            let mut i = 0;
-            while i + 1 < text.len() {
-                let code = ((text[i] as u16) << 8) | text[i + 1] as u16;
-                units += info.get_glyph_width(code);
-                count += 1;
-                i += 2;
-            }
-        }
-    } else {
-        for _ in text {
-            units += 500.0;
-            count += 1;
-        }
-    }
-    let advance = units * gs.font_size / 1000.0 + (count as f32) * gs.char_space;
-    Ok(advance)
 }
 
 /// Fill a path into the separation pixmap with the given tint value.
@@ -2591,7 +3682,51 @@ pub(crate) fn fill_separation(
     // overlapping pixels, which SourceOver gives us for free.
     paint.blend_mode = tiny_skia::BlendMode::SourceOver;
 
+    if gray == 0 && plate_has_no_ink_under(pixmap, path, transform, 0.0) {
+        return;
+    }
     guarded_fill_path(pixmap, path, &paint, fill_rule, transform, clip);
+}
+
+/// Whether the plate holds no ink anywhere a paint of `path` under
+/// `transform`, widened by `reach` device pixels (half a stroke's width and
+/// its joins), could touch.
+///
+/// With overprint off, painting in one ink paints every other plate with
+/// tint 0 over the same area (§11.7.4), so a page of many inks paints each
+/// plate once per paint operator in any ink. Where the plate is still bare,
+/// a tint-0 paint leaves its tint where it was — the plate is the red
+/// channel, and painting black over black composites to black whatever the
+/// coverage — and costs the whole rasterisation for nothing. This holds
+/// because every plate paint composites with `SourceOver`, under which the
+/// red channel does not depend on the plate's alpha; a plate blend mode
+/// that reads the destination would need this check revisited. The box is the
+/// path's bounds mapped to device space, so a plate whose ink lies outside
+/// it is left as it is either way.
+pub(crate) fn plate_has_no_ink_under(
+    pixmap: &Pixmap,
+    path: &tiny_skia::Path,
+    transform: Transform,
+    reach: f32,
+) -> bool {
+    // A pixel of anti-aliasing on every side.
+    let Some((x0, y0, x1, y1)) = super::device_box(path.bounds(), transform, reach + 2.0) else {
+        return false;
+    };
+    let (w, h) = (pixmap.width(), pixmap.height());
+    let clamp = |v: f32, hi: u32| v.clamp(0.0, hi as f32) as usize;
+    let (cx0, cy0, cx1, cy1) = (
+        clamp(x0.floor(), w),
+        clamp(y0.floor(), h),
+        clamp(x1.ceil(), w),
+        clamp(y1.ceil(), h),
+    );
+    let data = pixmap.data();
+    let stride = w as usize * 4;
+    (cy0..cy1).all(|y| {
+        let row = &data[y * stride + cx0 * 4..y * stride + cx1 * 4];
+        row.iter().step_by(4).all(|&v| v == 0)
+    })
 }
 
 /// Stroke a path into the separation pixmap with the given tint value.
@@ -2609,8 +3744,17 @@ fn stroke_separation(
     paint.set_color(color);
     paint.anti_alias = true;
 
+    // The same stroke the composite draws (§10.6.5 under /SA true), so a plate
+    // and the page it separates agree on a line's thickness.
+    let adjusted = super::path_rasterizer::adjusted_stroke(path, transform, gs);
+    let (draw_path, draw_transform, width, dash) = match &adjusted {
+        Some((p, w, scale)) => {
+            (p, Transform::identity(), *w, super::path_rasterizer::stroke_dash(gs, *scale))
+        },
+        None => (path, transform, gs.line_width, super::path_rasterizer::stroke_dash(gs, 1.0)),
+    };
     let mut stroke = tiny_skia::Stroke::default();
-    stroke.width = gs.line_width;
+    stroke.width = width;
     stroke.line_cap = match gs.line_cap {
         1 => tiny_skia::LineCap::Round,
         2 => tiny_skia::LineCap::Square,
@@ -2623,11 +3767,16 @@ fn stroke_separation(
     };
     stroke.miter_limit = gs.miter_limit;
 
-    if !gs.dash_pattern.0.is_empty() {
-        stroke.dash = tiny_skia::StrokeDash::new(gs.dash_pattern.0.clone(), gs.dash_pattern.1);
-    }
+    stroke.dash = dash;
 
-    guarded_stroke_path(pixmap, path, &paint, &stroke, transform, clip);
+    // Half the width, times the miter limit for the joins (§8.4.3.5), in
+    // device pixels.
+    let reach =
+        gs.line_width.abs().max(1.0) * gs.miter_limit.max(1.0) * super::device_stretch(transform);
+    if gray == 0 && plate_has_no_ink_under(pixmap, path, transform, reach) {
+        return;
+    }
+    guarded_stroke_path(pixmap, draw_path, &paint, &stroke, draw_transform, clip, false);
 }
 
 /// Apply a pending clip path to the clip stack.
@@ -2637,7 +3786,8 @@ fn stroke_separation(
 /// shared). So we build it once and store it on the shared clip stack.
 fn apply_separation_clip(
     pending: &mut Option<(tiny_skia::Path, FillRule)>,
-    clip_stack: &mut Vec<Option<Mask>>,
+    clip_stack: &mut Vec<Option<std::sync::Arc<Mask>>>,
+    depth: usize,
     pixmap_width: u32,
     pixmap_height: u32,
     base_transform: Transform,
@@ -2659,28 +3809,166 @@ fn apply_separation_clip(
             return;
         }
 
+        // Each saved level whose clip narrows keeps a page-sized mask so that
+        // `Q` restores the enclosing one; a stream nesting hundreds of levels
+        // held hundreds of them (about 295 MB for 600). `q` now shares the
+        // enclosing mask instead of copying it, and past the depth the page
+        // renderer keeps a clip that would need a new mask gets one shared empty
+        // mask: nothing deeper is painted (a limit errs towards painting less)
+        // and the loss is reported.
+        let Some(slot) = clip_stack.last_mut() else {
+            return;
+        };
+        if !may_take_new_clip_mask(slot, depth, pixmap_width, pixmap_height) {
+            return;
+        }
+
         if let Some(path_transformed) = path.transform(transform) {
-            let mut new_mask = Mask::new(pixmap_width, pixmap_height).unwrap();
+            // A rectangle over the whole plate clips nothing: its mask is
+            // opaque everywhere, so intersecting with it leaves the clip as it
+            // is. A form's bounding box usually is one, and building a
+            // page-sized mask for each of thousands of forms only to keep the
+            // clip unchanged was most of the cost of drawing them.
+            if rect_covers_plate(&path_transformed, pixmap_width, pixmap_height) {
+                return;
+            }
+            let Some(mut new_mask) = Mask::new(pixmap_width, pixmap_height) else {
+                return;
+            };
             new_mask.fill_path(&path_transformed, fill_rule, true, Transform::identity());
 
-            if let Some(Some(current_mask)) = clip_stack.last() {
+            // The result is a fresh mask, never a write through the handle: the
+            // handle may still be the enclosing level's.
+            if let Some(current_mask) = slot.as_deref() {
                 let mut combined = current_mask.clone();
                 let combined_data = combined.data_mut();
                 let new_data = new_mask.data();
                 for i in 0..combined_data.len() {
                     combined_data[i] = ((combined_data[i] as u32 * new_data[i] as u32) / 255) as u8;
                 }
-                *clip_stack.last_mut().unwrap() = Some(combined);
+                *slot = Some(std::sync::Arc::new(combined));
             } else {
-                *clip_stack.last_mut().unwrap() = Some(new_mask);
+                *slot = Some(std::sync::Arc::new(new_mask));
             }
         }
     }
 }
 
-/// Parse a form XObject matrix from its dictionary.
-fn parse_form_matrix(dict: &HashMap<String, Object>) -> Transform {
-    if let Some(Object::Array(arr)) = dict.get("Matrix") {
+/// Whether `path` (in device space) is one axis-aligned rectangle that covers
+/// every pixel of a `width` × `height` plate: four corners, joined by lines,
+/// at or beyond the plate's edges. Filled under either rule, such a path
+/// covers each pixel fully.
+fn rect_covers_plate(path: &tiny_skia::Path, width: u32, height: u32) -> bool {
+    use tiny_skia::PathSegment;
+    let mut corners: Vec<tiny_skia::Point> = Vec::with_capacity(5);
+    let mut moves = 0;
+    for segment in path.segments() {
+        match segment {
+            PathSegment::MoveTo(p) => {
+                moves += 1;
+                if moves > 1 {
+                    return false;
+                }
+                corners.push(p);
+            },
+            PathSegment::LineTo(p) => corners.push(p),
+            PathSegment::Close => {},
+            _ => return false,
+        }
+    }
+    // A closing line back to the first corner is the same rectangle.
+    if corners.len() == 5 && corners[4] == corners[0] {
+        corners.pop();
+    }
+    if corners.len() != 4 {
+        return false;
+    }
+    let b = path.bounds();
+    let on_corner = |p: &tiny_skia::Point| {
+        (p.x == b.left() || p.x == b.right()) && (p.y == b.top() || p.y == b.bottom())
+    };
+    // Four distinct corners of the bounds, each side axis-aligned.
+    let axis_aligned = (0..4).all(|i| {
+        let (a, c) = (corners[i], corners[(i + 1) % 4]);
+        (a.x == c.x) != (a.y == c.y)
+    });
+    corners.iter().all(on_corner)
+        && axis_aligned
+        && b.left() <= 0.0
+        && b.top() <= 0.0
+        && b.right() >= width as f32
+        && b.bottom() >= height as f32
+}
+
+/// Whether the clip level `slot` may take a mask of its own at graphics-state
+/// `depth` (counted over every frame of the walk). Past the depth the page
+/// renderer keeps, a clip that would need a new mask gets one shared empty mask
+/// instead: nothing deeper is painted (a limit errs towards painting less) and
+/// the loss is reported. Returns `false` in that case; the slot is then set.
+fn may_take_new_clip_mask(
+    slot: &mut Option<std::sync::Arc<Mask>>,
+    depth: usize,
+    width: u32,
+    height: u32,
+) -> bool {
+    let max_depth = super::page_renderer::max_clip_mask_depth(width, height);
+    let needs_new_mask = slot
+        .as_ref()
+        .is_none_or(|m| std::sync::Arc::strong_count(m) > 1);
+    if depth <= max_depth || !needs_new_mask {
+        return true;
+    }
+    let empty = super::page_renderer::shared_empty_mask(width, height);
+    if !slot
+        .as_ref()
+        .zip(empty.as_ref())
+        .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(a, b))
+    {
+        super::page_renderer::report_skipped(format!(
+            "a clipping path nested {depth} graphics states deep, past the \
+             {max_depth} that are kept, is not applied; what it encloses is \
+             not painted"
+        ));
+    }
+    *slot = empty;
+    false
+}
+
+/// The operators that clip a form to its `/BBox` (`x y w h re W n`), empty
+/// when the box is missing or malformed.
+fn form_bbox_clip_ops(dict: &HashMap<String, Object>, doc: &PdfDocument) -> Vec<Operator> {
+    let Some(Object::Array(arr)) = dict.get("BBox").and_then(|b| doc.resolve_object(b).ok()) else {
+        return Vec::new();
+    };
+    let n: Vec<f32> = arr
+        .iter()
+        .filter_map(|o| {
+            let o = doc.resolve_object(o).ok()?;
+            o.as_real()
+                .map(|r| r as f32)
+                .or_else(|| o.as_integer().map(|i| i as f32))
+        })
+        .collect();
+    let [x0, y0, x1, y1] = n[..] else {
+        return Vec::new();
+    };
+    vec![
+        Operator::Rectangle {
+            x: x0.min(x1),
+            y: y0.min(y1),
+            width: (x1 - x0).abs(),
+            height: (y1 - y0).abs(),
+        },
+        Operator::ClipNonZero,
+        Operator::EndPath,
+    ]
+}
+
+/// Parse a form XObject matrix from its dictionary; an indirect `/Matrix`
+/// (§7.3.10) is the same value.
+fn parse_form_matrix(dict: &HashMap<String, Object>, doc: &PdfDocument) -> Transform {
+    let matrix = dict.get("Matrix").and_then(|m| doc.resolve_object(m).ok());
+    if let Some(Object::Array(arr)) = matrix {
         let get_f32 = |i: usize| -> f32 {
             match arr.get(i) {
                 Some(Object::Real(v)) => *v as f32,
@@ -2739,7 +4027,7 @@ fn resolve_image_color_space(
 /// channel that contributes to that ink, or `None` when the ink is outside
 /// the source's colorant set.
 ///
-/// Matching mirrors `tint_for_ink`:
+/// Matching mirrors `resolve_side`:
 /// - DeviceCMYK / IccCmyk: Cyan/Magenta/Yellow/Black → 0/1/2/3, spots → None
 /// - Separation(name): match against the named ink (and `/All`); else None
 /// - DeviceN(names): position of the matching name (or `/All`)
@@ -2769,6 +4057,10 @@ fn image_channel_for_ink(space: &ResolvedSpace, ink: &str) -> Option<usize> {
         | ResolvedSpace::Gray
         | ResolvedSpace::IccRgb
         | ResolvedSpace::IccGray
+        | ResolvedSpace::CalGray
+        | ResolvedSpace::CalRgb
+        | ResolvedSpace::Lab { .. }
+        | ResolvedSpace::Indexed { .. }
         | ResolvedSpace::Unknown => None,
     }
 }
@@ -2802,6 +4094,7 @@ fn blit_image_plane_to_plate(
     src_h: u32,
     transform: Transform,
     clip: Option<&Mask>,
+    interpolate: bool,
 ) {
     // Build an opaque RGBA buffer where every channel carries the plane
     // value. `Pixmap::draw_pixmap` then composites with SourceOver at
@@ -2827,7 +4120,10 @@ fn blit_image_plane_to_plate(
         .pre_scale(1.0 / src_w as f32, -1.0 / src_h as f32);
     let mut paint = tiny_skia::PixmapPaint::default();
     paint.blend_mode = tiny_skia::BlendMode::SourceOver;
-    paint.quality = tiny_skia::FilterQuality::Bilinear;
+    // §8.9.5.3: the page renderer's resampling, so a plate shows an upscaled
+    // image's samples as the composite does.
+    paint.quality =
+        crate::rendering::page_renderer::image_blit_quality(image_transform, interpolate);
     dst.draw_pixmap(0, 0, src.as_ref(), &paint, image_transform, clip);
 }
 
@@ -2866,7 +4162,7 @@ fn image_has_unsupported_filter(image_dict: &HashMap<String, Object>) -> bool {
 /// - Separation images → the named spot plate
 /// - DeviceN images → per-channel routing by colorant name
 /// - Image masks (`/ImageMask true`) → paint the current fill colour through
-///   the 1-bit stencil (delegates to `tint_for_ink` for spot/process logic)
+///   the 1-bit stencil (delegates to `resolve_side` for spot/process logic)
 /// - JPX-filtered images logged and skipped (no decoder bundled)
 ///
 /// Out of scope, dropped silently for now: RGB/Gray images, indexed images,
@@ -2887,13 +4183,15 @@ fn paint_image_to_plates(
     target_inks: &[&str],
 ) -> Result<()> {
     use crate::extractors::images::{
-        extract_image_from_xobject, ColorSpace as PdfCs, ImageData, PixelFormat,
+        extract_image_ink_tints, ColorSpace as PdfCs, ImageData, PixelFormat,
     };
 
     let dict = match xobject {
         Object::Stream { dict, .. } => dict,
         _ => return Ok(()),
     };
+    let interpolate =
+        crate::rendering::page_renderer::PageRenderer::image_interpolate(dict, ctx.doc);
 
     // §8.9.6.2: image masks are 1-bpc stencils painted with the current
     // non-stroking colour, not channel-bearing images. Route through the
@@ -2932,14 +4230,17 @@ fn paint_image_to_plates(
     // Resolve the image's declared colour space, honouring DefaultCMYK etc.
     let resolved_space = resolve_image_color_space(dict, color_spaces, resources, ctx.doc);
 
-    // For RGB / Gray / Unknown the image carries no ink-coverage intent.
-    // Skip entirely; underlying plates are left untouched. pdf_oxide does
-    // not synthesise CMYK from RGB because no deterministic UCR/BG
-    // strategy is in place. Matches tint_for_ink's vector treatment.
+    // A gray or RGB image is separated into process ink as its paint is
+    // (§10.3.3, §10.3.4): gray as black alone, RGB by black generation and
+    // undercolour removal. Other spaces with no ink intent are skipped.
     let needs_4ch = matches!(resolved_space, ResolvedSpace::Cmyk | ResolvedSpace::IccCmyk);
     let needs_separation = matches!(resolved_space, ResolvedSpace::Separation(_));
     let needs_devicen = matches!(resolved_space, ResolvedSpace::DeviceN(_));
-    if !(needs_4ch || needs_separation || needs_devicen) {
+    let to_process = matches!(
+        resolved_space,
+        ResolvedSpace::Gray | ResolvedSpace::IccGray | ResolvedSpace::Rgb | ResolvedSpace::IccRgb
+    );
+    if !(needs_4ch || needs_separation || needs_devicen || to_process) {
         log::debug!(
             "Skipping image XObject '{name}' on separation plates: \
              source colour space has no subtractive-ink intent"
@@ -2947,8 +4248,10 @@ fn paint_image_to_plates(
         return Ok(());
     }
 
+    // The plates want the stream's ink tints, not the tint transform's
+    // colour: each plate is one ink and the sample is its coverage.
     let pdf_image =
-        match extract_image_from_xobject(Some(ctx.doc), xobject, obj_ref, Some(color_spaces)) {
+        match extract_image_ink_tints(Some(ctx.doc), xobject, obj_ref, Some(color_spaces)) {
             Ok(img) => img,
             Err(e) => {
                 log::warn!("Skipping image XObject '{name}': {e}");
@@ -2962,17 +4265,14 @@ fn paint_image_to_plates(
         return Ok(());
     }
 
-    // §8.9.5: BitsPerComponent ∈ {1, 2, 4, 8, 16}. Channel extraction below
-    // assumes 8 bits per sample (one byte per channel per pixel) and would
-    // mis-read packed sub-byte or 16-bit streams. Until the routing path
-    // supports full BPC expansion, skip with a log entry — matching the
-    // JPX carve-out.
+    // §8.9.5: BitsPerComponent ∈ {1, 2, 4, 8, 16}. The routing below reads
+    // one byte per channel per pixel; samples the extractor kept packed are
+    // expanded to that first (`expand_packed_samples`).
     let bpc = pdf_image.bits_per_component();
-    if bpc != 8 {
+    if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
         log::warn!(
             "Skipping image XObject '{name}' on separation plates: \
-             BitsPerComponent={bpc} not supported (only 8-bpc channel \
-             routing is implemented; 1/2/4/16-bpc expansion pending)"
+             BitsPerComponent={bpc} is not one §8.9.5 allows"
         );
         return Ok(());
     }
@@ -3010,7 +4310,17 @@ fn paint_image_to_plates(
                 ResolvedSpace::Cmyk | ResolvedSpace::IccCmyk,
                 PdfCs::DeviceCMYK | PdfCs::ICCBased(4),
                 ImageData::Jpeg(bytes),
-            ) => (crate::extractors::images::decode_cmyk_jpeg_to_raw_cmyk(bytes)?, 4, false),
+            ) => match crate::extractors::images::decode_cmyk_jpeg_to_raw_cmyk(bytes) {
+                Ok(pixels) => (pixels, 4, false),
+                Err(e) => {
+                    // One image the plates cannot decode is left off them, said once;
+                    // it does not fail the separation of the page.
+                    super::page_renderer::report_skipped(format!(
+                        "image '{name}' left off the separation plates: {e}"
+                    ));
+                    return Ok(());
+                },
+            },
             // Separation: 1 channel.
             (ResolvedSpace::Separation(_), PdfCs::Separation, ImageData::Raw { pixels, .. }) => {
                 (pixels.clone(), 1, extractor_decode_applied)
@@ -3019,6 +4329,23 @@ fn paint_image_to_plates(
             (ResolvedSpace::DeviceN(ref names), PdfCs::DeviceN, ImageData::Raw { pixels, .. }) => {
                 (pixels.clone(), names.len().max(1), extractor_decode_applied)
             },
+            // Gray and RGB samples, separated into process ink below.
+            (
+                ResolvedSpace::Gray | ResolvedSpace::IccGray,
+                _,
+                ImageData::Raw {
+                    pixels,
+                    format: PixelFormat::Grayscale,
+                },
+            ) => (pixels.clone(), 1, extractor_decode_applied),
+            (
+                ResolvedSpace::Rgb | ResolvedSpace::IccRgb,
+                _,
+                ImageData::Raw {
+                    pixels,
+                    format: PixelFormat::RGB,
+                },
+            ) => (pixels.clone(), 3, extractor_decode_applied),
             // Shape mismatch (e.g. extractor reports a different colour space than
             // the dict declared after our resolver ran). Drop silently — the
             // resolver result wins for routing semantics but we won't fabricate
@@ -3032,6 +4359,23 @@ fn paint_image_to_plates(
             },
         };
     let _ = color_state; // currently unused outside the image-mask path
+
+    // Samples still packed at the stream's depth are expanded to one byte per
+    // channel, each scaled to 0..255 (16-bit samples keep their high byte).
+    let samples = if bpc != 8 && pdf_image.samples_are_raw() {
+        match expand_packed_samples(&samples, w, h, stride, bpc) {
+            Some(expanded) => expanded,
+            None => {
+                log::warn!(
+                    "Skipping image XObject '{name}' on separation plates: its data is \
+                     shorter than {w}x{h} samples of {stride} channels at {bpc} bits"
+                );
+                return Ok(());
+            },
+        }
+    } else {
+        samples
+    };
 
     // §8.9.5.2: /Decode maps raw sample values into the colour space's range.
     // For per-plate routing the colour space is treated as identity, so the
@@ -3047,6 +4391,42 @@ fn paint_image_to_plates(
     let gs = gs_stack.current();
     let transform = combine_transforms(base_transform, &gs.ctm);
 
+    // Gray and RGB samples, their /Decode applied, become process ink: gray
+    // as black alone (§10.3.3), RGB by black generation and undercolour
+    // removal (§10.3.4, the graphics state's functions or the nominal ones).
+    let (samples, stride, decode, resolved_space) = if to_process {
+        let mut src = samples;
+        if let Some(pairs) = decode.as_ref() {
+            for p in 0..pixel_count {
+                for (c, &(dmin, dmax)) in pairs.iter().enumerate().take(stride) {
+                    if let Some(v) = src.get_mut(p * stride + c) {
+                        let raw = *v as f32 / 255.0;
+                        *v = ((dmin + raw * (dmax - dmin)).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                }
+            }
+        }
+        let mut cmyk = Vec::with_capacity(pixel_count * 4);
+        for p in 0..pixel_count {
+            let at = |c: usize| src.get(p * stride + c).copied().unwrap_or(255) as f32 / 255.0;
+            let (c, m, y, k) = if stride == 1 {
+                (0.0, 0.0, 0.0, 1.0 - at(0))
+            } else {
+                crate::content::graphics_state::separate_rgb(
+                    (at(0), at(1), at(2)),
+                    gs.black_generation.as_deref(),
+                    gs.undercolor_removal.as_deref(),
+                )
+            };
+            for v in [c, m, y, k] {
+                cmyk.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+        }
+        (cmyk, 4usize, None, ResolvedSpace::Cmyk)
+    } else {
+        (samples, stride, decode, resolved_space)
+    };
+
     for (i, &ink) in target_inks.iter().enumerate() {
         let Some(channel_idx) = image_channel_for_ink(&resolved_space, ink) else {
             continue;
@@ -3060,7 +4440,18 @@ fn paint_image_to_plates(
                 apply_decode_to_plane(&mut plane, dmin, dmax);
             }
         }
-        blit_image_plane_to_plate(&mut pixmaps[i], &plane, w as u32, h as u32, transform, clip);
+        // The image may ink the plate anywhere: a later knockout there is no
+        // longer a no-op.
+        mark_plate_inked(ink);
+        blit_image_plane_to_plate(
+            &mut pixmaps[i],
+            &plane,
+            w as u32,
+            h as u32,
+            transform,
+            clip,
+            interpolate,
+        );
     }
     Ok(())
 }
@@ -3137,7 +4528,7 @@ fn apply_decode_to_plane(plane: &mut [u8], dmin: f32, dmax: f32) {
 ///
 /// §8.9.6.2: the image samples are a 1-bpc stencil. The colour comes from
 /// the current non-stroking graphics state, exactly as a vector fill would.
-/// Each plate's tint comes from `tint_for_ink` for the current fill colour;
+/// Each plate's tint comes from `resolve_side` for the current fill colour;
 /// the stencil's alpha multiplies the paint into the destination.
 #[allow(clippy::too_many_arguments)]
 fn paint_image_mask_to_plates(
@@ -3170,10 +4561,12 @@ fn paint_image_mask_to_plates(
     };
     let (w, h) = (w32 as usize, h32 as usize);
     let pixel_count = w * h;
+    // Compared as the integer the file wrote, not narrowed first: `as u8`
+    // read 257 and 513 as 1 and walked them through this gate.
     let bpc = dict
         .get("BitsPerComponent")
         .and_then(|o| o.as_integer())
-        .unwrap_or(1) as u8;
+        .unwrap_or(1);
     if bpc != 1 {
         log::warn!(
             "Skipping image mask '{name}': BitsPerComponent={bpc} out of spec \
@@ -3198,6 +4591,12 @@ fn paint_image_mask_to_plates(
         );
         return Ok(());
     }
+    // The stream bounds the packed bits, not the unpacked bytes, which are
+    // eight times as many.
+    if let Err(e) = crate::limits::sample_buffer_len(w32, h32, 1, "separation stencil") {
+        log::warn!("Skipping image mask '{name}': {e}");
+        return Ok(());
+    }
     let mut stencil = expand_1bpc_to_8bpc(&packed, w32, h32);
 
     // §8.9.6.2: decoded sample value 0 marks the pixel with the current
@@ -3219,17 +4618,22 @@ fn paint_image_mask_to_plates(
     let empty = SeparationColorState::new();
     let cs = color_state.unwrap_or(&empty);
 
+    let side = resolve_side(
+        true,
+        gs,
+        color_spaces,
+        resources,
+        ctx.doc,
+        &cs.fill_components,
+        &cs.stroke_components,
+    );
+    plate_paint_begins();
     for (i, &ink) in target_inks.iter().enumerate() {
-        let PaintAction::Paint(tint) = tint_for_ink(
-            true,
-            gs,
-            color_spaces,
-            resources,
-            ctx.doc,
-            ink,
-            &cs.fill_components,
-            &cs.stroke_components,
-        ) else {
+        let Some(tint) = side
+            .route(ink)
+            .tint()
+            .filter(|&t| plate_visit(ink, t, None))
+        else {
             continue;
         };
         let gray = (tint.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -3257,4 +4661,365 @@ fn paint_image_mask_to_plates(
         pixmaps[i].draw_pixmap(0, 0, src.as_ref(), &paint, image_transform, clip);
     }
     Ok(())
+}
+
+/// Expand `w × h` pixels of `channels` samples packed at `bpc` bits, each row
+/// starting on a byte (§8.9.5), to one byte per sample scaled to 0..255; a
+/// 16-bit sample keeps its high byte. `None` when the data is short.
+fn expand_packed_samples(
+    data: &[u8],
+    w: usize,
+    h: usize,
+    channels: usize,
+    bpc: u8,
+) -> Option<Vec<u8>> {
+    let bits = usize::from(bpc);
+    let samples_per_row = w.checked_mul(channels)?;
+    let row_bytes = samples_per_row.checked_mul(bits)?.div_ceil(8);
+    if row_bytes == 0 || data.len() < row_bytes.checked_mul(h)? {
+        return None;
+    }
+    // The output is a byte per sample, held to the decode limit; the data
+    // check above already bounds it by the stream's own length.
+    let total = samples_per_row.checked_mul(h)?;
+    if total > crate::limits::MAX_SAMPLE_BUFFER_BYTES {
+        return None;
+    }
+    let max = (1u32 << bits.min(16)) - 1;
+    let mut out = Vec::with_capacity(total);
+    for row in data.chunks(row_bytes).take(h) {
+        for i in 0..w * channels {
+            let value = match bpc {
+                16 => u32::from(row[2 * i]),
+                _ => {
+                    let bit = i * bits;
+                    let byte = u32::from(row[bit / 8]);
+                    let shift = 8 - bits - bit % 8;
+                    (byte >> shift) & max
+                },
+            };
+            let scaled = if bpc == 16 { value } else { value * 255 / max };
+            out.push(u8::try_from(scaled).unwrap_or(u8::MAX));
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod zero_paint_tests {
+    use super::*;
+
+    fn square(x: f32, y: f32, side: f32) -> tiny_skia::Path {
+        let mut pb = PathBuilder::new();
+        pb.push_rect(tiny_skia::Rect::from_xywh(x, y, side, side).expect("rect"));
+        pb.finish().expect("path")
+    }
+
+    fn plate(pixmap: &Pixmap) -> Vec<u8> {
+        pixmap.data().iter().step_by(4).copied().collect()
+    }
+
+    /// A tint-0 paint where a plate is bare leaves the plate as painting it
+    /// would: no ink anywhere.
+    #[test]
+    fn test_a_zero_tint_paint_over_a_bare_plate_changes_no_tint() {
+        let mut skipped = Pixmap::new(40, 40).expect("pixmap");
+        let id = Transform::identity();
+        fill_separation(&mut skipped, &square(5.0, 5.0, 20.0), id, 0.0, FillRule::Winding, None);
+        assert!(plate(&skipped).iter().all(|&v| v == 0));
+        // Not painted at all: not even the paint's opaque alpha.
+        assert!(skipped.data().iter().all(|&b| b == 0), "the paint was skipped");
+        assert!(plate_has_no_ink_under(&skipped, &square(5.0, 5.0, 20.0), id, 0.0));
+    }
+
+    /// Over ink, the tint-0 paint is painted: it knocks the ink out.
+    #[test]
+    fn test_a_zero_tint_paint_over_ink_knocks_it_out() {
+        let mut pixmap = Pixmap::new(40, 40).expect("pixmap");
+        let id = Transform::identity();
+        fill_separation(&mut pixmap, &square(0.0, 0.0, 40.0), id, 1.0, FillRule::Winding, None);
+        assert!(!plate_has_no_ink_under(&pixmap, &square(5.0, 5.0, 20.0), id, 0.0));
+        fill_separation(&mut pixmap, &square(5.0, 5.0, 20.0), id, 0.0, FillRule::Winding, None);
+        let p = plate(&pixmap);
+        assert_eq!(p[15 * 40 + 15], 0, "inside the knocked-out square");
+        assert_eq!(p[35 * 40 + 35], 255, "outside it");
+    }
+
+    /// A stroke reaches past its path by its width: ink that far off counts
+    /// as under it.
+    #[test]
+    fn test_a_stroke_counts_ink_within_its_width() {
+        let mut pixmap = Pixmap::new(40, 40).expect("pixmap");
+        let id = Transform::identity();
+        fill_separation(&mut pixmap, &square(30.0, 5.0, 4.0), id, 1.0, FillRule::Winding, None);
+        let mut pb = PathBuilder::new();
+        pb.move_to(20.0, 5.0);
+        pb.line_to(20.0, 35.0);
+        let line = pb.finish().expect("line");
+        assert!(plate_has_no_ink_under(&pixmap, &line, id, 0.0), "a hairline misses it");
+        assert!(!plate_has_no_ink_under(&pixmap, &line, id, 10.0), "a wide stroke reaches it");
+        let mut gs = GraphicsState::new();
+        gs.line_width = 20.0;
+        gs.miter_limit = 1.0;
+        stroke_separation(&mut pixmap, &line, id, &gs, 0.0, None);
+        assert_eq!(plate(&pixmap)[10 * 40 + 30], 0, "the wide tint-0 stroke knocks the ink out");
+    }
+
+    /// Ink just outside the path's box, within the anti-aliased margin,
+    /// counts as under it.
+    #[test]
+    fn test_ink_beside_a_paint_counts_within_a_pixel_of_its_edge() {
+        let mut pixmap = Pixmap::new(40, 40).expect("pixmap");
+        let id = Transform::identity();
+        fill_separation(&mut pixmap, &square(26.0, 5.0, 4.0), id, 1.0, FillRule::Winding, None);
+        assert!(!plate_has_no_ink_under(&pixmap, &square(5.0, 5.0, 20.0), id, 0.0));
+        assert!(plate_has_no_ink_under(&pixmap, &square(5.0, 5.0, 10.0), id, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// §8.9.5: packed samples expand to a byte each, scaled to 0..255, rows
+    /// starting on a byte; 16-bit samples keep their high byte.
+    #[test]
+    fn test_packed_samples_expand_to_bytes() {
+        // 1 bit: 3 pixels per row (rows padded to a byte), 2 rows.
+        assert_eq!(
+            expand_packed_samples(&[0b1010_0000, 0b0100_0000], 3, 2, 1, 1),
+            Some(vec![255, 0, 255, 0, 255, 0])
+        );
+        // 4 bits, 2 channels: (15, 0), (0, 15).
+        assert_eq!(expand_packed_samples(&[0xF0, 0x0F], 2, 1, 2, 4), Some(vec![255, 0, 0, 255]));
+        // 16 bits: the high byte.
+        assert_eq!(
+            expand_packed_samples(&[0x80, 0x01, 0xFF, 0xFF], 2, 1, 1, 16),
+            Some(vec![0x80, 0xFF])
+        );
+        // Short data.
+        assert_eq!(expand_packed_samples(&[0xFF], 3, 2, 1, 4), None);
+        // Geometry that overflows, or exceeds the decode limit, is refused.
+        assert_eq!(expand_packed_samples(&[0xFF], usize::MAX, 2, 4, 8), None);
+        assert_eq!(expand_packed_samples(&[0xFF], 1 << 40, 1 << 40, 1, 1), None);
+    }
+
+    /// A one-page document with nothing on it, for resolving references.
+    fn doc() -> PdfDocument {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>",
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 4\n0000000000 65535 f \n");
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        PdfDocument::from_bytes(pdf).unwrap()
+    }
+
+    /// Table 95: the form's box becomes a `re W n` clip, normalised; no box,
+    /// no clip.
+    #[test]
+    fn form_bbox_becomes_a_clip() {
+        let doc = doc();
+        let bbox = |b: Vec<Object>| HashMap::from([("BBox".to_string(), Object::Array(b))]);
+        let ops = form_bbox_clip_ops(
+            &bbox(vec![
+                Object::Integer(10),
+                Object::Integer(10),
+                Object::Integer(0),
+                Object::Integer(0),
+            ]),
+            &doc,
+        );
+        assert!(matches!(
+            ops.as_slice(),
+            [
+                Operator::Rectangle { x, y, width, height },
+                Operator::ClipNonZero,
+                Operator::EndPath
+            ] if *x == 0.0 && *y == 0.0 && *width == 10.0 && *height == 10.0
+        ));
+        assert!(form_bbox_clip_ops(&HashMap::new(), &doc).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod plate_covering_clip_tests {
+    use super::rect_covers_plate;
+    use tiny_skia::{PathBuilder, Rect};
+
+    fn rect(l: f32, t: f32, r: f32, b: f32) -> tiny_skia::Path {
+        PathBuilder::from_rect(Rect::from_ltrb(l, t, r, b).unwrap())
+    }
+
+    /// A rectangle at or past every edge of the plate covers it; one short of
+    /// an edge, a rotated square or two rectangles do not.
+    #[test]
+    fn test_only_a_rectangle_over_the_whole_plate_counts_as_covering_it() {
+        assert!(rect_covers_plate(&rect(0.0, 0.0, 612.0, 792.0), 612, 792));
+        assert!(rect_covers_plate(&rect(-5.0, -5.0, 700.0, 900.0), 612, 792));
+        assert!(!rect_covers_plate(&rect(0.0, 0.0, 611.5, 792.0), 612, 792));
+        assert!(!rect_covers_plate(&rect(1.0, 0.0, 612.0, 792.0), 612, 792));
+
+        let mut diamond = PathBuilder::new();
+        diamond.move_to(306.0, -500.0);
+        diamond.line_to(1200.0, 396.0);
+        diamond.line_to(306.0, 1300.0);
+        diamond.line_to(-600.0, 396.0);
+        diamond.close();
+        assert!(!rect_covers_plate(&diamond.finish().unwrap(), 612, 792));
+
+        let mut two = PathBuilder::new();
+        two.push_rect(Rect::from_ltrb(0.0, 0.0, 612.0, 400.0).unwrap());
+        two.push_rect(Rect::from_ltrb(0.0, 400.0, 612.0, 792.0).unwrap());
+        assert!(!rect_covers_plate(&two.finish().unwrap(), 612, 792));
+    }
+}
+
+#[cfg(test)]
+mod plate_work_tests {
+    use super::*;
+
+    /// A page with `inks` Separation inks and `paints` small fills, each in
+    /// the next ink in turn, none overlapping; with `flood`, each ink first
+    /// fills the whole page, so every later knockout lands on ink.
+    fn many_inks(inks: usize, paints: usize, flood: bool) -> PdfDocument {
+        let mut spaces = String::new();
+        for k in 0..inks {
+            spaces.push_str(&format!(
+                "/CS{k} [/Separation /Ink{k} /DeviceGray << /FunctionType 2 /Domain [0 1] \
+                 /C0 [1] /C1 [0] /N 1 >>] "
+            ));
+        }
+        // Paints sit 30 pt apart, wider than a 4 pt box and its margins at
+        // the 18 dpi the tests render at.
+        let spacing = if paints <= 256 { 30 } else { 10 };
+        let mut content = String::new();
+        if flood {
+            for k in 0..inks {
+                content.push_str(&format!("/CS{k} cs 0.5 scn 0 0 500 500 re f\n"));
+            }
+        }
+        for p in 0..paints {
+            let per_row = 500 / spacing;
+            let (x, y) = ((p % per_row) * spacing, (p / per_row) * spacing);
+            content.push_str(&format!("/CS{} cs 1 scn {x} {y} 4 4 re f\n", p % inks));
+        }
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 500] /Contents 4 0 R \
+                 /Resources << /ColorSpace << {spaces}>> >> >>"
+            ),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len() + 1),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        PdfDocument::from_bytes(pdf).unwrap()
+    }
+
+    fn visits_and_reports(doc: &PdfDocument) -> (usize, usize, Vec<SeparationPlate>) {
+        let _ = crate::extractors::warnings::drain_global_warnings();
+        crate::work::reset();
+        let plates = render_separations(doc, 0, 18).expect("separations");
+        let visits = crate::work::count(crate::work::Work::SeparationPlateVisits);
+        let reports = crate::extractors::warnings::drain_global_warnings()
+            .into_iter()
+            .filter(|w| w.message.contains("knockouts"))
+            .count();
+        (visits, reports, plates)
+    }
+
+    #[test]
+    fn test_knockouts_over_bare_plate_cost_nothing_however_many_plates_there_are() {
+        // 200 spot plates (under the plate limit, which the process plates
+        // share), each inked once by a paint far from the others: every
+        // knockout lands on bare plate, so only the paints themselves are drawn.
+        let paints = 200;
+        let (visits, reports, plates) = visits_and_reports(&many_inks(200, paints, false));
+        assert_eq!(visits, paints, "only the inking paints are drawn");
+        assert_eq!(reports, 0, "nothing is left undrawn");
+        assert!(
+            plates
+                .iter()
+                .filter(|p| p.data.iter().any(|&v| v > 0))
+                .count()
+                >= 150,
+            "the inks are drawn on their plates"
+        );
+    }
+
+    #[test]
+    fn test_knockouts_over_ink_past_the_budget_are_reported_and_the_work_stays_linear() {
+        // 256 plates each inked page-wide, then 2,000 paints: every paint
+        // would erase 255 inked plates.
+        let paints = 2000;
+        let all_paints = paints + 256;
+        let (visits, reports, _) = visits_and_reports(&many_inks(256, paints, true));
+        let bound =
+            (KNOCKOUT_ALLOWANCE + KNOCKOUTS_PER_PAINT * all_paints as u64) as usize + all_paints;
+        assert!(visits <= bound, "{visits} plate visits for {all_paints} paints (bound {bound})");
+        assert_eq!(reports, 1, "the knockouts left undrawn are reported once");
+    }
+
+    #[test]
+    fn test_a_page_of_a_few_overlapping_inks_draws_every_knockout() {
+        let paints = 2000;
+        let (visits, reports, plates) = visits_and_reports(&many_inks(8, paints, true));
+        assert!(plates.len() >= 8, "a plate per ink: {}", plates.len());
+        assert_eq!(reports, 0, "nothing is left undrawn");
+        // Every paint inks one plate and erases each other plate that has
+        // ink (all of them after the floods).
+        assert!(
+            visits >= (8 + paints) * 8 - 64,
+            "{visits} visits: a knockout over ink was skipped"
+        );
+    }
+}
+
+#[cfg(test)]
+mod knockout_over_image_tests {
+    use super::*;
+
+    #[test]
+    fn test_a_knockout_over_a_plate_inked_only_by_an_image_is_drawn() {
+        // A spot plate inked only by an image; a later DeviceGray fill over it
+        // with overprint off must erase that ink.
+        plate_paint_begins();
+        let _scope = PlateWorkScope::begin();
+        mark_plate_inked("Spot");
+        assert!(
+            plate_visit("Spot", 0.0, Some((0.0, 0.0, 10.0, 10.0))),
+            "a knockout over the image's ink is drawn"
+        );
+        assert!(
+            !plate_visit("Other", 0.0, Some((0.0, 0.0, 10.0, 10.0))),
+            "a knockout over a plate nothing inked is skipped"
+        );
+    }
 }

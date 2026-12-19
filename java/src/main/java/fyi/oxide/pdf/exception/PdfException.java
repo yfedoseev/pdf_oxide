@@ -26,6 +26,9 @@ public class PdfException extends RuntimeException {
 
     private final PdfErrorKind kind;
 
+    /** The public API method that was running when the failure occurred. */
+    private final String op = callingOperation();
+
     /**
      * Convenience constructor — defaults kind to
      * {@link PdfErrorKind#OTHER}. Used by the JNI shim's
@@ -68,6 +71,40 @@ public class PdfException extends RuntimeException {
      */
     public final PdfErrorKind kind() {
         return kind;
+    }
+
+    /**
+     * @return the name of the public API method that was running when this
+     *         exception was raised (for example {@code "open"}), or an empty
+     *         string when it cannot be determined.
+     */
+    public final String op() {
+        return op;
+    }
+
+    private static String callingOperation() {
+        return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
+                .walk(frames -> frames.filter(f -> f.getClassName().startsWith("fyi.oxide.pdf.")
+                                && !f.getClassName().startsWith("fyi.oxide.pdf.exception.")
+                                && !f.getMethodName().startsWith("lambda$")
+                                && isPublicMethod(f.getDeclaringClass(), f.getMethodName()))
+                        .map(StackWalker.StackFrame::getMethodName)
+                        .findFirst()
+                        .orElse(""));
+    }
+
+    /**
+     * Whether {@code type} declares a public method called {@code name}: the
+     * frames of private and package-private helpers (handle checks, native
+     * trampolines, readers) are not what a caller called.
+     */
+    private static boolean isPublicMethod(Class<?> type, String name) {
+        for (java.lang.reflect.Method m : type.getDeclaredMethods()) {
+            if (m.getName().equals(name) && java.lang.reflect.Modifier.isPublic(m.getModifiers())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static PdfErrorKind requireNonNull(PdfErrorKind k) {

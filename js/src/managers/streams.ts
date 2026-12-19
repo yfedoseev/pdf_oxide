@@ -8,6 +8,7 @@
  */
 
 import { Readable } from 'node:stream';
+import type { WorkerTask } from '../workers/pool.js';
 
 /**
  * SearchResult emitted by SearchStream
@@ -48,6 +49,10 @@ export interface PageMetadataData {
  * Emits search results one at a time with proper backpressure handling.
  * Supports searching either a specific page or the entire document.
  *
+ * Each page is searched on the calling thread when the reader asks for more,
+ * so a page's search blocks the event loop while it runs. For page text off
+ * the event loop, see {@link WorkerExtractionStream}.
+ *
  * Supports both traditional stream API (.on('data')) and async iteration (for await...of).
  *
  * @example
@@ -78,6 +83,8 @@ export class SearchStream extends Readable {
   private _resultCount: number;
   private _initialized: boolean;
   private _ended: boolean;
+  private _nextPage = 0;
+  private _emitted = 0;
 
   /**
    * Creates a new SearchStream
@@ -112,34 +119,50 @@ export class SearchStream extends Readable {
   }
 
   /**
-   * Initialize results (lazy initialization)
+   * The next match, searching one page at a time as the reader asks for more
+   * so the first match arrives without scanning the whole document. A manager
+   * that cannot report its page count is searched in one call instead.
    * @private
    */
-  private _initialize(): void {
-    if (this._initialized) return;
-    this._initialized = true;
-
-    try {
-      // Perform search
-      if (this.pageIndex !== undefined) {
-        this._results = (this.searchManager.search(this.searchTerm, this.pageIndex, {
-          caseSensitive: this.caseSensitive,
-          wholeWords: this.wholeWords,
-        }) || []) as any[];
-      } else {
-        this._results = (this.searchManager.searchAll(this.searchTerm, {
-          caseSensitive: this.caseSensitive,
-          wholeWords: this.wholeWords,
-        }) || []) as any[];
-      }
-
-      // Apply max results limit
-      if (this._results && this._results.length > this.maxResults) {
-        this._results = this._results.slice(0, this.maxResults);
-      }
-    } catch (error) {
-      this.destroy(error as Error);
+  private _next(): SearchResultData | null {
+    if (this._emitted >= this.maxResults) return null;
+    while (!this._results || this._currentIndex >= this._results.length) {
+      if (!this._fetchMore()) return null;
     }
+    const result = this._results[this._currentIndex++];
+    this._emitted++;
+    return {
+      text: result.text || result.getText?.(),
+      pageIndex: result.pageIndex || result.page || 0,
+      position: result.position || 0,
+      boundingBox: result.boundingBox,
+    };
+  }
+
+  /** Loads the next batch of matches; false when there is nothing left to search. */
+  private _fetchMore(): boolean {
+    const searchOptions = { caseSensitive: this.caseSensitive, wholeWords: this.wholeWords };
+    this._currentIndex = 0;
+    if (this.pageIndex !== undefined) {
+      if (this._initialized) return false;
+      this._initialized = true;
+      this._results = (this.searchManager.search(this.searchTerm, this.pageIndex, searchOptions) ||
+        []) as any[];
+      return true;
+    }
+    if (typeof this.searchManager.pageCount !== 'function') {
+      if (this._initialized) return false;
+      this._initialized = true;
+      this._results = (this.searchManager.searchAll(this.searchTerm, searchOptions) || []) as any[];
+      return true;
+    }
+    if (this._nextPage >= this.searchManager.pageCount()) return false;
+    const page = this._nextPage++;
+    this._initialized = true;
+    this._results = (
+      (this.searchManager.search(this.searchTerm, page, searchOptions) || []) as any[]
+    ).map((match) => ({ ...match, pageIndex: page }));
+    return true;
   }
 
   /**
@@ -147,34 +170,19 @@ export class SearchStream extends Readable {
    * @private
    */
   _read(): void {
-    // Initialize on first read
-    if (!this._initialized) {
-      this._initialize();
-    }
-
-    // Check if we have results to emit
-    if (!this._results || this._currentIndex >= this._results.length) {
-      // All results emitted
-      if (!this._ended) {
-        this._ended = true;
-        this.push(null);
-      }
+    let data: SearchResultData | null;
+    try {
+      data = this._next();
+    } catch (error) {
+      this.destroy(error as Error);
       return;
     }
-
-    // Emit next result
-    const result = this._results[this._currentIndex];
-    this._currentIndex++;
-
-    // Format the result
-    const data: SearchResultData = {
-      text: result.text || result.getText?.(),
-      pageIndex: result.pageIndex || result.page || 0,
-      position: result.position || 0,
-      boundingBox: result.boundingBox,
-    };
-
-    this.push(data);
+    if (data) {
+      this.push(data);
+    } else if (!this._ended) {
+      this._ended = true;
+      this.push(null);
+    }
   }
 
   /**
@@ -182,23 +190,7 @@ export class SearchStream extends Readable {
    * @returns AsyncIterator for iterating over search results
    */
   async *[Symbol.asyncIterator](): AsyncGenerator<SearchResultData, undefined, unknown> {
-    // Initialize on first iteration
-    if (!this._initialized) {
-      this._initialize();
-    }
-
-    // Yield results one by one
-    while (this._results && this._currentIndex < this._results.length) {
-      const result = this._results[this._currentIndex];
-      this._currentIndex++;
-
-      const data: SearchResultData = {
-        text: result.text || result.getText?.(),
-        pageIndex: result.pageIndex || result.page || 0,
-        position: result.position || 0,
-        boundingBox: result.boundingBox,
-      };
-
+    for (let data = this._next(); data; data = this._next()) {
       yield data;
     }
 
@@ -215,6 +207,11 @@ export class SearchStream extends Readable {
  * Emits extraction progress for each page with progress percentage.
  * Supports multiple extraction formats: text, markdown, html.
  * Supports both traditional stream API and async iteration.
+ *
+ * Each page is extracted on the calling thread: a page's extraction blocks the
+ * event loop while it runs (the async iterator yields between pages, data
+ * events do not). To keep the event loop free, use
+ * {@link WorkerExtractionStream}, which extracts each page on a worker thread.
  *
  * @example
  * ```typescript
@@ -285,80 +282,69 @@ export class ExtractionStream extends Readable {
   }
 
   /**
+   * Extracts the next page, or returns null when the range is done. The one
+   * step both the stream events and the async iterator take.
+   * @private
+   */
+  private _next(): ExtractionProgressData | null {
+    if (this._currentPage >= this.endPage) return null;
+    let extractedText: string;
+    if (this.extractionType === 'markdown') {
+      extractedText = this.extractionManager.extractMarkdown(this._currentPage, this.options);
+    } else if (this.extractionType === 'html') {
+      extractedText = this.extractionManager.extractHtml(this._currentPage, this.options);
+    } else {
+      extractedText = this.extractionManager.extractText(this._currentPage, this.options);
+    }
+    const progress: ExtractionProgressData = {
+      pageIndex: this._currentPage,
+      totalPages: this._totalPages,
+      extractedText: extractedText || '',
+      extractionType: this.extractionType,
+      progress: (this._currentPage - this.startPage + 1) / this._totalPages,
+    };
+    this._currentPage++;
+    return progress;
+  }
+
+  /**
    * Implement _read() for readable stream
    * @private
    */
   _read(): void {
-    // Check if we've processed all pages
-    if (this._currentPage >= this.endPage) {
-      if (!this._ended) {
-        this._ended = true;
-        this.push(null);
-      }
-      return;
-    }
-
+    let progress: ExtractionProgressData | null;
     try {
-      // Extract current page
-      let extractedText: string;
-      if (this.extractionType === 'markdown') {
-        extractedText = this.extractionManager.extractMarkdown(this._currentPage, this.options);
-      } else if (this.extractionType === 'html') {
-        extractedText = this.extractionManager.extractHtml(this._currentPage, this.options);
-      } else {
-        extractedText = this.extractionManager.extractText(this._currentPage, this.options);
-      }
-
-      // Emit progress object
-      const progress: ExtractionProgressData = {
-        pageIndex: this._currentPage,
-        totalPages: this._totalPages,
-        extractedText: extractedText || '',
-        extractionType: this.extractionType,
-        progress: (this._currentPage - this.startPage + 1) / this._totalPages,
-      };
-
-      this._currentPage++;
-      this.push(progress);
+      progress = this._next();
     } catch (error) {
       this.destroy(error as Error);
+      return;
+    }
+    if (progress) {
+      this.push(progress);
+    } else if (!this._ended) {
+      this._ended = true;
+      this.push(null);
     }
   }
 
   /**
-   * Implement async iteration protocol for `for await...of` support
+   * Implement async iteration protocol for `for await...of` support. Each page
+   * is read synchronously, so the iterator yields to the event loop between
+   * pages to keep a long document from starving other work.
    * @returns AsyncGenerator for iterating over extraction progress
    */
   async *[Symbol.asyncIterator](): AsyncGenerator<ExtractionProgressData, undefined, unknown> {
-    // Process each page
-    while (this._currentPage < this.endPage) {
+    for (;;) {
+      let progress: ExtractionProgressData | null;
       try {
-        // Extract current page
-        let extractedText: string;
-        if (this.extractionType === 'markdown') {
-          extractedText = this.extractionManager.extractMarkdown(this._currentPage, this.options);
-        } else if (this.extractionType === 'html') {
-          extractedText = this.extractionManager.extractHtml(this._currentPage, this.options);
-        } else {
-          extractedText = this.extractionManager.extractText(this._currentPage, this.options);
-        }
-
-        // Create progress object
-        const progress: ExtractionProgressData = {
-          pageIndex: this._currentPage,
-          totalPages: this._totalPages,
-          extractedText: extractedText || '',
-          extractionType: this.extractionType,
-          progress: (this._currentPage - this.startPage + 1) / this._totalPages,
-        };
-
-        this._currentPage++;
-
-        yield progress;
+        progress = this._next();
       } catch (error) {
         this.destroy(error as Error);
         return;
       }
+      if (!progress) break;
+      yield progress;
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
 
     if (!this._ended) {
@@ -369,10 +355,143 @@ export class ExtractionStream extends Readable {
 }
 
 /**
+ * The pool a {@link WorkerExtractionStream} runs its pages on.
+ */
+export interface WorkerExtractionStreamOptions {
+  /** The worker pool; the library's shared pool by default. */
+  pool?: { runTask(task: any, timeout?: number): Promise<any> };
+  /** Per-page time limit in ms (the pool's default when omitted). */
+  timeout?: number;
+}
+
+/**
+ * Readable stream of extracted pages, each extracted on a worker thread.
+ *
+ * {@link ExtractionStream} extracts each page on the calling thread, so every
+ * page it delivers blocks the event loop for that page's extraction. This
+ * stream sends each page to the worker pool instead: the event loop stays free
+ * while a page is extracted, pages arrive in order, and the next page is only
+ * requested when the reader asks for more (backpressure). The document is
+ * named by its path or by its bytes, since a worker opens its own copy.
+ *
+ * @example
+ * ```typescript
+ * const stream = new WorkerExtractionStream(bytes, 0, doc.pageCount(), 'markdown');
+ * for await (const page of stream) console.log(page.pageIndex, page.extractedText);
+ * ```
+ */
+export class WorkerExtractionStream extends Readable {
+  private readonly source: string | Uint8Array;
+  private readonly startPage: number;
+  private readonly endPage: number;
+  private readonly extractionType: 'text' | 'markdown' | 'html';
+  private readonly streamOptions: WorkerExtractionStreamOptions;
+  private _currentPage: number;
+  private _reading = false;
+  /** The task fields naming the document, made once for every page. */
+  private _document?: Pick<WorkerTask, 'documentPath' | 'documentBytes' | 'documentKey'>;
+
+  /**
+   * @param source - Path to the PDF, or its bytes
+   * @param startPage - Starting page index (inclusive)
+   * @param endPage - Ending page index (exclusive)
+   * @param extractionType - 'text', 'markdown', or 'html'
+   * @param options - Pool and per-page timeout
+   * @throws Error if parameters are invalid
+   */
+  constructor(
+    source: string | Uint8Array,
+    startPage: number,
+    endPage: number,
+    extractionType: 'text' | 'markdown' | 'html' = 'text',
+    options: WorkerExtractionStreamOptions = {}
+  ) {
+    super({ objectMode: true });
+    const named =
+      (typeof source === 'string' && source.length > 0) ||
+      (source instanceof Uint8Array && source.byteLength > 0);
+    if (!named) {
+      throw new Error('Source must be a path or non-empty PDF bytes');
+    }
+    if (typeof startPage !== 'number' || startPage < 0) {
+      throw new Error('Start page must be a non-negative number');
+    }
+    if (typeof endPage !== 'number' || endPage <= startPage) {
+      throw new Error('End page must be greater than start page');
+    }
+    if (!['text', 'markdown', 'html'].includes(extractionType)) {
+      throw new Error("Extraction type must be 'text', 'markdown', or 'html'");
+    }
+    this.source = source;
+    this.startPage = startPage;
+    this.endPage = endPage;
+    this.extractionType = extractionType;
+    this.streamOptions = options;
+    this._currentPage = startPage;
+  }
+
+  /**
+   * Requests the next page from the pool and pushes it when it arrives. One
+   * page is in flight at a time; Node calls this again once the reader wants
+   * more.
+   * @private
+   */
+  _read(): void {
+    if (this._reading) return;
+    if (this._currentPage >= this.endPage) {
+      this.push(null);
+      return;
+    }
+    this._reading = true;
+    const pageIndex = this._currentPage++;
+    void this._extract(pageIndex).then(
+      (progress) => {
+        this._reading = false;
+        this.push(progress);
+      },
+      (error: unknown) => {
+        this._reading = false;
+        this.destroy(error instanceof Error ? error : new Error(String(error)));
+      }
+    );
+  }
+
+  private async _extract(pageIndex: number): Promise<ExtractionProgressData> {
+    const workers = await import('../workers/index.js');
+    const pool = this.streamOptions.pool ?? workers.workerPool;
+    const result = await pool.runTask(
+      {
+        operation: 'extract',
+        // Bytes go to shared memory once, with their key, instead of being
+        // copied and hashed for every page.
+        ...(this._document ??=
+          typeof this.source === 'string'
+            ? workers.documentSource(this.source)
+            : workers.shareDocument(this.source)),
+        params: { type: this.extractionType, pageIndex },
+      },
+      this.streamOptions.timeout
+    );
+    if (!result.success) {
+      throw workers.workerFailure(result.error, `Worker extraction of page ${pageIndex} failed`);
+    }
+    const totalPages = this.endPage - this.startPage;
+    return {
+      pageIndex,
+      totalPages,
+      extractedText: (result.data as string) || '',
+      extractionType: this.extractionType,
+      progress: (pageIndex - this.startPage + 1) / totalPages,
+    };
+  }
+}
+
+/**
  * Readable stream for page metadata retrieval
  *
  * Emits page metadata (dimensions, fonts, images) for each page in range.
- * Supports lazy loading of metadata per page.
+ * Supports lazy loading of metadata per page. Each page's metadata is read on
+ * the calling thread (a short native call per page).
  * Supports both traditional stream API and async iteration.
  *
  * @example
@@ -427,82 +546,64 @@ export class MetadataStream extends Readable {
   }
 
   /**
+   * Reads the next page's metadata, or returns null when the range is done.
+   * The one step both the stream events and the async iterator take.
+   * @private
+   */
+  private _next(): PageMetadataData | null {
+    if (this._currentPage >= this.endPage) return null;
+    const dimensions = this.renderingManager.getPageDimensions(this._currentPage);
+    const fonts = this.renderingManager.getEmbeddedFonts?.(this._currentPage) || [];
+    const images = this.renderingManager.getEmbeddedImages?.(this._currentPage) || [];
+    const metadata: PageMetadataData = {
+      pageIndex: this._currentPage,
+      width: dimensions?.width || 0,
+      height: dimensions?.height || 0,
+      fontCount: Array.isArray(fonts) ? fonts.length : 0,
+      imageCount: Array.isArray(images) ? images.length : 0,
+      rotation: dimensions?.rotation || 0,
+    };
+    this._currentPage++;
+    return metadata;
+  }
+
+  /**
    * Implement _read() for readable stream
    * @private
    */
   _read(): void {
-    // Check if we've processed all pages
-    if (this._currentPage >= this.endPage) {
-      if (!this._ended) {
-        this._ended = true;
-        this.push(null);
-      }
-      return;
-    }
-
+    let metadata: PageMetadataData | null;
     try {
-      // Get page dimensions
-      const dimensions = this.renderingManager.getPageDimensions(this._currentPage);
-
-      // Get embedded resources
-      const fonts = this.renderingManager.getEmbeddedFonts?.(this._currentPage) || [];
-      const images = this.renderingManager.getEmbeddedImages?.(this._currentPage) || [];
-
-      // Get rotation
-      const rotation = dimensions?.rotation || 0;
-
-      // Emit metadata object
-      const metadata: PageMetadataData = {
-        pageIndex: this._currentPage,
-        width: dimensions?.width || 0,
-        height: dimensions?.height || 0,
-        fontCount: Array.isArray(fonts) ? fonts.length : 0,
-        imageCount: Array.isArray(images) ? images.length : 0,
-        rotation: rotation,
-      };
-
-      this._currentPage++;
-      this.push(metadata);
+      metadata = this._next();
     } catch (error) {
       this.destroy(error as Error);
+      return;
+    }
+    if (metadata) {
+      this.push(metadata);
+    } else if (!this._ended) {
+      this._ended = true;
+      this.push(null);
     }
   }
 
   /**
-   * Implement async iteration protocol for `for await...of` support
+   * Implement async iteration protocol for `for await...of` support. Yields to
+   * the event loop between pages, as the extraction stream does.
    * @returns AsyncGenerator for iterating over page metadata
    */
   async *[Symbol.asyncIterator](): AsyncGenerator<PageMetadataData, undefined, unknown> {
-    // Process each page
-    while (this._currentPage < this.endPage) {
+    for (;;) {
+      let metadata: PageMetadataData | null;
       try {
-        // Get page dimensions
-        const dimensions = this.renderingManager.getPageDimensions(this._currentPage);
-
-        // Get embedded resources
-        const fonts = this.renderingManager.getEmbeddedFonts?.(this._currentPage) || [];
-        const images = this.renderingManager.getEmbeddedImages?.(this._currentPage) || [];
-
-        // Get rotation
-        const rotation = dimensions?.rotation || 0;
-
-        // Create metadata object
-        const metadata: PageMetadataData = {
-          pageIndex: this._currentPage,
-          width: dimensions?.width || 0,
-          height: dimensions?.height || 0,
-          fontCount: Array.isArray(fonts) ? fonts.length : 0,
-          imageCount: Array.isArray(images) ? images.length : 0,
-          rotation: rotation,
-        };
-
-        this._currentPage++;
-
-        yield metadata;
+        metadata = this._next();
       } catch (error) {
         this.destroy(error as Error);
         return;
       }
+      if (!metadata) break;
+      yield metadata;
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
 
     if (!this._ended) {

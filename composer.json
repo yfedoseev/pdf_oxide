@@ -1,8 +1,8 @@
 {
     "_comment": "Packagist requires composer.json at the REPO ROOT (it doesn't follow subdirectory layouts). The PHP source still lives in php/ — local dev uses php/composer.json. KEEP THIS FILE IN SYNC with php/composer.json (paths just prefixed `php/`).",
     "name": "oxide/pdf-oxide",
-    "description": "The fastest PHP PDF library — 0.8ms mean, 5× faster than the industry leaders, 100% pass rate on 3,830 real-world PDFs. Text extraction, Markdown/HTML conversion, and PDF creation over a Rust core via FFI.",
-    "type": "library",
+    "description": "The fastest PHP PDF library — median 0.8 ms per document and 5× faster than the industry leaders on 3,830 conformance and regression PDFs, all of which pass. Text extraction, Markdown/HTML conversion, and PDF creation over a Rust core via FFI.",
+    "type": "composer-plugin",
     "license": ["MIT", "Apache-2.0"],
     "keywords": [
         "pdf",
@@ -26,14 +26,19 @@
         "source": "https://github.com/yfedoseev/pdf_oxide"
     },
     "require": {
-        "php": ">=8.2",
+        "php": ">=8.3",
+        "composer-plugin-api": "^2.0",
         "ext-ffi": "*",
         "ext-mbstring": "*"
     },
     "autoload": {
         "psr-4": {
-            "PdfOxide\\": "php/src/"
+            "PdfOxide\\": "php/src/",
+            "PdfOxide\\Composer\\": "php/composer-plugin/"
         }
+    },
+    "extra": {
+        "class": "PdfOxide\\Composer\\NativeLibraryPlugin"
     },
     "scripts": {
         "post-install-cmd": "@php php/scripts/download-native-lib.php",

@@ -11,13 +11,15 @@ const string OutDir = "output";
 Directory.CreateDirectory(OutDir);
 
 var p12Path = Path.GetFullPath(Path.Combine(
-    AppContext.BaseDirectory, "..", "..", "..", "..", "..", "..",
+    // bin/<configuration>/<framework> under this project, seven levels below
+    // the repository root.
+    AppContext.BaseDirectory, "..", "..", "..", "..", "..", "..", "..",
     "tests", "fixtures", "test_signing.p12"));
 
 if (!File.Exists(p12Path))
 {
-    Console.WriteLine($"  SKIP: {p12Path} not found");
-    return;
+    Console.Error.WriteLine($"{p12Path} not found");
+    Environment.Exit(1);
 }
 
 try

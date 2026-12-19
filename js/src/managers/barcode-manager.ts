@@ -9,6 +9,8 @@
  */
 
 import { EventEmitter } from 'events';
+import { getNative } from '../native-loader.js';
+import { documentCall, nativeFunction, unavailable } from './unavailable.js';
 
 // =============================================================================
 // Type Definitions
@@ -78,11 +80,7 @@ export class BarcodeManager extends EventEmitter {
   constructor(document: any) {
     super();
     this.document = document;
-    try {
-      this.native = require('../../index.node');
-    } catch {
-      this.native = null;
-    }
+    this.native = getNative();
   }
 
   // ===========================================================================
@@ -92,16 +90,12 @@ export class BarcodeManager extends EventEmitter {
   async detectBarcodes(pageIndex: number): Promise<DetectedBarcode[]> {
     const cacheKey = `barcodes:detect:${pageIndex}`;
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
-    let barcodes: DetectedBarcode[] = [];
-    if (this.native?.detect_barcodes) {
-      try {
-        const barcodesJson = this.native.detect_barcodes(pageIndex) ?? [];
-        barcodes =
-          barcodesJson.length > 0 ? barcodesJson.map((json: string) => JSON.parse(json)) : [];
-      } catch {
-        barcodes = [];
-      }
-    }
+    const barcodesJson: string[] = nativeFunction(
+      this.native,
+      'detect_barcodes',
+      'BarcodeManager.detectBarcodes'
+    )(pageIndex);
+    const barcodes: DetectedBarcode[] = barcodesJson.map((json: string) => JSON.parse(json));
     this.setCached(cacheKey, barcodes);
     this.emit('barcodesDetected', { page: pageIndex, count: barcodes.length });
     return barcodes;
@@ -110,22 +104,20 @@ export class BarcodeManager extends EventEmitter {
   async detectAllBarcodes(): Promise<Map<number, DetectedBarcode[]>> {
     const cacheKey = 'barcodes:detect_all';
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
-    let barcodes = new Map<number, DetectedBarcode[]>();
-    if (this.native?.detect_all_barcodes) {
-      try {
-        const barcodesJson = this.native.detect_all_barcodes();
-        const parsed = JSON.parse(barcodesJson);
-        for (const [page, barcodesArray] of Object.entries(parsed)) {
-          barcodes.set(
-            parseInt(page),
-            (barcodesArray as any[]).map((b) =>
-              JSON.parse(typeof b === 'string' ? b : JSON.stringify(b))
-            )
-          );
-        }
-      } catch {
-        barcodes = new Map();
-      }
+    const barcodes = new Map<number, DetectedBarcode[]>();
+    const barcodesJson = nativeFunction(
+      this.native,
+      'detect_all_barcodes',
+      'BarcodeManager.detectAllBarcodes'
+    )();
+    const parsed = JSON.parse(barcodesJson);
+    for (const [page, barcodesArray] of Object.entries(parsed)) {
+      barcodes.set(
+        parseInt(page),
+        (barcodesArray as any[]).map((b) =>
+          JSON.parse(typeof b === 'string' ? b : JSON.stringify(b))
+        )
+      );
     }
     this.setCached(cacheKey, barcodes);
     this.emit('allBarcodesDetected', { pages: barcodes.size });
@@ -137,17 +129,12 @@ export class BarcodeManager extends EventEmitter {
       ? `barcodes:format:${format}:${pageIndex}`
       : `barcodes:format:${format}:all`;
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
-    let barcodes: DetectedBarcode[] = [];
-    if (this.native?.get_barcodes_of_format) {
-      try {
-        const page = pageIndex ?? -1;
-        const barcodesJson = this.native.get_barcodes_of_format(format, page) ?? [];
-        barcodes =
-          barcodesJson.length > 0 ? barcodesJson.map((json: string) => JSON.parse(json)) : [];
-      } catch {
-        barcodes = [];
-      }
-    }
+    const barcodesJson: string[] = nativeFunction(
+      this.native,
+      'get_barcodes_of_format',
+      'BarcodeManager.getBarcodesOfFormat'
+    )(format, pageIndex ?? -1);
+    const barcodes: DetectedBarcode[] = barcodesJson.map((json: string) => JSON.parse(json));
     this.setCached(cacheKey, barcodes);
     return barcodes;
   }
@@ -155,7 +142,11 @@ export class BarcodeManager extends EventEmitter {
   async getBarcodeCount(): Promise<number> {
     const cacheKey = 'barcodes:count';
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
-    const count = this.native?.get_barcode_count?.() ?? 0;
+    const count = nativeFunction(
+      this.native,
+      'get_barcode_count',
+      'BarcodeManager.getBarcodeCount'
+    )();
     this.setCached(cacheKey, count);
     return count;
   }
@@ -163,7 +154,11 @@ export class BarcodeManager extends EventEmitter {
   async getCountByFormat(format: BarcodeFormat): Promise<number> {
     const cacheKey = `barcodes:count:${format}`;
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
-    const count = this.native?.get_count_by_format?.(format) ?? 0;
+    const count = nativeFunction(
+      this.native,
+      'get_count_by_format',
+      'BarcodeManager.getCountByFormat'
+    )(format);
     this.setCached(cacheKey, count);
     return count;
   }
@@ -181,16 +176,14 @@ export class BarcodeManager extends EventEmitter {
     const format = config?.format ?? BarcodeFormat.QR;
     const cacheKey = `barcodes:generate:${data}:${format}`;
     if (this.resultCache.has(cacheKey)) return this.resultCache.get(cacheKey);
-    let imageData = Buffer.alloc(0);
-    if (this.native?.generate_barcode) {
-      try {
-        const configJson = config ? JSON.stringify(config) : '{}';
-        const result = this.native.generate_barcode(data, configJson);
-        imageData = Buffer.from(result);
-      } catch {
-        imageData = Buffer.alloc(0);
-      }
-    }
+    const configJson = config ? JSON.stringify(config) : '{}';
+    const imageData = Buffer.from(
+      nativeFunction(
+        this.native,
+        'generate_barcode',
+        'BarcodeManager.generateBarcode'
+      )(data, configJson)
+    );
     this.setCached(cacheKey, imageData);
     this.emit('barcodeGenerated', { format, dataLength: data.length });
     return imageData;
@@ -204,9 +197,16 @@ export class BarcodeManager extends EventEmitter {
     try {
       if (!data || typeof data !== 'string') throw new Error('Data must be a non-empty string');
       if (sizePx < 1 || sizePx > 10000) throw new Error('Size must be between 1 and 10000 pixels');
-      const barcodeData = await this.document?.generateQrCode?.(data, errorCorrection, sizePx);
+      const barcodeData = await documentCall(
+        this.document,
+        'generateQrCode',
+        'BarcodeManager.generateQrCode',
+        data,
+        errorCorrection,
+        sizePx
+      );
       this.emit('barcodeGenerated', { format: 'qr', size: sizePx });
-      return barcodeData || Buffer.alloc(0);
+      return barcodeData;
     } catch (error) {
       this.emit('error', error);
       throw error;
@@ -218,7 +218,7 @@ export class BarcodeManager extends EventEmitter {
   // ===========================================================================
 
   async barcodeToPng(barcodeData: Buffer, sizePx: number = 256): Promise<Buffer> {
-    return barcodeData;
+    return unavailable('BarcodeManager.barcodeToPng', 'no barcode image converter is wired');
   }
 
   async barcodeToSvg(barcodeData: Buffer, sizePx: number = 256): Promise<string> {
@@ -238,7 +238,7 @@ export class BarcodeManager extends EventEmitter {
         this.native.freeBarcode(handle);
       }
     }
-    return '';
+    return unavailable('BarcodeManager.generateSvg', 'the native module has no barcode SVG writer');
   }
 
   async generateQrSvg(
@@ -254,7 +254,7 @@ export class BarcodeManager extends EventEmitter {
         this.native.freeBarcode(handle);
       }
     }
-    return '';
+    return unavailable('BarcodeManager.generateQrSvg', 'the native module has no QR SVG writer');
   }
 
   async addBarcodeToPage(
@@ -267,7 +267,7 @@ export class BarcodeManager extends EventEmitter {
   ): Promise<boolean> {
     try {
       if (!this.document) throw new Error('Document required for adding barcode to page');
-      return false;
+      return unavailable('BarcodeManager.addBarcodeToPage', 'no page barcode writer is wired');
     } catch (error) {
       this.emit('error', error);
       throw error;
@@ -275,15 +275,15 @@ export class BarcodeManager extends EventEmitter {
   }
 
   detectBarcodeFormat(barcodeData: Buffer): BarcodeFormat {
-    return BarcodeFormat.QR;
+    return unavailable('BarcodeManager.detectBarcodeFormat', 'no barcode decoder is wired');
   }
 
   decodeBarcodeData(barcodeData: Buffer): string {
-    return '';
+    return unavailable('BarcodeManager.decodeBarcodeData', 'no barcode decoder is wired');
   }
 
   getDetectionConfidence(barcodeData: Buffer): number {
-    return 1.0;
+    return unavailable('BarcodeManager.getDetectionConfidence', 'no barcode decoder is wired');
   }
 
   // ===========================================================================

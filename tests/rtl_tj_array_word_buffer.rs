@@ -1,19 +1,19 @@
 //! Integration tests for RTL correction on the `TJ`-array
 //! (`WordBoundaryMode::Tiebreaker`, the default) text-showing path.
 //!
-//! Issue #826: a scanned Hebrew OCR PDF (simple TrueType font, one `TJ`
+//! A scanned Hebrew OCR PDF (simple TrueType font, one `TJ`
 //! array per recognized word, physically left-to-right word placement,
 //! invisible `Tr 3` render mode — the standard OCR-text-sandwich shape)
 //! extracted with every Hebrew word both letter-reversed *and*
 //! word-order-reversed, even though the geometric visual-order detector
-//! added for #537/#657 was supposed to prevent exactly this class of bug.
+//! added for an earlier report/an earlier report was supposed to prevent exactly this class of bug.
 //!
 //! Two compounding root causes, both fixed here:
 //!
 //! 1. `flush_tj_buffer` (the flush function backing the default
 //!    `WordBoundaryMode::Tiebreaker` `TJ`-array path) never received the
-//!    #537 confidence-gated geometric detector — it still used the
-//!    pre-#537 `has_rtl && buffer.accumulated_width > 0.0` heuristic.
+//!    Confidence-gated geometric detector — it still used the
+//!    earlier `has_rtl && buffer.accumulated_width > 0.0` heuristic.
 //!    Because `accumulated_width` only ever sums positive glyph advance
 //!    widths (`TJ` kerning offsets never modify it), the check was true
 //!    for nearly every non-empty RTL buffer — so this path didn't
@@ -42,7 +42,7 @@
 //! Words: ביצה (bet-yod-tsadi-he, "egg" — codes <01><02><03><04> in
 //! logical reading order) and פרק (pe-resh-qof, "chapter" — codes
 //! <05><06><07> in logical reading order), matching the real tractate
-//! (Beitza) from issue #826. Hebrew reads right-to-left, so the correct
+//! (Beitza) from an earlier report. Hebrew reads right-to-left, so the correct
 //! logical line is "ביצה פרק" (ביצה first) even though — matching real
 //! OCR/scan placement — פרק is drawn first (it sits physically to the
 //! left) and ביצה is drawn second (physically to the right).
@@ -132,7 +132,7 @@ const WORD_ONE_REVERSED: &str = "\u{05D4}\u{05E6}\u{05D9}\u{05D1}"; // הציב
 const WORD_TWO_LOGICAL: &str = "\u{05E4}\u{05E8}\u{05E7}"; // פרק
 const WORD_TWO_REVERSED: &str = "\u{05E7}\u{05E8}\u{05E4}"; // קרפ
 
-/// #826 shape (the bug): each word's glyph codes are stored in
+/// Shape (the bug): each word's glyph codes are stored in
 /// **logical** (already correct) reading order inside its own **invisible
 /// (`3 Tr`)** `TJ` array — a Hebrew-aware OCR engine recognizes a whole
 /// word correctly, but since the glyphs are never actually shown there's
@@ -192,7 +192,7 @@ fn tj_array_visible_logical_order_per_word_still_reversed() {
     );
 }
 
-/// #657/hebrew_mirrored.pdf-style shape (regression guard): each word's
+/// An earlier report/hebrew_mirrored.pdf-style shape (regression guard): each word's
 /// glyph codes are stored in **visual** (mirrored) order inside its own
 /// visible `TJ` array — the case the existing fix is supposed to handle.
 /// Must stay correct after the render-mode change.
@@ -223,7 +223,7 @@ fn tj_array_visual_order_per_word_regression() {
 /// Known accepted trade-off (documented, not silently left uncovered):
 /// genuinely visual-order content drawn *invisible* no longer gets
 /// auto-reversed, because invisible-mode runs now trust content order
-/// unconditionally (issue #826's fix). This asserts the actual,
+/// unconditionally (an earlier report's fix). This asserts the actual,
 /// intentional post-fix behavior for this narrower, now-deprioritized
 /// case, so a future change to this trade-off is a deliberate, visible
 /// diff here rather than a silent regression.

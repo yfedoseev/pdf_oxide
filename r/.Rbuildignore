@@ -4,3 +4,10 @@
 ^.*\.tar\.gz$
 ^src/.*\.o$
 ^src/.*\.so$
+^src/symbols\.rds$
+^src/Makevars$
+^src/Makevars\.win$
+^src/rust/(lib|include|src|target|cargo-home)$
+^src/rust/build\.log$
+^src/rust/pdf_oxide-rsrc\.tar\.xz$
+^tools/make-.*\.sh$

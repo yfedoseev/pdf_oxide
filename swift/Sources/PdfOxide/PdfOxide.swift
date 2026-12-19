@@ -38,6 +38,48 @@ public struct Char {
     public let bbox: Bbox
     public let fontName: String
     public let fontSize: Double
+    /// True for a character the library inserted (the space at a `TJ` word
+    /// gap), false for every character the content stream shows.
+    public let synthetic: Bool
+    /// Distance from the baseline to the top of the glyph box, in points.
+    public var ascent: Double = 0
+    /// Distance from the baseline to the bottom of the glyph box (negative).
+    public var descent: Double = 0
+    /// Advance to the next glyph's origin with character and word spacing.
+    public var renderedAdvance: Double = 0
+    /// The text rendering matrix `[a, b, c, d, e, f]`, or `nil`.
+    public var matrix: [Double]? = nil
+    /// The character's place in the content stream.
+    public var sequence: UInt64 = 0
+    /// The font's own ascent in em (descriptor `/Ascent` / 1000, or a
+    /// standard 14 font's metric), or `nil` when it declares none.
+    public var fontAscent: Double? = nil
+    /// The font's own descent in em, or `nil` when it declares none.
+    public var fontDescent: Double? = nil
+    /// The fill colour as `[r, g, b]`, each in 0...1.
+    public var color: [Double] = [0, 0, 0]
+    /// The stroke colour as `[r, g, b]`, each in 0...1, or `nil` when the
+    /// character does not record one.
+    public var strokeColor: [Double]? = nil
+    /// The text rendering mode `Tr`, 0...7 (3 is invisible, 7 is clip only).
+    public var renderMode: UInt8 = 0
+    /// Whether the character paints: its render mode is neither 3
+    /// (invisible) nor 7 (clip only).
+    public var isVisible: Bool { renderMode != 3 && renderMode != 7 }
+}
+
+/// The order of a page's characters and spans (the C ABI's
+/// `PDF_READING_ORDER_*` values).
+public enum ReadingOrder: Int32 {
+    /// Top to bottom, left to right.
+    case topToBottom = 0
+    /// Columns found by an XY-cut, each top to bottom. Spans only.
+    case columnAware = 1
+    /// The tagged structure tree's order for table cells. Spans only.
+    case structure = 2
+    /// The order the page draws in: one span per text run, unmerged;
+    /// characters by sequence.
+    case contentStream = 3
 }
 
 /// A single extracted word.
@@ -66,7 +108,8 @@ public struct TextLine {
     public let wordCount: Int
 }
 
-/// A single extracted table. Cells are read on demand via `cell(_:_:)`.
+/// A single extracted table. Every cell is read when the table is extracted;
+/// `cell(_:_:)` indexes into them.
 public struct Table {
     public let rowCount: Int
     public let colCount: Int
@@ -104,14 +147,43 @@ public struct Image {
     public let format: String
     public let colorspace: String
     public let data: [UInt8]
+    /// Where the image is drawn on the page, in PDF user space; nil when the
+    /// image has no placement.
+    public let bbox: Bbox?
+    /// Rotation in degrees taken from the placement matrix; 0 when upright.
+    public let rotation: Int
+    /// The transformation matrix `[a, b, c, d, e, f]` in force when the image
+    /// was painted.
+    public let matrix: [Double]
+}
+
+/// An image a page paints, read without decoding it (`pageImageHandles`).
+public struct ImageHandle {
+    /// The image's `/Width` in samples.
+    public let width: Int
+    /// The image's `/Height` in samples.
+    public let height: Int
+    public let bitsPerComponent: Int
+    public let colorspace: String
+    /// Where the image is drawn on the page, in PDF user space.
+    public let bbox: Bbox
+    /// Rotation in degrees taken from the matrix; 0 when upright.
+    public let rotation: Int
+    /// The transformation matrix `[a, b, c, d, e, f]` the image is painted
+    /// under.
+    public let matrix: [Double]
+    /// Whether the image is an inline image (`BI` ... `EI`).
+    public let isInline: Bool
 }
 
 /// A single page annotation.
 public struct Annotation {
     public let type: String
     public let subtype: String
-    public let content: String
-    public let author: String
+    /// `/Contents`; nil when the annotation has none.
+    public let content: String?
+    /// `/T`; nil when the annotation has none.
+    public let author: String?
     public let rect: Bbox
     public let borderWidth: Double
 }
@@ -134,7 +206,14 @@ public struct Path {
 public struct SearchResult {
     public let text: String
     public let page: Int
+    /// The union of `spanBoxes`.
     public let bbox: Bbox
+    /// One box per text run the match touches, so one per line: highlight or
+    /// redact these, not `bbox`, which also covers the text between lines.
+    public let spanBoxes: [Bbox]
+    /// False when a run kept its whole box because its glyph positions were
+    /// not recorded (or it is right-to-left, rotated, vertical or mirrored).
+    public let bboxFromGlyphs: Bool
 }
 
 /// A single interactive form (AcroForm) field.
@@ -154,6 +233,27 @@ public struct QuadPoint {
     public let x4: Double, y4: Double
 }
 
+/// The document information dictionary (`/Info`). A field is `nil` when the
+/// document does not carry that entry. Dates are raw PDF date strings
+/// (e.g. `D:20090401163925-07'00'`).
+public struct DocumentInfo: Decodable, Equatable, Hashable, Sendable {
+    public let title: String?
+    public let author: String?
+    public let subject: String?
+    public let keywords: String?
+    public let creator: String?
+    public let producer: String?
+    public let creationDate: String?
+    public let modificationDate: String?
+
+    /// The wire is snake_case; the API is Swift-cased.
+    private enum CodingKeys: String, CodingKey {
+        case title, author, subject, keywords, creator, producer
+        case creationDate = "creation_date"
+        case modificationDate = "mod_date"
+    }
+}
+
 /// A rendered page image. Owns the native FfiRenderedImage handle so that
 /// `save(_:)` can delegate to the renderer's own encoder; `width`/`height`/`data`
 /// are read eagerly at construction. The handle is freed in `deinit`/`close()`.
@@ -167,21 +267,38 @@ public final class RenderedImage {
     /// The encoded image bytes (e.g. PNG), copied from the native buffer.
     public let data: [UInt8]
 
-    // Takes ownership of `handle`; reads width/height/data eagerly.
+    // Takes ownership of `handle`; reads width/height/data eagerly. Each read is
+    // checked: a failed read throws (and frees the handle) rather than leaving a
+    // zero size or an empty image. A null buffer with a success code is an
+    // image with no bytes.
     fileprivate init(_ handle: OpaquePointer, _ op: String) throws {
-        self.handle = handle
         var code: Int32 = 0
-        self.width = Int(pdf_get_rendered_image_width(handle, &code))
-        self.height = Int(pdf_get_rendered_image_height(handle, &code))
-        var dataLen: Int32 = 0
-        if let p = pdf_get_rendered_image_data(handle, &dataLen, &code) {
-            // Encoded image buffers free via free_bytes, not free_string.
-            defer { free_bytes(p) }
-            let len = dataLen < 0 ? 0 : Int(dataLen)
-            self.data = Array(UnsafeBufferPointer(start: p, count: len))
-        } else {
-            self.data = []
+        let width = pdf_get_rendered_image_width(handle, &code)
+        if code != 0 {
+            pdf_rendered_image_free(handle)
+            throw PdfOxideError(code: code, op: op + ".width")
         }
+        let height = pdf_get_rendered_image_height(handle, &code)
+        if code != 0 {
+            pdf_rendered_image_free(handle)
+            throw PdfOxideError(code: code, op: op + ".height")
+        }
+        // The bytes are borrowed from the image and copied once, into `data`.
+        var dataLen: UInt = 0
+        let p = pdf_get_rendered_image_data_borrowed(handle, &dataLen, &code)
+        if code != 0 || (p == nil && dataLen != 0) {
+            pdf_rendered_image_free(handle)
+            throw PdfOxideError(code: code, op: op + ".data")
+        }
+        // An image of 2 GiB or more is refused, as every binding refuses it.
+        if dataLen > UInt(Int32.max) {
+            pdf_rendered_image_free(handle)
+            throw PdfOxideError(code: 1, op: op + ".data")
+        }
+        self.handle = handle
+        self.width = Int(width)
+        self.height = Int(height)
+        self.data = p.map { Array(UnsafeBufferPointer(start: $0, count: Int(dataLen))) } ?? []
     }
 
     deinit { if let h = handle { pdf_rendered_image_free(h) } }
@@ -214,14 +331,117 @@ private func takeString(_ ptr: UnsafeMutablePointer<CChar>?, _ code: Int32, _ op
     return String(cString: ptr)
 }
 
-// Copy an owned C byte buffer into [UInt8] and free it via free_bytes; throws if NULL.
-private func takeOwnedBytes(
-    _ p: UnsafeMutablePointer<UInt8>?, _ len: Int, _ code: Int32, _ op: String
-) throws -> [UInt8] {
-    guard let p else { throw PdfOxideError(code: code, op: op) }
-    defer { free_bytes(p) }
-    let n = len < 0 ? 0 : len
-    return Array(UnsafeBufferPointer(start: p, count: n))
+// Copy a C string return that may be absent: the C ABI signals "no value"
+// with a null return and code 0, and a failure with a null return and a
+// non-zero code. Absent gives nil; a failure throws.
+private func takeOptionalString(
+    _ ptr: UnsafeMutablePointer<CChar>?, _ code: Int32, _ op: String
+) throws -> String? {
+    guard let ptr else {
+        if code != 0 { throw PdfOxideError(code: code, op: op) }
+        return nil
+    }
+    defer { free_string(ptr) }
+    return String(cString: ptr)
+}
+
+// A string borrowed from a native list (`pdf_oxide_*_list_records`), copied
+// into a Swift string; nil when the list has none there.
+private func borrowedString(_ s: PdfOxideStr) -> String? {
+    guard let p = s.ptr else { return nil }
+    return String(decoding: UnsafeRawBufferPointer(start: p, count: Int(s.len)), as: UTF8.self)
+}
+
+// The records of a native list as a buffer, read in one call; throws on a
+// nonzero error code.
+private func listRecords<R>(
+    _ op: String,
+    _ read: (UnsafeMutablePointer<Int32>, UnsafeMutablePointer<Int32>) -> UnsafePointer<R>?
+) throws -> UnsafeBufferPointer<R> {
+    var count: Int32 = 0
+    var code: Int32 = 0
+    let records = read(&count, &code)
+    if code != 0 { throw PdfOxideError(code: code, op: op) }
+    return UnsafeBufferPointer(start: count > 0 ? records : nil, count: Int(max(0, count)))
+}
+
+// Every word of a native word list.
+private func wordsOf(_ list: OpaquePointer, _ op: String) throws -> [Word] {
+    let records = try listRecords(op) { pdf_oxide_word_list_records(list, $0, $1) }
+    return records.map { r in
+        Word(
+            text: borrowedString(r.text) ?? "",
+            bbox: Bbox(
+                x: Double(r.x), y: Double(r.y), width: Double(r.width), height: Double(r.height)),
+            fontName: borrowedString(r.font_name) ?? "",
+            fontSize: Double(r.font_size),
+            bold: r.is_bold != 0,
+            sequence: Int(r.sequence),
+            rotationDegrees: Double(r.rotation_degrees)
+        )
+    }
+}
+
+// Every line of a native text-line list.
+private func linesOf(_ list: OpaquePointer, _ op: String) throws -> [TextLine] {
+    let records = try listRecords(op) { pdf_oxide_line_list_records(list, $0, $1) }
+    return records.map { r in
+        TextLine(
+            text: borrowedString(r.text) ?? "",
+            bbox: Bbox(
+                x: Double(r.x), y: Double(r.y), width: Double(r.width), height: Double(r.height)),
+            wordCount: Int(r.word_count)
+        )
+    }
+}
+
+// Every table of a native table list, cells included. A cell past the end of
+// its row throws, as reading it on its own does (an invalid index).
+private func tablesOf(_ list: OpaquePointer, _ op: String) throws -> [Table] {
+    let records = try listRecords(op) { pdf_oxide_table_list_records(list, $0, $1) }
+    return try records.map { t in
+        let rowCount = Int(t.row_count)
+        let colCount = Int(t.col_count)
+        var cells: [[String]] = []
+        cells.reserveCapacity(max(0, rowCount))
+        for r in 0..<max(0, rowCount) {
+            var row: [String] = []
+            row.reserveCapacity(max(0, colCount))
+            for c in 0..<max(0, colCount) {
+                // A cell past the end of its row reads as empty, in every binding.
+                row.append(t.cells.flatMap { borrowedString($0[r * colCount + c]) } ?? "")
+            }
+            cells.append(row)
+        }
+        return Table(
+            rowCount: rowCount, colCount: colCount, hasHeader: t.has_header != 0, cells: cells)
+    }
+}
+
+// Return `value` when `code` is success; throw the C-ABI error code otherwise, so
+// a failed call never passes for a false, a zero or a -1 verdict.
+private func checked<T>(_ value: T, _ code: Int32, _ op: String) throws -> T {
+    if code != 0 { throw PdfOxideError(code: code, op: op) }
+    return value
+}
+
+// Read an image's placement (bbox, rotation, matrix); throws on a nonzero error.
+// The bbox is nil when the C call reports no placement with a zero error code.
+private func imagePlacement(_ list: OpaquePointer, _ idx: Int32, _ op: String) throws
+    -> (bbox: Bbox?, rotation: Int, matrix: [Double])
+{
+    var code: Int32 = 0
+    var x: Float = 0, y: Float = 0, w: Float = 0, h: Float = 0
+    let hasBbox = pdf_oxide_image_get_bbox(list, idx, &x, &y, &w, &h, &code)
+    if code != 0 { throw PdfOxideError(code: code, op: op + ".bbox") }
+    let bbox =
+        hasBbox ? Bbox(x: Double(x), y: Double(y), width: Double(w), height: Double(h)) : nil
+    let rotation = Int(pdf_oxide_image_get_rotation(list, idx, &code))
+    if code != 0 { throw PdfOxideError(code: code, op: op + ".rotation") }
+    var m = [Float](repeating: 0, count: 6)
+    pdf_oxide_image_get_matrix(list, idx, &m, &code)
+    if code != 0 { throw PdfOxideError(code: code, op: op + ".matrix") }
+    return (bbox, rotation, m.map(Double.init))
 }
 
 /// An opened PDF for extraction/inspection.
@@ -299,6 +519,176 @@ public final class Document {
         var code: Int32 = 0
         return try takeString(pdf_document_to_html(try ptr(), Int32(page), &code), code, "toHtml")
     }
+    /// One read of the C ABI's `pdf_document_read_json`, decoded (`nil` for
+    /// JSON null; byte strings as base64 text).
+    private func readJson(_ name: String, _ pageIndex: Int, _ arg: String?) throws -> Any? {
+        var code: Int32 = 0
+        let p = try ptr()
+        let json: String
+        if let arg = arg {
+            json = try takeString(
+                pdf_document_read_json(p, name, Int32(pageIndex), arg, &code), code, name)
+        } else {
+            json = try takeString(
+                pdf_document_read_json(p, name, Int32(pageIndex), nil, &code), code, name)
+        }
+        let value = try JSONSerialization.jsonObject(
+            with: Data(json.utf8), options: [.fragmentsAllowed])
+        return value is NSNull ? nil : value
+    }
+
+    /// The document information with the XMP metadata's precedence applied.
+    public func effectiveMetadata() throws -> Any? { try readJson("effective_metadata", -1, nil) }
+    /// The trailer /ID pair as two base64 strings, or null.
+    public func fileIdentifier() throws -> Any? { try readJson("file_identifier", -1, nil) }
+    /// The optional content properties (/OCProperties), or null.
+    public func optionalContent() throws -> Any? { try readJson("optional_content", -1, nil) }
+    /// The catalog's additional actions (/AA) as [{event, action}].
+    public func documentAdditionalActions() throws -> Any? {
+        try readJson("document_actions", -1, nil)
+    }
+    /// The /Lock and /SV entries of each signature field.
+    public func signatureFieldConstraints() throws -> Any? {
+        try readJson("signature_field_constraints", -1, nil)
+    }
+    /// The developer extensions the catalog declares (/Extensions).
+    public func pdfExtensions() throws -> Any? { try readJson("extensions", -1, nil) }
+    /// The items of a portable collection.
+    public func collectionItems() throws -> Any? { try readJson("collection_items", -1, nil) }
+    /// The alternate presentations (slide shows).
+    public func alternatePresentations() throws -> Any? {
+        try readJson("alternate_presentations", -1, nil)
+    }
+    /// The related-files arrays (/RF) of the embedded files.
+    public func relatedFiles() throws -> Any? { try readJson("related_files", -1, nil) }
+    /// The document-level JavaScript as [{name, script}].
+    public func documentJavascript() throws -> Any? { try readJson("document_javascript", -1, nil) }
+    /// The web capture information, or null.
+    public func webCapture() throws -> Any? { try readJson("web_capture", -1, nil) }
+    /// The entries of one name tree, by its key (Dests, AP, JavaScript, Pages, Templates, IDS, URLS, EmbeddedFiles, AlternatePresentations, Renditions).
+    public func nameTree(_ tree: String) throws -> Any? { try readJson("name_tree", -1, tree) }
+    /// The structure element with this /ID, or null.
+    public func structureElementById(_ id: String) throws -> Any? {
+        try readJson("structure_element", -1, id)
+    }
+    /// The associated files (/AF) of a page, or of the document when no page is given.
+    public func associatedFiles(_ pageIndex: Int? = nil) throws -> Any? {
+        try readJson("associated_files", pageIndex ?? -1, nil)
+    }
+    /// The page-piece data (/PieceInfo) of a page, or of the document when no page is given.
+    public func pieceInfo(_ pageIndex: Int? = nil) throws -> Any? {
+        try readJson("piece_info", pageIndex ?? -1, nil)
+    }
+    /// The page's own XMP metadata, or null.
+    public func pageXmpMetadata(_ pageIndex: Int) throws -> Any? {
+        try readJson("xmp_metadata", pageIndex, nil)
+    }
+    /// The page's thumbnail as {width, height, png}, or null.
+    public func pageThumbnail(_ pageIndex: Int) throws -> Any? {
+        try readJson("thumbnail", pageIndex, nil)
+    }
+    /// The page's transition (/Trans), or null.
+    public func pageTransition(_ pageIndex: Int) throws -> Any? {
+        try readJson("transition", pageIndex, nil)
+    }
+    /// The page's user unit (/UserUnit, 1 when absent).
+    public func pageUserUnit(_ pageIndex: Int) throws -> Any? {
+        try readJson("user_unit", pageIndex, nil)
+    }
+    /// The page's tab order (/Tabs), or null.
+    public func pageTabOrder(_ pageIndex: Int) throws -> Any? {
+        try readJson("tab_order", pageIndex, nil)
+    }
+    /// The page's display duration in seconds (/Dur), or null.
+    public func pageDisplayDuration(_ pageIndex: Int) throws -> Any? {
+        try readJson("display_duration", pageIndex, nil)
+    }
+    /// The page's modification date (/LastModified), or null.
+    public func pageLastModified(_ pageIndex: Int) throws -> Any? {
+        try readJson("last_modified", pageIndex, nil)
+    }
+    /// The font descriptors of the page's fonts.
+    public func pageFontDescriptors(_ pageIndex: Int) throws -> Any? {
+        try readJson("font_descriptors", pageIndex, nil)
+    }
+    /// The page's viewports (/VP) and their measures.
+    public func pageViewports(_ pageIndex: Int) throws -> Any? {
+        try readJson("viewports", pageIndex, nil)
+    }
+    /// The page's separation information, or null.
+    public func separationInfo(_ pageIndex: Int) throws -> Any? {
+        try readJson("separation_info", pageIndex, nil)
+    }
+    /// The page's box colour information, or null.
+    public func pageBoxColorInfo(_ pageIndex: Int) throws -> Any? {
+        try readJson("box_color_info", pageIndex, nil)
+    }
+    /// The page's additional actions (/AA) as [{event, action}].
+    public func pageAdditionalActions(_ pageIndex: Int) throws -> Any? {
+        try readJson("page_actions", pageIndex, nil)
+    }
+    /// The page's 3D annotations.
+    public func threeD(_ pageIndex: Int) throws -> Any? { try readJson("three_d", pageIndex, nil) }
+    /// The page's rich media annotations.
+    public func richMedia(_ pageIndex: Int) throws -> Any? {
+        try readJson("rich_media", pageIndex, nil)
+    }
+
+    private func optionsJson(_ options: [String: Any], _ op: String) throws -> String {
+        guard JSONSerialization.isValidJSONObject(options),
+            let data = try? JSONSerialization.data(withJSONObject: options),
+            let json = String(data: data, encoding: .utf8)
+        else { throw PdfOxideError(code: 1, op: op) }
+        return json
+    }
+
+    /// Markdown for a (0-based) page with `options`, `ConversionOptions` fields
+    /// by their Rust names (e.g. `["include_artifacts": false]`); an unknown
+    /// key throws.
+    public func toMarkdown(_ page: Int, options: [String: Any]) throws -> String {
+        var code: Int32 = 0
+        let o = try optionsJson(options, "toMarkdown")
+        return try takeString(
+            pdf_document_to_markdown_with_options(try ptr(), Int32(page), o, &code), code,
+            "toMarkdown")
+    }
+    /// HTML for a (0-based) page with `options`.
+    public func toHtml(_ page: Int, options: [String: Any]) throws -> String {
+        var code: Int32 = 0
+        let o = try optionsJson(options, "toHtml")
+        return try takeString(
+            pdf_document_to_html_with_options(try ptr(), Int32(page), o, &code), code, "toHtml")
+    }
+    /// Plain text for a (0-based) page with `options`.
+    public func toPlainText(_ page: Int, options: [String: Any]) throws -> String {
+        var code: Int32 = 0
+        let o = try optionsJson(options, "toPlainText")
+        return try takeString(
+            pdf_document_to_plain_text_with_options(try ptr(), Int32(page), o, &code), code,
+            "toPlainText")
+    }
+    /// Markdown for every page with `options`.
+    public func toMarkdownAll(options: [String: Any]) throws -> String {
+        var code: Int32 = 0
+        let o = try optionsJson(options, "toMarkdownAll")
+        return try takeString(
+            pdf_document_to_markdown_all_with_options(try ptr(), o, &code), code, "toMarkdownAll")
+    }
+    /// HTML for every page with `options`.
+    public func toHtmlAll(options: [String: Any]) throws -> String {
+        var code: Int32 = 0
+        let o = try optionsJson(options, "toHtmlAll")
+        return try takeString(
+            pdf_document_to_html_all_with_options(try ptr(), o, &code), code, "toHtmlAll")
+    }
+    /// Plain text for every page with `options`.
+    public func toPlainTextAll(options: [String: Any]) throws -> String {
+        var code: Int32 = 0
+        let o = try optionsJson(options, "toPlainTextAll")
+        return try takeString(
+            pdf_document_to_plain_text_all_with_options(try ptr(), o, &code), code,
+            "toPlainTextAll")
+    }
     public func toMarkdownAll() throws -> String {
         var code: Int32 = 0
         return try takeString(pdf_document_to_markdown_all(try ptr(), &code), code, "toMarkdownAll")
@@ -314,10 +704,13 @@ public final class Document {
     }
 
     /// Authenticate against an encrypted document. Returns true on success;
-    /// returns false for a wrong password without throwing.
+    /// returns false for a wrong password without throwing. Throws when the
+    /// password cannot be tried (a security handler the library does not
+    /// support, or a decryption failure).
     public func authenticate(_ password: String) throws -> Bool {
         var code: Int32 = 0
-        return pdf_document_authenticate(try ptr(), password, &code)
+        let ok = pdf_document_authenticate(try ptr(), password, &code)
+        return try checked(ok, code, "authenticate")
     }
     public func extractStructuredJson(_ page: Int) throws -> String {
         var code: Int32 = 0
@@ -328,33 +721,52 @@ public final class Document {
 
     // ── Phase-1 element extraction ───────────────────────────────────────────
 
-    /// Extract individual characters from a (0-based) page.
-    public func extractChars(_ pageIndex: Int) throws -> [Char] {
+    /// Extract individual characters from a (0-based) page, in `readingOrder`:
+    /// `.topToBottom` (default) or `.contentStream` (sorted by `sequence`);
+    /// another order throws.
+    public func extractChars(_ pageIndex: Int, readingOrder: ReadingOrder = .topToBottom) throws
+        -> [Char]
+    {
         var code: Int32 = 0
-        guard let list = pdf_document_extract_chars(try ptr(), Int32(pageIndex), &code) else {
+        guard
+            let list = pdf_document_extract_chars_with_reading_order(
+                try ptr(), Int32(pageIndex), readingOrder.rawValue, &code)
+        else {
             throw PdfOxideError(code: code, op: "extractChars")
         }
         defer { pdf_oxide_char_list_free(list) }
-        let n = Int(pdf_oxide_char_count(list))
-        var result: [Char] = []
-        result.reserveCapacity(n)
-        for i in 0..<n {
-            let idx = Int32(i)
-            let character = pdf_oxide_char_get_char(list, idx, &code)
-            let fontName = try takeString(
-                pdf_oxide_char_get_font_name(list, idx, &code), code, "extractChars.fontName")
-            let fontSize = pdf_oxide_char_get_font_size(list, idx, &code)
-            var x: Float = 0, y: Float = 0, w: Float = 0, h: Float = 0
-            pdf_oxide_char_get_bbox(list, idx, &x, &y, &w, &h, &code)
-            result.append(
-                Char(
-                    character: character,
-                    bbox: Bbox(x: Double(x), y: Double(y), width: Double(w), height: Double(h)),
-                    fontName: fontName,
-                    fontSize: Double(fontSize)
-                ))
+        let records = try listRecords("extractChars") {
+            pdf_oxide_char_list_records(list, $0, $1)
         }
-        return result
+        return records.map { r in
+            var c = Char(
+                character: r.character,
+                bbox: Bbox(
+                    x: Double(r.x), y: Double(r.y), width: Double(r.width), height: Double(r.height)
+                ),
+                fontName: borrowedString(r.font_name) ?? "",
+                fontSize: Double(r.font_size),
+                synthetic: r.synthetic != 0
+            )
+            c.ascent = Double(r.ascent)
+            c.descent = Double(r.descent)
+            c.renderedAdvance = Double(r.rendered_advance)
+            c.sequence = r.sequence
+            if r.has_matrix != 0 {
+                let m = r.matrix
+                c.matrix = [m.0, m.1, m.2, m.3, m.4, m.5].map(Double.init)
+            }
+            if r.has_font_ascent != 0 { c.fontAscent = Double(r.font_ascent) }
+            if r.has_font_descent != 0 { c.fontDescent = Double(r.font_descent) }
+            let fill = r.color
+            c.color = [fill.0, fill.1, fill.2].map(Double.init)
+            if r.has_stroke_color != 0 {
+                let s = r.stroke_color
+                c.strokeColor = [s.0, s.1, s.2].map(Double.init)
+            }
+            c.renderMode = r.render_mode
+            return c
+        }
     }
 
     /// Extract words from a (0-based) page.
@@ -364,33 +776,7 @@ public final class Document {
             throw PdfOxideError(code: code, op: "extractWords")
         }
         defer { pdf_oxide_word_list_free(list) }
-        let n = Int(pdf_oxide_word_count(list))
-        var result: [Word] = []
-        result.reserveCapacity(n)
-        for i in 0..<n {
-            let idx = Int32(i)
-            let text = try takeString(
-                pdf_oxide_word_get_text(list, idx, &code), code, "extractWords.text")
-            let fontName = try takeString(
-                pdf_oxide_word_get_font_name(list, idx, &code), code, "extractWords.fontName")
-            let fontSize = pdf_oxide_word_get_font_size(list, idx, &code)
-            let bold = pdf_oxide_word_is_bold(list, idx, &code)
-            let sequence = pdf_oxide_word_get_sequence(list, idx, &code)
-            let rotation = pdf_oxide_word_get_rotation(list, idx, &code)
-            var x: Float = 0, y: Float = 0, w: Float = 0, h: Float = 0
-            pdf_oxide_word_get_bbox(list, idx, &x, &y, &w, &h, &code)
-            result.append(
-                Word(
-                    text: text,
-                    bbox: Bbox(x: Double(x), y: Double(y), width: Double(w), height: Double(h)),
-                    fontName: fontName,
-                    fontSize: Double(fontSize),
-                    bold: bold,
-                    sequence: Int(sequence),
-                    rotationDegrees: Double(rotation)
-                ))
-        }
-        return result
+        return try wordsOf(list, "extractWords")
     }
 
     /// Extract text lines from a (0-based) page.
@@ -400,24 +786,7 @@ public final class Document {
             throw PdfOxideError(code: code, op: "extractTextLines")
         }
         defer { pdf_oxide_line_list_free(list) }
-        let n = Int(pdf_oxide_line_count(list))
-        var result: [TextLine] = []
-        result.reserveCapacity(n)
-        for i in 0..<n {
-            let idx = Int32(i)
-            let text = try takeString(
-                pdf_oxide_line_get_text(list, idx, &code), code, "extractTextLines.text")
-            let wordCount = Int(pdf_oxide_line_get_word_count(list, idx, &code))
-            var x: Float = 0, y: Float = 0, w: Float = 0, h: Float = 0
-            pdf_oxide_line_get_bbox(list, idx, &x, &y, &w, &h, &code)
-            result.append(
-                TextLine(
-                    text: text,
-                    bbox: Bbox(x: Double(x), y: Double(y), width: Double(w), height: Double(h)),
-                    wordCount: wordCount
-                ))
-        }
-        return result
+        return try linesOf(list, "extractTextLines")
     }
 
     /// Extract tables from a (0-based) page.
@@ -427,32 +796,7 @@ public final class Document {
             throw PdfOxideError(code: code, op: "extractTables")
         }
         defer { pdf_oxide_table_list_free(list) }
-        let n = Int(pdf_oxide_table_count(list))
-        var result: [Table] = []
-        result.reserveCapacity(n)
-        for i in 0..<n {
-            let idx = Int32(i)
-            let rowCount = Int(pdf_oxide_table_get_row_count(list, idx, &code))
-            let colCount = Int(pdf_oxide_table_get_col_count(list, idx, &code))
-            let hasHeader = pdf_oxide_table_has_header(list, idx, &code)
-            var cells: [[String]] = []
-            cells.reserveCapacity(rowCount)
-            for r in 0..<max(0, rowCount) {
-                var row: [String] = []
-                row.reserveCapacity(colCount)
-                for c in 0..<max(0, colCount) {
-                    let cell = try takeString(
-                        pdf_oxide_table_get_cell_text(list, idx, Int32(r), Int32(c), &code),
-                        code, "extractTables.cell"
-                    )
-                    row.append(cell)
-                }
-                cells.append(row)
-            }
-            result.append(
-                Table(rowCount: rowCount, colCount: colCount, hasHeader: hasHeader, cells: cells))
-        }
-        return result
+        return try tablesOf(list, "extractTables")
     }
 
     // ── Phase-2 element extraction ───────────────────────────────────────────
@@ -503,20 +847,70 @@ public final class Document {
                 pdf_oxide_image_get_format(list, idx, &code), code, "embeddedImages.format")
             let colorspace = try takeString(
                 pdf_oxide_image_get_colorspace(list, idx, &code), code, "embeddedImages.colorspace")
-            var dataLen: Int32 = 0
-            let data: [UInt8]
-            if let p = pdf_oxide_image_get_data(list, idx, &dataLen, &code) {
-                // Raw image buffers free via free_bytes, not free_string.
-                defer { free_bytes(p) }
-                let len = dataLen < 0 ? 0 : Int(dataLen)
-                data = Array(UnsafeBufferPointer(start: p, count: len))
-            } else {
-                data = []
+            // The bytes are borrowed from the list and copied once, into `data`;
+            // an image of 2 GiB or more is refused, as every binding refuses it.
+            var dataLen: UInt = 0
+            code = 0
+            let p = pdf_oxide_image_get_data_borrowed(list, idx, &dataLen, &code)
+            if code != 0 {
+                throw PdfOxideError(code: code, op: "embeddedImages.data")
             }
+            if dataLen > UInt(Int32.max) {
+                throw PdfOxideError(code: 1, op: "embeddedImages.data")
+            }
+            let data: [UInt8] =
+                p.map { Array(UnsafeBufferPointer(start: $0, count: Int(dataLen))) } ?? []
+            let placement = try imagePlacement(list, idx, "embeddedImages")
             result.append(
                 Image(
                     width: width, height: height, bitsPerComponent: bpc,
-                    format: format, colorspace: colorspace, data: data
+                    format: format, colorspace: colorspace, data: data,
+                    bbox: placement.bbox, rotation: placement.rotation, matrix: placement.matrix
+                ))
+        }
+        return result
+    }
+
+    /// The images a (0-based) page paints, in paint order, read without
+    /// decoding any of them: the size, colour space and depth each image
+    /// dictionary declares and where the page paints it, as `embeddedImages`
+    /// reports them, without format or data. An Indexed image reports the
+    /// colour space `Indexed`.
+    public func pageImageHandles(_ pageIndex: Int) throws -> [ImageHandle] {
+        let op = "pageImageHandles"
+        var code: Int32 = 0
+        guard let list = pdf_document_get_image_handles(try ptr(), Int32(pageIndex), &code) else {
+            throw PdfOxideError(code: code, op: op)
+        }
+        defer { pdf_oxide_image_handle_list_free(list) }
+        let n = Int(pdf_oxide_image_handle_count(list))
+        var result: [ImageHandle] = []
+        result.reserveCapacity(n)
+        for i in 0..<n {
+            let idx = Int32(i)
+            let width = Int(pdf_oxide_image_handle_get_width(list, idx, &code))
+            if code != 0 { throw PdfOxideError(code: code, op: op) }
+            let height = Int(pdf_oxide_image_handle_get_height(list, idx, &code))
+            if code != 0 { throw PdfOxideError(code: code, op: op) }
+            let bpc = Int(pdf_oxide_image_handle_get_bits_per_component(list, idx, &code))
+            if code != 0 { throw PdfOxideError(code: code, op: op) }
+            let colorspace = try takeString(
+                pdf_oxide_image_handle_get_colorspace(list, idx, &code), code, op + ".colorspace")
+            var x: Float = 0, y: Float = 0, w: Float = 0, h: Float = 0
+            _ = pdf_oxide_image_handle_get_bbox(list, idx, &x, &y, &w, &h, &code)
+            if code != 0 { throw PdfOxideError(code: code, op: op + ".bbox") }
+            let rotation = Int(pdf_oxide_image_handle_get_rotation(list, idx, &code))
+            if code != 0 { throw PdfOxideError(code: code, op: op + ".rotation") }
+            var m = [Float](repeating: 0, count: 6)
+            pdf_oxide_image_handle_get_matrix(list, idx, &m, &code)
+            if code != 0 { throw PdfOxideError(code: code, op: op + ".matrix") }
+            let isInline = pdf_oxide_image_handle_is_inline(list, idx, &code)
+            if code != 0 { throw PdfOxideError(code: code, op: op + ".inline") }
+            result.append(
+                ImageHandle(
+                    width: width, height: height, bitsPerComponent: bpc, colorspace: colorspace,
+                    bbox: Bbox(x: Double(x), y: Double(y), width: Double(w), height: Double(h)),
+                    rotation: rotation, matrix: m.map(Double.init), isInline: isInline
                 ))
         }
         return result
@@ -539,9 +933,11 @@ public final class Document {
                 pdf_oxide_annotation_get_type(list, idx, &code), code, "pageAnnotations.type")
             let subtype = try takeString(
                 pdf_oxide_annotation_get_subtype(list, idx, &code), code, "pageAnnotations.subtype")
-            let content = try takeString(
+            code = 0
+            let content = try takeOptionalString(
                 pdf_oxide_annotation_get_content(list, idx, &code), code, "pageAnnotations.content")
-            let author = try takeString(
+            code = 0
+            let author = try takeOptionalString(
                 pdf_oxide_annotation_get_author(list, idx, &code), code, "pageAnnotations.author")
             let borderWidth = pdf_oxide_annotation_get_border_width(list, idx, &code)
             var x: Float = 0, y: Float = 0, w: Float = 0, h: Float = 0
@@ -603,10 +999,24 @@ public final class Document {
             let page = Int(pdf_oxide_search_result_get_page(list, idx, &code))
             var x: Float = 0, y: Float = 0, w: Float = 0, h: Float = 0
             pdf_oxide_search_result_get_bbox(list, idx, &x, &y, &w, &h, &code)
+            let boxCount = Int(pdf_oxide_search_result_get_span_box_count(list, idx, &code))
+            if code != 0 { throw PdfOxideError(code: code, op: "\(op).spanBoxes") }
+            var spanBoxes: [Bbox] = []
+            spanBoxes.reserveCapacity(max(0, boxCount))
+            for b in 0..<max(0, boxCount) {
+                var bx: Float = 0, by: Float = 0, bw: Float = 0, bh: Float = 0
+                pdf_oxide_search_result_get_span_box(list, idx, Int32(b), &bx, &by, &bw, &bh, &code)
+                if code != 0 { throw PdfOxideError(code: code, op: "\(op).spanBoxes") }
+                spanBoxes.append(
+                    Bbox(x: Double(bx), y: Double(by), width: Double(bw), height: Double(bh)))
+            }
+            let measured = pdf_oxide_search_result_get_bbox_from_glyphs(list, idx, &code)
+            if code != 0 { throw PdfOxideError(code: code, op: "\(op).bboxFromGlyphs") }
             result.append(
                 SearchResult(
                     text: text, page: page,
-                    bbox: Bbox(x: Double(x), y: Double(y), width: Double(w), height: Double(h))
+                    bbox: Bbox(x: Double(x), y: Double(y), width: Double(w), height: Double(h)),
+                    spanBoxes: spanBoxes, bboxFromGlyphs: measured
                 ))
         }
         return result
@@ -786,6 +1196,40 @@ public final class Document {
 
     // ── Phase-7 page getters (0-based) ───────────────────────────────────────
 
+    private typealias PageBoxGetter = (
+        OpaquePointer?, Int32, UnsafeMutablePointer<Float>?, UnsafeMutablePointer<Float>?,
+        UnsafeMutablePointer<Float>?, UnsafeMutablePointer<Float>?, UnsafeMutablePointer<Int32>?
+    ) -> Void
+
+    private func pageBox(_ pageIndex: Int, _ op: String, _ get: PageBoxGetter) throws -> Bbox {
+        var code: Int32 = 0
+        var x: Float = 0, y: Float = 0, w: Float = 0, h: Float = 0
+        get(try ptr(), Int32(pageIndex), &x, &y, &w, &h, &code)
+        if code != 0 { throw PdfOxideError(code: code, op: op) }
+        return Bbox(x: Double(x), y: Double(y), width: Double(w), height: Double(h))
+    }
+
+    /// The page's /MediaBox (ISO 32000-1 §14.11.2).
+    public func mediaBox(_ pageIndex: Int) throws -> Bbox {
+        try pageBox(pageIndex, "mediaBox") { pdf_page_get_media_box($0, $1, $2, $3, $4, $5, $6) }
+    }
+    /// The page's /CropBox (default: the media box), clipped to the media box.
+    public func cropBox(_ pageIndex: Int) throws -> Bbox {
+        try pageBox(pageIndex, "cropBox") { pdf_page_get_crop_box($0, $1, $2, $3, $4, $5, $6) }
+    }
+    /// The page's /ArtBox (default: the crop box), clipped to the media box.
+    public func artBox(_ pageIndex: Int) throws -> Bbox {
+        try pageBox(pageIndex, "artBox") { pdf_page_get_art_box($0, $1, $2, $3, $4, $5, $6) }
+    }
+    /// The page's /BleedBox (default: the crop box), clipped to the media box.
+    public func bleedBox(_ pageIndex: Int) throws -> Bbox {
+        try pageBox(pageIndex, "bleedBox") { pdf_page_get_bleed_box($0, $1, $2, $3, $4, $5, $6) }
+    }
+    /// The page's /TrimBox (default: the crop box), clipped to the media box.
+    public func trimBox(_ pageIndex: Int) throws -> Bbox {
+        try pageBox(pageIndex, "trimBox") { pdf_page_get_trim_box($0, $1, $2, $3, $4, $5, $6) }
+    }
+
     public func pageWidth(_ pageIndex: Int) throws -> Float {
         var code: Int32 = 0
         let w = pdf_page_get_width(try ptr(), Int32(pageIndex), &code)
@@ -806,9 +1250,16 @@ public final class Document {
     }
 
     /// Extract the page's elements as an `ElementList` (freed on `close()`/`deinit`).
-    public func pageElements(_ pageIndex: Int) throws -> ElementList {
+    /// `readingOrder` `.contentStream` gives one span per text run, unmerged,
+    /// in drawing order (`ElementList.sequence(_:)`).
+    public func pageElements(_ pageIndex: Int, readingOrder: ReadingOrder = .topToBottom) throws
+        -> ElementList
+    {
         var code: Int32 = 0
-        guard let h = pdf_page_get_elements(try ptr(), Int32(pageIndex), &code) else {
+        guard
+            let h = pdf_page_get_elements_with_reading_order(
+                try ptr(), Int32(pageIndex), readingOrder.rawValue, &code)
+        else {
             throw PdfOxideError(code: code, op: "pageElements")
         }
         return ElementList(h)
@@ -917,19 +1368,19 @@ public final class Document {
     public func toDocx() throws -> [UInt8] {
         var len = 0, code: Int32 = 0
         let p = pdf_document_to_docx(try ptr(), &len, &code)
-        return try takeOwnedBytes(p, len, code, "toDocx")
+        return try takeBytes(p, len, code, "toDocx")
     }
     /// Export this document to PPTX bytes.
     public func toPptx() throws -> [UInt8] {
         var len = 0, code: Int32 = 0
         let p = pdf_document_to_pptx(try ptr(), &len, &code)
-        return try takeOwnedBytes(p, len, code, "toPptx")
+        return try takeBytes(p, len, code, "toPptx")
     }
     /// Export this document to XLSX bytes.
     public func toXlsx() throws -> [UInt8] {
         var len = 0, code: Int32 = 0
         let p = pdf_document_to_xlsx(try ptr(), &len, &code)
-        return try takeOwnedBytes(p, len, code, "toXlsx")
+        return try takeBytes(p, len, code, "toXlsx")
     }
 
     // ── Final phase: in-rect extraction ──────────────────────────────────────
@@ -957,31 +1408,7 @@ public final class Document {
             throw PdfOxideError(code: code, op: "extractWordsInRect")
         }
         defer { pdf_oxide_word_list_free(list) }
-        let n = Int(pdf_oxide_word_count(list))
-        var result: [Word] = []
-        result.reserveCapacity(n)
-        for i in 0..<n {
-            let idx = Int32(i)
-            let text = try takeString(
-                pdf_oxide_word_get_text(list, idx, &code), code, "extractWordsInRect.text")
-            let fontName = try takeString(
-                pdf_oxide_word_get_font_name(list, idx, &code), code, "extractWordsInRect.fontName")
-            let fontSize = pdf_oxide_word_get_font_size(list, idx, &code)
-            let bold = pdf_oxide_word_is_bold(list, idx, &code)
-            let sequence = pdf_oxide_word_get_sequence(list, idx, &code)
-            let rotation = pdf_oxide_word_get_rotation(list, idx, &code)
-            var bx: Float = 0, by: Float = 0, bw: Float = 0, bh: Float = 0
-            pdf_oxide_word_get_bbox(list, idx, &bx, &by, &bw, &bh, &code)
-            result.append(
-                Word(
-                    text: text,
-                    bbox: Bbox(x: Double(bx), y: Double(by), width: Double(bw), height: Double(bh)),
-                    fontName: fontName, fontSize: Double(fontSize), bold: bold,
-                    sequence: Int(sequence),
-                    rotationDegrees: Double(rotation)
-                ))
-        }
-        return result
+        return try wordsOf(list, "extractWordsInRect")
     }
 
     /// Extract text lines inside a (x, y, w, h) rectangle on a (0-based) page.
@@ -996,24 +1423,7 @@ public final class Document {
             throw PdfOxideError(code: code, op: "extractLinesInRect")
         }
         defer { pdf_oxide_line_list_free(list) }
-        let n = Int(pdf_oxide_line_count(list))
-        var result: [TextLine] = []
-        result.reserveCapacity(n)
-        for i in 0..<n {
-            let idx = Int32(i)
-            let text = try takeString(
-                pdf_oxide_line_get_text(list, idx, &code), code, "extractLinesInRect.text")
-            let wordCount = Int(pdf_oxide_line_get_word_count(list, idx, &code))
-            var bx: Float = 0, by: Float = 0, bw: Float = 0, bh: Float = 0
-            pdf_oxide_line_get_bbox(list, idx, &bx, &by, &bw, &bh, &code)
-            result.append(
-                TextLine(
-                    text: text,
-                    bbox: Bbox(x: Double(bx), y: Double(by), width: Double(bw), height: Double(bh)),
-                    wordCount: wordCount
-                ))
-        }
-        return result
+        return try linesOf(list, "extractLinesInRect")
     }
 
     /// Extract tables inside a (x, y, w, h) rectangle on a (0-based) page.
@@ -1028,32 +1438,7 @@ public final class Document {
             throw PdfOxideError(code: code, op: "extractTablesInRect")
         }
         defer { pdf_oxide_table_list_free(list) }
-        let n = Int(pdf_oxide_table_count(list))
-        var result: [Table] = []
-        result.reserveCapacity(n)
-        for i in 0..<n {
-            let idx = Int32(i)
-            let rowCount = Int(pdf_oxide_table_get_row_count(list, idx, &code))
-            let colCount = Int(pdf_oxide_table_get_col_count(list, idx, &code))
-            let hasHeader = pdf_oxide_table_has_header(list, idx, &code)
-            var cells: [[String]] = []
-            cells.reserveCapacity(max(0, rowCount))
-            for r in 0..<max(0, rowCount) {
-                var row: [String] = []
-                row.reserveCapacity(max(0, colCount))
-                for c in 0..<max(0, colCount) {
-                    row.append(
-                        try takeString(
-                            pdf_oxide_table_get_cell_text(list, idx, Int32(r), Int32(c), &code),
-                            code, "extractTablesInRect.cell"
-                        ))
-                }
-                cells.append(row)
-            }
-            result.append(
-                Table(rowCount: rowCount, colCount: colCount, hasHeader: hasHeader, cells: cells))
-        }
-        return result
+        return try tablesOf(list, "extractTablesInRect")
     }
 
     /// Extract images inside a (x, y, w, h) rectangle on a (0-based) page.
@@ -1081,19 +1466,25 @@ public final class Document {
             let colorspace = try takeString(
                 pdf_oxide_image_get_colorspace(list, idx, &code), code,
                 "extractImagesInRect.colorspace")
-            var dataLen: Int32 = 0
-            let data: [UInt8]
-            if let p = pdf_oxide_image_get_data(list, idx, &dataLen, &code) {
-                defer { free_bytes(p) }
-                let len = dataLen < 0 ? 0 : Int(dataLen)
-                data = Array(UnsafeBufferPointer(start: p, count: len))
-            } else {
-                data = []
+            // The bytes are borrowed from the list and copied once, into `data`;
+            // an image of 2 GiB or more is refused, as every binding refuses it.
+            var dataLen: UInt = 0
+            code = 0
+            let p = pdf_oxide_image_get_data_borrowed(list, idx, &dataLen, &code)
+            if code != 0 {
+                throw PdfOxideError(code: code, op: "extractImagesInRect.data")
             }
+            if dataLen > UInt(Int32.max) {
+                throw PdfOxideError(code: 1, op: "extractImagesInRect.data")
+            }
+            let data: [UInt8] =
+                p.map { Array(UnsafeBufferPointer(start: $0, count: Int(dataLen))) } ?? []
+            let placement = try imagePlacement(list, idx, "extractImagesInRect")
             result.append(
                 Image(
                     width: width, height: height, bitsPerComponent: bpc,
-                    format: format, colorspace: colorspace, data: data
+                    format: format, colorspace: colorspace, data: data,
+                    bbox: placement.bbox, rotation: placement.rotation, matrix: placement.matrix
                 ))
         }
         return result
@@ -1134,19 +1525,39 @@ public final class Document {
         return try takeString(
             pdf_document_classify_document(try ptr(), &code), code, "classifyDocument")
     }
-    /// The document's structured diagnostics as a raw JSON array ("[]" when
-    /// there are none). Non-destructive; `category` tokens are open-ended.
-    public func structuredWarnings() throws -> String {
+    /// The document's structured diagnostics as the raw C ABI JSON array ("[]"
+    /// when there are none). Prefer ``structuredWarnings()``, which returns
+    /// records; this is for callers forwarding the wire format verbatim.
+    public func structuredWarningsJson() throws -> String {
         var code: Int32 = 0
         return try takeString(
             pdf_document_structured_warnings(try ptr(), &code), code, "structuredWarnings")
     }
-    /// As `structuredWarnings`, but drains: the returned entries are removed.
-    public func takeStructuredWarnings() throws -> String {
+    /// As ``structuredWarningsJson()``, but drains: the returned entries are
+    /// removed.
+    public func takeStructuredWarningsJson() throws -> String {
         var code: Int32 = 0
         return try takeString(
             pdf_document_take_structured_warnings(try ptr(), &code), code,
-            "takeStructuredWarnings")
+            "takeStructuredWarningsJson")
+    }
+
+    /// The document's structured diagnostics as ``PdfWarning`` records.
+    /// Non-destructive: a later call returns the same entries plus any raised
+    /// since.
+    ///
+    /// Each `category` is an open `String`, never an `enum`: the underlying set
+    /// gains variants in minor releases, and an unrecognised token is returned
+    /// verbatim rather than failing to decode.
+    public func structuredWarnings() throws -> [PdfWarning] {
+        try PdfWarning.parseList(try structuredWarningsJson())
+    }
+
+    /// As ``structuredWarnings()``, but drains: the returned entries are
+    /// removed, so a batch pipeline can read per document without the sink
+    /// growing across the run.
+    public func takeStructuredWarnings() throws -> [PdfWarning] {
+        try PdfWarning.parseList(try takeStructuredWarningsJson())
     }
 
     // ── Final phase: header / footer / artifact removal ──────────────────────
@@ -1227,23 +1638,7 @@ public final class Document {
     public func exportFormData(formatType: Int32) throws -> [UInt8] {
         var len = 0, code: Int32 = 0
         let p = pdf_document_export_form_data_to_bytes(try ptr(), formatType, &len, &code)
-        return try takeOwnedBytes(p, len, code, "exportFormData")
-    }
-
-    /// Import form data from a file at `dataPath`. Returns the status code.
-    @discardableResult public func importFormData(_ dataPath: String) throws -> Int32 {
-        var code: Int32 = 0
-        let r = pdf_document_import_form_data(UnsafeRawPointer(try ptr()), dataPath, &code)
-        if code != 0 { throw PdfOxideError(code: code, op: "importFormData") }
-        return r
-    }
-
-    /// Import form values from a file into this document. Returns true on success.
-    @discardableResult public func importFormFromFile(_ filename: String) throws -> Bool {
-        var code: Int32 = 0
-        let ok = pdf_form_import_from_file(UnsafeRawPointer(try ptr()), filename, &code)
-        if code != 0 { throw PdfOxideError(code: code, op: "importFormFromFile") }
-        return ok
+        return try takeBytes(p, len, code, "exportFormData")
     }
 
     // ── Final phase: structure & metadata ────────────────────────────────────
@@ -1263,11 +1658,45 @@ public final class Document {
         var code: Int32 = 0
         return try takeString(pdf_document_get_xmp_metadata(try ptr(), &code), code, "xmpMetadata")
     }
+    /// The document information dictionary (`/Info`).
+    public func documentInfo() throws -> DocumentInfo {
+        var code: Int32 = 0
+        let json = try takeString(
+            pdf_document_get_info_json(try ptr(), &code), code, "documentInfo")
+        return try JSONDecoder().decode(DocumentInfo.self, from: Data(json.utf8))
+    }
+    /// The catalog's viewer settings (ISO 32000-1 §7.7.2 Table 28, §12.2
+    /// Table 150) in the C ABI's JSON shape: `page_mode`, `page_layout`,
+    /// `preferences` (`hide_toolbar`, `fit_window`, `right_to_left`, ...),
+    /// `uri_base`, `needs_rendering`, `requirements`, `permissions`, `legal`
+    /// and `collection`. An entry the document leaves out reads as its default.
+    public func viewerSettings() throws -> [String: Any] {
+        var code: Int32 = 0
+        let json = try takeString(
+            pdf_document_get_viewer_settings(try ptr(), &code), code, "viewerSettings")
+        guard let object = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+        else { throw PdfOxideError(code: 5, op: "viewerSettings") }
+        return object
+    }
+    /// What the document does when opened (the catalog's `/OpenAction`), or
+    /// `nil` when it has none: `kind` is `destination` (with a `destination`
+    /// whose `type` is `explicit`, with a 0-based `page`, `fit` and `params`,
+    /// or `named`, with a `name`) or `action` (with an `action` whose `type`
+    /// is the PDF action name, e.g. `URI`).
+    public func openAction() throws -> [String: Any]? {
+        var code: Int32 = 0
+        let json = try takeString(
+            pdf_document_get_open_action(try ptr(), &code), code, "openAction")
+        if json == "null" { return nil }
+        guard let object = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+        else { throw PdfOxideError(code: 5, op: "openAction") }
+        return object
+    }
     /// The original source bytes backing this document.
     public func sourceBytes() throws -> [UInt8] {
         var len = 0, code: Int32 = 0
         let p = pdf_document_get_source_bytes(try ptr(), &len, &code)
-        return try takeOwnedBytes(p, len, code, "sourceBytes")
+        return try takeBytes(p, len, code, "sourceBytes")
     }
     /// Whether the document carries an XFA form.
     public func hasXfa() throws -> Bool { pdf_document_has_xfa(try ptr()) }
@@ -1313,16 +1742,20 @@ public final class Document {
         return SignatureInfo(OpaquePointer(s))
     }
 
-    /// Verify every signature; returns 1=all valid, 0=invalid, -1=unknown.
+    /// Verify every signature; returns 1=all valid, 2=all valid but a file updated after
+    /// signing, 0=invalid, -1=no signature to verify. Throws when a verdict cannot be
+    /// reached (a signature this reader cannot check, or a build without signatures).
     public func verifyAllSignatures() throws -> Int32 {
         var code: Int32 = 0
-        return pdf_document_verify_all_signatures(UnsafeRawPointer(try ptr()), &code)
+        let verdict = pdf_document_verify_all_signatures(UnsafeRawPointer(try ptr()), &code)
+        return try checked(verdict, code, "verifyAllSignatures")
     }
 
     /// Whether the document carries a document-level timestamp (1=yes).
     public func hasTimestamp() throws -> Bool {
         var code: Int32 = 0
-        return pdf_document_has_timestamp(UnsafeRawPointer(try ptr()), &code) == 1
+        let r = pdf_document_has_timestamp(UnsafeRawPointer(try ptr()), &code)
+        return try checked(r, code, "hasTimestamp") == 1
     }
 
     // ── Final phase: PDF/A conversion ────────────────────────────────────────
@@ -1404,12 +1837,12 @@ public final class Document {
         let markedDeleted = pdf_oxide_annotation_is_marked_deleted(list, idx, &code)
         let printable = pdf_oxide_annotation_is_printable(list, idx, &code)
         let readOnly = pdf_oxide_annotation_is_read_only(list, idx, &code)
-        let uri =
-            (try? takeString(pdf_oxide_link_annotation_get_uri(list, idx, &code), code, "uri"))
-            ?? ""
-        let iconName =
-            (try? takeString(
-                pdf_oxide_text_annotation_get_icon_name(list, idx, &code), code, "icon")) ?? ""
+        code = 0
+        let uri = try takeOptionalString(
+            pdf_oxide_link_annotation_get_uri(list, idx, &code), code, "uri")
+        code = 0
+        let iconName = try takeOptionalString(
+            pdf_oxide_text_annotation_get_icon_name(list, idx, &code), code, "icon")
         // Highlight quad points.
         var quads: [QuadPoint] = []
         let qn = pdf_oxide_highlight_annotation_get_quad_points_count(list, idx, &code)
@@ -1449,8 +1882,10 @@ public struct AnnotationExtras {
     public let markedDeleted: Bool
     public let printable: Bool
     public let readOnly: Bool
-    public let uri: String
-    public let iconName: String
+    /// A link's URI; nil when the annotation has none.
+    public let uri: String?
+    /// A note's icon name; nil when the annotation has none.
+    public let iconName: String?
     public let quadPoints: [QuadPoint]
 }
 
@@ -1600,16 +2035,6 @@ public final class DocumentEditor {
         return h
     }
 
-    // Copy a C byte buffer return into [UInt8] and free it via free_bytes.
-    private func takeBytes(
-        _ p: UnsafeMutablePointer<UInt8>?, _ len: Int, _ code: Int32, _ op: String
-    ) throws -> [UInt8] {
-        guard let p else { throw PdfOxideError(code: code, op: op) }
-        defer { free_bytes(p) }
-        let n = len < 0 ? 0 : len
-        return Array(UnsafeBufferPointer(start: p, count: n))
-    }
-
     // ── open / lifecycle ─────────────────────────────────────────────────────
 
     /// Open a PDF for editing from a filesystem path.
@@ -1665,9 +2090,11 @@ public final class DocumentEditor {
             document_editor_get_source_path(try ptr(), &code), code, "getSourcePath")
     }
 
-    public func getProducer() throws -> String {
+    /// `/Info.Producer`, or nil when the document has none.
+    public func getProducer() throws -> String? {
         var code: Int32 = 0
-        return try takeString(document_editor_get_producer(try ptr(), &code), code, "getProducer")
+        return try takeOptionalString(
+            document_editor_get_producer(try ptr(), &code), code, "getProducer")
     }
     public func setProducer(_ value: String) throws {
         var code: Int32 = 0
@@ -1676,9 +2103,10 @@ public final class DocumentEditor {
         }
     }
 
-    public func getCreationDate() throws -> String {
+    /// `/Info.CreationDate` (raw PDF date string), or nil when the document has none.
+    public func getCreationDate() throws -> String? {
         var code: Int32 = 0
-        return try takeString(
+        return try takeOptionalString(
             document_editor_get_creation_date(try ptr(), &code), code, "getCreationDate")
     }
     public func setCreationDate(_ date: String) throws {
@@ -2616,16 +3044,6 @@ public final class DocumentBuilder {
         return h
     }
 
-    // Copy a C byte buffer return into [UInt8] and free it via free_bytes.
-    private func takeBytes(
-        _ p: UnsafeMutablePointer<UInt8>?, _ len: Int, _ code: Int32, _ op: String
-    ) throws -> [UInt8] {
-        guard let p else { throw PdfOxideError(code: code, op: op) }
-        defer { free_bytes(p) }
-        let n = len < 0 ? 0 : len
-        return Array(UnsafeBufferPointer(start: p, count: n))
-    }
-
     @discardableResult
     private func op(_ name: String, _ body: (OpaquePointer, inout Int32) -> Int32) throws
         -> DocumentBuilder
@@ -2670,6 +3088,17 @@ public final class DocumentBuilder {
     }
     @discardableResult public func language(_ lang: String) throws -> DocumentBuilder {
         try op("language") { pdf_document_builder_language($0, lang, &$1) }
+    }
+    /// Register a named destination: `name` goes to the (0-based) page
+    /// `page`. A page's `linkNamed` must name a registered destination, or
+    /// `build` throws.
+    @discardableResult public func namedDestination(_ name: String, page: Int) throws
+        -> DocumentBuilder
+    {
+        guard page >= 0 else { throw PdfOxideError(code: 1, op: "namedDestination") }
+        return try op("namedDestination") {
+            pdf_document_builder_named_destination($0, name, UInt(page), &$1)
+        }
     }
     @discardableResult public func roleMap(custom: String, standard: String) throws
         -> DocumentBuilder
@@ -2767,7 +3196,7 @@ public final class DocumentBuilder {
 
 // ── Phase-6: digital signatures / PKI / timestamps / TSA / validation ─────────
 
-// Copy an owned C byte buffer return into [UInt8] and free it via free_bytes.
+// Copy an owned C byte buffer into [UInt8] and free it via free_bytes; throws if NULL.
 private func takeBytes(_ p: UnsafeMutablePointer<UInt8>?, _ len: Int, _ code: Int32, _ op: String)
     throws -> [UInt8]
 {
@@ -2863,7 +3292,8 @@ public final class Certificate {
     /// Whether the certificate is currently valid (1 == valid).
     public func isValid() throws -> Bool {
         var code: Int32 = 0
-        return pdf_certificate_is_valid(UnsafeRawPointer(try ptr()), &code) == 1
+        let r = pdf_certificate_is_valid(UnsafeRawPointer(try ptr()), &code)
+        return try checked(r, code, "Certificate.isValid") == 1
     }
 
     /// Free the native handle now (idempotent).
@@ -2885,19 +3315,21 @@ public final class SignatureInfo {
         return h
     }
 
-    public func signerName() throws -> String {
+    /// The signer's name, or nil when the signature has none (likewise the
+    /// signing reason and location below).
+    public func signerName() throws -> String? {
         var code: Int32 = 0
-        return try takeString(
+        return try takeOptionalString(
             pdf_signature_get_signer_name(try ptr(), &code), code, "SignatureInfo.signerName")
     }
-    public func signingReason() throws -> String {
+    public func signingReason() throws -> String? {
         var code: Int32 = 0
-        return try takeString(
+        return try takeOptionalString(
             pdf_signature_get_signing_reason(try ptr(), &code), code, "SignatureInfo.signingReason")
     }
-    public func signingLocation() throws -> String {
+    public func signingLocation() throws -> String? {
         var code: Int32 = 0
-        return try takeString(
+        return try takeOptionalString(
             pdf_signature_get_signing_location(try ptr(), &code), code,
             "SignatureInfo.signingLocation")
     }
@@ -2919,22 +3351,25 @@ public final class SignatureInfo {
         return Certificate(OpaquePointer(c))
     }
 
-    /// The PAdES level code classified from the signature's CMS attributes (-1 on error).
+    /// The PAdES level code classified from the signature's CMS attributes.
     public func padesLevel() throws -> Int32 {
         var code: Int32 = 0
-        return pdf_signature_get_pades_level(UnsafeRawPointer(try ptr()), &code)
+        let level = pdf_signature_get_pades_level(UnsafeRawPointer(try ptr()), &code)
+        return try checked(level, code, "SignatureInfo.padesLevel")
     }
 
     /// Whether this signature carries an embedded RFC 3161 timestamp.
     public func hasTimestamp() throws -> Bool {
         var code: Int32 = 0
-        return pdf_signature_has_timestamp(UnsafeRawPointer(try ptr()), &code)
+        let r = pdf_signature_has_timestamp(UnsafeRawPointer(try ptr()), &code)
+        return try checked(r, code, "SignatureInfo.hasTimestamp")
     }
 
     /// The signature's embedded timestamp, if any.
     public func timestamp() throws -> Timestamp? {
         var code: Int32 = 0
         guard let t = pdf_signature_get_timestamp(UnsafeRawPointer(try ptr()), &code) else {
+            if code != 0 { throw PdfOxideError(code: code, op: "SignatureInfo.timestamp") }
             return nil
         }
         return Timestamp(OpaquePointer(t))
@@ -2949,19 +3384,25 @@ public final class SignatureInfo {
         return ok
     }
 
-    /// Run the signer-attributes crypto check. Returns 1=valid, 0=invalid, -1=unknown/unsupported.
+    /// Run the signer-attributes crypto check. Returns 1=valid, 0=invalid. Throws when
+    /// no verdict can be reached: a CMS blob that does not parse, an algorithm the
+    /// library cannot judge, or a build without signatures.
     public func verify() throws -> Int32 {
         var code: Int32 = 0
-        return pdf_signature_verify(UnsafeRawPointer(try ptr()), &code)
+        let verdict = pdf_signature_verify(UnsafeRawPointer(try ptr()), &code)
+        return try checked(verdict, code, "SignatureInfo.verify")
     }
 
-    /// End-to-end verify against the full PDF bytes. Returns 1=valid, 0=invalid, -1=unknown.
+    /// End-to-end verify against the full PDF bytes. Returns 1=valid, 2=valid for the signed
+    /// revision but the file was updated after it, 0=invalid. Throws when no verdict can be
+    /// reached, as `verify()` does.
     public func verifyDetached(_ pdf: [UInt8]) throws -> Int32 {
         let h = UnsafeRawPointer(try ptr())
         var code: Int32 = 0
-        return pdf.withUnsafeBufferPointer { buf in
+        let verdict = pdf.withUnsafeBufferPointer { buf in
             pdf_signature_verify_detached(h, buf.baseAddress, UInt(buf.count), &code)
         }
+        return try checked(verdict, code, "SignatureInfo.verifyDetached")
     }
 
     /// Free the native handle now (idempotent).
@@ -3046,13 +3487,20 @@ public final class Timestamp {
     }
     public func hashAlgorithm() throws -> Int32 {
         var code: Int32 = 0
-        return pdf_timestamp_get_hash_algorithm(UnsafeRawPointer(try ptr()), &code)
+        let algorithm = pdf_timestamp_get_hash_algorithm(UnsafeRawPointer(try ptr()), &code)
+        return try checked(algorithm, code, "Timestamp.hashAlgorithm")
     }
 
-    /// Verify the timestamp token's internal consistency.
+    /// Verify the timestamp token: the TSA's signature and the token's messageDigest.
+    /// Returns false when a check fails (a tampered token or the wrong key); throws
+    /// when no verdict can be reached (a bare TSTInfo with no CMS wrapper, a token
+    /// whose signed content is not a TSTInfo, or a signer algorithm the library
+    /// cannot judge).
     public func verify() throws -> Bool {
         var code: Int32 = 0
-        return pdf_timestamp_verify(UnsafeRawPointer(try ptr()), &code)
+        let ok = pdf_timestamp_verify(UnsafeRawPointer(try ptr()), &code)
+        if code != 0 { throw PdfOxideError(code: code, op: "Timestamp.verify") }
+        return ok
     }
 
     /// Free the native handle now (idempotent).
@@ -3178,7 +3626,8 @@ public final class PdfAResults {
     /// Whether the document is PDF/A compliant.
     public func isCompliant() throws -> Bool {
         var code: Int32 = 0
-        return pdf_pdf_a_is_compliant(try ptr(), &code)
+        let r = pdf_pdf_a_is_compliant(try ptr(), &code)
+        return try checked(r, code, "PdfAResults.isCompliant")
     }
 
     /// The list of compliance errors.
@@ -3219,7 +3668,8 @@ public final class UaResults {
     /// Whether the document is PDF/UA accessible.
     public func isAccessible() throws -> Bool {
         var code: Int32 = 0
-        return pdf_pdf_ua_is_accessible(try ptr(), &code)
+        let r = pdf_pdf_ua_is_accessible(try ptr(), &code)
+        return try checked(r, code, "UaResults.isAccessible")
     }
 
     /// The list of accessibility errors.
@@ -3286,7 +3736,8 @@ public final class PdfXResults {
     /// Whether the document is PDF/X compliant.
     public func isCompliant() throws -> Bool {
         var code: Int32 = 0
-        return pdf_pdf_x_is_compliant(try ptr(), &code)
+        let r = pdf_pdf_x_is_compliant(try ptr(), &code)
+        return try checked(r, code, "PdfXResults.isCompliant")
     }
 
     /// The list of compliance errors.
@@ -3299,6 +3750,38 @@ public final class PdfXResults {
         for i in 0..<max(0, n) {
             out.append(
                 try takeString(pdf_pdf_x_get_error(h, Int32(i), &code), code, "PdfXResults.error"))
+        }
+        return out
+    }
+
+    /// The list of compliance warnings.
+    public func warnings() throws -> [String] {
+        let h = try ptr()
+        var code: Int32 = 0
+        let n = Int(pdf_pdf_x_warning_count(h))
+        var out: [String] = []
+        out.reserveCapacity(max(0, n))
+        for i in 0..<max(0, n) {
+            out.append(
+                try takeString(
+                    pdf_pdf_x_get_warning(h, Int32(i), &code), code, "PdfXResults.warning"))
+        }
+        return out
+    }
+
+    /// The rules the validator did not check: their absence from `errors()`
+    /// is no pass.
+    public func uncheckedRules() throws -> [String] {
+        let h = try ptr()
+        var code: Int32 = 0
+        let n = Int(pdf_pdf_x_unchecked_rule_count(h))
+        var out: [String] = []
+        out.reserveCapacity(max(0, n))
+        for i in 0..<max(0, n) {
+            out.append(
+                try takeString(
+                    pdf_pdf_x_get_unchecked_rule(h, Int32(i), &code), code,
+                    "PdfXResults.uncheckedRule"))
         }
         return out
     }
@@ -3321,6 +3804,25 @@ public func signBytes(
         pdf_sign_bytes(buf.baseAddress, UInt(buf.count), cert, reason, location, &outLen, &code)
     }
     return try takeBytes(p, Int(outLen), code, "signBytes")
+}
+
+/// Sign raw PDF `pdf` bytes into the document's existing, empty signature
+/// field named `fieldName` (its fully qualified name: its ancestors' names and
+/// its own, joined by periods), returning the signed PDF bytes. The field's
+/// seed values (/SV) are checked and its lock (/Lock) recorded. A field the
+/// document does not have, one that is not a signature field or one already
+/// signed throws; the signature never goes into a new field instead.
+public func signBytesIntoField(
+    _ pdf: [UInt8], certificate: Certificate, fieldName: String,
+    reason: String? = nil, location: String? = nil
+) throws -> [UInt8] {
+    let cert = try certificate.rawPtr()
+    var outLen: UInt = 0, code: Int32 = 0
+    let p = pdf.withUnsafeBufferPointer { buf in
+        pdf_sign_bytes_into_field(
+            buf.baseAddress, UInt(buf.count), cert, fieldName, reason, location, &outLen, &code)
+    }
+    return try takeBytes(p, Int(outLen), code, "signBytesIntoField")
 }
 
 /// Sign raw PDF `pdf` bytes at a PAdES baseline `level` (0=B-B 1=B-T 2=B-LT).
@@ -3467,6 +3969,14 @@ public final class ElementList {
     /// Number of elements in the list.
     public func count() throws -> Int { Int(pdf_oxide_element_count(try ptr())) }
 
+    /// The place of the element at `index` in the content stream.
+    public func sequence(_ index: Int) throws -> Int64 {
+        var code: Int32 = 0
+        let s = pdf_oxide_element_get_sequence(try ptr(), Int32(index), &code)
+        if code != 0 { throw PdfOxideError(code: code, op: "ElementList.sequence") }
+        return s
+    }
+
     /// The element at `index`.
     public func element(_ index: Int) throws -> Element {
         let h = try ptr()
@@ -3560,13 +4070,15 @@ public final class BarcodeImage {
     /// The barcode format code.
     public func format() throws -> Int32 {
         var code: Int32 = 0
-        return pdf_barcode_get_format(try ptr(), &code)
+        let format = pdf_barcode_get_format(try ptr(), &code)
+        return try checked(format, code, "BarcodeImage.format")
     }
 
     /// The decode confidence (1.0 for generated barcodes).
     public func confidence() throws -> Float {
         var code: Int32 = 0
-        return pdf_barcode_get_confidence(try ptr(), &code)
+        let confidence = pdf_barcode_get_confidence(try ptr(), &code)
+        return try checked(confidence, code, "BarcodeImage.confidence")
     }
 
     /// Render the barcode to PNG bytes at `sizePx` pixels.
@@ -3688,7 +4200,9 @@ private func withCStringArray<R>(
     defer { for p in cstrs where p != nil { free(p) } }
     return cstrs.withUnsafeMutableBufferPointer { buf in
         // Reinterpret [char*] as `const char* const*`.
-        buf.baseAddress!.withMemoryRebound(to: UnsafePointer<CChar>?.self, capacity: buf.count) {
+        // An empty array has no base address: the C side gets a NULL pointer.
+        guard let base = buf.baseAddress else { return body(nil) }
+        return base.withMemoryRebound(to: UnsafePointer<CChar>?.self, capacity: buf.count) {
             rebased in
             body(rebased)
         }

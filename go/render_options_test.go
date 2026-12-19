@@ -132,7 +132,7 @@ func TestRenderPageWithOptions_InvalidJpegQuality_Error(t *testing.T) {
 	}
 }
 
-// ── Raw RGBA tests (issue #446) ──────────────────────────────────────────────
+// ── Raw RGBA tests ──────────────────────────────────────────────
 
 func TestRenderPageRaw_SizeMatchesWidthTimesHeight(t *testing.T) {
 	doc := makeDocForRender(t)
@@ -197,7 +197,7 @@ func TestRenderPageRaw_InvalidDpi_Error(t *testing.T) {
 	}
 }
 
-// ── Concurrency tests (issue #481) ──────────────────────────────────────────
+// ── Concurrency tests ──────────────────────────────────────────
 
 func TestConcurrentRenders_RenderPage(t *testing.T) {
 	doc := makeDocForRender(t)
@@ -254,5 +254,65 @@ func TestConcurrentRenders_RenderPageFit(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Errorf("concurrent RenderPageFit error: %v", err)
+	}
+}
+
+func TestRenderedImageBytesReturnsTheEncodedImage(t *testing.T) {
+	doc := makeDocForRender(t)
+	skipIfRenderUnavailable(t, doc)
+	img, err := doc.RenderPageWithOptions(0, RenderOptions{})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	defer img.Close()
+	data, err := img.Bytes()
+	if err != nil {
+		t.Fatalf("Bytes: %v", err)
+	}
+	if !pngMagic(data) {
+		t.Fatal("expected PNG magic from Bytes")
+	}
+}
+
+func TestRenderedImageBytesReportsAClosedImageAsAnError(t *testing.T) {
+	doc := makeDocForRender(t)
+	skipIfRenderUnavailable(t, doc)
+	img, err := doc.RenderPageWithOptions(0, RenderOptions{})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	img.Close()
+	if data, err := img.Bytes(); err == nil {
+		t.Fatalf("a closed image returned %d bytes and no error", len(data))
+	}
+}
+
+func TestRenderedImageCloseWhileReadingIsSafe(t *testing.T) {
+	doc := makeDocForRender(t)
+	skipIfRenderUnavailable(t, doc)
+	img, err := doc.RenderPageWithOptions(0, RenderOptions{})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := 0; i < 20; i++ {
+				// Either the bytes or a closed-image error; never a crash.
+				if data, err := img.Bytes(); err == nil && !pngMagic(data) {
+					t.Errorf("Bytes returned %d bytes that are not a PNG", len(data))
+				}
+			}
+		}()
+	}
+	close(start)
+	img.Close()
+	wg.Wait()
+	if _, err := img.Bytes(); err == nil {
+		t.Fatal("a closed image returned bytes")
 	}
 }

@@ -1,4 +1,4 @@
-use pdf_oxide::editor::{DocumentEditor, DocumentInfo, EditableDocument, SaveOptions};
+use pdf_oxide::editor::{DocumentInfo, SaveOptions};
 use std::path::Path;
 
 #[allow(clippy::too_many_arguments)]
@@ -10,13 +10,13 @@ pub fn run(
     keywords: Option<&str>,
     strip: bool,
     output: Option<&Path>,
-    _password: Option<&str>,
+    password: Option<&str>,
     json: bool,
 ) -> pdf_oxide::Result<()> {
     let is_write =
         strip || title.is_some() || author.is_some() || subject.is_some() || keywords.is_some();
 
-    let mut editor = DocumentEditor::open(file)?;
+    let mut editor = super::open_editor(file, password)?;
 
     if !is_write {
         // Read-only: print current metadata
@@ -68,7 +68,7 @@ pub fn run(
     // Write mode
     if strip {
         editor.set_info(DocumentInfo::new())?;
-        eprintln!("Stripped all metadata");
+        status!("Stripped all metadata");
     } else {
         if let Some(t) = title {
             editor.set_title(t);
@@ -84,13 +84,9 @@ pub fn run(
         }
     }
 
-    let out_path = output.map(|p| p.to_path_buf()).unwrap_or_else(|| {
-        let stem = file
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("output");
-        Path::new(&format!("{stem}_metadata.pdf")).to_path_buf()
-    });
+    let out_path = output
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| super::output_beside(file, "_metadata.pdf"));
 
     editor.save_with_options(
         &out_path,
@@ -101,7 +97,7 @@ pub fn run(
         },
     )?;
 
-    eprintln!("Saved to {}", out_path.display());
+    status!("Saved to {}", out_path.display());
 
     Ok(())
 }

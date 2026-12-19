@@ -13,6 +13,8 @@
 //! - Backward compatibility
 //! - Edge cases and error conditions
 
+mod common;
+
 use pdf_oxide::extractors::{AdaptiveThresholdConfig, SpanMergingConfig, TextExtractionConfig};
 use pdf_oxide::geometry::Rect;
 use pdf_oxide::layout::TextSpan;
@@ -83,6 +85,7 @@ fn create_multiline_document(gaps_per_line: Vec<Vec<f32>>, line_spacing: f32) ->
                 bbox: Rect::new(x_pos, y_pos, span_width, height),
                 font_size: height,
                 sequence: line_idx * 100 + word_idx,
+                bdc_seq: 0,
                 ..Default::default()
             };
             spans.push(span);
@@ -983,9 +986,9 @@ mod performance_tests {
             spans.push(create_test_span(&format!("w{}", i), x, 0.0, 10.0, 12.0));
         }
 
-        let start = std::time::Instant::now();
+        let start = common::cost::thread_cpu();
         let result = analyze_document_gaps(&spans, None);
-        let elapsed = start.elapsed();
+        let elapsed = common::cost::thread_cpu().saturating_sub(start);
 
         // Should complete quickly (< 100ms for 1000 spans)
         assert!(elapsed.as_millis() < 100);
@@ -1000,9 +1003,9 @@ mod performance_tests {
         let gaps_per_line = vec![vec![0.2, 0.2, 0.2]; 100]; // 100 lines
         let spans = create_multiline_document(gaps_per_line, 20.0);
 
-        let start = std::time::Instant::now();
+        let start = common::cost::thread_cpu();
         let result = analyze_document_gaps(&spans, None);
-        let elapsed = start.elapsed();
+        let elapsed = common::cost::thread_cpu().saturating_sub(start);
 
         // Should complete in reasonable time
         assert!(elapsed.as_millis() < 100);

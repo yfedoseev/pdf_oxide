@@ -1,13 +1,17 @@
-# PDF Oxide for Go — The Fastest PDF Toolkit for Go
+# pdf_oxide for Go
 
-The fastest Go PDF library for text extraction, image extraction, and markdown conversion. Powered by a pure-Rust core, exposed to Go through CGo **or** a pure-Go [purego](https://github.com/ebitengine/purego) backend (CGO_ENABLED=0). 0.8ms mean per document, 5× faster than PyMuPDF, 15× faster than pypdf. 100% pass rate on 3,830 real-world PDFs. MIT / Apache-2.0 licensed.
+Go bindings for the pdf_oxide Rust core, through CGo **or** a pure-Go [purego](https://github.com/ebitengine/purego) backend (`CGO_ENABLED=0`): text, Markdown, HTML and image extraction, search, forms, PDF creation and editing. MIT / Apache-2.0 licensed.
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/yfedoseev/pdf_oxide/go.svg)](https://pkg.go.dev/github.com/yfedoseev/pdf_oxide/go)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://opensource.org/licenses)
 
-> **Part of the [PDF Oxide](https://github.com/yfedoseev/pdf_oxide) toolkit.** Same Rust core, same speed, same 100% pass rate as the [Rust](https://docs.rs/pdf_oxide), [Python](../python/README.md), [JavaScript / TypeScript](../js/README.md), [C# / .NET](../csharp/README.md), and [WASM](../wasm-pkg/README.md) bindings.
+Part of [pdf_oxide](https://github.com/yfedoseev/pdf_oxide#readme), a PDF toolkit with one Rust core and bindings for 20 languages. Performance, supported platforms, features and the licence are described there.
 
-## Quick Start
+## Install
+
+```bash
+go get github.com/yfedoseev/pdf_oxide/go
+```
 
 ### Option A — CGo (default, maximum API coverage)
 
@@ -17,11 +21,12 @@ go get github.com/yfedoseev/pdf_oxide/go
 # One-time per machine: download the native FFI staticlib.
 # Use @latest for the newest release; or pin to a specific version:
 go run github.com/yfedoseev/pdf_oxide/go/cmd/install@latest
-# go run github.com/yfedoseev/pdf_oxide/go/cmd/install@v0.3.38
+# go run github.com/yfedoseev/pdf_oxide/go/cmd/install@v0.3.79
 
-# Installer prints the CGO_* env vars to export. Linux example:
-export CGO_CFLAGS="-I$HOME/.cache/pdf_oxide/v0.3.38/include"
-export CGO_LDFLAGS="$HOME/.cache/pdf_oxide/v0.3.38/lib/linux_amd64/libpdf_oxide.a \
+# The installer prints the exact CGO_* lines for the version it fetched;
+# copy those. For this release on Linux they are:
+export CGO_CFLAGS="-I$HOME/.cache/pdf_oxide/v0.3.79/include"
+export CGO_LDFLAGS="$HOME/.cache/pdf_oxide/v0.3.79/lib/linux_amd64/libpdf_oxide.a \
   -lm -lpthread -ldl -lrt -lgcc_s -lutil -lc"
 ```
 
@@ -41,75 +46,80 @@ go get github.com/yfedoseev/pdf_oxide/go
 # Download the shared library instead of the staticlib:
 go run github.com/yfedoseev/pdf_oxide/go/cmd/install@latest -shared
 
-# Installer prints:
+# The installer prints the exact lines; for this release on Linux:
 export CGO_ENABLED=0
-export PDF_OXIDE_LIB_PATH=$HOME/.cache/pdf_oxide/v0.3.38/lib/linux_amd64/libpdf_oxide.so
+export PDF_OXIDE_LIB_PATH=$HOME/.cache/pdf_oxide/v0.3.79/lib/linux_amd64/libpdf_oxide.so
 ```
 
-The purego backend currently covers the read-side document API: text/Markdown/HTML/plain-text extraction (per page and all pages), fonts, annotations, page elements, search, page dimensions, and logging. Editor, write-side builder, barcodes, signatures, TSA, rendering, and OCR remain CGo-only for now — using them under `CGO_ENABLED=0` yields a compile-time error.
+The purego backend loads `PDF_OXIDE_LIB_PATH` (the file) when set, else the library in `PDF_OXIDE_LIB_DIR`, else the installer's cache, else the system search path; see [`docs/ENVIRONMENT_VARIABLES.md`](../docs/ENVIRONMENT_VARIABLES.md).
 
-> **Why `go run ...install`?** Since v0.3.31 the native Rust lib is
-> fetched from GitHub Release assets on demand instead of being committed to
-> git (previously ~310 MB per release). See `go/lib/README.md` for details
+#### purego backend
+
+The purego backend is a documented subset of the CGo API, not a stub layer. It covers:
+
+- reading: open (path, bytes, password), text/Markdown/HTML/plain-text extraction per page and for all pages, auto and structured extraction, classification, structured warnings, fonts, annotations, page elements, search, page dimensions and rotation, document info, viewer settings, open action, split-by-bookmarks planning, page header/footer erasing;
+- creating: `FromMarkdown`, `FromHtml`, `FromText`, `PdfCreator.Save`;
+- editing: `OpenEditor`, `OpenEditorFromBytes`, save, redaction, sanitize, FDF/XFDF import;
+- signatures: certificates, `SignPdfBytes`, `SignPdfBytesPAdES`, document `Sign` (signed bytes via `SourceBytes`) and `VerifyAllSignatures`, signature list, PAdES level, DSS, document timestamp;
+- logging, crypto policy, OCR model provisioning.
+
+Everything else — the rest of the editor, `DocumentBuilder`, barcodes, TSA, rendering, OCR, table/word/line extraction — is CGo-only. A call to a method the purego backend does not have fails at compile time under `CGO_ENABLED=0`, never at run time.
+
+> **Why `go run ...install`?** The native Rust library is fetched from
+> GitHub Release assets on demand instead of being committed to git. See `go/lib/README.md` for details
 > including the `//go:generate` and `-tags pdf_oxide_dev` flows.
 
+## Quick start
+
+<!-- quickstart: examples/go/01-extract-text/main.go -->
 ```go
+// Extract text from every page of a PDF and print it.
+// Run: go run main.go document.pdf
+
 package main
 
 import (
-    "fmt"
-    "log"
+	"fmt"
+	"log"
+	"os"
 
-    pdfoxide "github.com/yfedoseev/pdf_oxide/go"
+	"github.com/yfedoseev/pdf_oxide/go"
 )
 
 func main() {
-    doc, err := pdfoxide.Open("paper.pdf")
-    if err != nil {
-        log.Fatal(err)
-    }
-    defer doc.Close()
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "Usage: go run main.go <file.pdf>")
+		os.Exit(1)
+	}
 
-    text, _ := doc.ExtractText(0)
-    fmt.Println(text)
+	path := os.Args[1]
+	doc, err := pdfoxide.Open(path)
+	if err != nil {
+		log.Fatalf("Failed to open %s: %v", path, err)
+	}
+	defer doc.Close()
+
+	pages, _ := doc.PageCount()
+	fmt.Printf("Opened: %s\n", path)
+	fmt.Printf("Pages: %d\n\n", pages)
+
+	for i := 0; i < pages; i++ {
+		text, err := doc.ExtractText(i)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error on page %d: %v\n", i+1, err)
+			continue
+		}
+		fmt.Printf("--- Page %d ---\n", i+1)
+		fmt.Printf("%s\n\n", text)
+	}
 }
 ```
 
-## Why pdf_oxide?
+## API map
 
-- **Fast** — 0.8ms mean per document, 5× faster than PyMuPDF, 15× faster than pypdf, 29× faster than pdfplumber
-- **Reliable** — 100% pass rate on 3,830 test PDFs, zero panics, zero timeouts, no segfaults
-- **Complete** — Text extraction, image extraction, search, form fields, PDF creation, and editing in one module
-- **Permissive license** — MIT / Apache-2.0 — use freely in commercial and closed-source projects
-- **Pure Rust core** — Memory-safe, panic-free, no C dependencies beyond CGo glue
-- **Idiomatic Go** — Sentinel errors with `errors.Is`, `defer doc.Close()`, slices instead of opaque iterators, thread-safe concurrent reads
-- **No Rust toolchain required** — Pre-built native libraries for Linux, macOS, and Windows (x64, plus Linux/macOS ARM64) are fetched from GitHub Releases by a one-line installer.
-- **Optional CGo** — Default build uses CGo for the full API. A pure-Go backend via [purego](https://github.com/ebitengine/purego) is available for `CGO_ENABLED=0` builds; it covers the read-side document API.
+Names and shapes follow [`docs/BINDING_API_CONTRACT.md`](../docs/BINDING_API_CONTRACT.md), with Go casing; [pkg.go.dev](https://pkg.go.dev/github.com/yfedoseev/pdf_oxide/go) lists every call. The tour below shows the main ones.
 
-## Performance
-
-Benchmarked on 3,830 PDFs from three independent public test suites (veraPDF, Mozilla pdf.js, DARPA SafeDocs). Text extraction libraries only. Single-thread, 60s timeout, no warm-up.
-
-| Library | Mean | p99 | Pass Rate | License |
-|---------|------|-----|-----------|---------|
-| **PDF Oxide** | **0.8ms** | **9ms** | **100%** | **MIT / Apache-2.0** |
-| PyMuPDF | 4.6ms | 28ms | 99.3% | AGPL-3.0 |
-| pypdfium2 | 4.1ms | 42ms | 99.2% | Apache-2.0 |
-| pdftext | 7.3ms | 82ms | 99.0% | GPL-3.0 |
-| pdfminer | 16.8ms | 124ms | 98.8% | MIT |
-| pypdf | 12.1ms | 97ms | 98.4% | BSD-3 |
-
-99.5% text parity vs PyMuPDF and pypdfium2 across the full corpus. The Go binding adds negligible overhead — extraction stays within ~15% of direct Rust calls on real-world fixtures.
-
-## Installation
-
-```bash
-go get github.com/yfedoseev/pdf_oxide/go
-```
-
-Pre-built native libraries for Linux (x64, ARM64), macOS (x64, Apple Silicon), and Windows (x64, ARM64) are downloaded on demand by `go run github.com/yfedoseev/pdf_oxide/go/cmd/install@latest`. Two backends are available: CGo (default, full API) and purego (`CGO_ENABLED=0`, read-side API — pass `-shared` to the installer). No Rust toolchain is needed to consume either. See the [Quick Start](#quick-start) section above for both flows.
-
-## API Tour
+## API tour
 
 ### Open a document
 
@@ -270,25 +280,6 @@ zoomed, _ := doc.RenderPageZoom(0, 2.0, 0)
 thumb, _  := doc.RenderThumbnail(0, 200, 0)
 ```
 
-### Concurrency
-
-Read operations on a `PdfDocument` are protected by an internal `sync.RWMutex`, so multiple goroutines can read concurrently. Writes on a `DocumentEditor` are serialized.
-
-```go
-var wg sync.WaitGroup
-pageCount, _ := doc.PageCount()
-
-for i := 0; i < pageCount; i++ {
-    wg.Add(1)
-    go func(page int) {
-        defer wg.Done()
-        text, _ := doc.ExtractText(page)
-        _ = text
-    }(i)
-}
-wg.Wait()
-```
-
 ### Error handling
 
 All operations return errors explicitly. Sentinel errors are exposed as package-level variables — use `errors.Is` to check for specific conditions:
@@ -311,41 +302,54 @@ if err != nil {
 
 Available sentinels: `ErrInvalidPath`, `ErrDocumentNotFound`, `ErrInvalidFormat`, `ErrExtractionFailed`, `ErrParseError`, `ErrInvalidPageIndex`, `ErrSearchFailed`, `ErrInternal`, `ErrDocumentClosed`, `ErrEditorClosed`, `ErrCreatorClosed`, `ErrIndexOutOfBounds`, `ErrEmptyContent`.
 
-## Other languages
+## Concurrency and async
 
-PDF Oxide ships the same Rust core through six bindings:
+Read operations on a `PdfDocument` are protected by an internal `sync.RWMutex`, so multiple goroutines can read concurrently. Writes on a `DocumentEditor` are serialized.
 
-- **Rust** — `cargo add pdf_oxide` — see [docs.rs/pdf_oxide](https://docs.rs/pdf_oxide)
-- **Python** — `pip install pdf_oxide` — see [python/README.md](../python/README.md)
-- **JavaScript / TypeScript (Node.js)** — `npm install pdf-oxide` — see [js/README.md](../js/README.md)
-- **C# / .NET** — `dotnet add package PdfOxide` — see [csharp/README.md](../csharp/README.md)
-- **WASM (browsers, Deno, Bun, edge runtimes)** — `npm install pdf-oxide-wasm` — see [wasm-pkg/README.md](../wasm-pkg/README.md)
+```go
+var wg sync.WaitGroup
+pageCount, _ := doc.PageCount()
 
-A bug fix in the Rust core lands in every binding on the next release.
+for i := 0; i < pageCount; i++ {
+    wg.Add(1)
+    go func(page int) {
+        defer wg.Done()
+        text, _ := doc.ExtractText(page)
+        _ = text
+    }(i)
+}
+wg.Wait()
+```
 
-## Documentation
+Every call into the native library blocks the calling goroutine's OS thread until it returns. Long calls (rendering, OCR, whole-document extraction) cannot be cancelled with a `context.Context`; run them in their own goroutine and stop waiting on the result if you need a deadline. A document or editor you forget to `Close` is closed by the garbage collector as a backstop, but that happens at an unpredictable time, so close what you open.
+
+## Examples
+
+<!-- examples:begin -->
+- [`examples/go/01-extract-text`](../examples/go/01-extract-text) — open, extract-text
+- [`examples/go/02-convert-formats`](../examples/go/02-convert-formats) — convert
+- [`examples/go/03-create-pdf`](../examples/go/03-create-pdf) — create
+- [`examples/go/04-search-text`](../examples/go/04-search-text) — search
+- [`examples/go/05-extract-structured`](../examples/go/05-extract-structured) — extract-words, structured
+- [`examples/go/06-edit-document`](../examples/go/06-edit-document) — edit-redact, metadata
+- [`examples/go/07-forms-annotations`](../examples/go/07-forms-annotations) — forms, annotations
+- [`examples/go/09-new-features/encrypted_bytes`](../examples/go/09-new-features/encrypted_bytes) — open
+- [`examples/go/09-new-features/pkcs12_signing`](../examples/go/09-new-features/pkcs12_signing) — sign-verify
+- [`examples/go/09-new-features/compliance_validation`](../examples/go/09-new-features/compliance_validation) — validate
+- [`examples/go/09-new-features/page_extraction`](../examples/go/09-new-features/page_extraction) — merge-split
+<!-- examples:end -->
+
+## Platform notes
+
+See `go/lib/README.md` for the `//go:generate` and `-tags pdf_oxide_dev` flows used when building from a checkout.
+
+### Documentation
 
 - **[Full Documentation](https://pdf.oxide.fyi)** — Complete documentation site
 - **[Go API Reference](https://pkg.go.dev/github.com/yfedoseev/pdf_oxide/go)** — Full Go API on pkg.go.dev
 - **[Main Repository](https://github.com/yfedoseev/pdf_oxide)** — Rust core, CLI, MCP server, all bindings
 - **[Performance Benchmarks](https://pdf.oxide.fyi/docs/performance)** — Full benchmark methodology and results
 - **[GitHub Issues](https://github.com/yfedoseev/pdf_oxide/issues)** — Bug reports and feature requests
-
-## Use Cases
-
-- **RAG / LLM pipelines** — Convert PDFs to clean Markdown for retrieval-augmented generation
-- **Document processing at scale** — Extract text, images, and metadata from thousands of PDFs in seconds
-- **Data extraction** — Pull structured data from forms, tables, and layouts
-- **PDF generation** — Create invoices, reports, certificates, and templated documents programmatically
-- **PyMuPDF alternative** — MIT licensed, 5× faster, no AGPL restrictions, no CPython dependency
-
-## Why I built this
-
-I needed PyMuPDF's speed without its AGPL license, and I needed it in more than one language. Nothing existed that ticked all three boxes — fast, MIT, multi-language — so I wrote it. The Rust core is what does the real work; the bindings for Python, Go, JS/TS, C#, and WASM are thin shells around the same code, so a bug fix in one lands in all of them. It now passes 100% of the veraPDF + Mozilla pdf.js + DARPA SafeDocs test corpora (3,830 PDFs) on every platform I've tested.
-
-If it's useful to you, a star on GitHub genuinely helps. If something's broken or missing, [open an issue](https://github.com/yfedoseev/pdf_oxide/issues) — I read all of them.
-
-— Yury
 
 ## License
 
@@ -361,7 +365,3 @@ Dual-licensed under [MIT](https://github.com/yfedoseev/pdf_oxide/blob/main/LICEN
   url = {https://github.com/yfedoseev/pdf_oxide}
 }
 ```
-
----
-
-**Go** + **Rust core** | MIT / Apache-2.0 | 100% pass rate on 3,830 PDFs | 0.8ms mean | 5× faster than the industry leaders

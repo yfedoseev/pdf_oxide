@@ -118,6 +118,22 @@ pub struct ChoiceOption {
     pub export: String,
 }
 
+/// The options in the order they are written to `/Opt`.
+///
+/// Table 230 (ISO 32000-1 §12.7.4.4, bit 20): the Sort flag "is intended for
+/// use by writers, not by readers"; a reader shows the options in the order of
+/// the `/Opt` array. A writer that sets the flag therefore sorts the array,
+/// alphabetically by the text the user sees (the display text), keeping each
+/// export/display pair together. The sort is stable, and `/I` indices are
+/// computed from this same order.
+fn ordered_options(options: &[ChoiceOption], flags: ChoiceFieldFlags) -> Vec<&ChoiceOption> {
+    let mut ordered: Vec<&ChoiceOption> = options.iter().collect();
+    if flags.contains(ChoiceFieldFlags::SORT) {
+        ordered.sort_by_cached_key(|o| (o.display.to_lowercase(), o.display.clone()));
+    }
+    ordered
+}
+
 impl ChoiceOption {
     /// Create a new option where display and export are the same.
     pub fn new(value: impl Into<String>) -> Self {
@@ -259,7 +275,14 @@ impl ComboBoxWidget {
     /// Build default appearance string.
     fn build_default_appearance(&self) -> String {
         let (r, g, b) = self.text_color;
-        format!("/{} {} Tf {} {} {} rg", self.font_name, self.font_size, r, g, b)
+        format!(
+            "{} {} Tf {} {} {} rg",
+            crate::lexer::name_token(&self.font_name),
+            self.font_size,
+            r,
+            g,
+            b
+        )
     }
 
     /// Build to a FormFieldEntry.
@@ -271,6 +294,64 @@ impl ComboBoxWidget {
             rect: self.rect,
             field_type: "Ch".to_string(),
         }
+    }
+
+    /// The combo box's normal appearance (§12.7.4.4): its border,
+    /// background and the text of the selected option (or the value
+    /// itself when it names no option).
+    /// The combo box's normal appearance (§12.7.4.4): its border,
+    /// background and the text of the selected option (or the value
+    /// itself when it names no option).
+    pub(crate) fn appearance(
+        &self,
+    ) -> Result<super::form_appearance::WidgetAppearance, super::form_appearance::AppearanceFault>
+    {
+        use super::form_appearance::{
+            font_advance, winansi_operand, AppearanceFault, VariableText, WidgetAppearance,
+            WidgetStyle,
+        };
+        let (base, size, gen) = WidgetStyle {
+            rect: self.rect,
+            font_name: &self.font_name,
+            font_size: self.font_size,
+            text_color: self.text_color,
+            border: self.border_color,
+            border_width: self.border_width,
+            background: self.background_color,
+        }
+        .check()?;
+        let value = self.value.as_deref().unwrap_or("");
+        let shown = self
+            .options
+            .iter()
+            .find(|o| o.export == value)
+            .map_or(value, |o| o.display.as_str());
+        let (r, g, b) = self.text_color;
+        let color_op = format!("{r} {g} {b} rg");
+        let layout = VariableText {
+            color_op: &color_op,
+            ..VariableText::default()
+        };
+        let content = gen
+            .variable_text_appearance_with(
+                Rect::new(0.0, 0.0, self.rect.width, self.rect.height),
+                shown,
+                &crate::lexer::name_token(&self.font_name),
+                size,
+                &layout,
+                &font_advance(base),
+                &winansi_operand,
+            )
+            .ok_or_else(|| {
+                AppearanceFault::Unencodable(
+                    "its value has a character the WinAnsi font has no code for".into(),
+                )
+            })?;
+        Ok(WidgetAppearance {
+            content,
+            font_resource: self.font_name.clone(),
+            base_font: base,
+        })
     }
 }
 
@@ -301,9 +382,8 @@ impl FormFieldWidget for ComboBoxWidget {
         dict.insert("T".to_string(), Object::text_string(&self.name));
 
         // Options array
-        let opt_array: Vec<Object> = self
-            .options
-            .iter()
+        let opt_array: Vec<Object> = ordered_options(&self.options, self.flags)
+            .into_iter()
             .map(|opt| {
                 if opt.display == opt.export {
                     Object::text_string(&opt.display)
@@ -546,7 +626,14 @@ impl ListBoxWidget {
     /// Build default appearance string.
     fn build_default_appearance(&self) -> String {
         let (r, g, b) = self.text_color;
-        format!("/{} {} Tf {} {} {} rg", self.font_name, self.font_size, r, g, b)
+        format!(
+            "{} {} Tf {} {} {} rg",
+            crate::lexer::name_token(&self.font_name),
+            self.font_size,
+            r,
+            g,
+            b
+        )
     }
 
     /// Build to a FormFieldEntry.
@@ -558,6 +645,56 @@ impl ListBoxWidget {
             rect: self.rect,
             field_type: "Ch".to_string(),
         }
+    }
+
+    /// The list box's normal appearance (§12.7.4.4): its border,
+    /// background and the options from the top index down, the selected
+    /// ones highlighted.
+    /// The list box's normal appearance (§12.7.4.4): its border,
+    /// background and the options from the top index down, the selected
+    /// ones highlighted.
+    pub(crate) fn appearance(
+        &self,
+    ) -> Result<super::form_appearance::WidgetAppearance, super::form_appearance::AppearanceFault>
+    {
+        use super::form_appearance::{
+            winansi_operand, AppearanceFault, WidgetAppearance, WidgetStyle,
+        };
+        let (base, size, gen) = WidgetStyle {
+            rect: self.rect,
+            font_name: &self.font_name,
+            font_size: self.font_size,
+            text_color: self.text_color,
+            border: self.border_color,
+            border_width: self.border_width,
+            background: self.background_color,
+        }
+        .check()?;
+        let ordered = ordered_options(&self.options, self.flags);
+        let texts: Vec<&str> = ordered.iter().map(|o| o.display.as_str()).collect();
+        if texts.iter().any(|t| winansi_operand(t).is_none()) {
+            return Err(AppearanceFault::Unencodable(
+                "an option has a character the WinAnsi font has no code for".into(),
+            ));
+        }
+        let selected: Vec<bool> = ordered
+            .iter()
+            .map(|o| self.values.contains(&o.export))
+            .collect();
+        let content = gen.list_box_appearance(
+            Rect::new(0.0, 0.0, self.rect.width, self.rect.height),
+            &texts,
+            &selected,
+            self.top_index.unwrap_or(0) as usize,
+            &crate::lexer::name_token(&self.font_name),
+            size,
+            self.text_color,
+        );
+        Ok(WidgetAppearance {
+            content,
+            font_resource: self.font_name.clone(),
+            base_font: base,
+        })
     }
 }
 
@@ -588,9 +725,8 @@ impl FormFieldWidget for ListBoxWidget {
         dict.insert("T".to_string(), Object::text_string(&self.name));
 
         // Options array
-        let opt_array: Vec<Object> = self
-            .options
-            .iter()
+        let opt_array: Vec<Object> = ordered_options(&self.options, self.flags)
+            .into_iter()
             .map(|opt| {
                 if opt.display == opt.export {
                     Object::text_string(&opt.display)
@@ -611,6 +747,19 @@ impl FormFieldWidget for ListBoxWidget {
             } else {
                 let v_array: Vec<Object> = self.values.iter().map(Object::text_string).collect();
                 dict.insert("V".to_string(), Object::Array(v_array));
+                // Table 231: /I, the ascending indices into /Opt of the
+                // selected options, "shall be used" when /V is an array.
+                let mut indices: Vec<i64> = ordered_options(&self.options, self.flags)
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, opt)| self.values.contains(&opt.export))
+                    .map(|(i, _)| i as i64)
+                    .collect();
+                indices.sort_unstable();
+                dict.insert(
+                    "I".to_string(),
+                    Object::Array(indices.into_iter().map(Object::Integer).collect()),
+                );
             }
         }
 
@@ -861,5 +1010,51 @@ mod tests {
                 panic!("Expected option to be array for export/display pair");
             }
         }
+    }
+
+    fn opt_displays(dict: &HashMap<String, Object>) -> Vec<String> {
+        let Some(Object::Array(opts)) = dict.get("Opt") else {
+            panic!("no /Opt");
+        };
+        opts.iter()
+            .map(|o| match o {
+                Object::Array(pair) => String::from_utf8_lossy(pair[1].as_string().unwrap()).into(),
+                other => String::from_utf8_lossy(other.as_string().unwrap()).into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_sorted_combo_box_orders_opt_by_display_text() {
+        let combo = ComboBoxWidget::new("c", Rect::new(72.0, 700.0, 150.0, 20.0))
+            .with_choice_options(vec![
+                ChoiceOption::new_with_export("zebra", "1"),
+                ChoiceOption::new_with_export("Apple", "2"),
+                ChoiceOption::new_with_export("Mango", "3"),
+            ])
+            .sorted();
+        assert_eq!(opt_displays(&combo.build_field_dict()), ["Apple", "Mango", "zebra"]);
+    }
+
+    #[test]
+    fn test_sorted_list_box_selected_indices_follow_the_sorted_order() {
+        let list = ListBoxWidget::new("l", Rect::new(72.0, 600.0, 150.0, 60.0))
+            .with_options(vec!["Zebra", "Apple", "Mango"])
+            .multi_select()
+            .with_values(vec!["Mango", "Zebra"])
+            .sorted();
+        let dict = list.build_field_dict();
+        assert_eq!(opt_displays(&dict), ["Apple", "Mango", "Zebra"]);
+        assert_eq!(
+            dict.get("I"),
+            Some(&Object::Array(vec![Object::Integer(1), Object::Integer(2)]))
+        );
+    }
+
+    #[test]
+    fn test_unsorted_choice_fields_keep_insertion_order() {
+        let combo = ComboBoxWidget::new("c", Rect::new(72.0, 700.0, 150.0, 20.0))
+            .with_options(vec!["Zebra", "Apple"]);
+        assert_eq!(opt_displays(&combo.build_field_dict()), ["Zebra", "Apple"]);
     }
 }

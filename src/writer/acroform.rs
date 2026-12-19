@@ -18,6 +18,7 @@
 //!     .with_default_appearance("/Helv 12 Tf 0 g");
 //! ```
 
+use super::form_fields::TextAlignment;
 use crate::object::{Object, ObjectRef};
 use std::collections::HashMap;
 
@@ -39,6 +40,8 @@ pub struct AcroFormBuilder {
     calc_order: Vec<ObjectRef>,
     /// XFA form data (not typically used with AcroForms)
     xfa: Option<Object>,
+    /// Document-wide default quadding for variable text (`/Q`)
+    quadding: Option<TextAlignment>,
 }
 
 impl Default for AcroFormBuilder {
@@ -57,6 +60,7 @@ impl AcroFormBuilder {
             default_appearance: Some("/Helv 12 Tf 0 g".to_string()),
             calc_order: Vec::new(),
             xfa: None,
+            quadding: None,
         }
     }
 
@@ -99,6 +103,20 @@ impl AcroFormBuilder {
     /// Format: "/FontName size Tf r g b rg" (e.g., "/Helv 12 Tf 0 g")
     pub fn with_default_appearance(mut self, da: impl Into<String>) -> Self {
         self.default_appearance = Some(da.into());
+        self
+    }
+
+    /// Set the document-wide default quadding for variable text (`/Q`,
+    /// Table 218): fields without a `/Q` of their own are aligned this way.
+    pub fn with_quadding(mut self, alignment: TextAlignment) -> Self {
+        self.quadding = Some(alignment);
+        self
+    }
+
+    /// Set the XFA form data (`/XFA`, Table 218): a stream or an array of
+    /// name and stream pairs.
+    pub fn with_xfa(mut self, xfa: Object) -> Self {
+        self.xfa = Some(xfa);
         self
     }
 
@@ -194,12 +212,20 @@ impl AcroFormBuilder {
             dict.insert("CO".to_string(), Object::Array(co));
         }
 
-        // XFA (if present)
+        self.insert_quadding_and_xfa(&mut dict);
+
+        dict
+    }
+
+    /// The entries both builders write last: the document-wide `/Q` and
+    /// the `/XFA` data.
+    fn insert_quadding_and_xfa(&self, dict: &mut HashMap<String, Object>) {
+        if let Some(q) = self.quadding {
+            dict.insert("Q".to_string(), Object::Integer(q.q_value()));
+        }
         if let Some(ref xfa) = self.xfa {
             dict.insert("XFA".to_string(), xfa.clone());
         }
-
-        dict
     }
 
     /// Build a minimal DR (Default Resources) dictionary with standard form fonts.
@@ -285,6 +311,8 @@ impl AcroFormBuilder {
                 .collect();
             dict.insert("CO".to_string(), Object::Array(co));
         }
+
+        self.insert_quadding_and_xfa(&mut dict);
 
         dict
     }

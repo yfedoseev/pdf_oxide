@@ -75,6 +75,27 @@ function benchFixture(path) {
       native.searchResultFree(h);
     });
 
+    // The list reads, every page: they marshal one object per word,
+    // character, line or table, where the reads above return one string.
+    let wordCount = 0;
+    let charCount = 0;
+    let lineCount = 0;
+    let tableCount = 0;
+    const extractWordsNs = ns(() => {
+      for (let i = 0; i < pageCount; i++) wordCount += native.extractWords(doc, i).length;
+    });
+    const extractCharsNs = ns(() => {
+      for (let i = 0; i < pageCount; i++) charCount += native.extractChars(doc, i).length;
+    });
+    const extractLinesNs = ns(() => {
+      for (let i = 0; i < pageCount; i++) lineCount += native.extractTextLines(doc, i).length;
+    });
+    const extractTablesNs = ns(() => {
+      for (let i = 0; i < pageCount; i++) tableCount += native.extractTables(doc, i).length;
+    });
+
+    const render = renderPage0(doc);
+
     return {
       language: 'js',
       fixture: basename(path),
@@ -83,12 +104,49 @@ function benchFixture(path) {
       extractPage0Ns,
       extractAllNs,
       searchNs,
+      extractWordsNs,
+      extractCharsNs,
+      extractLinesNs,
+      extractTablesNs,
+      ...render,
       pageCount,
       textLen,
+      wordCount,
+      charCount,
+      lineCount,
+      tableCount,
     };
   } finally {
     native.closeDocument(doc);
   }
+}
+
+// Page 0 rendered to PNG once; the PNG's size.
+function renderOnce(doc) {
+  const image = native.renderPage(doc, 0, 0);
+  try {
+    return native.pdfGetRenderedImageData(image).length;
+  } finally {
+    native.freeRenderedImage(image);
+  }
+}
+
+// Page 0 rendered to PNG at the default 150 dpi (average) and the PNG's
+// size; nothing when the native library was built without rendering.
+function renderPage0(doc) {
+  try {
+    renderOnce(doc);
+  } catch {
+    return {};
+  }
+  let total = 0;
+  let renderBytes = 0;
+  for (let i = 0; i < ITERATIONS; i++) {
+    total += ns(() => {
+      renderBytes = renderOnce(doc);
+    });
+  }
+  return { renderPage0Ns: Math.round(total / ITERATIONS), renderBytes };
 }
 
 const args = process.argv.slice(2);

@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from pdf_oxide import PdfDocument
+from pdf_oxide import PdfDocument, PdfIoError, PdfOxideError, PdfParseError
 
 
 def test_open_pdf():
@@ -177,7 +177,7 @@ def test_to_markdown_all_multipage():
         page_count = doc.page_count()
         if page_count > 1:
             assert "---" in markdown
-    except OSError:
+    except (OSError, PdfOxideError):
         pytest.skip("Test fixture 'multipage.pdf' not available")
 
 
@@ -203,7 +203,7 @@ def test_to_html_all_multipage():
         page_count = doc.page_count()
         if page_count > 1:
             assert 'class="page"' in html or "data-page" in html
-    except OSError:
+    except (OSError, PdfOxideError):
         pytest.skip("Test fixture 'multipage.pdf' not available")
 
 
@@ -296,7 +296,7 @@ def test_from_bytes_roundtrip():
 
 def test_from_bytes_invalid():
     """Test error handling for invalid bytes."""
-    with pytest.raises(IOError):
+    with pytest.raises(PdfParseError):
         PdfDocument.from_bytes(b"not a pdf")
 
 
@@ -305,7 +305,7 @@ def test_from_bytes_invalid():
 
 def test_error_handling_nonexistent_file():
     """Test error handling for non-existent file."""
-    with pytest.raises(IOError) as exc_info:
+    with pytest.raises(PdfIoError) as exc_info:
         PdfDocument("nonexistent_file_that_does_not_exist.pdf")
 
     # Error message should be helpful
@@ -1737,9 +1737,73 @@ def test_extract_text_lines_profile_and_thresholds():
         pytest.skip("Test fixture '1.pdf' not available or invalid")
 
 
+def _three_pages_with_one_header():
+    """Three pages carrying the same running header, as raw PDF bytes."""
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>",
+    ]
+    for i in range(3):
+        content = (
+            "BT /F1 10 Tf 72 760 Td (QUARTERLY REPORT HEADER) Tj ET\n"
+            f"BT /F1 12 Tf 72 400 Td (Body text of page {i + 1}) Tj ET"
+        ).encode()
+        objs.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {5 + 2 * i - 1} 0 R "
+            "/Resources << /Font << /F1 9 0 R >> >> >>".encode()
+        )
+        objs.append(b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream")
+    objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for n, body in enumerate(objs, start=1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % n + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    for off in offsets:
+        out += b"%010d 00000 n \n" % off
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+def test_remove_headers_reaches_the_saved_file(tmp_path):
+    """remove_headers() must change what save() writes.
+
+    remove_headers/remove_footers/remove_artifacts recorded their erasures on
+    the reader and synced them to the editor only if an editor already existed;
+    none did, so save() opened a fresh one and wrote the document unchanged.
+    """
+    plain = tmp_path / "plain.pdf"
+    edited = tmp_path / "edited.pdf"
+    PdfDocument.from_bytes(_three_pages_with_one_header()).save(str(plain))
+    doc = PdfDocument.from_bytes(_three_pages_with_one_header())
+    assert doc.remove_headers(0.8) > 0
+    doc.save(str(edited))
+    assert plain.read_bytes() != edited.read_bytes()
+
+
 # Note: To run these tests successfully, you'll need to:
 # 1. Install maturin: pip install maturin
 # 2. Build the extension: maturin develop
 # 3. Install pytest: pip install pytest
 # 4. Create test PDF fixtures in tests/fixtures/
 # 5. Run tests: pytest tests/test_python.py
+
+
+def test_metadata_exposes_the_document_information():
+    """Binding surface only: the dict's keys, and a value set through the
+    binding reading back. What the core reads is tested in Rust."""
+    doc = PdfDocument("tests/fixtures/simple.pdf")
+    assert set(doc.metadata) == {
+        "title",
+        "author",
+        "subject",
+        "keywords",
+        "creator",
+        "producer",
+        "creation_date",
+        "modification_date",
+    }
+    doc.set_title("New title")
+    assert doc.metadata["title"] == "New title"

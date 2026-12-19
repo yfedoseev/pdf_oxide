@@ -17,10 +17,8 @@ namespace PdfOxide.Tests
     ///   * <c>php/tests/Unit/PdfValidatorLevelMappingTest.php</c>
     ///   * <c>ruby/spec/ffi_signature_regression_spec.rb</c>
     ///
-    /// C# is the gold standard for this mapping (the underlying enum
-    /// values have always been correct — see the documented
-    /// "u/gevorgter Reddit regression" history in
-    /// <c>ExceptionMapperTests.cs</c>). These tests exist to KEEP
+    /// C# is the reference for this mapping (its enum values have always
+    /// matched the C ABI). These tests exist to KEEP
     /// them correct: a future contributor renaming or renumbering
     /// PdfALevel without realising it's a C ABI surface would break
     /// every other binding silently.

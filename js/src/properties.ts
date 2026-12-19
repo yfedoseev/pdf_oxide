@@ -131,7 +131,7 @@ export function addPdfDocumentProperties<T extends { prototype: any }>(PdfDocume
 
       if (!obj.documentInfo) {
         try {
-          obj.documentInfo = this.get_document_info ? this.get_document_info() : {};
+          obj.documentInfo = this.getDocumentInfo ? this.getDocumentInfo() : {};
         } catch (err) {
           throw err;
         }
@@ -313,7 +313,7 @@ export function addPdfProperties<T extends { prototype: any }>(Pdf: T): T {
 
       if (!obj.documentInfo) {
         try {
-          obj.documentInfo = this.get_document_info ? this.get_document_info() : {};
+          obj.documentInfo = this.getDocumentInfo ? this.getDocumentInfo() : {};
         } catch (err) {
           throw err;
         }

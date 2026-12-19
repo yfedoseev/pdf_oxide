@@ -33,5 +33,9 @@ public enum ActionType {
     /** Fixed an annotation missing its appearance stream. */
     FIXED_ANNOTATION,
     /** Added a document-level language specification. */
-    ADDED_LANGUAGE
+    ADDED_LANGUAGE,
+    /** Wrote the file as the earlier PDF version its level is based on. */
+    WROTE_EARLIER_PDF_VERSION,
+    /** Removed alternate presentations and page presentation steps. */
+    REMOVED_ALTERNATE_PRESENTATIONS
 }

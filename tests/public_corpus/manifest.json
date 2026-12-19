@@ -1,0 +1,470 @@
+{
+  "about": "The public corpus of public-corpus.yml: openly licensed PDFs, fetched at run time from a URL pinned to a commit and refused unless the SHA-256 matches. The repository holds this list and a signature baseline, never the documents or their text. scripts/public_corpus.py fetches them and derives the damaged variants.",
+  "license_note": "Every file of py-pdf/sample-files is CC-BY-SA-4.0 (its README). The files are downloaded for reading, not redistributed by this repository.",
+  "documents": [
+    {
+      "name": "001-trivial/minimal-document.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/001-trivial/minimal-document.pdf",
+      "sha256": "f723638db6e763cf4ccadad38a3d38a02d9ecab95dab1f0bbf00e801991b5f92",
+      "bytes": 16978,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "producer",
+      "producer": "pdfTeX-1.40.23",
+      "pages": 1
+    },
+    {
+      "name": "002-trivial-libre-office-writer/002-trivial-libre-office-writer.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/002-trivial-libre-office-writer/002-trivial-libre-office-writer.pdf",
+      "sha256": "fc67ce4f76ffb44e818ebe4f673dbeb6002ad93a59f3856ff14fb1d3625f10a5",
+      "bytes": 12609,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "producer",
+      "producer": "LibreOffice 6.4",
+      "pages": 1
+    },
+    {
+      "name": "003-pdflatex-image/pdflatex-image.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/003-pdflatex-image/pdflatex-image.pdf",
+      "sha256": "64c5bc35008015936ef3ff60f6ad268a713b5271727b72ef308f87b9b495646f",
+      "bytes": 74061,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "images",
+      "producer": "pdfTeX-1.40.23",
+      "pages": 1
+    },
+    {
+      "name": "004-pdflatex-4-pages/pdflatex-4-pages.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/004-pdflatex-4-pages/pdflatex-4-pages.pdf",
+      "sha256": "f17a09190ad8a04964d78115d8ba7fc7a298557274fa14932ba58612342b7dec",
+      "bytes": 24607,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "producer",
+      "producer": "pdfTeX-1.40.23",
+      "pages": 4
+    },
+    {
+      "name": "005-libreoffice-writer-password/libreoffice-writer-password.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/005-libreoffice-writer-password/libreoffice-writer-password.pdf",
+      "sha256": "3e333bff0196d0c5320f40cdd1b7a3abd21b316de79de3c0f9083accdaef9358",
+      "bytes": 12783,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "encrypted",
+      "producer": "Libre Office Writer",
+      "pages": 1
+    },
+    {
+      "name": "006-pdflatex-outline/pdflatex-outline.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/006-pdflatex-outline/pdflatex-outline.pdf",
+      "sha256": "17b5a4dac75613b82749c7538fc93991a385a5d419cc9832fdba24c1726a031a",
+      "bytes": 48722,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "structure",
+      "producer": "pdfTeX-1.40.23",
+      "pages": 4
+    },
+    {
+      "name": "007-imagemagick-images/imagemagick-ASCII85Decode.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/007-imagemagick-images/imagemagick-ASCII85Decode.pdf",
+      "sha256": "99c687865a8c81b11fe2b6be84b4aaf47bf785556d07274debf9bc1e0807ed2f",
+      "bytes": 2848,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "images",
+      "producer": "https://imagemagick.org",
+      "pages": 1
+    },
+    {
+      "name": "007-imagemagick-images/imagemagick-images.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/007-imagemagick-images/imagemagick-images.pdf",
+      "sha256": "0f2076573bfed1107300a2383b88bbbbc2b85a57f06b3ff478a0faa7ded57b4e",
+      "bytes": 16012,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "images",
+      "producer": "https://imagemagick.org",
+      "pages": 6
+    },
+    {
+      "name": "007-imagemagick-images/imagemagick-CCITTFaxDecode.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/007-imagemagick-images/imagemagick-CCITTFaxDecode.pdf",
+      "sha256": "cf6f94b533dc28974961fd62a67ebfc722224a0be8a4f0c4c91b26a522d5f70d",
+      "bytes": 1880,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "images",
+      "producer": "https://imagemagick.org",
+      "pages": 1
+    },
+    {
+      "name": "007-imagemagick-images/imagemagick-lzw.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/007-imagemagick-images/imagemagick-lzw.pdf",
+      "sha256": "ee7ce5f301920761371b0a2537634c39b9a8cd2ab578dee4c17056da297628d8",
+      "bytes": 2678,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "images",
+      "producer": "https://imagemagick.org",
+      "pages": 1
+    },
+    {
+      "name": "008-reportlab-inline-image/inline-image.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/008-reportlab-inline-image/inline-image.pdf",
+      "sha256": "db5c34fea270f38b152d8476e6f3bba855460958e957f69a0542002538cac1c2",
+      "bytes": 1537,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "images",
+      "producer": "ReportLab PDF Library - www.reportlab.com",
+      "pages": 1
+    },
+    {
+      "name": "009-pdflatex-geotopo/GeoTopo.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/009-pdflatex-geotopo/GeoTopo.pdf",
+      "sha256": "a0b9242aef9b5a2c4850160cc9aaf64f5c7b8be705d6872ae28aebf5ab512540",
+      "bytes": 5321132,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "producer",
+      "producer": "pdfTeX-1.40.16",
+      "pages": 117
+    },
+    {
+      "name": "009-pdflatex-geotopo/GeoTopo-komprimiert.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/009-pdflatex-geotopo/GeoTopo-komprimiert.pdf",
+      "sha256": "20430e92d42bc06c606f5889d9832c8e5c4dde17f8333f99fbcba96b3a0cba14",
+      "bytes": 1793479,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "producer",
+      "producer": "3-Heights\u2122 PDF Optimization Shell 6.3.1.5 (http://www.pdf-tools.com)",
+      "pages": 117
+    },
+    {
+      "name": "010-pdflatex-forms/pdflatex-forms.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/010-pdflatex-forms/pdflatex-forms.pdf",
+      "sha256": "fc6265298caafffeee9dd2d7f3ae2e53ab9f61ec0561369429d442f731d339da",
+      "bytes": 27712,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "structure",
+      "producer": "pdfTeX-1.40.23",
+      "pages": 1
+    },
+    {
+      "name": "011-google-doc-document/google-doc-document.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/011-google-doc-document/google-doc-document.pdf",
+      "sha256": "69f6b7f493b1bc55d518942976cbeadc4ec0a36f6d8a6dc24feffc516d35b2c9",
+      "bytes": 80100,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "producer",
+      "producer": "Skia/PDF m103 Google Docs Renderer",
+      "pages": 1
+    },
+    {
+      "name": "012-libreoffice-form/libreoffice-form.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/012-libreoffice-form/libreoffice-form.pdf",
+      "sha256": "9105eeef8c8cafdb141b7edd768a5e08adffe320d1d4f89e1a7112a2b37d1c57",
+      "bytes": 34186,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "structure",
+      "producer": "LibreOffice 6.4",
+      "pages": 1
+    },
+    {
+      "name": "013-reportlab-overlay/reportlab-overlay.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/013-reportlab-overlay/reportlab-overlay.pdf",
+      "sha256": "fdbdd49a118053577240850826a7eff6ac4ce7288527bf4c483714f0113860ed",
+      "bytes": 13790,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "producer",
+      "producer": "PyPDF2",
+      "pages": 1
+    },
+    {
+      "name": "014-outlines/mistitled_outlines_example.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/014-outlines/mistitled_outlines_example.pdf",
+      "sha256": "362dc3cc03538e864841a08d2b7365daf926651a2fe2c343669e03c8ac33b1af",
+      "bytes": 82281,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "structure",
+      "producer": "pdfTeX-1.40.23",
+      "pages": 4
+    },
+    {
+      "name": "015-arabic/habibi.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/015-arabic/habibi.pdf",
+      "sha256": "1017c4559eb7d0ccf7d151a3f051c8c1da27a7c1dc8050b2b687e3d3228e1b6f",
+      "bytes": 14957,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "fonts",
+      "producer": "WeasyPrint 54.1",
+      "pages": 1
+    },
+    {
+      "name": "015-arabic/habibi-rotated.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/015-arabic/habibi-rotated.pdf",
+      "sha256": "56329f1e3cff5358f1f2aadcfac03467cce51b36b2e2daab9c14cef26f7ea536",
+      "bytes": 15860,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "fonts",
+      "producer": "pypdf",
+      "pages": 4
+    },
+    {
+      "name": "015-arabic/habibi-oneline-cmap.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/015-arabic/habibi-oneline-cmap.pdf",
+      "sha256": "31b50622a8623723188bbb69385881c70ca8bedaa5099a19392c0d0afcccd8ee",
+      "bytes": 14957,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "fonts",
+      "producer": "WeasyPrint 54.1",
+      "pages": 1
+    },
+    {
+      "name": "016-libre-office-link/libre-office-link.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/016-libre-office-link/libre-office-link.pdf",
+      "sha256": "bc38b458acd125c09fb7603cf0cca5d8737eea9fe353c2aef2c42b3db9cf9076",
+      "bytes": 9473,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "structure",
+      "producer": "LibreOffice 6.4",
+      "pages": 1
+    },
+    {
+      "name": "017-unreadable-meta-data/unreadablemetadata.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/017-unreadable-meta-data/unreadablemetadata.pdf",
+      "sha256": "9900c4c7edaa0b950314f33d8946b1247e3eafeea893958be76e62a32e1cd38a",
+      "bytes": 2818798,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "structure",
+      "producer": "?",
+      "pages": 4
+    },
+    {
+      "name": "018-base64-image/base64image.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/018-base64-image/base64image.pdf",
+      "sha256": "aaad90df16fce40ec768629d2135479b98f65b39bb27c7f80fb106393187d619",
+      "bytes": 2267027,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "images",
+      "producer": "PDF Annotator 8.0.0.837",
+      "pages": 1
+    },
+    {
+      "name": "019-grayscale-image/grayscale-image.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/019-grayscale-image/grayscale-image.pdf",
+      "sha256": "3adfd74b88cebcdd46c83f9b1d86b6995700233126b53e2f1fcacb40eab2dc84",
+      "bytes": 40115,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "images",
+      "producer": "",
+      "pages": 1
+    },
+    {
+      "name": "020-xmp/output_with_metadata_pymupdf.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/020-xmp/output_with_metadata_pymupdf.pdf",
+      "sha256": "8e52052b0d7242a6d3df844e0f24ed3c09ca36440761d1b00f85bbabc15f7369",
+      "bytes": 2097,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "structure",
+      "producer": "",
+      "pages": 1
+    },
+    {
+      "name": "021-pdfa/crazyones-pdfa.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/021-pdfa/crazyones-pdfa.pdf",
+      "sha256": "f05f2738a1fa8c1d2e1147881fe1a62516a7f8caaf784067790731f56df626c4",
+      "bytes": 16368,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "producer",
+      "producer": "GPL Ghostscript 10.00.0",
+      "pages": 1
+    },
+    {
+      "name": "022-pdfkit/pdfkit.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/022-pdfkit/pdfkit.pdf",
+      "sha256": "8820ba44cd62264fd561e921aacc214cee7ba76723f525d591cdb2104a87f0dd",
+      "bytes": 14404,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "producer",
+      "producer": "Qt 5.12.8",
+      "pages": 1
+    },
+    {
+      "name": "023-cmyk-image/cmyk-image.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/023-cmyk-image/cmyk-image.pdf",
+      "sha256": "5a5f76a951e403a5b357992789afc5164fd6c2914583741de7a1dd08ec029ab2",
+      "bytes": 443953,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "images",
+      "producer": "",
+      "pages": 1
+    },
+    {
+      "name": "024-annotations/annotated_pdf.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/024-annotations/annotated_pdf.pdf",
+      "sha256": "c327f921abfba23a5c42d5c429ba99ded1cf5511521003aba6d2aff9c940d9cc",
+      "bytes": 1833,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "structure",
+      "producer": "produced by FPDF2",
+      "pages": 1
+    },
+    {
+      "name": "025-attachment/with-attachment.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/025-attachment/with-attachment.pdf",
+      "sha256": "1c7e5f3bb3bbf9a2424cac84f46b17e5b62af0719d63b445c280c76634b316ba",
+      "bytes": 24296,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "structure",
+      "producer": "pypdf",
+      "pages": 1
+    },
+    {
+      "name": "026-latex-multicolumn/multicolumn.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/026-latex-multicolumn/multicolumn.pdf",
+      "sha256": "bdb495e95b3e1afae95013099dc59b0cea047f1fa70f677ee9cb33f10faa1c6c",
+      "bytes": 78657,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "structure",
+      "producer": "pdfTeX-1.40.21",
+      "pages": 3
+    },
+    {
+      "name": "027-cropped-rotated-scaled/cropped-rotated-scaled.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/027-cropped-rotated-scaled/cropped-rotated-scaled.pdf",
+      "sha256": "cc195eac510b81123de4f55ac9f8185f2120975a7b75a106460b98615737aacd",
+      "bytes": 272039,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "structure",
+      "producer": "pypdf",
+      "pages": 4
+    },
+    {
+      "name": "028-image-references-deduplication/wrong-references.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/028-image-references-deduplication/wrong-references.pdf",
+      "sha256": "16cb8e10bd59e30b4d350f11d0ed9c7d0bd7e7bb962a46022c89836e2aa44f63",
+      "bytes": 78772,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "images",
+      "producer": "LibreOffice 25.8.6.2 (X86_64)",
+      "pages": 3
+    },
+    {
+      "name": "029-optional-content-groups/ocg_map_test.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/029-optional-content-groups/ocg_map_test.pdf",
+      "sha256": "0d2b6fbcc9e58bda84d4f910d63499451b1825841572ef35616e24ab27f20182",
+      "bytes": 313834,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "structure",
+      "producer": "",
+      "pages": 1
+    },
+    {
+      "name": "030-tagged-pdf/tagged.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/030-tagged-pdf/tagged.pdf",
+      "sha256": "20fed4503acd72cc1646b1214f24a6b56b579199eb30e2351e0578c3dc324c79",
+      "bytes": 6712,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "structure",
+      "producer": "",
+      "pages": 3
+    },
+    {
+      "name": "031-png-predictors/png-predictors.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/031-png-predictors/png-predictors.pdf",
+      "sha256": "26242e3cea1ca7435f698106e22e07b1a65a4b4e40d032be9c2f2a53f8033c69",
+      "bytes": 176798,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "images",
+      "producer": "",
+      "pages": 1
+    },
+    {
+      "name": "032-png-predictors-low-bit-depth/png-predictors-low-bit-depth.pdf",
+      "url": "https://raw.githubusercontent.com/py-pdf/sample-files/80d67b91f3e28909756ca7807bbe8f43b599d12f/032-png-predictors-low-bit-depth/png-predictors-low-bit-depth.pdf",
+      "sha256": "5dacb4b1beba265db831852dd3013ea29b39f04cb1ff6a8810b574692c16ef90",
+      "bytes": 24700,
+      "license": "CC-BY-SA-4.0",
+      "source": "py-pdf/sample-files (files.json lists producer and page count)",
+      "category": "images",
+      "producer": "",
+      "pages": 3
+    }
+  ],
+  "damaged_variants": [
+    {
+      "of": "001-trivial/minimal-document.pdf",
+      "kind": "wrong-startxref"
+    },
+    {
+      "of": "002-trivial-libre-office-writer/002-trivial-libre-office-writer.pdf",
+      "kind": "wrong-startxref"
+    },
+    {
+      "of": "011-google-doc-document/google-doc-document.pdf",
+      "kind": "wrong-startxref"
+    },
+    {
+      "of": "026-latex-multicolumn/multicolumn.pdf",
+      "kind": "wrong-startxref"
+    },
+    {
+      "of": "002-trivial-libre-office-writer/002-trivial-libre-office-writer.pdf",
+      "kind": "no-xref-table"
+    },
+    {
+      "of": "011-google-doc-document/google-doc-document.pdf",
+      "kind": "no-xref-table"
+    },
+    {
+      "of": "015-arabic/habibi.pdf",
+      "kind": "no-xref-table"
+    },
+    {
+      "of": "021-pdfa/crazyones-pdfa.pdf",
+      "kind": "no-xref-table"
+    },
+    {
+      "of": "022-pdfkit/pdfkit.pdf",
+      "kind": "no-xref-table"
+    },
+    {
+      "of": "030-tagged-pdf/tagged.pdf",
+      "kind": "no-xref-table"
+    }
+  ],
+  "damage_recipes": {
+    "wrong-startxref": "the offset after the last `startxref` is replaced with 1, so the cross-reference section must be found by a scan",
+    "no-xref-table": "the file is cut at its last `xref` keyword and ends with `%%EOF`: no table, no trailer, no `startxref`; the document must be rebuilt by a scan"
+  }
+}

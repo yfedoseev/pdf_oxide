@@ -2,12 +2,17 @@
 """PDF extraction regression harness for pdf_oxide.
 
 Compares the HEAD build of pdf_oxide's ``extract_text_simple``,
-``extract_markdown_simple``, and ``extract_html_simple`` against the
-v0.3.23 baseline and external references (pdftotext, pypdfium2,
-pymupdf4llm) on a curated corpus of ~60 PDFs. Used to investigate
-whether commits on ``release/v0.3.25`` have regressed output quality
-versus v0.3.23 across all three extraction formats (text, markdown,
-html).
+``extract_markdown_simple``, and ``extract_html_simple`` against a
+baseline build and external references (pdftotext, pypdfium2,
+pymupdf4llm) on a curated corpus of ~60 PDFs, across all three
+extraction formats (text, markdown, html).
+
+The baseline is the ``examples`` directory of another build, normally a
+worktree of the latest release tag built with
+``cargo build --release --examples``. Set ``PDF_OXIDE_BASELINE_EXAMPLES``
+to its ``target/release/examples`` (default
+``/tmp/base-rel/target/release/examples``). HEAD is this checkout's
+``target/release/examples``.
 
 Subcommands:
   collect      Select a diverse corpus and write regression_corpus.txt
@@ -35,9 +40,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable  # noqa: TC003 - the dataclass annotations are evaluated at runtime
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 
 
 if TYPE_CHECKING:
@@ -54,10 +60,22 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 CORPUS_FILE_DEFAULT = SCRIPTS_DIR / "regression_corpus.txt"
 RUNS_ROOT_DEFAULT = Path("/tmp/regression_runs")
 
-TESTS_ROOT = Path(os.path.expanduser("~/projects/pdf_oxide_tests"))
+# The corpus is private and not distributed; `PDF_OXIDE_CORPUS` names its
+# root. `regression_corpus.txt` records each document relative to that root
+# (or to `REPRO_ROOT`), never where it sits on one machine.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from corpus_env import corpus_root  # noqa: E402
+
+
+TESTS_ROOT = corpus_root()
 REPRO_ROOT = Path("/tmp/repro_pdfs")
 
-V0323_EXAMPLES = Path("/tmp/pdf_oxide_v0323/target/release/examples")
+# The baseline is any other pdf_oxide build, normally a worktree of the latest
+# release tag built with `cargo build --release --examples`.
+# `PDF_OXIDE_BASELINE_EXAMPLES` names its `target/release/examples` directory.
+BASELINE_EXAMPLES = Path(
+    os.environ.get("PDF_OXIDE_BASELINE_EXAMPLES", "/tmp/base-rel/target/release/examples")
+)
 HEAD_EXAMPLES = REPO_ROOT / "target" / "release" / "examples"
 
 PDFTOTEXT_BIN = "/usr/bin/pdftotext"
@@ -91,7 +109,7 @@ class ExtractorSpec:
     found at X" or "module not installed").
     """
 
-    name: str  # logical extractor name, e.g. "head", "v0323"
+    name: str  # logical extractor name, e.g. "head", "baseline"
     format: str  # "text" | "markdown" | "html"
     runner: Callable[[Path, int], tuple[bool, int | None, str, str | None]]
     available: Callable[[], bool]
@@ -321,18 +339,18 @@ def build_extractor_specs() -> list[ExtractorSpec]:
     head_md = HEAD_EXAMPLES / "extract_markdown_simple"
     head_html = HEAD_EXAMPLES / "extract_html_simple"
 
-    v0323_text = V0323_EXAMPLES / "extract_text_simple"
-    v0323_md = V0323_EXAMPLES / "extract_markdown_simple"
-    v0323_html = V0323_EXAMPLES / "extract_html_simple"
+    baseline_text = BASELINE_EXAMPLES / "extract_text_simple"
+    baseline_md = BASELINE_EXAMPLES / "extract_markdown_simple"
+    baseline_html = BASELINE_EXAMPLES / "extract_html_simple"
 
     specs: list[ExtractorSpec] = [
         # ---- text ---------------------------------------------------------
         ExtractorSpec(
-            name="v0323",
+            name="baseline",
             format="text",
-            runner=_make_rust_runner(v0323_text),
-            available=_binary_available(v0323_text),
-            unavail_reason=_binary_unavail(v0323_text),
+            runner=_make_rust_runner(baseline_text),
+            available=_binary_available(baseline_text),
+            unavail_reason=_binary_unavail(baseline_text),
             file_ext=FORMAT_EXT["text"],
         ),
         ExtractorSpec(
@@ -361,11 +379,11 @@ def build_extractor_specs() -> list[ExtractorSpec]:
         ),
         # ---- markdown -----------------------------------------------------
         ExtractorSpec(
-            name="v0323",
+            name="baseline",
             format="markdown",
-            runner=_make_rust_runner(v0323_md),
-            available=_binary_available(v0323_md),
-            unavail_reason=_binary_unavail(v0323_md),
+            runner=_make_rust_runner(baseline_md),
+            available=_binary_available(baseline_md),
+            unavail_reason=_binary_unavail(baseline_md),
             file_ext=FORMAT_EXT["markdown"],
         ),
         ExtractorSpec(
@@ -386,11 +404,11 @@ def build_extractor_specs() -> list[ExtractorSpec]:
         ),
         # ---- html ---------------------------------------------------------
         ExtractorSpec(
-            name="v0323",
+            name="baseline",
             format="html",
-            runner=_make_rust_runner(v0323_html),
-            available=_binary_available(v0323_html),
-            unavail_reason=_binary_unavail(v0323_html),
+            runner=_make_rust_runner(baseline_html),
+            available=_binary_available(baseline_html),
+            unavail_reason=_binary_unavail(baseline_html),
             file_ext=FORMAT_EXT["html"],
         ),
         ExtractorSpec(
@@ -543,10 +561,20 @@ def collect_corpus(output: Path) -> dict[str, list[Path]]:
     lines: list[str] = []
     for bucket in buckets.values():
         for p in bucket.picked:
-            lines.append(f"{bucket.name}\t{p}")
+            lines.append(f"{bucket.name}\t{_portable(p)}")
     output.write_text("\n".join(lines) + "\n")
 
     return {b.name: b.picked for b in buckets.values()}
+
+
+def _portable(p: Path) -> str:
+    """A corpus file's path for `p`: relative to the corpus root where it
+    lies under it, so the file names documents and not one machine's
+    folders; `REPRO_ROOT` downloads keep their `/tmp` path."""
+    try:
+        return str(p.resolve().relative_to(TESTS_ROOT.resolve()))
+    except ValueError:
+        return str(p)
 
 
 def load_corpus(path: Path) -> list[tuple[str, Path]]:
@@ -559,7 +587,10 @@ def load_corpus(path: Path) -> list[tuple[str, Path]]:
             bucket, p = line.split("\t", 1)
         else:
             bucket, p = "unknown", line
-        entries.append((bucket, Path(p)))
+        doc = Path(p)
+        if not doc.is_absolute():
+            doc = TESTS_ROOT / doc
+        entries.append((bucket, doc))
     return entries
 
 
@@ -626,7 +657,7 @@ def run_all(
         "created_at": _dt.datetime.now().isoformat(timespec="seconds"),
         "out_dir": str(out_dir),
         "pages": pages,
-        "v0323_examples": str(V0323_EXAMPLES),
+        "baseline_examples": str(BASELINE_EXAMPLES),
         "head_examples": str(HEAD_EXAMPLES),
         "requested_formats": list(formats),
         "formats": {},
@@ -1009,7 +1040,7 @@ def cmd_show(args: argparse.Namespace) -> int:
         return 1
 
     extractors = list(section.get("extractors", {}).keys()) or [
-        "v0323",
+        "baseline",
         "head",
         "pdftotext",
         "pypdfium2",
@@ -1115,7 +1146,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_diff = sub.add_parser("diff", help="Compare head vs baseline from a run directory")
     p_diff.add_argument("--run", required=True)
-    p_diff.add_argument("--baseline", default="v0323")
+    p_diff.add_argument("--baseline", default="baseline")
     p_diff.add_argument("--head", default="head")
     p_diff.add_argument("--format", default="text", choices=list(FORMATS))
     p_diff.set_defaults(func=cmd_diff)

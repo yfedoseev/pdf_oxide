@@ -6,6 +6,13 @@
 //!
 //! This is a fallback mechanism used only when standard xref parsing fails.
 
+// Values read from the file enter here: a cast that truncates, wraps or drops
+// a sign turns an out-of-range value into a plausible wrong one.
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
 use crate::error::{Error, Result};
 use crate::object::{Object, ObjectRef};
 use crate::parser::parse_object;
@@ -18,6 +25,173 @@ static RE_OBJ_PATTERN: LazyLock<regex::bytes::Regex> =
     LazyLock::new(|| regex::bytes::Regex::new(r"(\d+)\s+(\d+)\s+obj").unwrap());
 static RE_TRAILER: LazyLock<regex::bytes::Regex> =
     LazyLock::new(|| regex::bytes::Regex::new(r"trailer\s*<<").unwrap());
+static RE_XREF_TYPE: LazyLock<regex::bytes::Regex> =
+    LazyLock::new(|| regex::bytes::Regex::new(r"/Type\s*/XRef\b").unwrap());
+
+/// Entries of a cross-reference stream's dictionary that describe the stream
+/// itself (Tables 5 and 17), not the document; the rest are the trailer's
+/// (§7.5.8.2).
+const XREF_STREAM_KEYS: [&str; 7] = [
+    "Type",
+    "W",
+    "Index",
+    "Filter",
+    "DecodeParms",
+    "Length",
+    "DL",
+];
+
+/// The dictionaries of the file's cross-reference streams, each as a trailer
+/// with the stream's own entries removed, with the offset of its object. A
+/// file that uses cross-reference streams has no `trailer` keyword; its
+/// trailer entries are in these dictionaries (§7.5.8.1–2).
+///
+/// `headers` are the `(start, end)` of every `N G obj` match in file order,
+/// and `xref_types` the start of every `/Type /XRef` match, from the scan in
+/// [`reconstruct_xref`]; `len` is the file's length.
+fn xref_stream_trailers<R: Read + Seek>(
+    reader: &mut R,
+    headers: &[(u64, u64)],
+    xref_types: &[u64],
+    len: u64,
+) -> Result<Vec<(u64, Object)>> {
+    let mut found = Vec::new();
+    let mut parsed_up_to = None;
+    for &m in xref_types {
+        // The object this dictionary belongs to: the last header before it.
+        let at = headers.partition_point(|&(h, _)| h < m);
+        let Some(&(start, end)) = at.checked_sub(1).and_then(|i| headers.get(i)) else {
+            continue;
+        };
+        if parsed_up_to == Some(start) {
+            continue;
+        }
+        parsed_up_to = Some(start);
+        // An object ends before the next one begins. Read as far as the end
+        // of the file, a stream with no `endstream` was searched to the end
+        // once per object: quadratic in their number.
+        let next = headers.get(at).map_or(len, |&(h, _)| h);
+        let Ok(parsed) = parse_object_between(reader, end, next)? else {
+            continue;
+        };
+        let Some(dict) = parsed.as_dict() else {
+            continue;
+        };
+        if dict.get("Type").and_then(|t| t.as_name()) != Some("XRef") {
+            continue;
+        }
+        let mut trailer = dict.clone();
+        for key in XREF_STREAM_KEYS {
+            trailer.remove(key);
+        }
+        found.push((start, Object::Dictionary(trailer)));
+    }
+    Ok(found)
+}
+
+/// The bytes a window of the reconstruction scan advances by.
+const SCAN_STEP: usize = 8 << 20;
+
+/// The bytes each window reads past its step, so a match that starts in
+/// the step is wholly in the window: far more than an object header or a
+/// `trailer <<` is long.
+const SCAN_OVERLAP: usize = 64 << 10;
+
+/// Up to `n` of the reader's bytes from `offset`, fewer at its end.
+fn read_bytes_at<R: Read + Seek>(reader: &mut R, offset: u64, n: usize) -> Result<Vec<u8>> {
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::with_capacity(n);
+    reader.by_ref().take(n as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Parse the object that begins at `start`, reading no further than `end`:
+/// the bytes are read a part at a time, more until the object parses with
+/// bytes to spare after it, or `end` is reached. A parse of the whole range
+/// gives the same object, and the error it gives is the `Err` returned.
+fn parse_object_between<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+) -> Result<std::result::Result<Object, String>> {
+    // Bytes that must follow a parsed object before `end`, so that the
+    // parse could not have read differently with more.
+    const SETTLED: usize = 32;
+    let span = end.saturating_sub(start);
+    let mut want = 64u64 << 10;
+    loop {
+        let n = usize::try_from(want.min(span)).unwrap_or(usize::MAX);
+        let buf = read_bytes_at(reader, start, n)?;
+        let at_end = n as u64 == span || buf.len() < n;
+        match parse_object(&buf) {
+            Ok((rest, obj)) if at_end || rest.len() >= SETTLED => return Ok(Ok(obj)),
+            Err(e) if at_end => return Ok(Err(e.to_string())),
+            _ => want = want.saturating_mul(2),
+        }
+    }
+}
+
+/// White space and comments skipped a byte at a time — §7.2.3: "a comment
+/// ... shall be treated as a single white-space character".
+#[derive(Default)]
+struct WhiteSpaceSkip {
+    in_comment: bool,
+}
+
+impl WhiteSpaceSkip {
+    /// Whether `b`, the next byte, is the first that is neither white space
+    /// nor in a comment. The line end that ends a comment is white space.
+    fn significant(&mut self, b: u8) -> bool {
+        if self.in_comment {
+            if b == b'\n' || b == b'\r' {
+                self.in_comment = false;
+            }
+            return false;
+        }
+        if b.is_ascii_whitespace() {
+            return false;
+        }
+        if b == b'%' {
+            self.in_comment = true;
+            return false;
+        }
+        true
+    }
+}
+
+/// The first byte at or after `idx` of `window` (the reader's bytes from
+/// `base`; `len` is the file's length) that is neither white space nor in a
+/// comment, reading on past the window when they run to its end. `None` at
+/// the end of the file.
+fn first_byte_after_white_space<R: Read + Seek>(
+    reader: &mut R,
+    window: &[u8],
+    idx: usize,
+    base: u64,
+    len: u64,
+) -> Result<Option<u8>> {
+    let mut skip = WhiteSpaceSkip::default();
+    if let Some(&b) = window
+        .get(idx..)
+        .unwrap_or_default()
+        .iter()
+        .find(|&&b| skip.significant(b))
+    {
+        return Ok(Some(b));
+    }
+    let mut at = base + window.len() as u64;
+    while at < len {
+        let chunk = read_bytes_at(reader, at, SCAN_OVERLAP)?;
+        if chunk.is_empty() {
+            break;
+        }
+        if let Some(&b) = chunk.iter().find(|&&b| skip.significant(b)) {
+            return Ok(Some(b));
+        }
+        at += chunk.len() as u64;
+    }
+    Ok(None)
+}
 
 /// Reconstruct the cross-reference table by scanning the entire PDF file.
 ///
@@ -25,11 +199,11 @@ static RE_TRAILER: LazyLock<regex::bytes::Regex> =
 /// an xref table from the discovered objects. It also attempts to find the
 /// trailer dictionary and identify the catalog.
 ///
-/// # Performance
+/// # Memory
 ///
-/// For small to medium files (<10 MB), the entire file is read into memory.
-/// For larger files, this could be optimized to scan in chunks, but that's
-/// deferred until needed.
+/// The file is scanned in windows of a few MiB, never read whole, so a
+/// damaged file of any size is repaired in bounded memory. Each object and
+/// trailer the scan finds is read on its own.
 ///
 /// # Returns
 ///
@@ -65,85 +239,128 @@ pub fn reconstruct_xref<R: Read + Seek>(
 ) -> Result<(CrossRefTable, Object, Vec<(ObjectRef, Object)>)> {
     log::info!("Reconstructing xref table by scanning file...");
 
-    // Read entire file into memory for scanning
-    reader.seek(SeekFrom::Start(0))?;
-    let mut contents = Vec::new();
-    reader.read_to_end(&mut contents)?;
+    // The file is scanned a window at a time, not read whole: a damaged
+    // file is as large as any other. Each pattern's scan resumes where its
+    // last match ended, as a scan of the whole file does, and a match that
+    // starts in a window's step lies wholly in the window (`SCAN_OVERLAP`),
+    // so the windows find the matches the whole file would.
+    let len = reader.seek(SeekFrom::End(0))?;
 
-    log::debug!("File size: {} bytes", contents.len());
+    log::debug!("File size: {} bytes", len);
 
     let mut xref = CrossRefTable::new();
     let mut objects_found = 0;
+    // Every `N G obj` match, `(start, end)`, in file order; and where each
+    // `trailer <<` and `/Type /XRef` starts.
+    let mut headers: Vec<(u64, u64)> = Vec::new();
+    let mut trailer_starts: Vec<u64> = Vec::new();
+    let mut xref_types: Vec<u64> = Vec::new();
+    let (mut obj_resume, mut trailer_resume, mut xref_type_resume) = (0u64, 0u64, 0u64);
 
-    // Scan for "N G obj" patterns
-    // Pattern: one or more digits, whitespace, one or more digits, whitespace, "obj"
-    for capture in RE_OBJ_PATTERN.captures_iter(&contents) {
-        let full_match = match capture.get(0) {
-            Some(m) => m,
-            None => continue,
+    let mut at = 0u64;
+    while at < len {
+        let window = read_bytes_at(reader, at, SCAN_STEP + SCAN_OVERLAP)?;
+        if window.is_empty() {
+            break;
+        }
+        let last = at + window.len() as u64 >= len;
+        // The matches this window owns start before `to`.
+        let to = if last {
+            window.len()
+        } else {
+            SCAN_STEP.min(window.len())
         };
-        let obj_num_bytes = match capture.get(1) {
-            Some(m) => m.as_bytes(),
-            None => continue,
-        };
-        let gen_num_bytes = match capture.get(2) {
-            Some(m) => m.as_bytes(),
-            None => continue,
+        let resume_in = |resume: u64| {
+            usize::try_from(resume.saturating_sub(at)).map_or(window.len(), |r| r.min(window.len()))
         };
 
-        // Parse object and generation numbers
-        let obj_num: u32 = match std::str::from_utf8(obj_num_bytes)
-            .ok()
-            .and_then(|s| s.parse().ok())
-        {
-            Some(n) => n,
-            None => {
-                log::warn!("Failed to parse object number at offset {}", full_match.start());
+        // Scan for "N G obj" patterns
+        // Pattern: one or more digits, whitespace, one or more digits, whitespace, "obj"
+        let mut pos = resume_in(obj_resume);
+        while let Some(capture) = RE_OBJ_PATTERN.captures_at(&window, pos) {
+            let Some(full_match) = capture.get(0) else {
+                break;
+            };
+            if full_match.start() >= to {
+                break;
+            }
+            pos = full_match.end();
+            obj_resume = at + full_match.end() as u64;
+            headers.push((at + full_match.start() as u64, obj_resume));
+
+            let obj_num_bytes = match capture.get(1) {
+                Some(m) => m.as_bytes(),
+                None => continue,
+            };
+            let gen_num_bytes = match capture.get(2) {
+                Some(m) => m.as_bytes(),
+                None => continue,
+            };
+
+            let offset = at + full_match.start() as u64;
+
+            // Parse object and generation numbers
+            let obj_num: u32 = match std::str::from_utf8(obj_num_bytes)
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(n) => n,
+                None => {
+                    log::warn!("Failed to parse object number at offset {}", offset);
+                    continue;
+                },
+            };
+
+            // Annex C (Table C.1): a file holds at most 8,388,607 indirect
+            // objects, so a larger number is not an object header but digits
+            // that happen to precede `0 obj` (a date string, say). Kept, it
+            // made every number up to it an object of the file, and a writer
+            // keeping the numbering wrote a table that long.
+            if obj_num > crate::xref::MAX_OBJECT_NUMBER {
+                log::warn!(
+                    "Skipping object number {obj_num} at offset {offset}: past the limit of {}",
+                    crate::xref::MAX_OBJECT_NUMBER
+                );
                 continue;
-            },
-        };
-
-        let gen_num: u16 = match std::str::from_utf8(gen_num_bytes)
-            .ok()
-            .and_then(|s| s.parse().ok())
-        {
-            Some(n) => n,
-            None => {
-                log::warn!("Failed to parse generation number at offset {}", full_match.start());
-                continue;
-            },
-        };
-
-        let offset = full_match.start() as u64;
-
-        // SPEC COMPLIANCE FIX: Validate that this is actually an object header
-        // PDF Spec: ISO 32000-1:2008, Section 7.5.4 - Cross-Reference Table
-        //
-        // Previous implementation would add ANY "N G obj" pattern to the xref table,
-        // even if it appeared inside strings, comments, or corrupted data.
-        //
-        // This creates security risks:
-        // 1. False positives can point to invalid object locations
-        // 2. Can cause crashes when trying to parse non-object data as objects
-        // 3. Malicious PDFs can craft fake object headers to confuse parsers
-        //
-        // Correct behavior: Validate that the pattern is followed by valid object syntax
-
-        // Check if the next bytes after "obj" form a valid PDF object
-        // We do basic validation: look for dictionary start, array start, or primitive values
-        let validation_start = offset + full_match.as_bytes().len() as u64;
-        if validation_start < contents.len() as u64 {
-            let remaining = &contents[validation_start as usize..];
-
-            // Skip whitespace
-            let mut i = 0;
-            while i < remaining.len() && remaining[i].is_ascii_whitespace() {
-                i += 1;
             }
 
-            if i < remaining.len() {
-                let next_byte = remaining[i];
+            let gen_num: u16 = match std::str::from_utf8(gen_num_bytes)
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(n) => n,
+                None => {
+                    log::warn!("Failed to parse generation number at offset {}", offset);
+                    continue;
+                },
+            };
 
+            // SPEC COMPLIANCE FIX: Validate that this is actually an object header
+            // PDF Spec: ISO 32000-1:2008, Section 7.5.4 - Cross-Reference Table
+            //
+            // Previous implementation would add ANY "N G obj" pattern to the xref table,
+            // even if it appeared inside strings, comments, or corrupted data.
+            //
+            // This creates security risks:
+            // 1. False positives can point to invalid object locations
+            // 2. Can cause crashes when trying to parse non-object data as objects
+            // 3. Malicious PDFs can craft fake object headers to confuse parsers
+            //
+            // Correct behavior: Validate that the pattern is followed by valid object syntax
+            //
+            // Check if the next bytes after "obj" form a valid PDF object
+            // We do basic validation: look for dictionary start, array start, or primitive values
+            //
+            // Skip whitespace — and comments, which §7.2.3 makes white
+            // space: "a comment ... shall be treated as a single white-space
+            // character". Hand-written fixtures annotate their headers
+            // (`5 0 obj      % Page object`), and judging the header by the
+            // `%` rejected every such object as a false positive, so a file
+            // with no usable xref lost its pages. The end of the file
+            // there validates nothing and rejects nothing.
+            if let Some(next_byte) =
+                first_byte_after_white_space(reader, &window, full_match.end(), at, len)?
+            {
                 // Valid object should start with:
                 // - << (dictionary)
                 // - [ (array)
@@ -172,12 +389,37 @@ pub fn reconstruct_xref<R: Read + Seek>(
 
                 log::debug!("Validated object {} gen {} at offset {}", obj_num, gen_num, offset);
             }
+
+            // Add to xref table
+            let entry = XRefEntry::uncompressed(offset, gen_num);
+            xref.add_entry(obj_num, entry);
+            objects_found += 1;
         }
 
-        // Add to xref table
-        let entry = XRefEntry::uncompressed(offset, gen_num);
-        xref.add_entry(obj_num, entry);
-        objects_found += 1;
+        let mut pos = resume_in(trailer_resume);
+        while let Some(m) = RE_TRAILER.find_at(&window, pos) {
+            if m.start() >= to {
+                break;
+            }
+            pos = m.end();
+            trailer_resume = at + m.end() as u64;
+            trailer_starts.push(at + m.start() as u64);
+        }
+
+        let mut pos = resume_in(xref_type_resume);
+        while let Some(m) = RE_XREF_TYPE.find_at(&window, pos) {
+            if m.start() >= to {
+                break;
+            }
+            pos = m.end();
+            xref_type_resume = at + m.end() as u64;
+            xref_types.push(at + m.start() as u64);
+        }
+
+        if last {
+            break;
+        }
+        at += SCAN_STEP as u64;
     }
 
     log::info!("Reconstructed xref with {} objects", objects_found);
@@ -187,9 +429,25 @@ pub fn reconstruct_xref<R: Read + Seek>(
     }
 
     // Try to find the trailer dictionary
-    let (trailer, synthetic) = find_trailer(&contents, reader, &xref)?;
+    let found = FoundInScan {
+        headers: &headers,
+        trailer_starts: &trailer_starts,
+        xref_types: &xref_types,
+        len,
+    };
+    let (trailer, synthetic) = find_trailer(reader, &xref, &found)?;
 
     Ok((xref, trailer, synthetic))
+}
+
+/// What the reconstruction scan found besides objects, for the trailer
+/// search: every `N G obj` match `(start, end)`, the starts of `trailer <<`
+/// and of `/Type /XRef`, all in file order, and the file's length.
+struct FoundInScan<'a> {
+    headers: &'a [(u64, u64)],
+    trailer_starts: &'a [u64],
+    xref_types: &'a [u64],
+    len: u64,
 }
 
 /// Find and parse the trailer dictionary.
@@ -198,9 +456,9 @@ pub fn reconstruct_xref<R: Read + Seek>(
 /// dictionary that follows. If not found, attempts to reconstruct a minimal
 /// trailer by finding the catalog object.
 fn find_trailer<R: Read + Seek>(
-    contents: &[u8],
     reader: &mut R,
     xref: &CrossRefTable,
+    found: &FoundInScan<'_>,
 ) -> Result<(Object, Vec<(ObjectRef, Object)>)> {
     log::debug!("Searching for trailer dictionary...");
 
@@ -211,7 +469,7 @@ fn find_trailer<R: Read + Seek>(
     // The chosen /Root-bearing trailer plus the byte offset it was parsed
     // from (RE_TRAILER yields matches in ascending file order, so a later
     // offset = a more recent incremental update).
-    let mut best_trailer: Option<(Object, usize)> = None;
+    let mut best_trailer: Option<(Object, u64)> = None;
     // /Encrypt /ID /Info salvaged from /Root-less parsed trailers, each
     // tracked with the offset it came from. If no /Root-bearing trailer
     // exists and we synthesize a minimal one, an encrypted file's /Encrypt
@@ -219,42 +477,49 @@ fn find_trailer<R: Read + Seek>(
     // the document undecryptable. Per ISO 32000-1 §7.5.5 the most recent
     // occurrence wins — including over a /Root-bearing trailer that appears
     // earlier in the file.
-    let mut salvaged: HashMap<String, (Object, usize)> = HashMap::new();
-    for mat in RE_TRAILER.find_iter(contents) {
-        let trailer_start = mat.start();
+    let mut salvaged: HashMap<String, (Object, u64)> = HashMap::new();
+    // A trailer's dictionary ends before the next `trailer <<`. Parsing each
+    // one as far as the end of the file parsed the rest of a file of
+    // unterminated `trailer <<` once for each of them.
+    let trailer_starts = found.trailer_starts;
+    let mut candidates: Vec<(u64, Object)> = Vec::new();
+    for (k, &trailer_start) in trailer_starts.iter().enumerate() {
         log::debug!("Found trailer keyword at offset {}", trailer_start);
-
         let trailer_keyword_end = trailer_start + 7; // len("trailer")
-        let input = &contents[trailer_keyword_end..];
-        match parse_object(input) {
-            Ok((_, obj)) => {
-                // Only accept a parsed trailer that actually carries /Root.
-                // A Linearized file's sparse end-of-file trailer legitimately
-                // omits /Root — the Catalog is reachable via the linearization
-                // parameters / first xref chain, not the trailing trailer
-                // (issue #509). Accepting a /Root-less trailer here would
-                // short-circuit Catalog discovery and fail downstream with
-                // "Trailer missing /Root entry". The *last* /Root-bearing
-                // trailer still wins for /Root itself.
-                if obj.as_dict().is_some_and(|d| d.get("Root").is_some()) {
-                    best_trailer = Some((obj, trailer_start));
-                } else {
-                    if let Some(d) = obj.as_dict() {
-                        for key in ["Encrypt", "ID", "Info"] {
-                            if let Some(v) = d.get(key) {
-                                salvaged.insert(key.to_string(), (v.clone(), trailer_start));
-                            }
-                        }
-                    }
-                    log::debug!(
-                        "Parsed trailer at offset {} has no /Root — skipping (Catalog located by object scan; /Encrypt /ID /Info preserved)",
-                        trailer_start
-                    );
-                }
-            },
+        let end = trailer_starts.get(k + 1).copied().unwrap_or(found.len);
+        match parse_object_between(reader, trailer_keyword_end, end)? {
+            Ok(obj) => candidates.push((trailer_start, obj)),
             Err(e) => {
                 log::warn!("Failed to parse trailer dictionary at offset {}: {}", trailer_start, e);
             },
+        }
+    }
+    // A cross-reference stream's dictionary is a trailer too, and the two
+    // kinds are taken in file order: a hybrid file or an update can mix them.
+    candidates.extend(xref_stream_trailers(reader, found.headers, found.xref_types, found.len)?);
+    candidates.sort_by_key(|(off, _)| *off);
+    for (trailer_start, obj) in candidates {
+        // Only accept a parsed trailer that actually carries /Root.
+        // A Linearized file's sparse end-of-file trailer legitimately
+        // omits /Root — the Catalog is reachable via the linearization
+        // parameters / first xref chain, not the trailing trailer. Accepting
+        // a /Root-less trailer here would short-circuit Catalog discovery and
+        // fail downstream with "Trailer missing /Root entry". The *last*
+        // /Root-bearing trailer still wins for /Root itself.
+        if obj.as_dict().is_some_and(|d| d.get("Root").is_some()) {
+            best_trailer = Some((obj, trailer_start));
+        } else {
+            if let Some(d) = obj.as_dict() {
+                for key in ["Encrypt", "ID", "Info"] {
+                    if let Some(v) = d.get(key) {
+                        salvaged.insert(key.to_string(), (v.clone(), trailer_start));
+                    }
+                }
+            }
+            log::debug!(
+                "Parsed trailer at offset {} has no /Root — skipping (Catalog located by object scan; /Encrypt /ID /Info preserved)",
+                trailer_start
+            );
         }
     }
     if let Some((mut trailer, best_off)) = best_trailer {
@@ -267,6 +532,10 @@ fn find_trailer<R: Read + Seek>(
         // value never clobbers a newer explicit one.
         if !salvaged.is_empty() {
             if let Object::Dictionary(d) = &mut trailer {
+                #[expect(
+                    clippy::iter_over_hash_type,
+                    reason = "the keys are distinct, and each is judged by its own offset"
+                )]
                 for (key, (value, off)) in &salvaged {
                     match d.get(key) {
                         Some(_) if *off <= best_off => {}, // existing is newer/equal
@@ -369,10 +638,22 @@ fn reconstruct_minimal_trailer<R: Read + Seek>(
     // Create minimal trailer dictionary
     let mut trailer_dict = HashMap::new();
     trailer_dict.insert("Root".to_string(), Object::Reference(root_ref));
-    trailer_dict.insert("Size".to_string(), Object::Integer(xref.len() as i64));
+    // Table 15: /Size is "1 greater than the highest object number defined in
+    // the file" — not the number of objects found. A sparsely numbered file
+    // has fewer, and a writer that takes new numbers from /Size then reuses
+    // one that exists.
+    let highest = xref
+        .entries
+        .keys()
+        .copied()
+        .chain(synthetic.iter().map(|(r, _)| r.id))
+        .max()
+        .unwrap_or(0);
+    trailer_dict.insert("Size".to_string(), Object::Integer(i64::from(highest) + 1));
 
     // Carry over /Encrypt, /ID, /Info salvaged from a skipped /Root-less
     // trailer. Never clobber the Root/Size we just computed.
+    #[expect(clippy::iter_over_hash_type, reason = "the keys are distinct")]
     for (key, value) in salvaged {
         if key != "Root" && key != "Size" {
             trailer_dict.insert(key.clone(), value.clone());
@@ -490,7 +771,10 @@ fn synthesize_catalog_from_pages<R: Read + Seek>(
         .collect();
     let mut pages = HashMap::new();
     pages.insert("Type".to_string(), Object::Name("Pages".to_string()));
-    pages.insert("Count".to_string(), Object::Integer(page_objs.len() as i64));
+    pages.insert(
+        "Count".to_string(),
+        Object::Integer(i64::try_from(page_objs.len()).unwrap_or(i64::MAX)),
+    );
     pages.insert("Kids".to_string(), Object::Array(kids));
     // Fallback media box for any page that inherited its size from the lost parent.
     pages.insert(
@@ -539,6 +823,11 @@ fn recover_from_objstms<R: Read + Seek>(
     let mut pages_any: Option<u32> = None;
     let mut page_objs: Vec<u32> = Vec::new();
 
+    // First pass: which object streams there are, and the stream each one
+    // extends. Only the numbers are kept; each stream is read again, one at a
+    // time, in the second pass.
+    let mut containers: Vec<u32> = Vec::new();
+    let mut extends: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     for obj_num in xref.smallest_object_numbers(MAX_SCAN) {
         let Some(entry) = xref.get(obj_num) else {
             continue;
@@ -550,14 +839,55 @@ fn recover_from_objstms<R: Read + Seek>(
             continue;
         };
         // Only /Type /ObjStm streams carry other objects.
-        let is_objstm = container
-            .as_dict()
-            .and_then(|d| d.get("Type"))
-            .and_then(|t| t.as_name())
-            == Some("ObjStm");
-        if !is_objstm {
+        let Some(dict) = container.as_dict() else {
+            continue;
+        };
+        if dict.get("Type").and_then(|t| t.as_name()) != Some("ObjStm") {
             continue;
         }
+        if let Some(base) = dict.get("Extends").and_then(|e| e.as_reference()) {
+            extends.insert(obj_num, base.id);
+        }
+        containers.push(obj_num);
+    }
+    // §7.5.7 Table 16: a stream naming another with /Extends follows it in
+    // their collection. Read bases before their extensions, so an object
+    // number defined in both is the extension's (the objects are injected in
+    // order and a later one replaces an earlier). Each stream's depth along
+    // its /Extends chain is found once, memoised, and bounded so a cycle ends.
+    let mut depth: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for &start in &containers {
+        let mut chain = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut num = start;
+        let base_depth = loop {
+            if let Some(&d) = depth.get(&num) {
+                break d;
+            }
+            match extends.get(&num) {
+                Some(&base) if chain.len() <= containers.len() && seen.insert(num) => {
+                    chain.push(num);
+                    num = base;
+                },
+                _ => {
+                    // A stream that extends nothing (or closes a cycle) is a base.
+                    break 0;
+                },
+            }
+        };
+        for (i, n) in chain.iter().rev().enumerate() {
+            depth.insert(*n, base_depth + i + 1);
+        }
+        depth.entry(num).or_insert(base_depth);
+    }
+    containers.sort_by_key(|num| (depth.get(num).copied().unwrap_or(0), *num));
+    for obj_num in containers {
+        let Some(entry) = xref.get(obj_num) else {
+            continue;
+        };
+        let Ok(container) = load_object_at_offset(reader, entry.offset) else {
+            continue;
+        };
         let Ok(contained) = crate::objstm::parse_object_stream(&container) else {
             continue;
         };
@@ -628,7 +958,10 @@ fn recover_from_objstms<R: Read + Seek>(
         .collect();
     let mut pages = HashMap::new();
     pages.insert("Type".to_string(), Object::Name("Pages".to_string()));
-    pages.insert("Count".to_string(), Object::Integer(page_objs.len() as i64));
+    pages.insert(
+        "Count".to_string(),
+        Object::Integer(i64::try_from(page_objs.len()).unwrap_or(i64::MAX)),
+    );
     pages.insert("Kids".to_string(), Object::Array(kids));
     pages.insert(
         "MediaBox".to_string(),
@@ -665,6 +998,12 @@ fn load_object_at_offset<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<
         match buf_reader.read_until(b'\n', &mut line) {
             Ok(0) => break, // EOF
             Ok(n) => {
+                // Only the new line, with the five bytes before it that an
+                // `endobj` split across lines could start in, can hold an
+                // `endobj` not already seen: searching everything read so far
+                // after every line cost quadratic time on an object of many
+                // short lines.
+                let search_from = content.len().saturating_sub(5);
                 content.extend_from_slice(&line);
                 bytes_read += n;
 
@@ -673,7 +1012,7 @@ fn load_object_at_offset<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<
                 }
 
                 // Check if we've found endobj
-                if content.windows(6).any(|w| w == b"endobj") {
+                if content[search_from..].windows(6).any(|w| w == b"endobj") {
                     break;
                 }
             },
@@ -689,25 +1028,25 @@ fn load_object_at_offset<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<
     // Skip object number
     let (rest, _) = token(input).map_err(|e| Error::ParseError {
         offset: 0,
-        reason: format!("failed to parse object number: {}", e),
+        reason: format!("failed to parse object number: {}", crate::parser::describe_nom_error(&e)),
     })?;
 
     // Skip generation number
     let (rest, _) = token(rest).map_err(|e| Error::ParseError {
         offset: 0,
-        reason: format!("failed to parse generation: {}", e),
+        reason: format!("failed to parse generation: {}", crate::parser::describe_nom_error(&e)),
     })?;
 
     // Skip 'obj' keyword
     let (rest, _) = token(rest).map_err(|e| Error::ParseError {
         offset: 0,
-        reason: format!("failed to parse 'obj' keyword: {}", e),
+        reason: format!("failed to parse 'obj' keyword: {}", crate::parser::describe_nom_error(&e)),
     })?;
 
     // Parse the actual object
     let (_, obj) = parse_object(rest).map_err(|e| Error::ParseError {
         offset: 0,
-        reason: format!("failed to parse object: {}", e),
+        reason: format!("failed to parse object: {}", crate::parser::describe_nom_error(&e)),
     })?;
 
     Ok(obj)
@@ -741,10 +1080,11 @@ pub fn search_nearby_for_object<R: Read + Seek>(
     // Search ±1KB from the expected offset
     let search_range = 1024u64;
     let start = approx_offset.saturating_sub(search_range);
-    let end = approx_offset + search_range;
+    let end = approx_offset.saturating_add(search_range);
 
     reader.seek(SeekFrom::Start(start))?;
-    let mut buffer = vec![0u8; (end - start) as usize];
+    // At most twice the search range.
+    let mut buffer = vec![0u8; usize::try_from(end - start).unwrap_or(usize::MAX)];
     let bytes_read = reader.read(&mut buffer)?;
     let buffer = &buffer[..bytes_read];
 
@@ -806,6 +1146,83 @@ mod tests {
         } else {
             panic!("Trailer is not a dictionary");
         }
+    }
+
+    /// Annex C (Table C.1) caps a file at 8,388,607 indirect objects, so a
+    /// larger number before `0 obj` is not an object header: here it is a
+    /// date string's digits followed by the next object's header text. Kept,
+    /// it made every object number up to it part of the file.
+    #[test]
+    fn test_reconstruction_skips_an_object_number_past_the_file_limit() {
+        let pdf_data = b"%PDF-1.4\n\
+            1 0 obj\n\
+            << /Type /Catalog /Pages 2 0 R /M (D:20240102 0 obj\n<< >>) >>\n\
+            endobj\n\
+            2 0 obj\n\
+            << /Type /Pages /Count 0 /Kids [] >>\n\
+            endobj\n\
+            8388607 0 obj\n\
+            << >>\n\
+            endobj\n\
+            trailer\n\
+            << /Root 1 0 R /Size 3 >>\n\
+            %%EOF";
+
+        let (xref, _, _) = reconstruct_xref(&mut Cursor::new(&pdf_data[..])).unwrap();
+        assert!(xref.contains(1) && xref.contains(2));
+        assert!(xref.contains(8_388_607), "the largest object number a file may use is kept");
+        assert!(!xref.contains(20_240_102), "a number past the limit is not an object");
+    }
+
+    /// A file with no cross-reference table whose object headers and
+    /// trailer fall on the scan's window boundaries.
+    fn spanning_windows(headers_at: &[usize], trailer_at: usize) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let put = |pdf: &mut Vec<u8>, at: usize, bytes: &[u8]| {
+            assert!(pdf.len() < at, "the fixture's parts are in order");
+            pdf.push(b'%');
+            pdf.resize(at - 1, b'.');
+            pdf.push(b'\n');
+            pdf.extend_from_slice(bytes);
+        };
+        let bodies: [&[u8]; 3] = [
+            b"12 0 obj\n<< /Type /Catalog /Pages 13 0 R >>\nendobj\n",
+            b"13 0 obj\n<< /Type /Pages /Kids [14 0 R] /Count 1 >>\nendobj\n",
+            b"14 0 obj % the page\n<< /Type /Page /Parent 13 0 R /MediaBox [0 0 9 9] >>\nendobj\n",
+        ];
+        for (at, body) in headers_at.iter().zip(bodies) {
+            put(&mut pdf, *at, body);
+        }
+        put(&mut pdf, trailer_at, b"trailer\n<< /Size 15 /Root 12 0 R >>\n");
+        // The trailer is not in the last window: the file runs on past the
+        // window it ends.
+        let end = trailer_at + SCAN_OVERLAP + 16;
+        put(&mut pdf, end, b"%%EOF\n");
+        pdf
+    }
+
+    /// The scan reads the file a window at a time; a header or trailer cut
+    /// by a window's end is found once, at its own offset, and a header
+    /// whose number the cut splits is not read as a smaller number.
+    #[test]
+    fn test_reconstruction_finds_what_straddles_its_windows() {
+        let step = SCAN_STEP;
+        let headers = [step - 1, 2 * step - 4, 2 * step + SCAN_OVERLAP - 2];
+        let pdf = spanning_windows(&headers, 3 * step - 3);
+        let (xref, trailer, synthetic) =
+            reconstruct_xref(&mut Cursor::new(&pdf)).expect("reconstructed");
+        assert!(synthetic.is_empty());
+        for (id, at) in [12u32, 13, 14].into_iter().zip(headers) {
+            assert_eq!(xref.get(id).map(|e| e.offset), Some(at as u64), "object {id}");
+        }
+        assert!(!xref.contains(2) && !xref.contains(3) && !xref.contains(4));
+        assert_eq!(
+            trailer
+                .as_dict()
+                .and_then(|d| d.get("Root"))
+                .and_then(|r| r.as_reference()),
+            Some(ObjectRef::new(12, 0))
+        );
     }
 
     #[test]

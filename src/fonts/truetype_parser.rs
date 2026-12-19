@@ -57,6 +57,27 @@ pub struct TrueTypeFont<'a> {
 }
 
 impl<'a> TrueTypeFont<'a> {
+    /// What the font's licence allows a PDF to do with it, from the OS/2
+    /// fsType bits (§9.9): `Err` with the reason when it may not be
+    /// embedded, else whether it may be subset.
+    pub fn embedding_permission(&self) -> Result<bool, String> {
+        let Some(os2) = self.face.tables().os2 else {
+            // No OS/2 table: no restriction is stated.
+            return Ok(true);
+        };
+        if os2.permissions() == Some(ttf_parser::Permissions::Restricted) {
+            return Err("the font's licence forbids embedding it (OS/2 fsType 0x0002, \
+                        restricted-license); §9.9 says it should not be put in a PDF"
+                .to_string());
+        }
+        if !os2.is_outline_embedding_allowed() {
+            return Err("the font's licence allows embedding only its bitmaps (OS/2 fsType \
+                        0x0200), and PDF embeds outlines"
+                .to_string());
+        }
+        Ok(os2.is_subsetting_allowed())
+    }
+
     /// Parse a TrueType/OpenType font from raw data.
     ///
     /// # Arguments
@@ -323,7 +344,15 @@ impl<'a> TrueTypeFont<'a> {
             .iter()
             .map(|(&unicode, &gid)| (gid, unicode))
             .collect();
-        mappings.sort_by_key(|&(gid, _)| gid);
+        // §7.3.7 (`docs/spec/pdf.md:1792`): dictionary entries "shall be
+        // unordered … That ordering shall be ignored", so nothing emitted may
+        // depend on hash iteration order. Sorting on the GID alone left code
+        // points that share a glyph — U+0020, U+00A0 and U+2007 all reach the
+        // space glyph in most fonts — in whatever order `used_chars` iterated,
+        // so a `ToUnicode` CMap in a file *this library writes* differed
+        // between runs and a downstream reader extracted a different code
+        // point each time. The code point completes the order.
+        mappings.sort_unstable();
 
         // Write bfchar entries (max 100 per section per PDF spec)
         let chunks: Vec<_> = mappings.chunks(100).collect();
@@ -478,51 +507,37 @@ mod tests {
     // Tests using real system font (DejaVu Sans)
     // =========================================================================
 
-    /// Helper to load a font by trying bundled test fixtures first, then system paths.
-    fn load_font(name: &str) -> Option<Vec<u8>> {
-        let manifest = env!("CARGO_MANIFEST_DIR");
-        let candidates = [
-            format!("{manifest}/tests/fixtures/fonts/{name}"),
-            format!("/usr/share/fonts/truetype/dejavu/{name}"),
-            format!("/usr/share/fonts/dejavu-sans-fonts/{name}"),
-            format!("/usr/share/fonts/TTF/{name}"),
-        ];
-        for path in &candidates {
-            if let Ok(data) = std::fs::read(path) {
-                return Some(data);
-            }
-        }
-        None
+    /// A font from the repository's test fixtures (`tests/fixtures/fonts`).
+    /// The fixtures are tracked, so a missing one fails the test: reading a
+    /// system font instead made the result depend on the machine, and
+    /// skipping without one reported a pass that checked nothing.
+    fn load_font(name: &str) -> Vec<u8> {
+        let path = format!("{}/tests/fixtures/fonts/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read(&path).unwrap_or_else(|e| panic!("test font fixture {path}: {e}"))
     }
 
-    fn load_dejavu_sans() -> Option<Vec<u8>> {
+    fn load_dejavu_sans() -> Vec<u8> {
         load_font("DejaVuSans.ttf")
     }
 
-    fn load_dejavu_sans_bold() -> Option<Vec<u8>> {
+    fn load_dejavu_sans_bold() -> Vec<u8> {
         load_font("DejaVuSans-Bold.ttf")
     }
 
-    fn load_dejavu_sans_mono() -> Option<Vec<u8>> {
+    fn load_dejavu_sans_mono() -> Vec<u8> {
         load_font("DejaVuSansMono.ttf")
     }
 
     #[test]
     fn test_parse_valid_font() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return, // Skip if font not available
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data);
         assert!(font.is_ok(), "Failed to parse DejaVu Sans: {:?}", font.err());
     }
 
     #[test]
     fn test_font_postscript_name() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         let ps_name = font.postscript_name();
         // postscript_name() may return None if the name table encoding
@@ -535,10 +550,7 @@ mod tests {
 
     #[test]
     fn test_font_family_name() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         let family = font.family_name();
         // family_name() may return None if the name table encoding
@@ -551,10 +563,7 @@ mod tests {
 
     #[test]
     fn test_font_units_per_em() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         let upem = font.units_per_em();
         assert!(upem > 0, "Units per em should be positive, got: {}", upem);
@@ -562,10 +571,7 @@ mod tests {
 
     #[test]
     fn test_font_ascender_descender() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         let asc = font.ascender();
         let desc = font.descender();
@@ -575,10 +581,7 @@ mod tests {
 
     #[test]
     fn test_font_cap_height() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         // cap_height may or may not be in the font
         if let Some(cap_h) = font.cap_height() {
@@ -588,10 +591,7 @@ mod tests {
 
     #[test]
     fn test_font_x_height() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         if let Some(x_h) = font.x_height() {
             assert!(x_h > 0, "x-height should be positive, got: {}", x_h);
@@ -600,10 +600,7 @@ mod tests {
 
     #[test]
     fn test_font_bbox() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         let (x_min, y_min, x_max, y_max) = font.bbox();
         assert!(x_max > x_min, "x_max ({}) should be > x_min ({})", x_max, x_min);
@@ -612,10 +609,7 @@ mod tests {
 
     #[test]
     fn test_font_italic_angle_regular() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         // DejaVu Sans (regular) should have italic angle of 0
         assert_eq!(font.italic_angle(), 0.0, "Regular font should have italic angle 0");
@@ -623,40 +617,28 @@ mod tests {
 
     #[test]
     fn test_font_is_not_bold_regular() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         assert!(!font.is_bold(), "DejaVu Sans (regular) should not be bold");
     }
 
     #[test]
     fn test_font_is_bold() {
-        let data = match load_dejavu_sans_bold() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans_bold();
         let font = TrueTypeFont::parse(&data).unwrap();
         assert!(font.is_bold(), "DejaVu Sans Bold should be bold");
     }
 
     #[test]
     fn test_font_is_not_italic_regular() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         assert!(!font.is_italic(), "DejaVu Sans (regular) should not be italic");
     }
 
     #[test]
     fn test_glyph_id_for_ascii() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
 
         // 'A' = U+0041 should be present in any text font
@@ -671,10 +653,7 @@ mod tests {
 
     #[test]
     fn test_glyph_id_nonexistent() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
 
         // Private use area codepoint unlikely to be mapped
@@ -685,10 +664,7 @@ mod tests {
 
     #[test]
     fn test_glyph_width() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
 
         // Get width for 'A'
@@ -700,10 +676,7 @@ mod tests {
 
     #[test]
     fn test_glyph_width_default_for_missing() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
 
         // Request width for a glyph ID that definitely doesn't exist
@@ -713,10 +686,7 @@ mod tests {
 
     #[test]
     fn test_char_width() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
 
         let w_a = font.char_width(0x0041); // 'A'
@@ -733,10 +703,7 @@ mod tests {
 
     #[test]
     fn test_num_glyphs() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         let n = font.num_glyphs();
         assert!(n > 100, "DejaVu Sans should have many glyphs, got: {}", n);
@@ -744,10 +711,7 @@ mod tests {
 
     #[test]
     fn test_raw_data() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         assert_eq!(font.raw_data().len(), data.len(), "raw_data should match input length");
         assert_eq!(font.raw_data(), data.as_slice(), "raw_data should match input bytes");
@@ -755,10 +719,7 @@ mod tests {
 
     #[test]
     fn test_supported_codepoints() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         let codepoints = font.supported_codepoints();
         assert!(
@@ -776,14 +737,8 @@ mod tests {
 
     #[test]
     fn test_stem_v_regular_vs_bold() {
-        let data_regular = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
-        let data_bold = match load_dejavu_sans_bold() {
-            Some(d) => d,
-            None => return,
-        };
+        let data_regular = load_dejavu_sans();
+        let data_bold = load_dejavu_sans_bold();
         let font_regular = TrueTypeFont::parse(&data_regular).unwrap();
         let font_bold = TrueTypeFont::parse(&data_bold).unwrap();
 
@@ -800,10 +755,7 @@ mod tests {
 
     #[test]
     fn test_font_flags_regular() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         let flags = font.font_flags();
 
@@ -816,10 +768,7 @@ mod tests {
 
     #[test]
     fn test_font_flags_monospace() {
-        let data = match load_dejavu_sans_mono() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans_mono();
         let font = TrueTypeFont::parse(&data).unwrap();
         let flags = font.font_flags();
 
@@ -833,10 +782,7 @@ mod tests {
 
     #[test]
     fn test_generate_widths_array() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
 
         let mut used = BTreeSet::new();
@@ -861,10 +807,7 @@ mod tests {
 
     #[test]
     fn test_generate_widths_array_empty() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
 
         let used = BTreeSet::new();
@@ -875,10 +818,7 @@ mod tests {
 
     #[test]
     fn test_generate_tounicode_cmap_bmp() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
 
         let mut used_chars = HashMap::new();
@@ -900,10 +840,7 @@ mod tests {
 
     #[test]
     fn test_generate_tounicode_cmap_supplementary_plane() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
 
         // Use a supplementary plane codepoint (U+1F600 GRINNING FACE)
@@ -924,10 +861,7 @@ mod tests {
 
     #[test]
     fn test_generate_tounicode_cmap_empty() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
 
         let used_chars = HashMap::new();
@@ -945,10 +879,7 @@ mod tests {
 
     #[test]
     fn test_font_metrics_from_font() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         let metrics = FontMetrics::from_font(&font);
 
@@ -965,10 +896,7 @@ mod tests {
 
     #[test]
     fn test_font_metrics_to_pdf_units() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         let metrics = FontMetrics::from_font(&font);
 
@@ -985,10 +913,7 @@ mod tests {
 
     #[test]
     fn test_font_metrics_pdf_bbox() {
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         let metrics = FontMetrics::from_font(&font);
 
@@ -1000,10 +925,7 @@ mod tests {
     #[test]
     fn test_font_metrics_to_pdf_units_calculation() {
         // Create a mock-style test for the scaling formula
-        let data = match load_dejavu_sans() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans();
         let font = TrueTypeFont::parse(&data).unwrap();
         let metrics = FontMetrics::from_font(&font);
 
@@ -1016,10 +938,7 @@ mod tests {
 
     #[test]
     fn test_font_metrics_bold() {
-        let data = match load_dejavu_sans_bold() {
-            Some(d) => d,
-            None => return,
-        };
+        let data = load_dejavu_sans_bold();
         let font = TrueTypeFont::parse(&data).unwrap();
         let metrics = FontMetrics::from_font(&font);
 
@@ -1081,5 +1000,94 @@ mod tests {
         let random_data = vec![0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00];
         let result = TrueTypeFont::parse(&random_data);
         assert!(result.is_err(), "Random bytes should fail to parse as font");
+    }
+
+    /// ISO 32000-1:2008 §7.3.7 (`docs/spec/pdf.md:1792`): a dictionary's entries
+    /// "shall be unordered … That ordering shall be ignored". Nothing the
+    /// library emits may depend on hash iteration order, and a `ToUnicode` CMap
+    /// is emitted into files this library *writes* — so a downstream reader
+    /// extracting text from our own output got a different code point per run.
+    ///
+    /// The sort was on GID alone. Two code points mapping to one glyph — which
+    /// is ordinary, U+0020 and U+00A0 both reach the space glyph in most fonts —
+    /// therefore kept whatever order `used_chars` happened to iterate in.
+    ///
+    /// `HashMap`'s iteration order is randomised per instance, so building the
+    /// same map repeatedly and comparing the emitted CMap detects this without
+    /// needing two processes.
+    #[test]
+    fn test_tounicode_cmap_does_not_depend_on_hash_order() {
+        let data = load_dejavu_sans();
+        let parser = TrueTypeFont::parse(&data).expect("font parses");
+
+        // Several code points deliberately share one GID, plus ordinary
+        // one-to-one entries either side so the collision is not the only
+        // thing being ordered.
+        let build = || -> HashMap<u32, u16> {
+            let mut m = HashMap::new();
+            m.insert(0x0041, 36u16); // A
+            m.insert(0x0020, 3u16); // space
+            m.insert(0x00A0, 3u16); // no-break space, same glyph
+            m.insert(0x2007, 3u16); // figure space, same glyph again
+            m.insert(0x0042, 37u16); // B
+            m
+        };
+
+        let first = parser.generate_tounicode_cmap(&build());
+        for i in 0..64 {
+            let again = parser.generate_tounicode_cmap(&build());
+            assert_eq!(
+                first, again,
+                "the ToUnicode CMap changed between builds (iteration {i}); \
+                 code points sharing a glyph were ordered by hash iteration"
+            );
+        }
+    }
+
+    /// The emitted order must also be the one the sort claims: ascending GID,
+    /// and within a GID ascending code point. Equality across runs alone would
+    /// be satisfied by any fixed order, including a wrong one.
+    #[test]
+    fn test_tounicode_entries_are_ordered_by_gid_then_code_point() {
+        let data = load_dejavu_sans();
+        let parser = TrueTypeFont::parse(&data).expect("font parses");
+        let mut m = HashMap::new();
+        m.insert(0x2007, 3u16);
+        m.insert(0x0020, 3u16);
+        m.insert(0x00A0, 3u16);
+        m.insert(0x0041, 36u16);
+        let cmap = parser.generate_tounicode_cmap(&m);
+
+        // Only the bfchar sections; the codespacerange above them is also a
+        // `<hex> <hex>` line and is not a mapping.
+        let mut entries: Vec<(u32, u32)> = Vec::new();
+        let mut inside = false;
+        for line in cmap.lines() {
+            if line.ends_with("beginbfchar") {
+                inside = true;
+                continue;
+            }
+            if line == "endbfchar" {
+                inside = false;
+                continue;
+            }
+            if !inside {
+                continue;
+            }
+            let mut it = line.trim_start_matches('<').split("> <");
+            let (Some(g), Some(u)) = (it.next(), it.next()) else {
+                continue;
+            };
+            if let (Ok(gid), Ok(uni)) =
+                (u32::from_str_radix(g, 16), u32::from_str_radix(u.trim_end_matches('>'), 16))
+            {
+                entries.push((gid, uni));
+            }
+        }
+
+        assert_eq!(entries.len(), 4, "every mapping is emitted: {entries:?}");
+        let mut sorted = entries.clone();
+        sorted.sort_unstable();
+        assert_eq!(entries, sorted, "entries must be ordered by (GID, code point): {entries:?}");
     }
 }

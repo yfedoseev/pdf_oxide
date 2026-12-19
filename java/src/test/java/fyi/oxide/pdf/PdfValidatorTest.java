@@ -9,6 +9,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import fyi.oxide.pdf.compliance.PdfALevel;
 import fyi.oxide.pdf.compliance.PdfUaLevel;
+import fyi.oxide.pdf.compliance.PdfXLevel;
 import fyi.oxide.pdf.compliance.ValidationResult;
 import fyi.oxide.pdf.exception.PdfUnsupportedException;
 import java.nio.file.Files;
@@ -81,11 +82,60 @@ class PdfValidatorTest {
     void pdfUa2ReturnsBoolean() {
         // PDF/UA-2 is accepted by every binding (C ABI src/ffi.rs:5547
         // maps level==2 → PdfUaLevel::Ua2); the JNI shim used to reject
-        // it as Unsupported but no longer does (issue #547).
+        // it as Unsupported but no longer does.
         Path simple = fixturesDir.resolve("simple.pdf");
         try (PdfDocument doc = PdfDocument.open(simple)) {
             boolean result = PdfValidator.isPdfUa(doc, PdfUaLevel.UA_2);
             assertThat(result == true || result == false).isTrue();
+        }
+    }
+
+    @Test
+    void validatePdfXReportsAVerdictAndItsViolations() {
+        Path simple = fixturesDir.resolve("simple.pdf");
+        try (PdfDocument doc = PdfDocument.open(simple)) {
+            ValidationResult result = PdfValidator.validatePdfX(doc, PdfXLevel.X_4);
+            // An ordinary document is not a print-ready PDF/X file: it must say so and say why.
+            assertThat(result.valid()).isFalse();
+            assertThat(result.violations()).isNotEmpty();
+            assertThat(result.violations().get(0).ruleId()).isNotBlank();
+        }
+    }
+
+    @Test
+    void validatePdfXRejectsALevelTheCoreDoesNotKnow() {
+        Path simple = fixturesDir.resolve("simple.pdf");
+        try (PdfDocument doc = PdfDocument.open(simple)) {
+            assertThatThrownBy(() -> PdfValidator.validatePdfX(doc, PdfXLevel.X_6P))
+                    .isInstanceOf(PdfUnsupportedException.class);
+        }
+    }
+
+    @Test
+    void validatePdfXOnAClosedDocumentFails() {
+        Path simple = fixturesDir.resolve("simple.pdf");
+        PdfDocument doc = PdfDocument.open(simple);
+        doc.close();
+        assertThatThrownBy(() -> PdfValidator.validatePdfX(doc, PdfXLevel.X_4))
+                .isInstanceOf(fyi.oxide.pdf.exception.PdfInvalidStateException.class);
+    }
+
+    @Test
+    void aVerdictOfNotCompliantNamesTheRulesThatWereNotChecked() {
+        Path simple = fixturesDir.resolve("simple.pdf");
+        try (PdfDocument doc = PdfDocument.open(simple)) {
+            for (ValidationResult result : java.util.List.of(
+                    PdfValidator.validatePdfX(doc, PdfXLevel.X_4),
+                    PdfValidator.validatePdfA(doc, PdfALevel.A_2B),
+                    PdfValidator.validatePdfUa(doc, PdfUaLevel.UA_1))) {
+                // No document is declared compliant while rules of the level go unchecked,
+                // and the unchecked rules are listed instead of leaving an empty reason.
+                assertThat(result.valid()).isFalse();
+                assertThat(result.violations()).isNotEmpty();
+            }
+            assertThat(PdfValidator.validatePdfX(doc, PdfXLevel.X_4).violations())
+                    .anyMatch(v ->
+                            v.ruleId().equals("UNCHECKED") && !v.description().isBlank());
         }
     }
 }

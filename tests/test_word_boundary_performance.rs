@@ -10,7 +10,7 @@
 //!
 //! ## Profiling Methodology
 //!
-//! - Uses `std::time::Instant` for microsecond-precision timing
+//! - Uses `std::time::Duration` for microsecond-precision timing
 //! - Runs multiple iterations to reduce variance (min 5 iterations)
 //! - Compares Tiebreaker (baseline) vs Primary (new) modes
 //! - Calculates overhead percentage: (Primary - Tiebreaker) / Tiebreaker * 100
@@ -33,10 +33,12 @@
 //!
 //! Phase 9 Week 1 Day 5
 
+mod common;
+
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::pipeline::config::WordBoundaryMode;
 use pdf_oxide::text::word_boundary::{BoundaryContext, CharacterInfo, WordBoundaryDetector};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Number of iterations for timing measurements to reduce variance
 const TIMING_ITERATIONS: usize = 5;
@@ -115,9 +117,9 @@ fn measure_boundary_detection(
     let mut measurements = Vec::with_capacity(iterations);
 
     for _ in 0..iterations {
-        let start = Instant::now();
+        let start = common::cost::thread_cpu();
         let _boundaries = detector.detect_word_boundaries(characters, context);
-        let elapsed = start.elapsed();
+        let elapsed = common::cost::thread_cpu().saturating_sub(start);
         measurements.push(elapsed);
     }
 
@@ -441,15 +443,7 @@ fn test_baseline_boundary_detection_edge_cases() {
 #[ignore] // Timing-sensitive; flaky on shared CI runners
 fn test_baseline_full_pipeline_with_simple_pdf() {
     println!("\n=== Baseline: Full Pipeline Performance ===");
-
-    // Check if simple.pdf exists
     let pdf_path = "tests/fixtures/simple.pdf";
-    if !std::path::Path::new(pdf_path).exists() {
-        println!("⚠ Skipping: {} not found", pdf_path);
-        println!("  (This test requires a test PDF for full pipeline profiling)");
-        println!("  Full pipeline profiling should be done with real PDFs manually");
-        return;
-    }
 
     // Try to measure extraction modes
     match (
@@ -508,12 +502,12 @@ fn try_measure_extraction_mode(
         // Note: mode parameter is for future use when API supports configuration
         let _ = mode;
 
-        let start = Instant::now();
+        let start = common::cost::thread_cpu();
 
         // Extract text from page 0
         let _text = doc.extract_text(0)?;
 
-        let elapsed = start.elapsed();
+        let elapsed = common::cost::thread_cpu().saturating_sub(start);
         measurements.push(elapsed);
     }
 
@@ -536,7 +530,7 @@ fn test_baseline_character_collection_simulation() {
     let mut measurements = Vec::with_capacity(TIMING_ITERATIONS);
 
     for _ in 0..TIMING_ITERATIONS {
-        let start = Instant::now();
+        let start = common::cost::thread_cpu();
 
         // Simulate character collection
         let mut characters = Vec::new();
@@ -560,7 +554,7 @@ fn test_baseline_character_collection_simulation() {
             }
         }
 
-        let elapsed = start.elapsed();
+        let elapsed = common::cost::thread_cpu().saturating_sub(start);
         measurements.push(elapsed);
 
         // Ensure optimizer doesn't eliminate the work
@@ -606,7 +600,7 @@ fn test_baseline_memory_allocation_overhead() {
         // Without pre-allocation
         let mut times_without = Vec::new();
         for _ in 0..TIMING_ITERATIONS {
-            let start = Instant::now();
+            let start = common::cost::thread_cpu();
             let mut vec = Vec::new();
             for i in 0..size {
                 vec.push(CharacterInfo {
@@ -621,7 +615,7 @@ fn test_baseline_memory_allocation_overhead() {
                     protected_from_split: false,
                 });
             }
-            times_without.push(start.elapsed());
+            times_without.push(common::cost::thread_cpu().saturating_sub(start));
             assert_eq!(vec.len(), size);
         }
         let stats_without = TimingStats::from_measurements(&times_without);
@@ -629,7 +623,7 @@ fn test_baseline_memory_allocation_overhead() {
         // With pre-allocation
         let mut times_with = Vec::new();
         for _ in 0..TIMING_ITERATIONS {
-            let start = Instant::now();
+            let start = common::cost::thread_cpu();
             let mut vec = Vec::with_capacity(size);
             for i in 0..size {
                 vec.push(CharacterInfo {
@@ -644,7 +638,7 @@ fn test_baseline_memory_allocation_overhead() {
                     protected_from_split: false,
                 });
             }
-            times_with.push(start.elapsed());
+            times_with.push(common::cost::thread_cpu().saturating_sub(start));
             assert_eq!(vec.len(), size);
         }
         let stats_with = TimingStats::from_measurements(&times_with);
@@ -719,26 +713,26 @@ fn test_baseline_overhead_breakdown() {
     let detector = WordBoundaryDetector::new();
 
     // 1. Boundary detection itself
-    let start = Instant::now();
+    let start = common::cost::thread_cpu();
     for _ in 0..100 {
         let _boundaries = detector.detect_word_boundaries(&characters, &context);
     }
-    let detection_time = start.elapsed();
+    let detection_time = common::cost::thread_cpu().saturating_sub(start);
 
     // 2. Character array cloning (simulating data movement)
-    let start = Instant::now();
+    let start = common::cost::thread_cpu();
     for _ in 0..100 {
         let _cloned = characters.clone();
     }
-    let clone_time = start.elapsed();
+    let clone_time = common::cost::thread_cpu().saturating_sub(start);
 
     // 3. Boundary vector allocation (results storage)
-    let start = Instant::now();
+    let start = common::cost::thread_cpu();
     for _ in 0..100 {
         let boundaries = detector.detect_word_boundaries(&characters, &context);
         let _result: Vec<usize> = boundaries; // Force allocation
     }
-    let allocation_time = start.elapsed();
+    let allocation_time = common::cost::thread_cpu().saturating_sub(start);
 
     println!("Overhead breakdown (100 iterations, 600 chars):");
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");

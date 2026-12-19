@@ -34,7 +34,7 @@ def main() -> None:
         extra = pdf_oxide.Pdf.from_markdown(f"# Page {i}").to_bytes()
         doc.merge_from(extra)
 
-    total = doc.page_count()
+    total = doc.page_count
     print(f"Source document: {total} pages")
 
     # Split into chunks of CHUNK_SIZE pages — all in memory, no temp files
@@ -43,10 +43,10 @@ def main() -> None:
         chunk_bytes = doc.extract_pages_to_bytes(list(chunk_indices))
         chunk_doc = pdf_oxide.PdfDocument.from_bytes(chunk_bytes)
         print(
-            f"  Chunk {i}: pages {list(chunk_indices)} → {chunk_doc.page_count()} pages, "
+            f"  Chunk {i}: pages {list(chunk_indices)} → {chunk_doc.page_count} pages, "
             f"{len(chunk_bytes):,} bytes"
         )
-        assert chunk_doc.page_count() == len(chunk_indices)
+        assert chunk_doc.page_count == len(chunk_indices)
         chunks.append(chunk_bytes)
 
     print(f"Produced {len(chunks)} chunk(s)")
@@ -55,7 +55,7 @@ def main() -> None:
     out_path = os.path.join(OUT_DIR, "page_0_only.pdf")
     doc.extract_pages([0], out_path)
     single = pdf_oxide.PdfDocument(out_path)
-    assert single.page_count() == 1
+    assert single.page_count == 1
     print(f"Single-page file written: {out_path}")
 
     # Write first chunk to disk as a demo output

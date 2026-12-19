@@ -1,3 +1,5 @@
+import { getNative } from '../native-loader.js';
+import { documentFunction, nativeFunction } from './unavailable.js';
 /**
  * Manager for PDF document security and encryption
  *
@@ -69,11 +71,7 @@ export class SecurityManager {
    * @returns True if document is encrypted
    */
   isEncrypted(): boolean {
-    try {
-      return this._document.isEncrypted();
-    } catch (error) {
-      return false;
-    }
+    return documentFunction(this._document, 'isEncrypted', 'SecurityManager.isEncrypted')();
   }
 
   /**
@@ -89,12 +87,14 @@ export class SecurityManager {
    * @returns Encryption algorithm (e.g., 'RC4', 'AES-128', 'AES-256') or null
    */
   getEncryptionAlgorithm(): string | null {
-    try {
-      if (!this.isEncrypted()) return null;
-      return this._document.getEncryptionAlgorithm() || null;
-    } catch (error) {
-      return null;
-    }
+    if (!this.isEncrypted()) return null;
+    return (
+      documentFunction(
+        this._document,
+        'getEncryptionAlgorithm',
+        'SecurityManager.getEncryptionAlgorithm'
+      )() || null
+    );
   }
 
   /**
@@ -102,11 +102,7 @@ export class SecurityManager {
    * @returns True if printing is allowed
    */
   canPrint(): boolean {
-    try {
-      return this._document.canPrint();
-    } catch (error) {
-      return true;
-    }
+    return documentFunction(this._document, 'canPrint', 'SecurityManager.canPrint')();
   }
 
   /**
@@ -114,11 +110,7 @@ export class SecurityManager {
    * @returns True if copying is allowed
    */
   canCopy(): boolean {
-    try {
-      return this._document.canCopy();
-    } catch (error) {
-      return true;
-    }
+    return documentFunction(this._document, 'canCopy', 'SecurityManager.canCopy')();
   }
 
   /**
@@ -126,11 +118,7 @@ export class SecurityManager {
    * @returns True if modification is allowed
    */
   canModify(): boolean {
-    try {
-      return this._document.canModify();
-    } catch (error) {
-      return true;
-    }
+    return documentFunction(this._document, 'canModify', 'SecurityManager.canModify')();
   }
 
   /**
@@ -138,11 +126,7 @@ export class SecurityManager {
    * @returns True if annotation modification is allowed
    */
   canAnnotate(): boolean {
-    try {
-      return this._document.canAnnotate();
-    } catch (error) {
-      return true;
-    }
+    return documentFunction(this._document, 'canAnnotate', 'SecurityManager.canAnnotate')();
   }
 
   /**
@@ -150,11 +134,7 @@ export class SecurityManager {
    * @returns True if form filling is allowed
    */
   canFillForms(): boolean {
-    try {
-      return this._document.canFillForms();
-    } catch (error) {
-      return true;
-    }
+    return documentFunction(this._document, 'canFillForms', 'SecurityManager.canFillForms')();
   }
 
   /**
@@ -343,24 +323,19 @@ export class SecurityManager {
     return lines.join('\n');
   }
 
-  // ── Runtime crypto-governance policy (#230) — process-wide ──
+  // ── Runtime crypto-governance policy — process-wide ──
   //
   // The policy is a process-global, set-once decorator over the crypto
   // provider, so these are static (no document handle required).
 
   private static loadNativeAddon(): any {
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      return require('../../index.node');
-    } catch {
-      return null;
-    }
+    return getNative();
   }
 
   /**
    * Install the process-wide runtime crypto policy from its grammar
    * string (`"compat"|"strict"|"fips-strict"[;…]`). Fail-closed: throws
-   * on an unparseable spec or if a policy is already set (#230).
+   * on an unparseable spec or if a policy is already set.
    */
   static setCryptoPolicy(spec: string): void {
     const n = SecurityManager.loadNativeAddon();
@@ -370,21 +345,21 @@ export class SecurityManager {
     n.setCryptoPolicy(spec);
   }
 
-  /** The active crypto policy as its canonical grammar string (#230). */
+  /** The active crypto policy as its canonical grammar string. */
   static getCryptoPolicy(): string {
     const n = SecurityManager.loadNativeAddon();
-    return n?.cryptoPolicy ? (n.cryptoPolicy() as string) : 'compat';
+    return nativeFunction(n, 'cryptoPolicy', 'SecurityManager.getCryptoPolicy')();
   }
 
-  /** Algorithm tokens exercised so far this process (governance) (#230). */
+  /** Algorithm tokens exercised so far this process (governance). */
   static cryptoInventory(): string[] {
     const n = SecurityManager.loadNativeAddon();
-    return n?.cryptoInventory ? (n.cryptoInventory() as string[]) : [];
+    return nativeFunction(n, 'cryptoInventory', 'SecurityManager.cryptoInventory')();
   }
 
-  /** CycloneDX 1.6 Cryptographic Bill of Materials (JSON) (#230). */
+  /** CycloneDX 1.6 Cryptographic Bill of Materials (JSON). */
   static cryptoCbom(): string {
     const n = SecurityManager.loadNativeAddon();
-    return n?.cryptoCbom ? (n.cryptoCbom() as string) : '';
+    return nativeFunction(n, 'cryptoCbom', 'SecurityManager.cryptoCbom')();
   }
 }

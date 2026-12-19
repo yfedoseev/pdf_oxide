@@ -17,7 +17,7 @@ import org.junit.jupiter.api.Test;
 /**
  * Tests {@link Pdf#splitByBookmarksFromBytes(byte[], int)} +
  * {@link Pdf#planSplitByBookmarksCount(byte[], int)} — the v0.3.50
- * #482 split-at-bookmarks feature wired through the byte[][]
+ * split-at-bookmarks feature wired through the byte[][]
  * return path.
  */
 class SplitTest {

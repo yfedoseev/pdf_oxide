@@ -7,7 +7,8 @@ import 'package:pdf_oxide/pdf_oxide.dart';
 
 void main() {
   final pdf = Pdf.fromMarkdown(
-      '# Report\n\n| Name | Value |\n|------|-------|\n| alpha | 1 |\n| beta | 2 |\n');
+    '# Report\n\n| Name | Value |\n|------|-------|\n| alpha | 1 |\n| beta | 2 |\n',
+  );
   final doc = PdfDocument.openFromBytes(pdf.toBytes());
   try {
     final tables = doc.extractTables(0);

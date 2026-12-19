@@ -5,8 +5,7 @@
 //! a cell, never HOW MANY cells hold it, so when more spans matched than the
 //! grid re-emits, the surplus was deleted outright.
 //!
-//! The corpus scan that found this reported losses only ever on repeated
-//! tokens — `")(" 28->7`, `"+1" 8->3` — which is the shape this pins.
+//! The losses showed only on repeated tokens, which is the shape this pins.
 
 use std::collections::HashMap;
 
@@ -85,6 +84,7 @@ fn table_extraction_does_not_delete_repeated_tokens() {
     );
 
     let (a, b) = (token_counts(&with_tables), token_counts(&without));
+    #[expect(clippy::iter_over_hash_type, reason = "asserts on every entry")]
     for (token, n_off) in &b {
         let n_on = a.get(token).copied().unwrap_or(0);
         assert!(
@@ -166,6 +166,7 @@ fn table_extraction_does_not_duplicate_merged_cell_fragments() {
     );
 
     let (a, b) = (token_counts(&with_tables), token_counts(&without));
+    #[expect(clippy::iter_over_hash_type, reason = "asserts on every entry")]
     for (token, n_off) in &b {
         let n_on = a.get(token).copied().unwrap_or(0);
         assert!(
@@ -248,6 +249,7 @@ fn table_extraction_keeps_values_in_unruled_columns() {
     );
 
     let (a, b) = (token_counts(&with_tables), token_counts(&without));
+    #[expect(clippy::iter_over_hash_type, reason = "asserts on every entry")]
     for (token, n_off) in &b {
         let n_on = a.get(token).copied().unwrap_or(0);
         assert!(

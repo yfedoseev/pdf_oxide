@@ -30,6 +30,7 @@ concurrency:
 
 jobs:
   cla:
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     # Only act on PR events or on the sign / recheck comment phrases — not on
     # every comment in the tracker.

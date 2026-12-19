@@ -29,7 +29,7 @@
 
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::rendering::{render_page, ImageFormat, RenderOptions};
-use std::time::Instant;
+mod common;
 
 // ===========================================================================
 // PDF construction helpers — self-contained so a fix-pass to the
@@ -1514,13 +1514,12 @@ fn qa_shading_perf_thousand_invocations_within_five_seconds() {
         &[],
     );
     let doc = PdfDocument::from_bytes(bytes).expect("PDF parses");
-    let t = Instant::now();
+    let t = common::cost::thread_cpu();
     let _ = render_with_pipeline(&doc, true);
-    let dt = t.elapsed();
-    // Generous bound. Cargo runs the wave-4 integration tests in
-    // parallel; under heavy scheduling pressure isolated wall time of
-    // 2-3 s balloons to 20-25 s. The bound preserves the "no O(N)
-    // clone spiral" intent while staying tolerant of that pressure.
+    let dt = common::cost::thread_cpu().saturating_sub(t);
+    // The bound is on the CPU time of this thread, which the other test
+    // binaries Cargo runs at once do not inflate; it preserves the "no O(N)
+    // clone spiral" intent.
     assert!(
         dt.as_secs_f64() < 60.0,
         "1000-shading pipeline render must complete within 60s, took {:.3}s",

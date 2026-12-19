@@ -1,4 +1,4 @@
-//! Content-stream re-serialization for destructive redaction (#231, T1).
+//! Content-stream re-serialization for destructive redaction (T1).
 //!
 //! After pruning, the redactor must turn an [`Operator`] sequence back
 //! into content-stream bytes. A near-complete serializer already lived in
@@ -95,10 +95,13 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
             output.extend_from_slice(format!("{:.6} i\n", tolerance).as_bytes());
         },
         Operator::SetRenderingIntent { intent } => {
-            output.extend_from_slice(format!("/{} ri\n", intent).as_bytes());
+            output
+                .extend_from_slice(format!("{} ri\n", crate::lexer::name_token(intent)).as_bytes());
         },
         Operator::SetExtGState { dict_name } => {
-            output.extend_from_slice(format!("/{} gs\n", dict_name).as_bytes());
+            output.extend_from_slice(
+                format!("{} gs\n", crate::lexer::name_token(dict_name)).as_bytes(),
+            );
         },
 
         // Path construction
@@ -176,7 +179,9 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
             output.extend_from_slice(format!("{:.6} TL\n", leading).as_bytes());
         },
         Operator::Tf { font, size } => {
-            output.extend_from_slice(format!("/{} {:.6} Tf\n", font, size).as_bytes());
+            output.extend_from_slice(
+                format!("{} {:.6} Tf\n", crate::lexer::name_token(font), size).as_bytes(),
+            );
         },
         Operator::Tr { render } => {
             output.extend_from_slice(format!("{} Tr\n", render).as_bytes());
@@ -232,10 +237,10 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
 
         // Color space
         Operator::SetStrokeColorSpace { name } => {
-            output.extend_from_slice(format!("/{} CS\n", name).as_bytes());
+            output.extend_from_slice(format!("{} CS\n", crate::lexer::name_token(name)).as_bytes());
         },
         Operator::SetFillColorSpace { name } => {
-            output.extend_from_slice(format!("/{} cs\n", name).as_bytes());
+            output.extend_from_slice(format!("{} cs\n", crate::lexer::name_token(name)).as_bytes());
         },
         Operator::SetStrokeColor { components } => {
             for c in components {
@@ -254,7 +259,7 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
                 output.extend_from_slice(format!("{:.6} ", c).as_bytes());
             }
             if let Some(p) = name {
-                output.extend_from_slice(format!("/{} ", p).as_bytes());
+                output.extend_from_slice(format!("{} ", crate::lexer::name_token(p)).as_bytes());
             }
             output.extend_from_slice(b"SCN\n");
         },
@@ -263,7 +268,7 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
                 output.extend_from_slice(format!("{:.6} ", c).as_bytes());
             }
             if let Some(p) = name {
-                output.extend_from_slice(format!("/{} ", p).as_bytes());
+                output.extend_from_slice(format!("{} ", crate::lexer::name_token(p)).as_bytes());
             }
             output.extend_from_slice(b"scn\n");
         },
@@ -288,23 +293,33 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
 
         // XObject
         Operator::Do { name } => {
-            output.extend_from_slice(format!("/{} Do\n", name).as_bytes());
+            output.extend_from_slice(format!("{} Do\n", crate::lexer::name_token(name)).as_bytes());
         },
 
         // Marked content
         Operator::BeginMarkedContent { tag } => {
-            output.extend_from_slice(format!("/{} BMC\n", tag).as_bytes());
+            output.extend_from_slice(format!("{} BMC\n", crate::lexer::name_token(tag)).as_bytes());
         },
         Operator::BeginMarkedContentDict { tag, properties } => {
-            output.extend_from_slice(format!("/{} ", tag).as_bytes());
+            output.extend_from_slice(format!("{} ", crate::lexer::name_token(tag)).as_bytes());
             serialize_object(output, properties);
             output.extend_from_slice(b" BDC\n");
         },
         Operator::EndMarkedContent => output.extend_from_slice(b"EMC\n"),
+        Operator::MarkedContentPoint { tag } => {
+            output.extend_from_slice(format!("{} MP\n", crate::lexer::name_token(tag)).as_bytes());
+        },
+        Operator::MarkedContentPointDict { tag, properties } => {
+            output.extend_from_slice(format!("{} ", crate::lexer::name_token(tag)).as_bytes());
+            serialize_object(output, properties);
+            output.extend_from_slice(b" DP\n");
+        },
+        Operator::BeginCompatibility => output.extend_from_slice(b"BX\n"),
+        Operator::EndCompatibility => output.extend_from_slice(b"EX\n"),
 
         // Shading
         Operator::PaintShading { name } => {
-            output.extend_from_slice(format!("/{} sh\n", name).as_bytes());
+            output.extend_from_slice(format!("{} sh\n", crate::lexer::name_token(name)).as_bytes());
         },
 
         // Inline image (BI…ID…EI)
@@ -318,7 +333,9 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
             keys.sort();
             for key in keys {
                 if let Some(value) = dict.get(key) {
-                    output.extend_from_slice(format!("/{} ", key).as_bytes());
+                    output.extend_from_slice(
+                        format!("{} ", crate::lexer::name_token(key)).as_bytes(),
+                    );
                     serialize_object(output, value);
                     output.push(b'\n');
                 }
@@ -351,7 +368,9 @@ pub(crate) fn serialize_object(output: &mut Vec<u8>, obj: &Object) {
         },
         Object::Integer(i) => output.extend_from_slice(format!("{}", i).as_bytes()),
         Object::Real(r) => output.extend_from_slice(format!("{:.6}", r).as_bytes()),
-        Object::Name(n) => output.extend_from_slice(format!("/{}", n).as_bytes()),
+        Object::Name(n) => {
+            output.extend_from_slice(crate::lexer::name_token(n).to_string().as_bytes())
+        },
         Object::String(s) => write_pdf_string(output, s),
         Object::Array(arr) => {
             output.push(b'[');
@@ -376,7 +395,9 @@ pub(crate) fn serialize_object(output: &mut Vec<u8>, obj: &Object) {
             keys.sort();
             for key in keys {
                 if let Some(value) = dict.get(key) {
-                    output.extend_from_slice(format!("/{} ", key).as_bytes());
+                    output.extend_from_slice(
+                        format!("{} ", crate::lexer::name_token(key)).as_bytes(),
+                    );
                     serialize_object(output, value);
                 }
             }

@@ -39,12 +39,10 @@ impl StructureTreeBuilder {
     ///
     /// # Returns
     ///
-    /// A new StructTreeRoot with updated structure
-    ///
-    /// # PDF Spec Compliance
-    ///
-    /// - ISO 32000-1:2008, Section 14.7.2 - Structure Hierarchy
-    /// - ISO 32000-1:2008, Section 14.7.4.4 - ParentTree (number tree)
+    /// An empty `StructTreeRoot`: the arguments are not read yet, and no
+    /// elements, MCIDs or parent tree are built from them. The document
+    /// editor does not call this; a page replaced through
+    /// `DocumentEditor::set_page_content` is saved untagged instead.
     pub fn build(
         _content: &HashMap<usize, StructureElement>,
         _page_count: usize,

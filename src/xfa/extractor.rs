@@ -197,6 +197,16 @@ impl XfaExtractor {
                 let stream_obj = Self::resolve_object(doc, &arr[i + 1])?;
                 if let Object::Stream { dict, data } = &stream_obj {
                     let decoded = Self::decode_stream_data(dict, data)?;
+                    // Each packet is decoded under the decompression limit;
+                    // the packets together are held to it too.
+                    let limit = usize::try_from(crate::decoders::decompression_limit())
+                        .unwrap_or(usize::MAX);
+                    if combined.len().saturating_add(decoded.len()) > limit {
+                        return Err(Error::Decode(format!(
+                            "XFA packets together pass the {} MB decompression limit",
+                            limit / (1024 * 1024)
+                        )));
+                    }
                     combined.extend_from_slice(&decoded);
                 }
             }

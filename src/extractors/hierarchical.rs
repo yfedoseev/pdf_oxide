@@ -63,9 +63,6 @@ impl HierarchicalExtractor {
         // via extract_spans(). Future enhancement: merge structure tree info with
         // extracted text for richer semantic structure.
         //
-        // Check if structure tree exists (for logging/debugging purposes)
-        let _has_structure_tree = document.structure_tree()?.is_some();
-
         // Use synthetic structure which extracts actual text from the page
         Self::generate_synthetic_structure(document, page_index)
     }
@@ -94,7 +91,7 @@ impl HierarchicalExtractor {
 
         // Extract text spans from the page
         // Handle pages without content gracefully (return empty structure)
-        let text_spans = match document.extract_spans(page_index) {
+        let text_spans = match document.extract_visible_spans(page_index) {
             Ok(spans) => spans,
             Err(crate::error::Error::ParseError { reason, .. })
                 if reason.contains("no Contents") =>

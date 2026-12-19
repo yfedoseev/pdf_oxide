@@ -3,7 +3,7 @@
 require 'json'
 
 module PdfOxide
-  # v0.3.51 #519 — auto-extraction with typed reasons.
+  # v0.3.51 — auto-extraction with typed reasons.
   #
   # Mirrors `fyi.oxide.pdf.AutoExtractor`.  Given a {PdfDocument},
   # returns recoverable text (native or OCR), per-page or
@@ -36,6 +36,7 @@ module PdfOxide
       ocr_requested_but_unavailable
       ocr_low_confidence_fallback
       empty
+      ocr_low_confidence
     ].freeze
 
     # Per-page kinds from the auto-classifier (Rust's `PageKind` enum).
@@ -55,7 +56,7 @@ module PdfOxide
     # @return [Hash] { reason:, kind:, confidence:, classification: }
     def classify_page(page_index)
       json = call_json('classify_page') do |err|
-        Bindings.pdf_document_classify_page(@document.handle, page_index, err)
+        @document.with_shared_handle { |h| Bindings.pdf_document_classify_page(h, page_index, err) }
       end
       build_classification(json)
     end
@@ -64,7 +65,7 @@ module PdfOxide
     # @return [Hash] decoded JSON envelope.
     def classify_document
       call_json('classify_document') do |err|
-        Bindings.pdf_document_classify_document(@document.handle, err)
+        @document.with_shared_handle { |h| Bindings.pdf_document_classify_document(h, err) }
       end
     end
 
@@ -74,13 +75,9 @@ module PdfOxide
     # @return [Hash] { text:, reason:, kind:, confidence:, classification: }
     def extract_text(page_index)
       text = call_text('extract_text_auto') do |err|
-        Bindings.pdf_document_extract_text_auto(@document.handle, page_index, err)
+        @document.with_shared_handle { |h| Bindings.pdf_document_extract_text_auto(h, page_index, err) }
       end
-      cls = begin
-        classify_page(page_index)
-      rescue StandardError
-        { reason: :ok, kind: :mixed, confidence: 0.0 }
-      end
+      cls = classify_page(page_index)
       # Graceful fallback: if classifier wants OCR and the build can't
       # supply it, surface OCR_REQUESTED_BUT_UNAVAILABLE regardless of
       # native-side state.
@@ -96,7 +93,7 @@ module PdfOxide
     def extract_page(page_index, options: nil)
       options_json = options.nil? ? nil : JSON.generate(options)
       json = call_json('extract_page_auto') do |err|
-        Bindings.pdf_document_extract_page_auto(@document.handle, page_index, options_json, err)
+        @document.with_shared_handle { |h| Bindings.pdf_document_extract_page_auto(h, page_index, options_json, err) }
       end
       cls = build_classification(json)
       cls.merge(text: json['text'] || '', classification: json)
@@ -121,37 +118,47 @@ module PdfOxide
 
     private
 
+    # The JSON object a call returned. No text, unreadable JSON or a value
+    # that is not an object is an error, not an empty classification.
     def call_json(operation, &block)
       raw = call_text(operation, &block)
-      return {} if raw.nil? || raw.empty?
+      raise InternalError.new("#{operation} returned no JSON", op: operation) if raw.nil? || raw.empty?
 
-      JSON.parse(raw)
-    rescue JSON::ParserError
-      {}
+      json = JSON.parse(raw)
+      raise InternalError.new("#{operation} returned JSON that is not an object", op: operation) unless json.is_a?(Hash)
+
+      json
+    rescue JSON::ParserError => e
+      raise InternalError.new("#{operation} returned unreadable JSON: #{e.message}", op: operation)
     end
 
     def call_text(operation)
       err = ::FFI::MemoryPointer.new(:int32)
       ptr = yield(err)
       code = err.read_int32
-      raise InternalError, "#{operation} failed (#{code})" if code != 0
+      raise InternalError.new("#{operation} failed (#{code})", code: code, op: operation.to_s) if code != 0
       return '' if ptr.nil? || ptr.null?
 
       StringMarshaller.from_c_string(ptr) || ''
     end
 
+    # A classification read from the envelope. A missing reason, kind or
+    # confidence is an error: defaulting it would report a page as cleanly
+    # extracted or mixed without anything saying so. The core's reason and
+    # kind lists grow in minor releases, so a token not in REASONS or
+    # PAGE_KINDS is kept as its own symbol rather than refused or replaced.
     def build_classification(json)
-      json = {} unless json.is_a?(Hash)
-      reason = (json['reason'] || 'ok').to_sym
-      reason = :ok unless REASONS.include?(reason)
-      kind = (json['kind'] || 'mixed').to_sym
-      kind = :mixed unless PAGE_KINDS.include?(kind)
-      {
-        reason: reason,
-        kind: kind,
-        confidence: (json['confidence'] || 0.0).to_f,
-        classification: json
-      }
+      reason = json['reason']&.to_sym
+      kind = json['kind']&.to_sym
+      confidence = json['confidence']
+      unless reason && kind && confidence.is_a?(Numeric)
+        raise InternalError.new(
+          "unexpected classification: reason=#{json['reason'].inspect} kind=#{json['kind'].inspect} " \
+          "confidence=#{confidence.inspect}", op: 'classify'
+        )
+      end
+
+      { reason: reason, kind: kind, confidence: confidence.to_f, classification: json }
     end
   end
 end

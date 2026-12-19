@@ -32,8 +32,37 @@ type fixtureResult struct {
 	ExtractPage0Ns int64  `json:"extractPage0Ns"`
 	ExtractAllNs   int64  `json:"extractAllNs"`
 	SearchNs       int64  `json:"searchNs"`
-	PageCount      int    `json:"pageCount"`
-	TextLen        int    `json:"textLen"`
+	// The list reads, every page: one value per word, character, line or
+	// table crosses the binding, where the reads above return one string.
+	ExtractWordsNs  int64 `json:"extractWordsNs"`
+	ExtractCharsNs  int64 `json:"extractCharsNs"`
+	ExtractLinesNs  int64 `json:"extractLinesNs"`
+	ExtractTablesNs int64 `json:"extractTablesNs"`
+	// Page 0 rendered to PNG at the default 150 dpi (average) and the PNG's
+	// size; absent when the native library was built without rendering.
+	RenderPage0Ns *int64 `json:"renderPage0Ns,omitempty"`
+	RenderBytes   *int   `json:"renderBytes,omitempty"`
+	PageCount     int    `json:"pageCount"`
+	TextLen       int    `json:"textLen"`
+	WordCount     int    `json:"wordCount"`
+	CharCount     int    `json:"charCount"`
+	LineCount     int    `json:"lineCount"`
+	TableCount    int    `json:"tableCount"`
+}
+
+// timeEveryPage runs read on every page and answers the time it took and the
+// number of items it read.
+func timeEveryPage(pageCount int, read func(page int) (int, error)) (int64, int, error) {
+	start := time.Now()
+	total := 0
+	for i := 0; i < pageCount; i++ {
+		n, err := read(i)
+		if err != nil {
+			return 0, 0, err
+		}
+		total += n
+	}
+	return time.Since(start).Nanoseconds(), total, nil
 }
 
 func benchFixture(path string) (*fixtureResult, error) {
@@ -108,17 +137,90 @@ func benchFixture(path string) (*fixtureResult, error) {
 	}
 	searchNs := time.Since(start).Nanoseconds()
 
+	wordsNs, wordCount, err := timeEveryPage(pageCount, func(p int) (int, error) {
+		w, err := doc.ExtractWords(p)
+		return len(w), err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("ExtractWords: %w", err)
+	}
+	charsNs, charCount, err := timeEveryPage(pageCount, func(p int) (int, error) {
+		c, err := doc.ExtractChars(p)
+		return len(c), err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("ExtractChars: %w", err)
+	}
+	linesNs, lineCount, err := timeEveryPage(pageCount, func(p int) (int, error) {
+		l, err := doc.ExtractTextLines(p)
+		return len(l), err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("ExtractTextLines: %w", err)
+	}
+	tablesNs, tableCount, err := timeEveryPage(pageCount, func(p int) (int, error) {
+		t, err := doc.ExtractTables(p)
+		return len(t), err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("ExtractTables: %w", err)
+	}
+
+	renderNs, renderBytes := renderPage0(doc)
+
 	return &fixtureResult{
-		Language:       "go",
-		Fixture:        filepath.Base(path),
-		SizeBytes:      info.Size(),
-		OpenNs:         openNs,
-		ExtractPage0Ns: extractPage0Ns,
-		ExtractAllNs:   extractAllNs,
-		SearchNs:       searchNs,
-		PageCount:      pageCount,
-		TextLen:        textLen,
+		Language:        "go",
+		Fixture:         filepath.Base(path),
+		SizeBytes:       info.Size(),
+		OpenNs:          openNs,
+		ExtractPage0Ns:  extractPage0Ns,
+		ExtractAllNs:    extractAllNs,
+		SearchNs:        searchNs,
+		PageCount:       pageCount,
+		TextLen:         textLen,
+		ExtractWordsNs:  wordsNs,
+		ExtractCharsNs:  charsNs,
+		ExtractLinesNs:  linesNs,
+		ExtractTablesNs: tablesNs,
+		RenderPage0Ns:   renderNs,
+		RenderBytes:     renderBytes,
+		WordCount:       wordCount,
+		CharCount:       charCount,
+		LineCount:       lineCount,
+		TableCount:      tableCount,
 	}, nil
+}
+
+// renderOnce renders page 0 to PNG and answers the PNG's size.
+func renderOnce(doc *pdfoxide.PdfDocument) (int, error) {
+	img, err := doc.RenderPage(0, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer img.Close()
+	png, err := img.Bytes()
+	return len(png), err
+}
+
+// renderPage0 times page 0 rendered to PNG at the default 150 dpi (average)
+// and answers the PNG's size; nil, nil when the native library cannot render.
+func renderPage0(doc *pdfoxide.PdfDocument) (*int64, *int) {
+	if _, err := renderOnce(doc); err != nil {
+		return nil, nil
+	}
+	var total time.Duration
+	var size int
+	for i := 0; i < iterations; i++ {
+		start := time.Now()
+		n, err := renderOnce(doc)
+		total += time.Since(start)
+		if err != nil {
+			return nil, nil
+		}
+		size = n
+	}
+	ns := total.Nanoseconds() / iterations
+	return &ns, &size
 }
 
 func main() {

@@ -1,4 +1,4 @@
-//! Quick page→image render tool used for triaging issue #325.
+//! Quick page→image render tool used for triaging rendering problems.
 //!
 //! Usage: `cargo run --release --features rendering --example render_page_simple <pdf> [page]`
 //!

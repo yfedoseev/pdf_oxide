@@ -4,7 +4,7 @@ on:
   push:
     tags:
       - 'v*.*.*'
-  # #515: PR dry-run — build/validate/package the WHOLE release pipeline
+  # PR dry-run — build/validate/package the WHOLE release pipeline
   # on release-branch PRs so publish-time failures (version drift,
   # packaging, "already published") fail the PR instead of surfacing
   # only post-tag (when the merge is done and publishing is
@@ -23,6 +23,7 @@ on:
       - 'go/**'
       - 'java/**'
       - 'pdf_oxide_jni/**'
+      - 'scripts/stage_jvm_natives.py'
       - 'ruby/**'
       - 'php/**'
       - 'cpp/**'
@@ -47,6 +48,10 @@ on:
         description: 'Publish to package indexes (false = dry-run, build/validate only)'
         type: boolean
         default: false
+      java_native_classifiers:
+        description: 'Also publish the JVM native classifier jars to Maven Central (always on X.Y.0)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read   # global default — jobs that need write declare it locally
@@ -58,8 +63,9 @@ jobs:
   # Validate tag matches version
   validate:
     name: Validate Release
+    timeout-minutes: 30
     runs-on: ubuntu-latest
-    # #515 (maintainer-directed 2026-05-17): the no-publish PR dry-run
+    # (maintainer-directed 2026-05-17): the no-publish PR dry-run
     # runs ONLY on release/* branch PRs (where pre-tag validation is
     # the point) — never on ordinary feature PRs. Every other job
     # `needs: validate`, so skipping it here makes release.yml a no-op
@@ -79,14 +85,17 @@ jobs:
           echo "Detected version: $VERSION"
 
       - name: Validate tag matches version
-        # #515: no tag on a pull_request dry-run — skip the tag↔version
+        # no tag on a pull_request dry-run — skip the tag↔version
         # check (the manifest-consistency steps below still run, which
         # is the dry-run's value); the tag check applies on real
         # tag-push / dispatch-publish releases.
         if: ${{ github.event_name != 'pull_request' }}
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          STEP_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          TAG="${{ github.ref_name }}"
-          VERSION="${{ steps.version.outputs.version }}"
+          TAG="${REF_NAME}"
+          VERSION="${STEP_VERSION}"
           EXPECTED_TAG="v$VERSION"
           if [ "$TAG" != "$EXPECTED_TAG" ]; then
             echo "Error: Tag '$TAG' does not match Cargo.toml version '$VERSION'"
@@ -133,7 +142,7 @@ jobs:
         run: python3 scripts/sync_version.py --check
 
       - name: Verify release is from main branch
-        # #515: a pull_request dry-run is BY DEFINITION not yet on main
+        # a pull_request dry-run is BY DEFINITION not yet on main
         # (that's what the PR is for) — skip; this check applies only to
         # a real tag-push / dispatch-publish release.
         if: ${{ github.event_name != 'pull_request' }}
@@ -155,6 +164,7 @@ jobs:
   build-binaries:
     name: Build ${{ matrix.target }}
     needs: validate
+    timeout-minutes: 90
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -200,19 +210,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
           target: ${{ matrix.target }}
+          build-warnings: warn
 
       - name: Cache cargo registry
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-${{ matrix.target }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache cargo index
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/git
@@ -244,7 +269,7 @@ jobs:
 
       - name: Upload .deb artifact
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: debian-package
           path: target/x86_64-unknown-linux-gnu/debian/*.deb
@@ -253,23 +278,35 @@ jobs:
       - name: Create archive (Unix)
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          VERSION="${{ needs.validate.outputs.version }}"
+          VERSION="${RELEASE_VERSION}"
           mkdir -p dist
           cd target/${{ matrix.target }}/release
           tar czf ../../../dist/${{ matrix.artifact_name }}-${VERSION}.tar.gz pdf-oxide pdf-oxide-mcp
+          # install.sh verifies the archive against this digest.
+          cd ../../../dist
+          shasum -a 256 "${{ matrix.artifact_name }}-${VERSION}.tar.gz" > "${{ matrix.artifact_name }}-${VERSION}.tar.gz.sha256"
 
       - name: Create archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          $VERSION = "${{ needs.validate.outputs.version }}"
+          $VERSION = "$env:RELEASE_VERSION"
           New-Item -ItemType Directory -Force -Path dist
           Set-Location target/${{ matrix.target }}/release
           Compress-Archive -Path @("pdf-oxide.exe", "pdf-oxide-mcp.exe") -DestinationPath ../../../dist/${{ matrix.artifact_name }}-${VERSION}.zip
+          # install.ps1 verifies the archive against this digest.
+          Set-Location ../../../dist
+          $Zip = "${{ matrix.artifact_name }}-${VERSION}.zip"
+          $Hash = (Get-FileHash -Algorithm SHA256 -Path $Zip).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$PWD/$Zip.sha256", "$Hash  $Zip`n")
 
       - name: Upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: ${{ matrix.artifact_name }}
           path: dist/*
@@ -279,34 +316,71 @@ jobs:
   build-wasm:
     name: Build WASM
     needs: validate
+    timeout-minutes: 90
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
           target: wasm32-unknown-unknown
+          build-warnings: warn
 
       - name: Cache cargo registry
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-wasm-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Build WASM binary
-        run: cargo build --lib --target wasm32-unknown-unknown --features wasm,rendering --release
+      # wasm-opt and wasm-tools for scripts/build_wasm_release.sh. Keep the
+      # binaryen version in step with ci.yml's wasm-build.
+      - name: Install binaryen (wasm-opt)
+        # The version and the SHA-256 of its x86_64-linux tarball (the value
+        # binaryen publishes beside it) change together; a download that does
+        # not match is never extracted.
+        env:
+          BINARYEN_VERSION: "133"
+          BINARYEN_SHA256: "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"
+        run: |
+          set -eux
+          curl --retry 3 --retry-all-errors -fL -o binaryen.tar.gz "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/binaryen-version_${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          echo "${BINARYEN_SHA256}  binaryen.tar.gz" | sha256sum -c -
+          tar -xzf binaryen.tar.gz
+          echo "$PWD/binaryen-version_${BINARYEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Install wasm-tools
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: wasm-tools
+
+      # The feature set, the build, wasm-opt and the size ceiling live in one
+      # script, which ci.yml's wasm-build also runs and tests the output of:
+      # the module shipped here is the one CI measured and tested.
+      - name: Build WASM module (release + wasm-opt + size gate)
+        run: scripts/build_wasm_release.sh
 
       - name: Install matching wasm-bindgen-cli
         run: |
           WASM_BINDGEN_VERSION=$(grep -A1 'name = "wasm-bindgen"' Cargo.lock | grep version | head -1 | sed 's/.*"\(.*\)"/\1/')
           echo "Installing wasm-bindgen-cli@${WASM_BINDGEN_VERSION}"
-          cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION"
+          # A runner can already hold a wasm-bindgen (a restored cargo cache, the
+          # image): keep it when it is the locked version, replace it otherwise.
+          if [ "$(wasm-bindgen --version 2>/dev/null | cut -d" " -f2)" != "$WASM_BINDGEN_VERSION" ]; then
+            cargo install --force wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION"
+          fi
 
       - name: Generate bindings for bundler, nodejs, and web targets
-        # Issue #392: the v0.3.37 artefact shipped a single `--target nodejs`
+        # the v0.3.37 artefact shipped a single `--target nodejs`
         # build, which hard-codes `__dirname` and `require('fs')`. That
         # crashes in every browser bundler (Vite, webpack, Rollup, esbuild)
         # and every browser runtime even though the package metadata
@@ -324,8 +398,8 @@ jobs:
         # top-level `type` setting.
         run: |
           for target in bundler nodejs web; do
-            wasm-bindgen --target "$target" --out-dir "wasm-out/$target/" \
-              target/wasm32-unknown-unknown/release/pdf_oxide.wasm
+            wasm-bindgen --target "$target" --out-name pdf_oxide --out-dir "wasm-out/$target/" \
+              target/wasm32-unknown-unknown/release/pdf_oxide.opt.wasm
           done
           echo '{"type":"module","sideEffects":false}'     > wasm-out/bundler/package.json
           echo '{"type":"commonjs","sideEffects":false}'   > wasm-out/nodejs/package.json
@@ -335,9 +409,10 @@ jobs:
         run: |
           cp wasm-pkg/package.json wasm-out/
           cp wasm-pkg/README.md wasm-out/
+          cp LICENSE-MIT LICENSE-APACHE wasm-out/
 
       - name: Upload WASM artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: wasm-package
           path: wasm-out/
@@ -345,7 +420,7 @@ jobs:
 
   # Build native libraries for language bindings (cdylib + staticlib).
   # cdylib (.so/.dylib/.dll): C# (P/Invoke), dynamic-linked Node.js
-  # staticlib (.a):           Go CGo (#334), static-linked Node.js (#335)
+  # staticlib (.a):           Go CGo, static-linked Node.js
   #
   # The extra windows-gnu rows cross-compile from Linux via mingw-w64 so we
   # produce a MinGW-compatible `libpdf_oxide.a` that CGo (which uses MinGW
@@ -355,6 +430,7 @@ jobs:
   build-native-libs:
     name: Build native lib (${{ matrix.target }})
     needs: validate
+    timeout-minutes: 90
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -400,13 +476,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
           target: ${{ matrix.target }}
+          build-warnings: warn
 
       - name: Cache cargo registry
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -433,21 +517,23 @@ jobs:
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: ${{ matrix.target == 'x86_64-pc-windows-gnu' && 'x86_64-w64-mingw32-gcc' || '' }}
         run: |
           # Include all optional features the C#/Node.js/Go bindings expose
-          # in their public API surface, INCLUDING `ocr` (#520 — Node/Go/C#
+          # in their public API surface, INCLUDING `ocr` (Node/Go/C#
           # OCR parity with the Python wheel). Without a feature the shipped
           # libs return _ERR_UNSUPPORTED (8) for that area — a phantom API
           # that compiles but always fails at runtime. OCR additionally
           # needs an ONNX Runtime shared lib + provisioned models at
           # runtime; the auto surface degrades gracefully to native text
           # with a typed reason when they are absent (see docs/OCR_GUIDE.md).
-          cargo build --release --lib \
-            --features ocr,rendering,signatures,barcodes,tsa-client,system-fonts \
+          cargo rustc --release --lib --crate-type cdylib --crate-type staticlib \
+            --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts \
             --target ${{ matrix.target }}
           mkdir -p native-out
           # Shared library (cdylib) — always present
           cp target/${{ matrix.target }}/release/${{ matrix.lib_name }} native-out/
-          # Static library (staticlib) — produced because Cargo.toml lists
-          # "staticlib" in crate-type. File name differs between MSVC (.lib)
+          # Static library (staticlib) — produced by the `--crate-type
+          # staticlib` above, not by the manifest: `[lib] crate-type` is
+          # `["rlib"]` so that cargo dependents do not build 600 MB of FFI
+          # artifacts they cannot use. File name differs between MSVC (.lib)
           # and GNU/Unix (.a).
           cp target/${{ matrix.target }}/release/${{ matrix.staticlib_name }} native-out/
           # Also copy the C header
@@ -471,20 +557,25 @@ jobs:
           ls -la native-out/
 
       - name: Upload native lib
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: ${{ matrix.artifact_name }}
           path: native-out/
           retention-days: 7
 
-      # PHP-binding consumable: a per-platform tarball containing JUST
-      # the cdylib, named `libpdf_oxide-vX.Y.Z-<php_key>.tar.gz`. The
-      # Composer post-install / lazy-loader hook in php/scripts/
-      # download-native-lib.php fetches these directly off the GitHub
-      # Release. Only generated for the 5 platforms PHP supports —
-      # windows-aarch64 + windows-gnu have no PHP downloader entry.
+      # Per-platform tarball containing JUST the cdylib, named
+      # `libpdf_oxide-vX.Y.Z-<php_key>.tar.gz`, for the bindings whose
+      # packages carry no native library: the PHP installer
+      # (php/scripts/download-native-lib.php, run by the package's Composer
+      # plugin), the Dart installer (`dart run pdf_oxide:install`) and the
+      # Julia build step (julia/deps/build.jl). Each verifies the tarball
+      # against native-manifest.json, generated in create-release. Only the
+      # 5 platforms those installers support — windows-aarch64 + windows-gnu
+      # have no entry.
       - name: Package PHP native asset
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
           case "${{ matrix.target }}" in
             x86_64-unknown-linux-gnu)  php_key=linux-x86_64  ;;
@@ -494,7 +585,7 @@ jobs:
             x86_64-pc-windows-msvc)    php_key=windows-x64   ;;
             *) echo "skipping PHP asset for ${{ matrix.target }}"; exit 0 ;;
           esac
-          version="v${{ needs.validate.outputs.version }}"
+          version="v${RELEASE_VERSION}"
           outfile="libpdf_oxide-${version}-${php_key}.tar.gz"
           tar -czf "${outfile}" -C native-out "${{ matrix.lib_name }}"
           ls -la "${outfile}"
@@ -503,7 +594,7 @@ jobs:
 
       - name: Upload PHP native asset
         if: env.PHP_ASSET != ''
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: php-native-${{ env.PHP_KEY }}
           path: ${{ env.PHP_ASSET }}
@@ -511,11 +602,13 @@ jobs:
 
   # Java JNI shim — cross-compiled cdylib per supported arch. Mirrors
   # `build-native-libs` matrix but builds `pdf_oxide_jni` (the JNI
-  # shim crate) instead of `pdf_oxide` (the C ABI lib). The output
-  # gets embedded into the fat JAR by `package-java-jar`.
+  # shim crate) instead of `pdf_oxide` (the C ABI lib). `package-java-jar`
+  # turns the outputs into release assets, the jar's digest table and the
+  # per-platform classifier jars.
   build-java-native:
     name: Build Java JNI native (${{ matrix.target }})
     needs: validate
+    timeout-minutes: 90
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -550,13 +643,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
           target: ${{ matrix.target }}
+          build-warnings: warn
 
       - name: Cache cargo registry
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -585,7 +686,7 @@ jobs:
           # errors with "package does not contain this feature". FIPS
           # Java builds in ci-fips.yml continue to opt out (no ocr).
           cargo build --release -p pdf_oxide_jni \
-            --features ocr,rendering,signatures,barcodes,tsa-client \
+            --features ocr-ort,rendering,signatures,barcodes,tsa-client \
             --target ${{ matrix.target }}
           mkdir -p native-out/${{ matrix.jar_arch_dir }}
           cp target/${{ matrix.target }}/release/${{ matrix.lib_name }} \
@@ -593,87 +694,75 @@ jobs:
           ls -la native-out/${{ matrix.jar_arch_dir }}/
 
       - name: Upload Java JNI native
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: ${{ matrix.artifact_name }}
           path: native-out/
           retention-days: 7
 
-  # Build the fat JAR with all 5 platform natives embedded. The
-  # JAR is the publishable artifact; consumers
-  # `mvn install fyi.oxide:pdf-oxide:0.3.53` and it just works on
-  # any supported platform via NativeLoader's UUID-suffix extraction.
+  # Build the thin Java jar and stage the natives as release assets.
+  #
+  # The jar carries the classes, both license texts and natives.sha256: the
+  # SHA-256 of every platform's library. It carries no library. On first use
+  # NativeLoader downloads the one for its platform from this release
+  # (`pdf_oxide_jni-<classifier><ext>`), loads it only if its digest matches,
+  # and caches it per version. scripts/stage_jvm_natives.py writes the digest
+  # table, the release assets and the per-platform classifier jars from the
+  # same five files, so they cannot disagree. The fat jar was ~52 MB per
+  # release on Maven Central; this one is classes only.
   package-java-jar:
-    name: Package Java fat JAR
+    name: Package Java jar and JVM native assets
     needs: [validate, build-java-native]
+    timeout-minutes: 90
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 11 (build floor)
-        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: 'temurin'
           java-version: '11'
 
       - name: Cache Maven local repository
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.m2/repository
           key: maven-${{ runner.os }}-${{ hashFiles('java/pom.xml') }}
 
-      # Pull each per-arch native into the resource tree the NativeLoader
-      # looks at. Each download-artifact step extracts the artifact's
-      # contents (which already include the {OS}/{ARCH}/ subdirectory
-      # prefix per build-java-native's artifact layout).
-      - name: Download Linux x86_64 native
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      # Each build-java-native artifact holds its library under the
+      # {OS}/{ARCH}/ directory NativeLoader uses. They are collected outside
+      # the Maven tree, so no library can reach the jar.
+      - name: Download the platform natives
+        uses: ./.github/actions/download-artifact-retry
         with:
-          name: java-native-linux-x86_64
-          path: java/src/main/resources/fyi/oxide/pdf/native/
+          pattern: java-native-*
+          path: jvm-natives
+          merge-multiple: true
 
-      - name: Download Linux aarch64 native
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: java-native-linux-aarch64
-          path: java/src/main/resources/fyi/oxide/pdf/native/
-
-      - name: Download macOS x86_64 native
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: java-native-macos-x86_64
-          path: java/src/main/resources/fyi/oxide/pdf/native/
-
-      - name: Download macOS aarch64 native
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: java-native-macos-aarch64
-          path: java/src/main/resources/fyi/oxide/pdf/native/
-
-      - name: Download Windows x86_64 native
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: java-native-windows-x86_64
-          path: java/src/main/resources/fyi/oxide/pdf/native/
-
-      - name: Verify all 5 natives staged
-        shell: bash
+      - name: Stage the digest table, release assets and classifier jars
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          cd java/src/main/resources/fyi/oxide/pdf/native
-          tree . || find . -type f
-          for path in Linux/x86_64/libpdf_oxide_jni.so \
-                      Linux/aarch64/libpdf_oxide_jni.so \
-                      Mac/x86_64/libpdf_oxide_jni.dylib \
-                      Mac/aarch64/libpdf_oxide_jni.dylib \
-                      Windows/x86_64/pdf_oxide_jni.dll; do
-            [ -f "$path" ] || { echo "::error::missing $path"; exit 1; }
-          done
+          python3 scripts/stage_jvm_natives.py --version "${RELEASE_VERSION}" \
+            --natives-dir jvm-natives --require-all \
+            --digests java/src/main/resources/fyi/oxide/pdf/native/natives.sha256 \
+            --assets jvm-release-assets \
+            --classifier-jars java-native-classifiers \
+            --license-dir .
 
       - name: mvn package (skip the dev rust-maven-plugin trigger)
         working-directory: java
         run: mvn -B -P!dev -DskipTests package
 
-      - name: Verify fat JAR
+      - name: Verify the jar carries the digest table and no native library
         shell: bash
         working-directory: java
         run: |
@@ -682,28 +771,62 @@ jobs:
           shopt -s nullglob
           jars=(target/pdf-oxide-*.jar)
           shopt -u nullglob
+          jars=("${jars[@]/*-sources.jar}")
+          jars=("${jars[@]/*-javadoc.jar}")
+          jars=(${jars[@]})
           [ "${#jars[@]}" -eq 1 ] || { echo "::error::expected exactly one target/pdf-oxide-*.jar, found: ${jars[*]:-<none>}"; exit 1; }
           JAR="${jars[0]}"
-          for arch in Linux/x86_64 Linux/aarch64 Mac/x86_64 Mac/aarch64 Windows/x86_64; do
-            jar tf "$JAR" | grep -q "fyi/oxide/pdf/native/$arch/" \
-              || { echo "::error::missing arch in JAR: $arch"; exit 1; }
+          if jar tf "$JAR" | grep -E '\.(so|dylib|dll)$'; then
+            echo "::error::$JAR carries a native library; the jar must be classes only"
+            exit 1
+          fi
+          jar tf "$JAR" | grep -qx "fyi/oxide/pdf/native/natives.sha256" \
+            || { echo "::error::$JAR has no fyi/oxide/pdf/native/natives.sha256"; exit 1; }
+          cmp <(unzip -p "$JAR" fyi/oxide/pdf/native/natives.sha256) ../jvm-release-assets/pdf_oxide_jni.sha256 \
+            || { echo "::error::the jar's digest table differs from the release's"; exit 1; }
+          for lic in LICENSE-MIT LICENSE-APACHE; do
+            jar tf "$JAR" | grep -qx "META-INF/$lic" \
+              || { echo "::error::missing META-INF/$lic in JAR"; exit 1; }
           done
-          echo "::notice::Fat JAR validated: $JAR ($(stat -c%s "$JAR") bytes)"
+          echo "::notice::Thin JAR validated: $JAR ($(stat -c%s "$JAR") bytes, no native library)"
 
-      - name: Upload fat JAR
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - name: Upload Java jar
+        uses: ./.github/actions/upload-artifact-retry
         with:
-          name: java-jar-fat
+          name: java-jar
           path: java/target/pdf-oxide-*.jar
           retention-days: 30
 
+      - name: Upload JVM release assets
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: jvm-release-assets
+          path: jvm-release-assets/
+          retention-days: 7
+
+      - name: Upload JVM natives digest table
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: jvm-natives-digest
+          path: java/src/main/resources/fyi/oxide/pdf/native/natives.sha256
+          retention-days: 7
+
+      - name: Upload native classifier jars
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: java-native-classifiers
+          path: java-native-classifiers/
+          retention-days: 7
+
   # Publish to Maven Central via the post-OSSRH central-publishing-
-  # maven-plugin. `autoPublish=false` per pom.xml + the release-gate
-  # convention: the upload reaches VALIDATED state, then a human
-  # flips the Publish button in the Central Portal UI.
+  # maven-plugin. pom.xml sets `autoPublish=true` and
+  # `waitUntil=published`: the deploy releases the bundle and waits until
+  # Central has published it, so this job succeeds only once it is live.
+  # The release gate is the tag, as for every other registry.
   publish-maven:
     name: Publish to Maven Central
-    needs: [package-java-jar, create-release]
+    needs: [validate, package-java-jar, create-release]
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     # Same convention as publish-npm / publish-pypi / publish-nuget:
     # gated by the manual workflow_dispatch input + the maintainer
@@ -713,7 +836,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 11
-        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: 'temurin'
           java-version: '11'
@@ -725,40 +848,87 @@ jobs:
           gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
           gpg-passphrase: MAVEN_GPG_PASSPHRASE
 
-      - name: Download fat JAR
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      # `mvn deploy` rebuilds the jar, so it gets the same digest table the
+      # release assets were hashed into — and still no native library.
+      - name: Download the natives digest table
+        uses: ./.github/actions/download-artifact-retry
         with:
-          name: java-jar-fat
-          path: java/target/
-
-      # Re-stage natives so mvn deploy can produce sources/javadoc/JAR
-      # outputs the deployer expects (Central Portal validates the
-      # full bundle: JAR + sources + javadoc + .asc + .md5/.sha1).
-      - name: Re-download all platform natives
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: java-native-*
+          name: jvm-natives-digest
           path: java/src/main/resources/fyi/oxide/pdf/native/
-          merge-multiple: true
 
-      - name: mvn deploy to Central Portal (autoPublish=true)
+      # Classifier jars (one platform's library each) go to Central only on a
+      # minor release, or when the dispatch asks for them: at ~10 MB each they
+      # are what Central's monthly byte quota is spent on. Every release has
+      # the libraries as GitHub Release assets, which the loader downloads.
+      - name: Decide whether the classifier jars go to Central
+        id: classifiers
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          FORCE: ${{ github.event.inputs.java_native_classifiers }}
+        run: |
+          if [[ "${RELEASE_VERSION}" =~ ^[0-9]+\.[0-9]+\.0$ ]] || [ "${FORCE}" = "true" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::${RELEASE_VERSION}: the native classifier jars are published to Central"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::${RELEASE_VERSION}: classes-only jar; natives are release assets"
+          fi
+
+      - name: Download native classifier jars
+        if: steps.classifiers.outputs.publish == 'true'
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: java-native-classifiers
+          path: java/target/native-classifiers/
+
+      - name: Check the Central size budget
+        # The Central Portal's free tier counts bytes per month. The thin
+        # jar must stay classes-only (a library swept back in would put the
+        # release over the quota again); with classifier jars the whole
+        # bundle has its own, larger, budget.
+        shell: bash
+        working-directory: java
+        env:
+          WITH_CLASSIFIERS: ${{ steps.classifiers.outputs.publish }}
+        run: |
+          set -euo pipefail
+          mvn -B -P!dev -DskipTests package
+          JAR=$(ls target/pdf-oxide-*.jar | grep -v -e '-sources' -e '-javadoc' -e '-linux-' -e '-osx-' -e '-windows-')
+          size=$(stat -c%s "$JAR")
+          echo "thin jar: $JAR, $size bytes"
+          if [ "$size" -gt $((5 * 1024 * 1024)) ]; then
+            echo "::error::$JAR is $size bytes, over the 5 MiB thin-jar budget; a native library got in"
+            exit 1
+          fi
+          if [ "${WITH_CLASSIFIERS}" = "true" ]; then
+            total=$(cat target/native-classifiers/*.jar "$JAR" | wc -c)
+            echo "bundle with classifier jars: $total bytes"
+            if [ "$total" -gt $((70 * 1024 * 1024)) ]; then
+              echo "::error::the Central bundle is $total bytes, over the 70 MiB budget"
+              exit 1
+            fi
+          fi
+
+      - name: mvn deploy to Central Portal (published automatically)
         working-directory: java
         env:
           MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
           MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+          WITH_CLASSIFIERS: ${{ steps.classifiers.outputs.publish }}
         run: |
           # `release` profile turns on GPG signing + central-publishing-
-          # maven-plugin, configured in pom.xml with autoPublish=true and
-          # waitUntil=published: the step returns only once the version is
-          # live on Central, so a green job here means it is downloadable.
-          # The human gate is the tag, as it is for the other registries.
-          mvn -B -P!dev -Prelease -DskipTests deploy
+          # maven-plugin with `autoPublish=true` per pom.xml: the
+          # deployment is published without a manual step.
+          # `native-classifiers` attaches the per-platform jars.
+          profiles='-Prelease'
+          if [ "${WITH_CLASSIFIERS}" = "true" ]; then
+            profiles='-Prelease,native-classifiers'
+          fi
+          mvn -B -P!dev "${profiles}" -DskipTests deploy
 
       - name: Notice — published to Maven Central
-        run: |
-          echo "::notice::Java JAR published to Maven Central (autoPublish, waitUntil=published)."
-          echo "::notice::Verify: https://repo1.maven.org/maven2/fyi/oxide/pdf-oxide/"
+        run: echo "::notice::fyi.oxide:pdf-oxide is published to Maven Central."
 
   # Package per-platform Go FFI tarballs as GitHub Release assets.
   #
@@ -771,12 +941,13 @@ jobs:
   package-go-ffi:
     name: Package Go FFI release assets
     needs: [validate, build-native-libs]
+    timeout-minutes: 90
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download all native-lib artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           pattern: native-*
           path: native-libs
@@ -847,7 +1018,7 @@ jobs:
           ls -lh "$OUT/"
 
       - name: Upload go-ffi assets artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: go-ffi-assets
           path: |
@@ -865,11 +1036,12 @@ jobs:
   tag-go-module:
     name: Tag Go module
     needs: [validate, create-release]
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     # Restricted to full releases (no `-rc.1`-style prereleases), matching
     # verify-go-install. Tagging a Go module drops the tag on module-proxy /
     # sum.golang.org in minutes, and we don't want RC tags polluting that.
-    # #515 hard-gate: a pull_request (PR dry-run) can NEVER publish;
+    # hard-gate: a pull_request (PR dry-run) can NEVER publish;
     # only a real tag push, or workflow_dispatch with publish=true.
     if: ${{ !contains(needs.validate.outputs.version, '-') && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     permissions:
@@ -880,8 +1052,11 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push go/v<version> tag
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          VERSION="${{ needs.validate.outputs.version }}"
+          VERSION="${RELEASE_VERSION}"
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
@@ -893,7 +1068,7 @@ jobs:
           # Tag the commit that validate.yml resolved to — same SHA that
           # produced the release assets, so `go install @v${VERSION}`
           # downloads source that matches the FFI on the release.
-          git tag "go/v${VERSION}" "${{ github.sha }}"
+          git tag "go/v${VERSION}" "${COMMIT_SHA}"
           git push origin "go/v${VERSION}"
 
   # Local path verification that the Go module builds correctly against the
@@ -904,8 +1079,9 @@ jobs:
   verify-go-install:
     name: Verify Go build (${{ matrix.os }})
     needs: [validate, package-go-ffi]
+    timeout-minutes: 30
     runs-on: ${{ matrix.os }}
-    # #515 hard-gate: a pull_request (PR dry-run) can NEVER publish;
+    # hard-gate: a pull_request (PR dry-run) can NEVER publish;
     # only a real tag push, or workflow_dispatch with publish=true.
     if: ${{ !contains(needs.validate.outputs.version, '-') && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     strategy:
@@ -916,12 +1092,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.22'
+          go-version: '1.27.5'
 
       - name: Download go-ffi assets
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           name: go-ffi-assets
           path: go-ffi-assets
@@ -929,6 +1105,8 @@ jobs:
       - name: Verify checksum + extract FFI asset
         id: extract
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euxo pipefail
           # Detect the runner architecture — macos-latest transitioned
@@ -948,22 +1126,23 @@ jobs:
           # between the .tar.gz and .sha256 we publish.
           (cd go-ffi-assets && shasum -a 256 -c "${asset}.sha256")
 
-          mkdir -p "$HOME/.pdf_oxide/v${{ needs.validate.outputs.version }}"
-          tar -C "$HOME/.pdf_oxide/v${{ needs.validate.outputs.version }}" \
+          mkdir -p "$HOME/.pdf_oxide/v${RELEASE_VERSION}"
+          tar -C "$HOME/.pdf_oxide/v${RELEASE_VERSION}" \
               -xzf "go-ffi-assets/$asset"
-          echo "install_dir=$HOME/.pdf_oxide/v${{ needs.validate.outputs.version }}" >> "$GITHUB_OUTPUT"
-          echo "lib_dir=$HOME/.pdf_oxide/v${{ needs.validate.outputs.version }}/lib/$goarch_dir" >> "$GITHUB_OUTPUT"
+          echo "install_dir=$HOME/.pdf_oxide/v${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "lib_dir=$HOME/.pdf_oxide/v${RELEASE_VERSION}/lib/$goarch_dir" >> "$GITHUB_OUTPUT"
 
       - name: Build local consumer with replace directive
         shell: bash
         env:
+          LIB_DIR: ${{ steps.extract.outputs.lib_dir }}
           CGO_CFLAGS: -I${{ steps.extract.outputs.install_dir }}/include
         run: |
           set -euxo pipefail
 
           case "${{ matrix.os }}" in
-            ubuntu-latest) CGO_LDFLAGS="${{ steps.extract.outputs.lib_dir }}/libpdf_oxide.a -lm -lpthread -ldl -lrt -lgcc_s -lutil -lc" ;;
-            macos-latest)  CGO_LDFLAGS="${{ steps.extract.outputs.lib_dir }}/libpdf_oxide.a -framework CoreFoundation -framework Security -framework SystemConfiguration -liconv -lresolv" ;;
+            ubuntu-latest) CGO_LDFLAGS="${LIB_DIR}/libpdf_oxide.a -lm -lpthread -ldl -lrt -lgcc_s -lutil -lc" ;;
+            macos-latest)  CGO_LDFLAGS="${LIB_DIR}/libpdf_oxide.a -framework CoreFoundation -framework Security -framework SystemConfiguration -liconv -lresolv" ;;
           esac
           export CGO_LDFLAGS
 
@@ -1002,7 +1181,7 @@ jobs:
           unset LD_LIBRARY_PATH DYLD_LIBRARY_PATH
           ./verify
 
-  # Build Node.js native addon — one .node file per matrix row (#335).
+  # Build Node.js native addon — one .node file per matrix row.
   #
   # Each row downloads the Rust staticlib artifact for its target, stages it
   # at <repo>/lib/ where js/binding.gyp expects it, runs `node-gyp rebuild` to
@@ -1012,6 +1191,7 @@ jobs:
   build-nodejs:
     name: Build Node.js (${{ matrix.triple }})
     needs: [validate, build-native-libs]
+    timeout-minutes: 90
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -1062,12 +1242,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Download Rust staticlib artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           name: ${{ matrix.native_artifact }}
           path: lib/
@@ -1134,7 +1314,7 @@ jobs:
           echo "OK — .node architecture matches expected '${{ matrix.expected_arch }}'"
 
       - name: Upload .node artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: nodejs-${{ matrix.triple }}
           path: js/build/Release/pdf_oxide.node
@@ -1144,52 +1324,82 @@ jobs:
   build-csharp:
     name: Build C# NuGet
     needs: [validate, build-native-libs]
+    timeout-minutes: 90
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          # #333 targets net8.0 + net10.0, so both SDKs must be present for
-          # `dotnet pack` to emit both TFM outputs.
-          dotnet-version: |
-            8.0.x
-            10.0.x
+          # The package targets net10.0, the current LTS (net8.0 left
+          # support on 2026-11-10).
+          dotnet-version: '10.0.x'
 
       - name: Download all native libraries
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           pattern: native-*
           path: native-libs
 
       - name: Stage native libraries for NuGet
+        shell: bash
         run: |
-          # Copy each platform's native lib to the expected target/ paths
+          # Copy each platform's native lib to the expected target/ paths.
+          # A missing artifact must fail here: the csproj packs only the
+          # files that exist, so a skipped copy would publish a package
+          # with no native library for that runtime.
+          set -euo pipefail
           mkdir -p target/release
           mkdir -p target/aarch64-unknown-linux-gnu/release
           mkdir -p target/aarch64-apple-darwin/release
           mkdir -p target/aarch64-pc-windows-msvc/release
 
           # x64 libraries go to target/release/
-          cp native-libs/native-linux-x86_64/libpdf_oxide.so target/release/ 2>/dev/null || true
-          cp native-libs/native-macos-x86_64/libpdf_oxide.dylib target/release/ 2>/dev/null || true
-          cp native-libs/native-windows-x86_64/pdf_oxide.dll target/release/ 2>/dev/null || true
+          cp native-libs/native-linux-x86_64/libpdf_oxide.so target/release/
+          cp native-libs/native-macos-x86_64/libpdf_oxide.dylib target/release/
+          cp native-libs/native-windows-x86_64/pdf_oxide.dll target/release/
 
           # ARM64 libraries go to cross-compilation target paths
-          cp native-libs/native-linux-aarch64/libpdf_oxide.so target/aarch64-unknown-linux-gnu/release/ 2>/dev/null || true
-          cp native-libs/native-macos-aarch64/libpdf_oxide.dylib target/aarch64-apple-darwin/release/ 2>/dev/null || true
-          cp native-libs/native-windows-aarch64/pdf_oxide.dll target/aarch64-pc-windows-msvc/release/ 2>/dev/null || true
+          cp native-libs/native-linux-aarch64/libpdf_oxide.so target/aarch64-unknown-linux-gnu/release/
+          cp native-libs/native-macos-aarch64/libpdf_oxide.dylib target/aarch64-apple-darwin/release/
+          cp native-libs/native-windows-aarch64/pdf_oxide.dll target/aarch64-pc-windows-msvc/release/
 
           echo "=== Staged native libraries ==="
           find target -name "*.so" -o -name "*.dylib" -o -name "*.dll" | sort
 
       - name: Build NuGet package
         working-directory: csharp/PdfOxide
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          dotnet pack -c Release -o ../../nuget-out /p:Version=${{ needs.validate.outputs.version }}
+          dotnet pack -c Release -o ../../nuget-out /p:Version=${RELEASE_VERSION}
 
-      - name: Verify NativeAOT publish (#333)
+      - name: Verify every runtime's native library is packed
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          pkgs=(nuget-out/*.nupkg)
+          shopt -u nullglob
+          [ "${#pkgs[@]}" -eq 1 ] || { echo "::error::expected exactly one nuget-out/*.nupkg, found: ${pkgs[*]:-<none>}"; exit 1; }
+          listing=$(unzip -Z1 "${pkgs[0]}")
+          missing=0
+          for path in runtimes/win-x64/native/pdf_oxide.dll \
+                      runtimes/win-arm64/native/pdf_oxide.dll \
+                      runtimes/linux-x64/native/libpdf_oxide.so \
+                      runtimes/linux-arm64/native/libpdf_oxide.so \
+                      runtimes/osx-x64/native/libpdf_oxide.dylib \
+                      runtimes/osx-arm64/native/libpdf_oxide.dylib; do
+            if ! grep -qxF "$path" <<<"$listing"; then
+              echo "::error::${pkgs[0]} is missing $path"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ]
+          echo "::notice::all six runtimes packed in ${pkgs[0]}"
+
+      - name: Verify NativeAOT publish
         working-directory: csharp/PdfOxide
         shell: bash
         run: |
@@ -1213,8 +1423,8 @@ jobs:
           # emits `fixed byte*` pinning for every `string` parameter in the
           # generated P/Invoke stub, which requires unsafe codegen even
           # though no user-visible unsafe code is involved (SYSLIB1062).
-          PDF_OXIDE_PROJ="$PWD/PdfOxide.csproj"
-          PDF_OXIDE_SO="$(realpath "$PWD/../../target/release/libpdf_oxide.so")"
+          csproj_path="$PWD/PdfOxide.csproj"
+          native_so="$(realpath "$PWD/../../target/release/libpdf_oxide.so")"
           AOT_DIR="$(mktemp -d)"
           mkdir -p "$AOT_DIR/AotSmoke"
           cat > "$AOT_DIR/AotSmoke/AotSmoke.csproj" <<EOT
@@ -1229,7 +1439,7 @@ jobs:
               <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
             </PropertyGroup>
             <ItemGroup>
-              <ProjectReference Include="${PDF_OXIDE_PROJ}" />
+              <ProjectReference Include="${csproj_path}" />
             </ItemGroup>
           </Project>
           EOT
@@ -1245,15 +1455,15 @@ jobs:
           dotnet publish "$AOT_DIR/AotSmoke/AotSmoke.csproj" \
             -c Release -r linux-x64 -o "$AOT_DIR/out"
           # C# still uses dynamic P/Invoke against libpdf_oxide.so at
-          # runtime (the staticlib path from #334 is Go-only), so stage
+          # runtime (the staticlib path from an earlier report is Go-only), so stage
           # the Linux cdylib next to the AOT binary before we execute it.
-          cp "$PDF_OXIDE_SO" "$AOT_DIR/out/"
+          cp "$native_so" "$AOT_DIR/out/"
           # Run the AOT-compiled binary — no .NET runtime required.
           env -i PATH=/usr/bin:/bin "$AOT_DIR/out/AotSmoke" \
             || { echo "AOT smoke test failed"; exit 1; }
 
       - name: Upload NuGet package
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: nuget-package
           path: nuget-out/*.nupkg
@@ -1263,23 +1473,24 @@ jobs:
   generate-python-stubs:
     name: Generate Python type stubs
     needs: validate
+    timeout-minutes: 90
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
 
       - name: Install uv
-        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Generate type stubs
         run: uvx rylai -o python/pdf_oxide/
 
       - name: Upload type stubs
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: python-type-stubs
           path: python/pdf_oxide/*.pyi
@@ -1289,6 +1500,7 @@ jobs:
   build-python-wheels:
     name: Build Python wheels (${{ matrix.target }})
     needs: [validate, generate-python-stubs]
+    timeout-minutes: 90
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -1334,19 +1546,20 @@ jobs:
           tool-cache: 'false'
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
           target: ${{ matrix.target }}
+          build-warnings: warn
 
       - name: Install uv
-        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Install maturin
         run: uv pip install --system maturin
@@ -1358,7 +1571,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 install -y gcc-aarch64-linux-gnu
 
       - name: Download type stubs
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           name: python-type-stubs
           path: python/pdf_oxide/
@@ -1367,15 +1580,15 @@ jobs:
       # produced .whl is tagged manylinux_2_28 (glibc ≥ 2.28). This covers
       # AL2023 / AWS Lambda Python (glibc 2.34), RHEL 8, Ubuntu 20.04,
       # Debian 11. Building directly on ubuntu-latest tags wheels with the
-      # runner's glibc (2_35+) and locks those distros out — see PR #463
+      # runner's glibc (2_35+) and locks those distros out.
       # comment thread on 0.3.42/0.3.43 install failure on Lambda Python.
-      # Feature set matches python.yml CI exactly: `python,ocr,barcodes`.
+      # Feature set matches python.yml CI exactly: `python,ocr-ort,barcodes`.
       # Previously the published wheel only carried `python`, so PyPI users
       # got a Python wheel without OCR even though CI tested the OCR path.
       # v0.3.52 enabled OCR for Node / Go / C# prebuilts; Python was missed
-      # — this restores parity. OCR users still need the runtime onnxruntime
-      # Python wheel via `pip install pdf_oxide[ocr]`, per the existing
-      # `[project.optional-dependencies] ocr` declaration in pyproject.toml.
+      # — this restores parity. The wheel is built with `ocr-ort`: it uses the
+      # onnxruntime wheel when installed (`pip install pdf_oxide[ocr]`) and
+      # falls back to the built-in pure-Rust backend when it is not.
       # FIPS Python builds opt out via release-fips.yml's
       # `--no-default-features --features python,fips,icc` (no ocr listed).
       - name: Build wheels (linux glibc — manylinux_2_28)
@@ -1384,32 +1597,66 @@ jobs:
         with:
           target: ${{ matrix.target }}
           manylinux: '2_28'
-          args: --release --features python,ocr,barcodes --out dist
+          args: --release --features python,ocr-ort,barcodes --out dist
+
+      # A second glibc wheel, tagged manylinux2014 (glibc ≥ 2.17), for
+      # systems older than glibc 2.28 (RHEL/CentOS 7 and their kin). pip
+      # installs the most specific tag a system supports, so a glibc 2.28+
+      # system keeps the manylinux_2_28 wheel above and only older ones take
+      # this one. Same features; on such a system `pdf_oxide[ocr]` cannot
+      # install the onnxruntime wheel (it needs glibc 2.27+), and OCR uses the
+      # built-in backend.
+      - name: Build wheels (linux glibc — manylinux2014)
+        if: runner.os == 'Linux'
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        env:
+          # The manylinux2014 aarch64 cross compiler predates the ACLE macro
+          # that ring's assembly needs; every aarch64 CPU implements ARMv8.
+          CFLAGS_aarch64_unknown_linux_gnu: ${{ matrix.target == 'aarch64-unknown-linux-gnu' && '-D__ARM_ARCH=8' || '' }}
+        with:
+          target: ${{ matrix.target }}
+          manylinux: '2014'
+          # Its own target directory: built in the same workspace as the
+          # manylinux_2_28 wheel, cargo would otherwise reuse that build's
+          # library, which links against glibc 2.28 symbols.
+          args: --release --features python,ocr-ort,barcodes --target-dir target/manylinux2014 --out dist
 
       - name: Build wheels (macOS / Windows)
         if: runner.os != 'Linux'
         shell: bash
-        run: maturin build --release --features python,ocr,barcodes --target ${{ matrix.target }} --out dist
+        run: maturin build --release --features python,ocr-ort,barcodes --target ${{ matrix.target }} --out dist
 
-      - name: Verify manylinux_2_28 tag
+      - name: Verify the manylinux_2_28 and manylinux2014 tags
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
+          for tag in manylinux_2_28 manylinux2014 manylinux_2_17; do
+            ls dist/*${tag}*.whl >/dev/null 2>&1 && echo "$tag wheel: $(ls dist/*${tag}*.whl)"
+          done
           if ! ls dist/*manylinux_2_28*.whl >/dev/null 2>&1; then
             echo "::error::Expected a manylinux_2_28 wheel for ${{ matrix.target }} but found:"
             ls -la dist/
             exit 1
           fi
-          echo "manylinux_2_28 wheel produced:"
-          ls dist/*manylinux_2_28*.whl
+          # maturin writes the 2014 wheel with the PEP 600 alias in its name
+          # (manylinux_2_17_<arch>.manylinux2014_<arch>).
+          if ! ls dist/*manylinux_2_17*.whl >/dev/null 2>&1; then
+            echo "::error::Expected a manylinux2014 (manylinux_2_17) wheel for ${{ matrix.target }} but found:"
+            ls -la dist/
+            exit 1
+          fi
+
+      - name: Check the wheels carry their type stubs
+        shell: bash
+        run: python scripts/check_wheel_stubs.py dist
 
       - name: Build sdist
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: maturin sdist --out dist
 
       - name: Upload wheels
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: ${{ matrix.artifact_name }}
           path: dist/*
@@ -1419,6 +1666,7 @@ jobs:
   build-python-wheels-musl:
     name: Build Python wheels (linux ${{ matrix.target }} musllinux)
     needs: [validate, generate-python-stubs]
+    timeout-minutes: 90
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -1428,7 +1676,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download type stubs
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           name: python-type-stubs
           path: python/pdf_oxide/
@@ -1439,18 +1687,108 @@ jobs:
           target: ${{ matrix.target }}
           manylinux: musllinux_1_2
           # Mirrors the glibc Python wheel feature set above and python.yml CI:
-          # `python,ocr,barcodes`. Without `ocr`, musl Python users (Alpine,
+          # `python,ocr-ort,barcodes`. Without `ocr`, musl Python users (Alpine,
           # distroless-musl images) cannot use OCR at all.
-          args: --release --features python,ocr,barcodes --out dist
+          args: --release --features python,ocr-ort,barcodes --out dist
+
+      - name: Check the wheels carry their type stubs
+        shell: bash
+        run: python3 scripts/check_wheel_stubs.py dist
 
       - name: Upload wheels
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: wheels-linux-${{ matrix.target }}-musl
           path: dist/*
           retention-days: 7
 
   # Create GitHub Release
+  # Every artifact carries the license texts. The library is MIT or
+  # Apache-2.0, and both require their text to go with the software; a wheel,
+  # tarball, gem or jar packaged without them was published three times
+  # before this check. Runs on the pull-request dry run too, so a package
+  # that lost them fails before a tag. Publishing waits on it through
+  # create-release.
+  license-texts:
+    name: Every artifact carries the license texts
+    needs: [build-binaries, build-wasm, build-native-libs, package-java-jar, build-nodejs, build-csharp, package-go-ffi, build-python-wheels, build-python-wheels-musl, build-ruby-gems, build-ruby-source-gem]
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download all artifacts
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          path: artifacts
+
+      # The crate is packaged at publish time; its file list is what
+      # `cargo publish` uploads.
+      - name: The crate lists both license texts
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=$(cargo package --list --allow-dirty)
+          for f in LICENSE-MIT LICENSE-APACHE; do
+            grep -qx "$f" <<<"$files" || { echo "the crate does not list $f"; exit 1; }
+          done
+
+      - name: Every built archive carries both license texts
+        run: python3 scripts/check_artifact_licenses.py artifacts
+
+  speed-claim:
+    name: Speed claims against PyMuPDF hold
+    # README.md states speed ratios against PyMuPDF. This re-measures each
+    # one, by the method and on the pinned public corpus that
+    # benchmarks/speed_claims.json records, and fails the release when the
+    # measured median falls below a stated ratio (less the file's tolerance),
+    # when README.md no longer quotes a claim, or when the installed PyMuPDF
+    # is not the version the claims were stated against.
+    needs: validate
+    if: ${{ github.event_name != 'pull_request' }}
+    timeout-minutes: 120
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check out the pinned corpus
+        run: |
+          set -euo pipefail
+          url=$(python3 -c "import json; print(json.load(open('benchmarks/speed_claims.json'))['corpus']['url'])")
+          commit=$(python3 -c "import json; print(json.load(open('benchmarks/speed_claims.json'))['corpus']['commit'])")
+          git init -q "$RUNNER_TEMP/corpus"
+          git -C "$RUNNER_TEMP/corpus" fetch -q --depth 1 "$url" "$commit"
+          git -C "$RUNNER_TEMP/corpus" checkout -q FETCH_HEAD
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          build-warnings: warn
+
+      - name: Build and install this release's Python package, and the pinned PyMuPDF
+        run: |
+          set -euo pipefail
+          python -m pip install maturin
+          maturin build --release --features python --out dist
+          version=$(python3 -c "import json; print(json.load(open('benchmarks/speed_claims.json'))['competitor']['version'])")
+          python -m pip install dist/*.whl "pymupdf==$version"
+
+      - name: The gate's own logic
+        run: python -m unittest scripts/test_check_speed_claim.py
+
+      - name: Re-measure the stated ratios
+        run: python scripts/check_speed_claim.py --corpus "$RUNNER_TEMP/corpus"
+
   create-release:
     name: Create GitHub Release
     # verify-go-install gates the Go flow end-to-end (checksum match,
@@ -1458,41 +1796,80 @@ jobs:
     # publish the release, so a broken .a or a stale cgo_dev.go can't leak
     # into a tagged release. For prereleases (`-rc.1` etc.) verify-go-install
     # is skipped; `always() && result != failure` lets the release proceed.
-    needs: [validate, build-binaries, build-python-wheels, build-python-wheels-musl, build-wasm, build-native-libs, build-nodejs, build-csharp, package-go-ffi, verify-go-install]
-    # #515 hard-gate: create-release publishes a GitHub Release (mutating)
+    needs: [validate, build-binaries, build-python-wheels, build-python-wheels-musl, build-wasm, build-native-libs, build-nodejs, build-csharp, package-go-ffi, verify-go-install, license-texts, speed-claim, package-java-jar]
+    # hard-gate: create-release publishes a GitHub Release (mutating)
     # — never on a pull_request dry-run; only a real tag / dispatch+publish.
-    if: ${{ always() && needs.verify-go-install.result != 'failure' && needs.package-go-ffi.result == 'success' && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
+    if: ${{ always() && needs.verify-go-install.result != 'failure' && needs.package-go-ffi.result == 'success' && needs.license-texts.result == 'success' && needs.speed-claim.result == 'success' && needs.package-java-jar.result == 'success' && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # The build-provenance attestation of the JVM natives: signed through
+      # the job's OIDC token, stored by GitHub's attestation API.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download all artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           path: artifacts
 
       - name: Organize release files
         run: |
           mkdir -p release-files
-          find artifacts -type f \( -name "*.tar.gz" -o -name "*.tar.gz.sha256" -o -name "*.zip" -o -name "*.whl" -o -name "*.deb" -o -name "*.nupkg" \) -exec cp {} release-files/ \;
+          find artifacts -type f \( -name "*.tar.gz" -o -name "*.tar.gz.sha256" -o -name "*.zip" -o -name "*.zip.sha256" -o -name "*.whl" -o -name "*.deb" -o -name "*.nupkg" \) -exec cp {} release-files/ \;
+          # The JVM natives NativeLoader downloads, and their digest table
+          # (the same text the Java jar carries).
+          cp artifacts/jvm-release-assets/* release-files/
+          ( cd release-files && sha256sum -c pdf_oxide_jni.sha256 )
+          # The per-platform classifier jars, for offline installs of a release
+          # whose jars are not on Maven Central (every release but X.Y.0).
+          cp artifacts/java-native-classifiers/pdf-oxide-*.jar release-files/
           echo "=== Release files ==="
           ls -lh release-files/
 
+      # The PHP, Dart and Julia installers download the per-platform
+      # `libpdf_oxide-<tag>-<platform>.tar.gz` archives and refuse any whose
+      # SHA-256 does not match this manifest, so it is computed here from the
+      # exact files being uploaded. The script fails if any shipped platform
+      # has no archive, which stops the release rather than publishing a
+      # manifest an installer would reject.
+      - name: Generate native-library checksum manifest
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          python3 scripts/generate_native_manifest.py --version "v${RELEASE_VERSION}" --dir release-files
+          cat release-files/native-manifest.json
+
+      # A signed statement that these files were built by this workflow run,
+      # checkable with `gh attestation verify <file> --repo yfedoseev/pdf_oxide`.
+      # The loader's own check is the SHA-256 the jar carries.
+      - name: Attest the JVM natives
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-files/pdf_oxide_jni-*
+            release-files/pdf-oxide-*.jar
+
       - name: Extract release notes from CHANGELOG
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
           chmod +x .github/scripts/extract-release-notes.sh
-          .github/scripts/extract-release-notes.sh "${{ needs.validate.outputs.version }}"
+          .github/scripts/extract-release-notes.sh "${RELEASE_VERSION}"
 
       - name: Read release title
         id: title
-        # Defense-in-depth (issue #506): the extract script already fails
+        # Defense-in-depth: the extract script already fails
         # loudly on a missing/stale subtitle, but re-validate the title shape
         # here so a script regression can never publish a bare or wrong title.
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
           TITLE="$(cat release-title.txt)"
-          VERSION="${{ needs.validate.outputs.version }}"
+          VERSION="${RELEASE_VERSION}"
           PREFIX="v${VERSION} | "
           if [ "${TITLE#"$PREFIX"}" = "$TITLE" ]; then
             echo "::error::Release title '$TITLE' does not start with expected prefix '${PREFIX}'. Check the '> subtitle' under '## [$VERSION]' in CHANGELOG.md." >&2
@@ -1505,7 +1882,7 @@ jobs:
           echo "title=$TITLE" >> "$GITHUB_OUTPUT"
 
       - name: Create release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           name: ${{ steps.title.outputs.title }}
           body_path: release-notes.md
@@ -1515,7 +1892,7 @@ jobs:
           fail_on_unmatched_files: false
 
       - name: Install cargo-cyclonedx
-        uses: taiki-e/install-action@84f5ac3124727fb3d284d4d22ee9ab3654fd09a6 # v2.87.7
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-cyclonedx
 
@@ -1525,19 +1902,21 @@ jobs:
       - name: Upload SBOM to release
         # --clobber overwrites an existing asset of the same name instead of
         # erroring, so a `gh run rerun --failed` of Create GitHub Release stays
-        # idempotent and does not cascade-skip the publish jobs (#548). Matches
+        # idempotent and does not cascade-skip the publish jobs. Matches
         # the overwrite behaviour softprops/action-gh-release already uses for
         # the main release assets.
-        run: gh release upload "${{ github.ref_name }}" sbom.cdx.json --clobber
+        run: gh release upload "${REF_NAME}" sbom.cdx.json --clobber
         env:
+          REF_NAME: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
 
   # Publish to crates.io (optional)
   publish-crates:
     name: Publish to crates.io
     needs: [validate, create-release]
+    timeout-minutes: 30
     runs-on: ubuntu-latest
-    # #515 hard-gate: a pull_request (PR dry-run) can NEVER publish;
+    # hard-gate: a pull_request (PR dry-run) can NEVER publish;
     # only a real tag push, or workflow_dispatch with publish=true.
     if: ${{ !contains(needs.validate.outputs.version, '-') && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     environment:
@@ -1549,17 +1928,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Verify crates.io readiness
         run: cargo publish -p pdf_oxide --dry-run
 
       - name: Publish to crates.io
         run: |
-          V="${{ needs.validate.outputs.version }}"
+          V="${RELEASE_VERSION}"
           for crate in pdf_oxide pdf_oxide_cli pdf_oxide_mcp; do
             # --retry covers transient network/DNS/5xx blips but NOT a 404
             # (no --retry-all-errors), so a not-yet-published crate still
@@ -1571,14 +1951,16 @@ jobs:
             fi
           done
         env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }}
 
   # Publish to PyPI (optional)
   publish-pypi:
     name: Publish to PyPI
     needs: [validate, build-python-wheels, create-release]
+    timeout-minutes: 30
     runs-on: ubuntu-latest
-    # #515 hard-gate: a pull_request (PR dry-run) can NEVER publish;
+    # hard-gate: a pull_request (PR dry-run) can NEVER publish;
     # only a real tag push, or workflow_dispatch with publish=true.
     if: ${{ !contains(needs.validate.outputs.version, '-') && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     environment:
@@ -1587,8 +1969,16 @@ jobs:
     permissions:
       contents: read
     steps:
+      # The retry composites are local actions, read from the workspace: with
+      # no checkout the job fails at its first download with "Can't find
+      # 'action.yml'". Only .github/actions is needed here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
       - name: Download wheel artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           path: wheels
           pattern: wheels-*
@@ -1600,7 +1990,7 @@ jobs:
           ls -lh wheels/
 
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}
           packages-dir: wheels/
@@ -1610,8 +2000,9 @@ jobs:
   publish-npm:
     name: Publish to npm
     needs: [validate, build-wasm, create-release]
+    timeout-minutes: 30
     runs-on: ubuntu-latest
-    # #515 hard-gate: a pull_request (PR dry-run) can NEVER publish;
+    # hard-gate: a pull_request (PR dry-run) can NEVER publish;
     # only a real tag push, or workflow_dispatch with publish=true.
     if: ${{ !contains(needs.validate.outputs.version, '-') && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     environment:
@@ -1619,17 +2010,28 @@ jobs:
       url: https://www.npmjs.com/package/pdf-oxide-wasm
     permissions:
       contents: read
+      # npm provenance: the registry signs a statement tying the tarball to
+      # this workflow run, verified through the job's OIDC token.
+      id-token: write
     steps:
+      # The retry composites are local actions, read from the workspace: with
+      # no checkout the job fails at its first download with "Can't find
+      # 'action.yml'". Only .github/actions is needed here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
       - name: Download WASM artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           name: wasm-package
           path: wasm-out
 
       - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '20'
+          node-version: '22'
           registry-url: 'https://registry.npmjs.org'
 
       - name: List package contents
@@ -1637,25 +2039,53 @@ jobs:
           echo "=== WASM package contents ==="
           ls -lh wasm-out/
 
+      # npm answers an unauthorised publish with E404, not E403, so a bad
+      # token reads like a missing package. Try the token first, and say
+      # what a refusal means if the registry still refuses.
+      - name: Check the npm publish credential
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "::error::the NPM_TOKEN secret is empty or not set; add a granular access token with read and write (publish) rights on pdf-oxide and pdf-oxide-wasm (see docs/RELEASING-bindings.md, One-time registry setup)"
+            exit 1
+          fi
+          if ! who=$(npm whoami 2>&1); then
+            echo "::error::npm does not accept the NPM_TOKEN secret (${who}); it is expired, revoked or not an npm token. Replace it with a granular access token with publish rights on pdf-oxide and pdf-oxide-wasm"
+            exit 1
+          fi
+          echo "npm credential belongs to ${who}"
+
       - name: Publish to npm
         working-directory: wasm-out
         run: |
-          V="${{ needs.validate.outputs.version }}"
+          V="${RELEASE_VERSION}"
           PKG=$(node -p "require('./package.json').name")
           if npm view "$PKG@$V" version > /dev/null 2>&1; then
             echo "$PKG $V already on npm — skipping"
           else
-            npm publish --access public
+            set +e
+            npm publish --access public --provenance 2>&1 | tee "$RUNNER_TEMP/npm-publish.log"
+            rc=${PIPESTATUS[0]}
+            set -e
+            if [ "$rc" -ne 0 ]; then
+              if grep -qE 'E404|E403|E401' "$RUNNER_TEMP/npm-publish.log"; then
+                echo "::error::npm refused to publish $PKG $V (E404, E403 or E401). For a package that exists, npm answers an unauthorised publish with E404: the NPM_TOKEN secret lacks publish rights on $PKG. Give the token read and write access to the package (granular access token), then re-run this job"
+              fi
+              exit "$rc"
+            fi
           fi
         env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   # Publish Homebrew formula and Scoop manifest
   publish-packaging:
     name: Publish Homebrew & Scoop
     needs: [validate, create-release]
+    timeout-minutes: 30
     runs-on: ubuntu-latest
-    # #515 hard-gate: a pull_request (PR dry-run) can NEVER publish;
+    # hard-gate: a pull_request (PR dry-run) can NEVER publish;
     # only a real tag push, or workflow_dispatch with publish=true.
     if: ${{ !contains(needs.validate.outputs.version, '-') && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     environment:
@@ -1666,9 +2096,10 @@ jobs:
 
       - name: Download release archives
         env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION="${{ needs.validate.outputs.version }}"
+          VERSION="${RELEASE_VERSION}"
           mkdir -p release-archives
           cd release-archives
           gh release download "v${VERSION}" \
@@ -1679,8 +2110,10 @@ jobs:
 
       - name: Compute SHA256 hashes
         id: hashes
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          VERSION="${{ needs.validate.outputs.version }}"
+          VERSION="${RELEASE_VERSION}"
           cd release-archives
           echo "macos_arm=$(sha256sum pdf_oxide-macos-aarch64-${VERSION}.tar.gz | cut -d' ' -f1)" >> $GITHUB_OUTPUT
           echo "macos_x86=$(sha256sum pdf_oxide-macos-x86_64-${VERSION}.tar.gz | cut -d' ' -f1)" >> $GITHUB_OUTPUT
@@ -1688,29 +2121,37 @@ jobs:
           echo "windows=$(sha256sum pdf_oxide-windows-x86_64-${VERSION}.zip | cut -d' ' -f1)" >> $GITHUB_OUTPUT
 
       - name: Generate Homebrew formula
+        env:
+          HASH_LINUX_X86: ${{ steps.hashes.outputs.linux_x86 }}
+          HASH_MACOS_ARM: ${{ steps.hashes.outputs.macos_arm }}
+          HASH_MACOS_X86: ${{ steps.hashes.outputs.macos_x86 }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          VERSION="${{ needs.validate.outputs.version }}"
+          VERSION="${RELEASE_VERSION}"
           sed \
             -e "s/{{VERSION}}/${VERSION}/g" \
-            -e "s/{{SHA256_MACOS_ARM}}/${{ steps.hashes.outputs.macos_arm }}/g" \
-            -e "s/{{SHA256_MACOS_X86}}/${{ steps.hashes.outputs.macos_x86 }}/g" \
-            -e "s/{{SHA256_LINUX_X86}}/${{ steps.hashes.outputs.linux_x86 }}/g" \
+            -e "s/{{SHA256_MACOS_ARM}}/${HASH_MACOS_ARM}/g" \
+            -e "s/{{SHA256_MACOS_X86}}/${HASH_MACOS_X86}/g" \
+            -e "s/{{SHA256_LINUX_X86}}/${HASH_LINUX_X86}/g" \
             .github/templates/pdf-oxide.rb > pdf-oxide.rb
           echo "=== Generated Homebrew formula ==="
           cat pdf-oxide.rb
 
       - name: Generate Scoop manifest
+        env:
+          HASH_WINDOWS: ${{ steps.hashes.outputs.windows }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          VERSION="${{ needs.validate.outputs.version }}"
+          VERSION="${RELEASE_VERSION}"
           sed \
             -e "s/{{VERSION}}/${VERSION}/g" \
-            -e "s/{{SHA256_WINDOWS}}/${{ steps.hashes.outputs.windows }}/g" \
+            -e "s/{{SHA256_WINDOWS}}/${HASH_WINDOWS}/g" \
             .github/templates/pdf-oxide.json > pdf-oxide.json
           echo "=== Generated Scoop manifest ==="
           cat pdf-oxide.json
 
       - name: Upload packaging artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: packaging-manifests
           path: |
@@ -1720,6 +2161,7 @@ jobs:
 
       - name: Push to Homebrew tap
         env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/yfedoseev/homebrew-tap.git" tap-repo
@@ -1728,11 +2170,12 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Formula/pdf-oxide.rb
-          git commit -m "Update pdf-oxide to ${{ needs.validate.outputs.version }}"
+          git commit -m "Update pdf-oxide to ${RELEASE_VERSION}"
           git push
 
       - name: Push Scoop manifest
         env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/yfedoseev/scoop-pdf-oxide.git" scoop-repo
@@ -1741,7 +2184,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add pdf-oxide.json
-          git commit -m "Update pdf-oxide to ${{ needs.validate.outputs.version }}"
+          git commit -m "Update pdf-oxide to ${RELEASE_VERSION}"
           git push
 
   # Publish the main `pdf-oxide` package with bundled prebuilds.
@@ -1753,8 +2196,9 @@ jobs:
   publish-npm-native:
     name: Publish to npm (pdf-oxide)
     needs: [validate, build-nodejs, create-release]
+    timeout-minutes: 30
     runs-on: ubuntu-latest
-    # #515 hard-gate: a pull_request (PR dry-run) can NEVER publish;
+    # hard-gate: a pull_request (PR dry-run) can NEVER publish;
     # only a real tag push, or workflow_dispatch with publish=true.
     if: ${{ !contains(needs.validate.outputs.version, '-') && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     environment:
@@ -1762,17 +2206,20 @@ jobs:
       url: https://www.npmjs.com/package/pdf-oxide
     permissions:
       contents: read
+      # npm provenance: the registry signs a statement tying the tarball to
+      # this workflow run, verified through the job's OIDC token.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '20'
+          node-version: '22'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Download all nodejs artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           pattern: nodejs-*
           path: nodejs-artifacts
@@ -1806,38 +2253,74 @@ jobs:
         working-directory: js
         run: npm install --ignore-scripts
 
+      # npm answers an unauthorised publish with E404, not E403, so a bad
+      # token reads like a missing package. Try the token first, and say
+      # what a refusal means if the registry still refuses.
+      - name: Check the npm publish credential
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "::error::the NPM_TOKEN secret is empty or not set; add a granular access token with read and write (publish) rights on pdf-oxide and pdf-oxide-wasm (see docs/RELEASING-bindings.md, One-time registry setup)"
+            exit 1
+          fi
+          if ! who=$(npm whoami 2>&1); then
+            echo "::error::npm does not accept the NPM_TOKEN secret (${who}); it is expired, revoked or not an npm token. Replace it with a granular access token with publish rights on pdf-oxide and pdf-oxide-wasm"
+            exit 1
+          fi
+          echo "npm credential belongs to ${who}"
+
       - name: Publish to npm
         working-directory: js
         run: |
-          V="${{ needs.validate.outputs.version }}"
+          V="${RELEASE_VERSION}"
           PKG=$(node -p "require('./package.json').name")
           if npm view "$PKG@$V" version > /dev/null 2>&1; then
             echo "$PKG $V already on npm — skipping"
           else
-            npm publish --access public
+            set +e
+            npm publish --access public --provenance 2>&1 | tee "$RUNNER_TEMP/npm-publish.log"
+            rc=${PIPESTATUS[0]}
+            set -e
+            if [ "$rc" -ne 0 ]; then
+              if grep -qE 'E404|E403|E401' "$RUNNER_TEMP/npm-publish.log"; then
+                echo "::error::npm refused to publish $PKG $V (E404, E403 or E401). For a package that exists, npm answers an unauthorised publish with E404: the NPM_TOKEN secret lacks publish rights on $PKG. Give the token read and write access to the package (granular access token), then re-run this job"
+              fi
+              exit "$rc"
+            fi
           fi
         env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   # Publish C# NuGet package
   publish-nuget:
     name: Publish to NuGet
     needs: [validate, build-csharp, create-release]
+    timeout-minutes: 30
     runs-on: ubuntu-latest
-    # #515 hard-gate: a pull_request (PR dry-run) can NEVER publish;
+    # hard-gate: a pull_request (PR dry-run) can NEVER publish;
     # only a real tag push, or workflow_dispatch with publish=true.
     if: ${{ !contains(needs.validate.outputs.version, '-') && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     environment:
       name: nuget
       url: https://www.nuget.org/packages/PdfOxide
     steps:
-      - name: Setup .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+      # The retry composites are local actions, read from the workspace: with
+      # no checkout the job fails at its first download with "Can't find
+      # 'action.yml'". Only .github/actions is needed here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          dotnet-version: '8.0.x'
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
 
       - name: Download NuGet package
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           name: nuget-package
           path: nuget-out
@@ -1855,6 +2338,7 @@ jobs:
   build-ruby-gems:
     name: Build Ruby gem (${{ matrix.gem_platform }})
     needs: [validate]
+    timeout-minutes: 90
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -1871,7 +2355,7 @@ jobs:
           # macos-13 (Intel) free-tier runner pool was retired 2025-12;
           # cross-compile x86_64-apple-darwin from macos-latest (arm64).
           # The arm64 host can't load the x86_64 cdylib, but the gem
-          # build only needs the artifact present at PDF_OXIDE_CDYLIB_PATH.
+          # build only needs the artifact present at PDF_OXIDE_LIB_PATH.
           - os: macos-latest
             cargo_target: x86_64-apple-darwin
             gem_platform: x86_64-darwin
@@ -1888,24 +2372,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Ruby 3.3
-        uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
+        uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
         with:
           ruby-version: '3.3'
-          bundler: '2.6'
+          bundler: '4.1'
           working-directory: ruby
           bundler-cache: true
 
       - name: Set up Rust (target ${{ matrix.cargo_target }})
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
           target: ${{ matrix.cargo_target }}
+          build-warnings: warn
 
       - name: Build cdylib (release, target ${{ matrix.cargo_target }})
         # Mirror ruby.yml's feature set — must match the cdylib that
         # end users get when they bundle the platform-tagged gem.
-        run: cargo build --release --target ${{ matrix.cargo_target }} --lib --features ocr,rendering,signatures,barcodes,tsa-client,system-fonts
+        run: cargo rustc --release --target ${{ matrix.cargo_target }} --lib --crate-type cdylib --crate-type staticlib --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
 
       - name: Stage cdylib into ext/pdf_oxide/ (POSIX)
         if: runner.os != 'Windows'
@@ -1932,13 +2417,13 @@ jobs:
         working-directory: ruby
         shell: bash
         env:
-          PDF_OXIDE_CDYLIB_PATH: ${{ github.workspace }}/target/${{ matrix.cargo_target }}/release/${{ matrix.cdylib }}
+          PDF_OXIDE_LIB_PATH: ${{ github.workspace }}/target/${{ matrix.cargo_target }}/release/${{ matrix.cdylib }}
         run: |
           bundle exec rake native:${{ matrix.gem_platform }}
           ls -la *.gem
 
       - name: Upload platform gem artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: ruby-release-gem-${{ matrix.gem_platform }}
           path: ruby/pdf_oxide-*-${{ matrix.gem_platform }}.gem
@@ -1950,12 +2435,13 @@ jobs:
   build-ruby-source-gem:
     name: Build Ruby source gem
     needs: [validate]
+    timeout-minutes: 90
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Ruby 3.3
-        uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
+        uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
         with:
           ruby-version: '3.3'
           working-directory: ruby
@@ -1966,7 +2452,7 @@ jobs:
         run: bundle exec rake native:source
 
       - name: Upload source gem artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: ruby-release-gem-source
           path: ruby/pdf_oxide-*.gem
@@ -1976,8 +2462,9 @@ jobs:
   publish-rubygems:
     name: Publish to RubyGems
     needs: [validate, build-ruby-gems, build-ruby-source-gem, create-release]
+    timeout-minutes: 30
     runs-on: ubuntu-latest
-    # #515 hard-gate: a pull_request (PR dry-run) can NEVER publish;
+    # hard-gate: a pull_request (PR dry-run) can NEVER publish;
     # only a real tag push, or workflow_dispatch with publish=true.
     if: ${{ !contains(needs.validate.outputs.version, '-') && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     environment:
@@ -1986,13 +2473,21 @@ jobs:
     permissions:
       contents: read
     steps:
+      # The retry composites are local actions, read from the workspace: with
+      # no checkout the job fails at its first download with "Can't find
+      # 'action.yml'". Only .github/actions is needed here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
       - name: Set up Ruby 3.3
-        uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
+        uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
         with:
           ruby-version: '3.3'
 
       - name: Download all Ruby gem artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: ./.github/actions/download-artifact-retry
         with:
           path: gems
           pattern: ruby-release-gem-*
@@ -2014,8 +2509,10 @@ jobs:
           chmod 600 ~/.gem/credentials
 
       - name: Publish gems to RubyGems
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          V="${{ needs.validate.outputs.version }}"
+          V="${RELEASE_VERSION}"
           shopt -s nullglob
           gems=(gems/pdf_oxide-*.gem)
           shopt -u nullglob
@@ -2041,24 +2538,27 @@ jobs:
   # and never for a prerelease version (contains '-').
 
   # Kotlin facade → Maven Central (Sonatype Central Portal). The
-  # vanniktech plugin is configured with automaticRelease=false, so the
-  # upload reaches VALIDATED and a maintainer flips Publish — same human
-  # release-gate as publish-maven (Java).
+  # vanniktech plugin is configured with automaticRelease=true, the way
+  # publish-maven (Java) publishes: no manual step after the tag.
   publish-kotlin:
     name: Publish Kotlin to Maven Central
     needs: [validate, create-release]
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     if: ${{ !contains(needs.validate.outputs.version, '-') && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 17
-        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up Gradle
+        # Held on v5: v6 moves caching into a closed-source component that
+        # requires accepting the Gradle Terms of Use, a licence decision
+        # rather than a version bump.
         uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
 
       # The facade is pure-JVM and depends on fyi.oxide:pdf-oxide — install
@@ -2068,7 +2568,7 @@ jobs:
         working-directory: java
         run: mvn -q -B -P'!dev' -DskipTests install
 
-      - name: Publish to Maven Central Portal
+      - name: Publish to Maven Central Portal (released automatically)
         working-directory: kotlin
         env:
           ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
@@ -2078,9 +2578,7 @@ jobs:
         run: gradle publishToMavenCentral --no-daemon --console=plain
 
       - name: Notice — published to Maven Central
-        run: |
-          echo "::notice::Kotlin artifact published to Maven Central (automaticRelease)."
-          echo "::notice::Verify: https://repo1.maven.org/maven2/fyi/oxide/pdf-oxide-kotlin/"
+        run: echo "::notice::fyi.oxide:pdf-oxide-kotlin is released on Maven Central."
 
   # Scala facade → Maven Central via sbt-ci-release (already in
   # scala/project/plugins.sbt). Credentials reuse the Java GPG/Sonatype
@@ -2088,6 +2586,7 @@ jobs:
   publish-scala:
     name: Publish Scala to Maven Central
     needs: [validate, create-release]
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     if: ${{ !contains(needs.validate.outputs.version, '-') && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     steps:
@@ -2096,13 +2595,13 @@ jobs:
           fetch-depth: 0   # sbt-ci-release/dynver need full history + tags
 
       - name: Set up JDK 17
-        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up sbt
-        uses: sbt/setup-sbt@c7d2d6258b4bd0d3ec5129e6b3453199d3c79729 # v1.5.8
+        uses: sbt/setup-sbt@7e114eae4f32ec3f93c851c2793376a77f384409 # v1.5.15
 
       - name: Build & install Java binding to local Maven repo
         working-directory: java
@@ -2136,21 +2635,48 @@ jobs:
   publish-clojure:
     name: Publish Clojure to Clojars
     needs: [validate, create-release]
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     if: ${{ !contains(needs.validate.outputs.version, '-') && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 17
-        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up Clojure
-        uses: DeLaGuardo/setup-clojure@4c7a6f613e5089821bb3bb2a33a3ee115578580d # 13.6.1
+        uses: DeLaGuardo/setup-clojure@6d46099eae24853c33c0482f2bb54edf4f1a4c74 # 13.7.0
         with:
           cli: latest
+
+      # Clojars refuses a deploy into a group nobody has registered (403
+      # "Deploy group does not exist"), and no re-run fixes that; it is a
+      # one-time step on clojars.org. The group API answers 404 both for an
+      # unregistered group and for a registered one with no artifact yet, so
+      # a 404 here only warns; the deploy step names the remedy if Clojars
+      # refuses.
+      - name: Check the Clojars group is registered
+        run: |
+          code=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' https://clojars.org/api/groups/fyi.oxide || true)
+          case "$code" in
+            200) echo "Clojars group fyi.oxide exists" ;;
+            404) echo "::warning::Clojars lists no artifact in group fyi.oxide: either this is its first deploy, or the group is not registered (register it on clojars.org; see docs/RELEASING-bindings.md, One-time registry setup)" ;;
+            *) echo "::warning::Clojars answered HTTP $code for the group check" ;;
+          esac
+
+      # A stale facade version would publish into the group under the wrong
+      # coordinates; scripts/sync_version.py keeps both files in step.
+      - name: Check the Clojure version is the release version
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          grep -q "(def version \"${RELEASE_VERSION}\")" clojure/build.clj \
+            || { echo "::error::clojure/build.clj does not declare version ${RELEASE_VERSION}; run scripts/sync_version.py"; exit 1; }
+          grep -q "fyi.oxide/pdf-oxide {:mvn/version \"${RELEASE_VERSION}\"}" clojure/deps.edn \
+            || { echo "::error::clojure/deps.edn does not depend on fyi.oxide/pdf-oxide ${RELEASE_VERSION}; run scripts/sync_version.py"; exit 1; }
 
       - name: Build & install Java binding to local Maven repo
         working-directory: java
@@ -2161,7 +2687,69 @@ jobs:
         env:
           CLOJARS_USERNAME: ${{ secrets.CLOJARS_USERNAME }}
           CLOJARS_PASSWORD: ${{ secrets.CLOJARS_PASSWORD }}
-        run: clojure -T:build deploy
+        run: |
+          set +e
+          clojure -T:build deploy 2>&1 | tee "$RUNNER_TEMP/clojars-deploy.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            if grep -qiE 'Deploy group does not exist|group .fyi.oxide. doesn.t exist' "$RUNNER_TEMP/clojars-deploy.log"; then
+              echo "::error::the Clojars group fyi.oxide is not registered. Sign in to clojars.org as the account that owns CLOJARS_USERNAME, register the group fyi.oxide (verified against the oxide.fyi domain), then re-run this job (see docs/RELEASING-bindings.md, One-time registry setup)"
+            fi
+            exit "$rc"
+          fi
+
+  # PHP → Packagist, from a split of php/.
+  #
+  # Packagist builds the `oxide/pdf-oxide` dist from GitHub's archive of a tag
+  # of the repository it watches. That repository is yfedoseev/pdf-oxide-php:
+  # read-only, holding php/ at its root plus the license and notice files,
+  # cut by scripts/split_php_package.sh. This job pushes the split and the
+  # release tag there; Packagist picks the tag up from its webhook. The
+  # monorepo keeps no export-ignore rules: hiding paths from `git archive`
+  # hid them from every GitHub source archive too.
+  publish-php-split:
+    name: Publish PHP split to the package repository
+    needs: [validate, create-release]
+    # `git subtree split` walks every commit (about 7,200 in 2026: ~5 min).
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    if: ${{ !contains(needs.validate.outputs.version, '-') && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Split php/ into a package branch
+        run: scripts/split_php_package.sh php-package HEAD
+
+      - name: Push the split and the release tag
+        env:
+          DEPLOY_KEY: ${{ secrets.PHP_SPLIT_DEPLOY_KEY }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DEPLOY_KEY}" ]; then
+            # Packagist still publishes the package from this repository's
+            # root composer.json until it is repointed at the split, so a
+            # missing key skips the split; it does not fail the release.
+            echo "::warning::the PHP_SPLIT_DEPLOY_KEY secret is not set, so the split is not pushed; the package still publishes from this repository's root composer.json. To move to the split: add a deploy key with write access to yfedoseev/pdf-oxide-php, store its private half in this secret, and repoint Packagist (see docs/RELEASING-bindings.md, One-time registry setup)"
+            exit 0
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${DEPLOY_KEY}" > ~/.ssh/php_split_key
+          chmod 600 ~/.ssh/php_split_key
+          # GitHub's published host key (api.github.com/meta), pinned rather than scanned.
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >> ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/php_split_key -o IdentitiesOnly=yes"
+          remote=git@github.com:yfedoseev/pdf-oxide-php.git
+          git tag -f "v${RELEASE_VERSION}-php" php-package
+          git push --force "$remote" php-package:refs/heads/main
+          git push --force "$remote" "refs/tags/v${RELEASE_VERSION}-php:refs/tags/v${RELEASE_VERSION}"
+          echo "::notice::pushed the PHP package split as v${RELEASE_VERSION} to yfedoseev/pdf-oxide-php"
 
   # Elixir → Hex.pm. The package ships source; the NIF is compiled on the
   # user's machine via elixir_make. We build the cdylib + set the env so
@@ -2169,25 +2757,27 @@ jobs:
   publish-elixir:
     name: Publish Elixir to Hex.pm
     needs: [validate, create-release]
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     if: ${{ !contains(needs.validate.outputs.version, '-') && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Build cdylib (shipped binding feature set)
-        run: cargo build --release --lib --features ocr,rendering,signatures,barcodes,tsa-client,system-fonts
+        run: cargo rustc --release --lib --crate-type cdylib --crate-type staticlib --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
 
       - name: Set up Erlang/Elixir
         uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
-          otp-version: '27'
-          elixir-version: '1.17'
+          otp-version: '29'
+          elixir-version: '1.20'
 
       - name: Publish package to Hex.pm
         working-directory: elixir
@@ -2206,6 +2796,7 @@ jobs:
   publish-dart:
     name: Publish Dart to pub.dev
     needs: [validate, create-release]
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     if: ${{ !contains(needs.validate.outputs.version, '-') && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     permissions:
@@ -2215,22 +2806,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Dart
-        uses: dart-lang/setup-dart@6afc89df92d6eb3834022f73cd65adc8cdfcb92d # v1.8.1
+        uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
 
       - name: pub get
         working-directory: dart
         run: dart pub get
 
-      # Idempotent like publish-rubygems: pub.dev rejects a re-publish of an
-      # existing version, and the first release is published manually by a
-      # maintainer (to claim the name + enable OIDC). Skip if already there.
-      - name: Skip if this version is already on pub.dev
+      # pub.dev refuses an automated upload of a package's first version
+      # ("Only users are allowed to upload new packages"): a person publishes
+      # it once, then enables automated publishing. A 404 for the package is
+      # that case, and fails here with the remedy. A version already there
+      # is skipped (pub.dev rejects a re-publish).
+      - name: Check pub.dev has the package and not this version
         id: pubcheck
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          V="${{ needs.validate.outputs.version }}"
-          if curl -fsSL "https://pub.dev/api/packages/pdf_oxide" \
-               | grep -q "\"version\":\"$V\""; then
-            echo "pdf_oxide $V already on pub.dev — skipping publish"
+          code=$(curl -sS --retry 3 -o "$RUNNER_TEMP/pub.json" -w '%{http_code}' https://pub.dev/api/packages/pdf_oxide)
+          case "$code" in
+            200) ;;
+            404)
+              echo "::error::pdf_oxide is not on pub.dev yet, and pub.dev only accepts a package's first version from a person. Publish ${RELEASE_VERSION} by hand once (cd dart && dart pub publish), enable automated publishing for yfedoseev/pdf_oxide with tag pattern v{{version}} on the package's admin page, then later tags publish from here (see docs/RELEASING-bindings.md, One-time registry setup)"
+              exit 1 ;;
+            *)
+              echo "::error::pub.dev answered HTTP $code for pdf_oxide; it may be down. Re-run this job later"
+              exit 1 ;;
+          esac
+          if python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); sys.exit(0 if any(v["version"] == sys.argv[2] for v in d["versions"]) else 1)' "$RUNNER_TEMP/pub.json" "${RELEASE_VERSION}"; then
+            echo "pdf_oxide ${RELEASE_VERSION} already on pub.dev — skipping publish"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -2259,6 +2862,7 @@ jobs:
   package-cocoapods:
     name: Package Objective-C CocoaPods asset (no Trunk)
     needs: [validate, create-release]
+    timeout-minutes: 90
     runs-on: macos-latest
     if: ${{ !contains(needs.validate.outputs.version, '-') && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     permissions:
@@ -2270,16 +2874,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Rust (+ Apple targets)
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
           target: aarch64-apple-darwin,x86_64-apple-darwin
+          build-warnings: warn
 
       - name: Build static libs for both macOS arches
         run: |
-          cargo build --release --lib --features "$FEATURES" --target aarch64-apple-darwin
-          cargo build --release --lib --features "$FEATURES" --target x86_64-apple-darwin
+          cargo rustc --release --lib --crate-type cdylib --crate-type staticlib --features "$FEATURES" --target aarch64-apple-darwin
+          cargo rustc --release --lib --crate-type cdylib --crate-type staticlib --features "$FEATURES" --target x86_64-apple-darwin
 
       - name: Assemble PdfOxide.xcframework
         run: |
@@ -2321,3 +2926,123 @@ jobs:
         run: |
           echo "::notice::CocoaPods (Trunk-free). Add to Podfile:"
           echo "::notice::pod 'PdfOxide', :podspec => 'https://github.com/yfedoseev/pdf_oxide/releases/download/v${VERSION}/PdfOxide.podspec'"
+
+  # ── Release guard ────────────────────────────────────────────────────────
+  #
+  # A transient 403 from the artifact service used to fail one job, and every
+  # job downstream of it was then *skipped*. GitHub reports a skipped job as a
+  # grey tick, so the run did not look failed: the release sat there with a
+  # published GitHub Release and no packages on any registry.
+  #
+  # This job runs `if: always()`, needs every other job, and turns that silence
+  # into a failure with a table saying which job did what. It distinguishes the
+  # two kinds of skip, which is the whole point:
+  #
+  #   * a job carrying its own `if:` may legitimately skip — pre-release
+  #     versions and pull requests are meant to skip the publish jobs;
+  #   * a job with **no** `if:` can only be skipped because something upstream
+  #     failed, and that is the case this exists to catch.
+  #
+  # The list below is generated from the workflow's own job graph. A new
+  # unconditional job that is not in it would be unguarded, so
+  # `tests/test_the_release_chain_cannot_fail_silently.rs` asserts the two
+  # agree.
+  release-guard:
+    name: Release guard
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - validate
+      - build-binaries
+      - build-wasm
+      - build-native-libs
+      - build-java-native
+      - package-java-jar
+      - publish-maven
+      - package-go-ffi
+      - tag-go-module
+      - verify-go-install
+      - build-nodejs
+      - build-csharp
+      - generate-python-stubs
+      - build-python-wheels
+      - build-python-wheels-musl
+      - license-texts
+      - create-release
+      - publish-crates
+      - publish-pypi
+      - publish-npm
+      - publish-packaging
+      - publish-npm-native
+      - publish-nuget
+      - build-ruby-gems
+      - build-ruby-source-gem
+      - publish-rubygems
+      - publish-kotlin
+      - publish-scala
+      - publish-clojure
+      - publish-elixir
+      - publish-dart
+      - publish-php-split
+      - package-cocoapods
+    steps:
+      - name: Report every job's result and fail on a silent skip
+        shell: bash
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          # validate decides whether this event runs the release at all: it
+          # skips pull requests from branches outside release/, and every
+          # other job needs it. It needs nothing itself, so its skip is that
+          # decision and never a failure upstream.
+          if [ "$(jq -r '.validate.result' <<<"$NEEDS")" = "skipped" ]; then
+            echo "The release chain does not run on this event: \`validate\` skipped by its own \`if:\`." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          must_run=$(cat <<'EOF'
+            build-binaries
+            build-wasm
+            build-native-libs
+            build-java-native
+            package-java-jar
+            package-go-ffi
+            build-nodejs
+            build-csharp
+            generate-python-stubs
+            build-python-wheels
+            build-python-wheels-musl
+            build-ruby-gems
+            build-ruby-source-gem
+            license-texts
+          EOF
+          )
+          echo "### Release job results" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| job | result |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          bad=0
+          while IFS=$'\t' read -r job result; do
+            echo "| \`$job\` | $result |" >> "$GITHUB_STEP_SUMMARY"
+            case "$result" in
+              success) ;;
+              skipped)
+                if grep -qx "[[:space:]]*$job" <<<"$must_run"; then
+                  echo "::error::job '$job' has no \`if:\` and was skipped, so something upstream failed and the rest of the chain did not run"
+                  bad=1
+                fi
+                ;;
+              *)
+                echo "::error::job '$job' finished as '$result'"
+                bad=1
+                ;;
+            esac
+          done < <(jq -r 'to_entries[] | "\(.key)\t\(.value.result)"' <<<"$NEEDS")
+          if [ "$bad" -ne 0 ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "**The release did not complete.** See the errors above." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "All jobs accounted for." >> "$GITHUB_STEP_SUMMARY"

@@ -309,7 +309,7 @@ fn inline_image_decode_produces_valid_image() {
     // TODO: construct a PDF with an inline image and assert decode() succeeds.
 }
 
-// ── Positive Form XObject recursion tests (addresses maintainer review #588) ──
+// ── Positive Form XObject recursion tests (addresses maintainer review an earlier report) ──
 
 /// Build a minimal PDF where the page paints a Form XObject, and the Form
 /// itself paints a real Image XObject (the 1×1 MINIMAL_JPEG).

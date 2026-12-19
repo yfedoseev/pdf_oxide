@@ -74,7 +74,9 @@ namespace PdfOxide.Tests
             try
             {
                 using var editor = DocumentEditor.Open(path);
+#pragma warning disable CS0618 // the deprecated overload must keep working until it is removed
                 var bytes = editor.SaveToBytesWithOptions(compress: true, garbageCollect: true, linearize: false);
+#pragma warning restore CS0618
                 Assert.NotNull(bytes);
                 Assert.True(bytes.Length > 100);
                 Assert.Equal((byte)'%', bytes[0]);
@@ -241,7 +243,7 @@ namespace PdfOxide.Tests
             finally { File.Delete(path); }
         }
 
-        // Destructive redaction (#231): AddRedaction / RedactionCount / ApplyRedactions
+        // Destructive redaction: AddRedaction / RedactionCount / ApplyRedactions
         [Fact]
         public void DestructiveRedaction_Parity()
         {
@@ -457,6 +459,55 @@ namespace PdfOxide.Tests
             {
                 using var editor = DocumentEditor.Open(path);
                 editor.UnmarkPageForRedaction(0);
+            }
+            finally { File.Delete(path); }
+        }
+
+        // ---------------------------------------------------------------
+        // FDF / XFDF import (an editor takes form data; a document is read-only)
+        // ---------------------------------------------------------------
+
+        [Fact]
+        public void ImportFdfBytes_And_ImportXfdfBytes_AcceptFormDataNamingNoField()
+        {
+            var path = CreateTestPdf("# Form\n\nA page with no fields.");
+            try
+            {
+                using var editor = DocumentEditor.Open(path);
+                var fdf = System.Text.Encoding.ASCII.GetBytes(
+                    "%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [ << /T (unknown) /V (x) >> ] >> >>\nendobj\n");
+                editor.ImportFdfBytes(fdf);
+                var xfdf = System.Text.Encoding.UTF8.GetBytes(
+                    "<xfdf xmlns=\"http://ns.adobe.com/xfdf/\"><fields><field name=\"unknown\"><value>x</value></field></fields></xfdf>");
+                editor.ImportXfdfBytes(xfdf);
+            }
+            finally { File.Delete(path); }
+        }
+
+        [Fact]
+        public void ImportFdfBytes_And_ImportXfdfBytes_RejectBytesThatAreNotFormData()
+        {
+            var path = CreateTestPdf();
+            try
+            {
+                using var editor = DocumentEditor.Open(path);
+                Assert.Throws<ParseException>(() => editor.ImportFdfBytes(System.Text.Encoding.ASCII.GetBytes("not an fdf")));
+                Assert.Throws<ParseException>(() => editor.ImportXfdfBytes(System.Text.Encoding.ASCII.GetBytes("not xml")));
+                Assert.Throws<ArgumentException>(() => editor.ImportFdfBytes(Array.Empty<byte>()));
+                Assert.Throws<ArgumentNullException>(() => editor.ImportXfdfBytes(null!));
+            }
+            finally { File.Delete(path); }
+        }
+
+        [Fact]
+        public void ImportFdfBytes_AfterDispose_Throws()
+        {
+            var path = CreateTestPdf();
+            try
+            {
+                var editor = DocumentEditor.Open(path);
+                editor.Dispose();
+                Assert.Throws<ObjectDisposedException>(() => editor.ImportFdfBytes(System.Text.Encoding.ASCII.GetBytes("%FDF-1.2")));
             }
             finally { File.Delete(path); }
         }

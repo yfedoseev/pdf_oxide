@@ -137,6 +137,11 @@ pub struct OutlineItem {
     pub open: bool,
     /// Child items
     pub children: Vec<OutlineItem>,
+    /// The structure element the item goes to (`/SE`, ISO 32000-1:2008
+    /// Table 153): an indirect reference to a `StructElem` of the document
+    /// the outline is written into. Set it with
+    /// [`OutlineItem::with_structure_element`].
+    pub structure_element: Option<ObjectRef>,
 }
 
 impl OutlineItem {
@@ -148,6 +153,7 @@ impl OutlineItem {
             style: OutlineStyle::default(),
             open: true,
             children: Vec::new(),
+            structure_element: None,
         }
     }
 
@@ -159,7 +165,21 @@ impl OutlineItem {
             style: OutlineStyle::default(),
             open: true,
             children: Vec::new(),
+            structure_element: None,
         }
+    }
+
+    /// Name the structure element the item goes to (`/SE`, Table 153).
+    ///
+    /// `element` must be the object number of a `StructElem` in the document
+    /// the outline is written into. A new document built by this crate cannot
+    /// name one (its structure elements are numbered after the outline is
+    /// built) and refuses the outline; [`crate::editor::DocumentEditor::set_outline`]
+    /// checks that the reference is a structure element of the document it
+    /// edits and fails the save otherwise.
+    pub fn with_structure_element(mut self, element: ObjectRef) -> Self {
+        self.structure_element = Some(element);
+        self
     }
 
     /// Set the display style.
@@ -301,6 +321,31 @@ impl OutlineBuilder {
         &self.items
     }
 
+    /// Whether any item names a structure element (`/SE`).
+    pub fn names_structure_elements(&self) -> bool {
+        fn any(items: &[OutlineItem]) -> bool {
+            items
+                .iter()
+                .any(|i| i.structure_element.is_some() || any(&i.children))
+        }
+        any(&self.items)
+    }
+
+    /// The structure elements the items name (`/SE`), in tree order.
+    pub fn structure_elements(&self) -> Vec<(String, ObjectRef)> {
+        fn walk(items: &[OutlineItem], out: &mut Vec<(String, ObjectRef)>) {
+            for i in items {
+                if let Some(r) = i.structure_element {
+                    out.push((i.title.clone(), r));
+                }
+                walk(&i.children, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.items, &mut out);
+        out
+    }
+
     /// Build the outline objects for inclusion in a PDF.
     ///
     /// Returns:
@@ -417,6 +462,10 @@ impl OutlineBuilder {
             },
         }
 
+        if let Some(element) = item.structure_element {
+            dict.insert("SE".to_string(), Object::Reference(element));
+        }
+
         // Add style if non-default
         let flags = item.style.flags();
         if flags != 0 {
@@ -482,53 +531,58 @@ impl OutlineBuilder {
 
     /// Build a destination array for a fit mode.
     fn build_destination(&self, page_ref: ObjectRef, fit: &FitMode) -> Object {
-        let mut arr = vec![Object::Reference(page_ref)];
-
-        match fit {
-            FitMode::Fit => {
-                arr.push(Object::Name("Fit".to_string()));
-            },
-            FitMode::FitH(top) => {
-                arr.push(Object::Name("FitH".to_string()));
-                arr.push(top.map(|t| Object::Real(t as f64)).unwrap_or(Object::Null));
-            },
-            FitMode::FitV(left) => {
-                arr.push(Object::Name("FitV".to_string()));
-                arr.push(left.map(|l| Object::Real(l as f64)).unwrap_or(Object::Null));
-            },
-            FitMode::FitR {
-                left,
-                bottom,
-                right,
-                top,
-            } => {
-                arr.push(Object::Name("FitR".to_string()));
-                arr.push(Object::Real(*left as f64));
-                arr.push(Object::Real(*bottom as f64));
-                arr.push(Object::Real(*right as f64));
-                arr.push(Object::Real(*top as f64));
-            },
-            FitMode::FitB => {
-                arr.push(Object::Name("FitB".to_string()));
-            },
-            FitMode::FitBH(top) => {
-                arr.push(Object::Name("FitBH".to_string()));
-                arr.push(top.map(|t| Object::Real(t as f64)).unwrap_or(Object::Null));
-            },
-            FitMode::FitBV(left) => {
-                arr.push(Object::Name("FitBV".to_string()));
-                arr.push(left.map(|l| Object::Real(l as f64)).unwrap_or(Object::Null));
-            },
-            FitMode::XYZ { left, top, zoom } => {
-                arr.push(Object::Name("XYZ".to_string()));
-                arr.push(left.map(|l| Object::Real(l as f64)).unwrap_or(Object::Null));
-                arr.push(top.map(|t| Object::Real(t as f64)).unwrap_or(Object::Null));
-                arr.push(zoom.map(|z| Object::Real(z as f64)).unwrap_or(Object::Null));
-            },
-        }
-
-        Object::Array(arr)
+        destination_array(page_ref, fit)
     }
+}
+
+/// The explicit destination array (Table 151) for a page and a fit mode.
+pub(crate) fn destination_array(page_ref: ObjectRef, fit: &FitMode) -> Object {
+    let mut arr = vec![Object::Reference(page_ref)];
+
+    match fit {
+        FitMode::Fit => {
+            arr.push(Object::Name("Fit".to_string()));
+        },
+        FitMode::FitH(top) => {
+            arr.push(Object::Name("FitH".to_string()));
+            arr.push(top.map(|t| Object::Real(t as f64)).unwrap_or(Object::Null));
+        },
+        FitMode::FitV(left) => {
+            arr.push(Object::Name("FitV".to_string()));
+            arr.push(left.map(|l| Object::Real(l as f64)).unwrap_or(Object::Null));
+        },
+        FitMode::FitR {
+            left,
+            bottom,
+            right,
+            top,
+        } => {
+            arr.push(Object::Name("FitR".to_string()));
+            arr.push(Object::Real(*left as f64));
+            arr.push(Object::Real(*bottom as f64));
+            arr.push(Object::Real(*right as f64));
+            arr.push(Object::Real(*top as f64));
+        },
+        FitMode::FitB => {
+            arr.push(Object::Name("FitB".to_string()));
+        },
+        FitMode::FitBH(top) => {
+            arr.push(Object::Name("FitBH".to_string()));
+            arr.push(top.map(|t| Object::Real(t as f64)).unwrap_or(Object::Null));
+        },
+        FitMode::FitBV(left) => {
+            arr.push(Object::Name("FitBV".to_string()));
+            arr.push(left.map(|l| Object::Real(l as f64)).unwrap_or(Object::Null));
+        },
+        FitMode::XYZ { left, top, zoom } => {
+            arr.push(Object::Name("XYZ".to_string()));
+            arr.push(left.map(|l| Object::Real(l as f64)).unwrap_or(Object::Null));
+            arr.push(top.map(|t| Object::Real(t as f64)).unwrap_or(Object::Null));
+            arr.push(zoom.map(|z| Object::Real(z as f64)).unwrap_or(Object::Null));
+        },
+    }
+
+    Object::Array(arr)
 }
 
 /// Result of building an outline.
@@ -544,6 +598,27 @@ pub struct OutlineBuildResult {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_structure_element_is_written_as_se() {
+        let mut builder = OutlineBuilder::new();
+        builder.add_item(OutlineItem::new("A", 0).with_structure_element(ObjectRef::new(42, 0)));
+        builder.item("B", 0);
+        assert!(builder.names_structure_elements());
+        let built = builder
+            .build(&[ObjectRef::new(10, 0)], 100)
+            .expect("an outline");
+        let with_se: Vec<&Object> = built
+            .objects
+            .values()
+            .filter_map(|obj| match obj {
+                Object::Dictionary(d) => d.get("SE"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(with_se.len(), 1, "only the item that names an element has /SE");
+        assert_eq!(with_se[0], &Object::Reference(ObjectRef::new(42, 0)));
+    }
+
     use super::*;
 
     #[test]

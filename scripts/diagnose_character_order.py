@@ -138,7 +138,7 @@ if __name__ == "__main__":
     import sys
 
     # Default: analyze arXiv paper that has column mixing
-    pdf_path = "test_datasets/pdfs/academic/arxiv_2510.21165v1.pdf"
+    pdf_path = "test_datasets/pdfs/academic/paper_1.pdf"
 
     if len(sys.argv) > 1:
         pdf_path = sys.argv[1]

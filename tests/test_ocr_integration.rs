@@ -7,6 +7,9 @@
 //! - Module API compatibility
 //! - Error handling
 
+// These tests construct OcrExtractOptions with its deprecated `config` field.
+#![allow(deprecated)]
+
 #[cfg(feature = "ocr")]
 mod ocr_integration_tests {
     use pdf_oxide::ocr::{OcrConfig, OcrConfigBuilder, OcrExtractOptions};

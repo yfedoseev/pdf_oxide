@@ -48,7 +48,7 @@ impl StreamDecoder for Ascii85Decoder {
                         count = 0;
                     }
                 },
-                _ if byte.is_ascii_whitespace() => {}, // Skip whitespace
+                _ if crate::lexer::is_pdf_whitespace(byte) => {}, // §7.2.2 white space
                 _ => {
                     return Err(Error::Decode(format!(
                         "ASCII85Decode: invalid character '{}'",
@@ -92,6 +92,14 @@ impl StreamDecoder for Ascii85Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Table 1: NUL is white space, ignored inside ASCII85 data.
+    #[test]
+    fn test_ascii85_skips_nul() {
+        // "Man " is 9jqo^; a NUL inside the group is ignored.
+        let output = Ascii85Decoder.decode(b"9jq\x00o^~>").unwrap();
+        assert_eq!(output, b"Man ");
+    }
 
     #[test]
     fn test_ascii85_decode_simple() {
@@ -156,7 +164,9 @@ mod tests {
     #[test]
     fn test_ascii85_decode_invalid_character() {
         let decoder = Ascii85Decoder;
-        let input = b"Hello\x00"; // Contains invalid character
+        // `{` (0x7B) is past `u`, outside the ASCII85 alphabet. (NUL is not an
+        // example: Table 1 makes it white space.)
+        let input = b"Hello{";
         let result = decoder.decode(input);
         assert!(result.is_err());
     }

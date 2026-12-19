@@ -21,24 +21,21 @@ describe('pdf-oxide smoke tests', () => {
   let tempDir;
 
   before(async () => {
-    // Dynamic import so the test runner can skip cleanly when the compiled
-    // library is missing (e.g. CI runs `npm test` before `npm run build`).
-    try {
-      const mod = await import('../lib/index.js');
-      PdfDocument = mod.PdfDocument;
-      Pdf = mod.Pdf;
-    } catch (err) {
-      console.warn(`[smoke] skipping — compiled library not available: ${err.message}`);
-    }
+    // The tests need the compiled library: build it first (`npm run build:ts`).
+    // A missing library is a failure here, not a skip: a skip decided at
+    // definition time, before this hook runs, would silence every test.
+    const mod = await import('../lib/index.js');
+    PdfDocument = mod.PdfDocument;
+    Pdf = mod.Pdf;
     tempDir = await mkdtemp(join(tmpdir(), 'pdf-oxide-smoke-'));
   });
 
-  it('exports PdfDocument and Pdf', { skip: !PdfDocument }, () => {
+  it('exports PdfDocument and Pdf', () => {
     assert.ok(PdfDocument, 'PdfDocument should be exported');
     assert.ok(Pdf, 'Pdf should be exported');
   });
 
-  it('creates a PDF from Markdown', { skip: !PdfDocument }, () => {
+  it('creates a PDF from Markdown', () => {
     const pdf = Pdf.fromMarkdown('# Hello World\n\nBody text.');
     const bytes = pdf.saveToBytes();
     assert.ok(bytes.length > 100, `expected >100 bytes, got ${bytes.length}`);
@@ -50,7 +47,7 @@ describe('pdf-oxide smoke tests', () => {
     pdf.close?.();
   });
 
-  it('round-trips: create, save, open, extract', { skip: !PdfDocument }, async () => {
+  it('round-trips: create, save, open, extract', async () => {
     const path = join(tempDir, 'roundtrip.pdf');
     const pdf = Pdf.fromMarkdown('# Round Trip\n\nExtractable content.');
     pdf.save(path);
@@ -66,14 +63,14 @@ describe('pdf-oxide smoke tests', () => {
     }
   });
 
-  it('rejects opening a non-existent file', { skip: !PdfDocument }, () => {
+  it('rejects opening a non-existent file', () => {
     assert.throws(
       () => PdfDocument.open('/nonexistent/path/to/file.pdf'),
       /./ // any error
     );
   });
 
-  it('saves to multiple files without double-free', { skip: !PdfDocument }, async () => {
+  it('saves to multiple files without double-free', async () => {
     // Regression for pdf_save consuming the handle (Box::from_raw bug).
     const pdf = Pdf.fromMarkdown('# Multi-save\n\nContent.');
     const path1 = join(tempDir, 'multi1.pdf');

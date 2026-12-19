@@ -2,6 +2,8 @@
  * Common type definitions and utilities
  */
 
+import type { Rect } from './native-bindings';
+
 /** A table extracted from a PDF page. */
 export interface Table {
   /** Number of rows. */
@@ -16,10 +18,54 @@ export interface Table {
   cells: (string | null)[][];
 }
 
+/** A single character extracted from a PDF page. */
+export interface Char {
+  /** The Unicode code point (use `String.fromCodePoint` for the character). */
+  character: number;
+  /** X coordinate of the character's bounding box. */
+  x: number;
+  /** Y coordinate of the character's bounding box. */
+  y: number;
+  /** Width of the character's bounding box. */
+  width: number;
+  /** Height of the character's bounding box. */
+  height: number;
+  /** Font name, or `null` when unavailable. */
+  fontName: string | null;
+  /** Font size in points. */
+  fontSize: number;
+  /** True for a character the library inserted (the space at a `TJ` word gap),
+   *  false for every character the content stream shows. */
+  synthetic: boolean;
+  /** Distance from the baseline to the top of the glyph box, in points. */
+  ascent: number;
+  /** Distance from the baseline to the bottom of the glyph box (negative), in points. */
+  descent: number;
+  /** Advance to the next glyph's origin with character and word spacing, in points. */
+  renderedAdvance: number;
+  /** The text rendering matrix `[a, b, c, d, e, f]`, or `null`. */
+  matrix: number[] | null;
+  /** The character's place in the content stream. */
+  sequence: number;
+  /** The font's own ascent in em (descriptor `/Ascent` ÷ 1000, or a
+   *  standard 14 font's metric), or `null` when the font declares none. */
+  fontAscent: number | null;
+  /** The font's own descent in em, or `null` when the font declares none. */
+  fontDescent: number | null;
+  /** The fill colour as `[r, g, b]`, each in 0..1. */
+  color: number[];
+  /** The stroke colour as `[r, g, b]`, each in 0..1, or `null` when the
+   *  character does not record one. */
+  strokeColor: number[] | null;
+  /** The text rendering mode `Tr`, 0..7 (3 is invisible, 7 is clip only). */
+  renderMode: number;
+}
+
 /** A single word extracted from a PDF page. */
 export interface Word {
-  /** The word's text, or `null` when the native binding has no text for it. */
-  text: string | null;
+  /** The word's text. A word whose text cannot be read fails the whole
+   *  extraction instead of reporting `null`. */
+  text: string;
   /** X coordinate of the word's bounding box. */
   x: number;
   /** Y coordinate of the word's bounding box. */
@@ -77,6 +123,51 @@ export interface Path {
   hasFill: boolean;
   /** Number of path construction operations. */
   operationCount: number;
+}
+
+/** An image embedded in a PDF page. */
+export interface EmbeddedImage {
+  /** Width in pixels. */
+  width: number;
+  /** Height in pixels. */
+  height: number;
+  /** Image format, or `null` when unavailable. */
+  format: string | null;
+  /** Colour space name, or `null` when unavailable. */
+  colorspace: string | null;
+  /** Bits per colour component. */
+  bitsPerComponent: number;
+  /** Where the image is drawn on the page, in PDF user space (origin at
+   *  bottom-left), or `null` when the image has no placement. */
+  bbox: Rect | null;
+  /** Rotation in degrees taken from the placement matrix; 0 when upright. */
+  rotation: number;
+  /** The transformation matrix `[a, b, c, d, e, f]` in force when the image
+   *  was painted. */
+  matrix: number[];
+}
+
+/** An image a page paints, read without decoding it
+ *  (`PdfDocument.pageImageHandles`). */
+export interface ImageHandle {
+  /** `/Width` in samples. */
+  width: number;
+  /** `/Height` in samples. */
+  height: number;
+  /** Colour space name. */
+  colorspace: string | null;
+  /** Bits per colour component. */
+  bitsPerComponent: number;
+  /** Where the image is drawn on the page, in PDF user space (origin at
+   *  bottom-left). */
+  bbox: Rect;
+  /** Rotation in degrees taken from the matrix; 0 when upright. */
+  rotation: number;
+  /** The transformation matrix `[a, b, c, d, e, f]` the image is painted
+   *  under. */
+  matrix: number[];
+  /** Whether the image is an inline image (`BI` … `EI`). */
+  isInline: boolean;
 }
 
 // Re-export commonly used native types
@@ -210,7 +301,7 @@ export type StreamErrorCallback = (error: Error) => void;
 export type StreamEndCallback = () => void;
 
 // ============================================================================
-// DocumentBuilder — table primitives (v0.3.39, issue #393)
+// DocumentBuilder — table primitives (v0.3.39, an earlier report)
 // ============================================================================
 
 /**
@@ -252,7 +343,7 @@ export interface TableSpec {
 }
 
 /**
- * Column-sizing strategy for streaming tables (issue #400).
+ * Column-sizing strategy for streaming tables.
  *
  * - `fixed` — use the `width` from each `Column` as-is (default).
  * - `sample` — buffer the first N rows, measure content, then freeze

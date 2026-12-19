@@ -102,14 +102,18 @@ fn split_span_words_do_not_trigger_scanned_misclassification() {
 /// Opt-in real-document guard for the CJK false-positive: an ordinary
 /// Japanese Wikipedia article (about cats), no images, no garbling. Not
 /// fetched automatically per this repo's fixture policy — place a copy at
-/// the path below to run this locally; it skips cleanly when absent.
+/// the path below to run this locally. It is `#[ignore]`d rather than
+/// self-skipping, so a corpus-less run reports it as skipped, not passed.
 #[test]
+#[ignore = "needs a real-document fixture under tests/fixtures/real/; run with --ignored on a corpus-bearing job"]
 fn real_japanese_article_is_not_misclassified_scanned() {
     let p = "tests/fixtures/real/wiki_cat_ja.pdf";
-    if !std::path::Path::new(p).exists() {
-        eprintln!("[classification] CJK fixture missing, skipping: {p}");
-        return;
-    }
+    assert!(
+        std::path::Path::new(p).exists(),
+        "fixture missing: {p}. This test is #[ignore]d so that a \
+         corpus-less run reports it as skipped rather than passed \
+         — fetch the fixture named in the comment above."
+    );
     let doc = PdfDocument::from_bytes(std::fs::read(p).expect("read")).expect("parse");
     let cls = doc.classify_page(0).expect("classify_page");
     assert!(

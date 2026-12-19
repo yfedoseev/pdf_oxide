@@ -176,7 +176,7 @@ fn test_marker_not_between_letters_is_untouched() {
 /// surface. They diverged silently for a release because each had its own copy
 /// of the rule.
 #[test]
-fn every_surface_agrees_on_the_marker() {
+fn test_every_surface_agrees_on_the_marker() {
     use pdf_oxide::converters::ConversionOptions;
     let pdf = one_span_page(&["Campus\\255Main", "Mac\\255Donald", "SS\\2552541"]);
     let doc = PdfDocument::from_bytes(pdf).expect("parses");

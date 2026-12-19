@@ -6,6 +6,7 @@
 //! companion `nativeSplitSegmentCount` returns just the count for
 //! quick preview.
 
+use crate::LOCAL_REFS_PER_ELEMENT;
 use jni::errors::{Error as JniError, ThrowRuntimeExAndDefault};
 use jni::objects::{JByteArray, JClass, JObject};
 use jni::sys::{jint, jobjectArray};
@@ -85,10 +86,16 @@ pub extern "system" fn Java_fyi_oxide_pdf_Pdf_nativeSplitBytes<'local>(
         let byte_array_class = env.find_class(&cls_name)?;
         let outer = env.new_object_array(parts.len() as i32, &byte_array_class, JObject::null())?;
         for (i, (_seg, bs)) in parts.iter().enumerate() {
-            let inner: JByteArray = env.byte_array_from_slice(bs)?;
-            // jni 0.22: set_object_array_element is deprecated;
-            // use the JObjectArray method form.
-            outer.set_element(env, i, &inner)?;
+            // Each element in its own local frame, freed when it is built: the
+            // references an element creates would otherwise live until the
+            // native call returns, and a dense page overflows the JVM's table.
+            env.with_local_frame(LOCAL_REFS_PER_ELEMENT, |env| -> Result<(), JniError> {
+                let inner: JByteArray = env.byte_array_from_slice(bs)?;
+                // jni 0.22: set_object_array_element is deprecated;
+                // use the JObjectArray method form.
+                outer.set_element(env, i, &inner)?;
+                Ok(())
+            })?;
         }
         Ok(outer.into_raw())
     })

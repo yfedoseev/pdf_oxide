@@ -6,6 +6,7 @@ package fyi.oxide.pdf
 
 import fyi.oxide.pdf.annotation.{Annotation, AnnotationType}
 import fyi.oxide.pdf.compliance.{ActionType, ConversionAction, PdfALevel, ValidationViolation}
+import fyi.oxide.pdf.diagnostic.PdfWarning
 import fyi.oxide.pdf.exception.PdfUnsupportedException
 import fyi.oxide.pdf.form.{FormField, FormFieldType}
 import fyi.oxide.pdf.geometry.BBox
@@ -41,16 +42,17 @@ class ApiCoverageSpec extends AnyFunSuite:
       assert(page.width() > 0 && page.height() > 0)
       assert(page.wordsSeq.nonEmpty)
       assert(page.wordsSeq.head.text.nonEmpty)
-      assert(page.wordsSeq.head.bbox.width >= 0)
-      assert(page.linesSeq != null)
-      assert(page.charsSeq != null)
-      assert(page.tablesSeq != null)
-      assert(page.imagesSeq != null)
-      assert(page.annotationsSeq != null)
+      assert(page.wordsSeq.head.bbox.width > 0)
+      assert(page.linesSeq.size == page.lines.size)
+      assert(page.charsSeq.size == page.chars.size)
+      assert(page.tablesSeq.size == page.tables.size)
+      assert(page.imagesSeq.size == page.images.size)
+      assert(page.imageHandlesSeq.size == page.imageHandles.size)
+      assert(page.annotationsSeq.size == page.annotations.size)
 
   test("PdfDocument Seq extensions (formFieldsSeq / pagesSeq / searchSeq)"):
     Using.resource(PdfDocument.open(samplePdf())): doc =>
-      assert(doc.formFieldsSeq != null)
+      assert(doc.formFieldsSeq.size == doc.formFields.size)
       assert(doc.pagesSeq.size == doc.pageCount())
       val matches = doc.searchSeq("Hello")
       assert(matches.nonEmpty)
@@ -67,8 +69,8 @@ class ApiCoverageSpec extends AnyFunSuite:
     val result = PdfAConverter.convert(samplePdf(), PdfALevel.A_2B)
     assert(result.convertedPdf().length > 100)
     Using.resource(PdfDocument.open(result.convertedPdf()))(doc => assert(doc.pageCount() == 1))
-    assert(result.actionsSeq != null) // List -> Seq
-    assert(result.errorsSeq != null)
+    assert(result.actionsSeq.size == result.actions.size) // List -> Seq keeps every element
+    assert(result.errorsSeq.size == result.errors.size)
 
   test("PdfAConverter rejects PDF/A-4"):
     assertThrows[PdfUnsupportedException]:
@@ -90,7 +92,7 @@ class ApiCoverageSpec extends AnyFunSuite:
       assert(r.text.contains("Hello") || r.text.contains("Alpha"))
       assert(r.markdownOption.forall(_.nonEmpty)) // Optional -> Option
       assert(r.htmlOption.forall(_.nonEmpty))
-      assert(r.pagesNeedingOcrSeq != null) // List -> Seq
+      assert(r.pagesNeedingOcrSeq.size == r.pagesNeedingOcr.size) // List -> Seq
 
   // ── Facade extensions: every Optional -> Option converter ──────────────────
   test("generic toOption"):
@@ -101,6 +103,42 @@ class ApiCoverageSpec extends AnyFunSuite:
     Using.resource(PdfDocument.open(samplePdf())): doc =>
       assert(doc.producerOption.forall(_.nonEmpty))
       assert(doc.creatorOption.forall(_.nonEmpty))
+
+  test("documentInfo reads the information dictionary"):
+    Using.resource(PdfDocument.open(samplePdf())): doc =>
+      val info = doc.documentInfo
+      assert(info.producerOption == doc.producerOption)
+      assert(info.creatorOption.contains("pdf_oxide"))
+      assert(info.keywordsOption.isEmpty)
+      Seq(
+        info.titleOption,
+        info.authorOption,
+        info.subjectOption,
+        info.creationDateOption,
+        info.modificationDateOption
+      ).foreach(o => assert(o.forall(_.nonEmpty)))
+
+  test("viewer settings and open action are JSON"):
+    val path = java.nio.file.Paths.get("../tests/fixtures/viewer_settings_open_action.pdf")
+    Using.resource(PdfDocument.open(path)): doc =>
+      assert(doc.viewerSettingsJson.contains("\"page_mode\":\"UseOutlines\""))
+      val action = doc.openActionJsonOption
+      assert(action.exists(_.contains("\"kind\":\"destination\"")))
+      assert(action.exists(_.contains("\"fit\":\"Fit\"")))
+
+  test("document reads, conversion options and text order are reachable"):
+    val path = java.nio.file.Paths.get("../tests/fixtures/read_surface.pdf")
+    Using.resource(PdfDocument.open(path)): doc =>
+      assert(doc.effectiveMetadataJson.contains("\"title\":\"Read surface\""))
+      assert(doc.pageUserUnitJson(0) == "2.0")
+      assert(doc.pageTabOrderJson(0) == "\"Structure\"")
+      assert(doc.nameTreeJson("Dests").contains("\"name\":\"Intro\""))
+      val out = doc.toPlainText(0, java.util.Map.of("include_artifacts", false))
+      assert(!out.contains("Running header") && out.contains("Ledger"))
+      val spans = doc.page(0).spansJson(fyi.oxide.pdf.text.ReadingOrder.CONTENT_STREAM)
+      assert(spans.indexOf("\"tail\"") < spans.indexOf("\"Title\""))
+      val chars = doc.page(0).charsJson(fyi.oxide.pdf.text.ReadingOrder.TOP_TO_BOTTOM)
+      assert(chars.contains("\"font_ascent\":0.8"))
 
   test("FormField Option extensions"):
     val withValue = FormField("f", FormFieldType.TEXT, "v", BBox(0.0, 0.0, 1.0, 1.0), 0)
@@ -128,3 +166,36 @@ class ApiCoverageSpec extends AnyFunSuite:
     assert(withCode.fixedErrorCodeOption.contains("XMP-002"))
     val bare = ConversionAction(ActionType.EMBEDDED_FONT, "desc", null)
     assert(bare.fixedErrorCodeOption.isEmpty)
+
+  // ── Structured diagnostics are reachable from Scala ───────────────────────
+  test("structuredWarnings: records on a damaged document, none on a good one"):
+    Using.resource(PdfDocument.open(samplePdf())): doc =>
+      assert(doc.structuredWarnings().isEmpty)
+    // The same file with its trailer cut off is read by recovery, which says so.
+    val good = samplePdf()
+    val damaged = java.util.Arrays.copyOf(good, good.length - 40)
+    Using.resource(PdfDocument.open(damaged)): doc =>
+      doc.pageCount()
+      val warnings = doc.structuredWarnings()
+      assert(!warnings.isEmpty, "a damaged file reports what recovery did")
+      warnings.forEach: w =>
+        assert(w.category().nonEmpty && w.message().nonEmpty)
+
+  test("a warning with an unknown category and no page parses"):
+    val w = PdfWarning
+      .parseList(
+        """[{"category":"a_future_category","page":null,"message":"m","spec_section":null}]"""
+      )
+      .get(0)
+    assert(w.category() == "a_future_category")
+    assert(w.page() == null)
+    assert(w.isDocumentScoped)
+
+  test("signing into an existing signature field round-trips"):
+    val fixtures = java.nio.file.Paths.get("../tests/fixtures")
+    val pdf = java.nio.file.Files.readAllBytes(fixtures.resolve("empty_signature_field.pdf"))
+    val signer = PdfSigner.fromPkcs12(fixtures.resolve("test_signing.p12"), "testpass")
+    val signed = signer.signIntoField(pdf, "Approval", "Approved", null)
+    assert(signed.length > pdf.length)
+    Using.resource(PdfDocument.open(signed))(doc => assert(doc.pageCount() == 1))
+    assertThrows[fyi.oxide.pdf.exception.PdfException](signer.signIntoField(pdf, "Missing"))

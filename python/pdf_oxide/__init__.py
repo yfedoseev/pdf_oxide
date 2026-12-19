@@ -55,7 +55,7 @@ def _is_ort_lib(name: str) -> bool:
     * Linux   ``libonnxruntime.so`` / ``libonnxruntime.so.1.20.1`` (version
       *after* the extension)
     * macOS   ``libonnxruntime.dylib`` / ``libonnxruntime.1.16.0.dylib``
-      (version *before* the extension — the case missed by #632)
+      (version *before* the extension — the case missed by an earlier report)
     * Windows ``onnxruntime.dll``
 
     Auxiliary provider libraries (``libonnxruntime_providers_*``) are excluded:
@@ -126,47 +126,53 @@ def _setup_default_log_levels() -> None:
     lines per PDF in `pdfa_001.pdf`.
 
     This function attaches a ``NullHandler`` to each of the four
-    highest-frequency internal targets and disables propagation, so
-    records stop at the pdf_oxide logger boundary instead of bubbling
-    up to the root logger's default stderr handler.
+    highest-frequency internal targets. With a handler in place Python's
+    "last resort" stderr handler is not used, so by default the records are
+    silent. It does not change ``propagate`` or any level: a library must not
+    override the logging configuration its user made before importing it
+    (PEP 282 and the ``logging`` HOWTO), so a user who configures the root
+    logger, or one of these loggers, gets the records they asked for.
 
-    This is the standard Python library convention (see PEP 282 + the
-    ``logging`` HOWTO): a library never owns the user's logger level
-    or root handler config; it provides a NullHandler so records have
-    somewhere to land, and ``propagate = False`` so its own records
-    don't surface unless the caller explicitly opts in.
+    Callers who want the records gone even then can call
+    :func:`quiet_logs`, or use ``doc.structured_warnings()`` to receive the
+    warnings as structured ``Warning`` dicts (category, page, message,
+    spec_section) instead of log text. (``doc.flatten_warnings()`` is the
+    pre-existing form-flattening surface returning ``list[str]``, a
+    different feature.)
 
-    Callers who want the warnings back can:
-
-    - Use ``logging.getLogger("pdf_oxide.parser").propagate = True``
-      to re-enable bubbling for a single category, OR add a handler
-      to that logger directly.
-    - Use ``doc.structured_warnings()`` to receive the warnings as
-      structured ``Warning`` dicts (category, page, message,
-      spec_section) instead of stderr text.
-      (``doc.flatten_warnings()`` is the pre-existing form-flattening
-      surface returning ``list[str]`` — different feature.)
-
-    The setup is idempotent: repeated calls are harmless (NullHandler
-    is added at most once via instance check). Genuine ERROR-level
-    events bubble through the ``Result`` chain into Python exceptions,
-    not through ``log::warn!``, so this does not hide real errors.
-
-    See ``docs/releases/plans/v0.3.56/cluster-diagnostics-noise.md``.
+    The setup is idempotent: repeated calls add the handler at most once.
+    Genuine ERROR-level events bubble through the ``Result`` chain into Python
+    exceptions, not through ``log::warn!``, so nothing real is hidden.
     """
     import logging as _logging
 
-    _quiet_targets = (
-        "pdf_oxide.parser",
-        "pdf_oxide.content",
-        "pdf_oxide.fonts",
-        "pdf_oxide.document",
-    )
-    for _target in _quiet_targets:
+    for _target in _QUIET_LOG_TARGETS:
         _logger = _logging.getLogger(_target)
         if not any(isinstance(h, _logging.NullHandler) for h in _logger.handlers):
             _logger.addHandler(_logging.NullHandler())
-        _logger.propagate = False
+
+
+_QUIET_LOG_TARGETS = (
+    "pdf_oxide.parser",
+    "pdf_oxide.content",
+    "pdf_oxide.fonts",
+    "pdf_oxide.document",
+)
+
+
+def quiet_logs() -> None:
+    """Stop pdf_oxide's internal log records from reaching the root logger.
+
+    Opt-in: sets ``propagate = False`` on the four internal logger targets
+    (``pdf_oxide.parser``, ``.content``, ``.fonts``, ``.document``). Importing
+    the package never does this; call it once if a root handler (for example
+    ``logging.basicConfig``) makes recoverable-PDF warnings too noisy.
+    """
+    import logging as _logging
+
+    _setup_default_log_levels()
+    for _target in _QUIET_LOG_TARGETS:
+        _logging.getLogger(_target).propagate = False
 
 
 _setup_default_log_levels()
@@ -219,6 +225,16 @@ from ._async import (  # noqa: E402
     AsyncPdf,
     AsyncPdfDocument,
 )
+from ._compat import PdfVersion  # noqa: E402
+from ._errors import (  # noqa: E402
+    PdfAuthenticationError,
+    PdfFeatureNotEnabledError,
+    PdfFileNotFoundError,
+    PdfIoError,
+    PdfOxideError,
+    PdfParseError,
+    PdfPermissionError,
+)
 from .pdf_oxide import (  # noqa: E402
     VERSION,
     # v0.3.39 tables + primitives
@@ -227,7 +243,7 @@ from .pdf_oxide import (  # noqa: E402
     Artifact,
     ArtifactStyle,
     BlendMode,
-    # Digital signatures / PAdES (issue #235)
+    # Digital signatures / PAdES
     Certificate,
     # Advanced Graphics
     Color,
@@ -241,6 +257,7 @@ from .pdf_oxide import (  # noqa: E402
     ExtractionProfile,
     FluentPageBuilder,
     Footer,
+    FormField,
     Header,
     LayoutParams,
     LinearGradient,
@@ -252,17 +269,31 @@ from .pdf_oxide import (  # noqa: E402
     # Office (always available as stub if feature is off)
     OfficeConverter,
     PadesLevel,
+    Page,
     PageTemplate,
     PatternPresets,
     # PDF Creation
     Pdf,
+    PdfAnnotation,
     PdfDocument,
+    PdfDocumentIter,
+    PdfElement,
+    PdfImage,
+    PdfPage,
+    PdfPageRegion,
+    PdfText,
+    PdfTextId,
     RadialGradient,
     RevocationMaterial,
     Signature,
     StreamingTable,
     Table,
+    TextChar,
+    TextLine,
     TextSpan,
+    TextWord,
+    Timestamp,
+    TsaClient,
     crypto_active_provider,
     crypto_available_providers,
     crypto_cbom,
@@ -271,23 +302,45 @@ from .pdf_oxide import (  # noqa: E402
     crypto_set_policy,
     crypto_use_fips,
     disable_logging,
+    extract_all_markdown_parallel,
+    extract_all_text_parallel,
     generate_barcode_svg,
     generate_qr_svg,
     get_log_level,
     has_document_timestamp,
+    model_manifest,
     plan_split_by_bookmarks,
+    prefetch_available,
+    prefetch_models,
     set_log_level,
+    set_max_ops_per_stream,
+    set_preserve_unmapped_glyphs,
     setup_logging,
     sign_pdf_bytes,
+    sign_pdf_bytes_into_field,
     sign_pdf_bytes_pades,
     split_by_bookmarks,
 )
+from .warnings import PdfWarning, WarningCategory  # noqa: E402
 
 
 __all__ = [
+    "PdfAuthenticationError",
+    "PdfFeatureNotEnabledError",
+    "PdfFileNotFoundError",
+    "PdfIoError",
+    "PdfOxideError",
+    "PdfParseError",
+    "PdfPermissionError",
+    "quiet_logs",
+    # Structured diagnostics — the shape of
+    # `PdfDocument.structured_warnings()` entries.
+    "PdfWarning",
+    "WarningCategory",
     "RenderedPixmap",
     "SeparationPlate",
     "PdfDocument",
+    "PdfVersion",
     "AsyncPdfDocument",
     "AsyncPdf",
     "AsyncOfficeConverter",
@@ -296,7 +349,7 @@ __all__ = [
     "DocumentBuilder",
     "FluentPageBuilder",
     "EmbeddedFont",
-    # v0.3.39 tables + primitives (#393)
+    # v0.3.39 tables + primitives
     "Align",
     "Column",
     "Table",
@@ -322,12 +375,33 @@ __all__ = [
     "ExtractionProfile",
     "LayoutParams",
     "TextSpan",
+    "TextChar",
+    "TextWord",
+    "TextLine",
+    "Page",
+    "PdfDocumentIter",
+    "PdfPageRegion",
+    # Editing DOM
+    "PdfPage",
+    "PdfElement",
+    "PdfText",
+    "PdfTextId",
+    "PdfImage",
+    "PdfAnnotation",
+    "FormField",
+    # Extraction limits
+    "set_max_ops_per_stream",
+    "set_preserve_unmapped_glyphs",
+    # OCR model files
+    "model_manifest",
+    "prefetch_available",
+    "prefetch_models",
     # OCR
     "OcrEngine",
     "OcrConfig",
     # Office
     "OfficeConverter",
-    # Barcodes (#421)
+    # Barcodes
     "generate_barcode_svg",
     "generate_qr_svg",
     # Logging
@@ -335,25 +409,31 @@ __all__ = [
     "set_log_level",
     "get_log_level",
     "disable_logging",
-    # FIPS crypto-provider surface (issue #236)
+    # FIPS crypto-provider surface
     "crypto_active_provider",
     "crypto_available_providers",
     "crypto_use_fips",
-    # Runtime crypto-governance policy surface (issue #230)
+    # Runtime crypto-governance policy surface
     "crypto_cbom",
     "crypto_inventory",
     "crypto_policy",
     "crypto_set_policy",
-    # Digital signatures / PAdES surface (issue #235)
+    # Digital signatures / PAdES surface
     "Certificate",
     "Signature",
     "PadesLevel",
     "RevocationMaterial",
     "Dss",
     "sign_pdf_bytes",
+    "sign_pdf_bytes_into_field",
     "sign_pdf_bytes_pades",
     "has_document_timestamp",
-    # Split-by-bookmarks surface (issue #482)
+    # RFC 3161 timestamps
+    "Timestamp",
+    "TsaClient",
+    # Split-by-bookmarks surface
+    "extract_all_markdown_parallel",
+    "extract_all_text_parallel",
     "plan_split_by_bookmarks",
     "split_by_bookmarks",
 ]

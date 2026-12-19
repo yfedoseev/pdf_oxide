@@ -1,4 +1,4 @@
-//! Margin collapsing per CSS 2.1 §8.3.1 (LAYOUT-5).
+//! Margin collapsing per CSS 2.1 §8.3.1.
 //!
 //! Adjacent vertical margins on block-flow elements collapse into a
 //! single resulting margin equal to the larger of the two (or, when
@@ -7,7 +7,7 @@
 //! itself; we do it as a post-pass when stitching block siblings
 //! together in the paginator's input.
 //!
-//! v0.3.35 covers the three common cases listed in the spec:
+//! The current implementation covers the three common cases listed in the spec:
 //!
 //! 1. Adjacent siblings (block A's bottom-margin meets block B's
 //!    top-margin).

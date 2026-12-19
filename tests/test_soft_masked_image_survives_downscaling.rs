@@ -138,3 +138,99 @@ fn downscaling_a_soft_masked_image_matches_drawing_it_full_size() {
          downscaled {small:.1} vs full size {full:.1}"
     );
 }
+
+/// Scale-invariance across the whole range, which is the shape of the
+/// evidence rather than a single comparison.
+///
+/// Measured the error growing monotonically as the blit scale fell,
+/// while MuPDF stayed flat — 232.30 / 232.24 / 232.22 / 232.37 against our
+/// 231.95 / 236.76 / 239.03 / **245.11** at scales 1.0, 0.75, 0.5 and 0.267.
+/// That drift is the signature: `use_alpha` divides the alpha back out, so the
+/// error is proportional to how much resampling happened, and two scales that
+/// both resample can drift together and still agree with each other.
+///
+/// A correct premultiplied resample is scale-invariant, so this asserts the
+/// spread across four scales rather than the gap between two — and it needs no
+/// reference engine to say so.
+#[test]
+fn soft_masked_tone_is_invariant_across_scales() {
+    // SRC is the image's own size, so it is the 1:1 case; the rest resample by
+    // progressively more.
+    let scales = [SRC, SRC * 3 / 4, SRC / 2, PAGE];
+    let tones: Vec<f64> = scales
+        .iter()
+        .map(|&page| mean_tone(&striped_soft_mask_page(page)))
+        .collect();
+
+    let lo = tones.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = tones.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        hi - lo < 8.0,
+        "a premultiplied resample is scale-invariant, so the tone must not \
+         depend on the blit scale; got {tones:?} at page sizes {scales:?}, a \
+         spread of {:.2}",
+        hi - lo
+    );
+
+    // A secondary signal, not the one that bites here. On the corpus the issue
+    // measured, the error rose at every reduction in scale; on this fixture the
+    // SIMD path engages only at the largest one, so restoring the defect gives
+    // `[191.70, 191.52, 191.57, 254.79]` — a spread of 63.27 that the bound
+    // above catches and this check does not. It is kept for the shape the
+    // corpus shows, and the spread is what makes the test reliable.
+    let monotonic_up = tones.windows(2).all(|w| w[1] > w[0] + 1.0);
+    assert!(
+        !monotonic_up,
+        "the tone rose at every reduction in scale — the alpha is being \
+         divided back out in proportion to the resampling: {tones:?}"
+    );
+}
+
+/// A page covered by one fully opaque mid-grey image — no `/SMask` at all.
+fn opaque_page(page: u32) -> Vec<u8> {
+    let base = vec![GREY; (SRC * SRC) as usize];
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page} {page}] /Contents 4 0 R \
+               /Resources << /XObject << /Im 5 0 R >> >> >>"
+        )
+        .into_bytes(),
+        stream_obj("", format!("q {page} 0 0 {page} 0 0 cm /Im Do Q").as_bytes()),
+        stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {SRC} /Height {SRC} \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8"
+            ),
+            &base,
+        ),
+    ];
+    build_pdf(&objects)
+}
+
+/// **The counter-case.** A fully opaque image must be unaffected by the alpha
+/// setting, at any scale.
+///
+/// This is why the defect went unnoticed for so long — the issue says so:
+/// "Fully opaque images are unaffected, which is why it went unnoticed."
+/// Dividing by an alpha of 1 changes nothing, so an opaque image renders
+/// identically whether `use_alpha` is true or false. That makes this the test
+/// that separates a correct fix from one that merely stopped resampling, or
+/// that started treating every image as masked: both would move this number.
+#[test]
+fn test_opaque_image_is_unaffected_at_every_scale() {
+    let scales = [SRC, SRC * 3 / 4, SRC / 2, PAGE];
+    let tones: Vec<f64> = scales.iter().map(|&p| mean_tone(&opaque_page(p))).collect();
+    let expected = f64::from(GREY);
+    for (tone, page) in tones.iter().zip(scales) {
+        assert!(
+            (tone - expected).abs() < 4.0,
+            "an opaque mid-grey image must render as mid-grey at every scale; \
+             got {tone:.1} at page size {page}, expected about {expected:.1}"
+        );
+    }
+    let lo = tones.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = tones.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!(hi - lo < 2.0, "and it must not vary with the blit scale either; got {tones:?}");
+}

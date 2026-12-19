@@ -16,6 +16,10 @@ use crate::layout::text_block::TextBlock;
 /// This enum is kept for API compatibility but heading detection
 /// is no longer performed as it is not PDF-spec-compliant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[deprecated(
+    since = "0.3.79",
+    note = "nothing in the library calls it: the hybrid module's complexity score duplicates the page statistics of `layout::document_analyzer`, and its reading order is a plain top-to-bottom sort. Removed in 0.4.0"
+)]
 pub enum HeadingLevel {
     /// Top-level heading
     H1,
@@ -46,6 +50,10 @@ pub enum HeadingLevel {
 /// let order = analyzer.determine_reading_order(&blocks, 612.0, 792.0)?;
 /// let headings = analyzer.detect_headings(&blocks)?;
 /// ```
+#[deprecated(
+    since = "0.3.79",
+    note = "nothing in the library calls it: the hybrid module's complexity score duplicates the page statistics of `layout::document_analyzer`, and its reading order is a plain top-to-bottom sort. Removed in 0.4.0"
+)]
 pub struct SmartLayoutAnalyzer {
     /// Complexity threshold for using ML (default: Moderate)
     complexity_threshold: Complexity,
@@ -195,6 +203,10 @@ impl Default for SmartLayoutAnalyzer {
 
 /// Capabilities of the smart analyzer.
 #[derive(Debug, Clone)]
+#[deprecated(
+    since = "0.3.79",
+    note = "nothing in the library calls it: the hybrid module's complexity score duplicates the page statistics of `layout::document_analyzer`, and its reading order is a plain top-to-bottom sort. Removed in 0.4.0"
+)]
 pub struct AnalyzerCapabilities {
     /// Whether ML reading order is compiled in (feature flag)
     pub has_ml_reading_order: bool,
@@ -241,6 +253,8 @@ mod tests {
             height: 10.0,
         };
         let char_data = TextChar {
+            synthetic: false,
+            sequence: 0,
             char: 'A',
             bbox,
             font_name: "Arial".to_string(),
@@ -249,15 +263,20 @@ mod tests {
             is_italic: false,
             is_monospace: false,
             color: Color::black(),
+            stroke_color: None,
+            render_mode: 0,
             mcid: None,
             origin_x: bbox.x,
             origin_y: bbox.y,
             rotation_degrees: 0.0,
             advance_width: bbox.width,
             rendered_advance: bbox.width,
-            ascent: 0.95 * 12.0,
-            descent: -0.35 * 12.0,
+            ascent: crate::layout::text_block::DEFAULT_ASCENT_EM * 12.0,
+            font_ascent: None,
+            font_descent: None,
+            descent: crate::layout::text_block::DEFAULT_DESCENT_EM * 12.0,
             matrix: None,
+            clipped: false,
         };
 
         TextBlock {
@@ -275,7 +294,9 @@ mod tests {
             is_italic: false,
             mcid: None,
             sequence: 0,
+            bdc_seq: 0,
             rotation_degrees: 0.0,
+            page_rotation_applied: 0,
         }
     }
 

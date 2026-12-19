@@ -443,15 +443,3 @@ export interface PdfDocumentStatic {
    */
   create(): Promise<PdfDocument>;
 }
-
-// ============================================================================
-// Export PdfDocument (dynamically loaded from native module)
-// ============================================================================
-
-/**
- * Re-export PdfDocument from the main nodejs module
- * This provides the actual implementation with full type safety
- */
-export { PdfDocument } from '../index.js';
-
-export default PdfDocument;

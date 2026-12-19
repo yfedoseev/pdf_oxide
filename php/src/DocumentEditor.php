@@ -13,13 +13,14 @@ use FFI\CData;
 use PdfOxide\Exceptions\InvalidStateException;
 use PdfOxide\Exceptions\IoException;
 use PdfOxide\Exceptions\PdfException;
+use PdfOxide\FFI\ErrorHandler;
 use PdfOxide\FFI\FunctionBindings;
 use PdfOxide\FFI\NativeLibrary;
 use PdfOxide\FFI\StringMarshaller;
 
 /**
  * Write-side counterpart to {@see PdfDocument}: form-fill, destructive
- * redaction (v0.3.50 #231), metadata scrubbing, and save.
+ * redaction (v0.3.50), metadata scrubbing, and save.
  *
  * Mirrors `fyi.oxide.pdf.DocumentEditor` from the Java binding. Owns a
  * native `DocumentEditor*` handle. {@see close()} is idempotent; rely
@@ -80,11 +81,11 @@ final class DocumentEditor
     }
 
     /**
-     * Apply all queued redactions destructively (v0.3.50 #231). Scrubs
+     * Apply all queued redactions destructively (v0.3.50). Scrubs
      * document metadata by default; the Rust core fail-closes on
      * composite / Type0 / unknown-font pages.
      *
-     * @return int the count of regions applied
+     * @return int the number of glyphs removed from the content streams
      */
     public function applyRedactionsDestructive(bool $scrubMetadata = true): int
     {
@@ -166,6 +167,55 @@ final class DocumentEditor
         $out = \FFI::string($cStr);
         $ffi->free_string($cStr);
         return $out;
+    }
+
+    // ─────────────────── form data import ──────────────────
+
+    /**
+     * Fill the form fields an FDF file names. A name the form lacks is
+     * skipped; a value a field refuses stops the import with the earlier
+     * entries applied.
+     *
+     * @throws \PdfOxide\Exceptions\ParseException the bytes are not FDF
+     */
+    public function importFdfBytes(string $data): self
+    {
+        return $this->importFormData($data, false);
+    }
+
+    /**
+     * Fill the form fields an XFDF file (the XML form of FDF) names; see
+     * {@see importFdfBytes()}.
+     *
+     * @throws \PdfOxide\Exceptions\ParseException the bytes are not XFDF
+     */
+    public function importXfdfBytes(string $data): self
+    {
+        return $this->importFormData($data, true);
+    }
+
+    private function importFormData(string $data, bool $xfdf): self
+    {
+        if ($data === '') {
+            throw new PdfException('Form data must not be empty', 'INVALID_ARGUMENT');
+        }
+        $ffi = NativeLibrary::getInstance();
+        $buf = $ffi->new('uint8_t[' . strlen($data) . ']', false);
+        \FFI::memcpy($buf, $data, strlen($data));
+        $errorCode = $ffi->new('int32_t');
+        try {
+            $handle = $this->requireHandle();
+            $rc = $xfdf
+                ? (int) $ffi->pdf_editor_import_xfdf_bytes($handle, $buf, strlen($data), \FFI::addr($errorCode))
+                : (int) $ffi->pdf_editor_import_fdf_bytes($handle, $buf, strlen($data), \FFI::addr($errorCode));
+            ErrorHandler::check((int) $errorCode->cdata, $xfdf ? 'pdf_editor_import_xfdf_bytes' : 'pdf_editor_import_fdf_bytes');
+            if ($rc !== 0) {
+                throw new PdfException('Form data import failed', 'EDITOR_IMPORT_FAILED');
+            }
+        } finally {
+            \FFI::free($buf);
+        }
+        return $this;
     }
 
     // ─────────────────────── save ──────────────────────────

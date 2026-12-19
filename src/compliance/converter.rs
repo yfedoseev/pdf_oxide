@@ -35,6 +35,7 @@
 
 use super::types::{ComplianceError, ErrorCode, PdfALevel, ValidationResult};
 use super::PdfAValidator;
+use crate::actions::{self, OwnerSite, Trigger};
 use crate::document::PdfDocument;
 use crate::editor::DocumentEditor;
 use crate::error::Result;
@@ -53,7 +54,9 @@ pub struct ConversionConfig {
     pub flatten_transparency: bool,
     /// Whether to remove embedded files (for PDF/A-1/2).
     pub remove_embedded_files: bool,
-    /// Whether to add structure tree (for level A).
+    /// Has no effect: a structure tree cannot be added without tagging the
+    /// content, which conversion cannot do, so an untagged document is
+    /// reported as unfixable for the level A conformance levels.
     pub add_structure: bool,
     /// sRGB ICC profile data (optional, built-in default used if None).
     pub icc_profile: Option<Vec<u8>>,
@@ -97,7 +100,12 @@ impl ConversionConfig {
         self
     }
 
-    /// Set whether to add structure tree.
+    /// Has no effect; see [`ConversionConfig::add_structure`](Self#structfield.add_structure).
+    #[deprecated(
+        since = "0.3.79",
+        note = "tagging cannot be added by conversion; an untagged document is reported as \
+                unfixable for level A"
+    )]
     pub fn add_structure(mut self, add: bool) -> Self {
         self.add_structure = add;
         self
@@ -113,7 +121,9 @@ impl ConversionConfig {
 /// Result of PDF/A conversion.
 #[derive(Debug, Clone)]
 pub struct ConversionResult {
-    /// Whether conversion was successful.
+    /// Whether conversion was successful: the converted document fails no
+    /// rule the validator checks. Whether every rule was checked is
+    /// `validation.status` (`Incomplete` while some are not).
     pub success: bool,
     /// Target PDF/A level.
     pub level: PdfALevel,
@@ -201,6 +211,10 @@ pub enum ActionType {
     FixedAnnotation,
     /// Added document language.
     AddedLanguage,
+    /// Wrote the file as the earlier PDF version the level is based on.
+    WroteEarlierPdfVersion,
+    /// Removed alternate presentations and page presentation steps.
+    RemovedAlternatePresentations,
 }
 
 /// Error during conversion.
@@ -260,11 +274,28 @@ impl PdfAConverter {
     /// all mutations, commits them in a single save+reparse, then replaces the
     /// caller's document with the updated version.
     pub fn convert(&self, document: &mut PdfDocument) -> Result<ConversionResult> {
-        let mut editor = DocumentEditor::from_bytes(document.source_bytes.clone())?;
+        // A document still locked by its password is refused before any
+        // work: the conversion would read ciphertext throughout.
+        if !document.is_authenticated() {
+            return Err(crate::error::Error::EncryptedPdf);
+        }
+        // The conversion rewrites the whole document, so its bytes are read
+        // whole: shared when in memory, read from the file otherwise.
+        let mut editor = DocumentEditor::from_bytes(document.source_bytes()?)?;
+        // A document opened with its password (or certificate) is converted
+        // with that access; one not yet opened is refused at the save.
+        editor.share_access_from(document)?;
         let result = self.convert_with_editor(&mut editor)?;
         // Commit staged changes and propagate the updated document to the caller.
         editor.commit_in_place()?;
-        *document = editor.into_source();
+        // The converted document keeps how the caller asked it to be read
+        // (strict mode, page-read options): it replaces the caller's document.
+        let parser_options = document.parser_options();
+        let page_read_options = document.page_read_options();
+        let mut converted = editor.into_source();
+        converted.set_parser_options(parser_options);
+        converted.set_page_read_options(page_read_options);
+        *document = converted;
         Ok(result)
     }
 
@@ -275,7 +306,9 @@ impl PdfAConverter {
         let mut result = ConversionResult::new(self.level);
         let initial_validation = self.validator.validate(editor.source_mut(), self.level)?;
 
-        if initial_validation.is_compliant {
+        // Nothing a check can see is wrong: there is nothing to convert. The
+        // validation's own status says whether every rule was checked.
+        if !initial_validation.has_errors() {
             result.success = true;
             result.validation = initial_validation;
             return Ok(result);
@@ -283,7 +316,32 @@ impl PdfAConverter {
 
         // Apply each fix once even if the same ErrorCode appears multiple times.
         let mut applied: HashSet<ErrorCode> = HashSet::new();
-        for error in &initial_validation.errors {
+        let mut errors = initial_validation.errors;
+
+        // Flattening replaces the whole document with page renders. A fix made
+        // before it is thrown away with the old document (the XMP metadata
+        // stream was), and the old document's errors — its unembedded fonts —
+        // no longer describe the new one. So it goes first, and the rest is
+        // fixed against what the flattened document is found to need.
+        if let Some(transparency) = errors
+            .iter()
+            .find(|e| e.code == ErrorCode::TransparencyNotAllowed)
+            .cloned()
+        {
+            let before = result.actions.len();
+            self.try_fix_error(editor, &transparency, &mut result, &mut applied)?;
+            let flattened = result.actions[before..]
+                .iter()
+                .any(|a| matches!(a.action_type, ActionType::FlattenedTransparency));
+            if flattened {
+                editor.commit_in_place()?;
+                errors = self
+                    .validator
+                    .validate(editor.source_mut(), self.level)?
+                    .errors;
+            }
+        }
+        for error in &errors {
             self.try_fix_error(editor, error, &mut result, &mut applied)?;
         }
 
@@ -302,16 +360,14 @@ impl PdfAConverter {
         editor.commit_in_place()?;
         let mut final_validation = self.validator.validate(editor.source_mut(), self.level)?;
 
-        // Issue #451: certain standard-14 PostScript fonts have no open-source
-        // equivalent in URW Base35 / SYSTEM_FONTDB and therefore can't be
-        // embedded by `embed_font`. Treat them as known limitations rather
-        // than hard errors — move the matching `FontNotEmbedded` entries
-        // from `errors` to `warnings` so a converted PDF that's otherwise
-        // compliant doesn't get marked as failed solely because of `Symbol`.
-        downgrade_known_unembeddable_fonts(&mut final_validation);
+        // Some standard-14 fonts have no embeddable program with their
+        // metrics on most systems. The `FontNotEmbedded` error stays — the
+        // file is not PDF/A without the font — with a warning saying why
+        // conversion could not fix it.
+        explain_known_unembeddable_fonts(&mut final_validation);
 
         result.validation = final_validation.clone();
-        result.success = final_validation.is_compliant;
+        result.success = !final_validation.has_errors();
 
         Ok(result)
     }
@@ -330,11 +386,11 @@ impl PdfAConverter {
             return Ok(());
         }
         match error.code {
-            ErrorCode::MissingXmpMetadata => {
-                self.add_xmp_metadata(editor, result)?;
-            },
-            ErrorCode::MissingPdfaIdentification => {
-                self.add_pdfa_identification(editor, result)?;
+            ErrorCode::MissingXmpMetadata
+            | ErrorCode::MissingPdfaIdentification
+            | ErrorCode::InvalidPdfaIdentification
+            | ErrorCode::XmpMetadataMismatch => {
+                self.write_pdfa_xmp(editor, result, error.code)?;
             },
             ErrorCode::FontNotEmbedded => {
                 if self.config.embed_fonts {
@@ -382,6 +438,9 @@ impl PdfAConverter {
                     ));
                 }
             },
+            ErrorCode::AlternatePresentationNotAllowed => {
+                self.remove_alternate_presentations(editor, result)?;
+            },
             ErrorCode::EmbeddedFileNotAllowed => {
                 if self.config.remove_embedded_files && !self.level.allows_embedded_files() {
                     self.remove_embedded_files(editor, result)?;
@@ -393,20 +452,24 @@ impl PdfAConverter {
                 }
             },
             ErrorCode::MissingDocumentStructure => {
-                if self.config.add_structure && self.level.requires_structure() {
-                    self.add_structure(editor, result)?;
-                } else if self.level.requires_structure() {
-                    result.add_error(ConversionError::new(
-                        error.code,
-                        "Structure tree generation not available; consider using PDF/A-*b level",
-                    ));
-                }
+                // Tagging is a statement about the content — which marks are
+                // which structure elements — and cannot be made up: a
+                // `/MarkInfo` and an empty structure tree over untagged
+                // content is a shell a validator rejects.
+                result.add_error(ConversionError::new(
+                    error.code,
+                    "The document is not tagged, and tagging cannot be added automatically; \
+                     tag it at the source, or convert to a level b or u conformance level",
+                ));
             },
             ErrorCode::MissingLanguage => {
                 self.add_language(editor, result)?;
             },
             ErrorCode::MissingAppearanceStream => {
                 self.fix_annotation_appearance(editor, error, result)?;
+            },
+            ErrorCode::FileStructureNotAllowed => {
+                self.write_as_pdf14(editor, result)?;
             },
             // Errors that cannot be automatically fixed
             ErrorCode::FontMissingTables
@@ -427,8 +490,7 @@ impl PdfAConverter {
             | ErrorCode::PostScriptNotAllowed
             | ErrorCode::ReferenceXObjectNotAllowed
             | ErrorCode::OptionalContentIssue
-            | ErrorCode::InvalidPdfaIdentification
-            | ErrorCode::XmpMetadataMismatch => {
+            | ErrorCode::UnreadableContent => {
                 result.add_error(ConversionError::new(
                     error.code,
                     format!("Cannot automatically fix: {}", error.message),
@@ -439,118 +501,86 @@ impl PdfAConverter {
         Ok(())
     }
 
-    /// Add an XMP metadata stream to the document catalog.
-    ///
-    /// Allocates a new stream object with `/Type /Metadata /Subtype /XML`
-    /// and updates the catalog's `/Metadata` entry to reference it.
-    /// Per ISO 19005-1 §6.7.11 the stream must not be compressed.
-    fn add_xmp_metadata(
+    /// Write the document's XMP packet for the target level, from a parsed
+    /// model of the packet it has (or an empty one): the PDF/A identification
+    /// replaced, not appended beside an old one, `dc:format` set, and every
+    /// property of a schema PDF/A does not predefine dropped (§6.7.8 would
+    /// otherwise require an extension schema for it), which the action reports.
+    fn write_pdfa_xmp(
         &self,
         editor: &mut DocumentEditor,
         result: &mut ConversionResult,
+        fixed: ErrorCode,
     ) -> Result<()> {
-        let xmp_bytes = self.generate_xmp_metadata().into_bytes();
+        use crate::extractors::xmp::XmpExtractor;
+        let mut catalog = load_catalog_for_edit(editor)?;
+        let existing_ref = catalog.get("Metadata").and_then(Object::as_reference);
+        let existing_xml = existing_ref
+            .and_then(|r| editor.current_object(r))
+            .and_then(|o| o.decode_stream_data().ok())
+            .map(|b| String::from_utf8_lossy(&b).into_owned());
+        let mut model = existing_xml
+            .and_then(|xml| XmpExtractor::parse_xmp(&xml).ok().flatten())
+            .unwrap_or_default();
+        model.raw_xml = None;
 
-        // Build the XMP stream — no /Filter, XMP must be plaintext per PDF/A spec.
+        let mut dropped: Vec<String> = model
+            .custom
+            .keys()
+            .filter(|k| !pdfa_predefined_property(k))
+            .cloned()
+            .collect();
+        dropped.sort();
+        for key in &dropped {
+            model.custom.remove(key);
+        }
+        model.custom.remove("pdfaid:amd");
+        model
+            .custom
+            .insert("pdfaid:part".to_string(), self.level.xmp_part().to_string());
+        model
+            .custom
+            .insert("pdfaid:conformance".to_string(), self.level.xmp_conformance().to_string());
+        model.dc_format = Some("application/pdf".to_string());
+        mirror_info_into_xmp(&super::validators::info_entries(editor.source()), &mut model);
+
+        let xmp_bytes = crate::writer::XmpWriter::new(model).build_bytes();
         let mut stream_dict = std::collections::HashMap::new();
         stream_dict.insert("Type".to_string(), Object::Name("Metadata".to_string()));
         stream_dict.insert("Subtype".to_string(), Object::Name("XML".to_string()));
         stream_dict.insert("Length".to_string(), Object::Integer(xmp_bytes.len() as i64));
-        let xmp_stream = Object::Stream {
+        // No /Filter: PDF/A requires the XMP stream in plain text.
+        let stream = Object::Stream {
             dict: stream_dict,
             data: bytes::Bytes::from(xmp_bytes),
         };
-
-        let xmp_id = editor.alloc_id();
-        editor.insert_modified(xmp_id, xmp_stream);
-
-        // Patch the catalog to reference the new XMP stream.
-        let mut catalog = load_catalog_for_edit(editor)?;
-        catalog.insert("Metadata".to_string(), Object::Reference(ObjectRef::new(xmp_id, 0)));
-        let catalog_id = catalog_object_id(editor)?;
-        editor.insert_modified(catalog_id, Object::Dictionary(catalog));
-
-        result.add_action(
-            ConversionAction::new(ActionType::AddedXmpMetadata, "Added XMP metadata stream")
-                .with_fixed_error(ErrorCode::MissingXmpMetadata),
-        );
-        Ok(())
-    }
-
-    /// Inject PDF/A identification into an existing XMP metadata stream.
-    ///
-    /// If the catalog already has a `/Metadata` stream, the `pdfaid:part` and
-    /// `pdfaid:conformance` nodes are spliced in before `</rdf:RDF>`.  If the
-    /// stream is absent or unreadable, falls back to [`add_xmp_metadata`].
-    fn add_pdfa_identification(
-        &self,
-        editor: &mut DocumentEditor,
-        result: &mut ConversionResult,
-    ) -> Result<()> {
-        let catalog = load_catalog_for_edit(editor)?;
-
-        let metadata_ref = match catalog.get("Metadata").and_then(|o| o.as_reference()) {
-            Some(r) => r,
-            None => return self.add_xmp_metadata(editor, result),
-        };
-
-        // Prefer a version already staged in this conversion run.
-        let current = editor
-            .get_modified(metadata_ref.id)
-            .cloned()
-            .or_else(|| editor.source().load_object(metadata_ref).ok());
-
-        // Decode the stream (may be FlateDecode-compressed) before parsing as XML.
-        let current_xml = match &current {
-            Some(obj @ Object::Stream { .. }) => {
-                let decoded = obj.decode_stream_data().unwrap_or_else(|_| {
-                    if let Object::Stream { data, .. } = obj {
-                        data.to_vec()
-                    } else {
-                        vec![]
-                    }
-                });
-                String::from_utf8_lossy(&decoded).into_owned()
+        let action_type = match existing_ref {
+            Some(r) => {
+                editor.insert_modified(r.id, stream);
+                ActionType::AddedPdfaIdentification
             },
-            Some(_) | None => return self.add_xmp_metadata(editor, result),
+            None => {
+                let xmp_id = editor.alloc_id();
+                editor.insert_modified(xmp_id, stream);
+                catalog
+                    .insert("Metadata".to_string(), Object::Reference(ObjectRef::new(xmp_id, 0)));
+                let catalog_id = catalog_object_id(editor)?;
+                editor.insert_modified(catalog_id, Object::Dictionary(catalog));
+                ActionType::AddedXmpMetadata
+            },
         };
-        let mut stream_dict = match current {
-            Some(Object::Stream { dict, .. }) => dict,
-            _ => unreachable!(),
-        };
-
-        let patched =
-            inject_pdfaid(&current_xml, self.level.xmp_part(), self.level.xmp_conformance());
-        // inject_pdfaid returns the input unchanged when </rdf:RDF> is absent.
-        // In that case, fall back to rebuilding XMP from scratch.
-        if patched == current_xml {
-            return self.add_xmp_metadata(editor, result);
+        let mut message = format!(
+            "Wrote XMP metadata identifying PDF/A-{}{}",
+            self.level.xmp_part(),
+            self.level.xmp_conformance().to_lowercase()
+        );
+        if !dropped.is_empty() {
+            message.push_str(&format!(
+                "; dropped properties of schemas PDF/A does not predefine: {}",
+                dropped.join(", ")
+            ));
         }
-        let patched_bytes = patched.into_bytes();
-        stream_dict.insert("Length".to_string(), Object::Integer(patched_bytes.len() as i64));
-        // Remove any compression filter — PDF/A requires plaintext XMP.
-        stream_dict.remove("Filter");
-        stream_dict.remove("DecodeParms");
-
-        editor.insert_modified(
-            metadata_ref.id,
-            Object::Stream {
-                dict: stream_dict,
-                data: bytes::Bytes::from(patched_bytes),
-            },
-        );
-
-        result.add_action(
-            ConversionAction::new(
-                ActionType::AddedPdfaIdentification,
-                format!(
-                    "Added PDF/A-{}{} identification",
-                    self.level.xmp_part(),
-                    self.level.xmp_conformance().to_lowercase()
-                ),
-            )
-            .with_fixed_error(ErrorCode::MissingPdfaIdentification),
-        );
+        result.add_action(ConversionAction::new(action_type, message).with_fixed_error(fixed));
         Ok(())
     }
 
@@ -591,55 +621,18 @@ impl PdfAConverter {
             },
         };
 
-        // Write the font file as a FontFile2 stream.
-        let mut ff_dict = std::collections::HashMap::new();
-        ff_dict.insert("Length".to_string(), Object::Integer(font_bytes.len() as i64));
-        let ff_id = editor.alloc_id();
-        editor.insert_modified(
-            ff_id,
-            Object::Stream {
-                dict: ff_dict,
-                data: bytes::Bytes::from(font_bytes),
-            },
-        );
-
-        // Update every matching font object to reference a FontDescriptor with FontFile2.
-        for (font_id, mut font_dict) in font_objects {
-            // Build or update the FontDescriptor.
-            let desc_id = match font_dict
-                .get("FontDescriptor")
-                .and_then(|o| o.as_reference())
-            {
-                Some(r) => {
-                    // Load existing descriptor and add FontFile2 to it.
-                    if let Ok(existing) = editor.source().load_object(r) {
-                        if let Some(mut d) = existing.as_dict().cloned() {
-                            d.insert(
-                                "FontFile2".to_string(),
-                                Object::Reference(ObjectRef::new(ff_id, 0)),
-                            );
-                            editor.insert_modified(r.id, Object::Dictionary(d));
-                            r.id
-                        } else {
-                            build_font_descriptor(editor, &font_dict, ff_id)
-                        }
-                    } else {
-                        build_font_descriptor(editor, &font_dict, ff_id)
-                    }
-                },
-                None => build_font_descriptor(editor, &font_dict, ff_id),
-            };
-            font_dict.insert(
-                "FontDescriptor".to_string(),
-                Object::Reference(ObjectRef::new(desc_id, 0)),
-            );
-            editor.insert_modified(font_id, Object::Dictionary(font_dict));
+        if let Err(why) = embed_font_program(editor, font_objects, font_bytes, self.level) {
+            result.add_error(ConversionError::new(
+                ErrorCode::FontNotEmbedded,
+                format!("Font '{font_name}' was not embedded: {why}"),
+            ));
+            return Ok(());
         }
 
         result.add_action(
             ConversionAction::new(
                 ActionType::EmbeddedFont,
-                format!("Embedded system font '{}' as FontFile2 stream", font_name),
+                format!("Embedded system font '{}'", font_name),
             )
             .with_fixed_error(ErrorCode::FontNotEmbedded),
         );
@@ -673,50 +666,129 @@ impl PdfAConverter {
         result: &mut ConversionResult,
     ) -> Result<()> {
         let mut catalog = load_catalog_for_edit(editor)?;
-        if catalog.contains_key("OutputIntents") {
+        // ISO 19005-2 §6.2.3: the intent is /S /GTS_PDFA1 with an embedded
+        // profile, and every intent embedding a profile embeds the same one.
+        // An intent of another kind — a PDF/X file's GTS_PDFX — does not
+        // count, but its profile characterises the document's colours, so the
+        // PDF/A intent shares it.
+        if crate::compliance::validators::pdfa_output_intent_channels(editor.source(), &catalog)
+            .is_some()
+        {
             return Ok(());
         }
-
-        let icc_bytes: Vec<u8> = self
-            .config
-            .icc_profile
-            .clone()
-            .unwrap_or_else(|| Self::get_srgb_icc_profile().to_vec());
-
-        // Build the ICC profile stream — uncompressed; PDF/A allows but does not
-        // require compression here and plaintext is simplest for validation.
-        let mut icc_dict = std::collections::HashMap::new();
-        icc_dict.insert("N".to_string(), Object::Integer(icc_channel_count(&icc_bytes) as i64));
-        icc_dict.insert("Length".to_string(), Object::Integer(icc_bytes.len() as i64));
-        let icc_stream = Object::Stream {
-            dict: icc_dict,
-            data: bytes::Bytes::from(icc_bytes),
+        let mut existing: Vec<Object> = match catalog.get("OutputIntents") {
+            Some(Object::Array(a)) => a.clone(),
+            Some(Object::Reference(r)) => match editor.current_object(*r) {
+                Some(Object::Array(a)) => a,
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
         };
-        let icc_id = editor.alloc_id();
-        editor.insert_modified(icc_id, icc_stream);
+        let shared_profile = existing.iter().find_map(|intent| {
+            let intent = match intent {
+                Object::Reference(r) => editor.current_object(*r)?,
+                other => other.clone(),
+            };
+            let intent = intent.as_dict()?;
+            let profile = intent.get("DestOutputProfile")?.as_reference()?;
+            let identifier = intent
+                .get("OutputConditionIdentifier")
+                .and_then(|i| i.as_string())
+                .map(|i| String::from_utf8_lossy(i).into_owned())
+                .unwrap_or_else(|| "Custom".to_string());
+            Some((profile, identifier))
+        });
+
+        let (profile_ref, condition) = match shared_profile {
+            Some((profile, identifier)) => (profile, identifier),
+            None => {
+                // With no profile to share and none configured, a document
+                // drawn in DeviceCMYK and no DeviceRGB needs a CMYK one; an
+                // sRGB intent would describe its device colours wrongly.
+                if self.config.icc_profile.is_none() {
+                    use crate::compliance::colour_use::{colour_uses, Family};
+                    let (uses, _) = colour_uses(editor.source());
+                    let cmyk = uses.iter().any(|u| u.family == Family::DeviceCmyk);
+                    let rgb = uses.iter().any(|u| u.family == Family::DeviceRgb);
+                    if cmyk && !rgb {
+                        result.add_error(ConversionError::new(
+                            ErrorCode::MissingOutputIntent,
+                            "the document is drawn in DeviceCMYK; its output intent needs a \
+                             CMYK ICC profile, which is not built in — supply one with \
+                             ConversionConfig::icc_profile",
+                        ));
+                        return Ok(());
+                    }
+                }
+                let icc_bytes: Vec<u8> = self
+                    .config
+                    .icc_profile
+                    .clone()
+                    .unwrap_or_else(|| Self::get_srgb_icc_profile().to_vec());
+
+                // Build the ICC profile stream — uncompressed; PDF/A allows but
+                // does not require compression here and plaintext is simplest
+                // for validation.
+                let mut icc_dict = std::collections::HashMap::new();
+                icc_dict
+                    .insert("N".to_string(), Object::Integer(icc_channel_count(&icc_bytes) as i64));
+                icc_dict.insert("Length".to_string(), Object::Integer(icc_bytes.len() as i64));
+                let icc_stream = Object::Stream {
+                    dict: icc_dict,
+                    data: bytes::Bytes::from(icc_bytes),
+                };
+                let icc_id = editor.alloc_id();
+                editor.insert_modified(icc_id, icc_stream);
+                (ObjectRef::new(icc_id, 0), "sRGB IEC61966-2.1".to_string())
+            },
+        };
 
         // Build the OutputIntent dictionary.
         let mut oi = std::collections::HashMap::new();
         oi.insert("Type".to_string(), Object::Name("OutputIntent".to_string()));
         oi.insert("S".to_string(), Object::Name("GTS_PDFA1".to_string()));
-        oi.insert(
-            "OutputConditionIdentifier".to_string(),
-            Object::text_string("sRGB IEC61966-2.1"),
-        );
+        oi.insert("OutputConditionIdentifier".to_string(), Object::text_string(&condition));
         oi.insert("RegistryName".to_string(), Object::text_string("http://www.color.org"));
-        oi.insert("Info".to_string(), Object::text_string("sRGB IEC61966-2.1"));
-        oi.insert("DestOutputProfile".to_string(), Object::Reference(ObjectRef::new(icc_id, 0)));
+        oi.insert("Info".to_string(), Object::text_string(&condition));
+        oi.insert("DestOutputProfile".to_string(), Object::Reference(profile_ref));
 
-        catalog.insert("OutputIntents".to_string(), Object::Array(vec![Object::Dictionary(oi)]));
+        existing.push(Object::Dictionary(oi));
+        catalog.insert("OutputIntents".to_string(), Object::Array(existing));
         let cat_id = catalog_object_id(editor)?;
         editor.insert_modified(cat_id, Object::Dictionary(catalog));
 
         result.add_action(
             ConversionAction::new(
                 ActionType::AddedOutputIntent,
-                "Added sRGB OutputIntent (GTS_PDFA1) with embedded ICC profile",
+                format!("Added a GTS_PDFA1 OutputIntent ({condition})"),
             )
             .with_fixed_error(ErrorCode::MissingOutputIntent),
+        );
+        Ok(())
+    }
+
+    /// Write the file as PDF 1.4, as PDF/A-1 requires (ISO 19005-1 §6.1.2):
+    /// the header declares 1.4 and the catalog's `/Version` is removed. The
+    /// full rewrite already writes a cross-reference table and no object
+    /// streams. Content using later features is its own validation error.
+    fn write_as_pdf14(
+        &self,
+        editor: &mut DocumentEditor,
+        result: &mut ConversionResult,
+    ) -> Result<()> {
+        editor.set_output_version((1, 4));
+        let mut catalog = load_catalog_for_edit(editor)?;
+        if catalog.remove("Version").is_some() {
+            let cat_id = catalog_object_id(editor)?;
+            editor.insert_modified(cat_id, Object::Dictionary(catalog));
+        }
+        result.add_action(
+            ConversionAction::new(
+                ActionType::WroteEarlierPdfVersion,
+                "Wrote the file as PDF 1.4 (header, no catalog /Version, a cross-reference \
+                 table, no object streams)",
+            )
+            .with_fixed_error(ErrorCode::FileStructureNotAllowed),
         );
         Ok(())
     }
@@ -737,57 +809,34 @@ impl PdfAConverter {
             }
         }
 
-        // 2. Catalog /OpenAction if it is a JavaScript action.
-        let mut catalog = load_catalog_for_edit(editor)?;
-        let mut catalog_changed = false;
-        if action_is_javascript(catalog.get("OpenAction"), editor) {
-            catalog.remove("OpenAction");
-            catalog_changed = true;
-        }
-        if let Some(aa_obj) = catalog.get("AA").cloned() {
-            if let Some(cleaned) = strip_js_from_aa(&aa_obj, editor) {
-                if cleaned.is_empty() {
-                    catalog.remove("AA");
-                } else {
-                    catalog.insert("AA".to_string(), Object::Dictionary(cleaned));
-                }
-                catalog_changed = true;
-            }
-        }
-        if catalog_changed {
-            let cat_id = catalog_object_id(editor)?;
-            editor.insert_modified(cat_id, Object::Dictionary(catalog));
-            touched = true;
-        }
-
-        // 3. Per-page /AA entries.
-        // Single tree walk; per-index get_page_ref in a loop is O(n²).
+        // 2. Every JavaScript action wherever it is attached — the catalog,
+        //    pages, annotations, form fields, outline items — including one a
+        //    /Next chain reaches (§12.6). A trigger is removed with its chain.
+        let catalog = load_catalog_for_edit(editor)?;
         let page_refs = editor.source().all_page_refs().unwrap_or_default();
-        for page_ref in page_refs {
-            let page_obj = match editor.source().load_object(page_ref) {
-                Ok(o) => o,
-                Err(_) => continue,
-            };
-            if let Object::Dictionary(mut page_dict) = page_obj {
-                if let Some(aa) = page_dict.get("AA").cloned() {
-                    if let Some(cleaned) = strip_js_from_aa(&aa, editor) {
-                        if cleaned.is_empty() {
-                            page_dict.remove("AA");
-                        } else {
-                            page_dict.insert("AA".to_string(), Object::Dictionary(cleaned));
-                        }
-                        editor.insert_modified(page_ref.id, Object::Dictionary(page_dict));
-                        touched = true;
-                    }
-                }
-            }
+        let found: Vec<(OwnerSite, Vec<Trigger>)> = {
+            let load = |r: ObjectRef| editor.current_object(r);
+            actions::action_owners(&catalog, &page_refs, &load)
+                .into_iter()
+                .filter_map(|owner| {
+                    let triggers = actions::triggers_reaching(&owner.dict, "JavaScript", &load);
+                    (!triggers.is_empty()).then_some((owner.site, triggers))
+                })
+                .collect()
+        };
+        for (site, triggers) in found {
+            // Each edit re-reads its object as staged so far, so two edits of
+            // one object — a page's /AA and an annotation written into its
+            // /Annots — both land.
+            editor.remove_action_triggers(site, &triggers)?;
+            touched = true;
         }
 
         if touched {
             result.add_action(
                 ConversionAction::new(
                     ActionType::RemovedJavaScript,
-                    "Removed JavaScript from /Names, /OpenAction, and /AA entries",
+                    "Removed JavaScript actions from /Names and from every action trigger",
                 )
                 .with_fixed_error(ErrorCode::JavaScriptNotAllowed),
             );
@@ -890,56 +939,44 @@ impl PdfAConverter {
         Ok(())
     }
 
-    /// Add a minimal StructTreeRoot skeleton and /MarkInfo /Marked true to satisfy
-    /// the PDF/A-*a Tagged PDF requirements (ISO 19005-2 §6.8).
-    fn add_structure(
+    /// Drop /AlternatePresentations from /Names and /PresSteps from every
+    /// page (ISO 19005-2 §6.10). Neither changes what a page shows: a
+    /// slideshow and presentation steps are alternatives to the page content.
+    fn remove_alternate_presentations(
         &self,
         editor: &mut DocumentEditor,
         result: &mut ConversionResult,
     ) -> Result<()> {
-        let mut catalog = load_catalog_for_edit(editor)?;
-
-        // Check whether both required entries already exist.
-        let has_struct = catalog.contains_key("StructTreeRoot");
-        let has_markinfo = catalog
-            .get("MarkInfo")
-            .and_then(|o| o.as_dict())
-            .map(|d| matches!(d.get("Marked"), Some(Object::Boolean(true))))
-            .unwrap_or(false);
-
-        if has_struct && has_markinfo {
-            return Ok(());
+        let mut removed = Vec::new();
+        if let Some((mut names, names_id)) = load_names_for_edit(editor)? {
+            if names.remove("AlternatePresentations").is_some() {
+                store_names(editor, names, names_id)?;
+                removed.push("/AlternatePresentations from /Names");
+            }
         }
-
-        // /MarkInfo << /Marked true >> — tells viewers this is a tagged PDF.
-        if !has_markinfo {
-            let mut mark = std::collections::HashMap::new();
-            mark.insert("Marked".to_string(), Object::Boolean(true));
-            catalog.insert("MarkInfo".to_string(), Object::Dictionary(mark));
+        let page_refs = editor.source().all_page_refs()?;
+        let mut pages = 0;
+        for r in page_refs {
+            if let Some(Object::Dictionary(mut page)) = editor.current_object(r) {
+                if page.remove("PresSteps").is_some() {
+                    editor.insert_modified(r.id, Object::Dictionary(page));
+                    pages += 1;
+                }
+            }
         }
-
-        // /StructTreeRoot — minimal skeleton with empty /K children array.
-        if !has_struct {
-            let mut root_dict = std::collections::HashMap::new();
-            root_dict.insert("Type".to_string(), Object::Name("StructTreeRoot".to_string()));
-            root_dict.insert("K".to_string(), Object::Array(vec![]));
-            let root_id = editor.alloc_id();
-            editor.insert_modified(root_id, Object::Dictionary(root_dict));
-            catalog.insert(
-                "StructTreeRoot".to_string(),
-                Object::Reference(ObjectRef::new(root_id, 0)),
+        let steps = format!("/PresSteps from {pages} page(s)");
+        if pages > 0 {
+            removed.push(&steps);
+        }
+        if !removed.is_empty() {
+            result.add_action(
+                ConversionAction::new(
+                    ActionType::RemovedAlternatePresentations,
+                    format!("Removed {}", removed.join(" and ")),
+                )
+                .with_fixed_error(ErrorCode::AlternatePresentationNotAllowed),
             );
         }
-
-        let cat_id = catalog_object_id(editor)?;
-        editor.insert_modified(cat_id, Object::Dictionary(catalog));
-        result.add_action(
-            ConversionAction::new(
-                ActionType::AddedStructure,
-                "Added /MarkInfo /Marked true and minimal /StructTreeRoot for PDF/A-*a compliance",
-            )
-            .with_fixed_error(ErrorCode::MissingDocumentStructure),
-        );
         Ok(())
     }
 
@@ -1038,7 +1075,15 @@ impl PdfAConverter {
                             })
                             .collect();
                         if nums.len() == 4 {
-                            (nums[0], nums[1], nums[2] - nums[0], nums[3] - nums[1])
+                            // §7.9.5: either diagonal. Unnormalised, the width
+                            // or height below comes out negative, the `w <= 0`
+                            // guard skips the annotation, and the conversion
+                            // reports success without synthesising the /AP it
+                            // was invoked to synthesise.
+                            let [x0, y0, x1, y1] = crate::geometry::normalized_corners(
+                                nums[0], nums[1], nums[2], nums[3],
+                            );
+                            (x0, y0, x1 - x0, y1 - y0)
                         } else {
                             continue;
                         }
@@ -1060,9 +1105,24 @@ impl PdfAConverter {
 
                 // Decode PNG to raw RGB bytes so we can embed as a /ColorSpace /DeviceRGB image.
                 let img = match image::load_from_memory(&rendered.data) {
-                    Ok(i) => i.to_rgb8(),
+                    Ok(i) => i,
                     Err(_) => continue,
                 };
+                // The region comes back as the page is shown, turned by its
+                // /Rotate (Table 30); the appearance is drawn in user space,
+                // where the viewer turns it again, so it is turned back.
+                let img = match editor
+                    .source()
+                    .get_page_rotation(page_idx)
+                    .unwrap_or(0)
+                    .rem_euclid(360)
+                {
+                    90 => img.rotate270(),
+                    180 => img.rotate180(),
+                    270 => img.rotate90(),
+                    _ => img,
+                }
+                .to_rgb8();
                 let img_w = img.width();
                 let img_h = img.height();
                 let raw_rgb: Vec<u8> = img.into_raw();
@@ -1156,27 +1216,20 @@ impl PdfAConverter {
         Ok(())
     }
 
-    /// Generate XMP metadata for PDF/A.
+    /// A fresh XMP packet for PDF/A: the identification and `dc:format`, as
+    /// [`write_pdfa_xmp`](Self::write_pdfa_xmp) writes it for a document with
+    /// none.
+    #[cfg(test)]
     fn generate_xmp_metadata(&self) -> String {
-        format!(
-            r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
-<x:xmpmeta xmlns:x="adobe:ns:meta/">
-  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-    <rdf:Description rdf:about=""
-        xmlns:dc="http://purl.org/dc/elements/1.1/"
-        xmlns:pdf="http://ns.adobe.com/pdf/1.3/"
-        xmlns:xmp="http://ns.adobe.com/xap/1.0/"
-        xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/">
-      <pdfaid:part>{}</pdfaid:part>
-      <pdfaid:conformance>{}</pdfaid:conformance>
-      <dc:format>application/pdf</dc:format>
-    </rdf:Description>
-  </rdf:RDF>
-</x:xmpmeta>
-<?xpacket end="w"?>"#,
-            self.level.xmp_part(),
-            self.level.xmp_conformance()
-        )
+        let mut model = crate::extractors::xmp::XmpMetadata::new();
+        model
+            .custom
+            .insert("pdfaid:part".to_string(), self.level.xmp_part().to_string());
+        model
+            .custom
+            .insert("pdfaid:conformance".to_string(), self.level.xmp_conformance().to_string());
+        model.dc_format = Some("application/pdf".to_string());
+        crate::writer::XmpWriter::new(model).build()
     }
 
     /// Get the sRGB ICC profile data.
@@ -1282,56 +1335,6 @@ fn store_names(
     Ok(())
 }
 
-/// Returns true if the given object (direct or reference) is a JavaScript action.
-fn action_is_javascript(obj: Option<&Object>, editor: &DocumentEditor) -> bool {
-    let Some(action) = obj else { return false };
-    let resolved = match action {
-        Object::Reference(r) => editor.source().load_object(*r).unwrap_or(Object::Null),
-        other => other.clone(),
-    };
-    matches!(
-        resolved
-            .as_dict()
-            .and_then(|d| d.get("S"))
-            .and_then(|o| o.as_name()),
-        Some("JavaScript")
-    )
-}
-
-/// Remove all /AA sub-actions whose /S is /JavaScript.
-///
-/// Returns `Some(cleaned_dict)` if anything was removed, `None` if unchanged.
-fn strip_js_from_aa(
-    aa: &Object,
-    editor: &DocumentEditor,
-) -> Option<std::collections::HashMap<String, Object>> {
-    let aa_dict = match aa {
-        Object::Reference(r) => editor.source().load_object(*r).ok()?.as_dict()?.clone(),
-        Object::Dictionary(d) => d.clone(),
-        _ => return None,
-    };
-    let before = aa_dict.len();
-    let mut out = aa_dict;
-    out.retain(|_, action_obj| {
-        let resolved = match action_obj {
-            Object::Reference(r) => editor.source().load_object(*r).unwrap_or(Object::Null),
-            other => other.clone(),
-        };
-        !matches!(
-            resolved
-                .as_dict()
-                .and_then(|d| d.get("S"))
-                .and_then(|o| o.as_name()),
-            Some("JavaScript")
-        )
-    });
-    if out.len() != before {
-        Some(out)
-    } else {
-        None
-    }
-}
-
 /// Walk every page's /Resources/Font dict and return `(object_id, font_dict)` for
 /// each indirect font object whose /BaseFont matches `target`.
 ///
@@ -1372,6 +1375,10 @@ fn collect_font_objects_by_name(
             Some(d) => d.clone(),
             None => continue,
         };
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "`found` is sorted by source object id after the loop"
+        )]
         for font_obj in fonts.values() {
             let font_ref = match font_obj.as_reference() {
                 Some(r) => r,
@@ -1394,6 +1401,14 @@ fn collect_font_objects_by_name(
             }
         }
     }
+    // §7.3.7 (`docs/spec/pdf.md:1792`): a dictionary's entries "shall be
+    // unordered … That ordering shall be ignored". `fonts.values()` above walks
+    // a `HashMap`, so without this the order in which matching fonts are found
+    // — and therefore the object ids they are given in the written PDF/A —
+    // varied between runs of the same binary on the same file. Sorting by the
+    // source object id is a total order and is the same repair already applied
+    // to the byte-identical loops in two other files.
+    found.sort_by_key(|(id, _)| *id);
     Ok(found)
 }
 
@@ -1532,70 +1547,275 @@ fn load_system_font_bytes(font_name: &str) -> Option<Vec<u8>> {
     None
 }
 
-/// Build a new FontDescriptor dict pointing to `ff_id` as /FontFile2.
+/// Embed the font program `program` for every simple font in `font_objects`,
+/// conformantly or not at all.
 ///
-/// Reads as many metrics as possible from `font_dict` (/Ascent, /Descent, etc.)
-/// and fills sensible defaults for anything missing.
+/// * The program is written as the format it is: a TrueType (`glyf`) program
+///   as `/FontFile2` with the `/Length1` Table 127 requires for it, a CFF-based
+///   OpenType program as `/FontFile3` — `/OpenType` for PDF/A-2 and -3, and
+///   for PDF/A-1 (PDF 1.4, before the OpenType subtype) the bare CFF as
+///   `/Type1C` when the font is a Type 1 font.
+/// * A new descriptor takes its metrics from the program, not invented ones.
+/// * The document's `/Widths` must agree with the program's advances wherever
+///   the program has the glyph (PDF/A-2 6.2.11.5); a program that draws other
+///   widths is a different font.
+///
+/// A font collection (one face must be extracted first) and a composite font
+/// (a substitute program cannot honour its CIDs) are refused.
 #[cfg(feature = "rendering")]
-fn build_font_descriptor(
+fn embed_font_program(
     editor: &mut DocumentEditor,
-    font_dict: &std::collections::HashMap<String, Object>,
-    ff_id: u32,
-) -> u32 {
-    let base_font = font_dict
-        .get("BaseFont")
-        .and_then(|o| o.as_name())
-        .unwrap_or("Unknown")
-        .to_string();
-    let mut d = std::collections::HashMap::new();
-    d.insert("Type".to_string(), Object::Name("FontDescriptor".to_string()));
-    d.insert("FontName".to_string(), Object::Name(base_font));
-    d.insert("Flags".to_string(), Object::Integer(32)); // Nonsymbolic
-    d.insert("ItalicAngle".to_string(), Object::Integer(0));
-    d.insert("Ascent".to_string(), Object::Integer(800));
-    d.insert("Descent".to_string(), Object::Integer(-200));
-    d.insert("CapHeight".to_string(), Object::Integer(700));
-    d.insert("StemV".to_string(), Object::Integer(80));
-    d.insert(
-        "FontBBox".to_string(),
-        Object::Array(vec![
-            Object::Integer(-100),
-            Object::Integer(-200),
-            Object::Integer(1000),
-            Object::Integer(800),
-        ]),
+    font_objects: Vec<(u32, std::collections::HashMap<String, Object>)>,
+    program: Vec<u8>,
+    level: PdfALevel,
+) -> std::result::Result<(), String> {
+    use super::types::PdfAPart;
+    if program.starts_with(b"ttcf") {
+        return Err("the system font is a font collection".to_string());
+    }
+    let face = ttf_parser::Face::parse(&program, 0)
+        .map_err(|e| format!("the system font cannot be parsed ({e})"))?;
+    let tables = face.tables();
+    let is_cff = tables.cff.is_some() || tables.cff2.is_some();
+    if !is_cff && tables.glyf.is_none() {
+        return Err("the system font has neither TrueType outlines nor CFF".to_string());
+    }
+    let scale = 1000.0 / f64::from(face.units_per_em());
+    let units = |v: i16| (f64::from(v) * scale).round() as i64;
+
+    for (_, font_dict) in &font_objects {
+        let subtype = font_dict
+            .get("Subtype")
+            .and_then(Object::as_name)
+            .unwrap_or("");
+        if subtype == "Type0" {
+            return Err("it is a composite font, and a substitute program cannot honour its CIDs"
+                .to_string());
+        }
+        check_widths(editor, font_dict, &face, scale)?;
+    }
+
+    // The font file stream, in the program's own format.
+    let mut ff_dict = std::collections::HashMap::new();
+    let (ff_key, data) = if !is_cff {
+        ff_dict.insert("Length1".to_string(), Object::Integer(program.len() as i64));
+        ("FontFile2", program.clone())
+    } else if level.part() != PdfAPart::Part1 {
+        ff_dict.insert("Subtype".to_string(), Object::Name("OpenType".to_string()));
+        ("FontFile3", program.clone())
+    } else {
+        let all_type1 = font_objects
+            .iter()
+            .all(|(_, d)| d.get("Subtype").and_then(Object::as_name) == Some("Type1"));
+        let cff = face
+            .raw_face()
+            .table(ttf_parser::Tag::from_bytes(b"CFF "))
+            .filter(|_| all_type1)
+            .ok_or_else(|| {
+                "PDF/A-1 cannot hold a CFF-based OpenType program for a TrueType font".to_string()
+            })?;
+        ff_dict.insert("Subtype".to_string(), Object::Name("Type1C".to_string()));
+        ("FontFile3", cff.to_vec())
+    };
+    ff_dict.insert("Length".to_string(), Object::Integer(data.len() as i64));
+    let ff_id = editor.alloc_id();
+    editor.insert_modified(
+        ff_id,
+        Object::Stream {
+            dict: ff_dict,
+            data: bytes::Bytes::from(data),
+        },
     );
-    d.insert("FontFile2".to_string(), Object::Reference(ObjectRef::new(ff_id, 0)));
-    let id = editor.alloc_id();
-    editor.insert_modified(id, Object::Dictionary(d));
-    id
+
+    for (font_id, mut font_dict) in font_objects {
+        let existing = font_dict
+            .get("FontDescriptor")
+            .and_then(Object::as_reference)
+            .and_then(|r| Some((r, editor.current_object(r)?.as_dict()?.clone())));
+        let desc_id = match existing {
+            Some((r, mut d)) => {
+                for key in ["FontFile", "FontFile2", "FontFile3"] {
+                    d.remove(key);
+                }
+                d.insert(ff_key.to_string(), Object::Reference(ObjectRef::new(ff_id, 0)));
+                editor.insert_modified(r.id, Object::Dictionary(d));
+                r.id
+            },
+            None => {
+                let base_font = font_dict
+                    .get("BaseFont")
+                    .and_then(Object::as_name)
+                    .unwrap_or("Unknown")
+                    .to_string();
+                let bbox = face.global_bounding_box();
+                // Nonsymbolic (bit 6) for a Latin text encoding, else Symbolic (bit 3);
+                // FixedPitch (bit 1) and Italic (bit 7) from the program (Table 123).
+                let latin = matches!(
+                    font_dict.get("Encoding").and_then(Object::as_name),
+                    Some("WinAnsiEncoding" | "MacRomanEncoding" | "StandardEncoding")
+                );
+                let mut flags = if latin { 32 } else { 4 };
+                if face.is_monospaced() {
+                    flags |= 1;
+                }
+                if face.is_italic() {
+                    flags |= 64;
+                }
+                let weight = f64::from(face.weight().to_number());
+                let mut d = std::collections::HashMap::new();
+                d.insert("Type".to_string(), Object::Name("FontDescriptor".to_string()));
+                d.insert("FontName".to_string(), Object::Name(base_font));
+                d.insert("Flags".to_string(), Object::Integer(flags));
+                d.insert("ItalicAngle".to_string(), Object::Real(f64::from(face.italic_angle())));
+                d.insert("Ascent".to_string(), Object::Integer(units(face.ascender())));
+                d.insert("Descent".to_string(), Object::Integer(units(face.descender())));
+                d.insert(
+                    "CapHeight".to_string(),
+                    Object::Integer(units(face.capital_height().unwrap_or(face.ascender()))),
+                );
+                // StemV is not in the program; the usual estimate from its weight.
+                d.insert(
+                    "StemV".to_string(),
+                    Object::Integer((50.0 + (weight / 65.0).powi(2)).round() as i64),
+                );
+                d.insert(
+                    "FontBBox".to_string(),
+                    Object::Array(
+                        [bbox.x_min, bbox.y_min, bbox.x_max, bbox.y_max]
+                            .into_iter()
+                            .map(|v| Object::Integer(units(v)))
+                            .collect(),
+                    ),
+                );
+                d.insert(ff_key.to_string(), Object::Reference(ObjectRef::new(ff_id, 0)));
+                let id = editor.alloc_id();
+                editor.insert_modified(id, Object::Dictionary(d));
+                id
+            },
+        };
+        font_dict
+            .insert("FontDescriptor".to_string(), Object::Reference(ObjectRef::new(desc_id, 0)));
+        editor.insert_modified(font_id, Object::Dictionary(font_dict));
+    }
+    Ok(())
 }
 
-/// Splice `pdfaid:part` and `pdfaid:conformance` into an existing XMP packet.
-///
-/// Inserts a fresh `<rdf:Description>` carrying the PDF/A identification
-/// immediately before the closing `</rdf:RDF>` tag.  Multiple `rdf:Description`
-/// elements in a single RDF block are legal per the RDF spec and used by all
-/// major PDF/A toolkits.  String-level splicing avoids a heavyweight XML
-/// dependency (KISS).
-fn inject_pdfaid(xml: &str, part: &str, conformance: &str) -> String {
-    let block = format!(
-        "    <rdf:Description rdf:about=\"\" \
-xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">\n\
-      <pdfaid:part>{part}</pdfaid:part>\n\
-      <pdfaid:conformance>{conformance}</pdfaid:conformance>\n\
-    </rdf:Description>\n"
-    );
-    if let Some(idx) = xml.rfind("</rdf:RDF>") {
-        let mut out = String::with_capacity(xml.len() + block.len());
-        out.push_str(&xml[..idx]);
-        out.push_str(&block);
-        out.push_str(&xml[idx..]);
-        out
-    } else {
-        // XMP has no RDF block — caller should have routed to add_xmp_metadata.
-        xml.to_string()
+/// Refuse a program whose advances disagree with the document's `/Widths`
+/// for a code whose glyph the program has (PDF/A-2 6.2.11.5).
+#[cfg(feature = "rendering")]
+fn check_widths(
+    editor: &DocumentEditor,
+    font_dict: &std::collections::HashMap<String, Object>,
+    face: &ttf_parser::Face<'_>,
+    scale: f64,
+) -> std::result::Result<(), String> {
+    let first = font_dict.get("FirstChar").and_then(Object::as_integer);
+    let widths = match font_dict.get("Widths") {
+        Some(Object::Array(a)) => Some(a.clone()),
+        Some(Object::Reference(r)) => editor
+            .current_object(*r)
+            .and_then(|o| o.as_array().cloned()),
+        _ => None,
+    };
+    let (Some(first), Some(widths)) = (first, widths) else {
+        // No /Widths: a reader takes the widths from the program itself.
+        return Ok(());
+    };
+    let info =
+        crate::fonts::FontInfo::from_dict(&Object::Dictionary(font_dict.clone()), editor.source())
+            .map_err(|e| format!("the font dictionary cannot be read ({e})"))?;
+    let mut mismatches = Vec::new();
+    for (i, w) in widths.iter().enumerate() {
+        let Some(declared) = w.as_integer().map(|v| v as f64).or_else(|| w.as_real()) else {
+            continue;
+        };
+        let code = first + i as i64;
+        let Some(c) = u32::try_from(code)
+            .ok()
+            .and_then(|code| info.char_to_unicode(code))
+            .and_then(|s| s.chars().next())
+        else {
+            continue;
+        };
+        let Some(advance) = face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)) else {
+            continue;
+        };
+        let program = f64::from(advance) * scale;
+        if (program - declared).abs() > 1.0 {
+            mismatches.push(format!(
+                "code {code} ({c:?}) is {declared} wide, the program's {program:.0}"
+            ));
+        }
     }
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the system font's widths disagree with the document's /Widths: {}",
+            mismatches
+                .into_iter()
+                .take(3)
+                .collect::<Vec<_>>()
+                .join("; ")
+        ))
+    }
+}
+
+/// Set the XMP equivalents of the Info entries to the Info values (ISO
+/// 19005-1 §6.7.3, Table 1), the dates rewritten in XMP's form. The Info
+/// dictionary is carried through conversion unchanged, so it is what the XMP
+/// must agree with.
+fn mirror_info_into_xmp(
+    info: &[(String, String)],
+    model: &mut crate::extractors::xmp::XmpMetadata,
+) {
+    use super::dates::{parse_pdf_date, to_xmp_date};
+    for (key, value) in info {
+        let value = value.clone();
+        match key.as_str() {
+            "Title" => model.dc_title = Some(value),
+            "Author" => model.dc_creator = vec![value],
+            "Subject" => model.dc_description = Some(value),
+            "Keywords" => model.pdf_keywords = Some(value),
+            "Creator" => model.xmp_creator_tool = Some(value),
+            "Producer" => model.pdf_producer = Some(value),
+            "CreationDate" => {
+                if let Some(d) = parse_pdf_date(&value) {
+                    model.xmp_create_date = Some(to_xmp_date(d));
+                }
+            },
+            "ModDate" => {
+                if let Some(d) = parse_pdf_date(&value) {
+                    model.xmp_modify_date = Some(to_xmp_date(d));
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Whether the XMP property `key` belongs to a schema PDF/A predefines — the
+/// XMP specification's schemas and PDF/A's own identification — and so needs
+/// no extension schema (ISO 19005-1 §6.7.8, ISO 19005-2 §6.6.2.3.2).
+fn pdfa_predefined_property(key: &str) -> bool {
+    matches!(
+        key.split_once(':').map(|(prefix, _)| prefix),
+        Some(
+            "dc" | "xmp"
+                | "xmpRights"
+                | "xmpMM"
+                | "xmpBJ"
+                | "xmpTPg"
+                | "xmpDM"
+                | "pdf"
+                | "photoshop"
+                | "crs"
+                | "tiff"
+                | "exif"
+                | "aux"
+                | "pdfaid"
+        )
+    )
 }
 
 /// Quick conversion function for common use cases.
@@ -1616,7 +1836,7 @@ pub fn convert_to_pdf_a(document: &mut PdfDocument, level: PdfALevel) -> Result<
 
 /// Standard-14 PostScript font names that have no open-source equivalent
 /// reachable from `SYSTEM_FONTDB` / URW Base35 and therefore cannot be
-/// embedded by `embed_font`. Issue #451.
+/// embedded by `embed_font`. An earlier report.
 ///
 /// `Symbol` is the headline case — its glyph repertoire is symbolic
 /// (Greek letters, math operators, arrows), not Latin, and URW++'s
@@ -1625,40 +1845,39 @@ pub fn convert_to_pdf_a(document: &mut PdfDocument, level: PdfALevel) -> Result<
 /// problem and shows the same symptom on PDFs that use it.
 const KNOWN_UNEMBEDDABLE_FONTS: &[&str] = &["Symbol", "ZapfDingbats"];
 
-/// Move `FontNotEmbedded` errors whose location names a known-
-/// unembeddable standard-14 font into the `warnings` vector, and flip
-/// `is_compliant` if doing so leaves no remaining errors. The user
-/// still sees that the font wasn't embedded — just not as a hard fail.
-fn downgrade_known_unembeddable_fonts(validation: &mut crate::compliance::types::ValidationResult) {
+/// Explain each `FontNotEmbedded` error for a known-unembeddable Standard 14
+/// font with a warning saying why conversion could not fix it. The error
+/// stays and so does non-compliance: ISO 19005 has no exemption from font
+/// embedding, and a validator fails the file whatever the reason the
+/// program was unavailable.
+fn explain_known_unembeddable_fonts(validation: &mut crate::compliance::types::ValidationResult) {
     use crate::compliance::types::{ComplianceWarning, ErrorCode, WarningCode};
 
-    let (downgraded, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut validation.errors)
-        .into_iter()
-        .partition(|e| {
+    let explanations: Vec<ComplianceWarning> = validation
+        .errors
+        .iter()
+        .filter(|e| {
             e.code == ErrorCode::FontNotEmbedded
                 && e.location
                     .as_deref()
                     .is_some_and(is_known_unembeddable_font)
-        });
-
-    validation.errors = kept;
-    for err in downgraded {
-        let mut warning = ComplianceWarning::new(
-            WarningCode::KnownUnembeddableFont,
-            format!(
-                "{} (downgraded from error per #451 — no open-source equivalent available)",
-                err.message
-            ),
-        );
-        if let Some(loc) = err.location {
-            warning = warning.with_location(loc);
-        }
-        validation.warnings.push(warning);
-    }
-
-    if validation.errors.is_empty() {
-        validation.is_compliant = true;
-    }
+        })
+        .map(|err| {
+            let mut warning = ComplianceWarning::new(
+                WarningCode::KnownUnembeddableFont,
+                format!(
+                    "{}: no embeddable program with this font's metrics was found, so \
+                     conversion could not embed it",
+                    err.message
+                ),
+            );
+            if let Some(loc) = &err.location {
+                warning = warning.with_location(loc.clone());
+            }
+            warning
+        })
+        .collect();
+    validation.warnings.extend(explanations);
 }
 
 /// Exact-match (with subset-prefix tolerance) check that a font's
@@ -1687,36 +1906,35 @@ mod tests {
         assert!(config.flatten_transparency);
     }
 
+    /// An unembedded Symbol or ZapfDingbats stays a `FontNotEmbedded` error
+    /// and the result stays non-compliant: ISO 19005 has no exemption from
+    /// embedding (§6.3.5), and a validator such as veraPDF fails the file. A
+    /// warning says why the converter could not fix it.
     #[test]
-    fn downgrade_symbol_font_to_warning() {
-        // Issue #451: a `FontNotEmbedded` error for the standard-14
-        // `Symbol` font (which has no open-source equivalent) gets moved
-        // from `errors` to `warnings`, and the validation flips to
-        // compliant if it was the sole remaining error.
+    fn test_a_known_unembeddable_font_stays_an_error() {
         use crate::compliance::types::{ComplianceError, ErrorCode, ValidationResult, WarningCode};
 
-        let mut v = ValidationResult::new(PdfALevel::A1b);
+        let mut v = ValidationResult::new(PdfALevel::A2b);
         v.errors.push(
             ComplianceError::new(ErrorCode::FontNotEmbedded, "font 'Symbol' not embedded")
                 .with_location("Symbol"),
         );
         v.is_compliant = false;
 
-        downgrade_known_unembeddable_fonts(&mut v);
+        explain_known_unembeddable_fonts(&mut v);
 
-        assert!(v.errors.is_empty(), "Symbol error should have been moved");
-        assert_eq!(v.warnings.len(), 1, "exactly one warning should be emitted");
-        assert_eq!(v.warnings[0].code, WarningCode::KnownUnembeddableFont);
-        assert!(
-            v.is_compliant,
-            "validation should flip to compliant once the only remaining error was downgraded"
-        );
+        assert_eq!(v.errors.len(), 1, "the error was removed");
+        assert_eq!(v.errors[0].code, ErrorCode::FontNotEmbedded);
+        assert!(!v.is_compliant, "an unembedded font was called compliant");
+        assert!(v
+            .warnings
+            .iter()
+            .any(|w| w.code == WarningCode::KnownUnembeddableFont));
     }
 
+    /// An unembedded font outside the known set gets no explanation.
     #[test]
-    fn downgrade_does_not_mask_other_font_errors() {
-        // Non-Symbol font-not-embedded errors stay as errors and the
-        // result remains non-compliant.
+    fn explanation_is_only_for_known_unembeddable_fonts() {
         use crate::compliance::types::{ComplianceError, ErrorCode, ValidationResult};
 
         let mut v = ValidationResult::new(PdfALevel::A1b);
@@ -1726,54 +1944,39 @@ mod tests {
         );
         v.is_compliant = false;
 
-        downgrade_known_unembeddable_fonts(&mut v);
+        explain_known_unembeddable_fonts(&mut v);
 
-        assert_eq!(v.errors.len(), 1, "non-Symbol error should stay");
+        assert_eq!(v.errors.len(), 1);
         assert!(v.warnings.is_empty(), "no warning should be emitted");
-        assert!(!v.is_compliant, "still non-compliant");
+        assert!(!v.is_compliant);
     }
 
     #[test]
-    fn downgrade_handles_zapf_dingbats() {
-        // ZapfDingbats has the same shape of problem as Symbol.
-        use crate::compliance::types::{ComplianceError, ErrorCode, ValidationResult};
-
-        let mut v = ValidationResult::new(PdfALevel::A1b);
-        v.errors.push(
-            ComplianceError::new(ErrorCode::FontNotEmbedded, "font 'ZapfDingbats' not embedded")
-                .with_location("ZapfDingbats"),
-        );
-        v.is_compliant = false;
-
-        downgrade_known_unembeddable_fonts(&mut v);
-
-        assert!(v.errors.is_empty());
-        assert_eq!(v.warnings.len(), 1);
-        assert!(v.is_compliant);
-    }
-
-    #[test]
-    fn downgrade_accepts_subset_prefix() {
+    fn explanation_covers_zapf_dingbats_and_subset_prefixes() {
         // PDF subset fonts use the `ABCDEF+FontName` six-tag-char prefix
-        // convention (ISO 32000-1 §9.6.4). The downgrader must match
-        // these as the underlying Standard14 font.
+        // convention (ISO 32000-1 §9.6.4); they match the underlying font.
         use crate::compliance::types::{ComplianceError, ErrorCode, ValidationResult};
 
         let mut v = ValidationResult::new(PdfALevel::A1b);
-        v.errors.push(
-            ComplianceError::new(ErrorCode::FontNotEmbedded, "font 'ABCDEF+Symbol' not embedded")
-                .with_location("ABCDEF+Symbol"),
-        );
+        for name in ["ZapfDingbats", "ABCDEF+Symbol"] {
+            v.errors.push(
+                ComplianceError::new(
+                    ErrorCode::FontNotEmbedded,
+                    format!("font '{name}' not embedded"),
+                )
+                .with_location(name),
+            );
+        }
         v.is_compliant = false;
 
-        downgrade_known_unembeddable_fonts(&mut v);
-        assert!(v.errors.is_empty(), "subset-prefixed Symbol must downgrade");
-        assert_eq!(v.warnings.len(), 1);
-        assert!(v.is_compliant);
+        explain_known_unembeddable_fonts(&mut v);
+        assert_eq!(v.errors.len(), 2, "the errors stay");
+        assert_eq!(v.warnings.len(), 2);
+        assert!(!v.is_compliant);
     }
 
     #[test]
-    fn downgrade_rejects_substring_match() {
+    fn explanation_rejects_substring_match() {
         // Names that merely _contain_ "Symbol" or "ZapfDingbats" as a
         // substring must NOT match — `MySymbolFont`, `ZapfDingbatsITC`,
         // etc. are arbitrary fonts unrelated to the unembeddable
@@ -1781,26 +1984,21 @@ mod tests {
         use crate::compliance::types::{ComplianceError, ErrorCode, ValidationResult};
 
         let mut v = ValidationResult::new(PdfALevel::A1b);
-        v.errors.push(
-            ComplianceError::new(ErrorCode::FontNotEmbedded, "font 'MySymbolFont' not embedded")
-                .with_location("MySymbolFont"),
-        );
-        v.errors.push(
-            ComplianceError::new(ErrorCode::FontNotEmbedded, "font 'ZapfDingbatsITC' not embedded")
-                .with_location("ZapfDingbatsITC"),
-        );
-        v.is_compliant = false;
-
-        downgrade_known_unembeddable_fonts(&mut v);
-        assert_eq!(v.errors.len(), 2, "neither bogus name should be downgraded");
+        for name in ["MySymbolFont", "ZapfDingbatsITC"] {
+            v.errors.push(
+                ComplianceError::new(
+                    ErrorCode::FontNotEmbedded,
+                    format!("font '{name}' not embedded"),
+                )
+                .with_location(name),
+            );
+        }
+        explain_known_unembeddable_fonts(&mut v);
         assert!(v.warnings.is_empty());
-        assert!(!v.is_compliant);
     }
 
     #[test]
-    fn downgrade_propagates_location_to_warning() {
-        // Copilot review #463: dropping `err.location` when downgrading
-        // strips structured context callers may rely on. Propagate it.
+    fn explanation_carries_the_location() {
         use crate::compliance::types::{ComplianceError, ErrorCode, ValidationResult};
 
         let mut v = ValidationResult::new(PdfALevel::A1b);
@@ -1809,7 +2007,7 @@ mod tests {
                 .with_location("ABCDEF+Symbol"),
         );
 
-        downgrade_known_unembeddable_fonts(&mut v);
+        explain_known_unembeddable_fonts(&mut v);
         assert_eq!(v.warnings.len(), 1);
         assert_eq!(v.warnings[0].location.as_deref(), Some("ABCDEF+Symbol"));
     }
@@ -1872,12 +2070,6 @@ mod tests {
         assert!(config.remove_embedded_files);
         assert!(!config.add_structure);
         assert!(config.icc_profile.is_none());
-    }
-
-    #[test]
-    fn test_conversion_config_add_structure() {
-        let config = ConversionConfig::new().add_structure(true);
-        assert!(config.add_structure);
     }
 
     #[test]
@@ -2036,5 +2228,139 @@ mod tests {
         assert_eq!(cloned.level, PdfALevel::A1a);
         let debug = format!("{:?}", result);
         assert!(debug.contains("ConversionResult"));
+    }
+}
+
+/// The PDF/A converter embeds a font program conformantly, or refuses.
+///
+/// A system font embedded for a document font must be written as the format
+/// it is — a TrueType program as `/FontFile2` with its `/Length1` ("Required
+/// for Type 1 and TrueType fonts", Table 127), a CFF-based OpenType program
+/// as `/FontFile3` (Table 126) — described by its own metrics, and its widths
+/// must agree with the document's `/Widths` (PDF/A-2 6.2.11.5). The converter
+/// wrote every program as `/FontFile2` with only `/Length`, described it with
+/// invented metrics (Ascent 800, FontBBox [-100 -200 1000 800]), and never
+/// compared widths, then reported the conversion a success.
+#[cfg(all(test, feature = "rendering"))]
+mod embed_font_program_tests {
+    use super::*;
+
+    const DEJAVU: &[u8] = include_bytes!("../../tests/fixtures/fonts/DejaVuSans.ttf");
+    const SYMBOLS_CFF: &[u8] = include_bytes!("../../tests/fixtures/fonts/StandardSymbolsPS.otf");
+
+    /// The advance of `c` in `font`, in glyph space (1000 units per em).
+    fn advance(font: &[u8], c: char) -> i64 {
+        let face = ttf_parser::Face::parse(font, 0).unwrap();
+        let gid = face.glyph_index(c).unwrap();
+        let adv = f64::from(face.glyph_hor_advance(gid).unwrap());
+        (adv * 1000.0 / f64::from(face.units_per_em())).round() as i64
+    }
+
+    /// One page using an unembedded simple font `/Test` of `subtype`, drawing
+    /// `A` (code 65) with `width`.
+    fn editor(subtype: &str, width: i64) -> DocumentEditor {
+        let content = "BT /F1 12 Tf 72 720 Td (A) Tj ET";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> >>"
+                .to_string(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            format!(
+                "<< /Type /Font /Subtype /{subtype} /BaseFont /Test /Encoding /WinAnsiEncoding \
+                 /FirstChar 65 /LastChar 65 /Widths [{width}] >>"
+            ),
+        ];
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        let n = objects.len() + 1;
+        pdf.extend_from_slice(format!("xref\n0 {n}\n0000000000 65535 f \n").as_bytes());
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        DocumentEditor::from_bytes(pdf).unwrap()
+    }
+
+    /// The descriptor and font-file stream the font object `5 0 R` ends with.
+    fn embedded(
+        editor: &mut DocumentEditor,
+    ) -> (HashMap<String, Object>, HashMap<String, Object>, String) {
+        let font = editor.current_object(ObjectRef::new(5, 0)).unwrap();
+        let desc_ref = font.as_dict().unwrap()["FontDescriptor"]
+            .as_reference()
+            .unwrap();
+        let desc = editor
+            .current_object(desc_ref)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .clone();
+        let key = ["FontFile", "FontFile2", "FontFile3"]
+            .into_iter()
+            .find(|k| desc.contains_key(*k))
+            .expect("a font file")
+            .to_string();
+        let ff = editor
+            .current_object(desc[&key].as_reference().unwrap())
+            .unwrap();
+        let Object::Stream { dict, .. } = ff else {
+            panic!("not a stream")
+        };
+        (desc, dict, key)
+    }
+
+    use std::collections::HashMap;
+
+    fn embed(
+        editor: &mut DocumentEditor,
+        font: &[u8],
+        level: PdfALevel,
+    ) -> std::result::Result<(), String> {
+        let objects = collect_font_objects_by_name(editor.source_mut(), "Test").unwrap();
+        embed_font_program(editor, objects, font.to_vec(), level)
+    }
+
+    #[test]
+    fn test_a_truetype_program_is_fontfile2_with_length1_and_its_own_metrics() {
+        let mut ed = editor("TrueType", advance(DEJAVU, 'A'));
+        embed(&mut ed, DEJAVU, PdfALevel::A2b).expect("embeds");
+        let (desc, ff, key) = embedded(&mut ed);
+        assert_eq!(key, "FontFile2");
+        assert_eq!(ff.get("Length1"), Some(&Object::Integer(DEJAVU.len() as i64)));
+        let face = ttf_parser::Face::parse(DEJAVU, 0).unwrap();
+        let ascent = (f64::from(face.ascender()) * 1000.0 / f64::from(face.units_per_em())).round();
+        assert_eq!(desc.get("Ascent").and_then(Object::as_integer), Some(ascent as i64));
+    }
+
+    #[test]
+    fn test_a_cff_program_is_fontfile3_opentype() {
+        let mut ed = editor("TrueType", advance(SYMBOLS_CFF, 'A'));
+        embed(&mut ed, SYMBOLS_CFF, PdfALevel::A2b).expect("embeds");
+        let (_, ff, key) = embedded(&mut ed);
+        assert_eq!(key, "FontFile3");
+        assert_eq!(ff.get("Subtype"), Some(&Object::Name("OpenType".into())));
+    }
+
+    #[test]
+    fn test_widths_that_disagree_with_the_program_are_refused() {
+        let mut ed = editor("TrueType", advance(DEJAVU, 'A') + 250);
+        assert!(embed(&mut ed, DEJAVU, PdfALevel::A2b).is_err());
+    }
+
+    #[test]
+    fn test_a_font_collection_is_refused() {
+        let mut ed = editor("TrueType", 600);
+        let mut ttc = b"ttcf".to_vec();
+        ttc.extend_from_slice(&[0; 32]);
+        assert!(embed(&mut ed, &ttc, PdfALevel::A2b).is_err());
     }
 }

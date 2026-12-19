@@ -1,7 +1,7 @@
 //! Integration tests for page operations (rotation, cropping).
 
 use pdf_oxide::api::Pdf;
-use pdf_oxide::editor::{DocumentEditor, EditableDocument};
+use pdf_oxide::editor::DocumentEditor;
 use pdf_oxide::writer::{DocumentBuilder, DocumentMetadata, PageSize};
 use std::fs;
 use tempfile::tempdir;

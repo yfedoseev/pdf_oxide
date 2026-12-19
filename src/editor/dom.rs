@@ -751,6 +751,20 @@ pub struct AnnotationWrapper {
     writer_annotation: Option<WriteAnnotation>,
     /// Whether this annotation has been modified
     modified: bool,
+    /// The object the annotation was read from, when it is an indirect
+    /// object of the file: the save patches it, or drops it from `/Annots`.
+    source_ref: Option<crate::object::ObjectRef>,
+    /// Which entries the caller changed, so a save writes those and leaves
+    /// every other entry of the source dictionary as it is.
+    edits: AnnotationEdits,
+}
+
+/// The entries of a read annotation a setter has changed.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AnnotationEdits {
+    pub(crate) contents: bool,
+    pub(crate) rect: bool,
+    pub(crate) color: bool,
 }
 
 impl AnnotationWrapper {
@@ -761,7 +775,25 @@ impl AnnotationWrapper {
             original: Some(annotation),
             writer_annotation: None,
             modified: false,
+            source_ref: None,
+            edits: AnnotationEdits::default(),
         }
+    }
+
+    /// Record the object this annotation was read from.
+    pub(crate) fn with_source_ref(mut self, source_ref: Option<crate::object::ObjectRef>) -> Self {
+        self.source_ref = source_ref;
+        self
+    }
+
+    /// The object this annotation was read from, when it has one.
+    pub(crate) fn source_ref(&self) -> Option<crate::object::ObjectRef> {
+        self.source_ref
+    }
+
+    /// The entries a setter has changed.
+    pub(crate) fn edits(&self) -> AnnotationEdits {
+        self.edits
     }
 
     /// Create a wrapper from a new annotation (to be written).
@@ -771,6 +803,8 @@ impl AnnotationWrapper {
             original: None,
             writer_annotation: Some(annotation.into()),
             modified: true,
+            source_ref: None,
+            edits: AnnotationEdits::default(),
         }
     }
 
@@ -850,6 +884,7 @@ impl AnnotationWrapper {
     pub fn set_contents(&mut self, text: impl Into<String>) {
         if let Some(ref mut original) = self.original {
             original.contents = Some(text.into());
+            self.edits.contents = true;
             self.modified = true;
         }
     }
@@ -863,6 +898,7 @@ impl AnnotationWrapper {
                 (rect.x + rect.width) as f64,
                 (rect.y + rect.height) as f64,
             ]);
+            self.edits.rect = true;
             self.modified = true;
         }
     }
@@ -871,6 +907,16 @@ impl AnnotationWrapper {
     pub fn set_color(&mut self, r: f32, g: f32, b: f32) {
         if let Some(ref mut original) = self.original {
             original.color = Some(vec![r as f64, g as f64, b as f64]);
+            self.edits.color = true;
+            self.modified = true;
+        }
+    }
+
+    /// Remove the colour of the annotation: the saved dictionary has no `/C`.
+    pub fn clear_color(&mut self) {
+        if let Some(ref mut original) = self.original {
+            original.color = None;
+            self.edits.color = true;
             self.modified = true;
         }
     }
@@ -1002,6 +1048,14 @@ impl PdfPage {
         };
         page.rebuild_element_map();
         page
+    }
+
+    /// This page's content is a structure that replaced the page's source
+    /// content (see `DocumentEditor::set_page_content`): it is saved as the
+    /// page's whole content again, not overlaid on the source stream.
+    pub(crate) fn as_replaced_content(mut self) -> Self {
+        self.original_child_count = None;
+        self
     }
 
     /// Whether this page was loaded from an existing source document.
@@ -1871,6 +1925,24 @@ impl PdfPage {
     /// Returns the AnnotationId of the newly added annotation.
     pub fn add_annotation<A: Into<WriteAnnotation>>(&mut self, annotation: A) -> AnnotationId {
         let wrapper = AnnotationWrapper::from_write(annotation);
+        // The reply link of a note is an index among the annotations the
+        // writer lays out together; a page edited here is written one
+        // annotation at a time, so the link cannot be honoured.
+        if wrapper
+            .writer_annotation()
+            .is_some_and(|a| a.reply_to().is_some())
+        {
+            crate::extractors::warnings::push_global_warning(
+                crate::extractors::warnings::Warning {
+                    category: crate::extractors::warnings::WarningCategory::ContentSkipped,
+                    page: None,
+                    message: "an annotation added through the page editor is written without \
+                              its reply link (/IRT, /RT): use the writer's page builder"
+                        .to_string(),
+                    spec_section: Some("12.5.6.2"),
+                },
+            );
+        }
         let id = wrapper.id();
         self.annotations.push(wrapper);
         self.annotations_modified = true;
@@ -2323,7 +2395,20 @@ mod tests {
             field_flags: None,
             options: None,
             appearance_state: None,
+            markup_3d: None,
             raw_dict: None,
+            uri_is_map: false,
+            new_window: None,
+            file_specification: None,
+            name: None,
+            popup: None,
+            in_reply_to: None,
+            reply_type: None,
+            state: None,
+            state_model: None,
+            additional_actions: Vec::new(),
+            subtype_entries: None,
+            border_style: None,
         }
     }
 

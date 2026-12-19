@@ -203,6 +203,7 @@ extern int   pdf_page_builder_done(void* page, int* error_code);
 extern void  pdf_page_builder_free(void* page);
 
 extern uint8_t* pdf_document_builder_build(void* handle, size_t* out_len, int* error_code);
+extern int   pdf_document_builder_named_destination(void* handle, const char* name, size_t page_index, int* error_code);
 extern int      pdf_document_builder_save(void* handle, const char* path, int* error_code);
 extern int      pdf_document_builder_save_encrypted(void* handle, const char* path,
                                                     const char* user_password,
@@ -234,6 +235,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"unsafe"
 )
@@ -269,6 +271,7 @@ type EmbeddedFont struct {
 
 // EmbeddedFontFromFile loads a TTF/OTF font from disk.
 func EmbeddedFontFromFile(path string) (*EmbeddedFont, error) {
+	defer lockOSThread()()
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
 	var ec C.int
@@ -276,12 +279,16 @@ func EmbeddedFontFromFile(path string) (*EmbeddedFont, error) {
 	if h == nil {
 		return nil, ffiError(ec)
 	}
-	return &EmbeddedFont{handle: h}, nil
+	f := &EmbeddedFont{handle: h}
+	// One that is never registered or closed is freed when collected.
+	runtime.SetFinalizer(f, func(f *EmbeddedFont) { _ = f.Close() })
+	return f, nil
 }
 
 // EmbeddedFontFromBytes loads a TTF/OTF font from a byte slice. Pass
 // name="" to use the PostScript name from the font face.
 func EmbeddedFontFromBytes(data []byte, name string) (*EmbeddedFont, error) {
+	defer lockOSThread()()
 	if len(data) == 0 {
 		return nil, fmt.Errorf("pdf_oxide: EmbeddedFontFromBytes: data is empty")
 	}
@@ -300,7 +307,10 @@ func EmbeddedFontFromBytes(data []byte, name string) (*EmbeddedFont, error) {
 	if h == nil {
 		return nil, ffiError(ec)
 	}
-	return &EmbeddedFont{handle: h}, nil
+	f := &EmbeddedFont{handle: h}
+	// One that is never registered or closed is freed when collected.
+	runtime.SetFinalizer(f, func(f *EmbeddedFont) { _ = f.Close() })
+	return f, nil
 }
 
 // Close releases the native handle. No-op if the font was consumed by a
@@ -343,12 +353,16 @@ type DocumentBuilder struct {
 
 // NewDocumentBuilder creates a fresh empty builder.
 func NewDocumentBuilder() (*DocumentBuilder, error) {
+	defer lockOSThread()()
 	var ec C.int
 	h := C.pdf_document_builder_create(&ec)
 	if h == nil {
 		return nil, ffiError(ec)
 	}
-	return &DocumentBuilder{handle: h}, nil
+	b := &DocumentBuilder{handle: h}
+	// One that is never built or closed is freed when collected.
+	runtime.SetFinalizer(b, func(b *DocumentBuilder) { _ = b.Close() })
+	return b, nil
 }
 
 func (b *DocumentBuilder) checkUsable() error {
@@ -380,6 +394,7 @@ func (b *DocumentBuilder) setString(
 	fn func(h unsafe.Pointer, s *C.char, ec *C.int) C.int,
 	name string, value string,
 ) error {
+	defer lockOSThread()()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.checkUsable(); err != nil {
@@ -442,6 +457,28 @@ func (b *DocumentBuilder) OnOpen(script string) error {
 		}, "onOpen", script)
 }
 
+// NamedDestination registers a named destination: name goes to page
+// pageIndex (0-based). A LinkNamed link must name a registered destination,
+// or Build fails rather than write a dead link.
+func (b *DocumentBuilder) NamedDestination(name string, pageIndex int) error {
+	defer lockOSThread()()
+	if pageIndex < 0 {
+		return fmt.Errorf("namedDestination: negative page index %d", pageIndex)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.checkUsable(); err != nil {
+		return err
+	}
+	cs := C.CString(name)
+	defer C.free(unsafe.Pointer(cs))
+	var ec C.int
+	if C.pdf_document_builder_named_destination(b.handle, cs, C.size_t(pageIndex), &ec) != 0 {
+		return ffiError(ec)
+	}
+	return nil
+}
+
 // TaggedPdfUa1 enables PDF/UA-1 tagged PDF mode.
 //
 // When enabled, Build emits /MarkInfo, /StructTreeRoot, /Lang, and
@@ -492,6 +529,7 @@ func (b *DocumentBuilder) RoleMap(custom, standard string) error {
 // RegisterEmbeddedFont registers a TTF/OTF font under name. CONSUMES the
 // EmbeddedFont on success — do not Close the font after.
 func (b *DocumentBuilder) RegisterEmbeddedFont(name string, font *EmbeddedFont) error {
+	defer lockOSThread()()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.checkUsable(); err != nil {
@@ -542,6 +580,7 @@ func (b *DocumentBuilder) Page(width, height float32) (*PageBuilder, error) {
 func (b *DocumentBuilder) openPageInternal(
 	open func(h unsafe.Pointer, ec *C.int) unsafe.Pointer,
 ) (*PageBuilder, error) {
+	defer lockOSThread()()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.checkUsable(); err != nil {
@@ -553,6 +592,9 @@ func (b *DocumentBuilder) openPageInternal(
 		return nil, ffiError(ec)
 	}
 	p := &PageBuilder{parent: b, handle: page}
+	// A page never finished or closed is freed when collected; it keeps its
+	// builder reachable through parent, so the builder outlives it.
+	runtime.SetFinalizer(p, func(p *PageBuilder) { _ = p.Close() })
 	b.openPage = p
 	return p, nil
 }
@@ -573,6 +615,7 @@ func (b *DocumentBuilder) consume() (unsafe.Pointer, error) {
 
 // Build compiles the PDF and returns the bytes. CONSUMES the builder.
 func (b *DocumentBuilder) Build() ([]byte, error) {
+	defer lockOSThread()()
 	h, err := b.consume()
 	if err != nil {
 		return nil, err
@@ -584,13 +627,17 @@ func (b *DocumentBuilder) Build() ([]byte, error) {
 	if ptr == nil {
 		return nil, ffiError(ec)
 	}
-	bytes := C.GoBytes(unsafe.Pointer(ptr), C.int(outLen))
+	bytes, err := copyNativeBytes(unsafe.Pointer(ptr), outLen)
 	C.free_bytes(unsafe.Pointer(ptr))
+	if err != nil {
+		return nil, err
+	}
 	return bytes, nil
 }
 
 // Save writes the PDF to path. CONSUMES the builder.
 func (b *DocumentBuilder) Save(path string) error {
+	defer lockOSThread()()
 	h, err := b.consume()
 	if err != nil {
 		return err
@@ -608,6 +655,7 @@ func (b *DocumentBuilder) Save(path string) error {
 // SaveEncrypted writes the PDF to path with AES-256 encryption.
 // CONSUMES the builder.
 func (b *DocumentBuilder) SaveEncrypted(path, userPassword, ownerPassword string) error {
+	defer lockOSThread()()
 	h, err := b.consume()
 	if err != nil {
 		return err
@@ -629,6 +677,7 @@ func (b *DocumentBuilder) SaveEncrypted(path, userPassword, ownerPassword string
 // ToBytesEncrypted returns the PDF as encrypted bytes (AES-256).
 // CONSUMES the builder.
 func (b *DocumentBuilder) ToBytesEncrypted(userPassword, ownerPassword string) ([]byte, error) {
+	defer lockOSThread()()
 	h, err := b.consume()
 	if err != nil {
 		return nil, err
@@ -644,8 +693,11 @@ func (b *DocumentBuilder) ToBytesEncrypted(userPassword, ownerPassword string) (
 	if ptr == nil {
 		return nil, ffiError(ec)
 	}
-	bytes := C.GoBytes(unsafe.Pointer(ptr), C.int(outLen))
+	bytes, err := copyNativeBytes(unsafe.Pointer(ptr), outLen)
 	C.free_bytes(unsafe.Pointer(ptr))
+	if err != nil {
+		return nil, err
+	}
 	return bytes, nil
 }
 
@@ -672,6 +724,7 @@ func (p *PageBuilder) checkUsable() bool {
 }
 
 func (p *PageBuilder) callInt(fn func(h unsafe.Pointer, ec *C.int) C.int) *PageBuilder {
+	defer lockOSThread()()
 	if !p.checkUsable() {
 		return p
 	}
@@ -1133,8 +1186,9 @@ func (p *PageBuilder) BarcodeQr(data string, x, y, size float32) *PageBuilder {
 // No alt text or /Artifact wrapper is added — use ImageWithAlt or ImageArtifact for
 // PDF/UA-1 accessibility requirements.
 func (p *PageBuilder) Image(bytes []byte, x, y, w, h float32) *PageBuilder {
+	defer lockOSThread()()
 	if len(bytes) == 0 {
-		p.err = ffiError(-1)
+		p.err = localError(-1)
 		return p
 	}
 	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
@@ -1146,8 +1200,9 @@ func (p *PageBuilder) Image(bytes []byte, x, y, w, h float32) *PageBuilder {
 
 // ImageWithAlt embeds an image (JPEG/PNG/WebP bytes) with an accessibility alt text.
 func (p *PageBuilder) ImageWithAlt(bytes []byte, x, y, w, h float32, altText string) *PageBuilder {
+	defer lockOSThread()()
 	if len(bytes) == 0 {
-		p.err = ffiError(-1)
+		p.err = localError(-1)
 		return p
 	}
 	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
@@ -1162,8 +1217,9 @@ func (p *PageBuilder) ImageWithAlt(bytes []byte, x, y, w, h float32, altText str
 
 // ImageArtifact embeds a decorative image (JPEG/PNG/WebP bytes) as an /Artifact (no alt text).
 func (p *PageBuilder) ImageArtifact(bytes []byte, x, y, w, h float32) *PageBuilder {
+	defer lockOSThread()()
 	if len(bytes) == 0 {
-		p.err = ffiError(-1)
+		p.err = localError(-1)
 		return p
 	}
 	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
@@ -1304,6 +1360,7 @@ func (p *PageBuilder) RemainingSpace() float32 {
 // PageBuilder method; a nil/empty TableSpec or a row whose length
 // disagrees with len(Columns) stops the chain with an error.
 func (p *PageBuilder) Table(spec TableSpec) *PageBuilder {
+	defer lockOSThread()()
 	if !p.checkUsable() {
 		return p
 	}
@@ -1393,6 +1450,7 @@ func (p *PageBuilder) Table(spec TableSpec) *PageBuilder {
 // StreamingTable opens a native row-at-a-time streaming table on this page.
 // Feed rows via PushRow and finalise with Finish.
 func (p *PageBuilder) StreamingTable(cfg StreamingTableConfig) *StreamingTable {
+	defer lockOSThread()()
 	if !p.checkUsable() {
 		return &StreamingTable{page: p, nCols: 0, finished: true}
 	}
@@ -1509,6 +1567,7 @@ func (t *StreamingTable) BatchCount() int {
 // Flush explicitly marks a batch boundary in the native layer.
 // Can also be called explicitly in addition to the automatic trigger.
 func (t *StreamingTable) Flush() error {
+	defer lockOSThread()()
 	if t == nil {
 		return errors.New("pdf_oxide: Flush on nil StreamingTable")
 	}
@@ -1528,6 +1587,7 @@ func (t *StreamingTable) Flush() error {
 // PushRow pushes one row to the native streaming table (all rowspan=1).
 // len(cells) must equal the column count the adapter was opened with.
 func (t *StreamingTable) PushRow(cells []string) error {
+	defer lockOSThread()()
 	if t == nil {
 		return errors.New("pdf_oxide: PushRow on nil StreamingTable")
 	}
@@ -1578,6 +1638,7 @@ type SpanCell struct {
 // PushRowSpan pushes one row with per-cell rowspan values.
 // Requires MaxRowspan >= 2 in the StreamingTableConfig.
 func (t *StreamingTable) PushRowSpan(cells []SpanCell) error {
+	defer lockOSThread()()
 	if t == nil {
 		return errors.New("pdf_oxide: PushRowSpan on nil StreamingTable")
 	}
@@ -1630,6 +1691,7 @@ func (t *StreamingTable) PushRowSpan(cells []SpanCell) error {
 // for chaining. The Rust FFI layer records any remaining pending rows as
 // a final batch on finish. Idempotent.
 func (t *StreamingTable) Finish() *PageBuilder {
+	defer lockOSThread()()
 	if t == nil || t.page == nil {
 		return nil
 	}
@@ -1660,6 +1722,7 @@ func hasAnyHeader(cols []Column) bool {
 // error accumulated during the chain. After Done the PageBuilder is
 // invalid; reuse returns ErrPageAlreadyCommitted.
 func (p *PageBuilder) Done() (*DocumentBuilder, error) {
+	defer lockOSThread()()
 	if p.done {
 		return p.parent, ErrPageAlreadyCommitted
 	}
@@ -1675,10 +1738,13 @@ func (p *PageBuilder) Done() (*DocumentBuilder, error) {
 	}
 	var ec C.int
 	rc := C.pdf_page_builder_done(p.handle, &ec)
-	p.handle = nil
 	if rc != 0 {
+		// A commit that fails leaves the handle ours to free.
+		C.pdf_page_builder_free(p.handle)
+		p.handle = nil
 		return parent, ffiError(ec)
 	}
+	p.handle = nil
 	return parent, nil
 }
 
@@ -1710,6 +1776,7 @@ func (p *PageBuilder) Close() error {
 // fontBytes as the body font. Returns a *PdfCreator matching what
 // FromMarkdown / FromHtml produce — same Save / SaveToBytes methods.
 func FromHTMLCSS(html, css string, fontBytes []byte) (*PdfCreator, error) {
+	defer lockOSThread()()
 	if len(fontBytes) == 0 {
 		return nil, fmt.Errorf("pdf_oxide: FromHTMLCSS: fontBytes is empty")
 	}
@@ -1728,7 +1795,7 @@ func FromHTMLCSS(html, css string, fontBytes []byte) (*PdfCreator, error) {
 	if handle == nil {
 		return nil, ffiError(ec)
 	}
-	return &PdfCreator{handle: handle}, nil
+	return newPdfCreator(handle), nil
 }
 
 // FontEntry pairs a CSS font-family name with the TTF/OTF bytes that
@@ -1742,6 +1809,7 @@ type FontEntry struct {
 // cascade. The first entry is the default used when a CSS
 // `font-family` doesn't match any registered family.
 func FromHTMLCSSWithFonts(html, css string, fonts []FontEntry) (*PdfCreator, error) {
+	defer lockOSThread()()
 	if len(fonts) == 0 {
 		return nil, fmt.Errorf("pdf_oxide: FromHTMLCSSWithFonts: fonts is empty")
 	}
@@ -1783,5 +1851,5 @@ func FromHTMLCSSWithFonts(html, css string, fonts []FontEntry) (*PdfCreator, err
 	if handle == nil {
 		return nil, ffiError(ec)
 	}
-	return &PdfCreator{handle: handle}, nil
+	return newPdfCreator(handle), nil
 }

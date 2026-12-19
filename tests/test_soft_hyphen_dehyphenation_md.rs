@@ -67,7 +67,7 @@ fn soft_hyphen_wrap_pdf() -> Vec<u8> {
 }
 
 #[test]
-fn soft_hyphen_at_intra_paragraph_wrap_is_stripped_and_rejoins_without_a_space() {
+fn test_soft_hyphen_at_intra_paragraph_wrap_is_stripped_and_rejoins_without_a_space() {
     let doc = PdfDocument::from_bytes(soft_hyphen_wrap_pdf()).expect("parse fixture");
     let md = doc
         .to_markdown(0, &ConversionOptions::default())

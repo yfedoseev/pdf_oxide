@@ -5,13 +5,15 @@
 //! They guard against silent quality regressions — if a change drops a
 //! document below its threshold, the test catches it.
 //!
-//! # Skip behaviour
+//! # Gate behaviour
 //!
-//! Each test skips gracefully when the PDF or ground-truth file is not present
-//! in `/tmp/`.  In local development, place the files there (see the download
-//! URLs in each test) before running.  CI can set them up with a dedicated
-//! fixture-download step; tests are individually `#[ignore]` to avoid blocking
-//! the default `cargo test` run.
+//! The PDFs are third-party and the ground truth is kreuzberg's, so neither is
+//! committed. Every test is ignored without `--features corpus-tests`; with it,
+//! each reads `$PDF_OXIDE_CORPUS/kreuzberg/<name>.pdf` and
+//! `$PDF_OXIDE_CORPUS/kreuzberg/gt_<name>.txt` (see the download URLs in each
+//! test) and **fails** when either is missing. They used to read `/tmp/` and
+//! return quietly when the file was not there, which meant the `/tmp/gt_*.txt`
+//! assertions had not run anywhere in a long time while reporting green.
 //!
 //! # Metric
 //!
@@ -21,6 +23,35 @@
 use pdf_oxide::converters::ConversionOptions;
 use pdf_oxide::document::PdfDocument;
 use std::collections::HashSet;
+use std::path::PathBuf;
+
+/// `$PDF_OXIDE_CORPUS/kreuzberg/<name>`, asserted to exist. A gated test that
+/// runs either checks something or fails here — never returns quietly.
+fn corpus_file(name: &str) -> PathBuf {
+    let root =
+        std::env::var("PDF_OXIDE_CORPUS").expect("PDF_OXIDE_CORPUS must be set for corpus tests");
+    let path = PathBuf::from(root).join("kreuzberg").join(name);
+    assert!(path.exists(), "corpus file missing: {}", path.display());
+    path
+}
+
+/// The PDF bytes and ground-truth text for one fixture pair.
+fn read_pair(pdf: &str, gt: &str) -> (Vec<u8>, String) {
+    let pdf_path = corpus_file(pdf);
+    let gt_path = corpus_file(gt);
+    let bytes =
+        std::fs::read(&pdf_path).unwrap_or_else(|e| panic!("read {}: {e}", pdf_path.display()));
+    let gt_text = std::fs::read_to_string(&gt_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", gt_path.display()));
+    (bytes, gt_text)
+}
+
+/// Open a fixture's bytes; a PDF that does not parse is a failure, not a skip.
+fn open(bytes: Vec<u8>, pdf: &str) -> PdfDocument {
+    let doc = PdfDocument::from_bytes(bytes).unwrap_or_else(|e| panic!("parse {pdf}: {e}"));
+    let _ = doc.authenticate(b"");
+    doc
+}
 
 fn jaccard(a: &str, b: &str) -> f32 {
     let sa: HashSet<&str> = a.split_whitespace().collect();
@@ -110,12 +141,8 @@ fn jaccard_markdown(md: &str, gt: &str) -> f32 {
     jaccard(&strip_markdown(md), gt)
 }
 
-/// Extract text from all pages of a PDF at the given path.
-/// Returns None when the PDF file is not present (test skips).
-fn extract_all_text(pdf_path: &str) -> Option<String> {
-    let bytes = std::fs::read(pdf_path).ok()?;
-    let doc = PdfDocument::from_bytes(bytes).ok()?;
-    let _ = doc.authenticate(b"");
+/// Extract text from all pages of a parsed fixture.
+fn extract_all_text(doc: &PdfDocument) -> String {
     let mut text = String::new();
     for i in 0..doc.page_count().unwrap_or(0) {
         if let Ok(t) = doc.extract_text(i) {
@@ -123,24 +150,12 @@ fn extract_all_text(pdf_path: &str) -> Option<String> {
             text.push('\n');
         }
     }
-    Some(text)
+    text
 }
 
 fn check(label: &str, pdf: &str, gt: &str, threshold: f32) {
-    let text = match extract_all_text(pdf) {
-        Some(t) => t,
-        None => {
-            eprintln!("SKIP {label}: {pdf} not found");
-            return;
-        },
-    };
-    let gt_text = match std::fs::read_to_string(gt) {
-        Ok(t) => t,
-        Err(_) => {
-            eprintln!("SKIP {label}: ground truth {gt} not found");
-            return;
-        },
-    };
+    let (bytes, gt_text) = read_pair(pdf, gt);
+    let text = extract_all_text(&open(bytes, pdf));
     let j = jaccard(&text, &gt_text);
     assert!(
         j >= threshold,
@@ -152,7 +167,7 @@ fn check(label: &str, pdf: &str, gt: &str, threshold: f32) {
 }
 
 // ---------------------------------------------------------------------------
-// #484 Section 3a — hello_structure.pdf (structure-tree extraction fix)
+// Section 3a — hello_structure.pdf (structure-tree extraction fix)
 // Source: https://github.com/kreuzberg-dev/kreuzberg/blob/main/test_documents/vendored/pdfplumber/pdf/hello_structure.pdf
 // GT note: original GT had straight apostrophe U+0027; PDF encodes U+2019 (right
 // single quotation mark) which both pdf_oxide and pdftotext correctly emit. GT
@@ -160,93 +175,112 @@ fn check(label: &str, pdf: &str, gt: &str, threshold: f32) {
 // Achieved j≈1.00 (threshold = 0.88).
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "requires /tmp/hello_structure.pdf and /tmp/gt_hello_structure.txt"]
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
 fn quality_gate_hello_structure() {
-    check(
-        "hello_structure",
-        "/tmp/hello_structure.pdf",
-        "/tmp/gt_hello_structure.txt",
-        0.88,
-    );
+    check("hello_structure", "hello_structure.pdf", "gt_hello_structure.txt", 0.88);
 }
 
 // ---------------------------------------------------------------------------
-// #484 Section 3b — pdfa_036.pdf (cell-bbox filter for spatial tables)
+// Section 3b — pdfa_036.pdf (cell-bbox filter for spatial tables)
 // Source: https://github.com/kreuzberg-dev/kreuzberg/blob/main/test_documents/pdf/pdfa_036.pdf
 // GT: Kreuzberg Securities (KSL) / HLA paragraph must be present.
 // Achieved j≈0.88 (threshold = achieved - 0.05).
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "requires /tmp/pdfa_036.pdf and /tmp/gt_pdfa_036_kreuzberg.txt"]
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
 fn quality_gate_pdfa_036() {
-    check("pdfa_036", "/tmp/pdfa_036.pdf", "/tmp/gt_pdfa_036_kreuzberg.txt", 0.78);
+    check("pdfa_036", "pdfa_036.pdf", "gt_pdfa_036_kreuzberg.txt", 0.78);
 }
 
 // ---------------------------------------------------------------------------
-// #484 Section 3d — pdfa_044.pdf
+// Section 3d — pdfa_044.pdf
 // Source: https://github.com/kreuzberg-dev/kreuzberg/blob/main/test_documents/pdf/pdfa_044.pdf
 // Achieved j≈0.90 (threshold = achieved - 0.05).
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "requires /tmp/pdfa_044.pdf and /tmp/gt_pdfa_044.txt"]
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
 fn quality_gate_pdfa_044() {
-    check("pdfa_044", "/tmp/pdfa_044.pdf", "/tmp/gt_pdfa_044.txt", 0.80);
+    check("pdfa_044", "pdfa_044.pdf", "gt_pdfa_044.txt", 0.80);
 }
 
 // ---------------------------------------------------------------------------
-// #484 Section 3e — nougat_039.pdf (same content as pdfa_014.pdf)
+// Section 3e — nougat_039.pdf (same content as pdfa_014.pdf)
 // Source: https://github.com/kreuzberg-dev/kreuzberg/blob/main/test_documents/pdf/nougat_039.pdf
 // Achieved j≈0.88 (threshold = achieved - 0.05).
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "requires /tmp/nougat_039.pdf and /tmp/gt_nougat_039.txt"]
-fn quality_gate_nougat_039() {
-    check("nougat_039", "/tmp/nougat_039.pdf", "/tmp/gt_nougat_039.txt", 0.78);
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
+fn test_quality_gate_plain_article() {
+    check("nougat_039", "nougat_039.pdf", "gt_nougat_039.txt", 0.78);
 }
 
 // ---------------------------------------------------------------------------
-// #484 Section 3h — nougat_026.pdf / pdfa_001.pdf
+// Section 3h — nougat_026.pdf / pdfa_001.pdf
 // Source: https://github.com/kreuzberg-dev/kreuzberg/blob/main/test_documents/pdf/nougat_026.pdf
 // Achieved j≈0.97 (threshold = achieved - 0.05).
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "requires /tmp/nougat_026.pdf and /tmp/gt_nougat_026.txt"]
-fn quality_gate_nougat_026() {
-    check("nougat_026", "/tmp/nougat_026.pdf", "/tmp/gt_nougat_026.txt", 0.87);
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
+fn test_quality_gate_flate_report() {
+    check("nougat_026", "nougat_026.pdf", "gt_nougat_026.txt", 0.87);
 }
 
 // ---------------------------------------------------------------------------
-// #484 Section 2b — pr-136-example.pdf (CJK CID-font garbling fix)
+// Section 2b — pr-136-example.pdf (CJK CID-font garbling fix)
 // Source: https://github.com/kreuzberg-dev/kreuzberg/blob/main/test_documents/vendored/pdfplumber/pdf/pr-136-example.pdf
 // Achieved j≈0.15 (threshold = achieved - 0.05; floor 0.05).
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "requires /tmp/pr-136-example.pdf and /tmp/gt_pr-136-example.txt"]
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
 fn quality_gate_pr_136() {
-    check("pr-136-example", "/tmp/pr-136-example.pdf", "/tmp/gt_pr-136-example.txt", 0.05);
+    check("pr-136-example", "pr-136-example.pdf", "gt_pr-136-example.txt", 0.05);
 }
 
 // ---------------------------------------------------------------------------
-// #484 Section 2c — pr-138-example.pdf (legacy-crypto encrypted PDF)
+// Section 2c — pr-138-example.pdf (legacy-crypto encrypted PDF)
 // Source: https://github.com/kreuzberg-dev/kreuzberg/blob/main/test_documents/vendored/pdfplumber/pdf/pr-138-example.pdf
 // Requires: pdf_oxide built with `legacy-crypto` feature (default)
 // Achieved j≈0.55 (threshold = achieved - 0.05).
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "requires /tmp/pr-138-example.pdf and /tmp/gt_pr-138-example.txt"]
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
 fn quality_gate_pr_138() {
-    check("pr-138-example", "/tmp/pr-138-example.pdf", "/tmp/gt_pr-138-example.txt", 0.45);
+    check("pr-138-example", "pr-138-example.pdf", "gt_pr-138-example.txt", 0.45);
 }
 
 // ---------------------------------------------------------------------------
-// #484 Section 2a — issue-987-test.pdf (CID-font / encoding fix)
+// Section 2a — issue-987-test.pdf (CID-font / encoding fix)
 // Source: https://github.com/kreuzberg-dev/kreuzberg/blob/main/test_documents/vendored/pdfplumber/pdf/issue-987-test.pdf
 // Achieved j≈0.75 (threshold = achieved - 0.05).
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "requires /tmp/issue-987-test.pdf and /tmp/gt_issue-987-test.txt"]
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
 fn quality_gate_issue_987() {
-    check("issue-987-test", "/tmp/issue-987-test.pdf", "/tmp/gt_issue-987-test.txt", 0.65);
+    check("issue-987-test", "issue-987-test.pdf", "gt_issue-987-test.txt", 0.65);
 }
 
 // ---------------------------------------------------------------------------
@@ -257,43 +291,29 @@ fn quality_gate_issue_987() {
 // original pre-fix baseline was already 0.74).
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "requires /tmp/issue-336-example.pdf and /tmp/gt_issue-336-example.txt"]
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
 fn quality_gate_issue_336() {
-    check(
-        "issue-336-example",
-        "/tmp/issue-336-example.pdf",
-        "/tmp/gt_issue-336-example.txt",
-        0.69,
-    );
+    check("issue-336-example", "issue-336-example.pdf", "gt_issue-336-example.txt", 0.69);
 }
 
 // ---------------------------------------------------------------------------
-// issue-336-example.pdf — to_markdown quality gate (#485)
+// issue-336-example.pdf — to_markdown quality gate
 // Same PDF as quality_gate_issue_336 but exercising the to_markdown path so
 // that the CJK fullwidth-operator space-suppression fix is covered end-to-end.
 // Threshold set to the same floor used for extract_text (0.69).
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "requires /tmp/issue-336-example.pdf and /tmp/gt_issue-336-example.txt"]
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
 fn quality_gate_issue_336_markdown() {
-    let pdf_path = "/tmp/issue-336-example.pdf";
-    let gt_path = "/tmp/gt_issue-336-example.txt";
-    let bytes = match std::fs::read(pdf_path) {
-        Ok(b) => b,
-        Err(_) => {
-            eprintln!("SKIP issue-336-example (markdown): {pdf_path} not found");
-            return;
-        },
-    };
-    let gt_text = match std::fs::read_to_string(gt_path) {
-        Ok(t) => t,
-        Err(_) => {
-            eprintln!("SKIP issue-336-example (markdown): ground truth {gt_path} not found");
-            return;
-        },
-    };
-    let doc = PdfDocument::from_bytes(bytes).expect("parse PDF");
-    let _ = doc.authenticate(b"");
+    let pdf_path = "issue-336-example.pdf";
+    let (bytes, gt_text) = read_pair(pdf_path, "gt_issue-336-example.txt");
+    let doc = open(bytes, pdf_path);
     let options = ConversionOptions::default();
     let mut text = String::new();
     for i in 0..doc.page_count().unwrap_or(0) {
@@ -315,7 +335,7 @@ fn quality_gate_issue_336_markdown() {
 }
 
 // ---------------------------------------------------------------------------
-// issue-336-example.pdf — to_html quality gate (#485)
+// issue-336-example.pdf — to_html quality gate
 // Same PDF as quality_gate_issue_336 but exercising the to_html path.
 // HTML tags are stripped before computing Jaccard so the score reflects
 // actual text content rather than markup.
@@ -323,26 +343,14 @@ fn quality_gate_issue_336_markdown() {
 // HTML-wrapping differences.
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "requires /tmp/issue-336-example.pdf and /tmp/gt_issue-336-example.txt"]
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
 fn quality_gate_issue_336_html() {
-    let pdf_path = "/tmp/issue-336-example.pdf";
-    let gt_path = "/tmp/gt_issue-336-example.txt";
-    let bytes = match std::fs::read(pdf_path) {
-        Ok(b) => b,
-        Err(_) => {
-            eprintln!("SKIP issue-336-example (html): {pdf_path} not found");
-            return;
-        },
-    };
-    let gt_text = match std::fs::read_to_string(gt_path) {
-        Ok(t) => t,
-        Err(_) => {
-            eprintln!("SKIP issue-336-example (html): ground truth {gt_path} not found");
-            return;
-        },
-    };
-    let doc = PdfDocument::from_bytes(bytes).expect("parse PDF");
-    let _ = doc.authenticate(b"");
+    let pdf_path = "issue-336-example.pdf";
+    let (bytes, gt_text) = read_pair(pdf_path, "gt_issue-336-example.txt");
+    let doc = open(bytes, pdf_path);
     let options = ConversionOptions::default();
     let mut html = String::new();
     for i in 0..doc.page_count().unwrap_or(0) {
@@ -391,9 +399,12 @@ fn quality_gate_issue_336_html() {
 // Achieved j≈0.40 (threshold = 0.35).
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "requires /tmp/nougat_040.pdf and /tmp/gt_nougat_040.txt"]
-fn quality_gate_nougat_040() {
-    check("nougat_040", "/tmp/nougat_040.pdf", "/tmp/gt_nougat_040.txt", 0.35);
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
+fn test_quality_gate_math_subscripts() {
+    check("nougat_040", "nougat_040.pdf", "gt_nougat_040.txt", 0.35);
 }
 
 // ---------------------------------------------------------------------------
@@ -407,9 +418,12 @@ fn quality_gate_nougat_040() {
 // Achieved j≈0.54 (threshold = 0.49).
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "requires /tmp/pdfa_004.pdf and /tmp/gt_pdfa_004.txt"]
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
 fn quality_gate_pdfa_004() {
-    check("pdfa_004", "/tmp/pdfa_004.pdf", "/tmp/gt_pdfa_004.txt", 0.49);
+    check("pdfa_004", "pdfa_004.pdf", "gt_pdfa_004.txt", 0.49);
 }
 
 // ---------------------------------------------------------------------------
@@ -420,13 +434,16 @@ fn quality_gate_pdfa_004() {
 // Achieved j=0.981 (threshold = achieved - 0.05 = 0.90).
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "requires /tmp/nougat_018.pdf and /tmp/gt_nougat_018.txt"]
-fn quality_gate_nougat_018() {
-    check("nougat_018", "/tmp/nougat_018.pdf", "/tmp/gt_nougat_018.txt", 0.90);
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
+fn test_quality_gate_line_less_score_table() {
+    check("nougat_018", "nougat_018.pdf", "gt_nougat_018.txt", 0.90);
 }
 
 // ---------------------------------------------------------------------------
-// #487 — to_html quality gates for table-heavy PDFs.
+// To_html quality gates for table-heavy PDFs.
 //
 // The root cause was render_table_html using cell.text directly instead of
 // walking cell.spans (as render_table_markdown does), causing inter-span gaps
@@ -467,12 +484,8 @@ fn strip_html(html: &str) -> String {
         .replace("&#39;", "'")
 }
 
-/// Extract all pages of a PDF as HTML, strip tags, and return plain text.
-/// Returns None when the PDF file is not present (test skips).
-fn extract_all_html(pdf_path: &str) -> Option<String> {
-    let bytes = std::fs::read(pdf_path).ok()?;
-    let doc = PdfDocument::from_bytes(bytes).ok()?;
-    let _ = doc.authenticate(b"");
+/// Extract all pages of a parsed fixture as HTML, concatenated.
+fn extract_all_html(doc: &PdfDocument) -> String {
     let options = ConversionOptions::default();
     let mut html = String::new();
     for i in 0..doc.page_count().unwrap_or(0) {
@@ -481,24 +494,12 @@ fn extract_all_html(pdf_path: &str) -> Option<String> {
             html.push('\n');
         }
     }
-    Some(html)
+    html
 }
 
 fn check_html(label: &str, pdf: &str, gt: &str, threshold: f32) {
-    let html = match extract_all_html(pdf) {
-        Some(h) => h,
-        None => {
-            eprintln!("SKIP {label}: {pdf} not found");
-            return;
-        },
-    };
-    let gt_text = match std::fs::read_to_string(gt) {
-        Ok(t) => t,
-        Err(_) => {
-            eprintln!("SKIP {label}: ground truth {gt} not found");
-            return;
-        },
-    };
+    let (bytes, gt_text) = read_pair(pdf, gt);
+    let html = extract_all_html(&open(bytes, pdf));
     let text = strip_html(&html);
     let j = jaccard(&text, &gt_text);
     assert!(
@@ -510,43 +511,55 @@ fn check_html(label: &str, pdf: &str, gt: &str, threshold: f32) {
     eprintln!("PASS {label:<28} j={j:.3}  thr={threshold:.2}");
 }
 
-// pdfa_036.pdf — to_html quality gate (#487)
+// pdfa_036.pdf — to_html quality gate
 // Same fixture as quality_gate_pdfa_036.  Threshold matches the to_text gate
 // (0.78) since the span-walking fix brings HTML on par with text extraction.
 #[test]
-#[ignore = "requires /tmp/pdfa_036.pdf and /tmp/gt_pdfa_036_kreuzberg.txt"]
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
 fn quality_gate_pdfa_036_html() {
-    check_html("pdfa_036 (html)", "/tmp/pdfa_036.pdf", "/tmp/gt_pdfa_036_kreuzberg.txt", 0.78);
+    check_html("pdfa_036 (html)", "pdfa_036.pdf", "gt_pdfa_036_kreuzberg.txt", 0.78);
 }
 
-// nougat_026.pdf — to_html quality gate (#487)
-// Same fixture as quality_gate_nougat_026.  Threshold 0.87 matches to_text gate.
+// nougat_026.pdf — to_html quality gate
+// Same fixture as test_quality_gate_flate_report.  Threshold 0.87 matches to_text gate.
 #[test]
-#[ignore = "requires /tmp/nougat_026.pdf and /tmp/gt_nougat_026.txt"]
-fn quality_gate_nougat_026_html() {
-    check_html("nougat_026 (html)", "/tmp/nougat_026.pdf", "/tmp/gt_nougat_026.txt", 0.87);
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
+fn test_quality_gate_flate_report_html() {
+    check_html("nougat_026 (html)", "nougat_026.pdf", "gt_nougat_026.txt", 0.87);
 }
 
-// nougat_040.pdf — to_html quality gate (#487)
-// Same fixture as quality_gate_nougat_040.  Threshold 0.35 matches to_text gate.
+// nougat_040.pdf — to_html quality gate
+// Same fixture as test_quality_gate_math_subscripts.  Threshold 0.35 matches to_text gate.
 #[test]
-#[ignore = "requires /tmp/nougat_040.pdf and /tmp/gt_nougat_040.txt"]
-fn quality_gate_nougat_040_html() {
-    check_html("nougat_040 (html)", "/tmp/nougat_040.pdf", "/tmp/gt_nougat_040.txt", 0.35);
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
+fn test_quality_gate_math_subscripts_html() {
+    check_html("nougat_040 (html)", "nougat_040.pdf", "gt_nougat_040.txt", 0.35);
 }
 
-// nougat_018.pdf — to_html quality gate (#487)
-// Same fixture as quality_gate_nougat_018.  Threshold 0.95 (higher than to_text
+// nougat_018.pdf — to_html quality gate
+// Same fixture as test_quality_gate_line_less_score_table.  Threshold 0.95 (higher than to_text
 // 0.90) because sailing-score tables with span metadata now render all tokens
 // correctly via the span-walking path.
 #[test]
-#[ignore = "requires /tmp/nougat_018.pdf and /tmp/gt_nougat_018.txt"]
-fn quality_gate_nougat_018_html() {
-    check_html("nougat_018 (html)", "/tmp/nougat_018.pdf", "/tmp/gt_nougat_018.txt", 0.95);
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
+fn test_quality_gate_line_less_score_table_html() {
+    check_html("nougat_018 (html)", "nougat_018.pdf", "gt_nougat_018.txt", 0.95);
 }
 
 // ---------------------------------------------------------------------------
-// #486 — to_markdown quality gate for line-less sailing-score table.
+// To_markdown quality gate for line-less sailing-score table.
 //
 // nougat_018.pdf is a sailing regatta results document.  The table has no
 // ruling lines, so the old code returned no tables and the converter fell
@@ -559,12 +572,8 @@ fn quality_gate_nougat_018_html() {
 // Achieved ≥ 0.90 after fix (threshold = 0.90).
 // ---------------------------------------------------------------------------
 
-/// Extract all pages of a PDF as Markdown and concatenate into a single string.
-/// Returns None when the PDF file is not present (test skips).
-fn extract_all_markdown(pdf_path: &str) -> Option<String> {
-    let bytes = std::fs::read(pdf_path).ok()?;
-    let doc = PdfDocument::from_bytes(bytes).ok()?;
-    let _ = doc.authenticate(b"");
+/// Extract all pages of a parsed fixture as Markdown, concatenated.
+fn extract_all_markdown(doc: &PdfDocument) -> String {
     let options = ConversionOptions::default();
     let mut md = String::new();
     for i in 0..doc.page_count().unwrap_or(0) {
@@ -573,24 +582,12 @@ fn extract_all_markdown(pdf_path: &str) -> Option<String> {
             md.push('\n');
         }
     }
-    Some(md)
+    md
 }
 
 fn check_markdown(label: &str, pdf: &str, gt: &str, threshold: f32) {
-    let md = match extract_all_markdown(pdf) {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP {label}: {pdf} not found");
-            return;
-        },
-    };
-    let gt_text = match std::fs::read_to_string(gt) {
-        Ok(t) => t,
-        Err(_) => {
-            eprintln!("SKIP {label}: ground truth {gt} not found");
-            return;
-        },
-    };
+    let (bytes, gt_text) = read_pair(pdf, gt);
+    let md = extract_all_markdown(&open(bytes, pdf));
     // Strip markdown formatting markers (**bold**, *italic*, | table
     // separators, --- header rule, leading # headings, ``` fences)
     // before computing Jaccard so the score reflects text content,
@@ -607,7 +604,10 @@ fn check_markdown(label: &str, pdf: &str, gt: &str, threshold: f32) {
 }
 
 #[test]
-#[ignore = "requires /tmp/nougat_018.pdf and /tmp/gt_nougat_018.txt"]
-fn quality_gate_nougat_018_markdown() {
-    check_markdown("nougat_018 (markdown)", "/tmp/nougat_018.pdf", "/tmp/gt_nougat_018.txt", 0.90);
+#[cfg_attr(
+    not(feature = "corpus-tests"),
+    ignore = "needs the extraction-quality corpus: set PDF_OXIDE_CORPUS"
+)]
+fn test_quality_gate_line_less_score_table_markdown() {
+    check_markdown("nougat_018 (markdown)", "nougat_018.pdf", "gt_nougat_018.txt", 0.90);
 }

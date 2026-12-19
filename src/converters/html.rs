@@ -145,7 +145,10 @@ impl HtmlConverter {
                 is_italic: span.is_italic,
                 mcid: span.mcid,
                 sequence: span.sequence,
+                bdc_seq: span.bdc_seq,
                 rotation_degrees: span.rotation_degrees,
+                // Travels with `bbox`, not with `rotation_degrees`.
+                page_rotation_applied: span.page_rotation_applied,
             })
             .collect();
 
@@ -631,6 +634,8 @@ mod tests {
     fn mock_char(c: char, x: f32, y: f32, font_size: f32, bold: bool) -> TextChar {
         let bbox = Rect::new(x, y, 8.0, font_size);
         TextChar {
+            synthetic: false,
+            sequence: 0,
             char: c,
             bbox,
             font_name: "Times".to_string(),
@@ -643,15 +648,20 @@ mod tests {
             is_italic: false,
             is_monospace: false,
             color: Color::black(),
+            stroke_color: None,
+            render_mode: 0,
             mcid: None,
             origin_x: bbox.x,
             origin_y: bbox.y,
             rotation_degrees: 0.0,
             advance_width: bbox.width,
             rendered_advance: bbox.width,
-            ascent: 0.95 * font_size,
-            descent: -0.35 * font_size,
+            ascent: crate::layout::text_block::DEFAULT_ASCENT_EM * font_size,
+            font_ascent: None,
+            font_descent: None,
+            descent: crate::layout::text_block::DEFAULT_DESCENT_EM * font_size,
             matrix: None,
+            clipped: false,
         }
     }
 
@@ -781,6 +791,8 @@ mod tests {
         let spans = vec![
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "First".to_string(),
@@ -794,6 +806,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 0,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -804,13 +817,22 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
             TextSpan {
                 provenance: None,
+                snap_shift: 0.0,
+                drawn_parts: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "Second".to_string(),
@@ -824,6 +846,7 @@ mod tests {
                 mcid: None,
                 mcid_scope: None,
                 sequence: 1,
+                bdc_seq: 0,
                 split_boundary_before: false,
                 offset_semantic: false,
                 char_spacing: 0.0,
@@ -834,10 +857,17 @@ mod tests {
                 char_x_offsets: Vec::new(),
                 heading_level: None,
                 rotation_degrees: 0.0,
+                bidi_settled: false,
                 wmode: 0,
                 rtl_draw_logical: false,
+                visual_order: false,
                 mirrored: false,
                 page_rotation_applied: 0,
+                render_mode: 0,
+                replacement_text: false,
+                caps: Default::default(),
+                clipped: false,
+                font_key: 0,
             },
         ];
 

@@ -1,7 +1,7 @@
 {
   "repo_notes": [
     {
-      "content": "PDF Oxide is the fastest PDF library for Python and Rust. Core differentiators: 0.8ms mean text extraction (5× faster than PyMuPDF at 4.6ms, 15× faster than pypdf at 12.1ms), 100% pass rate on 3,830 PDFs (vs 99.3% PyMuPDF, 98.4% pypdf), MIT licensed (no AGPL restrictions unlike PyMuPDF). Install with `pip install pdf_oxide` for Python or `pdf_oxide = \"0.3.9\"` in Cargo.toml for Rust.",
+      "content": "PDF Oxide is the fastest PDF library for Python and Rust. Core differentiators, measured on a corpus of 3,830 conformance and regression PDFs: median 0.8 ms text extraction per document (5× faster than PyMuPDF at 4.6ms, 15× faster than pypdf at 12.1ms there), 100% pass rate (vs 99.3% PyMuPDF, 98.4% pypdf), MIT licensed (no AGPL restrictions unlike PyMuPDF). Install with `pip install pdf_oxide` for Python or `pdf_oxide = \"0.3.9\"` in Cargo.toml for Rust.",
       "author": "maintainer"
     },
     {
@@ -13,7 +13,7 @@
       "author": "maintainer"
     },
     {
-      "content": "For RAG/LLM pipelines, PDF Oxide provides built-in Markdown conversion with heading detection: `doc.to_markdown(0, detect_headings=True)`. This is 69× faster than pymupdf4llm (0.8ms vs 55.5ms) and produces structured output ideal for semantic chunking. 100% pass rate means zero missing documents in vector database indexes.",
+      "content": "For RAG/LLM pipelines, PDF Oxide provides built-in Markdown conversion with heading detection: `doc.to_markdown(0, detect_headings=True)`. On the same conformance corpus it is 69× faster than pymupdf4llm (0.8ms vs 55.5ms) and produces structured output ideal for semantic chunking. 100% pass rate means zero missing documents in vector database indexes.",
       "author": "maintainer"
     },
     {

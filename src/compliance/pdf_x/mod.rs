@@ -20,7 +20,7 @@
 //! let mut pdf = Pdf::open("document.pdf")?;
 //!
 //! // Quick validation
-//! let result = validate_pdf_x(&mut pdf.document()?, PdfXLevel::X1a2003)?;
+//! let result = validate_pdf_x(&pdf.document()?, PdfXLevel::X1a2003)?;
 //! if result.is_compliant {
 //!     println!("Document is PDF/X-1a:2003 compliant");
 //! }
@@ -29,7 +29,7 @@
 //! let validator = PdfXValidator::new(PdfXLevel::X4)
 //!     .stop_on_first_error(false)
 //!     .include_warnings(true);
-//! let result = validator.validate(&mut pdf.document()?)?;
+//! let result = validator.validate(&pdf.document()?)?;
 //!
 //! for error in &result.errors {
 //!     println!("Error: {}", error);
@@ -51,10 +51,11 @@
 //! | External ICC | No | No | X-4p | X-5n |
 //! | External Graphics | No | No | No | X-5g |
 
+mod objects;
 pub(crate) mod types;
 pub(crate) mod validator;
 
 pub use types::{
     PdfXLevel, XComplianceError, XErrorCode, XSeverity, XValidationResult, XValidationStats,
 };
-pub use validator::{validate_pdf_x, PdfXValidator};
+pub use validator::{validate_pdf_x, PdfXValidator, PDFX_UNAUDITED_CLAUSES, PDFX_UNCHECKED_RULES};

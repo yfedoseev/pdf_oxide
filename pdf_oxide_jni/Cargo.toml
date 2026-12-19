@@ -1,6 +1,6 @@
 [package]
 name = "pdf_oxide_jni"
-version = "0.3.78"
+version = "0.3.79"
 edition = "2021"
 description = "JNI bindings for pdf_oxide — native Java binding, the 8th surface alongside Python/Go/JS/C#/WASM/CLI/MCP. Loaded by the fyi.oxide:pdf-oxide Maven artifact."
 license = "MIT OR Apache-2.0"
@@ -32,14 +32,15 @@ workspace = true
 # column of the v0.3.53 ocr-feature-gate matrix in
 # `00-common-foundation.md` §6.
 #
-# FIPS builds MUST exclude `legacy-crypto` (MD5 / RC4) per FIPS 140-3.
-# Use `cargo build --no-default-features --features fips,signatures`
-# to disable the default and pick FIPS-approved primitives only.
+# FIPS 140-3 forbids `legacy-crypto`'s MD5 and RC4; with `fips` on they
+# are refused even if `legacy-crypto` is enabled too. Use
+# `cargo build --no-default-features --features fips,signatures`
+# so the unused MD5 crate is not linked.
 default = ["legacy-crypto"]
 
 # Match pdf_oxide's `legacy-crypto` (MD5 KDF + RC4 cipher) so older
-# R≤4-encrypted PDFs decrypt. Default-on. Mutually exclusive with
-# `fips` (pdf_oxide enforces this via compile_error!).
+# R≤4-encrypted PDFs decrypt. Default-on. With `fips` also on, `fips`
+# wins and R≤4 is refused.
 legacy-crypto = ["pdf_oxide/legacy-crypto"]
 
 # Mirror pdf_oxide's `ocr` feature. Adds region OCR / image-table OCR.
@@ -67,13 +68,12 @@ barcodes = ["pdf_oxide/barcodes"]
 # the v0.3.52 ocr-enabled prebuilt convention (v0.3.52 #520).
 full = ["ocr", "signatures", "tsa-client", "rendering", "barcodes"]
 
-# FIPS 140-3 build. Propagates pdf_oxide's `fips` feature (which is
-# mutually exclusive with `legacy-crypto`). Use:
+# FIPS 140-3 build. Propagates pdf_oxide's `fips` feature (which wins
+# over `legacy-crypto`: R≤4 is refused). Use:
 #   cargo build --no-default-features --features fips,signatures
 # `signatures` is included because PAdES is the principal FIPS use
-# case for the Java binding. `legacy-crypto` is NOT propagated; the
-# Cargo.toml of pdf_oxide enforces fips XOR legacy-crypto via a
-# compile_error!.
+# case for the Java binding. `legacy-crypto` is NOT propagated, so the
+# MD5 crate is not linked.
 fips = ["pdf_oxide/fips"]
 
 [dependencies]
@@ -93,7 +93,7 @@ jni = "0.22"
 # opt-in FIPS 140-3 build) — those two are compile-time mutually
 # exclusive (pdf_oxide enforces via compile_error!). We always
 # enable `icc` for ICC-based colour management.
-pdf_oxide = { version = "0.3.78", path = "..", default-features = false, features = ["icc"] }
+pdf_oxide = { version = "0.3.79", path = "..", default-features = false, features = ["icc"] }
 
 # JSON envelope for the v0.3.51 AutoExtractor rich-result path. The
 # Java side gets the PageExtraction / DocumentExtraction as a JSON

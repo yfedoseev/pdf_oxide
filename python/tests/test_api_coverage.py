@@ -13,7 +13,7 @@ Design principles:
 
 import pytest
 
-from pdf_oxide import Pdf, PdfDocument
+from pdf_oxide import Pdf, PdfDocument, PdfOxideError
 
 
 _PDF_MAGIC = b"%PDF-"
@@ -129,8 +129,15 @@ class TestTextExtraction:
         assert hasattr(c, "font_size")
         assert hasattr(c, "origin_x")
         assert hasattr(c, "origin_y")
+        assert hasattr(c, "synthetic")
         assert isinstance(c.char, str)
+        assert isinstance(c.synthetic, bool)
         assert c.font_size > 0
+        assert c.ascent > 0
+        assert c.descent < 0
+        assert c.rendered_advance > 0
+        assert isinstance(c.sequence, int)
+        assert c.matrix is None or len(c.matrix) == 6
 
     def test_extract_words_returns_list(self):
         doc = _make_simple_doc()
@@ -350,8 +357,9 @@ class TestHtmlCssCreation:
         doc = PdfDocument.from_bytes(pdf.to_bytes())
         chars = doc.extract_chars(0)
         h1_sizes = [c.font_size for c in chars if c.char in "BIGTEXT"]
-        assert any(abs(s - 48.0) < 2.0 for s in h1_sizes), (
-            f"expected ~48 (from 48px CSS), got {h1_sizes[:5]}"
+        # CSS px are 1/96 in and PDF points 1/72 in: 48px is 36pt.
+        assert any(abs(s - 36.0) < 2.0 for s in h1_sizes), (
+            f"expected ~36pt (from 48px CSS), got {h1_sizes[:5]}"
         )
 
     def test_css_color_changes_output(self):
@@ -906,6 +914,23 @@ class TestSaveOptions:
         data = doc.to_bytes(compress=True, garbage_collect=True, linearize=False)
         assert data[:5] == _PDF_MAGIC
 
+    def test_to_bytes_object_streams_round_trips(self):
+        doc = _make_simple_doc()
+        data = doc.to_bytes(object_streams=True)
+        assert b"/ObjStm" in data
+        assert PdfDocument.from_bytes(data).page_count() >= 1
+
+    def test_to_bytes_linearize_writes_a_linearized_file(self):
+        doc = _make_simple_doc()
+        data = doc.to_bytes(linearize=True)
+        assert b"/Linearized 1" in data[:1024]
+        assert PdfDocument.from_bytes(data).page_count() >= 1
+
+    def test_to_bytes_linearize_with_object_streams_raises(self):
+        doc = _make_simple_doc()
+        with pytest.raises(PdfOxideError):
+            doc.to_bytes(linearize=True, object_streams=True)
+
     def test_to_bytes_round_trips_content(self):
         doc = _make_simple_doc()
         data = doc.to_bytes()
@@ -945,7 +970,7 @@ class TestSaveOptions:
 
         doc = _make_simple_doc()
         path = str(tmp_path / "all_opts.pdf")
-        doc.save(path, compress=True, garbage_collect=True, linearize=False)
+        doc.save(path, compress=True, garbage_collect=True, linearize=False, object_streams=True)
         assert os.path.getsize(path) > 100
         doc2 = PdfDocument(path)
         assert doc2.page_count() >= 1

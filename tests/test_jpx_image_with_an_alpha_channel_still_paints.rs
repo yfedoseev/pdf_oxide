@@ -126,3 +126,20 @@ fn test_extracted_image_is_greyscale_not_the_raw_two_channel_buffer() {
         "the image lost its geometry — the opacity channel was probably read as colour"
     );
 }
+
+/// The tone at the top of the page, where the fixture's opacity is 0.
+fn top_tone(pdf: Vec<u8>) -> u8 {
+    let doc = PdfDocument::from_bytes(pdf).expect("synthetic PDF parses");
+    let img = render_page(&doc, 0, &RenderOptions::with_dpi(72).as_raw()).expect("page renders");
+    let i = (2 * img.width as usize + img.width as usize / 2) * 4;
+    img.data[i]
+}
+
+/// Table 89 `/SMaskInData 1`: the codestream's opacity channel is the image's
+/// soft mask, so where it is 0 the page shows through; by default it is
+/// ignored and the image's grey covers the page.
+#[test]
+fn test_smask_in_data_makes_the_opacity_channel_the_soft_mask() {
+    assert!(top_tone(page_with_jpx("/DeviceGray")) < 80);
+    assert!(top_tone(page_with_jpx("/DeviceGray /SMaskInData 1")) > 240);
+}

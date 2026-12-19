@@ -1,4 +1,4 @@
-//! PAdES LTV integrity-invariant suite (#235, feature plan §4.3 / §5.3).
+//! PAdES LTV integrity-invariant suite.
 //!
 //! End-to-end through the public API — complements the in-module unit
 //! test (`signatures::sign_bytes::tests::test_sign_pdf_bytes_pades_levels`,
@@ -14,7 +14,7 @@
 //!   and `B-LTA` / missing-timestamper fail closed.
 //!
 //! The EU-DSS demonstration-validator conformance check remains the
-//! manual release gate (feature plan §5.5) — not automatable here.
+//! manual release gate — not automatable here.
 #![cfg(feature = "signatures")]
 
 use pdf_oxide::signatures::{

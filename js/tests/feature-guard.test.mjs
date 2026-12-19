@@ -34,8 +34,8 @@ try {
 }
 
 // Returns true if the error indicates a feature-not-compiled condition.
-// The Node.js binding surfaces FFI error code 8 as "unknown error code 8"
-// in the message; higher-level wrappers may surface it as "5000" or
+// The Node.js binding surfaces FFI error code 8 as "unsupported operation
+// (error code 8)" in the message; higher-level wrappers may surface it as "5000" or
 // "Unsupported feature".
 function isUnsupported(err) {
   if (!err) return false;

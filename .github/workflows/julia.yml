@@ -30,39 +30,56 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   PDF_OXIDE_LIB_DIR: ${{ github.workspace }}/target/release
+  # The jobs load the library built above; the package's build step
+  # (deps/build.jl) must not fetch a release one. The install tests clear
+  # this for the processes they start.
+  PDF_OXIDE_SKIP_DOWNLOAD: '1'
 
 jobs:
   test:
-    name: Julia on ${{ matrix.os }}
+    name: Julia ${{ matrix.julia }} on ${{ matrix.os }}
+    # A cold cache (any Cargo.toml change) builds the release library from
+    # nothing: on a macOS or Windows runner that alone takes most of half an hour.
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        # The latest release and the long-term support line, the compat floor.
+        julia: ['1', 'lts']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Rust
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
+          build-warnings: warn
 
       - name: Cache Cargo build
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: ${{ runner.os }}-cargo-build-release-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-build-release-julia-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-build-release-
+            ${{ runner.os }}-cargo-build-release-julia-
 
       - name: Build cdylib (release, shipped binding feature set)
-        run: cargo build --release --lib --features ocr,rendering,signatures,barcodes,tsa-client,system-fonts
+        run: cargo rustc --release --lib --crate-type cdylib --crate-type staticlib --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
 
       - name: Set up Julia
-        uses: julia-actions/setup-julia@fa02766e078afaaf09b14210362cee14137e6a32 # v3.0.2
+        uses: julia-actions/setup-julia@da908477b5db94c10ffce8cfea9f2b3b9d5db687 # v3.0.3
         with:
-          version: '1'
+          version: ${{ matrix.julia }}
 
       - name: Format check (JuliaFormatter)
         working-directory: julia

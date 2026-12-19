@@ -43,7 +43,10 @@ use crate::layout::TextChar;
 /// to compute adaptive thresholds for layout algorithms.
 #[derive(Debug, Clone)]
 pub struct DocumentProperties {
-    /// Median font size across all characters (in points).
+    /// The page's body font size (in points): the size most characters are
+    /// set in, [`PageFontStats::dominant_em`](crate::layout::PageFontStats),
+    /// as the page statistics give it. The name is kept from when this was a
+    /// median over every glyph.
     ///
     /// Used as baseline for:
     /// - Word clustering threshold
@@ -120,8 +123,9 @@ impl DocumentProperties {
             return Err("Cannot analyze empty page".into());
         }
 
-        // 1. Compute median font size
-        let median_font_size = Self::compute_median_font_size(chars);
+        // 1. The body size: the page statistics' one measure, so this agrees
+        // with every other reader of the page's body size.
+        let median_font_size = crate::layout::PageFontStats::of_chars(chars).dominant_em;
 
         // 2. Compute median character width
         let median_char_width = Self::compute_median_char_width(chars);
@@ -143,21 +147,6 @@ impl DocumentProperties {
             avg_chars_per_line,
             line_y_variance,
         })
-    }
-
-    /// Compute median font size from characters.
-    ///
-    /// Uses `select_nth_unstable_by` (O(n) quickselect) rather than a full
-    /// sort — only the middle order-statistic is needed, and the result is
-    /// exact.
-    fn compute_median_font_size(chars: &[TextChar]) -> f32 {
-        let mut font_sizes: Vec<f32> = chars.iter().map(|c| c.font_size).collect();
-        if font_sizes.is_empty() {
-            return 12.0; // Default fallback
-        }
-        let mid = font_sizes.len() / 2;
-        font_sizes.select_nth_unstable_by(mid, |a, b| crate::utils::safe_float_cmp(*a, *b));
-        font_sizes[mid]
     }
 
     /// Compute median character width from characters.
@@ -239,45 +228,48 @@ impl DocumentProperties {
             return 1;
         }
 
-        // Create horizontal projection profile (character density per X-bin)
+        // Horizontal projection profile: character density per 10-unit bin
+        // across the page. Kept sparse, by the bins that hold characters, so
+        // its size follows the characters and not the page's width (a
+        // MediaBox may be as wide as Annex C allows).
         const BIN_WIDTH: f32 = 10.0; // 10 PDF units per bin
-        let bin_count = (page_width / BIN_WIDTH).ceil() as usize;
-        let mut bins = vec![0usize; bin_count];
-
+        let bin_count = (page_width / BIN_WIDTH).ceil();
+        let mut density: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
         for ch in chars {
-            let bin = (ch.bbox.x / BIN_WIDTH).floor() as usize;
+            // A position left of the page (or not a number) is the first
+            // bin, as a saturating cast puts it.
+            let bin = (ch.bbox.x / BIN_WIDTH).floor();
+            let bin = if bin.is_nan() || bin < 0.0 { 0.0 } else { bin };
             if bin < bin_count {
-                bins[bin] += 1;
+                *density.entry(bin as u64).or_default() += 1;
             }
         }
 
         // Find significant gaps (bins with zero or very low density)
-        let max_density = *bins.iter().max().unwrap_or(&1);
+        let max_density = density.values().copied().max().unwrap_or(1);
         let gap_threshold = (max_density as f32 * 0.1) as usize; // 10% of max
 
+        // A gap of at least 3 bins (30 PDF units) between content counts.
+        // Leading bins before the first content and trailing ones after the
+        // last never count, so only the stretch the characters cover is
+        // walked: each empty bin between two held ones adds to the gap.
         let mut gap_count = 0;
-        let mut in_gap = false;
-        let mut gap_width = 0;
+        let mut gap_width: u64 = 0;
         let mut has_content = false; // Track if we've seen content yet (to ignore leading edge gaps)
-
-        for &density in &bins {
-            if density <= gap_threshold {
-                if !in_gap {
-                    in_gap = true;
-                    gap_width = 1;
-                } else {
-                    gap_width += 1;
-                }
+        let mut previous: Option<u64> = None;
+        for (&bin, &d) in &density {
+            if let Some(prev) = previous {
+                gap_width += bin - prev - 1;
+            }
+            previous = Some(bin);
+            if d <= gap_threshold {
+                gap_width += 1;
             } else {
-                if in_gap && gap_width >= 3 && has_content {
+                if gap_width >= 3 && has_content {
                     // Significant gap (at least 30 PDF units), but only count if we've seen content
-                    // This ignores the leading edge gap before any text appears
                     gap_count += 1;
                 }
-                in_gap = false;
                 gap_width = 0;
-
-                // Mark that we've seen content (do this AFTER checking for gap to avoid counting leading edge)
                 has_content = true;
             }
         }
@@ -432,18 +424,113 @@ impl AdaptiveLayoutParams {
 
 #[cfg(test)]
 mod tests {
+
+    /// The dense profile over every bin of the page, as it was counted
+    /// before the profile was kept sparse: the reference for equivalence.
+    fn dense_column_count(chars: &[TextChar], page_width: f32) -> usize {
+        if chars.is_empty() {
+            return 1;
+        }
+        let bin_count = (page_width / 10.0).ceil() as usize;
+        let mut bins = vec![0usize; bin_count];
+        for ch in chars {
+            let bin = (ch.bbox.x / 10.0).floor() as usize;
+            if bin < bin_count {
+                bins[bin] += 1;
+            }
+        }
+        let max_density = *bins.iter().max().unwrap_or(&1);
+        let gap_threshold = (max_density as f32 * 0.1) as usize;
+        let (mut gaps, mut in_gap, mut width, mut content) = (0, false, 0, false);
+        for &d in &bins {
+            if d <= gap_threshold {
+                width = if in_gap { width + 1 } else { 1 };
+                in_gap = true;
+            } else {
+                if in_gap && width >= 3 && content {
+                    gaps += 1;
+                }
+                in_gap = false;
+                width = 0;
+                content = true;
+            }
+        }
+        (gaps + 1).min(4)
+    }
+
+    fn char_at(x: f32) -> TextChar {
+        mock_char(x, 700.0, 10.0)
+    }
+
+    #[test]
+    fn test_the_sparse_column_profile_counts_as_the_dense_one() {
+        let layouts: Vec<Vec<f32>> = vec![
+            (0..40).map(|i| 72.0 + i as f32 * 5.0).collect(),
+            (0..40)
+                .map(|i| {
+                    if i < 20 {
+                        72.0 + i as f32 * 5.0
+                    } else {
+                        350.0 + i as f32 * 5.0
+                    }
+                })
+                .collect(),
+            vec![
+                -30.0,
+                5.0,
+                8.0,
+                200.0,
+                205.0,
+                400.0,
+                410.0,
+                600.0,
+                f32::NAN,
+                611.0,
+            ],
+            // Dense columns and one stray character inside a gap (low density).
+            (0..60)
+                .map(|i| 50.0 + (i % 20) as f32 * 3.0)
+                .chain([180.0])
+                .chain((0..60).map(|i| 300.0 + (i % 20) as f32 * 3.0))
+                .collect(),
+        ];
+        for xs in &layouts {
+            let chars: Vec<TextChar> = xs.iter().map(|&x| char_at(x)).collect();
+            assert_eq!(
+                DocumentProperties::detect_column_count(&chars, 612.0),
+                dense_column_count(&chars, 612.0),
+                "{xs:?}"
+            );
+        }
+    }
+
+    /// A page as wide as the implementation limits allow costs only the bins
+    /// its characters fall in.
+    #[test]
+    fn test_a_very_wide_page_counts_its_columns_without_a_bin_per_unit() {
+        let chars: Vec<TextChar> = (0..20)
+            .map(|i| char_at(72.0 + i as f32 * 5.0))
+            .chain((0..20).map(|i| char_at(1.0e6 + i as f32 * 5.0)))
+            .collect();
+        assert_eq!(DocumentProperties::detect_column_count(&chars, 1.0e9), 2);
+    }
+
     use super::*;
     use crate::layout::{Color, FontWeight};
 
     fn mock_char(x: f32, y: f32, font_size: f32) -> TextChar {
         let bbox = Rect::new(x, y, 6.0, font_size);
         TextChar {
+            synthetic: false,
+            sequence: 0,
             char: 'x',
             bbox,
             font_name: "Times".to_string(),
             font_size,
             font_weight: FontWeight::Normal,
             color: Color::black(),
+            stroke_color: None,
+            render_mode: 0,
             mcid: None,
             is_italic: false,
             is_monospace: false,
@@ -452,24 +539,31 @@ mod tests {
             rotation_degrees: 0.0,
             advance_width: bbox.width,
             rendered_advance: bbox.width,
-            ascent: 0.95 * font_size,
-            descent: -0.35 * font_size,
+            ascent: crate::layout::text_block::DEFAULT_ASCENT_EM * font_size,
+            font_ascent: None,
+            font_descent: None,
+            descent: crate::layout::text_block::DEFAULT_DESCENT_EM * font_size,
             matrix: None,
+            clipped: false,
         }
     }
 
+    /// The body size is the size most glyphs are set in, as the page
+    /// statistics give it, not the median glyph.
     #[test]
-    fn test_median_font_size() {
-        let chars = vec![
-            mock_char(0.0, 100.0, 10.0),
-            mock_char(10.0, 100.0, 12.0),
-            mock_char(20.0, 100.0, 12.0),
-            mock_char(30.0, 100.0, 14.0),
-            mock_char(40.0, 100.0, 16.0),
-        ];
+    fn test_the_body_size_is_the_size_most_glyphs_are_set_in() {
+        let mut chars = Vec::new();
+        for (k, size) in [10.0, 10.0, 10.0, 12.0, 12.0, 14.0, 16.0]
+            .into_iter()
+            .enumerate()
+        {
+            chars.push(mock_char(k as f32 * 10.0, 100.0, size));
+        }
 
-        let median = DocumentProperties::compute_median_font_size(&chars);
-        assert_eq!(median, 12.0);
+        let page = Rect::new(0.0, 0.0, 612.0, 792.0);
+        let props = DocumentProperties::analyze(&chars, page).unwrap();
+        // The median glyph is 12 pt; most glyphs are set at 10.
+        assert_eq!(props.median_font_size, 10.0);
     }
 
     #[test]

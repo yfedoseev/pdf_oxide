@@ -11,8 +11,8 @@
 //! Tests that require the `rendering` feature are gated with `#[cfg(feature = "rendering")]`.
 
 use pdf_oxide::compliance::{
-    convert_to_pdf_a, validate_pdf_a, ActionType, ConversionConfig, ConversionResult, ErrorCode,
-    PdfAConverter, PdfALevel, ValidationResult,
+    convert_to_pdf_a, validate_pdf_a, ActionType, ConversionResult, ErrorCode, PdfAConverter,
+    PdfALevel, ValidationResult,
 };
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::writer::{DocumentBuilder, PageSize};
@@ -152,7 +152,7 @@ fn test_xmp_errors_cleared_after_convert() {
     let mut doc = PdfDocument::from_bytes(bytes).expect("parse");
 
     // Pre: plain PDF must have XMP / pdfaid errors.
-    let pre = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("pre-validate");
+    let pre = validate_pdf_a(&doc, PdfALevel::A2b).expect("pre-validate");
     let pre_codes = validation_error_codes(&pre);
     assert!(
         pre_codes.contains(&ErrorCode::MissingXmpMetadata)
@@ -163,7 +163,7 @@ fn test_xmp_errors_cleared_after_convert() {
     convert_to_pdf_a(&mut doc, PdfALevel::A2b).expect("convert");
 
     // Post: XMP / pdfaid errors must be gone.
-    let post = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("post-validate");
+    let post = validate_pdf_a(&doc, PdfALevel::A2b).expect("post-validate");
     let post_codes = validation_error_codes(&post);
     assert!(
         !post_codes.contains(&ErrorCode::MissingXmpMetadata),
@@ -199,7 +199,7 @@ fn test_output_intent_error_cleared_after_convert() {
     let bytes = build_plain_pdf();
     let mut doc = PdfDocument::from_bytes(bytes).expect("parse");
 
-    let pre = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("pre-validate");
+    let pre = validate_pdf_a(&doc, PdfALevel::A2b).expect("pre-validate");
     // OutputIntent error may or may not appear on minimal PDFs depending on
     // whether the validator detects device colours — but after conversion the
     // /OutputIntents key must be present unconditionally.
@@ -216,7 +216,7 @@ fn test_output_intent_error_cleared_after_convert() {
         "/OutputIntents must be present in catalog after conversion"
     );
 
-    let post = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("post-validate");
+    let post = validate_pdf_a(&doc, PdfALevel::A2b).expect("post-validate");
     assert!(
         !validation_error_codes(&post).contains(&ErrorCode::MissingOutputIntent),
         "MissingOutputIntent still present after conversion"
@@ -250,7 +250,7 @@ fn test_language_error_cleared_after_convert() {
 
     convert_to_pdf_a(&mut doc, PdfALevel::A2b).expect("convert");
 
-    let post = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("post-validate");
+    let post = validate_pdf_a(&doc, PdfALevel::A2b).expect("post-validate");
     assert!(
         !validation_error_codes(&post).contains(&ErrorCode::MissingLanguage),
         "MissingLanguage still present after conversion"
@@ -260,12 +260,9 @@ fn test_language_error_cleared_after_convert() {
 #[test]
 fn test_language_action_recorded() {
     // MissingLanguage is only checked for "a" levels (validate_structure runs).
-    // Use A2a with add_structure so the validator reaches the /Lang check.
     let bytes = build_plain_pdf();
     let mut doc = PdfDocument::from_bytes(bytes).expect("parse");
-    let config = ConversionConfig::new().add_structure(true);
     let result = PdfAConverter::new(PdfALevel::A2a)
-        .with_config(config)
         .convert(&mut doc)
         .expect("convert");
     assert!(
@@ -285,7 +282,7 @@ fn test_javascript_open_action_removed() {
     let mut doc = PdfDocument::from_bytes(bytes).expect("parse");
 
     // Pre: validator must see JavaScriptNotAllowed.
-    let pre = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("pre-validate");
+    let pre = validate_pdf_a(&doc, PdfALevel::A2b).expect("pre-validate");
     assert!(
         validation_error_codes(&pre).contains(&ErrorCode::JavaScriptNotAllowed),
         "expected JavaScriptNotAllowed before conversion, got: {:?}",
@@ -295,7 +292,7 @@ fn test_javascript_open_action_removed() {
     convert_to_pdf_a(&mut doc, PdfALevel::A2b).expect("convert");
 
     // Post: no JS error.
-    let post = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("post-validate");
+    let post = validate_pdf_a(&doc, PdfALevel::A2b).expect("post-validate");
     assert!(
         !validation_error_codes(&post).contains(&ErrorCode::JavaScriptNotAllowed),
         "JavaScriptNotAllowed still present after conversion"
@@ -317,7 +314,7 @@ fn test_javascript_names_tree_removed() {
     let bytes = build_pdf_with_names_javascript();
     let mut doc = PdfDocument::from_bytes(bytes).expect("parse");
 
-    let pre = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("pre-validate");
+    let pre = validate_pdf_a(&doc, PdfALevel::A2b).expect("pre-validate");
     assert!(
         validation_error_codes(&pre).contains(&ErrorCode::JavaScriptNotAllowed),
         "expected JavaScriptNotAllowed before conversion, got: {:?}",
@@ -331,7 +328,7 @@ fn test_javascript_names_tree_removed() {
         result.actions
     );
 
-    let post = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("post-validate");
+    let post = validate_pdf_a(&doc, PdfALevel::A2b).expect("post-validate");
     assert!(
         !validation_error_codes(&post).contains(&ErrorCode::JavaScriptNotAllowed),
         "JavaScriptNotAllowed still present after conversion"
@@ -342,44 +339,46 @@ fn test_javascript_names_tree_removed() {
 // Structure tree roundtrip (PDF/A-*a levels)
 // ---------------------------------------------------------------------------
 
+/// An untagged document cannot be converted to a level A: tagging is a
+/// statement about the content, and conversion reports it unfixable rather
+/// than write an empty structure tree over untagged content.
 #[test]
-fn test_structure_tree_added_for_level_a() {
+fn test_missing_structure_is_unfixable_for_level_a() {
     let bytes = build_plain_pdf();
     let mut doc = PdfDocument::from_bytes(bytes).expect("parse");
 
     // A2a requires structure.
-    let pre = validate_pdf_a(&mut doc, PdfALevel::A2a).expect("pre-validate");
+    let pre = validate_pdf_a(&doc, PdfALevel::A2a).expect("pre-validate");
     assert!(
         validation_error_codes(&pre).contains(&ErrorCode::MissingDocumentStructure),
         "expected MissingDocumentStructure before conversion, got: {:?}",
         pre.errors
     );
 
-    // Enable structure generation.
-    let config = ConversionConfig::new().add_structure(true);
-    let converter = PdfAConverter::new(PdfALevel::A2a).with_config(config);
-    let result = converter.convert(&mut doc).expect("convert");
-
+    let result = PdfAConverter::new(PdfALevel::A2a)
+        .convert(&mut doc)
+        .expect("convert");
     assert!(
-        conversion_action_types(&result).contains(&ActionType::AddedStructure),
-        "expected AddedStructure action, got: {:?}",
+        !conversion_action_types(&result).contains(&ActionType::AddedStructure),
+        "a structure tree was fabricated: {:?}",
         result.actions
     );
-
-    // Post: MissingDocumentStructure must be gone.
-    let post = validate_pdf_a(&mut doc, PdfALevel::A2a).expect("post-validate");
     assert!(
-        !validation_error_codes(&post).contains(&ErrorCode::MissingDocumentStructure),
-        "MissingDocumentStructure still present after structure addition"
+        result
+            .errors
+            .iter()
+            .any(|e| e.error_code == ErrorCode::MissingDocumentStructure),
+        "expected the missing structure reported as unfixable, got: {:?}",
+        result.errors
     );
 }
 
 #[test]
 fn test_structure_not_required_for_level_b() {
     let bytes = build_plain_pdf();
-    let mut doc = PdfDocument::from_bytes(bytes).expect("parse");
+    let doc = PdfDocument::from_bytes(bytes).expect("parse");
 
-    let pre = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("pre-validate");
+    let pre = validate_pdf_a(&doc, PdfALevel::A2b).expect("pre-validate");
     assert!(
         !validation_error_codes(&pre).contains(&ErrorCode::MissingDocumentStructure),
         "A2b must not require structure tree, got: {:?}",
@@ -399,7 +398,7 @@ fn test_font_not_embedded_reported_without_rendering() {
     let bytes = build_plain_pdf();
     let mut doc = PdfDocument::from_bytes(bytes).expect("parse");
 
-    let pre = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("pre-validate");
+    let pre = validate_pdf_a(&doc, PdfALevel::A2b).expect("pre-validate");
     let pre_codes = validation_error_codes(&pre);
 
     if !pre_codes.contains(&ErrorCode::FontNotEmbedded) {
@@ -433,7 +432,7 @@ fn test_font_embedded_clears_error_when_system_font_available() {
     let bytes = build_plain_pdf();
     let mut doc = PdfDocument::from_bytes(bytes).expect("parse");
 
-    let pre = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("pre-validate");
+    let pre = validate_pdf_a(&doc, PdfALevel::A2b).expect("pre-validate");
     if !validation_error_codes(&pre).contains(&ErrorCode::FontNotEmbedded) {
         return; // validator didn't flag it — nothing to test
     }
@@ -452,7 +451,7 @@ fn test_font_embedded_clears_error_when_system_font_available() {
     );
 
     // After conversion, the post-validate FontNotEmbedded count must not increase.
-    let post = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("post-validate");
+    let post = validate_pdf_a(&doc, PdfALevel::A2b).expect("post-validate");
     let pre_count = validation_error_codes(&pre)
         .iter()
         .filter(|&&c| c == ErrorCode::FontNotEmbedded)
@@ -518,7 +517,7 @@ fn test_annotation_appearance_synthesised() {
     let mut doc = PdfDocument::from_bytes(bytes).expect("parse");
 
     // Pre: validator should flag MissingAppearanceStream.
-    let pre = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("pre-validate");
+    let pre = validate_pdf_a(&doc, PdfALevel::A2b).expect("pre-validate");
     let pre_codes = validation_error_codes(&pre);
     if !pre_codes.contains(&ErrorCode::MissingAppearanceStream) {
         // Validator didn't flag it (may depend on annotation subtype checks).
@@ -534,7 +533,7 @@ fn test_annotation_appearance_synthesised() {
         result.actions
     );
 
-    let post = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("post-validate");
+    let post = validate_pdf_a(&doc, PdfALevel::A2b).expect("post-validate");
     assert!(
         !validation_error_codes(&post).contains(&ErrorCode::MissingAppearanceStream),
         "MissingAppearanceStream still present after appearance synthesis"
@@ -599,7 +598,7 @@ fn test_transparency_flattened_for_a1b() {
     let mut doc = PdfDocument::from_bytes(bytes).expect("parse");
 
     // PDF/A-1b does not allow transparency.
-    let pre = validate_pdf_a(&mut doc, PdfALevel::A1b).expect("pre-validate");
+    let pre = validate_pdf_a(&doc, PdfALevel::A1b).expect("pre-validate");
     let pre_codes = validation_error_codes(&pre);
     if !pre_codes.contains(&ErrorCode::TransparencyNotAllowed) {
         // Validator didn't flag transparency on this minimal PDF — still run
@@ -616,7 +615,7 @@ fn test_transparency_flattened_for_a1b() {
     );
 
     // Post: transparency error must be gone.
-    let post = validate_pdf_a(&mut doc, PdfALevel::A1b).expect("post-validate");
+    let post = validate_pdf_a(&doc, PdfALevel::A1b).expect("post-validate");
     assert!(
         !validation_error_codes(&post).contains(&ErrorCode::TransparencyNotAllowed),
         "TransparencyNotAllowed still present after flattening"
@@ -634,11 +633,11 @@ fn test_conversion_idempotent_for_b_levels() {
         let mut doc = PdfDocument::from_bytes(bytes).expect("parse");
 
         convert_to_pdf_a(&mut doc, level).expect("first convert");
-        let post1 = validate_pdf_a(&mut doc, level).expect("post1 validate");
+        let post1 = validate_pdf_a(&doc, level).expect("post1 validate");
         let codes1 = validation_error_codes(&post1);
 
         convert_to_pdf_a(&mut doc, level).expect("second convert");
-        let post2 = validate_pdf_a(&mut doc, level).expect("post2 validate");
+        let post2 = validate_pdf_a(&doc, level).expect("post2 validate");
         let codes2 = validation_error_codes(&post2);
 
         // Second conversion must not introduce new error codes.
@@ -684,10 +683,12 @@ fn test_converted_bytes_are_reparseable() {
         convert_to_pdf_a(&mut doc, level).expect("convert");
 
         assert!(
-            doc.source_bytes.starts_with(b"%PDF-"),
+            doc.source_bytes()
+                .expect("source bytes")
+                .starts_with(b"%PDF-"),
             "converted bytes do not start with %PDF- for level {level:?}"
         );
-        PdfDocument::from_bytes(doc.source_bytes.clone())
+        PdfDocument::from_bytes(doc.source_bytes().expect("source bytes"))
             .expect("re-parse of converted bytes failed for level {level:?}");
     }
 }
@@ -697,7 +698,7 @@ fn test_converted_multipage_pdf_is_reparseable() {
     let bytes = build_multipage_pdf();
     let mut doc = PdfDocument::from_bytes(bytes).expect("parse");
     convert_to_pdf_a(&mut doc, PdfALevel::A2b).expect("convert");
-    PdfDocument::from_bytes(doc.source_bytes.clone()).expect("re-parse");
+    PdfDocument::from_bytes(doc.source_bytes().expect("source bytes")).expect("re-parse");
 }
 
 // ---------------------------------------------------------------------------
@@ -724,7 +725,7 @@ fn test_fixable_errors_cleared_for_all_b_levels() {
 
         convert_to_pdf_a(&mut doc, level).expect("convert");
 
-        let post = validate_pdf_a(&mut doc, level).expect("post-validate");
+        let post = validate_pdf_a(&doc, level).expect("post-validate");
         for code in &always_fixable {
             assert!(
                 !validation_error_codes(&post).contains(code),

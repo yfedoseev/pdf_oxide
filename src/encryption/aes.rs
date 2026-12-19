@@ -13,7 +13,7 @@
 //! [`crate::crypto::active`]'s [`SymmetricCipher`] implementation
 //! so the FIPS-validated `AwsLcProvider` (Phase 6) can swap in for
 //! the default `RustCryptoProvider` without touching any caller.
-//! Issue #236.
+//! An earlier report.
 //!
 //! [`SymmetricCipher`]: crate::crypto::SymmetricCipher
 

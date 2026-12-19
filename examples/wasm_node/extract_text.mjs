@@ -16,6 +16,7 @@ console.log(`\n=== PDF Oxide WASM — Text Extraction Demo ===\n`);
 // ---------- Part 1: Roundtrip (create PDF from text, then extract) ----------
 console.log("--- Roundtrip: Create PDF from text, then extract ---\n");
 
+// readme-quickstart:begin
 const pdf = WasmPdf.fromText(
   "Hello from PDF Oxide WASM!\nThis PDF was created entirely in WebAssembly.",
   "WASM Demo",
@@ -25,11 +26,12 @@ console.log(`Created PDF: ${pdf.size} bytes`);
 
 const roundtripDoc = new WasmPdfDocument(pdf.toBytes());
 const rtVersion = roundtripDoc.version();
-console.log(`PDF version: ${rtVersion[0]}.${rtVersion[1]}`);
+console.log(`PDF version: ${rtVersion.major}.${rtVersion.minor}`);
 console.log(`Pages: ${roundtripDoc.pageCount()}`);
 console.log(`Extracted text: "${roundtripDoc.extractText(0).trim()}"`);
 console.log(`Markdown:\n${roundtripDoc.toMarkdown(0)}`);
 roundtripDoc.free();
+// readme-quickstart:end
 
 // ---------- Part 2: Extract from file (if provided) ----------
 const pdfPath = process.argv[2];
@@ -43,7 +45,7 @@ if (pdfPath) {
 
   const pageCount = doc.pageCount();
   const version = doc.version();
-  console.log(`PDF version: ${version[0]}.${version[1]}`);
+  console.log(`PDF version: ${version.major}.${version.minor}`);
   console.log(`Pages: ${pageCount}`);
   console.log(`Has structure tree: ${doc.hasStructureTree()}`);
 

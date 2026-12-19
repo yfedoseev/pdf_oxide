@@ -156,6 +156,26 @@ export class DocumentEditor {
     native.editorSetPageRotation(this._handle, pageIndex, degrees);
   }
 
+  /**
+   * Allow (true) or stop allowing a full rewrite of a document with signed
+   * signature fields, which invalidates its signatures. By default such a
+   * save is written as an incremental update, or refused when its edits
+   * need a full rewrite.
+   */
+  allowInvalidatingSignatures(allow: boolean): void {
+    this._throwIfClosed();
+    native.editorAllowInvalidatingSignatures(this._handle, allow);
+  }
+
+  /**
+   * Allow (true) or stop allowing changes the document's certification
+   * (DocMDP) or signed-field locks (FieldMDP) forbid.
+   */
+  allowChangesCertificationForbids(allow: boolean): void {
+    this._throwIfClosed();
+    native.editorAllowChangesCertificationForbids(this._handle, allow);
+  }
+
   // ----- document-level mutations -----------------------------------
 
   /**

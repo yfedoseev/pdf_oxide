@@ -1,6 +1,6 @@
-//! CSS counters + pseudo-element `content:` evaluation (CSS-10).
+//! CSS counters + pseudo-element `content:` evaluation.
 //!
-//! Phase LAYOUT (next) needs two related pieces of CSS-10's job:
+//! Layout needs two related pieces of this module's job:
 //!
 //! 1. **Parse `content:` declarations** into a typed [`Content`] list
 //!    so that ::before/::after generated boxes know what text to show.
@@ -56,21 +56,21 @@ pub enum Content {
         name: String,
     },
     /// `open-quote` / `close-quote` — uses the `quotes` property to
-    /// pick the correct character. v0.3.35 ships hard-coded English
-    /// double quotes; CSS-10b can extend.
+    /// pick the correct character. The current implementation ships hard-coded English
+    /// double quotes; counter styles can extend.
     OpenQuote,
     /// See [`Content::OpenQuote`].
     CloseQuote,
 }
 
-/// Numbering system for `counter()` / `counters()`. v0.3.35 covers
+/// Numbering system for `counter()` / `counters()`. The current implementation covers
 /// the common set; @counter-style custom systems are a later release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListStyle {
     /// `1, 2, 3, ...`.
     Decimal,
     /// `01, 02, …, 10` (zero-padded to width 2 — spec says
-    /// auto-pad based on the largest counter, but v0.3.35 uses 2).
+    /// auto-pad based on the largest counter, but the current implementation uses 2).
     DecimalLeadingZero,
     /// `i, ii, iii, iv`.
     LowerRoman,
@@ -395,7 +395,8 @@ impl CounterState {
     }
 
     /// Apply a `counter-increment`. Walks scopes outward to find an
-    /// existing counter; if none, creates one in the root scope.
+    /// existing counter; if none, the element instantiates one at 0 in the
+    /// current scope (CSS Lists 3 §4.5), then increments it.
     pub fn apply_increment(&mut self, op: &CounterOp) {
         for scope in self.stack.iter_mut().rev() {
             if let Some(v) = scope.counters.get_mut(&op.name) {
@@ -403,9 +404,11 @@ impl CounterState {
                 return;
             }
         }
-        // Implicit reset to 0, then increment.
-        let root = &mut self.stack[0];
-        root.counters.insert(op.name.clone(), op.value);
+        let top = self
+            .stack
+            .last_mut()
+            .expect("CounterState always has at least one scope");
+        top.counters.insert(op.name.clone(), op.value);
     }
 
     /// Apply `counter-set`. Like increment but absolute — sets the
@@ -481,7 +484,7 @@ pub fn evaluate_content(
                     out.push_str(&v);
                 }
             },
-            // English defaults; v0.3.36 reads the `quotes` property.
+            // English defaults; the current implementation reads the `quotes` property.
             Content::OpenQuote => out.push('“'),
             Content::CloseQuote => out.push('”'),
         }

@@ -4,4 +4,12 @@
  */
 
 export type { WorkerResult, WorkerTask } from './pool.js';
-export { WorkerPool, workerPool } from './pool.js';
+export {
+  describeDocument,
+  documentSource,
+  shareDocument,
+  WorkerPool,
+  workerErrorMessage,
+  workerFailure,
+  workerPool,
+} from './pool.js';

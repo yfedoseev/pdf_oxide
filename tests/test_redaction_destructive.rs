@@ -1,4 +1,4 @@
-//! Destructive-redaction integration test (#231) — the [BLOCK] security
+//! Destructive-redaction integration test — the [BLOCK] security
 //! gate from `00-common-foundation.md` §6.3 / feature plan §7: build a
 //! real PDF containing a secret, redact it through the public
 //! `DocumentEditor` API, save via the default garbage-collected
@@ -43,7 +43,7 @@ fn destructive_redaction_removes_secret_text_and_bytes() {
     // valid oracle: with the default compressed `full_rewrite()`,
     // FlateDecode would erase the literal `SECRET` byte sequence even
     // if redaction did nothing, making the assertion vacuous (Copilot
-    // review, PR #512). `garbage_collect` is kept so the orphaned
+    // review, an earlier report). `garbage_collect` is kept so the orphaned
     // original content object is still dropped.
     let raw_opts = pdf_oxide::editor::SaveOptions {
         compress: false,

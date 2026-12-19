@@ -12,11 +12,77 @@ Measures:
 
 import argparse
 import json
+import math
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import TypedDict
+
+
+# What one timed call does and how it runs: stated beside every figure, so a
+# number is read for the work and process model it measures.
+WORK = "to_markdown_all, one call per document (open excluded)"
+PROCESS_MODEL = "in-process, sequential, no warm-up"
+
+
+def nearest_rank(sorted_times, q):
+    """The q-quantile of `sorted_times` by nearest rank: the smallest value
+    with at least q of the values at or below it (index ceil(q*n) - 1).
+
+    >>> nearest_rank([1, 2, 3, 4], 0.5)
+    2
+    >>> nearest_rank(list(range(1, 101)), 0.99)
+    99
+    """
+    n = len(sorted_times)
+    return sorted_times[min(n - 1, max(0, math.ceil(q * n) - 1))]
+
+
+def percentile_lines(results):
+    """The work, process model and percentile lines (none without times).
+
+    >>> percentile_lines({"time_percentiles": {}})
+    []
+    """
+    lines = []
+    tp = results.get("time_percentiles") or {}
+    if tp:
+        lines.append(f"Work: {WORK}")
+        lines.append(f"Process model: {PROCESS_MODEL}")
+        lines.append(
+            "Time per document (nearest rank): "
+            f"mean {results['avg_time'] * 1000:.1f}ms, "
+            + ", ".join(
+                f"{k} {tp[k] * 1000:.1f}ms" for k in ("p50", "p90", "p95", "p99", "min", "max")
+            )
+        )
+    return lines
+
+
+def slowest_lines(results):
+    """The slowest documents with the work each did.
+
+    >>> slowest_lines({"per_pdf_stats": []})
+    []
+    """
+    lines = []
+    # The tail decides a batch consumer's timeout, so the slowest documents
+    # are listed with the work they did: a regression there is invisible in
+    # the mean and the median.
+    slowest = sorted(
+        (st for st in results["per_pdf_stats"] if st.get("success")),
+        key=lambda st: st["time"],
+        reverse=True,
+    )[: results.get("slowest_n", 10)]
+    if slowest:
+        lines.append(f"Slowest {len(slowest)}:")
+        lines.append(f"  {'time':>9}  {'pages':>5}  {'ms/page':>8}  document")
+        for st in slowest:
+            pages = st.get("page_count") or 0
+            per_page = st["time"] * 1000 / pages if pages else float("nan")
+            lines.append(f"  {st['time'] * 1000:7.1f}ms  {pages:5d}  {per_page:8.2f}  {st['path']}")
+    return lines
 
 
 def benchmark_pdf_oxide(pdf_files, output_dir):
@@ -46,7 +112,7 @@ def benchmark_pdf_oxide(pdf_files, output_dir):
 
     results: BenchmarkResult = {
         "library": "pdf_oxide",
-        "version": "Phase 1 + Phase 2 (Adaptive Heuristics)",
+        "version": getattr(pdf_oxide, "__version__", "unknown"),
         "timestamp": datetime.now().isoformat(),
         "total_pdfs": len(pdf_files),
         "successful": 0,
@@ -68,7 +134,7 @@ def benchmark_pdf_oxide(pdf_files, output_dir):
         pdf_stat = {
             "filename": pdf_path.name,
             "category": pdf_path.parent.name,
-            "path": str(pdf_path.relative_to("test_datasets/pdfs")),
+            "path": str(pdf_path),
             "success": False,
             "time": 0.0,
             "output_size": 0,
@@ -84,11 +150,11 @@ def benchmark_pdf_oxide(pdf_files, output_dir):
             pdf_stat["page_count"] = page_count
 
             # Extract text with timing
-            start_time = time.time()
+            start_time = time.perf_counter()
             markdown = doc.to_markdown_all(
                 detect_headings=False
             )  # Disable heading detection for consistency
-            elapsed = time.time() - start_time
+            elapsed = time.perf_counter() - start_time
 
             output_size = len(markdown)
             char_count = len(markdown.strip())
@@ -129,7 +195,7 @@ def benchmark_pdf_oxide(pdf_files, output_dir):
             pdf_stat["error"] = str(e)
 
             results["failed"] += 1
-            error_msg = f"{pdf_path.relative_to('test_datasets/pdfs')}: {e!s}"
+            error_msg = f"{pdf_path}: {e!s}"
             results["errors"].append(error_msg)
 
             print(
@@ -151,10 +217,10 @@ def benchmark_pdf_oxide(pdf_files, output_dir):
         # Time percentiles
         sorted_times = sorted(results["times"])
         results["time_percentiles"] = {
-            "p50": sorted_times[len(sorted_times) // 2],
-            "p90": sorted_times[int(len(sorted_times) * 0.9)],
-            "p95": sorted_times[int(len(sorted_times) * 0.95)],
-            "p99": sorted_times[int(len(sorted_times) * 0.99)],
+            "p50": nearest_rank(sorted_times, 0.50),
+            "p90": nearest_rank(sorted_times, 0.90),
+            "p95": nearest_rank(sorted_times, 0.95),
+            "p99": nearest_rank(sorted_times, 0.99),
             "min": sorted_times[0],
             "max": sorted_times[-1],
         }
@@ -194,14 +260,8 @@ def print_summary(results):
     print(f"  Avg time/PDF: {results['avg_time'] * 1000:.1f}ms")
     print(f"  Avg time/page: {results['avg_time_per_page'] * 1000:.1f}ms")
 
-    if results["time_percentiles"]:
-        print("  Time percentiles:")
-        print(f"    P50 (median): {results['time_percentiles']['p50'] * 1000:.1f}ms")
-        print(f"    P90: {results['time_percentiles']['p90'] * 1000:.1f}ms")
-        print(f"    P95: {results['time_percentiles']['p95'] * 1000:.1f}ms")
-        print(f"    P99: {results['time_percentiles']['p99'] * 1000:.1f}ms")
-        print(f"    Min: {results['time_percentiles']['min'] * 1000:.1f}ms")
-        print(f"    Max: {results['time_percentiles']['max'] * 1000:.1f}ms")
+    for line in percentile_lines(results):
+        print(f"  {line}")
     print()
 
     print("📄 Output:")
@@ -210,6 +270,10 @@ def print_summary(results):
     print(f"  Total chars: {results['total_chars']:,}")
     print(f"  Avg output/PDF: {results['avg_output_size']:,.0f} bytes")
     print(f"  Avg chars/PDF: {results['avg_chars']:,.0f}")
+    print()
+
+    for line in slowest_lines(results):
+        print(line)
     print()
 
     if results["errors"]:
@@ -266,6 +330,12 @@ def main():
     )
     parser.add_argument("--limit", type=int, help="Limit number of PDFs to test (default: all)")
     parser.add_argument("--save-json", action="store_true", help="Save detailed JSON results")
+    parser.add_argument(
+        "--slowest",
+        type=int,
+        default=10,
+        help="How many of the slowest documents the summary lists (default: 10)",
+    )
 
     args = parser.parse_args()
 
@@ -302,6 +372,7 @@ def main():
 
     # Run benchmark
     results = benchmark_pdf_oxide(pdf_files, output_dir)
+    results["slowest_n"] = args.slowest
 
     # Print summary
     print_summary(results)
@@ -332,6 +403,9 @@ def main():
         f.write(f"Avg time/page: {results['avg_time_per_page'] * 1000:.1f}ms\n")
         f.write(f"Total pages: {results['total_pages']:,}\n")
         f.write(f"Total output: {results['total_chars']:,} chars\n")
+        f.write("\n")
+        for line in percentile_lines(results) + slowest_lines(results):
+            f.write(line + "\n")
     print(f"✓ Summary saved to: {summary_file}\n")
 
 

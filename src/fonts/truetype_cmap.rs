@@ -1,4 +1,3 @@
-use byteorder::{BigEndian, ReadBytesExt};
 /// TrueType cmap table extraction for font character mapping
 ///
 /// This module extracts Unicode mappings from TrueType font cmap tables,
@@ -6,7 +5,8 @@ use byteorder::{BigEndian, ReadBytesExt};
 ///
 /// The cmap table maps glyph IDs (GIDs) to Unicode code points.
 /// We support formats 4 (BMP), 6 (trimmed), and 12 (Unicode full).
-use std::collections::HashMap;
+use super::int_hash::IntMap;
+use byteorder::{BigEndian, ReadBytesExt};
 use std::io::Cursor;
 
 /// Mac Roman (platform 1, encoding 0) high-half → Unicode mapping.
@@ -25,13 +25,46 @@ const MAC_ROMAN_HIGH: [char; 128] = [
     '∏', 'π', '∫', 'ª', 'º', 'Ω', 'æ', 'ø',
     '¿', '¡', '¬', '√', 'ƒ', '≈', '∆', '«',
     '»', '…', '\u{00A0}', 'À', 'Ã', 'Õ', 'Œ', 'œ',
-    '–', '—', '"', '"', '\'', '\'', '÷', '◊',
+    '–', '—', '\u{201C}', '\u{201D}', '\u{2018}', '\u{2019}', '÷', '◊',
     'ÿ', 'Ÿ', '⁄', '€', '‹', '›', 'ﬁ', 'ﬂ',
     '‡', '·', '‚', '„', '‰', 'Â', 'Ê', 'Á',
     'Ë', 'È', 'Í', 'Î', 'Ï', 'Ì', 'Ó', 'Ô',
     '\u{F8FF}', 'Ò', 'Ú', 'Û', 'Ù', 'ı', 'ˆ', '˜',
     '¯', '˘', '˙', '˚', '¸', '˝', '˛', 'ˇ',
 ];
+
+/// Mac OS Arabic (the `(1,4)` cmap encoding), 0x80..0xFF, from Apple's
+/// published ARABIC.TXT mapping; 0x20..0x7F are ASCII there too (the table's
+/// left-right/right-left variants of the punctuation map to the same code
+/// points).
+#[rustfmt::skip]
+const MAC_ARABIC_HIGH: [u16; 128] = [
+    0x00C4, 0x00A0, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1,
+    0x00E0, 0x00E2, 0x00E4, 0x06BA, 0x00AB, 0x00E7, 0x00E9, 0x00E8,
+    0x00EA, 0x00EB, 0x00ED, 0x2026, 0x00EE, 0x00EF, 0x00F1, 0x00F3,
+    0x00BB, 0x00F4, 0x00F6, 0x00F7, 0x00FA, 0x00F9, 0x00FB, 0x00FC,
+    0x0020, 0x0021, 0x0022, 0x0023, 0x0024, 0x066A, 0x0026, 0x0027,
+    0x0028, 0x0029, 0x002A, 0x002B, 0x060C, 0x002D, 0x002E, 0x002F,
+    0x0660, 0x0661, 0x0662, 0x0663, 0x0664, 0x0665, 0x0666, 0x0667,
+    0x0668, 0x0669, 0x003A, 0x061B, 0x003C, 0x003D, 0x003E, 0x061F,
+    0x274A, 0x0621, 0x0622, 0x0623, 0x0624, 0x0625, 0x0626, 0x0627,
+    0x0628, 0x0629, 0x062A, 0x062B, 0x062C, 0x062D, 0x062E, 0x062F,
+    0x0630, 0x0631, 0x0632, 0x0633, 0x0634, 0x0635, 0x0636, 0x0637,
+    0x0638, 0x0639, 0x063A, 0x005B, 0x005C, 0x005D, 0x005E, 0x005F,
+    0x0640, 0x0641, 0x0642, 0x0643, 0x0644, 0x0645, 0x0646, 0x0647,
+    0x0648, 0x0649, 0x064A, 0x064B, 0x064C, 0x064D, 0x064E, 0x064F,
+    0x0650, 0x0651, 0x0652, 0x067E, 0x0679, 0x0686, 0x06D5, 0x06A4,
+    0x06AF, 0x0688, 0x0691, 0x007B, 0x007C, 0x007D, 0x0698, 0x06D2,
+];
+
+/// The Unicode character for a Mac OS Arabic code, or `None` for a control.
+fn mac_arabic_to_unicode(code: u32) -> Option<char> {
+    match code {
+        0x20..=0x7F => char::from_u32(code),
+        0x80..=0xFF => char::from_u32(MAC_ARABIC_HIGH[(code - 0x80) as usize] as u32),
+        _ => None,
+    }
+}
 
 #[inline]
 fn mac_roman_to_unicode(byte: u8) -> char {
@@ -43,10 +76,17 @@ fn mac_roman_to_unicode(byte: u8) -> char {
 #[derive(Debug, Clone)]
 pub struct TrueTypeCMap {
     /// Mapping from Glyph ID to Unicode character
-    gid_to_unicode: HashMap<u16, char>,
+    ///
+    /// Shared: a font that takes another's cmap, having none of its own,
+    /// and every clone of the font hold the one map.
+    gid_to_unicode: std::sync::Arc<IntMap<u16, char>>,
     /// Content-byte → GID, from a `(3,0)`/`(1,0)` subtable. Empty unless the
     /// font is symbolic-style; lets decode do byte→GID before GID→Unicode.
-    symbol_code_to_gid: HashMap<u32, u16>,
+    symbol_code_to_gid: std::sync::Arc<IntMap<u32, u16>>,
+    /// Whether `gid_to_unicode` was read from a Unicode subtable —
+    /// `(3,10)`, `(3,1)` or `(0,3)` — or, failing one, from a byte-keyed
+    /// `(1,0)`/`(3,0)` table whose codes are taken for characters.
+    unicode_subtable: bool,
 }
 
 impl TrueTypeCMap {
@@ -109,6 +149,9 @@ impl TrueTypeCMap {
                 (3, 10) => 30, // Windows, Unicode full repertoire
                 (3, 1) => 20,  // Windows, Unicode BMP
                 (0, 3) => 10,  // Unicode platform, Unicode 2.0
+                // Macintosh Arabic: not Unicode, but its codes translate
+                // exactly, which a symbol or unknown subtable's do not.
+                (1, 4) => 5,
                 _ => 0,
             };
 
@@ -129,13 +172,53 @@ impl TrueTypeCMap {
         );
 
         cursor.set_position((cmap_offset + subtable_offset) as u64);
-        let gid_to_unicode = Self::parse_cmap_subtable(&mut cursor)?;
+        let mac_arabic = (platform_id, encoding_id) == (1, 4);
+        let mut gid_to_unicode = Self::parse_cmap_subtable(&mut cursor, mac_arabic)?;
+        // A Mac Arabic subtable is keyed by Mac Arabic codes; read as
+        // characters, 0xC7 (ALEF) came out as a Latin letter or symbol.
+        if mac_arabic {
+            gid_to_unicode = gid_to_unicode
+                .into_iter()
+                .filter_map(|(gid, code)| mac_arabic_to_unicode(code as u32).map(|c| (gid, c)))
+                .collect();
+        }
+
+        // Undo the symbol-PUA offset when the reverse map came from a `(3,0)`
+        // subtable.
+        //
+        // A `(3,0)` cmap is a *symbol* cmap: §9.6.6.4 (`pdf.md:18396`) has the
+        // reader look up `0xF000 + code` there, and `build_symbol_code_to_gid`
+        // does exactly that when building `code → gid`. The offset is a
+        // selector for a **glyph description** — nothing licenses it as a
+        // character value — but the reverse map inserted the raw code point, so
+        // `get_unicode(gid)` returned U+F02B where the character is `'+'`
+        // (0x2B) and U+F03D where it is `'='`. A one-directional convention:
+        // applied on the way in, never undone on the way out.
+        //
+        // §9.6.6.4 lets a symbol cmap live in any of four ranges — 0x0000,
+        // 0xF000, 0xF100, 0xF200 — so all three offsets are stripped, and a
+        // font whose `(3,0)` cmap genuinely occupies 0x0000..0x00FF is
+        // untouched.
+        if (platform_id, encoding_id) == (3, 0) {
+            gid_to_unicode = gid_to_unicode
+                .into_iter()
+                .map(|(gid, ch)| {
+                    let c = ch as u32;
+                    let stripped = match c {
+                        0xF000..=0xF2FF => c & 0x00FF,
+                        _ => c,
+                    };
+                    (gid, char::from_u32(stripped).unwrap_or(ch))
+                })
+                .collect();
+        }
 
         Ok(TrueTypeCMap {
-            gid_to_unicode,
+            gid_to_unicode: std::sync::Arc::new(gid_to_unicode),
             // Symbolic fonts index glyphs by content byte, not GID — build
             // byte→GID from the (3,0)/(1,0) subtable so decode can do that hop.
-            symbol_code_to_gid: Self::build_symbol_code_to_gid(data),
+            symbol_code_to_gid: std::sync::Arc::new(Self::build_symbol_code_to_gid(data)),
+            unicode_subtable: best_priority > 0,
         })
     }
 
@@ -143,9 +226,9 @@ impl TrueTypeCMap {
     /// Macintosh cmap subtable, resolving the `0xF000` symbol-PUA offset at build
     /// time. Reuses `ttf-parser` (already a dependency). Empty when the font has
     /// no such subtable or fails to parse — decode then treats the byte as a GID.
-    fn build_symbol_code_to_gid(data: &[u8]) -> HashMap<u32, u16> {
+    fn build_symbol_code_to_gid(data: &[u8]) -> IntMap<u32, u16> {
         use ttf_parser::PlatformId;
-        let mut map = HashMap::new();
+        let mut map = IntMap::default();
         let Ok(face) = ttf_parser::Face::parse(data, 0) else {
             return map;
         };
@@ -178,6 +261,14 @@ impl TrueTypeCMap {
         map
     }
 
+    /// Whether the GID→Unicode map came from a Unicode subtable. A map read
+    /// from a byte-keyed `(1,0)` or `(3,0)` table takes each code for the
+    /// character of its byte value, which a font that assigns codes in order
+    /// of first use makes false.
+    pub fn has_unicode_subtable(&self) -> bool {
+        self.unicode_subtable
+    }
+
     /// Content-byte → GID via the font's symbol/Mac cmap. `None` when the font
     /// has no such subtable (decode then falls back to treating the byte as a GID).
     pub fn code_to_gid(&self, code: u16) -> Option<u16> {
@@ -189,6 +280,11 @@ impl TrueTypeCMap {
         self.gid_to_unicode.get(&gid).copied()
     }
 
+    /// Every glyph this cmap maps, with its character; each glyph once.
+    pub(crate) fn glyph_chars(&self) -> impl Iterator<Item = (u16, char)> + '_ {
+        self.gid_to_unicode.iter().map(|(&gid, &c)| (gid, c))
+    }
+
     /// Get the number of glyph mappings
     pub fn len(&self) -> usize {
         self.gid_to_unicode.len()
@@ -197,6 +293,27 @@ impl TrueTypeCMap {
     /// Check if cmap is empty
     pub fn is_empty(&self) -> bool {
         self.gid_to_unicode.is_empty()
+    }
+
+    /// A cmap read from a Unicode subtable holding exactly these glyph →
+    /// character pairs, for tests that need one without a font program.
+    #[cfg(test)]
+    pub(crate) fn from_gid_to_unicode(pairs: &[(u16, char)]) -> Self {
+        Self {
+            gid_to_unicode: std::sync::Arc::new(pairs.iter().copied().collect()),
+            symbol_code_to_gid: std::sync::Arc::default(),
+            unicode_subtable: true,
+        }
+    }
+
+    /// [`Self::from_gid_to_unicode`] read from a byte-keyed symbol or
+    /// Mac-roman subtable: its values are codes, not characters.
+    #[cfg(test)]
+    pub(crate) fn from_gid_to_byte_codes(pairs: &[(u16, char)]) -> Self {
+        Self {
+            unicode_subtable: false,
+            ..Self::from_gid_to_unicode(pairs)
+        }
     }
 
     // ==================================================================================
@@ -263,13 +380,18 @@ impl TrueTypeCMap {
         Err("cmap table not found in font".to_string())
     }
 
-    fn parse_cmap_subtable(cursor: &mut Cursor<&[u8]>) -> Result<HashMap<u16, char>, String> {
+    /// `raw_codes`: return a format 0 table's byte codes as they are, for a
+    /// caller that maps them through a code page other than Mac Roman.
+    fn parse_cmap_subtable(
+        cursor: &mut Cursor<&[u8]>,
+        raw_codes: bool,
+    ) -> Result<IntMap<u16, char>, String> {
         let format = cursor
             .read_u16::<BigEndian>()
             .map_err(|e| format!("Failed to read cmap format: {}", e))?;
 
         match format {
-            0 => Self::parse_cmap_format0(cursor),
+            0 => Self::parse_cmap_format0(cursor, raw_codes),
             4 => Self::parse_cmap_format4(cursor),
             6 => Self::parse_cmap_format6(cursor),
             12 => Self::parse_cmap_format12(cursor),
@@ -294,7 +416,10 @@ impl TrueTypeCMap {
     /// Benchmark canary: ~8 MS Office corpus fixtures previously logged
     /// "Unsupported cmap format: 0" warnings and lost font glyph mapping
     /// as a consequence (B9).
-    fn parse_cmap_format0(cursor: &mut Cursor<&[u8]>) -> Result<HashMap<u16, char>, String> {
+    fn parse_cmap_format0(
+        cursor: &mut Cursor<&[u8]>,
+        raw_codes: bool,
+    ) -> Result<IntMap<u16, char>, String> {
         let _length = cursor
             .read_u16::<BigEndian>()
             .map_err(|e| format!("Failed to read format 0 length: {}", e))?;
@@ -306,7 +431,7 @@ impl TrueTypeCMap {
         std::io::Read::read_exact(cursor, &mut glyph_ids)
             .map_err(|e| format!("Failed to read format 0 glyphIdArray: {}", e))?;
 
-        let mut gid_to_unicode = HashMap::new();
+        let mut gid_to_unicode = IntMap::default();
         for (byte, &gid) in glyph_ids.iter().enumerate() {
             if gid == 0 {
                 continue;
@@ -315,7 +440,7 @@ impl TrueTypeCMap {
             // identical to ASCII). Above 0x7F we route through the Mac
             // Roman → Unicode table so byte 0x8A (a-umlaut in Mac Roman)
             // maps to U+00E4 instead of U+008A.
-            let ch = if byte < 0x80 {
+            let ch = if byte < 0x80 || raw_codes {
                 char::from_u32(byte as u32)
             } else {
                 Some(mac_roman_to_unicode(byte as u8))
@@ -328,7 +453,7 @@ impl TrueTypeCMap {
     }
 
     /// Parse cmap format 4 (BMP - supports characters U+0000 to U+FFFF)
-    fn parse_cmap_format4(cursor: &mut Cursor<&[u8]>) -> Result<HashMap<u16, char>, String> {
+    fn parse_cmap_format4(cursor: &mut Cursor<&[u8]>) -> Result<IntMap<u16, char>, String> {
         let _length = cursor
             .read_u16::<BigEndian>()
             .map_err(|e| format!("Failed to read format 4 length: {}", e))?
@@ -396,7 +521,11 @@ impl TrueTypeCMap {
         }
 
         // Build character to GID mappings
-        let mut gid_to_unicode = HashMap::new();
+        let mut gid_to_unicode = IntMap::default();
+        // Segments are sorted and disjoint, so together they cover at most the
+        // 65,536 codes of the BMP; a table that overlaps its segments past
+        // that is malformed and its excess is not walked.
+        let mut budget: u32 = 0x1_0000;
 
         for seg in 0..seg_count {
             let start = start_codes[seg] as u32;
@@ -407,6 +536,10 @@ impl TrueTypeCMap {
                 if char_code == 0xFFFF {
                     break; // End segment marker
                 }
+                if budget == 0 {
+                    break;
+                }
+                budget -= 1;
 
                 let gid = if id_range_offsets[seg] == 0 {
                     // Simple formula: GID = charCode + idDelta
@@ -414,12 +547,13 @@ impl TrueTypeCMap {
                 } else {
                     // Per TrueType spec: index into glyphIdArray
                     // offset = idRangeOffset[i]/2 + (charCode - startCode[i]) + i - segCount
-                    let offset = (id_range_offsets[seg] as usize) / 2
+                    // An offset that points before the glyphIdArray (into the
+                    // idRangeOffset array itself) maps nothing.
+                    let offset = ((id_range_offsets[seg] as usize) / 2
                         + (char_code as usize - start as usize)
-                        + seg
-                        - seg_count;
-                    if offset < glyph_id_array.len() {
-                        let raw = glyph_id_array[offset];
+                        + seg)
+                        .checked_sub(seg_count);
+                    if let Some(raw) = offset.and_then(|o| glyph_id_array.get(o).copied()) {
                         if raw != 0 {
                             (raw as i32 + id_delta) as u16
                         } else {
@@ -442,7 +576,7 @@ impl TrueTypeCMap {
     }
 
     /// Parse cmap format 6 (trimmed table)
-    fn parse_cmap_format6(cursor: &mut Cursor<&[u8]>) -> Result<HashMap<u16, char>, String> {
+    fn parse_cmap_format6(cursor: &mut Cursor<&[u8]>) -> Result<IntMap<u16, char>, String> {
         let _length = cursor
             .read_u16::<BigEndian>()
             .map_err(|e| format!("Failed to read format 6 length: {}", e))?;
@@ -457,7 +591,7 @@ impl TrueTypeCMap {
             .read_u16::<BigEndian>()
             .map_err(|e| format!("Failed to read entryCount: {}", e))? as usize;
 
-        let mut gid_to_unicode = HashMap::new();
+        let mut gid_to_unicode = IntMap::default();
 
         for i in 0..count {
             let gid = cursor
@@ -474,7 +608,7 @@ impl TrueTypeCMap {
     }
 
     /// Parse cmap format 12 (segmented coverage - supports full Unicode)
-    fn parse_cmap_format12(cursor: &mut Cursor<&[u8]>) -> Result<HashMap<u16, char>, String> {
+    fn parse_cmap_format12(cursor: &mut Cursor<&[u8]>) -> Result<IntMap<u16, char>, String> {
         // Skip reserved bytes
         let _reserved = cursor
             .read_u16::<BigEndian>()
@@ -492,7 +626,13 @@ impl TrueTypeCMap {
             .map_err(|e| format!("Failed to read numGroups: {}", e))?
             as usize;
 
-        let mut gid_to_unicode = HashMap::new();
+        let mut gid_to_unicode = IntMap::default();
+        // Groups do not overlap, so together they map at most every Unicode
+        // scalar value once; a table that asks for more is malformed and its
+        // excess is not walked. Each group is also bounded by the codes a
+        // `char` can hold and the glyph IDs a `u16` can name: a group spanning
+        // every 32-bit code, repeated, iterated trillions of times.
+        let mut budget: u32 = 0x11_0000;
 
         for _ in 0..num_groups {
             let start_char_code = cursor
@@ -505,9 +645,17 @@ impl TrueTypeCMap {
                 .read_u32::<BigEndian>()
                 .map_err(|e| format!("Failed to read startGlyphId: {}", e))?;
 
-            for (offset, char_code) in (start_char_code..=end_char_code).enumerate() {
-                let gid = (start_gid + offset as u32) as u16;
-                if let Some(ch) = char::from_u32(char_code) {
+            let end = end_char_code.min(0x10_FFFF);
+            if start_char_code > end || start_gid > 0xFFFF || budget == 0 {
+                continue;
+            }
+            let span = (end - start_char_code)
+                .min(0xFFFF - start_gid)
+                .min(budget - 1);
+            budget -= span + 1;
+            for offset in 0..=span {
+                let gid = (start_gid + offset) as u16;
+                if let Some(ch) = char::from_u32(start_char_code + offset) {
                     gid_to_unicode.insert(gid, ch);
                 }
             }
@@ -524,6 +672,12 @@ mod tests {
 
     /// Build a minimal TrueType font with a cmap format 4 table.
     fn build_truetype_with_cmap_format4(mappings: &[(u16, u16)]) -> Vec<u8> {
+        build_truetype_with_cmap_format4_enc(mappings, 1)
+    }
+
+    /// As above, with an explicit Windows encoding id — `1` for Unicode BMP,
+    /// `0` for a **symbol** cmap, whose codes carry the 0xF000 offset.
+    fn build_truetype_with_cmap_format4_enc(mappings: &[(u16, u16)], encoding_id: u16) -> Vec<u8> {
         // We need: sfnt header + table directory (1 table: cmap) + cmap table
         let mut data = Vec::new();
 
@@ -548,7 +702,7 @@ mod tests {
         // subtable record: platform=3 (Windows), encoding=1 (Unicode BMP)
         let subtable_offset: u32 = 4 + 8; // cmap header (4) + 1 record (8)
         data.write_u16::<BigEndian>(3).unwrap(); // platformID
-        data.write_u16::<BigEndian>(1).unwrap(); // encodingID
+        data.write_u16::<BigEndian>(encoding_id).unwrap(); // encodingID
         data.write_u32::<BigEndian>(subtable_offset).unwrap();
 
         // ---- cmap format 4 subtable ----
@@ -602,6 +756,37 @@ mod tests {
         data[length_pos + 1] = len_bytes[1];
 
         data
+    }
+
+    /// A Macintosh Arabic `(1,4)` subtable keys glyphs by Mac-Arabic codes,
+    /// not Unicode: 0xC7 is ALEF (U+0627) and 0xE3 is KAF (U+0643). A font
+    /// with no Unicode subtable beside it decoded its text as the Latin and
+    /// symbol characters those bytes name in other code pages.
+    #[test]
+    fn test_a_mac_arabic_subtable_maps_codes_through_mac_arabic() {
+        // platformID at bytes 32..34, encodingID at 34..36 (sfnt header 12,
+        // one table record 16, cmap header 4).
+        let as_mac_arabic = |mut font: Vec<u8>| {
+            font[32..34].copy_from_slice(&1u16.to_be_bytes());
+            font[34..36].copy_from_slice(&4u16.to_be_bytes());
+            font
+        };
+        let mut ids = [0u8; 256];
+        ids[0xC7] = 5;
+        ids[0xE3] = 6;
+        ids[b'A' as usize] = 7;
+        let cmap =
+            TrueTypeCMap::from_font_data(&as_mac_arabic(build_truetype_with_cmap_format0(ids)))
+                .expect("format 0");
+        assert_eq!(cmap.get_unicode(5), Some('\u{0627}'));
+        assert_eq!(cmap.get_unicode(6), Some('\u{0643}'));
+        assert_eq!(cmap.get_unicode(7), Some('A'));
+
+        let cmap = TrueTypeCMap::from_font_data(&as_mac_arabic(build_truetype_with_cmap_format4(
+            &[(0xC7, 9)],
+        )))
+        .expect("format 4");
+        assert_eq!(cmap.get_unicode(9), Some('\u{0627}'));
     }
 
     /// Build a minimal TrueType font with a cmap format 0 table.
@@ -963,6 +1148,101 @@ mod tests {
         assert_eq!(cmap.get_unicode(12), Some('2'));
     }
 
+    /// A format 4 table from raw segments `(start, end, idDelta,
+    /// idRangeOffset)`, sentinel included by the caller, and a glyphIdArray.
+    fn build_truetype_with_cmap_format4_raw(
+        segments: &[(u16, u16, i16, u16)],
+        glyph_ids: &[u16],
+    ) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.write_u32::<BigEndian>(0x00010000).unwrap();
+        data.write_u16::<BigEndian>(1).unwrap();
+        data.write_u16::<BigEndian>(16).unwrap();
+        data.write_u16::<BigEndian>(0).unwrap();
+        data.write_u16::<BigEndian>(0).unwrap();
+        data.write_u32::<BigEndian>(0x636D6170).unwrap();
+        data.write_u32::<BigEndian>(0).unwrap();
+        data.write_u32::<BigEndian>(12 + 16).unwrap();
+        data.write_u32::<BigEndian>(0).unwrap();
+        data.write_u16::<BigEndian>(0).unwrap();
+        data.write_u16::<BigEndian>(1).unwrap();
+        data.write_u16::<BigEndian>(3).unwrap();
+        data.write_u16::<BigEndian>(1).unwrap();
+        data.write_u32::<BigEndian>(4 + 8).unwrap();
+        data.write_u16::<BigEndian>(4).unwrap();
+        let len = 16 + segments.len() * 8 + glyph_ids.len() * 2;
+        data.write_u16::<BigEndian>(len as u16).unwrap();
+        data.write_u16::<BigEndian>(0).unwrap();
+        data.write_u16::<BigEndian>((segments.len() * 2) as u16)
+            .unwrap();
+        data.write_u16::<BigEndian>(0).unwrap();
+        data.write_u16::<BigEndian>(0).unwrap();
+        data.write_u16::<BigEndian>(0).unwrap();
+        for s in segments {
+            data.write_u16::<BigEndian>(s.1).unwrap();
+        }
+        data.write_u16::<BigEndian>(0).unwrap();
+        for s in segments {
+            data.write_u16::<BigEndian>(s.0).unwrap();
+        }
+        for s in segments {
+            data.write_i16::<BigEndian>(s.2).unwrap();
+        }
+        for s in segments {
+            data.write_u16::<BigEndian>(s.3).unwrap();
+        }
+        for g in glyph_ids {
+            data.write_u16::<BigEndian>(*g).unwrap();
+        }
+        data
+    }
+
+    /// Parse on another thread and give up after `secs`: an unbounded group
+    /// span never returns.
+    fn parse_within(data: Vec<u8>, secs: u64) -> Result<TrueTypeCMap, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(TrueTypeCMap::from_font_data(&data));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(secs))
+            .expect("the cmap must parse in bounded time")
+    }
+
+    /// A format 12 group maps a run of codes to a run of glyph IDs. Glyph IDs
+    /// are 16-bit and codes stop at U+10FFFF, and groups do not overlap, so a
+    /// table's groups span at most the Unicode range. A group spanning every
+    /// 32-bit code, repeated a thousand times, iterated 4.3 × 10^12 times.
+    #[test]
+    fn test_format12_groups_are_bounded_by_what_they_can_map() {
+        let groups = vec![(0u32, 0xFFFF_FFFFu32, 1u32); 1000];
+        let cmap = parse_within(build_truetype_with_cmap_format12(&groups), 20).unwrap();
+        assert!(cmap.len() <= 0x1_0000);
+    }
+
+    /// A group whose start glyph ID is near `u32::MAX` overflowed the glyph ID
+    /// it computed for its second code.
+    #[test]
+    fn test_format12_glyph_ids_past_the_last_are_not_computed() {
+        let cmap =
+            parse_within(build_truetype_with_cmap_format12(&[(65, 70, 0xFFFF_FFFE)]), 20).unwrap();
+        assert!(cmap.len() <= 6);
+    }
+
+    /// `idRangeOffset / 2 + (code - start) + segment - segCount` underflowed
+    /// for an offset that points into the idRangeOffset array itself: code 65
+    /// here lands on segment 1's own idRangeOffset entry and maps nothing,
+    /// while code 66 lands on glyphIdArray[0] and maps to glyph 7.
+    #[test]
+    fn test_format4_range_offset_below_the_array_maps_nothing() {
+        let data = build_truetype_with_cmap_format4_raw(
+            &[(65, 66, 0, 2), (0xFFFF, 0xFFFF, 1, 0)],
+            &[7, 8],
+        );
+        let cmap = parse_within(data, 20).unwrap();
+        assert_eq!(cmap.get_unicode(7), Some('B'));
+        assert_eq!(cmap.len(), 1, "code 65 maps nothing");
+    }
+
     #[test]
     fn test_format12_basic() {
         // One group: chars 65-67 -> gids 1-3
@@ -1214,5 +1494,48 @@ mod tests {
 
         let cmap = TrueTypeCMap::from_font_data(&data).unwrap();
         assert_eq!(cmap.get_unicode(1), Some('A'));
+    }
+
+    /// A `(3,0)` symbol cmap's reverse map must not report the PUA offset as
+    /// the character.
+    ///
+    /// §9.6.6.4 (`pdf.md:18396`) has the reader look up `0xF000 + code` in a
+    /// symbol cmap, and `build_symbol_code_to_gid` does exactly that on the way
+    /// in. The offset selects a **glyph description**; it is not a character
+    /// value. Reported symptoms were U+F02B where the character is `'+'` (0x2B)
+    /// and U+F03D where it is `'='` (0x3D) — the code with 0xF0 prepended.
+    #[test]
+    fn test_a_symbol_cmap_reverse_map_strips_the_pua_offset() {
+        // gid 1 <- 0xF02B ('+'), gid 2 <- 0xF03D ('=')
+        let font = build_truetype_with_cmap_format4_enc(&[(0xF02B, 1), (0xF03D, 2)], 0);
+        let cmap = TrueTypeCMap::from_font_data(&font).expect("parse");
+        assert_eq!(cmap.get_unicode(1), Some('+'), "0xF02B is '+' with 0xF0 prepended");
+        assert_eq!(cmap.get_unicode(2), Some('='), "0xF03D is '=' with 0xF0 prepended");
+    }
+
+    /// §9.6.6.4 permits a symbol cmap in any of four ranges, 0x0000 among them.
+    /// A `(3,0)` font whose codes are genuinely 0x0000..0x00FF must be left
+    /// exactly as it is — the control that stops the fix being "mask every code
+    /// with 0x00FF".
+    #[test]
+    fn test_a_symbol_cmap_already_in_the_low_range_is_unchanged() {
+        let font = build_truetype_with_cmap_format4_enc(&[(0x2B, 1), (0x3D, 2)], 0);
+        let cmap = TrueTypeCMap::from_font_data(&font).expect("parse");
+        assert_eq!(cmap.get_unicode(1), Some('+'));
+        assert_eq!(cmap.get_unicode(2), Some('='));
+    }
+
+    /// The other control: a `(3,1)` Unicode cmap is not a symbol cmap, and a
+    /// code in the Private Use Area there is the character the font means.
+    /// Stripping it would corrupt every icon font.
+    #[test]
+    fn test_a_unicode_cmap_keeps_its_private_use_codepoints() {
+        let font = build_truetype_with_cmap_format4_enc(&[(0xF02B, 1)], 1);
+        let cmap = TrueTypeCMap::from_font_data(&font).expect("parse");
+        assert_eq!(
+            cmap.get_unicode(1),
+            char::from_u32(0xF02B),
+            "a (3,1) cmap's U+F02B is a deliberate PUA assignment, not an offset"
+        );
     }
 }

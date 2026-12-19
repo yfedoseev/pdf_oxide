@@ -33,6 +33,14 @@ public final class TextStyle {
     public @Nullable String font() {
         return font;
     }
+
+    /**
+     * @return PostScript font name (e.g. {@code "Helvetica-Bold"}), or
+     *         {@link java.util.Optional#empty()} when the span carries none.
+     */
+    public java.util.Optional<String> fontName() {
+        return java.util.Optional.ofNullable(font);
+    }
     /** @return font size in PDF user-space units (typically points). */
     public double size() {
         return size;

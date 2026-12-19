@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using PdfOxide.Exceptions;
 using Xunit;
 
@@ -137,6 +138,66 @@ namespace PdfOxide.Tests
         }
 
         [Fact]
+        public void GetDocumentInfo_ReturnsInfoDictionary()
+        {
+            var path = CreateTestPdf("# Info\n\nTest.");
+            try
+            {
+                using var doc = PdfOxide.Core.PdfDocument.Open(path);
+                var info = doc.GetDocumentInfo();
+                Assert.NotNull(info);
+                // All eight entries are exposed; absent ones read back as null.
+                _ = (info.Title, info.Author, info.Subject, info.Keywords,
+                     info.Creator, info.Producer, info.CreationDate, info.ModificationDate);
+            }
+            finally
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
+        }
+
+        private static string FixturePath(string name)
+        {
+            var dir = AppContext.BaseDirectory;
+            while (!string.IsNullOrEmpty(dir))
+            {
+                var candidate = Path.Combine(dir, "tests", "fixtures", name);
+                if (File.Exists(candidate))
+                    return candidate;
+                dir = Path.GetDirectoryName(dir);
+            }
+            throw new FileNotFoundException("Could not locate fixture " + name);
+        }
+
+        [Fact]
+        public void GetViewerSettings_ReadsTheCatalogEntries()
+        {
+            using var doc = PdfOxide.Core.PdfDocument.Open(FixturePath("viewer_settings_open_action.pdf"));
+            var settings = doc.GetViewerSettings();
+            Assert.Equal("UseOutlines", settings.GetProperty("page_mode").GetString());
+            Assert.Equal("TwoColumnLeft", settings.GetProperty("page_layout").GetString());
+            var prefs = settings.GetProperty("preferences");
+            Assert.True(prefs.GetProperty("hide_toolbar").GetBoolean());
+            Assert.True(prefs.GetProperty("right_to_left").GetBoolean());
+        }
+
+        [Fact]
+        public void GetOpenAction_IsTheDestinationTheDocumentOpensAt()
+        {
+            using var doc = PdfOxide.Core.PdfDocument.Open(FixturePath("viewer_settings_open_action.pdf"));
+            var action = doc.GetOpenAction();
+            Assert.NotNull(action);
+            Assert.Equal("destination", action.Value.GetProperty("kind").GetString());
+            var dest = action.Value.GetProperty("destination");
+            Assert.Equal("explicit", dest.GetProperty("type").GetString());
+            Assert.Equal(0, dest.GetProperty("page").GetInt32());
+            Assert.Equal("Fit", dest.GetProperty("fit").GetString());
+
+            using var simple = PdfOxide.Core.PdfDocument.Open(FixturePath("simple.pdf"));
+            Assert.Null(simple.GetOpenAction());
+        }
+
+        [Fact]
         public void HasStructureTree_DoesNotThrow()
         {
             var path = CreateTestPdf("# Struct\n\nTest.");
@@ -192,6 +253,28 @@ namespace PdfOxide.Tests
             {
                 if (File.Exists(path)) File.Delete(path);
             }
+        }
+
+        [Fact]
+        public void test_ExtractImages_ExposesPlacement()
+        {
+            // Surface only: the placement fields reach the managed record with
+            // the right shape. Their values are covered by the Rust C-ABI tests.
+            const string fixture = "../../../../../tests/fixtures/ocr/auto_image_text_en.pdf";
+            using var doc = PdfOxide.Core.PdfDocument.Open(fixture);
+            var images = doc.ExtractImages(0);
+            Assert.NotEmpty(images);
+            var image = images[0];
+            PdfOxide.Geometry.Rect? bbox = image.Bbox;
+            if (bbox is { } box)
+            {
+                Assert.False(float.IsNaN(box.X) || float.IsNaN(box.Y));
+                Assert.False(float.IsNaN(box.Width) || float.IsNaN(box.Height));
+            }
+            int rotation = image.Rotation;
+            Assert.InRange(rotation, -360, 360);
+            Assert.NotNull(image.Matrix);
+            Assert.Equal(6, image.Matrix.Length);
         }
 
         [Fact]

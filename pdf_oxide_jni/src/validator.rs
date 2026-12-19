@@ -20,7 +20,9 @@ use jni::errors::{Error as JniError, ThrowRuntimeExAndDefault};
 use jni::objects::JClass;
 use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::EnvUnowned;
-use pdf_oxide::compliance::{validate_pdf_a, validate_pdf_ua, PdfALevel, PdfUaLevel};
+use pdf_oxide::compliance::{
+    validate_pdf_a, validate_pdf_ua, validate_pdf_x, PdfALevel, PdfUaLevel, PdfXLevel,
+};
 use pdf_oxide::PdfDocument;
 
 use crate::error::throw_pdf;
@@ -29,9 +31,13 @@ use crate::error::throw_pdf;
 /// `00-common-foundation.md` §2.7 (PdfDocument is not thread-safe).
 /// `handle` is a valid pointer to a leaked Box<PdfDocument>.
 #[inline]
-unsafe fn doc_mut<'h>(handle: jlong) -> &'h mut PdfDocument {
-    debug_assert!(handle != 0, "JNI: PdfValidator handle was 0");
-    unsafe { &mut *(handle as *mut PdfDocument) }
+unsafe fn doc_mut<'h>(handle: jlong) -> Result<&'h mut PdfDocument, JniError> {
+    // Checked in every build: a `debug_assert!` compiled out of the shipped
+    // release library, which then dereferenced a zero handle.
+    if handle == 0 {
+        return Err(JniError::NullPtr("PdfValidator handle"));
+    }
+    Ok(unsafe { &mut *(handle as *mut PdfDocument) })
 }
 
 /// Translate a Java {@code PdfALevel.ordinal()} into the Rust enum.
@@ -98,6 +104,39 @@ fn map_pdfua_ordinal<'local>(
     }
 }
 
+/// Translate a Java {@code PdfXLevel.ordinal()} into the Rust enum. The Java
+/// enum lists the levels in the core's order; `X_6P` and `X_6N` have no core
+/// counterpart yet.
+fn map_pdfx_ordinal<'local>(env: &mut jni::Env<'local>, ord: jint) -> Result<PdfXLevel, JniError> {
+    match ord {
+        0 => Ok(PdfXLevel::X1a2001),
+        1 => Ok(PdfXLevel::X1a2003),
+        2 => Ok(PdfXLevel::X32002),
+        3 => Ok(PdfXLevel::X32003),
+        4 => Ok(PdfXLevel::X4),
+        5 => Ok(PdfXLevel::X4p),
+        6 => Ok(PdfXLevel::X5g),
+        7 => Ok(PdfXLevel::X5n),
+        8 => Ok(PdfXLevel::X5pg),
+        9 => Ok(PdfXLevel::X6),
+        10 | 11 => {
+            let cls =
+                jni::strings::JNIString::from("fyi/oxide/pdf/exception/PdfUnsupportedException");
+            let msg = jni::strings::JNIString::from(
+                "PDF/X-6p and PDF/X-6n are not supported by pdf_oxide",
+            );
+            env.throw_new(&cls, &msg)?;
+            Err(JniError::JavaException)
+        },
+        _ => {
+            let cls = jni::strings::JNIString::from("java/lang/IllegalArgumentException");
+            let msg = jni::strings::JNIString::from(format!("unknown PdfXLevel ordinal {}", ord));
+            env.throw_new(&cls, &msg)?;
+            Err(JniError::JavaException)
+        },
+    }
+}
+
 /// `Java_fyi_oxide_pdf_PdfValidator_nativeIsPdfA` — quick verdict.
 #[no_mangle]
 pub extern "system" fn Java_fyi_oxide_pdf_PdfValidator_nativeIsPdfA<'local>(
@@ -108,7 +147,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfValidator_nativeIsPdfA<'local>(
 ) -> jboolean {
     env.with_env(|env| -> Result<jboolean, JniError> {
         let level = map_pdfa_ordinal(env, level_ordinal)?;
-        let doc = unsafe { doc_mut(handle) };
+        let doc = unsafe { doc_mut(handle) }?;
         match validate_pdf_a(doc, level) {
             Ok(r) => Ok(if r.is_compliant { JNI_TRUE } else { JNI_FALSE }),
             Err(e) => {
@@ -130,7 +169,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfValidator_nativeIsPdfUa<'local>(
 ) -> jboolean {
     env.with_env(|env| -> Result<jboolean, JniError> {
         let level = map_pdfua_ordinal(env, level_ordinal)?;
-        let doc = unsafe { doc_mut(handle) };
+        let doc = unsafe { doc_mut(handle) }?;
         match validate_pdf_ua(doc, level) {
             Ok(r) => Ok(if r.is_compliant { JNI_TRUE } else { JNI_FALSE }),
             Err(e) => {
@@ -138,6 +177,93 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfValidator_nativeIsPdfUa<'local>(
                 Ok(JNI_FALSE)
             },
         }
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// One violation per line as `rule<TAB>description`, after a first line that is
+/// `1` for a compliant document and `0` otherwise. Tabs and line breaks inside
+/// a field are folded to spaces so the shape survives parsing.
+fn violations_text(compliant: bool, rows: impl Iterator<Item = (String, String)>) -> String {
+    let fold = |s: String| s.replace(['\t', '\n', '\r'], " ");
+    let mut out = String::from(if compliant { "1" } else { "0" });
+    for (rule, description) in rows {
+        out.push('\n');
+        out.push_str(&fold(rule));
+        out.push('\t');
+        out.push_str(&fold(description));
+    }
+    out
+}
+
+/// A rule the validator does not check is reported as an `UNCHECKED` row: a
+/// document with no failed rule is still not declared compliant while rules
+/// went unchecked, and the caller can see which ones.
+fn unchecked_rows(rules: Vec<String>) -> impl Iterator<Item = (String, String)> {
+    rules
+        .into_iter()
+        .map(|rule| ("UNCHECKED".to_string(), rule))
+}
+
+/// `Java_fyi_oxide_pdf_PdfValidator_nativeViolations` — verdict and violations
+/// for PDF/A (`kind` 0), PDF/UA (`kind` 1) or PDF/X (`kind` 2).
+#[no_mangle]
+pub extern "system" fn Java_fyi_oxide_pdf_PdfValidator_nativeViolations<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    kind: jint,
+    level_ordinal: jint,
+) -> jni::objects::JString<'local> {
+    env.with_env(|env| -> Result<jni::objects::JString<'local>, JniError> {
+        let doc = unsafe { doc_mut(handle) }?;
+        let text = if kind == 0 {
+            let level = map_pdfa_ordinal(env, level_ordinal)?;
+            match validate_pdf_a(doc, level) {
+                Ok(r) => violations_text(
+                    r.is_compliant,
+                    r.errors
+                        .into_iter()
+                        .map(|e| (format!("{:?}", e.code), e.message))
+                        .chain(unchecked_rows(r.unchecked_rules)),
+                ),
+                Err(e) => {
+                    throw_pdf(env, &e)?;
+                    return Ok(jni::objects::JString::default());
+                },
+            }
+        } else if kind == 2 {
+            let level = map_pdfx_ordinal(env, level_ordinal)?;
+            match validate_pdf_x(doc, level) {
+                Ok(r) => violations_text(
+                    r.is_compliant,
+                    r.errors
+                        .into_iter()
+                        .map(|e| (format!("{:?}", e.code), e.message))
+                        .chain(unchecked_rows(r.unchecked_rules)),
+                ),
+                Err(e) => {
+                    throw_pdf(env, &e)?;
+                    return Ok(jni::objects::JString::default());
+                },
+            }
+        } else {
+            let level = map_pdfua_ordinal(env, level_ordinal)?;
+            match validate_pdf_ua(doc, level) {
+                Ok(r) => violations_text(
+                    r.is_compliant,
+                    r.errors
+                        .into_iter()
+                        .map(|e| (format!("{:?}", e.code), e.message))
+                        .chain(unchecked_rows(r.unchecked_rules)),
+                ),
+                Err(e) => {
+                    throw_pdf(env, &e)?;
+                    return Ok(jni::objects::JString::default());
+                },
+            }
+        };
+        crate::java_string(env, text)
     })
     .resolve::<ThrowRuntimeExAndDefault>()
 }

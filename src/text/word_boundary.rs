@@ -139,12 +139,13 @@ pub enum DocumentScript {
 }
 
 impl DocumentScript {
-    /// Detect document script profile by sampling first 1000 characters.
+    /// Detect the document's script profile from all of its characters.
     ///
-    /// This optimization reduces boundary detection overhead by skipping
-    /// unnecessary script detection for documents with known script profiles.
-    ///
-    /// PERFORMANCE: O(min(n, 1000)) sampling, executed once per extraction
+    /// The profile lets boundary detection skip the rules of scripts the text
+    /// does not contain. It must see the whole text: sampling the first 1000
+    /// characters sent a page whose Thai or Devanagari came later down the
+    /// Latin fast path. The scan is a few range checks per character and
+    /// stops once every family has been seen.
     pub fn detect_from_characters(characters: &[CharacterInfo]) -> Self {
         if characters.is_empty() {
             return Self::Latin; // Default to Latin for empty documents
@@ -153,10 +154,10 @@ impl DocumentScript {
         let mut has_rtl = false;
         let mut has_cjk = false;
         let mut has_complex = false;
-        let sample_size = characters.len().min(1000);
-
-        // Sample first 1000 characters to classify document
-        for ch in &characters[..sample_size] {
+        for ch in characters {
+            if has_rtl && has_cjk && has_complex {
+                break;
+            }
             // Check for RTL (fast range check)
             if (0x0590..=0x08FF).contains(&ch.code) || (0xFB1D..=0xFDFF).contains(&ch.code) {
                 has_rtl = true;
@@ -176,7 +177,7 @@ impl DocumentScript {
             // (Bengali, Tamil, Telugu, Kannada, Malayalam) were previously
             // absent, so those docs classified as Latin/Mixed and never reached
             // the complex-script boundary rules — leaking spurious spaces after
-            // matras (#656-class Indic gap). They share the same matra/virama
+            // matras (an Indic gap). They share the same matra/virama
             // boundary semantics as Devanagari.
             if (0x0900..=0x097F).contains(&ch.code) // Devanagari
                 || (0x0980..=0x09FF).contains(&ch.code) // Bengali
@@ -192,21 +193,23 @@ impl DocumentScript {
             }
         }
 
-        // Decision tree: classify based on what we found
-        #[allow(clippy::let_and_return)]
+        // One family takes its own path; two or more take the Mixed path,
+        // which applies every family's rules. Sending CJK-with-Thai to the CJK
+        // path dropped the Thai rules, and RTL-with-Devanagari to RTL dropped
+        // the Devanagari ones.
         let script = match (has_rtl, has_cjk, has_complex) {
-            (false, false, false) => Self::Latin, // Pure Latin (fast path)
-            (false, true, _) => Self::CJK,        // CJK-dominant (skip RTL)
-            (true, false, _) => Self::RTL,        // RTL-dominant (skip CJK)
-            (_, _, true) => Self::Complex,        // Complex scripts present
-            _ => Self::Mixed,                     // Mixed scripts
+            (false, false, false) => Self::Latin,
+            (false, true, false) => Self::CJK,
+            (true, false, false) => Self::RTL,
+            (false, false, true) => Self::Complex,
+            _ => Self::Mixed,
         };
 
         // Log detected script at TRACE level for debugging
         crate::extract_log_trace!(
-            "Detected document script: {:?} (sampled {} characters)",
+            "Detected document script: {:?} ({} characters)",
             script,
-            sample_size
+            characters.len()
         );
 
         script
@@ -346,17 +349,17 @@ impl WordBoundaryDetector {
     /// Formula: base_threshold = -font_size * (h_scale / 100.0) * 0.025
     /// Then adjust by: -(char_spacing.abs() + word_spacing.abs()) * 0.5
     fn calculate_tj_threshold(&self, context: &BoundaryContext) -> f32 {
+        // A TJ number is in thousandths of a unit of text space (§9.4.4):
+        // it moves the text by `-n/1000 × Tfs × Th`, so a word space is the
+        // same number at every size and the base threshold is the static
+        // one. Character and word spacing (§9.3.2-9.3.3) are in unscaled
+        // text space units; in thousandths of an em they are `× 1000 / Tfs`,
+        // and the threshold widens by half of them, as spacing the producer
+        // set apart from the adjustment.
         let font_size = context.font_size.max(1.0);
-        let h_scale = (context.horizontal_scaling / 100.0).max(0.01);
-
-        // Base threshold as percentage of font size (2.5%)
-        // 12pt font → -0.3, 24pt font → -0.6
-        let base_threshold = -font_size * h_scale * 0.025;
-
-        // Adjust for explicit spacing parameters
-        let spacing_adjustment = (context.char_spacing.abs() + context.word_spacing.abs()) * 0.5;
-
-        base_threshold - spacing_adjustment
+        let spacing =
+            (context.char_spacing.abs() + context.word_spacing.abs()) * 1000.0 / font_size;
+        self.tj_offset_threshold as f32 - spacing * 0.5
     }
 
     /// Detect word boundaries in a character stream.
@@ -761,18 +764,7 @@ impl WordBoundaryDetector {
     /// - Hiragana: U+3040-U+309F
     /// - Katakana: U+30A0-U+30FF
     fn is_cjk_character(&self, code: u32) -> bool {
-        matches!(
-            code,
-            0x3040..=0x309F   // Hiragana
-            | 0x30A0..=0x30FF // Katakana
-            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
-            | 0x4E00..=0x9FFF // CJK Unified Ideographs
-            | 0x20000..=0x2A6DF // CJK Unified Ideographs Extension B
-            | 0x2A700..=0x2B73F // CJK Unified Ideographs Extension C
-            | 0x2B740..=0x2B81F // CJK Unified Ideographs Extension D
-            | 0x2B820..=0x2CEAF // CJK Unified Ideographs Extension E
-            | 0x2CEB0..=0x2EBEF // CJK Unified Ideographs Extension F
-        )
+        char::from_u32(code).is_some_and(crate::text::script_class::is_cjk_ideograph_or_kana)
     }
 
     /// Check if a character is CJK punctuation that attaches to words.
@@ -824,6 +816,48 @@ pub fn detect_word_boundaries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A document is classified by all of its text, and two script families
+    /// make it Mixed: CJK with Thai went down the CJK path and lost the Thai
+    /// rules, and a complex script after the first 1000 characters was never
+    /// seen, so the page took the Latin fast path.
+    #[test]
+    fn test_document_script_sees_every_family_in_the_whole_text() {
+        let chars = |codes: &[u32]| -> Vec<CharacterInfo> {
+            codes
+                .iter()
+                .enumerate()
+                .map(|(i, &code)| CharacterInfo {
+                    code,
+                    glyph_id: None,
+                    width: 0.5,
+                    x_position: i as f32 * 6.0,
+                    tj_offset: None,
+                    font_size: 12.0,
+                    is_ligature: false,
+                    original_ligature: None,
+                    protected_from_split: false,
+                })
+                .collect()
+        };
+        let han_thai = chars(&[0x4E2D, 0x6587, 0x0E20, 0x0E32, 0x0E29, 0x0E32]);
+        assert_eq!(DocumentScript::detect_from_characters(&han_thai), DocumentScript::Mixed);
+        let hebrew_devanagari = chars(&[0x05D0, 0x05D1, 0x0939, 0x093F]);
+        assert_eq!(
+            DocumentScript::detect_from_characters(&hebrew_devanagari),
+            DocumentScript::Mixed
+        );
+        let mut late_thai = vec![0x61u32; 1500];
+        late_thai.extend([0x0E20, 0x0E32, 0x0E29, 0x0E32]);
+        assert_eq!(
+            DocumentScript::detect_from_characters(&chars(&late_thai)),
+            DocumentScript::Complex
+        );
+        assert_eq!(
+            DocumentScript::detect_from_characters(&chars(&[0x61, 0x62])),
+            DocumentScript::Latin
+        );
+    }
 
     #[test]
     fn test_ascii_space_detection() {
@@ -1273,72 +1307,64 @@ mod tests {
         assert!(boundaries.contains(&1), "Should have boundary after first CJK character");
     }
 
+    /// A TJ number is in thousandths of an em, so a word space is the same
+    /// number at every size and scaling: the threshold does not move with
+    /// them.
     #[test]
-    fn test_calculate_tj_threshold_default_font() {
+    fn test_the_tj_threshold_is_the_same_at_every_size() {
         let detector = WordBoundaryDetector::new();
-        let context = BoundaryContext::new(12.0); // 12pt
-        let threshold = detector.calculate_tj_threshold(&context);
-        // Expected: -12.0 * 1.0 * 0.025 = -0.3
-        assert!(
-            (threshold - (-0.3)).abs() < 0.01,
-            "12pt font should give -0.3, got {}",
-            threshold
-        );
+        for size in [6.0, 12.0, 24.0, 72.0] {
+            let mut context = BoundaryContext::new(size);
+            assert!((detector.calculate_tj_threshold(&context) - (-100.0)).abs() < 0.01);
+            context.horizontal_scaling = 80.0;
+            assert!((detector.calculate_tj_threshold(&context) - (-100.0)).abs() < 0.01);
+        }
     }
 
+    /// Character and word spacing widen the threshold by half of them, in
+    /// thousandths of an em: 2 units at 12 pt is 166.7 thousandths.
     #[test]
-    fn test_calculate_tj_threshold_large_font() {
-        let detector = WordBoundaryDetector::new();
-        let context = BoundaryContext::new(24.0); // 24pt
-        let threshold = detector.calculate_tj_threshold(&context);
-        // Expected: -24.0 * 1.0 * 0.025 = -0.6
-        assert!(
-            (threshold - (-0.6)).abs() < 0.01,
-            "24pt font should give -0.6, got {}",
-            threshold
-        );
-    }
-
-    #[test]
-    fn test_calculate_tj_threshold_with_char_spacing() {
+    fn test_the_tj_threshold_widens_with_set_spacing() {
         let detector = WordBoundaryDetector::new();
         let mut context = BoundaryContext::new(12.0);
         context.char_spacing = 2.0;
-        let threshold = detector.calculate_tj_threshold(&context);
-        // Expected: -0.3 - (2.0 * 0.5) = -1.3
-        assert!(
-            (threshold - (-1.3)).abs() < 0.01,
-            "With char_spacing=2.0, expected -1.3, got {}",
-            threshold
-        );
-    }
-
-    #[test]
-    fn test_calculate_tj_threshold_with_word_spacing() {
-        let detector = WordBoundaryDetector::new();
-        let mut context = BoundaryContext::new(12.0);
+        let t = detector.calculate_tj_threshold(&context);
+        assert!((t - (-100.0 - 2.0 * 1000.0 / 12.0 * 0.5)).abs() < 0.01, "{t}");
+        context.char_spacing = 0.0;
         context.word_spacing = 3.0;
-        let threshold = detector.calculate_tj_threshold(&context);
-        // Expected: -0.3 - (3.0 * 0.5) = -1.8
-        assert!(
-            (threshold - (-1.8)).abs() < 0.01,
-            "With word_spacing=3.0, expected -1.8, got {}",
-            threshold
-        );
+        let t = detector.calculate_tj_threshold(&context);
+        assert!((t - (-100.0 - 3.0 * 1000.0 / 12.0 * 0.5)).abs() < 0.01, "{t}");
     }
 
+    /// A kern of -20 (0.02 em) is inside a word; -250 (a quarter em) is a
+    /// word break.
     #[test]
-    fn test_calculate_tj_threshold_with_horizontal_scaling() {
-        let detector = WordBoundaryDetector::new();
-        let mut context = BoundaryContext::new(12.0);
-        context.horizontal_scaling = 80.0; // 80%
-        let threshold = detector.calculate_tj_threshold(&context);
-        // Expected: -12.0 * 0.8 * 0.025 = -0.24
-        assert!(
-            (threshold - (-0.24)).abs() < 0.01,
-            "With 80% scaling, expected -0.24, got {}",
-            threshold
-        );
+    fn test_a_kern_is_no_break_and_a_word_space_is() {
+        let detector = WordBoundaryDetector::new().with_adaptive_threshold(true);
+        let context = BoundaryContext::new(12.0);
+        for (a, b) in [('a', 'b'), ('T', 'o')] {
+            for (tj, expected) in [(-20, false), (-250, true)] {
+                let prev = CharacterInfo {
+                    code: a as u32,
+                    glyph_id: None,
+                    width: 6.0,
+                    x_position: 100.0,
+                    tj_offset: Some(tj),
+                    font_size: 12.0,
+                    is_ligature: false,
+                    original_ligature: None,
+                    protected_from_split: false,
+                };
+                let curr = CharacterInfo {
+                    code: b as u32,
+                    x_position: 106.0,
+                    tj_offset: None,
+                    ..prev.clone()
+                };
+                let found = detector.is_word_boundary(&prev, &curr, &context);
+                assert_eq!(found, expected, "{a}{b} with TJ {tj}");
+            }
+        }
     }
 
     #[test]

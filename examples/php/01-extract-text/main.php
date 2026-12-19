@@ -8,12 +8,10 @@
  *   php main.php ../../../tests/fixtures/simple.pdf
  *
  * Requires `composer install` in the repo root (or php/) so the PdfOxide
- * autoloader is available, and the cdylib discoverable (PDF_OXIDE_CDYLIB_DIR).
+ * autoloader is available, and the cdylib discoverable (PDF_OXIDE_LIB_DIR).
  */
 
 declare(strict_types=1);
-
-use PdfOxide\PdfDocument;
 
 // Locate the Composer autoloader (repo-root vendor/ or php/vendor/).
 $autoloads = [
@@ -33,6 +31,9 @@ if (!$loaded) {
     exit(1);
 }
 
+// readme-quickstart:begin
+use PdfOxide\PdfDocument;
+
 $path = $argv[1] ?? null;
 if ($path === null) {
     fwrite(STDERR, "usage: php main.php <pdf>\n");
@@ -46,3 +47,4 @@ for ($i = 0; $i < $pages; $i++) {
     echo '--- Page ' . ($i + 1) . " ---\n";
     echo $doc->extractText($i) . "\n";
 }
+// readme-quickstart:end

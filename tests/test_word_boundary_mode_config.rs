@@ -51,8 +51,8 @@ fn test_text_pipeline_config_with_word_boundary_mode() {
 }
 
 #[test]
-fn test_text_pipeline_config_pdfplumber_compatible_uses_tiebreaker() {
-    let config = TextPipelineConfig::pdfplumber_compatible();
+fn test_text_pipeline_config_simple_reading_order_uses_tiebreaker() {
+    let config = TextPipelineConfig::simple_reading_order();
     assert_eq!(config.word_boundary_mode, WordBoundaryMode::Tiebreaker);
 }
 

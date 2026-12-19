@@ -2,7 +2,7 @@
 //
 // Demonstrates DocumentEditor.extractPagesToBytes() to split a multi-page PDF
 // into per-chunk Buffers — all in memory, no temp files or S3.
-// Addresses issue #384: replacing pypdf-style reader.pages slicing.
+// Replaces pypdf-style reader.pages slicing.
 //
 // Run: node index.js
 

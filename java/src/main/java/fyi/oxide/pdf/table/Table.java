@@ -13,7 +13,7 @@ import java.util.Objects;
  * A table extracted from a PDF page. Composed of {@link TableCell}s
  * with row/column indices that may have non-trivial row/col spans.
  *
- * <p>v0.3.53 ships the native grid-detector output (the same the
+ * <p>This is the native grid-detector output (the same the
  * other 7 bindings expose). For image-tables reconstructed via OCR
  * + spatial detector (the v0.3.51 AutoExtractor path), use
  * {@link fyi.oxide.pdf.auto.RegionResult#table()}.

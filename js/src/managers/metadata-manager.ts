@@ -28,6 +28,52 @@ export interface ValidationResult {
   missingFieldCount: number;
 }
 
+/**
+ * Keywords as a list. `PdfDocument.documentInfo` carries the `/Keywords`
+ * entry as one string, which pdf_oxide's document model treats as
+ * comma-separated; an array is passed through.
+ */
+function keywordList(value: unknown): string[] {
+  if (Array.isArray(value)) return value;
+  if (typeof value !== 'string') return [];
+  return value
+    .split(',')
+    .map((k) => k.trim())
+    .filter((k) => k.length > 0);
+}
+
+/**
+ * A PDF date string (ISO 32000-1 §7.9.4, `D:YYYYMMDDHHmmSSOHH'mm'`) as a
+ * `Date`; a `Date` is passed through. Returns null for anything else, so an
+ * unparseable date reads as absent rather than as a wrong instant.
+ */
+function pdfDate(value: unknown): Date | null {
+  if (value instanceof Date) return value;
+  if (typeof value !== 'string') return null;
+  const m =
+    /^(?:D:)?(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?(?:([Zz+-])(?:(\d{2})'?(\d{2})?'?)?)?$/.exec(
+      value.trim()
+    );
+  if (!m) return null;
+  const [
+    ,
+    y = '',
+    mo = '01',
+    d = '01',
+    h = '00',
+    mi = '00',
+    sec = '00',
+    sign,
+    oh = '00',
+    om = '00',
+  ] = m;
+  const utc = Date.UTC(+y, +mo - 1, +d, +h, +mi, +sec);
+  const offsetMinutes =
+    sign === '+' || sign === '-' ? (+oh * 60 + +om) * (sign === '-' ? -1 : 1) : 0;
+  const date = new Date(utc - offsetMinutes * 60_000);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
 export class MetadataManager {
   private _document: any;
 
@@ -85,7 +131,7 @@ export class MetadataManager {
    */
   getKeywords(): string[] {
     try {
-      return this._document.documentInfo?.keywords || [];
+      return keywordList(this._document.documentInfo?.keywords);
     } catch (error) {
       return [];
     }
@@ -121,7 +167,7 @@ export class MetadataManager {
    */
   getCreationDate(): Date | null {
     try {
-      return this._document.documentInfo?.creationDate || null;
+      return pdfDate(this._document.documentInfo?.creationDate);
     } catch (error) {
       return null;
     }
@@ -133,7 +179,7 @@ export class MetadataManager {
    */
   getModificationDate(): Date | null {
     try {
-      return this._document.documentInfo?.modificationDate || null;
+      return pdfDate(this._document.documentInfo?.modificationDate);
     } catch (error) {
       return null;
     }
@@ -186,7 +232,13 @@ export class MetadataManager {
     if (author) parts.push(`Author: ${author}`);
 
     try {
-      parts.push(`Pages: ${this._document.pageCount}`);
+      // `pageCount` is a method on PdfDocument; interpolating it printed
+      // the function's source.
+      const count =
+        typeof this._document.pageCount === 'function'
+          ? this._document.pageCount()
+          : this._document.pageCount;
+      parts.push(`Pages: ${count}`);
     } catch (e) {
       // Ignore
     }

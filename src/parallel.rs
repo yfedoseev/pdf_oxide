@@ -1,11 +1,13 @@
 //! Parallel page extraction using rayon.
 //!
 //! This module provides parallel text and markdown extraction from PDF documents.
-//! Because [`PdfDocument`] uses `BufReader<File>` and `&mut self` throughout,
-//! it is neither `Send` nor `Sync`. Rather than redesigning the core struct, this
-//! module takes a pragmatic approach: each rayon task opens its own `PdfDocument`
-//! instance (with its own `BufReader`). The global font cache (keyed by font
-//! identity hash) means fonts are parsed only once and shared across all instances.
+//! [`PdfDocument`] is `Send + Sync` (a const assertion in `document.rs` holds
+//! it so) and its extraction methods take `&self`, so one instance is shared
+//! by every worker: the cross-reference table, the page tree, the fonts and
+//! the document-wide passes (running heads and feet, the hyphenated
+//! vocabulary) are read once, and every worker reads its pages from them. A
+//! document per worker repeated all of that, the running-artifact pass over
+//! every page included, in each worker.
 //!
 //! # Feature flag
 //!
@@ -34,14 +36,14 @@ use rayon::prelude::*;
 
 use crate::converters::ConversionOptions;
 use crate::document::PdfDocument;
-use crate::error::{Error, Result};
+use crate::error::Result;
 
 /// Parallel extractor that processes PDF pages across multiple threads.
 ///
-/// Uses a batched strategy: divides pages into chunks and each rayon worker
-/// opens a single [`PdfDocument`] instance to process its chunk sequentially.
-/// This amortizes the cost of document opening, xref parsing, page tree walks,
-/// and font loading across many pages instead of paying it per-page.
+/// Opens the document once and reads its pages on rayon's worker threads,
+/// all sharing that one [`PdfDocument`]; the first page is read before the
+/// others, so the document-wide passes run once and the workers read their
+/// pages from what those passes kept.
 ///
 /// All results are returned in page order regardless of which thread processed
 /// each page.
@@ -50,16 +52,13 @@ pub struct ParallelExtractor;
 impl ParallelExtractor {
     /// Extract plain text from every page of a PDF in parallel.
     ///
-    /// Opens the document once on the calling thread to determine the page count,
-    /// then divides pages into batches distributed across rayon worker threads.
-    /// Each worker opens a single `PdfDocument` and extracts all pages in its batch.
-    ///
-    /// Returns a `Vec<String>` with one entry per page, in page order.
+    /// Returns a `Vec<String>` with one entry per page, in page order: what
+    /// [`PdfDocument::extract_text`] returns for each page.
     ///
     /// # Errors
     ///
-    /// Returns the first error encountered by any worker. If multiple workers
-    /// fail, only one error is propagated (rayon semantics).
+    /// Returns the error of the first page, in page order, that could not be
+    /// read.
     ///
     /// # Example
     ///
@@ -71,39 +70,8 @@ impl ParallelExtractor {
     /// assert_eq!(pages.len(), 42);
     /// ```
     pub fn extract_all_text(path: &Path) -> Result<Vec<String>> {
-        let page_count = Self::get_page_count(path)?;
-        if page_count == 0 {
-            return Ok(Vec::new());
-        }
-        let path_buf = path.to_path_buf();
-
-        // Divide pages into batches for parallel processing.
-        // Each batch is processed by a single PdfDocument instance, amortizing
-        // the cost of document open, xref parse, page tree walk, and font loading.
-        let num_threads = rayon::current_num_threads().max(1);
-        let batch_size = page_count.div_ceil(num_threads);
-        let batches: Vec<(usize, usize)> = (0..page_count)
-            .step_by(batch_size)
-            .map(|start| (start, (start + batch_size).min(page_count)))
-            .collect();
-
-        let batch_results: std::result::Result<Vec<Vec<(usize, String)>>, Error> = batches
-            .into_par_iter()
-            .map(|(start, end)| {
-                let doc = PdfDocument::open(&path_buf)?;
-                let mut results = Vec::with_capacity(end - start);
-                for page_index in start..end {
-                    let text = doc.extract_text(page_index)?;
-                    results.push((page_index, text));
-                }
-                Ok(results)
-            })
-            .collect();
-
-        // Flatten and sort by page index to guarantee order
-        let mut all_results: Vec<(usize, String)> = batch_results?.into_iter().flatten().collect();
-        all_results.sort_unstable_by_key(|(idx, _)| *idx);
-        Ok(all_results.into_iter().map(|(_, text)| text).collect())
+        let doc = PdfDocument::open(path)?;
+        Self::pages_in_parallel(&doc, |i| doc.extract_text(i))
     }
 
     /// Extract Markdown from every page of a PDF in parallel.
@@ -115,7 +83,8 @@ impl ParallelExtractor {
     ///
     /// # Errors
     ///
-    /// Returns the first error encountered by any worker.
+    /// Returns the error of the first page, in page order, that could not be
+    /// converted.
     ///
     /// # Example
     ///
@@ -131,45 +100,27 @@ impl ParallelExtractor {
     /// )?;
     /// ```
     pub fn extract_all_markdown(path: &Path, options: &ConversionOptions) -> Result<Vec<String>> {
-        let page_count = Self::get_page_count(path)?;
+        let doc = PdfDocument::open(path)?;
+        Self::pages_in_parallel(&doc, |i| doc.to_markdown(i, options))
+    }
+
+    /// `read` of every page of `doc`: the first on this thread, the rest on
+    /// rayon's workers, in page order.
+    fn pages_in_parallel(
+        doc: &PdfDocument,
+        read: impl Fn(usize) -> Result<String> + Sync,
+    ) -> Result<Vec<String>> {
+        let page_count = doc.page_count()?;
         if page_count == 0 {
             return Ok(Vec::new());
         }
-        let path_buf = path.to_path_buf();
-        let options = options.clone();
-
-        let num_threads = rayon::current_num_threads().max(1);
-        let batch_size = page_count.div_ceil(num_threads);
-        let batches: Vec<(usize, usize)> = (0..page_count)
-            .step_by(batch_size)
-            .map(|start| (start, (start + batch_size).min(page_count)))
-            .collect();
-
-        let batch_results: std::result::Result<Vec<Vec<(usize, String)>>, Error> = batches
-            .into_par_iter()
-            .map(|(start, end)| {
-                let doc = PdfDocument::open(&path_buf)?;
-                let mut results = Vec::with_capacity(end - start);
-                for page_index in start..end {
-                    let md = doc.to_markdown(page_index, &options)?;
-                    results.push((page_index, md));
-                }
-                Ok(results)
-            })
-            .collect();
-
-        let mut all_results: Vec<(usize, String)> = batch_results?.into_iter().flatten().collect();
-        all_results.sort_unstable_by_key(|(idx, _)| *idx);
-        Ok(all_results.into_iter().map(|(_, md)| md).collect())
-    }
-
-    /// Determine the page count by opening the document once.
-    fn get_page_count(path: &Path) -> Result<usize> {
-        let doc = PdfDocument::open(path)?;
-        doc.page_count()
+        let first = read(0)?;
+        // Each page's result is kept, so the error returned is the first in
+        // page order, not whichever worker failed first.
+        let rest: Vec<Result<String>> = (1..page_count).into_par_iter().map(&read).collect();
+        std::iter::once(Ok(first)).chain(rest).collect()
     }
 }
-
 /// Convenience function: extract plain text from all pages in parallel.
 ///
 /// This is a free function wrapper around
@@ -224,10 +175,6 @@ mod tests {
     #[test]
     fn test_parallel_text_extraction_simple() {
         let path = fixture_path("simple.pdf");
-        if !path.exists() {
-            eprintln!("Skipping test: fixture not found at {:?}", path);
-            return;
-        }
 
         let pages = ParallelExtractor::extract_all_text(&path).expect("extraction should succeed");
 
@@ -243,10 +190,6 @@ mod tests {
     #[test]
     fn test_parallel_text_matches_serial() {
         let path = fixture_path("simple.pdf");
-        if !path.exists() {
-            eprintln!("Skipping test: fixture not found at {:?}", path);
-            return;
-        }
 
         // Extract serially
         let doc = PdfDocument::open(&path).unwrap();
@@ -268,10 +211,6 @@ mod tests {
     #[test]
     fn test_parallel_markdown_extraction() {
         let path = fixture_path("simple.pdf");
-        if !path.exists() {
-            eprintln!("Skipping test: fixture not found at {:?}", path);
-            return;
-        }
 
         let opts = ConversionOptions::default();
         let pages = ParallelExtractor::extract_all_markdown(&path, &opts)
@@ -287,10 +226,6 @@ mod tests {
     #[test]
     fn test_parallel_markdown_matches_serial() {
         let path = fixture_path("simple.pdf");
-        if !path.exists() {
-            eprintln!("Skipping test: fixture not found at {:?}", path);
-            return;
-        }
 
         let opts = ConversionOptions::default();
 
@@ -321,10 +256,6 @@ mod tests {
     #[test]
     fn test_convenience_functions() {
         let path = fixture_path("simple.pdf");
-        if !path.exists() {
-            eprintln!("Skipping test: fixture not found at {:?}", path);
-            return;
-        }
 
         let text_pages = extract_all_text_parallel(&path).expect("convenience fn should work");
         assert!(!text_pages.is_empty());
@@ -335,21 +266,56 @@ mod tests {
         assert!(!md_pages.is_empty());
     }
 
+    /// A PDF of `pages` pages, each drawing a line naming its page.
+    fn numbered_pages(pages: usize) -> Vec<u8> {
+        let kids: String = (0..pages).map(|i| format!("{} 0 R ", 3 + 2 * i)).collect();
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            format!("<< /Type /Pages /Kids [{kids}] /Count {pages} >>"),
+        ];
+        for i in 0..pages {
+            let content =
+                format!("BT /F1 12 Tf 72 700 Td (Page number {} of the set) Tj ET", i + 1);
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {} 0 R \
+                 /Resources << /Font << /F1 {} 0 R >> >> >>",
+                4 + 2 * i,
+                3 + 2 * pages
+            ));
+            objects.push(format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()));
+        }
+        objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        let n = objects.len() + 1;
+        pdf.extend_from_slice(format!("xref\n0 {n}\n0000000000 65535 f \n").as_bytes());
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        pdf
+    }
+
+    /// Parallel extraction returns the pages in page order, every run. The
+    /// document is six pages built in the test: the tracked fixture this used
+    /// had one page, so the test skipped itself and checked nothing.
     #[test]
     fn test_parallel_preserves_page_order() {
-        let path = fixture_path("outline.pdf");
-        if !path.exists() {
-            eprintln!("Skipping test: fixture not found at {:?}", path);
-            return;
-        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("numbered.pdf");
+        std::fs::write(&path, numbered_pages(6)).expect("write fixture");
 
         // Extract serially
         let doc = PdfDocument::open(&path).unwrap();
         let page_count = doc.page_count().unwrap();
-        if page_count < 2 {
-            eprintln!("Skipping order test: need multi-page PDF");
-            return;
-        }
+        assert_eq!(page_count, 6);
         let serial: Vec<String> = (0..page_count)
             .map(|i| doc.extract_text(i).unwrap())
             .collect();
@@ -362,5 +328,37 @@ mod tests {
                 assert_eq!(s, p, "page {} text differs on repeated parallel run", i);
             }
         }
+    }
+
+    /// The pages are read from one document, the document-wide pass once:
+    /// each page's content stream is interpreted at most twice, once by the
+    /// pass and once for its own text. A document per worker read every page
+    /// in each worker's pass as well.
+    #[test]
+    fn test_parallel_extraction_interprets_each_page_at_most_twice() {
+        let pages = 12;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("numbered.pdf");
+        std::fs::write(&path, numbered_pages(pages)).expect("write fixture");
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("pool");
+        let doc = PdfDocument::open(&path).expect("open");
+        let text = pool
+            .install(|| ParallelExtractor::pages_in_parallel(&doc, |i| doc.extract_text(i)))
+            .expect("text");
+        assert_eq!(
+            text,
+            pool.install(|| ParallelExtractor::extract_all_text(&path))
+                .unwrap()
+        );
+        assert_eq!(text.len(), pages);
+        assert!(text[pages - 1].contains("Page number 12"), "{text:?}");
+        assert!(
+            doc.content_interpretations() <= 2 * pages,
+            "{} interpretations of {pages} pages",
+            doc.content_interpretations()
+        );
     }
 }

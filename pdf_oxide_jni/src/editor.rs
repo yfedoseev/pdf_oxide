@@ -25,10 +25,14 @@ use crate::error::throw_pdf;
 type SharedEditor = Mutex<DocumentEditor>;
 
 #[inline]
-unsafe fn editor_ref<'h>(handle: jlong) -> &'h SharedEditor {
-    debug_assert!(handle != 0, "JNI: DocumentEditor handle was 0");
+unsafe fn editor_ref<'h>(handle: jlong) -> Result<&'h SharedEditor, JniError> {
+    // Checked in every build: a `debug_assert!` compiled out of the shipped
+    // release library, which then dereferenced a zero handle.
+    if handle == 0 {
+        return Err(JniError::NullPtr("DocumentEditor handle"));
+    }
     // SAFETY: caller upholds the unsafe fn contract — handle was checked by the JNI panic-barrier and Java's checked-handle pattern guarantees non-null + valid lifetime.
-    unsafe { &*(handle as *const SharedEditor) }
+    Ok(unsafe { &*(handle as *const SharedEditor) })
 }
 
 // ─────────────────────────── open(path) ────────────────────────────────────
@@ -95,7 +99,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_DocumentEditor_nativeSetFormFieldText<
             let name_str: String = name.try_to_string(env)?;
             let value_str: String = value.try_to_string(env)?;
             // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-            let editor = unsafe { editor_ref(handle) };
+            let editor = unsafe { editor_ref(handle) }?;
             let mut guard = editor.lock().expect("DocumentEditor mutex poisoned");
             if let Err(e) = guard.set_form_field_value(&name_str, FormFieldValue::Text(value_str)) {
                 throw_pdf(env, &e)?;
@@ -119,7 +123,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_DocumentEditor_nativeSetFormFieldBoole
         .with_env(|env| -> Result<(), JniError> {
             let name_str: String = name.try_to_string(env)?;
             // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-            let editor = unsafe { editor_ref(handle) };
+            let editor = unsafe { editor_ref(handle) }?;
             let mut guard = editor.lock().expect("DocumentEditor mutex poisoned");
             if let Err(e) =
                 guard.set_form_field_value(&name_str, FormFieldValue::Boolean(checked == JNI_TRUE))
@@ -158,7 +162,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_DocumentEditor_nativeAddRedaction<'loc
                 return Err(JniError::JavaException);
             }
             // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-            let editor = unsafe { editor_ref(handle) };
+            let editor = unsafe { editor_ref(handle) }?;
             let mut guard = editor.lock().expect("DocumentEditor mutex poisoned");
             let rect = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
             if let Err(e) = guard.add_redaction(page_index as usize, rect, None) {
@@ -186,7 +190,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_DocumentEditor_nativeRedactionCount<'l
             return Err(JniError::JavaException);
         }
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-        let editor = unsafe { editor_ref(handle) };
+        let editor = unsafe { editor_ref(handle) }?;
         let mut guard = editor.lock().expect("DocumentEditor mutex poisoned");
         match guard.redaction_count(page_index as usize) {
             Ok(n) => Ok(n as jint),
@@ -218,7 +222,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_DocumentEditor_nativeApplyRedactionsDe
 ) -> jint {
     env.with_env(|env| -> Result<jint, JniError> {
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-        let editor = unsafe { editor_ref(handle) };
+        let editor = unsafe { editor_ref(handle) }?;
         let mut guard = editor.lock().expect("DocumentEditor mutex poisoned");
         let opts = pdf_oxide::redaction::RedactionOptions::default();
         match guard.apply_redactions_destructive(opts) {
@@ -242,9 +246,32 @@ pub extern "system" fn Java_fyi_oxide_pdf_DocumentEditor_nativeSaveToBytes<'loca
 ) -> jbyteArray {
     env.with_env(|env| -> Result<jbyteArray, JniError> {
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
-        let editor = unsafe { editor_ref(handle) };
+        let editor = unsafe { editor_ref(handle) }?;
         let mut guard = editor.lock().expect("DocumentEditor mutex poisoned");
         match guard.save_to_bytes() {
+            Ok(bytes) => Ok(env.byte_array_from_slice(&bytes)?.into_raw()),
+            Err(e) => {
+                throw_pdf(env, &e)?;
+                Ok(std::ptr::null_mut())
+            },
+        }
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `Java_fyi_oxide_pdf_DocumentEditor_nativeSaveIncremental` — an incremental
+/// update: the original bytes unchanged, followed by the appended changes.
+#[no_mangle]
+pub extern "system" fn Java_fyi_oxide_pdf_DocumentEditor_nativeSaveIncremental<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jbyteArray {
+    env.with_env(|env| -> Result<jbyteArray, JniError> {
+        // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
+        let editor = unsafe { editor_ref(handle) }?;
+        let mut guard = editor.lock().expect("DocumentEditor mutex poisoned");
+        match guard.save_to_bytes_with_options(pdf_oxide::editor::SaveOptions::incremental()) {
             Ok(bytes) => Ok(env.byte_array_from_slice(&bytes)?.into_raw()),
             Err(e) => {
                 throw_pdf(env, &e)?;

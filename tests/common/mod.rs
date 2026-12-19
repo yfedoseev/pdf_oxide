@@ -1,4 +1,19 @@
 //! Shared PDF-building helpers for integration tests.
+//!
+//! Each integration test compiles this module on its own and calls only the
+//! helper it needs, so unused `pub` items here are expected.
+#![allow(dead_code)]
+
+pub mod cost;
+pub mod news_page;
+pub mod oracles;
+pub mod press_profiles;
+pub mod run_page;
+pub mod scan;
+pub mod scripts;
+pub mod stream_page;
+pub mod tagged_update;
+pub mod text_pages;
 
 // two fn for building common PDF objects -- they write one object each,
 // recording its offset as they go:
@@ -92,29 +107,137 @@ pub fn build_pdf_with_page_extras(
         );
     }
 
-    // Cross-reference table - `xref_off`
-    // flat table mapping object number -> byte offset
-    // records where THIS table itself starts (needed for the trailer).
+    write_xref(&mut buf, &off);
+    buf
+}
+
+/// One US-Letter page whose content stream is exactly `content`.
+/// `/F1` is Helvetica with WinAnsiEncoding. Nothing else is drawn.
+pub fn one_page(content: &str) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut off = vec![0usize; 6];
+    buf.extend_from_slice(b"%PDF-1.4\n");
+    obj(&mut buf, &mut off, 1, "<< /Type /Catalog /Pages 2 0 R >>");
+    obj(&mut buf, &mut off, 2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    obj(
+        &mut buf,
+        &mut off,
+        3,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+         /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    stream(&mut buf, &mut off, 4, content.as_bytes());
+    obj(
+        &mut buf,
+        &mut off,
+        5,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+    );
+    write_xref(&mut buf, &off);
+    buf
+}
+
+pub fn write_xref(buf: &mut Vec<u8>, off: &[usize]) {
     let xref_off = buf.len();
     let total_objs = off.len();
-    buf.extend_from_slice(format!("xref\n0 {}\n", total_objs).as_bytes());
-
-    // fixed, required first entry marking object 0 as "free"
+    buf.extend_from_slice(format!("xref\n0 {total_objs}\n").as_bytes());
     buf.extend_from_slice(b"0000000000 65535 f \n");
-
-    // one `NNNNNNNNNN 00000 n` line per real object, `n` meaning "in use",
-    // giving its 10-digit zero-padded byte offset
     for offset in &off[1..] {
-        buf.extend_from_slice(format!("{:010} 00000 n \n", offset).as_bytes());
+        buf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
     }
+    buf.extend_from_slice(
+        format!("trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+            .as_bytes(),
+    );
+}
 
-    // Trailer
+/// Build a PDF from `(object number, generation, body)` triples. Object 1 is
+/// the catalog. A body is the bytes between `obj` and `endobj`, so a stream
+/// object supplies its own dictionary, `stream` and `endstream` keywords.
+/// Numbers that no triple names are written as free entries.
+pub fn build_pdf_from_objects(objects: &[(u32, u16, Vec<u8>)]) -> Vec<u8> {
+    let mut buf: Vec<u8> = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    let max_id = objects.iter().map(|(id, _, _)| *id).max().unwrap_or(0);
+    let mut entries: Vec<Option<(usize, u16)>> = vec![None; max_id as usize + 1];
+    for (id, gen, body) in objects {
+        entries[*id as usize] = Some((buf.len(), *gen));
+        buf.extend_from_slice(format!("{id} {gen} obj\n").as_bytes());
+        buf.extend_from_slice(body);
+        buf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_off = buf.len();
+    buf.extend_from_slice(format!("xref\n0 {}\n", max_id + 1).as_bytes());
+    buf.extend_from_slice(b"0000000000 65535 f \n");
+    for entry in &entries[1..] {
+        match entry {
+            Some((off, gen)) => {
+                buf.extend_from_slice(format!("{off:010} {gen:05} n \n").as_bytes())
+            },
+            None => buf.extend_from_slice(b"0000000000 65535 f \n"),
+        }
+    }
     buf.extend_from_slice(
         format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-            total_objs, xref_off
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n",
+            max_id + 1
         )
         .as_bytes(),
     );
     buf
+}
+
+/// A stream object body: `dict_entries` are extra dictionary entries.
+pub fn stream_body(dict_entries: &str, data: &[u8]) -> Vec<u8> {
+    let mut body = format!("<< {dict_entries} /Length {} >>\nstream\n", data.len()).into_bytes();
+    body.extend_from_slice(data);
+    body.extend_from_slice(b"\nendstream");
+    body
+}
+
+/// One page of `width` × `height` points whose content stream is `content`,
+/// for fixtures larger than a letter page. `/F1` is Helvetica with
+/// WinAnsiEncoding. `page_entries` and `catalog_entries` are added to the
+/// page and catalog dictionaries; `extra` objects are numbered from 6 (1
+/// catalog, 2 pages, 3 the page, 4 its content, 5 the font).
+pub fn sized_page(
+    content: &str,
+    (width, height): (f64, f64),
+    page_entries: &str,
+    catalog_entries: &str,
+    extra: &[String],
+) -> Vec<u8> {
+    let mut bodies = vec![
+        format!("<< /Type /Catalog /Pages 2 0 R {catalog_entries} >>").into_bytes(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] \
+             /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R {page_entries} >>"
+        )
+        .into_bytes(),
+        stream_body("", content.as_bytes()),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    ];
+    bodies.extend(extra.iter().map(|e| e.clone().into_bytes()));
+    let objects: Vec<(u32, u16, Vec<u8>)> = bodies
+        .into_iter()
+        .enumerate()
+        .map(|(i, b)| (i as u32 + 1, 0, b))
+        .collect();
+    build_pdf_from_objects(&objects)
+}
+
+/// The fastest of `runs` alternating runs of `small` and `large`, as the
+/// ratio tests compare them: a busy stretch of the machine slows both arms.
+pub fn best_of_alternating(
+    runs: usize,
+    mut small: impl FnMut() -> std::time::Duration,
+    mut large: impl FnMut() -> std::time::Duration,
+) -> (std::time::Duration, std::time::Duration) {
+    let (mut s, mut l) = (std::time::Duration::MAX, std::time::Duration::MAX);
+    for _ in 0..runs {
+        s = s.min(small());
+        l = l.min(large());
+    }
+    (s, l)
 }

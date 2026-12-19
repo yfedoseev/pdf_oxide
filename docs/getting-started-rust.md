@@ -23,20 +23,17 @@ pdf_oxide = "0.3"
 # With barcode generation
 pdf_oxide = { version = "0.3", features = ["barcodes"] }
 
-# With Office document conversion (DOCX, XLSX, PPTX)
-pdf_oxide = { version = "0.3", features = ["office"] }
-
 # With digital signatures
 pdf_oxide = { version = "0.3", features = ["signatures"] }
 
-# With OCR for scanned PDFs (PaddleOCR via ONNX Runtime)
+# With OCR for scanned PDFs (PaddleOCR, pure-Rust inference)
 pdf_oxide = { version = "0.3", features = ["ocr"] }
 
 # With page rendering to images
 pdf_oxide = { version = "0.3", features = ["rendering"] }
 
-# All features
-pdf_oxide = { version = "0.3", features = ["full"] }
+# Several features together
+pdf_oxide = { version = "0.3", features = ["ocr", "rendering", "signatures"] }
 ```
 
 ## Quick Start - The Unified `Pdf` API
@@ -130,7 +127,7 @@ use pdf_oxide::api::Pdf;
 let mut pdf = Pdf::open("document.pdf")?;
 
 // Extract text from page 0
-let text = pdf.extract_text(0)?;
+let text = pdf.to_text(0)?;
 println!("Text: {}", text);
 
 // Convert to Markdown
@@ -138,8 +135,49 @@ let markdown = pdf.to_markdown(0)?;
 println!("Markdown:\n{}", markdown);
 
 // Get page count
-println!("Pages: {}", pdf.page_count());
+println!("Pages: {}", pdf.page_count()?);
 ```
+
+## Using the library from async code
+
+The library is synchronous by design: no call awaits anything, and none can be
+cancelled once it has started. A call on a large or complex page can take
+hundreds of milliseconds, so calling it directly inside an `async fn` blocks the
+runtime worker that polls it. Run it where blocking is allowed.
+
+With Tokio, move each call onto the blocking pool and share the document with an
+`Arc` (`PdfDocument` is `Send + Sync`; read calls take `&self`):
+
+```rust
+use std::sync::Arc;
+use pdf_oxide::document::PdfDocument;
+
+async fn page_text(doc: Arc<PdfDocument>, page: usize) -> pdf_oxide::Result<String> {
+    tokio::task::spawn_blocking(move || doc.extract_text(page))
+        .await
+        .expect("the blocking task panicked")
+}
+```
+
+Or use a dedicated thread pool (`rayon`, or the crate's `ParallelExtractor` with
+the `parallel` feature) and send the result back over a channel.
+
+Which sharing to choose:
+
+- **One shared document, many tasks.** Reads may overlap, and each page's
+  objects are loaded once. The first pass over a document loads objects one
+  thread at a time (a per-document lock serializes cold loads), so the
+  parallel speed-up appears on the second pass over cached objects.
+- **One document per task** (`PdfDocument::open` in each task). Loads do not
+  contend, at the cost of one parse and one set of caches per task. This is the
+  better choice when each task reads disjoint, cold pages.
+- **`DocumentEditor` and the builders are not shareable.** Give each task its
+  own, or serialize access with a `Mutex`.
+
+Dropping the future that awaits `spawn_blocking` does not stop a call that has
+begun; it runs to completion and its result is discarded. See the
+[binding contract](BINDING_API_CONTRACT.md#async-and-concurrency) for the
+guarantees behind this advice.
 
 ## Editing PDFs
 
@@ -162,7 +200,10 @@ for text in page.find_text_containing("Hello") {
 for element in page.children() {
     match element {
         PdfElement::Text(t) => println!("Text: {}", t.text()),
-        PdfElement::Image(i) => println!("Image: {}x{}", i.width(), i.height()),
+        PdfElement::Image(i) => {
+            let (w, h) = i.dimensions();
+            println!("Image: {}x{}", w, h);
+        }
         PdfElement::Path(p) => println!("Path at {:?}", p.bbox()),
         _ => {}
     }
@@ -193,19 +234,25 @@ pdf.save("modified.pdf")?;
 ### Adding Annotations
 
 ```rust
-use pdf_oxide::api::Pdf;
+use pdf_oxide::api::{LinkAnnotation, Pdf, TextAnnotation};
+use pdf_oxide::geometry::Rect;
 
 let mut pdf = Pdf::open("document.pdf")?;
+let mut page = pdf.page(0)?;
 
-// Add highlight
-pdf.add_highlight(0, [100.0, 700.0, 300.0, 720.0], None)?;
+// Add a link
+page.add_annotation(LinkAnnotation::uri(
+    Rect::new(100.0, 600.0, 100.0, 20.0),
+    "https://example.com",
+));
 
-// Add sticky note
-pdf.add_sticky_note(0, 500.0, 750.0, "Review this section")?;
+// Add a sticky note
+page.add_annotation(TextAnnotation::new(
+    Rect::new(500.0, 750.0, 24.0, 24.0),
+    "Review this section",
+));
 
-// Add link
-pdf.add_link(0, [100.0, 600.0, 200.0, 620.0], "https://example.com")?;
-
+pdf.save_page(page)?;
 pdf.save("annotated.pdf")?;
 ```
 
@@ -271,17 +318,17 @@ let md_clean = doc.to_markdown(0, &opts_off)?;
 #### Adding New Form Fields
 
 ```rust
-use pdf_oxide::api::Pdf;
+use pdf_oxide::editor::{DocumentEditor, EditableDocument};
+use pdf_oxide::geometry::Rect;
+use pdf_oxide::writer::form_fields::{CheckboxWidget, TextFieldWidget};
 
-let mut pdf = Pdf::open("form-template.pdf")?;
+let mut editor = DocumentEditor::open("form-template.pdf")?;
 
-// Add text field
-pdf.add_text_field("name", [100.0, 700.0, 300.0, 720.0])?;
+// Add a text field and a checkbox to page 0
+editor.add_form_field(0, TextFieldWidget::new("name", Rect::new(100.0, 700.0, 200.0, 20.0)))?;
+editor.add_form_field(0, CheckboxWidget::new("agree", Rect::new(100.0, 650.0, 20.0, 20.0)))?;
 
-// Add checkbox
-pdf.add_checkbox("agree", [100.0, 650.0, 120.0, 670.0], false)?;
-
-pdf.save("form.pdf")?;
+editor.save("form.pdf")?;
 ```
 
 ## Builder Pattern for Advanced Creation
@@ -314,20 +361,23 @@ use pdf_oxide::api::Pdf;
 let mut pdf = Pdf::from_markdown("# Confidential Document")?;
 
 // Simple password protection (AES-256)
-pdf.save_encrypted("secure.pdf", "user-password", Some("owner-password"))?;
+pdf.save_encrypted("secure.pdf", "user-password", "owner-password")?;
 ```
 
 ### Advanced Encryption Options
 
 ```rust
 use pdf_oxide::api::Pdf;
-use pdf_oxide::editor::{EncryptionConfig, EncryptionAlgorithm, Permissions};
+use pdf_oxide::editor::{EncryptionAlgorithm, EncryptionConfig, Permissions};
 
 let mut pdf = Pdf::from_markdown("# Protected")?;
 
-let config = EncryptionConfig::new("user", Some("owner"))
-    .algorithm(EncryptionAlgorithm::Aes256)
-    .permissions(Permissions::PRINT | Permissions::COPY);
+// Permissions is a struct of flags; unset flags are denied
+let permissions = Permissions { print: true, copy: true, ..Default::default() };
+
+let config = EncryptionConfig::new("user", "owner")
+    .with_algorithm(EncryptionAlgorithm::Aes256)
+    .with_permissions(permissions);
 
 pdf.save_with_encryption("protected.pdf", config)?;
 ```
@@ -337,29 +387,33 @@ pdf.save_with_encryption("protected.pdf", config)?;
 ### PDF/A Validation and Conversion
 
 ```rust
-use pdf_oxide::compliance::{PdfAValidator, PdfALevel, PdfAConverter};
+use pdf_oxide::compliance::{PdfAConverter, PdfALevel, PdfAValidator};
+use pdf_oxide::PdfDocument;
+
+let mut doc = PdfDocument::open("document.pdf")?;
 
 // Validate
 let validator = PdfAValidator::new();
-let result = validator.validate_file("document.pdf", PdfALevel::PdfA2b)?;
+let result = validator.validate(&mut doc, PdfALevel::A2b)?;
 if result.is_compliant {
     println!("PDF/A-2b compliant!");
 } else {
-    for error in result.errors {
+    for error in &result.errors {
         println!("Error: {:?}", error);
     }
 }
 
-// Convert to PDF/A
-let converter = PdfAConverter::new(PdfALevel::PdfA2b);
-converter.convert("input.pdf", "archive.pdf")?;
+// Convert to PDF/A (updates `doc` in place)
+let converter = PdfAConverter::new(PdfALevel::A2b);
+let conversion = converter.convert(&mut doc)?;
+println!("Converted: {}", conversion.success);
 ```
 
 ## OCR - Extracting Text from Scanned PDFs
 
 > For a comprehensive guide covering model selection, configuration reference, resize strategies, and troubleshooting, see the [OCR Guide](OCR_GUIDE.md).
 
-PDFOxide can extract text from scanned PDFs using PaddleOCR models via ONNX Runtime. Enable the `ocr` feature:
+PDFOxide can extract text from scanned PDFs using PaddleOCR models, run by a built-in pure-Rust inference engine. Enable the `ocr` feature:
 
 ```toml
 [dependencies]
@@ -392,14 +446,20 @@ The **V4 detection + V5 recognition** combination gives the best results for Eng
 ```bash
 # Recommended: V4 detection + V5 recognition
 # Detection (4.7 MB):
-curl -L https://huggingface.co/deepghs/paddleocr/resolve/main/det/ch_PP-OCRv4_det/model.onnx -o .models/det.onnx
+curl -L https://huggingface.co/deepghs/paddleocr/resolve/e7bd63d9c674c96bd4fdab435af0efb383919c18/det/ch_PP-OCRv4_det/model.onnx -o .models/det.onnx
 
 # Recognition (7.8 MB):
-curl -L https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/rec.onnx -o .models/rec.onnx
+curl -L https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/english/rec.onnx -o .models/rec.onnx
 
-# Dictionary (must include space as last entry):
-curl -L https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/dict.txt -o .models/en_dict.txt
-echo " " >> .models/en_dict.txt
+# Dictionary (the recognizer adds PaddleOCR's trailing space class):
+curl -L https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/english/dict.txt -o .models/en_dict.txt
+
+# Verify the downloads:
+sha256sum -c <<'EOF_SUMS'
+30a86f5731181461d08021402766601e4302a9b9b9666be8aff402696339cdff  .models/det.onnx
+4e16deb22c4da6468bdca539b2cd3c8687825538b67109177c47d359ab994cd7  .models/rec.onnx
+e025a66d31f327ba0c232e03f407ae8d105e1e709e7ccb3f408aa778c24e70d6  .models/en_dict.txt
+EOF_SUMS
 ```
 
 ### Basic OCR Usage
@@ -444,7 +504,7 @@ let config = OcrConfig::v5();
 let engine = OcrEngine::new("v5_det.onnx", "v5_rec.onnx", "v5_dict.txt", config)?;
 ```
 
-> **Note:** ONNX Runtime (`libonnxruntime` v1.23+) is loaded dynamically at runtime. Install it (system package, `brew install onnxruntime`, or a manual download) and either set `ORT_DYLIB_PATH` to the shared-library **file** (`libonnxruntime.so` / `.dylib` / `onnxruntime.dll`), or add its directory to `LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH` on macOS). `ORT_LIB_LOCATION` is a build-time variable and has no effect with the dynamic backend this crate uses.
+> **Note:** The `ocr` feature needs no native library. The opt-in `ocr-ort` feature uses the native ONNX Runtime engine instead, which must then be installed (v1.23+); see the [OCR Guide](OCR_GUIDE.md).
 
 ## Lower-Level APIs
 
@@ -466,24 +526,25 @@ let mut doc = PdfDocument::open("paper.pdf")?;
 // Low-level text extraction with spans
 let spans = doc.extract_spans(0)?;
 for span in spans {
-    println!("{} at ({}, {})", span.text, span.x, span.y);
+    println!("{} at ({}, {})", span.text, span.bbox.x, span.bbox.y);
 }
-
-// Access raw PDF objects
-let page = doc.get_page(0)?;
-let media_box = page.get("MediaBox");
 ```
 
 ### Using DocumentBuilder Directly
 
 ```rust
+use pdf_oxide::geometry::Rect;
 use pdf_oxide::writer::DocumentBuilder;
 
 let mut builder = DocumentBuilder::new();
-builder.add_page(612.0, 792.0)  // Letter size in points
-    .text("Custom positioned text", 72.0, 720.0, 12.0)
+builder
+    .letter_page()
+    .font("Helvetica", 12.0)
+    .at(72.0, 720.0)
+    .text("Custom positioned text")
     .rect(100.0, 600.0, 200.0, 50.0)
-    .image_at("logo.png", 400.0, 700.0, 100.0, 50.0)?;
+    .image_from_file("logo.png", Rect::new(400.0, 700.0, 100.0, 50.0))?
+    .done();
 
 builder.save("custom.pdf")?;
 ```
@@ -495,8 +556,6 @@ See the [examples/](../examples/) directory for complete working examples:
 - `create_pdf_from_markdown.rs` - Creating PDFs from Markdown
 - `edit_existing_pdf.rs` - Opening and modifying PDFs
 - `edit_text_content.rs` - In-place text editing
-- `add_form_fields.rs` - Interactive form creation
-- `encrypt_pdf.rs` - Password protection
 
 Run an example:
 

@@ -235,6 +235,9 @@ pub enum XErrorCode {
     OpiNotAllowed,
     /// Preseparated pages not allowed
     PreseparatedNotAllowed,
+    /// A page, resource or font a check could not read, so the check did not
+    /// cover it — a failure, never a pass.
+    UnreadableContent,
 }
 
 impl fmt::Display for XErrorCode {
@@ -292,6 +295,7 @@ impl fmt::Display for XErrorCode {
             Self::AlternateImageNotAllowed => "XOTHER-003",
             Self::OpiNotAllowed => "XOTHER-004",
             Self::PreseparatedNotAllowed => "XOTHER-005",
+            Self::UnreadableContent => "XREAD-001",
         };
         write!(f, "{}", code)
     }
@@ -388,8 +392,13 @@ impl fmt::Display for XComplianceError {
 /// PDF/X validation result.
 #[derive(Debug, Clone)]
 pub struct XValidationResult {
-    /// Whether the document is compliant
+    /// Whether the document is compliant: true only when `status` is
+    /// `Compliant` (no rule failed and none went unchecked).
     pub is_compliant: bool,
+    /// Compliant, non-compliant, or incomplete (see `unchecked_rules`).
+    pub status: crate::compliance::ComplianceStatus,
+    /// The rules of the level this validator does not check yet, by name.
+    pub unchecked_rules: Vec<String>,
     /// The level validated against
     pub level: PdfXLevel,
     /// Detected PDF/X level from metadata (if any)
@@ -407,6 +416,8 @@ impl XValidationResult {
     pub fn new(level: PdfXLevel) -> Self {
         Self {
             is_compliant: true,
+            status: crate::compliance::ComplianceStatus::Compliant,
+            unchecked_rules: Vec::new(),
             level,
             detected_level: None,
             errors: Vec::new(),

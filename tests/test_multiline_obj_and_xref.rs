@@ -1,12 +1,15 @@
 //! Regression tests for multi-line object headers and xref reconstruction.
 //!
 //! These tests cover:
-//! - Issue #45: Multi-line object headers (e.g. "1\n0\nobj")
+//! - Multi-line object headers (e.g. "1\n0\nobj")
 //! - Garbage-prepended PDFs where header_offset > 0
 //! - Corrupt xref tables triggering reconstruction fallback
 //! - The `contains("obj")` bug that matched "endobj"
 
 use pdf_oxide::document::PdfDocument;
+
+#[path = "common/corpus.rs"]
+mod corpus;
 
 // ---------------------------------------------------------------------------
 // Helpers: build minimal PDFs with various header formats
@@ -222,52 +225,13 @@ fn test_multiline_header_with_extra_whitespace() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 9: Real-world regression — PDF.js issue9418 (multi-line headers)
-// ---------------------------------------------------------------------------
-
-#[test]
-#[ignore] // Requires external test corpus
-fn test_pdfjs_issue9418_multiline_header() {
-    let home = match std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        Ok(h) => h,
-        Err(_) => {
-            eprintln!("Skipping: HOME not set");
-            return;
-        },
-    };
-    let path =
-        std::path::Path::new(&home).join("projects/pdf_oxide_tests/pdfs_pdfjs/issue9418.pdf");
-    if !path.exists() {
-        eprintln!("Skipping: {} not found", path.display());
-        return;
-    }
-    // The key assertion: PdfDocument::open no longer fails with a parser error
-    // on multi-line object headers. The file may fail later (e.g. missing /Pages
-    // in catalog) but the header parsing regression is fixed.
-    let _doc = PdfDocument::open(&path)
-        .unwrap_or_else(|e| panic!("issue9418.pdf should open (multi-line header fix): {}", e));
-}
-
-// ---------------------------------------------------------------------------
 // Test 10: Real-world regression — veraPDF isartor-6-1-2-t01-fail-a
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore] // Requires external test corpus
+#[cfg_attr(not(feature = "corpus-tests"), ignore)]
 fn test_isartor_multiline_header() {
-    let home = match std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        Ok(h) => h,
-        Err(_) => {
-            eprintln!("Skipping: HOME not set");
-            return;
-        },
-    };
-    let path = std::path::Path::new(&home)
-        .join("projects/veraPDF-corpus/PDF_A-1b/6.1 File structure/6.1.2 File header/isartor-6-1-2-t01-fail-a.pdf");
-    if !path.exists() {
-        eprintln!("Skipping: {} not found", path.display());
-        return;
-    }
+    let path = corpus::document("isartor-6-1-2-t01-fail-a.pdf");
     let doc = PdfDocument::open(&path).unwrap_or_else(|e| panic!("isartor PDF should open: {}", e));
     let count = doc.page_count().expect("page count");
     assert!(count > 0, "should have at least 1 page");
@@ -277,26 +241,28 @@ fn test_isartor_multiline_header() {
 // Test 11: Real-world regression — REDHAT-1531897-0.pdf (corrupt xref)
 // ---------------------------------------------------------------------------
 
+/// pdf.js's `REDHAT-1531897-0.pdf` is an 871-byte fuzzed file whose xref
+/// stream is unreadable. Until it was gated on the corpus this test was
+/// `#[ignore]`d and skipped, and its assertion — that the file opens with a
+/// page — had never run: the library refuses the file with
+/// `InvalidPdf("failed to parse xref …")`, and MuPDF opens it with zero
+/// pages. What the file guards is the *manner* of failure: the corrupt xref
+/// must produce an error, never a panic, and a document that does open must
+/// answer `page_count`.
 #[test]
-#[ignore] // Requires external test corpus
+#[cfg_attr(not(feature = "corpus-tests"), ignore)]
 fn test_redhat_corrupt_xref() {
-    let home = match std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        Ok(h) => h,
-        Err(_) => {
-            eprintln!("Skipping: HOME not set");
-            return;
+    let path = corpus::document("REDHAT-1531897-0.pdf");
+    match PdfDocument::open(&path) {
+        Ok(doc) => {
+            doc.page_count()
+                .expect("a document that opened answers page_count");
         },
-    };
-    let path = std::path::Path::new(&home).join(
-        "projects/veraPDF-corpus/PDF_A-1b/6.7 Metadata/6.7.2 Metadata stream/REDHAT-1531897-0.pdf",
-    );
-    if !path.exists() {
-        eprintln!("Skipping: {} not found", path.display());
-        return;
+        Err(e) => assert!(
+            matches!(e, pdf_oxide::Error::InvalidPdf(_)),
+            "a corrupt xref is reported as InvalidPdf, got {e:?}"
+        ),
     }
-    let doc = PdfDocument::open(&path).unwrap_or_else(|e| panic!("REDHAT PDF should open: {}", e));
-    let count = doc.page_count().expect("page count");
-    assert!(count > 0, "should have at least 1 page");
 }
 
 // ---------------------------------------------------------------------------

@@ -45,7 +45,27 @@ pub enum DocumentType {
     Mixed,
 }
 
-/// Extraction profile with document-type-specific thresholds
+/// Extraction profile with document-type-specific thresholds.
+///
+/// # Which knobs take effect
+///
+/// [`TextExtractionConfig::with_profile`](crate::extractors::TextExtractionConfig::with_profile)
+/// applies three of them, and they decide when a `TJ` offset (ISO 32000-1:2008
+/// §9.4.4) is a word gap:
+///
+/// - `tj_offset_threshold` — the fixed threshold, in thousandths of an em,
+///   used when `use_adaptive_threshold` is false;
+/// - `use_adaptive_threshold` — when true, the threshold is computed per
+///   `TJ` from the current font instead: its space glyph width × font size ×
+///   `word_margin_ratio` (three times the ratio on a line whose offsets
+///   vary like justified text);
+/// - `word_margin_ratio` — that ratio.
+///
+/// The other five — `space_threshold_em_ratio`, `space_char_multiplier`,
+/// `enable_document_type_detection`, `enable_email_detection` and
+/// `enable_citation_detection` — are read by no extraction code. They are
+/// deprecated, kept so existing code compiles, and no built-in profile
+/// switches a detection on.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtractionProfile {
     /// Human-readable name for the profile
@@ -64,44 +84,62 @@ pub struct ExtractionProfile {
     /// Lower = tighter spacing (academic), Higher = looser spacing
     pub word_margin_ratio: f32,
 
-    /// Fallback space threshold as ratio of font size
-    /// Used when font metrics unavailable
-    /// Range: 0.1 to 0.4 (10% to 40% of font size)
+    /// Fallback space threshold as a ratio of font size.
+    ///
+    /// **Not read by the extractor; setting it has no effect.**
+    #[deprecated(
+        since = "0.3.79",
+        note = "no extraction code reads it; word gaps come from the `TJ` offset threshold and the page geometry, so setting it has no effect"
+    )]
     pub space_threshold_em_ratio: f32,
 
-    /// Multiplier for space character width
-    /// Affects how extra large spaces are handled
-    /// Range: 0.4 to 0.8
+    /// Multiplier for the space character's width.
+    ///
+    /// **Not read by the extractor; setting it has no effect.**
+    #[deprecated(
+        since = "0.3.79",
+        note = "no extraction code reads it; word gaps come from the `TJ` offset threshold and the page geometry, so setting it has no effect"
+    )]
     pub space_char_multiplier: f32,
 
-    /// Enable adaptive threshold analysis
-    /// Analyze first page to tune thresholds automatically
+    /// Compute the `TJ` word-gap threshold from the current font rather than
+    /// use `tj_offset_threshold`: space glyph width × font size ×
+    /// `word_margin_ratio`, tripled on a line whose offsets vary like
+    /// justified text. Decided per `TJ`; nothing is analysed ahead of time.
     pub use_adaptive_threshold: bool,
 
-    /// Enable document-type detection
-    /// Automatically classify document and apply appropriate profile
+    /// Classify the document and choose a profile for it.
+    ///
+    /// **Not implemented; setting it has no effect.** Choose a profile with
+    /// [`ExtractionProfile::for_document_type`].
+    #[deprecated(
+        since = "0.3.79",
+        note = "the detection it names is not implemented, so setting it has no effect"
+    )]
     pub enable_document_type_detection: bool,
 
-    /// Enable email pattern detection for spacing decisions.
+    /// Spacing rules for text shaped like an e-mail address.
     ///
-    /// When true, detects email-like patterns in extracted text
-    /// (e.g., "user@domain" separated by spaces) and applies special spacing rules
-    /// to preserve email addresses.
-    ///
-    /// Per PDF Spec ISO 32000-1:2008 Section 9.10, only extracted text patterns
-    /// are used - no domain-specific semantics.
+    /// **Not implemented; setting it has no effect.** Word gaps are decided
+    /// from geometry and `TJ` offsets, not from what the text looks like.
+    #[deprecated(
+        since = "0.3.79",
+        note = "the detection it names is not implemented, so setting it has no effect"
+    )]
     pub enable_email_detection: bool,
 
-    /// Enable citation marker detection for spacing decisions.
+    /// Spacing rules for raised citation markers.
     ///
-    /// When true, detects superscript citation markers (typically smaller font size)
-    /// and adjusts spacing rules to preserve citation formatting.
-    ///
-    /// Per PDF Spec ISO 32000-1:2008 Section 9.10, font size ratios from extracted content
-    /// are used for detection.
+    /// **Not implemented; setting it has no effect.** A smaller, raised run
+    /// takes the same word-gap rule as any other.
+    #[deprecated(
+        since = "0.3.79",
+        note = "the detection it names is not implemented, so setting it has no effect"
+    )]
     pub enable_citation_detection: bool,
 }
 
+#[allow(deprecated)] // the constants initialise the knobs kept for compatibility
 impl ExtractionProfile {
     /// Conservative profile - current default behavior
     /// Minimal space insertion, matches established behavior
@@ -165,7 +203,7 @@ impl ExtractionProfile {
     };
 
     /// Academic profile - optimized for research papers
-    /// Tight spacing, preserve mathematical content
+    /// Tight spacing: a slightly lower `TJ` threshold and margin ratio
     /// Per analysis: arxiv papers, conference proceedings, technical reports
     pub const ACADEMIC: Self = Self {
         name: "Academic",
@@ -175,8 +213,8 @@ impl ExtractionProfile {
         space_char_multiplier: 0.6,  // Normal space handling
         use_adaptive_threshold: true,
         enable_document_type_detection: false,
-        enable_email_detection: true,
-        enable_citation_detection: true,
+        enable_email_detection: false,
+        enable_citation_detection: false,
     };
 
     /// Policy profile - optimized for legal/policy documents
@@ -237,8 +275,8 @@ impl ExtractionProfile {
         enable_citation_detection: false,
     };
 
-    /// Adaptive profile - auto-tunes based on document analysis
-    /// Analyzes first page to determine optimal thresholds
+    /// Adaptive profile: the word-gap threshold follows each `TJ`'s font
+    /// (`use_adaptive_threshold`) with a middle `word_margin_ratio`.
     pub const ADAPTIVE: Self = Self {
         name: "Adaptive",
         tj_offset_threshold: -100.0,
@@ -246,7 +284,7 @@ impl ExtractionProfile {
         space_threshold_em_ratio: 0.2,
         space_char_multiplier: 0.65,
         use_adaptive_threshold: true,
-        enable_document_type_detection: true,
+        enable_document_type_detection: false,
         enable_email_detection: false,
         enable_citation_detection: false,
     };
@@ -316,6 +354,22 @@ mod tests {
             ExtractionProfile::for_document_type(DocumentType::Policy),
             ExtractionProfile::POLICY
         );
+    }
+
+    /// Email, citation and document-type detection are not implemented, so
+    /// a profile that switches one on promises a behaviour that never runs.
+    #[test]
+    #[allow(deprecated)] // reads the deprecated switches on purpose
+    fn test_no_built_in_profile_switches_on_an_unimplemented_detection() {
+        for name in ExtractionProfile::all_profiles() {
+            let p = ExtractionProfile::by_name(name).unwrap();
+            assert!(
+                !p.enable_email_detection
+                    && !p.enable_citation_detection
+                    && !p.enable_document_type_detection,
+                "{name}"
+            );
+        }
     }
 
     #[test]

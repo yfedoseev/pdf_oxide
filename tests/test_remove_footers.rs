@@ -1,4 +1,4 @@
-//! Regression tests for issue #794: `remove_footers` on untagged PDFs
+//! Regression tests for `remove_footers` on untagged PDFs
 //! where the footer's page number shares a baseline with constant brand
 //! chrome — in one combined span, and in a recto/verso (alternating-page)
 //! layout split across separate spans.

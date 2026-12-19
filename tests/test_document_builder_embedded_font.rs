@@ -1,4 +1,4 @@
-//! Regression tests for issue #382 — CJK / Unicode text through the
+//! Regression tests for CJK / Unicode text through the
 //! high-level `DocumentBuilder` API.
 //!
 //! Before the fix, `FluentPageBuilder::font(user_name, size).text(...)`

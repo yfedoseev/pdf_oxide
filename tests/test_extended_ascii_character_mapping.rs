@@ -1,4 +1,7 @@
 //! TDD Tests for Extended ASCII Character Mapping in CharacterMapper
+// Exercises an API deprecated until its removal in 0.4.0.
+#![allow(deprecated)]
+
 //!
 //! Tests verify that character codes in the extended ASCII range (0x80-0xFF)
 //! are properly mapped using WinAnsiEncoding (Windows-1252) fallback.

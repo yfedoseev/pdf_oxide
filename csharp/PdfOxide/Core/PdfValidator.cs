@@ -63,11 +63,18 @@ namespace PdfOxide.Core
         /// <summary>Human-readable warnings (non-blocking).</summary>
         public IReadOnlyList<string> Warnings { get; }
 
-        internal PdfValidationResult(bool isCompliant, List<string> errors, List<string> warnings)
+        /// <summary>
+        /// Rules the validator did not check (PDF/X): their absence from
+        /// <see cref="Errors"/> is no pass. Empty for PDF/A and PDF/UA.
+        /// </summary>
+        public IReadOnlyList<string> UncheckedRules { get; }
+
+        internal PdfValidationResult(bool isCompliant, List<string> errors, List<string> warnings, List<string>? uncheckedRules = null)
         {
             IsCompliant = isCompliant;
             Errors = errors;
             Warnings = warnings;
+            UncheckedRules = uncheckedRules ?? new List<string>();
         }
     }
 
@@ -83,8 +90,8 @@ namespace PdfOxide.Core
         public static PdfValidationResult ValidatePdfA(PdfDocument document, PdfALevel level = PdfALevel.A2b)
         {
             ArgumentNullException.ThrowIfNull(document);
-            var docPtr = document.Handle;
-            var results = NativeMethods.PdfValidatePdfALevel(docPtr, (int)level, out int err);
+            int err = 0;
+            var results = document.WithExclusiveHandle(docPtr => NativeMethods.PdfValidatePdfALevel(docPtr, (int)level, out err));
             if (results == IntPtr.Zero)
             {
                 ExceptionMapper.ThrowIfError(err);
@@ -112,8 +119,8 @@ namespace PdfOxide.Core
         public static PdfValidationResult ValidatePdfX(PdfDocument document, PdfXLevel level = PdfXLevel.X4)
         {
             ArgumentNullException.ThrowIfNull(document);
-            var docPtr = document.Handle;
-            var results = NativeMethods.PdfValidatePdfXLevel(docPtr, (int)level, out int err);
+            int err = 0;
+            var results = document.WithExclusiveHandle(docPtr => NativeMethods.PdfValidatePdfXLevel(docPtr, (int)level, out err));
             if (results == IntPtr.Zero)
             {
                 ExceptionMapper.ThrowIfError(err);
@@ -125,7 +132,9 @@ namespace PdfOxide.Core
                 ExceptionMapper.ThrowIfError(complianceErr);
                 int errCount = NativeMethods.PdfPdfXErrorCount(results);
                 var errors = ReadStrings(results, errCount, NativeMethods.PdfPdfXGetError);
-                return new PdfValidationResult(compliant, errors, new List<string>());
+                var warnings = ReadStrings(results, NativeMethods.PdfPdfXWarningCount(results), NativeMethods.PdfPdfXGetWarning);
+                var uncheckedRules = ReadStrings(results, NativeMethods.PdfPdfXUncheckedRuleCount(results), NativeMethods.PdfPdfXGetUncheckedRule);
+                return new PdfValidationResult(compliant, errors, warnings, uncheckedRules);
             }
             finally
             {
@@ -139,8 +148,8 @@ namespace PdfOxide.Core
         public static PdfValidationResult ValidatePdfUA(PdfDocument document, PdfUaLevel level = PdfUaLevel.Ua1)
         {
             ArgumentNullException.ThrowIfNull(document);
-            var docPtr = document.Handle;
-            var results = NativeMethods.PdfValidatePdfUa(docPtr, (int)level, out int err);
+            int err = 0;
+            var results = document.WithExclusiveHandle(docPtr => NativeMethods.PdfValidatePdfUa(docPtr, (int)level, out err));
             if (results == IntPtr.Zero)
             {
                 ExceptionMapper.ThrowIfError(err);

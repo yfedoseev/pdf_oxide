@@ -1,0 +1,4 @@
+# pdf_oxide regression corpus manifest.
+# Resolve $TESTS_DIR locally to wherever your own corpus is checked out; the
+# project's corpus is private and not distributed, so list your own documents.
+# format: <category>\t<sha256>\t<size>\t<path>

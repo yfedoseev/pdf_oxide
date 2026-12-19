@@ -6,7 +6,7 @@
 //! output was a structurally valid PDF that opened without a password, but
 //! every copied content stream was still AES ciphertext behind
 //! `/Filter /FlateDecode`, so a conforming reader failed to inflate it and
-//! rendered a blank page — silently, with no error or warning (#1032).
+//! rendered a blank page — silently, with no error or warning.
 //!
 //! The fixture is built entirely in-code (no third-party PDF): a plain
 //! single-page PDF with known text, encrypted AES-128 via this crate's own
@@ -22,9 +22,7 @@
 //! `tests/extraction_api_regression.rs`.
 #![cfg(not(feature = "fips"))]
 
-use pdf_oxide::editor::{
-    DocumentEditor, EditableDocument, EncryptionAlgorithm, EncryptionConfig, SaveOptions,
-};
+use pdf_oxide::editor::{DocumentEditor, EncryptionAlgorithm, EncryptionConfig, SaveOptions};
 use pdf_oxide::writer::{DocumentBuilder, DocumentMetadata, PageSize};
 use pdf_oxide::PdfDocument;
 
@@ -124,14 +122,21 @@ fn remove_page_then_save_decrypts_remaining_pages() {
         .expect("authenticate");
     let mut editor = DocumentEditor::from_document(doc).expect("wrap authenticated document");
 
-    EditableDocument::remove_page(&mut editor, 0).expect("remove first page");
+    DocumentEditor::remove_page(&mut editor, 0).expect("remove first page");
     let output = editor.save_to_bytes().expect("save after remove_page");
     assert_output_is_readable_plaintext(&output);
 }
 
+/// An incremental save appends objects encrypted under the source's own key
+/// (tests/test_incremental_save_on_an_encrypted_source.rs); without that key
+/// there is nothing to encrypt them with, and the save must fail closed rather
+/// than append plaintext a reader would decrypt to noise.
 #[test]
-fn write_incremental_refuses_encrypted_source() {
-    let mut editor = open_authenticated_editor();
+fn write_incremental_refuses_an_unauthenticated_encrypted_source() {
+    let doc = PdfDocument::from_bytes(build_encrypted_source()).expect("parse encrypted pdf");
+    assert!(doc.is_encrypted(), "fixture must actually be encrypted");
+    let mut editor = DocumentEditor::from_document(doc).expect("wrap unauthenticated document");
+    editor.set_title("never written");
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("incremental.pdf");
     let result = editor.save_with_options(
@@ -143,6 +148,6 @@ fn write_incremental_refuses_encrypted_source() {
     );
     assert!(
         result.is_err(),
-        "incremental save on an encrypted source must fail closed, not silently corrupt"
+        "an incremental save with no key must fail closed, not append plaintext"
     );
 }

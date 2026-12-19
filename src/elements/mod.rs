@@ -35,7 +35,9 @@ mod path;
 mod table;
 mod text;
 
-pub use image::{ColorSpace, ImageContent, ImageFormat};
+pub use image::{
+    ColorSpace, ColourSpaceData, ImageContent, ImageFormat, IndexedPalette, LabParams,
+};
 pub use path::{LineCap, LineJoin, PathContent, PathOperation};
 pub use table::{
     TableCellAlign, TableCellContent, TableCellVAlign, TableContent, TableContentStyle,

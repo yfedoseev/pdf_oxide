@@ -1,4 +1,4 @@
-//! Extract stylesheet sources from a parsed [`Dom`] (HTML-3).
+//! Extract stylesheet sources from a parsed [`Dom`].
 //!
 //! Three sources of CSS in an HTML document:
 //!
@@ -6,10 +6,10 @@
 //! 2. `<link rel="stylesheet" href="...">` — URL or path the caller
 //!    fetches and feeds back as a `StylesheetSource::Inline`.
 //! 3. Per-element `style="..."` attributes — applied as inline
-//!    declarations during cascade (CSS-5
-//!    `apply_inline_declarations`).
+//!    declarations during cascade
+//!    (`apply_inline_declarations`).
 //!
-//! HTML-3 surfaces all three so the API layer (Phase API) can decide
+//! This module surfaces all three so the API layer can decide
 //! how to fetch link references — local file when `href` looks like
 //! a path, network fetch when it's an HTTP(S) URL and the optional
 //! `net` feature is enabled.

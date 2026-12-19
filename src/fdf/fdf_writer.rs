@@ -19,7 +19,7 @@ pub struct FdfField {
 }
 
 /// Value types for FDF fields.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FdfValue {
     /// Text string value
     Text(String),
@@ -102,7 +102,7 @@ impl FdfValue {
                     "/Off".to_string()
                 }
             },
-            FdfValue::Name(s) => format!("/{}", s),
+            FdfValue::Name(s) => crate::lexer::name_token(s).to_string(),
             FdfValue::Array(arr) => {
                 let items: Vec<String> = arr.iter().map(|s| encode_pdf_string(s)).collect();
                 format!("[ {} ]", items.join(" "))
@@ -112,8 +112,21 @@ impl FdfValue {
     }
 }
 
-/// Encode a string as a PDF literal string.
+/// Encode a string as a PDF text string (§7.9.2.2): a literal string when it
+/// is printable ASCII, whose bytes are the same in PDFDocEncoding, and
+/// otherwise a hex string of its PDFDocEncoding or UTF-16BE bytes — never its
+/// UTF-8 bytes, which a reader decodes as PDFDocEncoding.
 fn encode_pdf_string(s: &str) -> String {
+    if !s
+        .chars()
+        .all(|c| c.is_ascii() && (!c.is_ascii_control() || "\r\n\t".contains(c)))
+    {
+        let hex: String = crate::object::encode_pdf_text_string(s)
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        return format!("<{hex}>");
+    }
     let mut encoded = String::from("(");
     for c in s.chars() {
         match c {

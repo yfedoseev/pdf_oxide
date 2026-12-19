@@ -5,7 +5,10 @@
  * API is consistent with Python, Java, C#, Go, and Swift implementations.
  */
 
+import { writeFile } from 'node:fs/promises';
 import { EventEmitter } from 'events';
+import { nativeFunction, unavailable } from './managers/unavailable.js';
+import { getNative } from './native-loader.js';
 
 /**
  * Thumbnail size presets
@@ -86,12 +89,7 @@ export class ThumbnailManager extends EventEmitter {
   constructor(document: any) {
     super();
     this.document = document;
-    try {
-      this.native = require('../index.node');
-    } catch {
-      // Fall back to framework defaults if native module not available
-      this.native = null;
-    }
+    this.native = getNative();
   }
 
   /**
@@ -107,15 +105,13 @@ export class ThumbnailManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    let imageData = Buffer.alloc(0);
-    if (this.native?.generate_thumbnail) {
-      try {
-        const result = this.native.generate_thumbnail(pageIndex, size);
-        imageData = Buffer.from(result);
-      } catch {
-        imageData = Buffer.alloc(0);
-      }
-    }
+    const imageData = Buffer.from(
+      nativeFunction(
+        this.native,
+        'generate_thumbnail',
+        'ThumbnailManager.generateThumbnail'
+      )(pageIndex, size)
+    );
 
     this.stats.totalGenerated += 1;
     this.setCached(cacheKey, imageData);
@@ -155,17 +151,15 @@ export class ThumbnailManager extends EventEmitter {
       return this.resultCache.get(cacheKey);
     }
 
-    let thumbnails = new Map<number, Buffer>();
-    if (this.native?.generate_all_thumbnails) {
-      try {
-        const thumbnailsJson = this.native.generate_all_thumbnails(size);
-        const parsed = JSON.parse(thumbnailsJson);
-        for (const [page, imageData] of Object.entries(parsed)) {
-          thumbnails.set(parseInt(page), Buffer.from(imageData as any));
-        }
-      } catch {
-        thumbnails = new Map();
-      }
+    const thumbnails = new Map<number, Buffer>();
+    const thumbnailsJson = nativeFunction(
+      this.native,
+      'generate_all_thumbnails',
+      'ThumbnailManager.generateAllThumbnails'
+    )(size);
+    const parsed = JSON.parse(thumbnailsJson);
+    for (const [page, imageData] of Object.entries(parsed)) {
+      thumbnails.set(parseInt(page), Buffer.from(imageData as any));
     }
 
     this.stats.totalGenerated += 1;
@@ -184,8 +178,7 @@ export class ThumbnailManager extends EventEmitter {
     config?: ThumbnailConfig
   ): Promise<void> {
     const imageData = await this.generateThumbnail(pageIndex, config);
-
-    // In real implementation, would write to file
+    await writeFile(filePath, imageData);
     this.emit('thumbnailSaved', filePath);
   }
 
@@ -194,22 +187,10 @@ export class ThumbnailManager extends EventEmitter {
    * Matches: Python getThumbnailInfo(), Java getThumbnailInfo(), C# GetThumbnailInfo()
    */
   async getThumbnailInfo(pageIndex: number): Promise<ThumbnailInfo> {
-    const cacheKey = `thumbnails:info:${pageIndex}`;
-
-    if (this.resultCache.has(cacheKey)) {
-      return this.resultCache.get(cacheKey);
-    }
-
-    // In real implementation, would call native FFI
-    const info: ThumbnailInfo = {
-      pageIndex,
-      width: 200,
-      height: 200,
-      mimeType: 'image/png',
-      fileSize: 0,
-    };
-    this.setCached(cacheKey, info);
-    return info;
+    return unavailable(
+      'ThumbnailManager.getThumbnailInfo',
+      'no thumbnail metadata reader is wired'
+    );
   }
 
   /**

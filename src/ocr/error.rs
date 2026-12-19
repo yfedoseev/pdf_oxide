@@ -67,7 +67,7 @@ impl From<std::io::Error> for OcrError {
     }
 }
 
-// Available wherever the OCR module is (`ocr` or `ocr-tract` — #524),
+// Available wherever the OCR module is (`ocr` or `ocr-tract` — an earlier report),
 // so the `?` operator works on the tract/wasm path too.
 #[cfg(any(feature = "ocr", feature = "ocr-tract"))]
 impl From<OcrError> for crate::Error {

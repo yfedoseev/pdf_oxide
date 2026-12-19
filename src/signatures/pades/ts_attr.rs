@@ -1,5 +1,4 @@
-//! PAdES-B-T `signature-time-stamp` **unsigned** attribute (#235,
-//! feature plan §3.1 / §5.2, TODO #6).
+//! PAdES-B-T `signature-time-stamp` **unsigned** attribute.
 //!
 //! B-T = B-B + an RFC 3161 timestamp over the signature value, carried
 //! as a CMS *unsigned* attribute in the `SignerInfo`
@@ -17,14 +16,14 @@
 //! [`crate::signatures::Timestamp::token_bytes`] already provides.
 //! Because it is *unsigned*, adding it does **not** change the signed
 //! hash, so a B-T file is byte-identical to its B-B form up to the
-//! `SignerInfo`'s unsigned-attrs slot (feature plan §4 invariant I7).
+//! `SignerInfo`'s unsigned-attrs slot.
 //!
 //! This module owns only the pure `token_der → Attribute DER` step
 //! (round-trip-verifiable here via the real RustCrypto decoder). The
 //! TSA fetch, computing the imprint over `SignerInfo.signature`, and
 //! splicing the attribute into the `SignerInfo` are the sign-path
-//! wiring (TODO #7) — and the end-to-end CMS conformance is gated by
-//! the EU-DSS validator (feature plan §5.5).
+//! wiring — and the end-to-end CMS conformance is gated by
+//! the EU-DSS validator.
 
 use crate::error::{Error, Result};
 use crate::signatures::der_util::{der_oid, der_sequence, der_set};

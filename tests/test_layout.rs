@@ -1,4 +1,7 @@
 #![allow(dead_code)]
+// The block-graph reading order is deprecated (kept until 0.4.0) and still
+// tested while it ships.
+#![allow(deprecated)]
 //! Integration tests for layout analysis algorithms.
 //!
 //! These tests verify the complete layout analysis pipeline with mock data

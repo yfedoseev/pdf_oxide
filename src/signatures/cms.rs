@@ -16,7 +16,6 @@
 //! (subject / issuer / serial / validity / is_valid).
 
 use crate::error::{Error, Result};
-use cms::cert::CertificateChoices;
 use cms::content_info::ContentInfo;
 use cms::signed_data::SignedData;
 use der::{Decode, Encode};
@@ -25,7 +24,9 @@ use der::{Decode, Encode};
 /// a PDF `/Contents` blob. Returns an error if the bytes aren't valid
 /// CMS SignedData or if the SignedData doesn't carry any certificates.
 pub fn extract_signer_certificate_der(contents: &[u8]) -> Result<Vec<u8>> {
-    let ci = ContentInfo::from_der(contents).map_err(|e| {
+    // The slot's zero fill and any BER forms go first.
+    let contents = super::ber::normalize_contents(contents)?;
+    let ci = ContentInfo::from_der(&contents).map_err(|e| {
         Error::InvalidPdf(format!("signature /Contents is not valid CMS ContentInfo: {e}"))
     })?;
 
@@ -36,21 +37,22 @@ pub fn extract_signer_certificate_der(contents: &[u8]) -> Result<Vec<u8>> {
     let sd = SignedData::from_der(&sd_bytes)
         .map_err(|e| Error::InvalidPdf(format!("CMS content is not valid SignedData: {e}")))?;
 
-    let certs = sd
-        .certificates
-        .ok_or_else(|| Error::InvalidPdf("SignedData has no certificates".into()))?;
-
-    for choice in certs.0.iter() {
-        if let CertificateChoices::Certificate(cert) = choice {
-            return cert.to_der().map_err(|e| {
-                Error::InvalidPdf(format!("failed to re-encode signer certificate: {e}"))
-            });
-        }
+    if sd.certificates.is_none() {
+        return Err(Error::InvalidPdf("SignedData has no certificates".into()));
     }
-
-    Err(Error::InvalidPdf(
-        "SignedData certificates present but no X.509 Certificate choice".into(),
-    ))
+    // The signer's certificate is the one its SignerInfo names, not the
+    // first in the SET (RFC 5652 §5.3; see `find_signer_certificate`).
+    let signer = sd
+        .signer_infos
+        .0
+        .iter()
+        .next()
+        .ok_or_else(|| Error::InvalidPdf("SignedData has no SignerInfo".into()))?;
+    let cert = super::cms_verify::find_signer_certificate(&sd, signer).ok_or_else(|| {
+        Error::InvalidPdf("no certificate in SignedData matches the signer's identifier".into())
+    })?;
+    cert.to_der()
+        .map_err(|e| Error::InvalidPdf(format!("failed to re-encode signer certificate: {e}")))
 }
 
 #[cfg(test)]

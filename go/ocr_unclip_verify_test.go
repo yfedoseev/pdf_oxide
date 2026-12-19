@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //go:build pdf_oxide_dev
 
-// #524 task 9: verify the OCR detection-unclip fix through the real Go
+// task 9: verify the OCR detection-unclip fix through the real Go
 // cgo binding over the C-ABI (the SAME pdf_ocr_extract_text symbol the
 // C# P/Invoke binding calls). Run:
 //

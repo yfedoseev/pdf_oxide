@@ -2,6 +2,7 @@
 
 require 'ffi'
 require 'rbconfig'
+require_relative '../version'
 
 module PdfOxide
   module FFI
@@ -27,36 +28,96 @@ module PdfOxide
         @library_path ||= find_library_path
       end
 
+      # Looks, in the order every binding does, in PDF_OXIDE_LIB_PATH (the
+      # file; a LoadError when it does not exist), PDF_OXIDE_LIB_DIR (a
+      # directory holding the library), the platform gem, the system and a
+      # source checkout's target directory.
       def self.find_library_path
-        # Try to find in standard locations
-        find_library.each do |lib_name|
-          # Native-gem layout: cdylib staged inside the gem at
-          # ext/pdf_oxide/ during platform-specific gem packaging.  This is
-          # the path bundled into platform-tagged gems and is the first
-          # thing the loader should try when installed from a native gem.
-          gem_native = File.expand_path("../../../ext/pdf_oxide/#{lib_name}", __dir__)
-          return gem_native if File.exist?(gem_native)
+        from_env = library_from_environment
+        return from_env if from_env
 
-          # Try system paths
+        find_library.each do |lib_name|
+          search_order(lib_name).each do |candidate|
+            next if candidate == :system
+
+            return candidate if File.file?(candidate)
+          end
           result = system_find_library(lib_name)
           return result if result
-
-          # Try relative to gem (dev-checkout layouts)
-          relative_paths = [
-            File.expand_path("../../target/release/#{lib_name}", __dir__),
-            File.expand_path("../../target/debug/#{lib_name}", __dir__),
-            File.expand_path("../../../target/release/#{lib_name}", __dir__),
-            File.expand_path("../../../target/debug/#{lib_name}", __dir__),
-            lib_name
-          ]
-
-          relative_paths.each do |path|
-            return path if File.exist?(path)
-          end
         end
 
-        # Fallback to library name (system will search)
+        # Fallback to library name (the system loader searches for it)
         find_library.first
+      end
+
+      # Where `lib_name` is looked for after the environment, in order: the
+      # copy a platform gem carries (ext/pdf_oxide/), the build of the source
+      # checkout the gem sits in (target/release, target/debug at the
+      # repository root), then the system (`:system`). Nothing is looked up
+      # relative to the current directory.
+      # @return [Array<String, Symbol>]
+      def self.search_order(lib_name)
+        repo_root = File.expand_path('../../../..', __dir__)
+        [
+          File.expand_path("../../../ext/pdf_oxide/#{lib_name}", __dir__),
+          File.join(repo_root, 'target', 'release', lib_name),
+          File.join(repo_root, 'target', 'debug', lib_name),
+          :system
+        ]
+      end
+
+      # Why the library at `path` cannot be used with this gem, or nil. A
+      # library of another version (an exported development build in
+      # PDF_OXIDE_LIB_PATH or PDF_OXIDE_LIB_DIR, a stale system copy) does not
+      # match the functions this gem binds, so it is refused.
+      # @return [String, nil]
+      def self.version_mismatch(loaded, path)
+        return nil if loaded == ::PdfOxide::VERSION
+
+        "The pdf_oxide native library at #{path} is version #{loaded}, but this gem is version " \
+          "#{::PdfOxide::VERSION}. Point PDF_OXIDE_LIB_PATH or PDF_OXIDE_LIB_DIR at a " \
+          "#{::PdfOxide::VERSION} library, or unset them to use the one the gem ships."
+      end
+
+      # The file PDF_OXIDE_LIB_PATH names, or the former PDF_OXIDE_CDYLIB_PATH
+      # when it is unset (deprecated, warned once). When both are set and
+      # differ, PDF_OXIDE_LIB_PATH wins and the warning names both.
+      # @return [String] the path, or '' when neither is set
+      def self.named_library_file
+        path = ENV.fetch('PDF_OXIDE_LIB_PATH', '')
+        former = ENV.fetch('PDF_OXIDE_CDYLIB_PATH', '')
+        if path.empty? && !former.empty?
+          warn_once('PDF_OXIDE_CDYLIB_PATH is deprecated; set PDF_OXIDE_LIB_PATH instead.')
+          return former
+        end
+        if !former.empty? && former != path
+          warn_once("PDF_OXIDE_CDYLIB_PATH (#{former}) differs from PDF_OXIDE_LIB_PATH (#{path}); " \
+                    'PDF_OXIDE_LIB_PATH wins. Unset PDF_OXIDE_CDYLIB_PATH.')
+        end
+        path
+      end
+
+      # Print a warning once per process.
+      def self.warn_once(message)
+        @warned ||= {}
+        return if @warned[message]
+
+        @warned[message] = true
+        warn "pdf_oxide: #{message}"
+      end
+
+      # @return [String, nil] the library the environment names
+      def self.library_from_environment
+        path = named_library_file
+        unless path.empty?
+          raise LoadError, "PDF_OXIDE_LIB_PATH is set to #{path}, which is not a file." unless File.file?(path)
+
+          return path
+        end
+        dir = ENV.fetch('PDF_OXIDE_LIB_DIR', '')
+        return nil if dir.empty?
+
+        find_library.map { |name| File.join(dir, name) }.find { |candidate| File.file?(candidate) }
       end
 
       def self.system_find_library(lib_name)

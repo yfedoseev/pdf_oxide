@@ -1388,14 +1388,27 @@ fn with_registered_fonts_full<R>(
     cjk_fallback: Option<String>,
     body: impl FnOnce() -> R,
 ) -> R {
-    REGISTERED_FONTS.with(|cell| cell.replace(Some(set)));
-    UNICODE_FALLBACK_FONT.with(|cell| cell.replace(unicode_fallback));
-    UNICODE_FALLBACK_CJK_FONT.with(|cell| cell.replace(cjk_fallback));
-    let r = body();
-    REGISTERED_FONTS.with(|cell| cell.replace(None));
-    UNICODE_FALLBACK_FONT.with(|cell| cell.replace(None));
-    UNICODE_FALLBACK_CJK_FONT.with(|cell| cell.replace(None));
-    r
+    // The outer context comes back when `body` returns and while a panic in
+    // it unwinds. Cleared by hand, a caught panic left this conversion's
+    // fonts installed for the next one, and a nested scope cleared the
+    // outer one's instead of restoring it.
+    type Previous = (Option<std::collections::HashSet<String>>, Option<String>, Option<String>);
+    struct Restore(Option<Previous>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some((fonts, unicode, cjk)) = self.0.take() {
+                REGISTERED_FONTS.with(|cell| cell.replace(fonts));
+                UNICODE_FALLBACK_FONT.with(|cell| cell.replace(unicode));
+                UNICODE_FALLBACK_CJK_FONT.with(|cell| cell.replace(cjk));
+            }
+        }
+    }
+    let _restore = Restore(Some((
+        REGISTERED_FONTS.with(|cell| cell.replace(Some(set))),
+        UNICODE_FALLBACK_FONT.with(|cell| cell.replace(unicode_fallback)),
+        UNICODE_FALLBACK_CJK_FONT.with(|cell| cell.replace(cjk_fallback)),
+    )));
+    body()
 }
 
 /// Resolve the font name for a span carrying `text`. When the text
@@ -2818,6 +2831,31 @@ fn wrap_estimate(text: &str, w_pt: f32, size_pt: f32) -> usize {
 
 #[cfg(test)]
 mod tests {
+
+    /// A nested scope restores the outer fonts, and a panic in a scope
+    /// leaves no fonts installed for the next conversion.
+    #[test]
+    fn test_font_scopes_restore_what_was_there() {
+        let installed = || REGISTERED_FONTS.with(|c| c.borrow().clone());
+        let outer: std::collections::HashSet<String> = ["Outer".to_string()].into();
+        let inner: std::collections::HashSet<String> = ["Inner".to_string()].into();
+        with_registered_fonts_full(outer.clone(), None, None, || {
+            with_registered_fonts_full(inner.clone(), None, None, || {
+                assert_eq!(installed(), Some(inner.clone()));
+            });
+            assert_eq!(installed(), Some(outer.clone()));
+        });
+        assert_eq!(installed(), None);
+        let caught = std::panic::catch_unwind(|| {
+            with_registered_fonts_full(inner.clone(), Some("Uni".into()), None, || {
+                panic!("a conversion panics")
+            })
+        });
+        assert!(caught.is_err());
+        assert_eq!(installed(), None);
+        assert_eq!(UNICODE_FALLBACK_FONT.with(|c| c.borrow().clone()), None);
+    }
+
     use super::*;
 
     #[test]

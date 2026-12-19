@@ -1,54 +1,226 @@
 name: Fuzz
 
-# The parser and content-stream paths take arbitrary bytes and must never
-# panic, overflow or hang: malformed input surfaces as Err. fuzz/ carries the
-# libFuzzer target (fuzz_parse: PdfDocument::from_bytes, then extract_text on
-# page 0). A short budget on pull requests that touch the parsing paths, a
-# long one nightly.
+# The parser, content-stream and rendering paths take arbitrary bytes and must
+# never panic, overflow or hang: malformed input surfaces as Err. fuzz/ carries
+# seven libFuzzer targets — fuzz_parse (PdfDocument::from_bytes, then every
+# page's text, spans, images, paths and annotations and the document trees),
+# fuzz_render (from_bytes, then render_page on each page), fuzz_signatures
+# (the BER/CMS/timestamp/ByteRange parsers), fuzz_roundtrip (parse, save,
+# parse again and compare), fuzz_image_decoders (bytes straight into the
+# DCT, CCITT, JBIG2 and JPEG 2000 decoders) and fuzz_encryption (fuzzed
+# passwords and encryption dictionaries) and fuzz_icc_press (ICC printer
+# profiles through the press colour transforms). See fuzz/README.md. A short budget
+# on pull requests that touch those paths, a long one nightly; nightly also
+# fuzzes the FIPS build, whose cryptography takes other paths.
+#
+# The crate builds with `panic = "abort"`, so an overflowed stack is a SIGSEGV
+# the host cannot catch. That is why the rendering target matters and why its
+# budget is equal to the parser's.
 
 on:
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
   pull_request:
+    # The targets reach the lexer, xref and object-stream parsers,
+    # encryption, fonts, colour, structure, annotations, extractors and
+    # signatures — nearly all of src/. A narrower list let a PR that
+    # weakened a guard outside it merge with no fuzz signal; a dependency
+    # bump can change a parser too.
     paths:
-      - 'src/parser*'
-      - 'src/parser/**'
-      - 'src/decoders/**'
-      - 'src/fonts/**'
-      - 'src/document.rs'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'fuzz/**'
       - '.github/workflows/fuzz.yml'
 
 permissions:
   contents: read
 
+# Per input: 20 s of wall clock, 2 GB resident and no single allocation
+# over 1 GB. A panic-only oracle cannot see a hang (`1usize << n` as a
+# loop bound) or an allocation sized by a hostile `/N`; these make both a
+# failing input, kept as an artifact like a crash.
+#
+# An input slower than 5 s but under the timeout is written as a slow-unit
+# artifact and the run goes on, so on its own nothing would ever read it. The
+# last step of each job fails the job whenever a slow-unit or timeout artifact
+# was written (tools/triage_fuzz_slow_units.py --fail-on-any), and times each
+# one again so the log says whether it reproduces outside the fuzzer's load.
+env:
+  LIMITS: -timeout=20 -rss_limit_mb=2048 -malloc_limit_mb=1024 -report_slow_units=5
+  SLOW_UNIT_BUDGET: 5
+
 jobs:
   fuzz:
-    name: Fuzz (${{ github.event_name == 'pull_request' && '2 min' || '15 min' }})
+    name: Fuzz (${{ github.event_name == 'pull_request' && '6 min' || '45 min' }})
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Six targets at 450 s each nightly, plus the build.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: nightly
           rustflags: ''
+          build-warnings: warn
 
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
 
+      # Each run starts from the committed seeds (fuzz/seeds, written by
+      # tools/gen_fuzz_seeds.py) and the corpus earlier runs grew, so the
+      # budget is not spent rediscovering the %PDF syntax from nothing. The
+      # cache is saved under this run's id and restored from the newest one.
+      - name: Restore the grown corpus
+        continue-on-error: true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+
+      # A run with no corpus to restore (a new cache key, an expired cache)
+      # starts each target's grown corpus empty; libFuzzer refuses a
+      # directory that does not exist.
+      - name: Make the corpus directories
+        run: mkdir -p fuzz/corpus/fuzz_parse fuzz/corpus/fuzz_render fuzz/corpus/fuzz_signatures fuzz/corpus/fuzz_roundtrip fuzz/corpus/fuzz_image_decoders fuzz/corpus/fuzz_encryption fuzz/corpus/fuzz_icc_press
+
+      # The committed seeds are what the generator writes, so a seed edited
+      # by hand, or a generator change not re-run, is caught here.
+      - name: Seeds match their generator
+        run: |
+          python3 tools/gen_fuzz_seeds.py
+          git diff --exit-code -- fuzz/seeds fuzz/seeds_raw
+          test -z "$(git status --porcelain -- fuzz/seeds fuzz/seeds_raw)"
+
       - name: Run fuzz_parse
         env:
-          BUDGET: ${{ github.event_name == 'pull_request' && '120' || '900' }}
+          BUDGET: ${{ github.event_name == 'pull_request' && '60' || '450' }}
         run: |
-          cargo fuzz run fuzz_parse -- -max_total_time="$BUDGET" -timeout=20
+          cargo fuzz run fuzz_parse fuzz/corpus/fuzz_parse fuzz/seeds -- -max_total_time="$BUDGET" $LIMITS
+
+      # The rendering paths are where the aborts live, and until the fuzz crate
+      # named the `rendering` feature they were not compiled into any target —
+      # so no budget spent on fuzz_parse could ever have reached them.
+      - name: Run fuzz_render
+        env:
+          BUDGET: ${{ github.event_name == 'pull_request' && '60' || '450' }}
+        run: |
+          cargo fuzz run fuzz_render fuzz/corpus/fuzz_render fuzz/seeds -- -max_total_time="$BUDGET" $LIMITS
+
+      # The signature parsers (BER, CMS, certificates, timestamps,
+      # /ByteRange) sit behind the non-default `signatures` feature, so
+      # neither target above reaches them.
+      - name: Run fuzz_signatures
+        env:
+          BUDGET: ${{ github.event_name == 'pull_request' && '60' || '450' }}
+        run: |
+          cargo fuzz run fuzz_signatures fuzz/corpus/fuzz_signatures fuzz/seeds -- -max_total_time="$BUDGET" $LIMITS
+
+      # The writer, fed the object graph a hostile file leaves after repair;
+      # a save that does not read back the same is a failure.
+      - name: Run fuzz_roundtrip
+        env:
+          BUDGET: ${{ github.event_name == 'pull_request' && '60' || '450' }}
+        run: |
+          cargo fuzz run fuzz_roundtrip fuzz/corpus/fuzz_roundtrip fuzz/seeds -- -max_total_time="$BUDGET" $LIMITS
+
+      # The image codecs, the third-party JBIG2 and JPEG 2000 decoders among
+      # them, with every mutation landing in the bitstream.
+      - name: Run fuzz_image_decoders
+        env:
+          BUDGET: ${{ github.event_name == 'pull_request' && '60' || '450' }}
+        run: |
+          cargo fuzz run fuzz_image_decoders fuzz/corpus/fuzz_image_decoders fuzz/seeds_raw/fuzz_image_decoders -- -max_total_time="$BUDGET" $LIMITS
+
+      # ICC printer profiles read by the pure-Rust press transforms: every
+      # tag offset, curve and lookup table taken from the input.
+      - name: Run fuzz_icc_press
+        env:
+          BUDGET: ${{ github.event_name == 'pull_request' && '60' || '450' }}
+        run: |
+          mkdir -p fuzz/corpus/fuzz_icc_press
+          cargo fuzz run fuzz_icc_press fuzz/corpus/fuzz_icc_press -- -max_total_time="$BUDGET" $LIMITS
+
+      # Password authentication (SASLprep, the R6 hash) and the encryption
+      # dictionary, which no other target hands a hostile value.
+      - name: Run fuzz_encryption
+        env:
+          BUDGET: ${{ github.event_name == 'pull_request' && '60' || '450' }}
+        run: |
+          cargo fuzz run fuzz_encryption fuzz/corpus/fuzz_encryption fuzz/seeds_raw/fuzz_encryption -- -max_total_time="$BUDGET" $LIMITS
+
+      - name: Slow units fail the job
+        if: always()
+        run: python3 tools/triage_fuzz_slow_units.py --fail-on-any --budget "$SLOW_UNIT_BUDGET" fuzz/artifacts
 
       - name: Keep the crashing input
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: fuzz-artifacts
           path: fuzz/artifacts
           if-no-files-found: ignore
+          retention-days: 7
+
+  # The FIPS build swaps the cryptographic provider: R2-R4 encryption is
+  # refused, and every hash, cipher and signature check runs through AWS-LC
+  # instead of the pure-Rust provider. The two builds are mutually exclusive,
+  # so the default job cannot reach these paths. Nightly only: the
+  # AWS-LC FIPS module takes minutes to build.
+  fuzz-fips:
+    name: Fuzz, FIPS build (15 min)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      FEATURES: --no-default-features --features fips
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install build deps
+        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y cmake nasm golang-go
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: nightly
+          rustflags: ''
+          build-warnings: warn
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Restore the grown corpus
+        continue-on-error: true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-fips-corpus-${{ github.run_id }}
+          restore-keys: fuzz-fips-corpus-
+
+      - name: Run fuzz_encryption (FIPS)
+        run: |
+          cargo fuzz run $FEATURES fuzz_encryption fuzz/corpus/fuzz_encryption fuzz/seeds_raw/fuzz_encryption -- -max_total_time=300 $LIMITS
+
+      - name: Run fuzz_signatures (FIPS)
+        run: |
+          cargo fuzz run $FEATURES fuzz_signatures fuzz/corpus/fuzz_signatures fuzz/seeds -- -max_total_time=300 $LIMITS
+
+      - name: Run fuzz_parse (FIPS)
+        run: |
+          cargo fuzz run $FEATURES fuzz_parse fuzz/corpus/fuzz_parse fuzz/seeds -- -max_total_time=300 $LIMITS
+
+      - name: Slow units fail the job
+        if: always()
+        run: python3 tools/triage_fuzz_slow_units.py --fail-on-any --budget "$SLOW_UNIT_BUDGET" fuzz/artifacts
+
+      - name: Keep the crashing input
+        if: failure()
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: fuzz-fips-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 7

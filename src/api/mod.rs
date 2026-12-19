@@ -153,5 +153,5 @@ pub fn merge_pdfs<P: AsRef<std::path::Path>>(paths: &[P]) -> crate::error::Resul
     for path in &paths[1..] {
         editor.merge_from(path)?;
     }
-    editor.save_to_bytes()
+    editor.snapshot_bytes()
 }

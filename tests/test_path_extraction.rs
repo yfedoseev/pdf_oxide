@@ -322,10 +322,13 @@ mod svg_conversion_tests {
             line_cap: LineCap::Butt,
             line_join: LineJoin::Miter,
             dash_pattern: None,
+            miter_limit: 10.0,
+            even_odd_fill: false,
             matrix: None,
             artifact_type: None,
             reading_order: None,
             layer: None,
+            clip_box: None,
         }
     }
 
@@ -388,10 +391,13 @@ mod svg_conversion_tests {
             line_cap: LineCap::Butt,
             line_join: LineJoin::Miter,
             dash_pattern: None,
+            miter_limit: 10.0,
+            even_odd_fill: false,
             matrix: None,
             artifact_type: None,
             reading_order: None,
             layer: None,
+            clip_box: None,
         };
 
         // Generate curve path data
@@ -421,10 +427,13 @@ mod svg_conversion_tests {
             line_cap: LineCap::Butt,
             line_join: LineJoin::Miter,
             dash_pattern: None,
+            miter_limit: 10.0,
+            even_odd_fill: false,
             matrix: None,
             artifact_type: None,
             reading_order: None,
             layer: None,
+            clip_box: None,
         };
 
         // Rectangle should be converted to M L L L Z
@@ -449,10 +458,13 @@ mod svg_conversion_tests {
             line_cap: LineCap::Round,
             line_join: LineJoin::Miter,
             dash_pattern: None,
+            miter_limit: 10.0,
+            even_odd_fill: false,
             matrix: None,
             artifact_type: None,
             reading_order: None,
             layer: None,
+            clip_box: None,
         };
 
         assert_eq!(round_cap.line_cap, LineCap::Round);
@@ -473,10 +485,13 @@ mod svg_conversion_tests {
             line_cap: LineCap::Butt,
             line_join: LineJoin::Bevel,
             dash_pattern: None,
+            miter_limit: 10.0,
+            even_odd_fill: false,
             matrix: None,
             artifact_type: None,
             reading_order: None,
             layer: None,
+            clip_box: None,
         };
 
         assert_eq!(bevel_join.line_join, LineJoin::Bevel);
@@ -591,10 +606,10 @@ mod integration_tests {
     #[ignore] // Enable when vector_graphics.pdf fixture is available
     fn test_extract_paths_from_pdf() {
         let path = test_pdf_path("vector_graphics.pdf");
-        if !path.exists() {
-            eprintln!("Skipping test: {:?} not found", path);
-            return;
-        }
+        assert!(
+            path.exists(),
+            "vector_graphics.pdf is not in the tree; run with --ignored where it is present"
+        );
 
         let doc = PdfDocument::open(&path).expect("Failed to open PDF");
         let paths = doc.extract_paths(0).expect("Failed to extract paths");
@@ -613,9 +628,10 @@ mod integration_tests {
     #[ignore] // Enable when appropriate test PDF is available
     fn test_extract_paths_in_rect() {
         let path = test_pdf_path("vector_graphics.pdf");
-        if !path.exists() {
-            return;
-        }
+        assert!(
+            path.exists(),
+            "vector_graphics.pdf is not in the tree; run with --ignored where it is present"
+        );
 
         let doc = PdfDocument::open(&path).expect("Failed to open PDF");
 

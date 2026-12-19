@@ -5,29 +5,32 @@
 
 repos:
   # Go code formatting
+  # golangci-lint 2.x, to match go/.golangci.yml (`version: "2"`; 1.x
+  # rejects that schema). Both Go-built hooks need Go 1.26 to build
+  # (golangci-lint 2.15, gosec 2.30), the module's floor.
   - repo: https://github.com/golangci/golangci-lint
-    rev: v2.13.2
+    rev: v2.15.0
     hooks:
       - id: golangci-lint
         name: golangci-lint
         description: Go linter with multiple plugins
         entry: golangci-lint run
         language: golang
-        language_version: "1.21"
+        language_version: "1.26.0"
         types: [go]
         pass_filenames: false
         stages: [commit]
 
   # Go security
   - repo: https://github.com/securego/gosec
-    rev: v2.29.0
+    rev: v2.30.0
     hooks:
       - id: gosec
         name: gosec
         description: Security scanner for Go code
         entry: gosec
         language: golang
-        language_version: "1.21"
+        language_version: "1.26.0"
         types: [go]
         stages: [commit]
 
@@ -64,24 +67,19 @@ repos:
         name: Detect private keys
         description: Detect accidentally committed secrets
 
-  # Go format check (not in-place)
-  - repo: https://github.com/tekwizz123/pre-commit-golang
-    rev: v0.0.0-20240105212918-cab0a08d4cc2
+  # Go format check (not in-place): lists the files gofmt would change.
+  # golangci-lint, above, does the linting.
+  - repo: local
     hooks:
-      - id: go-fmt-import
-        name: go fmt & imports
-        description: Format Go code with gofmt and fix imports
+      - id: gofmt
+        name: gofmt
+        entry: bash -c 'out=$(gofmt -l "$@"); [ -z "$out" ] || { echo "$out"; exit 1; }' --
+        language: system
         types: [go]
-        language: golang
-      - id: golangci-lint-mod
-        name: golangci-lint (mod)
-        description: Run golangci-lint on go.mod
-        files: go.mod$
-        language: golang
 
   # Markdown linting
   - repo: https://github.com/igorshubovych/markdownlint-cli
-    rev: v0.49.1
+    rev: v0.50.0
     hooks:
       - id: markdownlint
         name: Markdown lint

@@ -40,12 +40,13 @@ jobs:
   # Cheap (~1 min); runs in parallel with the matrix.
   lint:
     name: RuboCop (lint)
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Ruby 3.3
-        uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
+        uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
         with:
           ruby-version: '3.3'
           working-directory: ruby
@@ -59,6 +60,7 @@ jobs:
   # Gemfile.lock and the bundled Rust cdylib's Cargo.lock).
   security:
     name: Security audit (bundler-audit + OSV-Scanner)
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -67,7 +69,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Ruby 3.3
-        uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
+        uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
         with:
           ruby-version: '3.3'
           working-directory: ruby
@@ -85,7 +87,7 @@ jobs:
       # osv-scanner.toml at repo root documents the (small) set of
       # known-upstream advisories with no available fix + justifications.
       - name: OSV-Scanner (Gemfile.lock + Cargo.lock)
-        uses: google/osv-scanner-action/osv-scanner-action@6e4298ebc4db23e847df9b2e2de2939d6f066c67 # v2.5.1
+        uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
         with:
           scan-args: |-
             --config=osv-scanner.toml
@@ -98,24 +100,20 @@ jobs:
   # platform-less gem (RubyGems install-time `cargo build` fallback).
   test:
     name: Ruby ${{ matrix.ruby-version }} on ${{ matrix.os }} (${{ matrix.gem_platform }})
+    # A cold cache (any Cargo.toml change) builds the release library from
+    # nothing: on a Windows runner that alone takes over 20 minutes.
+    timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           # linux-x86_64
-          # ubuntu-latest is 26.04, which has no prebuilt Ruby 3.1 for
-          # setup-ruby; run that cell on 24.04 instead of dropping it.
-          - os: ubuntu-24.04
-            cargo_target: x86_64-unknown-linux-gnu
-            gem_platform: x86_64-linux
-            cdylib: libpdf_oxide.so
-            ruby-version: '3.1'
           - os: ubuntu-latest
             cargo_target: x86_64-unknown-linux-gnu
             gem_platform: x86_64-linux
             cdylib: libpdf_oxide.so
-            ruby-version: '3.2'
+            ruby-version: '4.0'
           - os: ubuntu-latest
             cargo_target: x86_64-unknown-linux-gnu
             gem_platform: x86_64-linux
@@ -134,12 +132,7 @@ jobs:
             cargo_target: aarch64-unknown-linux-gnu
             gem_platform: aarch64-linux
             cdylib: libpdf_oxide.so
-            ruby-version: '3.1'
-          - os: ubuntu-24.04-arm
-            cargo_target: aarch64-unknown-linux-gnu
-            gem_platform: aarch64-linux
-            cdylib: libpdf_oxide.so
-            ruby-version: '3.2'
+            ruby-version: '4.0'
           - os: ubuntu-24.04-arm
             cargo_target: aarch64-unknown-linux-gnu
             gem_platform: aarch64-linux
@@ -166,13 +159,7 @@ jobs:
             cargo_target: x86_64-apple-darwin
             gem_platform: x86_64-darwin
             cdylib: libpdf_oxide.dylib
-            ruby-version: '3.1'
-            cross_compiled: true
-          - os: macos-latest
-            cargo_target: x86_64-apple-darwin
-            gem_platform: x86_64-darwin
-            cdylib: libpdf_oxide.dylib
-            ruby-version: '3.2'
+            ruby-version: '4.0'
             cross_compiled: true
           - os: macos-latest
             cargo_target: x86_64-apple-darwin
@@ -192,12 +179,7 @@ jobs:
             cargo_target: aarch64-apple-darwin
             gem_platform: arm64-darwin
             cdylib: libpdf_oxide.dylib
-            ruby-version: '3.1'
-          - os: macos-latest
-            cargo_target: aarch64-apple-darwin
-            gem_platform: arm64-darwin
-            cdylib: libpdf_oxide.dylib
-            ruby-version: '3.2'
+            ruby-version: '4.0'
           - os: macos-latest
             cargo_target: aarch64-apple-darwin
             gem_platform: arm64-darwin
@@ -217,12 +199,7 @@ jobs:
             cargo_target: x86_64-pc-windows-msvc
             gem_platform: x64-mingw-ucrt
             cdylib: pdf_oxide.dll
-            ruby-version: '3.1'
-          - os: windows-latest
-            cargo_target: x86_64-pc-windows-msvc
-            gem_platform: x64-mingw-ucrt
-            cdylib: pdf_oxide.dll
-            ruby-version: '3.2'
+            ruby-version: '4.0'
           - os: windows-latest
             cargo_target: x86_64-pc-windows-msvc
             gem_platform: x64-mingw-ucrt
@@ -238,48 +215,69 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Ruby ${{ matrix.ruby-version }}
-        uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
+        uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
         with:
           ruby-version: ${{ matrix.ruby-version }}
-          # Force a recent Bundler — Ruby 3.1.7's stock 2.3.27 has
-          # a known platform-resolution bug that installs the wrong
-          # ffi variant on `x86_64-linux` runners.
-          bundler: '2.6'
+          # The current Bundler, not each Ruby's stock one, so every cell
+          # resolves the platform gems (ffi) the same way.
+          bundler: '4.1'
           working-directory: ruby
           bundler-cache: true
 
       - name: Set up Rust (target ${{ matrix.cargo_target }})
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache: false
           rustflags: ''
           target: ${{ matrix.cargo_target }}
+          build-warnings: warn
 
       - name: Cache Cargo registry
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-${{ matrix.cargo_target }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache Cargo index
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/git
           key: ${{ runner.os }}-${{ matrix.cargo_target }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache Cargo build
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: ${{ runner.os }}-${{ matrix.cargo_target }}-cargo-build-release-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ matrix.cargo_target }}-cargo-build-release-ruby-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ matrix.cargo_target }}-cargo-build-release-
+            ${{ runner.os }}-${{ matrix.cargo_target }}-cargo-build-release-ruby-
 
       - name: Build cdylib (release, target ${{ matrix.cargo_target }})
         # Match the shipped cdylib feature set from release.yml line 417 so
         # `bundle exec rspec` exercises the same surface end users hit when
         # they bundle the platform-tagged gem.
-        run: cargo build --release --target ${{ matrix.cargo_target }} --lib --features ocr,rendering,signatures,barcodes,tsa-client,system-fonts
+        run: cargo rustc --release --target ${{ matrix.cargo_target }} --lib --crate-type cdylib --crate-type staticlib --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
 
       - name: Stage cdylib into ext/pdf_oxide/ (POSIX)
         if: runner.os != 'Windows'
@@ -328,25 +326,41 @@ jobs:
           COVERAGE_LCOV: ${{ matrix.coverage && '1' || '' }}
         run: bundle exec rspec spec/
 
-      # Core example (01-extract-text) runs on every native-arch cell
-      # (Linux/macOS/Windows) with an output assertion — the cross-language
-      # cross-OS guard.
-      - name: Run Ruby example (01-extract-text, with assertion)
+      # The curated examples (01-07) run on every native-arch cell
+      # (Linux/macOS/Windows), each asserting its output — the
+      # cross-language cross-OS guard.
+      - name: Run Ruby examples (01-07, with assertions)
         if: ${{ ! matrix.cross_compiled }}
         working-directory: ruby
         shell: bash
         run: |
           set -uo pipefail
+          . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
           PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
-          out="$(bundle exec ruby -rbundler/setup -Ilib \
-            "$GITHUB_WORKSPACE/examples/ruby/01-extract-text/main.rb" "$PDF" 2>&1)" \
-            || { echo "$out"; echo "ASSERT FAILED (exit)"; exit 1; }
-          echo "$out"
-          echo "$out" | grep -q "Pages:" || { echo "ASSERT FAILED: missing 'Pages:'"; exit 1; }
+          # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+          TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+          # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+          FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+          out_dir="${RUNNER_TEMP:-/tmp}"
+          rb_ex() { # rb_ex <example dir> <args...>
+            local dir="$1"; shift
+            bundle exec ruby -rbundler/setup -Ilib "$GITHUB_WORKSPACE/examples/ruby/$dir/main.rb" "$@"
+          }
+          check 01-extract-text "Hello World" -- rb_ex 01-extract-text "$TEXT"
+          check 02-convert-formats "Hello World" -- rb_ex 02-convert-formats "$TEXT"
+          check 03-create-pdf "Text: Hello from pdf_oxide" -- rb_ex 03-create-pdf "$out_dir/rb_created.pdf"
+          check 04-search-text 'page 2: "World"' -- rb_ex 04-search-text "$TEXT" "World"
+          check 05-extract-structured '"Hello World" at' -- rb_ex 05-extract-structured "$TEXT"
+          check 06-edit-document "Queued redactions on page 1: 1" "Saved" -- rb_ex 06-edit-document "$TEXT" "$out_dir/rb_edited.pdf"
+          check 07-forms-annotations "= Ada" -- rb_ex 07-forms-annotations "$FORMS"
+
+      - name: Check the coverage report before the upload
+        if: matrix.coverage == true
+        run: python3 scripts/check_coverage_report.py ruby/coverage/lcov.info
 
       - name: Upload coverage to Codecov
         if: matrix.coverage == true
-        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: ruby/coverage/lcov.info
           flags: ruby
@@ -358,14 +372,14 @@ jobs:
         working-directory: ruby
         shell: bash
         env:
-          PDF_OXIDE_CDYLIB_PATH: ${{ github.workspace }}/target/${{ matrix.cargo_target }}/release/${{ matrix.cdylib }}
+          PDF_OXIDE_LIB_PATH: ${{ github.workspace }}/target/${{ matrix.cargo_target }}/release/${{ matrix.cdylib }}
         run: |
           # Rakefile native:<plat> task stages cdylib + builds platform-tagged gem.
           bundle exec rake native:${{ matrix.gem_platform }}
           ls -la *.gem
 
       - name: Upload platform gem artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: ruby-gem-${{ matrix.gem_platform }}-ruby${{ matrix.ruby-version }}
           path: ruby/*.gem
@@ -374,7 +388,7 @@ jobs:
 
       - name: Upload test artifacts on failure
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: ruby-test-failures-${{ matrix.os }}-ruby${{ matrix.ruby-version }}-${{ matrix.gem_platform }}
           path: |
@@ -388,12 +402,13 @@ jobs:
   # to recompile libpdf_oxide from source at install time.
   source-gem:
     name: source gem (platform-less)
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Ruby 3.3
-        uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
+        uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
         with:
           ruby-version: '3.3'
           working-directory: ruby
@@ -404,7 +419,7 @@ jobs:
         run: bundle exec rake native:source
 
       - name: Upload source gem artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: ruby-gem-source
           path: ruby/pdf_oxide-*.gem

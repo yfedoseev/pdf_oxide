@@ -1,4 +1,4 @@
-//! Integration tests for PDF/A conversion (issue #442).
+//! Integration tests for PDF/A conversion.
 //!
 //! Verifies that convert_to_pdf_a actually writes an XMP metadata stream to
 //! the document and that a subsequent validate_pdf_a sees the changes.
@@ -89,7 +89,7 @@ fn test_validate_after_convert_clears_xmp_errors() {
     let mut doc = PdfDocument::from_bytes(bytes).expect("parse failed");
 
     // Pre-conversion: should have XMP errors.
-    let pre = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("pre-validate failed");
+    let pre = validate_pdf_a(&doc, PdfALevel::A2b).expect("pre-validate failed");
     let pre_xmp_errors: Vec<_> = pre
         .errors
         .iter()
@@ -104,7 +104,7 @@ fn test_validate_after_convert_clears_xmp_errors() {
     convert_to_pdf_a(&mut doc, PdfALevel::A2b).expect("conversion failed");
 
     // Post-conversion: XMP + pdfaid + OutputIntent + Language errors must all be gone.
-    let post = validate_pdf_a(&mut doc, PdfALevel::A2b).expect("post-validate failed");
+    let post = validate_pdf_a(&doc, PdfALevel::A2b).expect("post-validate failed");
     for code in [
         ErrorCode::MissingXmpMetadata,
         ErrorCode::MissingPdfaIdentification,
@@ -126,13 +126,16 @@ fn test_convert_roundtrip_bytes_are_valid_pdf() {
 
     convert_to_pdf_a(&mut doc, PdfALevel::A2b).expect("conversion failed");
 
-    // The updated source_bytes must still be a valid PDF.
+    // The updated source_bytes() must still be a valid PDF.
     assert!(
-        doc.source_bytes.starts_with(b"%PDF-"),
+        doc.source_bytes()
+            .expect("source bytes")
+            .starts_with(b"%PDF-"),
         "source_bytes after conversion is not a valid PDF"
     );
     // Must be re-parseable.
-    PdfDocument::from_bytes(doc.source_bytes.clone()).expect("re-parse of converted bytes failed");
+    PdfDocument::from_bytes(doc.source_bytes().expect("source bytes"))
+        .expect("re-parse of converted bytes failed");
 }
 
 #[test]
@@ -232,12 +235,12 @@ fn test_convert_all_levels() {
         );
 
         // After conversion the document must still be parseable.
-        PdfDocument::from_bytes(doc.source_bytes.clone())
+        PdfDocument::from_bytes(doc.source_bytes().expect("source bytes"))
             .expect("re-parse failed after conversion for level {level:?}");
 
         // The post-conversion validation must not report any always-fixable errors.
         let post =
-            pdf_oxide::compliance::validate_pdf_a(&mut doc, level).expect("post-validate failed");
+            pdf_oxide::compliance::validate_pdf_a(&doc, level).expect("post-validate failed");
         for code in [
             pdf_oxide::compliance::ErrorCode::MissingXmpMetadata,
             pdf_oxide::compliance::ErrorCode::MissingPdfaIdentification,

@@ -14,8 +14,8 @@
 # rule is added here — that wiring is intentionally left to the release tooling).
 Pod::Spec.new do |spec|
   spec.name         = 'PdfOxide'
-  spec.version      = '0.3.78'
-  spec.summary      = 'The fastest Objective-C PDF library — 5× faster than the industry leaders, 100% pass rate on 3,830 real-world PDFs.'
+  spec.version      = '0.3.79'
+  spec.summary      = 'The fastest Objective-C PDF library — 5× faster than the industry leaders on 3,830 conformance and regression PDFs, all of which pass.'
   spec.description  = <<-DESC
     Objective-C bindings over the pdf_oxide C ABI. NSObject wrappers (POXDocument,
     POXPdf, POXDocumentBuilder, …) own the native handles and free them under ARC;
@@ -25,7 +25,7 @@ Pod::Spec.new do |spec|
     signatures (PAdES), timestamps, and PDF/A·UA·X conformance checks.
   DESC
   spec.homepage     = 'https://github.com/yfedoseev/pdf_oxide'
-  spec.license      = { :type => 'MIT', :file => 'objc/LICENSE' }
+  spec.license      = { :type => 'MIT OR Apache-2.0', :file => 'objc/LICENSE' }
   spec.authors      = { 'pdf_oxide contributors' => 'yfedoseev@gmail.com' }
 
   # Binary pod: the source is a release-asset zip whose layout mirrors the

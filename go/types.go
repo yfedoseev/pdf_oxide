@@ -10,9 +10,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"runtime"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
-// ─── Comprehensive auto extraction (#517) — functional options ─────────────
+// ─── Comprehensive auto extraction — functional options ─────────────
 //
 // Go-idiomatic functional options (the locked decision); they reduce to
 // the same `AutoExtractOptions` JSON the frozen C-ABI parses, so cgo and
@@ -82,6 +87,15 @@ var (
 	ErrInvalidPath = errors.New("pdf_oxide: invalid path")
 	// ErrDocumentNotFound indicates the document could not be opened. FFI code 2.
 	ErrDocumentNotFound = errors.New("pdf_oxide: document not found")
+	// ErrInvalidArgument is ErrInvalidPath under the name that says what FFI
+	// code 1 means: an argument was invalid. errors.Is matches either name.
+	ErrInvalidArgument = ErrInvalidPath
+	// ErrIO is ErrDocumentNotFound under the name that says what FFI code 2
+	// means: an I/O failure. errors.Is matches either name.
+	ErrIO = ErrDocumentNotFound
+	// ErrUnsupported indicates the operation is not available in this build of
+	// the library (FFI code 8).
+	ErrUnsupported = errors.New("pdf_oxide: operation not supported by this build of the library")
 	// ErrInvalidFormat indicates the PDF could not be parsed. FFI code 3
 	// (ERR_PARSE). Historically documented as "FFI code 3" with the
 	// aliased ErrParseError also matching code 5 — see below.
@@ -103,7 +117,7 @@ var (
 	// ErrSearchFailed indicates a search operation failed. FFI code 7.
 	ErrSearchFailed = errors.New("pdf_oxide: search failed")
 	// ErrInternal indicates an internal/unknown error. FFI code 5
-	// (ERR_INTERNAL). Fixed in v0.3.39 per #398 — previously
+	// (ERR_INTERNAL). Fixed in v0.3.39 per an earlier report — previously
 	// misreported as "FFI code 8" in the docstring and `sentinelForCode`
 	// mapped code 5 to ErrParseError, masking native-layer races
 	// behind a misleading parse-error message.
@@ -111,6 +125,8 @@ var (
 
 	// ErrDocumentClosed indicates the document has been closed.
 	ErrDocumentClosed = errors.New("pdf_oxide: document is closed")
+	// ErrInvalidPassword is returned when a password does not open an encrypted document.
+	ErrInvalidPassword = errors.New("pdf_oxide: the password does not open the document")
 	// ErrEditorClosed indicates the editor has been closed.
 	ErrEditorClosed = errors.New("pdf_oxide: editor is closed")
 	// ErrCreatorClosed indicates the PDF creator has been closed.
@@ -120,13 +136,16 @@ var (
 	// ErrEmptyContent indicates required content was empty.
 	ErrEmptyContent = errors.New("pdf_oxide: content must not be empty")
 
-	// ErrNotImplementedInPurego is returned by methods that exist in the
-	// cgo backend but have not yet been ported to the purego backend.
-	// Build with CGO_ENABLED=1 to use them.
+	// ErrNotImplementedInPurego was meant for methods that exist in the cgo
+	// backend but not in the purego backend. Nothing returns it: a method the
+	// purego backend lacks is absent at compile time (see README, "purego
+	// backend").
+	//
+	// Deprecated: nothing returns it. Removed in 0.4.0.
 	ErrNotImplementedInPurego = errors.New("pdf_oxide: not implemented in pure-Go (purego) build; rebuild with CGO_ENABLED=1")
 
 	// ErrCryptoPolicyInvalidArg is returned by SetCryptoPolicy for a
-	// null/non-UTF-8 spec (#230).
+	// null/non-UTF-8 spec.
 	ErrCryptoPolicyInvalidArg = errors.New("invalid crypto policy spec (not valid UTF-8)")
 	// ErrCryptoPolicyParse is returned by SetCryptoPolicy when the spec
 	// string is rejected (fail-closed: the policy is NOT installed).
@@ -140,8 +159,11 @@ var (
 // canonical sentinel. It implements Unwrap so errors.Is works with the exported
 // Err* sentinels, and Is so two *Error values with the same Code compare equal.
 type Error struct {
-	Code     int
-	Message  string
+	Code    int
+	Message string
+	// Op is the name of the API function that hit the failure ("Open",
+	// "ExtractText", ...), empty when it could not be determined.
+	Op       string
 	sentinel error
 }
 
@@ -149,6 +171,9 @@ type Error struct {
 func (e *Error) Error() string {
 	if e.Message == "" {
 		return fmt.Sprintf("pdf_oxide: error %d", e.Code)
+	}
+	if e.Op != "" {
+		return fmt.Sprintf("pdf_oxide: %s: %s (code %d)", e.Op, e.Message, e.Code)
 	}
 	return fmt.Sprintf("pdf_oxide: %s (code %d)", e.Message, e.Code)
 }
@@ -174,11 +199,77 @@ func (e *Error) Is(target error) bool {
 // than C.int. The cgo backend has its own typed wrapper (ffiError) that
 // converts C.int before calling this.
 func ffiErrorFromInt(code int) error {
+	return newFFIError(code, 3)
+}
+
+// newFFIError builds the *Error for code. Its Op is the exported API function
+// that called into the library: the first exported function above the caller of
+// the constructor, so an unexported helper that hit the failure is skipped.
+//
+// Its Message is the sentinel's text followed by the reason the core gave for
+// the failure, when it gave one.
+func newFFIError(code, skip int) error {
+	return buildError(code, skip+1, true)
+}
+
+// localError is the *Error for a failure the binding finds itself, before any
+// native call: the core has no reason for it, and the reason it keeps for an
+// earlier failure on this thread is not this one's.
+func localError(code int) error {
+	return buildError(code, 3, false)
+}
+
+func buildError(code, skip int, withReason bool) error {
 	sentinel := sentinelForCode(code)
+	message := sentinel.Error()
+	if withReason {
+		if reason := nativeReason(); reason != "" {
+			message += ": " + reason
+		}
+	}
 	return &Error{
 		Code:     code,
-		Message:  sentinel.Error(),
+		Message:  message,
+		Op:       callerName(skip),
 		sentinel: sentinel,
+	}
+}
+
+// lockOSThread keeps the calling goroutine on its OS thread until the returned
+// function runs: `defer lockOSThread()()`. The core keeps the reason for a
+// failure per OS thread, so a call that may fail holds its thread from the
+// native call until newFFIError has read the reason; a goroutine moved to
+// another thread in between would read another call's reason, or none.
+func lockOSThread() func() {
+	runtime.LockOSThread()
+	return runtime.UnlockOSThread
+}
+
+// callerName is the name of the first exported function or method at or above
+// `skip` frames up the stack (callerName itself is frame 0), without package or
+// receiver: "(*PdfDocument).ExtractText" is "ExtractText". It is empty when no
+// exported frame is found.
+func callerName(skip int) string {
+	pcs := make([]uintptr, 16)
+	// runtime.Callers counts itself as frame 0, so skip+1 reaches the frame
+	// callerName's own skip counts from.
+	n := runtime.Callers(skip+1, pcs)
+	if n == 0 {
+		return ""
+	}
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		frame, more := frames.Next()
+		name := frame.Function
+		if i := strings.LastIndex(name, "."); i >= 0 {
+			name = name[i+1:]
+		}
+		if r, _ := utf8.DecodeRuneInString(name); unicode.IsUpper(r) {
+			return name
+		}
+		if !more {
+			return ""
+		}
 	}
 }
 
@@ -192,12 +283,12 @@ func ffiErrorFromInt(code int) error {
 //	                     really generic IO)
 //	3 ERR_PARSE         — ErrInvalidFormat
 //	4 ERR_EXTRACTION    — ErrExtractionFailed
-//	5 ERR_INTERNAL      — ErrInternal (fixed in v0.3.39 per #398;
+//	5 ERR_INTERNAL      — ErrInternal (fixed in v0.3.39 per an earlier report;
 //	                     previously mapped to ErrParseError, which
 //	                     masked native-layer races as "parse error")
 //	6 ERR_INVALID_PAGE  — ErrInvalidPageIndex
 //	7 ERR_SEARCH        — ErrSearchFailed
-//	8 _ERR_UNSUPPORTED  — ErrInternal (no dedicated sentinel yet)
+//	8 _ERR_UNSUPPORTED  — ErrUnsupported
 //
 // The historical names at codes 1, 2, and the former code-5/8 swap are
 // legacy API commitments kept for backward compatibility. Renaming to
@@ -219,7 +310,7 @@ func sentinelForCode(code int) error {
 	case 7:
 		return ErrSearchFailed
 	case 8:
-		return ErrInternal
+		return ErrUnsupported
 	default:
 		return ErrInternal
 	}
@@ -231,10 +322,39 @@ func sentinelForCode(code int) error {
 // bulk extractors (`pdf_oxide_*_to_json`). The JSON tags match the Rust
 // schema so one FFI call per list is enough for the Go layer.
 
+// DocumentInfo is the document information dictionary (/Info). A field
+// is nil when the document does not carry that entry. Dates are the raw
+// PDF date strings (e.g. "D:20090401163925-07'00'").
+type DocumentInfo struct {
+	Title            *string `json:"title"`
+	Author           *string `json:"author"`
+	Subject          *string `json:"subject"`
+	Keywords         *string `json:"keywords"`
+	Creator          *string `json:"creator"`
+	Producer         *string `json:"producer"`
+	CreationDate     *string `json:"creation_date"`
+	ModificationDate *string `json:"mod_date"`
+}
+
 // SearchResult represents a single search hit.
 type SearchResult struct {
 	Text   string  `json:"text"`
 	Page   int     `json:"page"`
+	X      float32 `json:"x"`
+	Y      float32 `json:"y"`
+	Width  float32 `json:"width"`
+	Height float32 `json:"height"`
+	// SpanBoxes holds one box per text run the match touches (so one per
+	// line); X/Y/Width/Height are their union.
+	SpanBoxes []SearchBox `json:"span_boxes"`
+	// BboxFromGlyphs is false when a run kept its whole box because its
+	// glyph positions were not recorded (or it is right-to-left, rotated,
+	// vertical or mirrored).
+	BboxFromGlyphs bool `json:"bbox_from_glyphs"`
+}
+
+// SearchBox is the part of one text run a search match covers.
+type SearchBox struct {
 	X      float32 `json:"x"`
 	Y      float32 `json:"y"`
 	Width  float32 `json:"width"`
@@ -295,6 +415,9 @@ type Element struct {
 	// "actual_text"/"fallback"), or "" when unknown. "fallback" means the
 	// text is a fabricated glyph-index echo, not read from the file.
 	Provenance string `json:"provenance,omitempty"`
+	// Sequence is the span's place in the content stream: the order in
+	// which the page draws its runs.
+	Sequence int64 `json:"sequence"`
 }
 
 // ─── DocumentBuilder write-side value types ──────────────────────────────
@@ -356,7 +479,7 @@ const (
 	TableModeSample TableModeKind = 1
 )
 
-// TableMode configures how a StreamingTable sizes its columns (issue #400).
+// TableMode configures how a StreamingTable sizes its columns.
 // Use the TableModeFixed or TableModeSample constants for Kind.
 type TableMode struct {
 	Kind          TableModeKind
@@ -401,3 +524,148 @@ const (
 	// LogTrace enables verbose trace messages.
 	LogTrace LogLevel = 5
 )
+
+// ─── Structured diagnostics ────────────────────────────────────────
+
+// Warning is one structured diagnostic raised while a document was parsed.
+//
+// Category is deliberately a plain string and NOT a Go constant set. The Rust
+// WarningCategory is #[non_exhaustive] and gains variants in minor releases; a
+// binding that modelled it as a closed enum would turn a routine minor release
+// into a deserialisation failure for every caller. Compare against the
+// WarningCategory* constants below when you recognise a token, and pass
+// anything else through.
+type Warning struct {
+	// Category is the snake_case token, e.g. "spec_violation". Open set.
+	Category string `json:"category"`
+	// Page is the 0-based page index, or nil for a document-scoped
+	// warning (xref recovery, trailer parse, and so on).
+	Page *int `json:"page"`
+	// Message is the free-form text, matching the library's log output.
+	Message string `json:"message"`
+	// SpecSection is the ISO 32000-1 clause, e.g. "7.3.8.1", when the
+	// warning references one.
+	SpecSection *string `json:"spec_section"`
+}
+
+// The category tokens known at the time this binding was generated. The set is
+// open: never switch on it exhaustively, and never reject an unknown token.
+const (
+	WarningCategorySpecViolation       = "spec_violation"
+	WarningCategoryToUnicodeMissing    = "to_unicode_missing"
+	WarningCategoryXrefRecovery        = "xref_recovery"
+	WarningCategoryOperatorCapExceeded = "operator_cap_exceeded"
+	WarningCategoryType3Font           = "type3_font"
+	WarningCategoryEofPremature        = "eof_premature"
+	WarningCategoryEncryption          = "encryption"
+	WarningCategoryFont                = "font"
+)
+
+// parseWarnings decodes the C-ABI's JSON wire format into records. JSON is the
+// right wire format across the ABI — it is the frozen contract and lets fields
+// be added without touching a C signature — but it is the wrong API format, so
+// the parse happens here rather than in every caller.
+//
+// An empty or absent payload is not an error: it is a document with no
+// warnings, which is the common case.
+func parseWarnings(raw string) ([]Warning, error) {
+	if raw == "" || raw == "[]" || raw == "null" {
+		return nil, nil
+	}
+	var out []Warning
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, fmt.Errorf("pdf_oxide: decoding structured warnings: %w", err)
+	}
+	return out, nil
+}
+
+// StructuredWarnings returns the document's structured diagnostics as records.
+// Non-destructive: a later call returns the same entries plus any raised since.
+//
+// Backend-agnostic: both the cgo and purego backends supply the JSON through
+// StructuredWarningsJSON, and the parse lives here once.
+func (doc *PdfDocument) StructuredWarnings() ([]Warning, error) {
+	raw, err := doc.StructuredWarningsJSON()
+	if err != nil {
+		return nil, err
+	}
+	return parseWarnings(raw)
+}
+
+// TakeStructuredWarnings is StructuredWarnings but draining: the returned
+// entries are removed, so a batch pipeline can read per document without the
+// set growing without bound.
+func (doc *PdfDocument) TakeStructuredWarnings() ([]Warning, error) {
+	raw, err := doc.TakeStructuredWarningsJSON()
+	if err != nil {
+		return nil, err
+	}
+	return parseWarnings(raw)
+}
+
+// SignatureVerdict is what VerifyAllSignatures says of every signature in a
+// document taken together. It is not trust: no certificate chain is validated.
+type SignatureVerdict int
+
+const (
+	// SignaturesAbsent means the document carries no signature, so nothing was
+	// verified. It is not a pass.
+	SignaturesAbsent SignatureVerdict = iota
+	// SignaturesInvalid means at least one signature does not hold, or the file was
+	// changed after a certification signature in a way it does not allow.
+	SignaturesInvalid
+	// SignaturesIntact means every signature holds and the latest covers the whole file.
+	SignaturesIntact
+	// SignaturesModified means every signature holds for the revision it covers and
+	// the file was updated after the latest one.
+	SignaturesModified
+)
+
+// String names the verdict.
+func (v SignatureVerdict) String() string {
+	switch v {
+	case SignaturesAbsent:
+		return "absent"
+	case SignaturesInvalid:
+		return "invalid"
+	case SignaturesIntact:
+		return "intact"
+	case SignaturesModified:
+		return "modified"
+	}
+	return fmt.Sprintf("SignatureVerdict(%d)", int(v))
+}
+
+// signatureVerdictFromCode maps the C ABI's verdict code (-1 none, 0 invalid,
+// 1 intact, 2 modified). Any other code is an error, never a pass.
+func signatureVerdictFromCode(code int) (SignatureVerdict, error) {
+	switch code {
+	case -1:
+		return SignaturesAbsent, nil
+	case 0:
+		return SignaturesInvalid, nil
+	case 1:
+		return SignaturesIntact, nil
+	case 2:
+		return SignaturesModified, nil
+	}
+	return SignaturesAbsent, fmt.Errorf("pdf_oxide: unknown signature verdict %d: %w", code, ErrInternal)
+}
+
+// nativeLen is a native buffer length as an int, or an error when the
+// platform's int cannot hold it.
+func nativeLen(n uint64) (int, error) {
+	if n > uint64(math.MaxInt) {
+		return 0, fmt.Errorf("pdf_oxide: a native buffer of %d bytes is larger than this platform can hold: %w", n, ErrInvalidArgument)
+	}
+	return int(n), nil
+}
+
+// checkInputLen refuses an input longer than the C interface's 32-bit
+// length can carry, instead of letting the length wrap.
+func checkInputLen(n int) error {
+	if uint64(n) > math.MaxInt32 {
+		return fmt.Errorf("pdf_oxide: an input of %d bytes is longer than the library accepts (%d): %w", n, math.MaxInt32, ErrInvalidArgument)
+	}
+	return nil
+}

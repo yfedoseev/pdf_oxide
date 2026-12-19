@@ -15,6 +15,13 @@
 //! All parsing functions return `IResult` from nom. Parse errors contain
 //! descriptive messages about what went wrong and where.
 
+// Values read from the file enter here: a cast that truncates, wraps or drops
+// a sign turns an out-of-range value into a plausible wrong one.
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
 use crate::error::{Error, Result};
 use crate::lexer::{token, token_lenient, Token};
 use crate::object::{Object, ObjectRef};
@@ -127,11 +134,20 @@ pub fn decode_literal_string_escapes(raw: &[u8]) -> Vec<u8> {
                         i += 1;
                     }
                 },
-                // Unknown escape: keep backslash literal (PDF spec allows this)
+                // §7.3.4.2: "If the character following the REVERSE SOLIDUS
+                // is not one of those shown in Table 3, the REVERSE SOLIDUS
+                // shall be ignored": the character itself is kept.
                 _ => {
-                    result.push(b'\\');
                     i += 1;
                 },
+            }
+        } else if raw[i] == b'\r' {
+            // §7.3.4.2: an unescaped end-of-line — CR, LF or CR LF — is a
+            // single LINE FEED (0Ah).
+            result.push(b'\n');
+            i += 1;
+            if i < raw.len() && raw[i] == b'\n' {
+                i += 1;
             }
         } else {
             // Regular character
@@ -167,6 +183,36 @@ pub fn decode_literal_string_escapes(raw: &[u8]) -> Vec<u8> {
 /// - Nested structures are malformed (unclosed arrays/dicts)
 /// - Hex strings contain invalid hex digits
 pub fn parse_object(input: &[u8]) -> IResult<&[u8], Object> {
+    parse_object_at_depth(input, 0)
+}
+
+/// How deep `[` and `<<` may nest before the parse is refused.
+///
+/// Object parsing is recursive descent: `parse_object` → `parse_array` →
+/// `parse_object`, and likewise through `parse_dictionary`, so nesting depth
+/// is bounded.
+///
+/// A stack overflow is not a catchable failure: a panic can be caught at an
+/// unwind boundary and turned into `Err`, but an overflow aborts the process,
+/// so the bound is what keeps deep nesting an ordinary error.
+///
+/// ISO 32000-1:2008 Annex C (`docs/spec/pdf.md`:41147) makes exceeding an
+/// architectural limit an error condition, so refusing the document is the
+/// specified response. Annex C.2 (`:41178`) frames its own table as the
+/// **minimum** a reader should accommodate, which is why this is set far above
+/// anything a real document uses: the deepest nesting in an ordinary PDF is a
+/// resource dictionary a handful of levels down, and the page tree — the
+/// deepest structure the format encourages — is capped at 50 elsewhere in this
+/// crate.
+pub(crate) const MAX_OBJECT_DEPTH: usize = 256;
+
+fn parse_object_at_depth(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
+    if depth > MAX_OBJECT_DEPTH {
+        return Err(nom::Err::Failure(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::TooLarge,
+        )));
+    }
     let (input, tok) = token(input)?;
 
     match tok {
@@ -182,8 +228,22 @@ pub fn parse_object(input: &[u8]) -> IResult<&[u8], Object> {
             if let Ok((input2, Token::Integer(gen))) = token(input) {
                 // Look ahead for 'R' token
                 if let Ok((input3, Token::R)) = token(input2) {
-                    // Successfully parsed indirect reference
-                    return Ok((input3, Object::Reference(ObjectRef::new(i as u32, gen as u16))));
+                    // §7.3.10: the object number is a positive integer and the
+                    // generation a non-negative one; cast with `as`, one out of
+                    // range wrapped onto an object the file never named
+                    // (`4294967297 0 R` became object 1). A reference out of
+                    // range names nothing, which §7.3.10 reads as null.
+                    return match (u32::try_from(i), u16::try_from(gen)) {
+                        (Ok(num), Ok(gen)) => {
+                            Ok((input3, Object::Reference(ObjectRef::new(num, gen))))
+                        },
+                        _ => {
+                            log::warn!(
+                                "indirect reference {i} {gen} R is out of range; read as null"
+                            );
+                            Ok((input3, Object::Null))
+                        },
+                    };
                 }
             }
 
@@ -212,11 +272,11 @@ pub fn parse_object(input: &[u8]) -> IResult<&[u8], Object> {
 
         Token::Name(name) => Ok((input, Object::Name(name))),
 
-        Token::ArrayStart => parse_array(input),
+        Token::ArrayStart => parse_array(input, depth),
 
         Token::DictStart => {
             // Parse dictionary, then check if it's followed by a stream
-            let (remaining, dict_obj) = parse_dictionary(input)?;
+            let (remaining, dict_obj) = parse_dictionary(input, depth)?;
 
             // Check if next token is 'stream' keyword
             if let Ok((stream_input, Token::StreamStart)) = token(remaining) {
@@ -314,17 +374,40 @@ fn parse_stream_data<'a>(
     // Get the length from the dictionary
     if let Some(length_obj) = dict.get("Length") {
         if let Some(length) = length_obj.as_integer() {
-            let length = length as usize;
+            // A negative /Length is no length: it takes the scan below.
+            let length = usize::try_from(length).unwrap_or(usize::MAX);
             if length <= input.len() {
                 // Read exactly 'length' bytes
                 let stream_data = input[..length].to_vec();
                 let remaining = &input[length..];
 
-                // Skip whitespace and expect 'endstream'
+                // Skip whitespace and expect 'endstream' — the keyword, not
+                // merely *a* token.
+                //
+                // `token` is the general lexer: it returns whatever comes next.
+                // Accepting any token here meant a wrong `/Length` was
+                // confirmed by whatever happened to sit at the offset it named,
+                // and the stream was truncated to that length in silence. The
+                // `endstream` scan directly below — which recovers the body
+                // correctly — was never reached.
+                //
+                // `p01_len0.pdf` is the shape: `/Length 0` with a real body.
+                // `stream_data` is empty, `remaining` is the whole body
+                // starting `%comment line`, the lexer skips the comment and
+                // returns `Integer(0)` from the `0 0 0 RG` beneath it, and
+                // `LENGTHTEST` is lost in full — `extract_text` returns one
+                // byte.
+                //
+                // ISO 32000-1:2008 Table 5 (`docs/spec/pdf.md`:1606) defines
+                // `/Length` as "The number of bytes from the beginning of the
+                // line following the keyword stream to the last byte just
+                // before the keyword endstream", so the keyword is what makes
+                // the declared length true. Anything else there means the
+                // length is wrong, which is exactly what the fallback is for.
                 let ws_result: nom::IResult<&[u8], &[u8]> =
                     nom::bytes::complete::take_while(|c: u8| c.is_ascii_whitespace())(remaining);
                 if let Ok((remaining, _)) = ws_result {
-                    if let Ok((remaining, _)) = token(remaining) {
+                    if let Ok((remaining, Token::StreamEnd)) = token(remaining) {
                         return Ok((remaining, stream_data));
                     }
                 }
@@ -420,7 +503,7 @@ fn find_endstream(input: &[u8]) -> Option<usize> {
 /// Returns `Err` if:
 /// - Array is not properly closed with `]`
 /// - Array contains malformed objects
-fn parse_array(input: &[u8]) -> IResult<&[u8], Object> {
+fn parse_array(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
     let mut objects = Vec::new();
     let mut remaining = input;
 
@@ -437,7 +520,7 @@ fn parse_array(input: &[u8]) -> IResult<&[u8], Object> {
 
                 // Otherwise, we need to parse this as an object
                 // Put the token back by re-parsing from remaining
-                match parse_object(remaining) {
+                match parse_object_at_depth(remaining, depth + 1) {
                     Ok((inp, obj)) => {
                         objects.push(obj);
                         remaining = inp;
@@ -458,6 +541,26 @@ fn parse_array(input: &[u8]) -> IResult<&[u8], Object> {
             },
             Err(e) => return Err(e),
         }
+    }
+}
+
+/// The dictionary `<< … >>` at the start of `input` (after white space),
+/// when it is closed within `input`: the start of a stream object read
+/// without its data. `None` when `input` does not start with one or ends
+/// before its `>>`, where a read of the whole object is needed.
+pub(crate) fn parse_closed_dictionary(input: &[u8]) -> Option<HashMap<String, Object>> {
+    let (inp, tok) = token(input).ok()?;
+    if tok != Token::DictStart {
+        return None;
+    }
+    let (rest, dict) = parse_dictionary(inp, 0).ok()?;
+    let consumed = &input[..input.len() - rest.len()];
+    if rest.is_empty() || !consumed.ends_with(b">>") {
+        return None;
+    }
+    match dict {
+        Object::Dictionary(d) => Some(d),
+        _ => None,
     }
 }
 
@@ -482,7 +585,7 @@ fn parse_array(input: &[u8]) -> IResult<&[u8], Object> {
 /// - Dictionary is not properly closed with `>>`
 /// - A key is not a name
 /// - Values are malformed
-fn parse_dictionary(input: &[u8]) -> IResult<&[u8], Object> {
+fn parse_dictionary(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
     let mut dict = HashMap::new();
     let mut remaining = input;
 
@@ -502,7 +605,7 @@ fn parse_dictionary(input: &[u8]) -> IResult<&[u8], Object> {
                     Token::Name(key) => {
                         // Parse the value; fall back to lenient token for bare words
                         // (e.g. `OBJR` without a `/` prefix in malformed PDFs)
-                        let value_result = parse_object(inp).or_else(|_| {
+                        let value_result = parse_object_at_depth(inp, depth + 1).or_else(|_| {
                             token_lenient(inp).and_then(|(inp2, tok)| {
                                 if let Token::Name(name) = tok {
                                     Ok((inp2, Object::Name(name)))
@@ -515,6 +618,13 @@ fn parse_dictionary(input: &[u8]) -> IResult<&[u8], Object> {
                             })
                         });
                         match value_result {
+                            // §7.3.7: an entry whose value is null is the
+                            // same as an absent entry (and, written twice,
+                            // the later one decides).
+                            Ok((inp, Object::Null)) => {
+                                dict.remove(&key);
+                                remaining = inp;
+                            },
                             Ok((inp, value)) => {
                                 dict.insert(key, value);
                                 remaining = inp;
@@ -525,7 +635,14 @@ fn parse_dictionary(input: &[u8]) -> IResult<&[u8], Object> {
                                     // Incomplete dictionary, return what we have
                                     return Ok((inp, Object::Dictionary(dict)));
                                 }
-                                return Err(e);
+                                // Drop the one entry, keep the dictionary.
+                                match skip_to_next_dictionary_key(inp) {
+                                    Some(rest) => {
+                                        report_dropped_dictionary_entry(&key);
+                                        remaining = rest;
+                                    },
+                                    None => return Err(e),
+                                }
                             },
                         }
                     },
@@ -535,10 +652,20 @@ fn parse_dictionary(input: &[u8]) -> IResult<&[u8], Object> {
                         if remaining.is_empty() {
                             return Ok((remaining, Object::Dictionary(dict)));
                         }
-                        return Err(nom::Err::Error(nom::error::Error::new(
-                            remaining,
-                            nom::error::ErrorKind::Tag,
-                        )));
+                        // A stray value where a key belongs: skip it to the
+                        // next key rather than lose every entry.
+                        match skip_to_next_dictionary_key(remaining) {
+                            Some(rest) if rest.len() < remaining.len() => {
+                                report_dropped_dictionary_entry("(a value with no key)");
+                                remaining = rest;
+                            },
+                            _ => {
+                                return Err(nom::Err::Error(nom::error::Error::new(
+                                    remaining,
+                                    nom::error::ErrorKind::Tag,
+                                )));
+                            },
+                        }
                     },
                 }
             },
@@ -549,6 +676,108 @@ fn parse_dictionary(input: &[u8]) -> IResult<&[u8], Object> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Where parsing a dictionary can resume after an entry it cannot read: the
+/// next `/Key` or the closing `>>` at the dictionary's own nesting level.
+///
+/// A producer wrote `/ProcSet[s ]  [ /PDF /Text ]` — a bracketed junk token,
+/// then the real array where the next key belongs. Refusing the whole
+/// dictionary lost the page it described, and every word on it; a
+/// conforming reader can drop the broken entry and keep the rest, as MuPDF and
+/// pdfium do. Arrays, dictionaries and strings are skipped whole, so a `/` or
+/// `>>` inside them is not mistaken for the dictionary's own. Dictionaries and
+/// arrays are counted apart: a stray `]` closes no `<<`, or resumption would
+/// land inside a nested dictionary already parsed once as the failed value,
+/// and every nesting level would parse its subtree twice.
+///
+/// `None` when the input ends first: there is nothing to resume.
+fn skip_to_next_dictionary_key(input: &[u8]) -> Option<&[u8]> {
+    let mut i = 0;
+    let mut dicts = 0usize;
+    let mut arrays = 0usize;
+    while i < input.len() {
+        match input[i] {
+            b'(' => {
+                // Literal string: balanced parentheses, backslash escapes.
+                let mut level = 0usize;
+                while i < input.len() {
+                    match input[i] {
+                        b'\\' => i += 1,
+                        b'(' => level += 1,
+                        b')' => {
+                            level -= 1;
+                            if level == 0 {
+                                break;
+                            }
+                        },
+                        _ => {},
+                    }
+                    i += 1;
+                }
+            },
+            b'<' if input.get(i + 1) == Some(&b'<') => {
+                dicts += 1;
+                i += 1;
+            },
+            b'<' => {
+                // Hex string.
+                while i < input.len() && input[i] != b'>' {
+                    i += 1;
+                }
+            },
+            b'>' if input.get(i + 1) == Some(&b'>') => {
+                if dicts == 0 {
+                    return Some(&input[i..]);
+                }
+                dicts -= 1;
+                i += 1;
+            },
+            b'[' => arrays += 1,
+            b']' => arrays = arrays.saturating_sub(1),
+            b'/' if dicts == 0 && arrays == 0 => return Some(&input[i..]),
+            b'%' => {
+                while i < input.len() && input[i] != b'\n' && input[i] != b'\r' {
+                    i += 1;
+                }
+            },
+            _ => {},
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A parse failure described by its kind and a short excerpt of where it
+/// happened. nom's own `Debug` and `Display` print the whole unparsed rest of
+/// the input as a list of decimal bytes, which made an error message about
+/// four times the size of the file after the failure point.
+pub(crate) fn describe_nom_error(e: &nom::Err<nom::error::Error<&[u8]>>) -> String {
+    match e {
+        nom::Err::Incomplete(_) => "the input ended early".to_string(),
+        nom::Err::Error(err) | nom::Err::Failure(err) => {
+            let excerpt: String = String::from_utf8_lossy(&err.input[..err.input.len().min(16)])
+                .chars()
+                .map(|c| if c.is_control() { '.' } else { c })
+                .collect();
+            format!("{:?} at {excerpt:?}", err.code)
+        },
+    }
+}
+
+/// Report a dictionary entry dropped because its value could not be read.
+fn report_dropped_dictionary_entry(key: &str) {
+    let message = format!(
+        "dictionary entry /{key} could not be parsed and was dropped; the rest of \
+         the dictionary was kept"
+    );
+    log::warn!("{message}");
+    crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
+        category: crate::extractors::warnings::WarningCategory::SpecViolation,
+        page: None,
+        message,
+        spec_section: Some("7.3.7"),
+    });
 }
 
 /// Decode a hex string to bytes.
@@ -572,10 +801,10 @@ fn parse_dictionary(input: &[u8]) -> IResult<&[u8], Object> {
 /// - Input contains non-hex, non-whitespace characters
 /// - Hex digit parsing fails
 pub fn decode_hex(hex_bytes: &[u8]) -> Result<Vec<u8>> {
-    // Filter out whitespace
+    // §7.3.4.3: white space (Table 1, NUL included) is ignored.
     let hex_str: Vec<u8> = hex_bytes
         .iter()
-        .filter(|&&c| !c.is_ascii_whitespace())
+        .filter(|&&c| !crate::lexer::is_pdf_whitespace(c))
         .copied()
         .collect();
 
@@ -623,11 +852,105 @@ pub fn decode_hex(hex_bytes: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+
+    /// ISO 32000-1:2008 §7.3.10: an object number is a positive integer and a
+    /// generation number a non-negative one. `4294967297 0 R` was cast to
+    /// `u32` and became a reference to object 1, and `-1 0 R` one to object
+    /// 4 294 967 295: each resolved to an object the file never named. A
+    /// reference out of range is not a reference.
+    #[test]
+    fn test_a_reference_out_of_range_names_no_object() {
+        for input in [&b"4294967297 0 R"[..], b"-1 0 R", b"5 65536 R", b"5 -1 R"] {
+            let (_, obj) = parse_object(input).expect("parses");
+            assert!(
+                obj.as_reference().is_none(),
+                "{} is no reference, got {obj:?}",
+                String::from_utf8_lossy(input)
+            );
+        }
+        let (_, obj) = parse_object(b"5 0 R").expect("parses");
+        assert_eq!(obj.as_reference().map(|r| (r.id, r.gen)), Some((5, 0)));
+    }
+
     use super::*;
+
+    /// Recovery resumes after a nested dictionary as a whole, whatever stray
+    /// delimiters are inside it. One depth count for `<<` and `[` let a stray
+    /// `]` cancel the `<<`, so resumption landed on `/inner` — inside the
+    /// nested dictionary already parsed once as the failed value — and each
+    /// nesting level parsed its subtree twice: `2^depth`.
+    #[test]
+    fn test_dictionary_recovery_skips_a_nested_dictionary_whole() {
+        let rest = skip_to_next_dictionary_key(b"<< ] /inner 1 >> /next 2 >>").unwrap();
+        assert!(rest.starts_with(b"/next"), "resumed at {:?}", String::from_utf8_lossy(rest));
+
+        let rest = skip_to_next_dictionary_key(b"[ << ] >> ] /next 2 >>").unwrap();
+        assert!(rest.starts_with(b"/next"), "resumed at {:?}", String::from_utf8_lossy(rest));
+
+        // A stray `]` at the dictionary's own level is still skipped over.
+        let rest = skip_to_next_dictionary_key(b"] junk /next 2 >>").unwrap();
+        assert!(rest.starts_with(b"/next"), "resumed at {:?}", String::from_utf8_lossy(rest));
+    }
+
+    /// Unclosed nested dictionaries, each a stray `]` and a key whose value
+    /// is the next level, are rejected in linear time; 40 levels took `2^40`
+    /// parses.
+    #[test]
+    fn test_unclosed_nested_dictionaries_with_stray_brackets_parse_in_linear_time() {
+        let level: &[u8] = b"<< ] junk /xx ";
+        let input: Vec<u8> = level
+            .iter()
+            .copied()
+            .cycle()
+            .take(level.len() * 40)
+            .collect();
+        let started = crate::test_clock::thread_cpu();
+        let _ = parse_object(&input);
+        assert!(
+            crate::test_clock::thread_cpu().saturating_sub(started)
+                < std::time::Duration::from_secs(5),
+            "{:?}",
+            crate::test_clock::thread_cpu().saturating_sub(started)
+        );
+    }
 
     // ========================================================================
     // Primitive Type Tests
     // ========================================================================
+
+    /// Deeply nested arrays must be refused, not overflow the stack.
+    ///
+    /// Object parsing is recursive descent, so nesting depth is bounded and
+    /// past the bound parsing returns an error. A stack overflow could not be
+    /// caught as a panic can, so the bound is what keeps this an ordinary
+    /// error.
+    #[test]
+    fn test_deeply_nested_arrays_are_refused_not_overflowed() {
+        let deep =
+            format!("{}{}", "[".repeat(MAX_OBJECT_DEPTH + 50), "]".repeat(MAX_OBJECT_DEPTH + 50));
+        assert!(
+            parse_object(deep.as_bytes()).is_err(),
+            "nesting past MAX_OBJECT_DEPTH must be refused"
+        );
+    }
+
+    /// The counter-case, and the one that decides whether this is a fix or a
+    /// mute button: nesting a real document uses must still parse.
+    ///
+    /// The cap is 256 against a real-world maximum of a handful of levels — a
+    /// resource dictionary a few deep, and the page tree, the deepest structure
+    /// the format encourages, capped at 50 elsewhere in this crate.
+    #[test]
+    fn test_ordinary_nesting_still_parses() {
+        for depth in [1usize, 5, 20, 64] {
+            let src = format!("{}42{}", "[".repeat(depth), "]".repeat(depth));
+            let parsed = parse_object(src.as_bytes());
+            assert!(parsed.is_ok(), "depth {depth} is ordinary and must parse");
+        }
+        // A dictionary nested through arrays, the shape real resources take.
+        let src = b"[[<< /Type /Page /Resources << /Font << /F1 1 0 R >> >> >>]]";
+        assert!(parse_object(src).is_ok(), "a nested resource dictionary must parse");
+    }
 
     #[test]
     fn test_parse_null() {
@@ -835,6 +1158,21 @@ mod tests {
         assert_eq!(decode_literal_string_escapes(b"\\247"), b"\xa7");
         assert_eq!(decode_literal_string_escapes(b"\\(\\)"), b"()");
         assert_eq!(decode_literal_string_escapes(b"\\\\"), b"\\");
+        // An undefined escape drops its backslash (§7.3.4.2).
+        assert_eq!(decode_literal_string_escapes(b"\\\"q\\%"), b"\"q%");
+    }
+
+    /// §7.3.4.2: an unescaped end-of-line inside a literal string is one
+    /// LINE FEED, whether it was CR, LF or CR LF; escapes keep their bytes and
+    /// a REVERSE SOLIDUS before an end-of-line continues the string.
+    #[test]
+    fn test_decode_literal_string_end_of_line_is_one_line_feed() {
+        assert_eq!(decode_literal_string_escapes(b"a\r\nb"), b"a\nb");
+        assert_eq!(decode_literal_string_escapes(b"a\rb"), b"a\nb");
+        assert_eq!(decode_literal_string_escapes(b"a\r\r\nb"), b"a\n\nb");
+        assert_eq!(decode_literal_string_escapes(b"a\nb"), b"a\nb");
+        assert_eq!(decode_literal_string_escapes(b"a\\rb"), b"a\rb");
+        assert_eq!(decode_literal_string_escapes(b"a\\\r\nb"), b"ab");
     }
 
     // ========================================================================
@@ -885,6 +1223,12 @@ mod tests {
     fn test_decode_hex_with_whitespace() {
         let result = decode_hex(b"48 65 6C 6C 6F").unwrap();
         assert_eq!(result, b"Hello");
+    }
+
+    /// Table 1: NUL is white space inside a hexadecimal string.
+    #[test]
+    fn test_decode_hex_skips_nul() {
+        assert_eq!(decode_hex(b"41\x0042\x0043").unwrap(), b"ABC");
     }
 
     #[test]
@@ -1020,6 +1364,20 @@ mod tests {
         assert_eq!(dict.get("Type").unwrap().as_name(), Some("Page"));
     }
 
+    /// §7.3.7: an entry whose value is null is the same as an absent entry;
+    /// written twice, the later value decides.
+    #[test]
+    fn test_parse_dictionary_drops_null_entries() {
+        let (_, obj) = parse_object(b"<< /A 1 /F null /B null >>").unwrap();
+        let dict = obj.as_dict().unwrap();
+        assert_eq!(dict.len(), 1);
+        assert!(!dict.contains_key("F") && !dict.contains_key("B"));
+        let (_, obj) = parse_object(b"<< /A 1 /A null >>").unwrap();
+        assert!(obj.as_dict().unwrap().is_empty());
+        let (_, obj) = parse_object(b"<< /A null /A 2 >>").unwrap();
+        assert_eq!(obj.as_dict().unwrap().get("A"), Some(&Object::Integer(2)));
+    }
+
     #[test]
     fn test_parse_dictionary_multiple_entries() {
         let input = b"<< /Type /Page /Count 3 /Title (My Page) >>";
@@ -1115,18 +1473,30 @@ mod tests {
         assert_eq!(dict.get("Type").and_then(|o| o.as_name()), Some("Page"));
     }
 
+    /// A key with no value is dropped and reported; the dictionary survives,
+    /// with its other entries.
     #[test]
     fn test_parse_dictionary_missing_value() {
-        let input = b"<< /Type >>";
-        let result = parse_object(input);
-        assert!(result.is_err());
+        let _ = crate::extractors::warnings::drain_global_warnings();
+        let (_, obj) = parse_object(b"<< /Count 3 /Type >>").expect("the dictionary survives");
+        let dict = obj.as_dict().expect("a dictionary");
+        assert_eq!(dict.get("Count").and_then(|o| o.as_integer()), Some(3));
+        assert!(!dict.contains_key("Type"), "{dict:?}");
+        let notes = crate::extractors::warnings::drain_global_warnings();
+        assert!(notes.iter().any(|w| w.message.contains("/Type")), "{notes:?}");
     }
 
+    /// A value where a key belongs is skipped to the next key and reported; the
+    /// entries after it are kept.
     #[test]
     fn test_parse_dictionary_non_name_key() {
-        let input = b"<< 123 /Value >>";
-        let result = parse_object(input);
-        assert!(result.is_err());
+        let _ = crate::extractors::warnings::drain_global_warnings();
+        let (_, obj) = parse_object(b"<< 123 /Value 7 >>").expect("the dictionary survives");
+        let dict = obj.as_dict().expect("a dictionary");
+        assert_eq!(dict.get("Value").and_then(|o| o.as_integer()), Some(7));
+        assert_eq!(dict.len(), 1, "{dict:?}");
+        let notes = crate::extractors::warnings::drain_global_warnings();
+        assert!(!notes.is_empty(), "the stray value was skipped in silence");
     }
 
     // ========================================================================

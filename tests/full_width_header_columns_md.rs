@@ -79,7 +79,7 @@ fn pos(haystack: &str, needle: &str) -> usize {
         .unwrap_or_else(|| panic!("markdown is missing {needle:?}; got:\n{haystack}"))
 }
 
-// Fixed (#734). `to_markdown` detects the two-column gutter and converts the
+// Fixed. `to_markdown` detects the two-column gutter and converts the
 // columns independently (`convert_columns_split`). The header is emitted as two
 // show-strings straddling the gutter; the band-aware split keeps any line that
 // shares a Y-band with a gutter-crossing span whole (a full-width band), so the

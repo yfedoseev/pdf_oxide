@@ -4,10 +4,10 @@ build-backend = "maturin"
 
 [project]
 name = "pdf_oxide"
-version = "0.3.78"
-description = "The fastest Python PDF library — 0.8ms mean, 5× faster than the industry leaders, 100% pass rate on 3,830 real-world PDFs. Text extraction, Markdown/HTML conversion, PDF creation and editing."
+version = "0.3.79"
+description = "The fastest Python PDF library — median 0.8 ms per document and 5× faster than the industry leaders on 3,830 conformance and regression PDFs, all of which pass. Text extraction, Markdown/HTML conversion, PDF creation and editing."
 readme = "python/README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 
 license = { text = "MIT OR Apache-2.0" }
 authors = [{ name = "PDF Oxide Contributors", email = "yfedoseev@gmail.com" }]
@@ -15,7 +15,6 @@ keywords = [
     "pdf",
     "text-extraction",
     "pdf-parser",
-    "pymupdf-alternative",
     "rag",
     "llm",
     "ocr",
@@ -33,12 +32,11 @@ classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Rust",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Text Processing",
@@ -59,7 +57,8 @@ Repository = "https://github.com/yfedoseev/pdf_oxide"
 
 [project.optional-dependencies]
 ocr = [
-    # OCR requires ONNX Runtime and heavy ML dependencies
+    # OCR runs on the wheel's built-in pure-Rust engine; ONNX Runtime, when
+    # installed, is used instead and is several times faster on full pages.
     "onnxruntime>=1.20.1",
 ]
 
@@ -97,6 +96,15 @@ analyze-pdf-spacing = ["pymupdf>=1.24.11"]
 
 [tool.maturin]
 features = ["python"]
+# Named explicitly because `[lib] crate-type` is `["rlib"]` and maturin
+# infers its bindings from that declaration: with no `cdylib` listed it fell
+# back to packaging the crate's *binaries* as console scripts — a 509 MB wheel
+# holding nine `src/bin` executables and no `pdf_oxide.pdf_oxide` extension,
+# so `import pdf_oxide` failed on the first line of `_async.py`. With the
+# bindings named, maturin adds `--crate-type cdylib` to its own cargo call,
+# which is the per-invocation knob the manifest deliberately leaves to the
+# pipelines.
+bindings = "pyo3"
 python-source = "python"
 module-name = "pdf_oxide.pdf_oxide"
 # Ensure generated .pyi stubs are packaged (they are gitignored, so include explicitly).
@@ -116,7 +124,7 @@ python_functions = ["test_*"]
 # Docs: https://docs.astral.sh/ruff/
 [tool.ruff]
 line-length = 100
-target-version = "py39"
+target-version = "py311"
 # ruff 0.16 added Markdown to its default file set, so `ruff format` began
 # restyling the Python blocks inside README.md and the guides — stripping the
 # column alignment those examples use to line up comments and assignments.
@@ -135,7 +143,7 @@ select = [
     "C4",  # flake8-comprehensions
     "SIM", # flake8-simplify
     "TCH", # flake8-type-checking
-    "UP",  # pyupgrade (modernize syntax to the py39+ baseline)
+    "UP",  # pyupgrade (modernize syntax to the py311+ baseline)
 ]
 
 # Disable specific rules if needed
@@ -215,3 +223,6 @@ reportMissingParameterType = "none"
 reportMissingTypeArgument = "none"
 reportImplicitOverride = "none"
 reportUnannotatedClassAttribute = "none"
+# Long messages are split over lines as ruff formats them; ruff's own
+# implicit-concatenation rules already police that style.
+reportImplicitStringConcatenation = "none"

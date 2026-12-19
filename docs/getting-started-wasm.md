@@ -38,23 +38,34 @@ import { WasmPdfDocument } from "pdf-oxide-wasm/nodejs";    // for Node
 
 - Rust toolchain with `wasm32-unknown-unknown` target
 - `wasm-bindgen-cli` (must match the `wasm-bindgen` version in `Cargo.lock`)
+- `wasm-opt` from [binaryen](https://github.com/WebAssembly/binaryen) and
+  [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools), for the
+  optimised release module
 
 ```bash
 # Install the WASM target
 rustup target add wasm32-unknown-unknown
 
-# Install wasm-bindgen CLI (check Cargo.lock for the exact version)
-cargo install wasm-bindgen-cli --version 0.2.118 --locked
+# Install the wasm-bindgen CLI at the version Cargo.lock pins
+cargo install wasm-bindgen-cli --locked --version \
+  "$(grep -A1 'name = "wasm-bindgen"' Cargo.lock | grep version | head -1 | sed 's/.*"\(.*\)"/\1/')"
 ```
+
+The crate's `[lib] crate-type` is `rlib`, so `cargo build --lib` and
+`wasm-pack` produce no `.wasm`: ask for the `cdylib` on the command line with
+`cargo rustc --lib --crate-type cdylib`.
 
 ### Build all three targets (what the release workflow does)
 
 ```bash
-cargo build --lib --target wasm32-unknown-unknown --features wasm --release
+# Release build with the shipped feature set, wasm-opt -Oz, size gate.
+# Prints the optimised module's path:
+#   target/wasm32-unknown-unknown/release/pdf_oxide.opt.wasm
+scripts/build_wasm_release.sh
 
 for target in bundler nodejs web; do
-  wasm-bindgen --target "$target" --out-dir "pkg/$target/" \
-    target/wasm32-unknown-unknown/release/pdf_oxide.wasm
+  wasm-bindgen --target "$target" --out-name pdf_oxide --out-dir "pkg/$target/" \
+    target/wasm32-unknown-unknown/release/pdf_oxide.opt.wasm
 done
 ```
 
@@ -64,13 +75,13 @@ This produces `pkg/bundler/`, `pkg/nodejs/`, `pkg/web/`, each containing
 `pdf_oxide_bg.js` (the glue is split out so bundlers can import the
 `.wasm` directly).
 
-### Size-Optimized Build
-
-For smaller WASM binaries, use the `release-small` profile:
+### A quick unoptimised build
 
 ```bash
-cargo build --lib --target wasm32-unknown-unknown --features wasm \
-  --profile release-small
+cargo rustc --lib --crate-type cdylib --target wasm32-unknown-unknown \
+  --features wasm,rendering,barcodes
+wasm-bindgen --target nodejs --out-dir pkg/nodejs/ \
+  target/wasm32-unknown-unknown/debug/pdf_oxide.wasm
 ```
 
 ## Quick Start
@@ -88,7 +99,8 @@ const doc = new WasmPdfDocument(bytes);
 
 // Basic info
 console.log(`Pages: ${doc.pageCount()}`);
-console.log(`Version: ${doc.version()}`);
+const { major, minor } = doc.version();
+console.log(`Version: ${major}.${minor}`);
 
 // Extract text
 const text = doc.extractText(0);
@@ -253,10 +265,10 @@ const headerText = headerRegion.extractText();
 
 // 2. Character-level data
 const chars = doc.extractChars(0);
-// Returns: [{ char, bbox: {x, y, width, height}, font_name, font_size, font_weight, is_italic, color: {r, g, b} }, ...]
+// Returns: [{ char, bbox: {x, y, width, height}, fontName, fontSize, fontWeight, isItalic, color: {r, g, b} }, ...]
 
 for (const c of chars) {
-  console.log(`'${c.char}' at (${c.bbox.x}, ${c.bbox.y}) font=${c.font_name}`);
+  console.log(`'${c.char}' at (${c.bbox.x}, ${c.bbox.y}) font=${c.fontName}`);
 }
 
 // 3. Word-level extraction (v0.3.14)
@@ -273,10 +285,10 @@ for (const line of lines) {
 
 // 5. Span-level data
 const spans = doc.extractSpans(0);
-// Returns: [{ text, bbox, font_name, font_size, font_weight, is_italic, color }, ...]
+// Returns: [{ text, bbox, fontName, fontSize, fontWeight, isItalic, color }, ...]
 
 for (const span of spans) {
-  console.log(`"${span.text}" size=${span.font_size}`);
+  console.log(`"${span.text}" size=${span.fontSize}`);
 }
 ```
 
@@ -320,7 +332,7 @@ Search across all pages or within a specific page:
 ```javascript
 // Search all pages
 const results = doc.search("hello", true); // case_insensitive=true
-// Returns: [{ page, text, bbox, start_index, end_index, span_boxes }, ...]
+// Returns: [{ page, text, bbox, start_index, end_index, span_boxes, bbox_from_glyphs }, ...]
 
 for (const r of results) {
   console.log(`Found "${r.text}" on page ${r.page}`);
@@ -400,6 +412,11 @@ doc.cropMargins(36, 36, 36, 36); // 0.5 inch margins
 ```
 
 ### Erase / Whiteout
+
+> **Whiteout is not redaction.** `eraseRegion` and `eraseRegions` paint a white
+> rectangle over the region; the text under it stays in the saved file, where
+> search, copy and extraction still find it, and saving warns that it does. To
+> remove content, queue redactions and call `applyRedactionsDestructive`.
 
 ```javascript
 // Erase a single region
@@ -488,7 +505,7 @@ if (success) {
 ```javascript
 const doc = new WasmPdfDocument(bytes);
 
-const [major, minor] = doc.version();
+const { major, minor } = doc.version();
 console.log(`PDF ${major}.${minor}`);
 console.log(`Pages: ${doc.pageCount()}`);
 console.log(`Tagged PDF: ${doc.hasStructureTree()}`);
@@ -511,6 +528,13 @@ using doc = new WasmPdfDocument(bytes);
 // automatically freed when doc goes out of scope
 ```
 
+`close()` releases a document's memory (its reader, its editor and any
+unsaved edits) at once and is idempotent; after it every call on the
+document, and on a page region made from it (`doc.within(...)`), throws a
+`TypeError` saying the handle is closed. A region holds its document: calling
+`free()` on the document releases that handle only, and the document's memory
+goes with its last handle. `WasmPdf` has `close()` too.
+
 ## TypeScript
 
 Type definitions are generated alongside the JS bindings. Import directly:
@@ -527,7 +551,14 @@ const size: number = pdf.size;
 
 ## Error Handling
 
-All methods that can fail throw JavaScript `Error` objects:
+All methods that can fail throw JavaScript `Error` objects carrying `op`, the
+name of the call that failed (`"extractText"`, `"constructor"`), and, for a
+failure inside the library, `code`, the code the C ABI gives the same failure
+(1 invalid argument or wrong password, 2 I/O, 3 a document that does not
+parse, 4 layout analysis, 5 internal, 8 unsupported). A password that does not
+open the document is an `Error` named `PdfAuthenticationError`. An argument the
+call refuses before reading the document, and a call on a closed handle, is a
+`TypeError` with `op` and no `code`:
 
 ```javascript
 try {
@@ -539,7 +570,7 @@ try {
 try {
   doc.extractText(999); // invalid page index
 } catch (e) {
-  console.error(`Extraction failed: ${e.message}`);
+  console.error(`Extraction failed (${e.op}, code ${e.code}): ${e.message}`);
 }
 ```
 
@@ -554,6 +585,7 @@ try {
 | `WasmPdf.fromText(content, title?, author?)` | `WasmPdf` | Create PDF from plain text |
 | `.toBytes()` | `Uint8Array` | Get PDF as bytes |
 | `.size` | `number` | PDF size in bytes (readonly) |
+| `.close()` | `void` | Release the bytes now (idempotent) |
 
 ### WasmPdfDocument (Read, Extract, Edit)
 
@@ -563,7 +595,7 @@ try {
 |--------|---------|-------------|
 | `new WasmPdfDocument(data)` | `WasmPdfDocument` | Load PDF from `Uint8Array` |
 | `.pageCount()` | `number` | Number of pages |
-| `.version()` | `Uint8Array` | PDF version as `[major, minor]` |
+| `.version()` | `{ major, minor }` | PDF version |
 | `.authenticate(password)` | `boolean` | Decrypt an encrypted PDF |
 | `.hasStructureTree()` | `boolean` | Check if Tagged PDF |
 
@@ -630,8 +662,8 @@ try {
 | `.setPageMediaBox(page, llx, lly, urx, ury)` | `void` | Set MediaBox |
 | `.setPageCropBox(page, llx, lly, urx, ury)` | `void` | Set CropBox |
 | `.cropMargins(left, right, top, bottom)` | `void` | Crop all page margins |
-| `.eraseRegion(page, llx, lly, urx, ury)` | `void` | Whiteout a region |
-| `.eraseRegions(page, rects)` | `void` | Whiteout multiple regions |
+| `.eraseRegion(page, llx, lly, urx, ury)` | `void` | Whiteout a region (covers; the text remains in the file) |
+| `.eraseRegions(page, rects)` | `void` | Whiteout multiple regions (covers; the text remains in the file) |
 | `.clearEraseRegions(page)` | `void` | Clear pending erases |
 | `.flattenPageAnnotations(page)` | `void` | Flatten annotations on page |
 | `.flattenAllAnnotations()` | `void` | Flatten all annotations |
@@ -647,7 +679,8 @@ try {
 |--------|---------|-------------|
 | `.saveToBytes()` | `Uint8Array` | Save edited PDF |
 | `.saveEncryptedToBytes(pass, owner?, print?, copy?, modify?, annotate?)` | `Uint8Array` | Save with AES-256 encryption |
-| `.free()` | `void` | Release WASM memory |
+| `.close()` | `void` | Release the document's memory now (idempotent) |
+| `.free()` | `void` | Release this handle |
 
 ## Feature Availability
 
@@ -671,11 +704,17 @@ host-supplied model bytes (no filesystem):
 
 ```sh
 RUSTFLAGS='--cfg getrandom_backend="wasm_js"' \
-  wasm-pack build --target web -- --no-default-features --features wasm-ocr
+  cargo rustc --release --lib --crate-type cdylib --target wasm32-unknown-unknown \
+  --no-default-features --features wasm-ocr
+wasm-bindgen --target web --out-dir pkg/ \
+  target/wasm32-unknown-unknown/release/pdf_oxide.wasm
 ```
 
 ```js
-import init, { WasmOcrEngine, WasmPdfDocument, modelManifest } from "pdf-oxide";
+// The wasm-ocr build is not published to npm (`pdf-oxide-wasm` has no OCR,
+// and `pdf-oxide` is the native Node package): import the module wasm-bindgen
+// wrote to ./pkg above.
+import init, { WasmOcrEngine, WasmPdfDocument, modelManifest } from "./pkg/pdf_oxide.js";
 await init();
 
 // modelManifest() lists the detector + per-language recognizer/dict

@@ -92,7 +92,7 @@ defmodule PdfOxideTest do
     test "element extraction (phase 1)", %{doc: doc} do
       assert {:ok, words} = PdfOxide.extract_words(doc, 0)
       assert is_list(words)
-      assert length(words) > 0
+      assert words != []
       w = hd(words)
       assert is_binary(w.text) and byte_size(w.text) > 0
       assert %PdfOxide.Bbox{} = w.bbox
@@ -104,13 +104,14 @@ defmodule PdfOxideTest do
 
       assert {:ok, chars} = PdfOxide.extract_chars(doc, 0)
       assert is_list(chars)
-      assert length(chars) > 0
+      assert chars != []
       assert is_integer(hd(chars).character)
+      assert is_boolean(hd(chars).synthetic)
       assert %PdfOxide.Bbox{} = hd(chars).bbox
 
       assert {:ok, lines} = PdfOxide.extract_text_lines(doc, 0)
       assert is_list(lines)
-      assert length(lines) > 0
+      assert lines != []
       assert is_binary(hd(lines).text)
       assert is_integer(hd(lines).word_count)
 
@@ -141,7 +142,7 @@ defmodule PdfOxideTest do
     test "search + search_all", %{doc: doc} do
       assert {:ok, results} = PdfOxide.search(doc, 0, "Alpha", false)
       assert is_list(results)
-      assert length(results) > 0
+      assert results != []
       r = hd(results)
       assert r.text =~ "Alpha"
       assert is_integer(r.page) and r.page >= 0
@@ -149,7 +150,7 @@ defmodule PdfOxideTest do
 
       assert {:ok, all} = PdfOxide.search_all(doc, "Alpha", false)
       assert is_list(all)
-      assert length(all) > 0
+      assert all != []
       a = hd(all)
       assert a.text =~ "Alpha"
       assert a.page >= 0
@@ -158,11 +159,11 @@ defmodule PdfOxideTest do
     test "prepare_search + clear_search_index", %{doc: doc} do
       assert :ok = PdfOxide.prepare_search(doc)
       assert {:ok, prepared} = PdfOxide.search_all(doc, "Alpha", false)
-      assert length(prepared) > 0
+      assert prepared != []
 
       assert :ok = PdfOxide.clear_search_index(doc)
       assert {:ok, cleared} = PdfOxide.search_all(doc, "Alpha", false)
-      assert length(cleared) > 0
+      assert cleared != []
     end
 
     test "authenticate returns a bool", %{doc: doc} do
@@ -253,6 +254,31 @@ defmodule PdfOxideTest do
       :ok = PdfOxide.close(doc)
     end
 
+    test "a named destination resolves a named link" do
+      assert {:ok, db} = PdfOxide.builder()
+      assert {:ok, page} = PdfOxide.builder_page(db, 595, 842)
+      assert :ok = PdfOxide.page_font(page, "Helvetica", 12)
+      assert :ok = PdfOxide.page_text(page, "Go to the start")
+      assert :ok = PdfOxide.page_link_named(page, "start")
+      assert :ok = PdfOxide.page_done(page)
+      assert :ok = PdfOxide.builder_named_destination(db, "start", 0)
+      assert {:ok, bytes} = PdfOxide.builder_build(db)
+      assert bytes =~ "/Dests"
+      assert bytes =~ "(start)"
+      :ok = PdfOxide.builder_close(db)
+    end
+
+    test "a named link without its destination fails the build" do
+      assert {:ok, db} = PdfOxide.builder()
+      assert {:ok, page} = PdfOxide.builder_page(db, 595, 842)
+      assert :ok = PdfOxide.page_font(page, "Helvetica", 12)
+      assert :ok = PdfOxide.page_text(page, "Dangling")
+      assert :ok = PdfOxide.page_link_named(page, "missing")
+      assert :ok = PdfOxide.page_done(page)
+      assert {:error, _} = PdfOxide.builder_build(db)
+      :ok = PdfOxide.builder_close(db)
+    end
+
     test "letter_page + a few fluent ops, then save to disk" do
       assert {:ok, db} = PdfOxide.builder()
       assert {:ok, page} = PdfOxide.builder_letter_page(db)
@@ -337,20 +363,9 @@ defmodule PdfOxideTest do
     # No real PKCS#12 cert or TSA network is available, so each wrapper is
     # invoked with empty/minimal inputs and must either return or raise — the
     # goal is that every phase-6 wrapper is exercised, not that crypto succeeds.
-    defp returns_or_raises(fun) do
-      try do
-        fun.()
-        :ok
-      rescue
-        _ -> :ok
-      catch
-        _, _ -> :ok
-      end
-    end
-
     test "certificate loaders + accessors" do
-      assert :ok = returns_or_raises(fn -> PdfOxide.certificate_from_bytes(<<0, 1, 2>>, "") end)
-      assert :ok = returns_or_raises(fn -> PdfOxide.certificate_from_pem("", "") end)
+      assert {:error, 3} = PdfOxide.certificate_from_bytes(<<0, 1, 2>>, "")
+      assert {:error, 3} = PdfOxide.certificate_from_pem("", "")
 
       case PdfOxide.certificate_from_pem("", "") do
         {:ok, cert} ->
@@ -385,8 +400,24 @@ defmodule PdfOxideTest do
       end
     end
 
+    test "a bare TSTInfo parses but cannot be verified: an error, not a failed check" do
+      # A TSTInfo with no CMS wrapper (genTime 2023-06-07 11:26:26 UTC) carries no TSA
+      # signature, so verify has no verdict to give.
+      hex =
+        "3081B302010106042A0304013031300D060960864801650304020105000420" <>
+          "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD" <>
+          "020104180F32303233303630373131323632365A300A020101800201F4810164" <>
+          "0101FF0208314CFCE4E0651827A048A4463044310B30090603550406130255533113" <>
+          "301106035504080C0A536F6D652D5374617465310D300B060355040A0C04546573" <>
+          "743111300F06035504030C085465737420545341"
+
+      assert {:ok, ts} = PdfOxide.timestamp_parse(Base.decode16!(hex))
+      assert {:error, 8} = PdfOxide.timestamp_verify(ts)
+      assert :ok = PdfOxide.timestamp_close(ts)
+    end
+
     test "timestamp parse + accessors" do
-      assert :ok = returns_or_raises(fn -> PdfOxide.timestamp_parse(<<0, 1, 2, 3>>) end)
+      assert {:error, 3} = PdfOxide.timestamp_parse(<<0, 1, 2, 3>>)
 
       case PdfOxide.timestamp_parse(<<0, 1, 2, 3>>) do
         {:ok, ts} ->
@@ -406,19 +437,14 @@ defmodule PdfOxideTest do
     end
 
     test "tsa client wrappers" do
-      assert :ok =
-               returns_or_raises(fn ->
-                 PdfOxide.tsa_client("http://localhost:0/tsa", timeout: 1)
-               end)
+      assert {:ok, %PdfOxide.TsaClient{}} =
+               PdfOxide.tsa_client("http://localhost:0/tsa", timeout: 1)
 
       case PdfOxide.tsa_client("http://localhost:0/tsa", timeout: 1) do
         {:ok, client} ->
-          _ = returns_or_raises(fn -> PdfOxide.tsa_request_timestamp(client, <<1, 2, 3>>) end)
+          assert {:error, 2} = PdfOxide.tsa_request_timestamp(client, <<1, 2, 3>>)
 
-          _ =
-            returns_or_raises(fn ->
-              PdfOxide.tsa_request_timestamp_hash(client, <<1, 2, 3>>, 0)
-            end)
+          assert {:error, 2} = PdfOxide.tsa_request_timestamp_hash(client, <<1, 2, 3>>, 0)
 
           assert :ok = PdfOxide.tsa_close(client)
 
@@ -461,17 +487,6 @@ defmodule PdfOxideTest do
 
   # ── phase 7: barcodes / OCR / render variants / redaction / constructors /
   # page getters / timestamp ─────────────────────────────────────────────────
-  defp returns_or_raises_7(fun) do
-    try do
-      fun.()
-      :ok
-    rescue
-      _ -> :ok
-    catch
-      _, _ -> :ok
-    end
-  end
-
   describe "barcodes (phase 7)" do
     test "generate_qr_code -> data/format/png/svg" do
       assert {:ok, bc} = PdfOxide.generate_qr_code("hello-qr", 1, 256)
@@ -621,6 +636,21 @@ defmodule PdfOxideTest do
       assert {:error, _} = PdfOxide.from_image("/nonexistent/nope.png")
     end
 
+    test "embedded_images reports each image's bbox, rotation and matrix" do
+      {:ok, bc} = PdfOxide.generate_qr_code("placement", 1, 256)
+      {:ok, png} = PdfOxide.barcode_png(bc, 128)
+      {:ok, pdf} = PdfOxide.from_image_bytes(png)
+      {:ok, bytes} = PdfOxide.to_bytes(pdf)
+      {:ok, doc} = PdfOxide.open_from_bytes(bytes)
+
+      assert {:ok, [%PdfOxide.Image{} = img | _]} = PdfOxide.embedded_images(doc, 0)
+      assert %PdfOxide.Bbox{x: x, y: y, width: w, height: h} = img.bbox
+      assert Enum.all?([x, y, w, h], &is_float/1)
+      assert is_integer(img.rotation)
+      assert length(img.matrix) == 6
+      assert Enum.all?(img.matrix, &is_float/1)
+    end
+
     # from_html_css builds where the html-render path is available, else errors
     # (e.g. no default font in this cdylib). Either outcome exercises the wrapper.
     test "from_html_css produces a PDF or errors" do
@@ -665,7 +695,9 @@ defmodule PdfOxideTest do
     # OCR needs model files and add_timestamp needs a live TSA; we have neither,
     # so each wrapper is invoked with minimal inputs and must return or raise.
     test "ocr engine + page wrappers" do
-      assert :ok = returns_or_raises_7(fn -> PdfOxide.ocr_engine("", "", "") end)
+      # Invalid arguments, or unsupported in a build without OCR.
+      assert {:error, code} = PdfOxide.ocr_engine("", "", "")
+      assert code in [1, 8]
 
       {:ok, doc} = PdfOxide.open_from_bytes(sample_pdf())
       needs = PdfOxide.ocr_page_needs_ocr(doc, 0)
@@ -680,12 +712,9 @@ defmodule PdfOxideTest do
       PdfOxide.close(doc)
     end
 
-    test "add_timestamp returns or raises with empty TSA url" do
-      assert :ok =
-               returns_or_raises_7(fn -> PdfOxide.add_timestamp(sample_pdf(), 0, "") end)
-
-      result = PdfOxide.add_timestamp(sample_pdf(), 0, "")
-      assert match?({:ok, _}, result) or match?({:error, _}, result)
+    test "add_timestamp with an empty TSA url is refused" do
+      assert {:error, code} = PdfOxide.add_timestamp(sample_pdf(), 0, "")
+      assert code in [1, 8]
     end
   end
 
@@ -699,19 +728,17 @@ defmodule PdfOxideTest do
       {:ok, doc: doc}
     end
 
-    defp ok_or_error(result), do: match?({:ok, _}, result) or match?({:error, _}, result)
-
     test "office: open_from_*_bytes return or error on non-office bytes" do
       junk = sample_pdf()
-      assert ok_or_error(PdfOxide.open_from_docx_bytes(junk))
-      assert ok_or_error(PdfOxide.open_from_pptx_bytes(junk))
-      assert ok_or_error(PdfOxide.open_from_xlsx_bytes(junk))
+      assert {:error, 1} = PdfOxide.open_from_docx_bytes(junk)
+      assert {:error, 1} = PdfOxide.open_from_pptx_bytes(junk)
+      assert {:error, 1} = PdfOxide.open_from_xlsx_bytes(junk)
     end
 
     test "office: to_docx/pptx/xlsx return bytes or error", %{doc: doc} do
-      assert ok_or_error(PdfOxide.to_docx(doc))
-      assert ok_or_error(PdfOxide.to_pptx(doc))
-      assert ok_or_error(PdfOxide.to_xlsx(doc))
+      assert {:ok, <<_, _::binary>>} = PdfOxide.to_docx(doc)
+      assert {:ok, <<_, _::binary>>} = PdfOxide.to_pptx(doc)
+      assert {:ok, <<_, _::binary>>} = PdfOxide.to_xlsx(doc)
     end
 
     test "in-rect: text/words/lines/tables/images", %{doc: doc} do
@@ -729,93 +756,116 @@ defmodule PdfOxideTest do
     end
 
     test "auto extraction + classification", %{doc: doc} do
-      assert ok_or_error(PdfOxide.extract_text_auto(doc, 0))
-      assert ok_or_error(PdfOxide.extract_all_text(doc))
-      assert ok_or_error(PdfOxide.extract_page_auto(doc, 0))
-      assert ok_or_error(PdfOxide.extract_page_auto(doc, 0, ""))
-      assert ok_or_error(PdfOxide.classify_page(doc, 0))
-      assert ok_or_error(PdfOxide.classify_document(doc))
+      assert {:ok, <<"Coverage Doc", _::binary>>} = PdfOxide.extract_text_auto(doc, 0)
+      assert {:ok, <<"Coverage Doc", _::binary>>} = PdfOxide.extract_all_text(doc)
+
+      assert {:ok, <<(~s({"page":0,"kind":"text_layer")), _::binary>>} =
+               PdfOxide.extract_page_auto(doc, 0)
+
+      assert {:ok, <<(~s({"page":0,"kind":"text_layer")), _::binary>>} =
+               PdfOxide.extract_page_auto(doc, 0, "")
+
+      assert {:ok, <<(~s({"page":0,"kind":"text_layer")), _::binary>>} =
+               PdfOxide.classify_page(doc, 0)
+
+      assert {:ok, <<(~s({"pages":["text_layer"])), _::binary>>} = PdfOxide.classify_document(doc)
     end
 
     test "header/footer/artifact erase + remove", %{doc: doc} do
-      assert ok_or_error(PdfOxide.erase_header(doc, 0))
-      assert ok_or_error(PdfOxide.erase_footer(doc, 0))
-      assert ok_or_error(PdfOxide.erase_artifacts(doc, 0))
-      assert ok_or_error(PdfOxide.remove_headers(doc))
-      assert ok_or_error(PdfOxide.remove_footers(doc, 0.5))
-      assert ok_or_error(PdfOxide.remove_artifacts(doc, 0.5))
+      assert {:ok, 0} = PdfOxide.erase_header(doc, 0)
+      assert {:ok, 0} = PdfOxide.erase_footer(doc, 0)
+      assert {:ok, 0} = PdfOxide.erase_artifacts(doc, 0)
+      assert {:ok, 0} = PdfOxide.remove_headers(doc)
+      assert {:ok, 0} = PdfOxide.remove_footers(doc, 0.5)
+      assert {:ok, 0} = PdfOxide.remove_artifacts(doc, 0.5)
     end
 
     test "forms: fields (empty list ok) + import/export", %{doc: doc} do
       assert {:ok, fields} = PdfOxide.form_fields(doc)
       assert is_list(fields)
       assert Enum.all?(fields, &match?(%PdfOxide.FormField{}, &1))
-      assert ok_or_error(PdfOxide.export_form_data_to_bytes(doc))
-      assert ok_or_error(PdfOxide.export_form_data_to_bytes(doc, 1))
-      assert ok_or_error(PdfOxide.import_form_data(doc, "/nonexistent/data.fdf"))
-      assert ok_or_error(PdfOxide.form_import_from_file(doc, "/nonexistent/data.fdf"))
+      assert {:ok, <<"%FDF", _::binary>>} = PdfOxide.export_form_data_to_bytes(doc)
+      assert {:ok, <<"<?xml", _::binary>>} = PdfOxide.export_form_data_to_bytes(doc, 1)
 
       {:ok, ed} = PdfOxide.open_editor_from_bytes(sample_pdf())
-      assert ok_or_error(PdfOxide.import_fdf_bytes(ed, <<>>))
-      assert ok_or_error(PdfOxide.import_xfdf_bytes(ed, <<>>))
+      # An editor imports form data; bytes that are not FDF/XFDF are a parse error.
+      assert {:error, 3} = PdfOxide.import_fdf_bytes(ed, <<>>)
+      assert {:error, 3} = PdfOxide.import_xfdf_bytes(ed, <<>>)
+
+      fdf = "%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [ << /T (unknown) /V (x) >> ] >> >>\nendobj\n"
+      assert {:ok, 0} = PdfOxide.import_fdf_bytes(ed, fdf)
+
+      xfdf =
+        ~s(<xfdf xmlns="http://ns.adobe.com/xfdf/"><fields><field name="unknown"><value>x</value></field></fields></xfdf>)
+
+      assert {:ok, 0} = PdfOxide.import_xfdf_bytes(ed, xfdf)
     end
 
     test "document structure / metadata", %{doc: doc} do
-      assert ok_or_error(PdfOxide.outline(doc))
-      assert ok_or_error(PdfOxide.page_labels(doc))
-      assert ok_or_error(PdfOxide.xmp_metadata(doc))
-      assert ok_or_error(PdfOxide.source_bytes(doc))
+      assert {:ok, "[]"} = PdfOxide.outline(doc)
+      assert {:ok, <<"[", _::binary>>} = PdfOxide.page_labels(doc)
+      assert {:ok, "{}"} = PdfOxide.xmp_metadata(doc)
+      assert {:ok, info} = PdfOxide.document_info(doc)
+
+      assert Enum.sort(Map.keys(info)) ==
+               Enum.sort([
+                 :title,
+                 :author,
+                 :subject,
+                 :keywords,
+                 :creator,
+                 :producer,
+                 :creation_date,
+                 :modification_date
+               ])
+
+      assert {:ok, <<"%PDF", _::binary>>} = PdfOxide.source_bytes(doc)
       assert is_boolean(PdfOxide.has_xfa?(doc))
-      assert ok_or_error(PdfOxide.plan_split_by_bookmarks(doc))
+      assert {:error, 1} = PdfOxide.plan_split_by_bookmarks(doc)
     end
 
     test "pdf_page_count on a built Pdf" do
       {:ok, pdf} = PdfOxide.from_markdown("# c\n\nx\n")
-      assert ok_or_error(PdfOxide.pdf_page_count(pdf))
+      assert {:ok, 1} = PdfOxide.pdf_page_count(pdf)
     end
 
     test "doc-level signatures (no cert): count/verify/timestamp/dss", %{doc: doc} do
-      assert ok_or_error(PdfOxide.signature_count(doc))
-      assert ok_or_error(PdfOxide.signature(doc, 0))
-      assert ok_or_error(PdfOxide.verify_all_signatures(doc))
-      assert ok_or_error(PdfOxide.document_has_timestamp?(doc))
-      assert ok_or_error(PdfOxide.document_dss(doc))
+      assert {:ok, 0} = PdfOxide.signature_count(doc)
+      assert {:error, 1} = PdfOxide.signature(doc, 0)
+      assert {:ok, -1} = PdfOxide.verify_all_signatures(doc)
+      assert {:ok, false} = PdfOxide.document_has_timestamp?(doc)
+      assert {:ok, nil} = PdfOxide.document_dss(doc)
     end
 
-    test "sign wrapper exists and errors without a real cert", %{doc: doc} do
-      assert function_exported?(PdfOxide, :sign, 4)
-      {:ok, cert} = wrap_or_skip_cert()
-
-      if cert do
-        assert ok_or_error(PdfOxide.sign(doc, cert, "r", "l"))
-      else
-        :ok
-      end
+    test "sign with the repo test certificate", %{doc: doc} do
+      p12 = File.read!(Path.join(__DIR__, "../../tests/fixtures/test_signing.p12"))
+      assert {:ok, cert} = PdfOxide.certificate_from_bytes(p12, "testpass")
+      assert {:ok, 0} = PdfOxide.sign(doc, cert, "r", "l")
     end
 
     test "annotation extras (empty page -> error) + to_json", %{doc: doc} do
-      assert ok_or_error(PdfOxide.annotation_color(doc, 0, 0))
-      assert ok_or_error(PdfOxide.annotation_creation_date(doc, 0, 0))
-      assert ok_or_error(PdfOxide.annotation_modification_date(doc, 0, 0))
-      assert ok_or_error(PdfOxide.annotation_hidden?(doc, 0, 0))
-      assert ok_or_error(PdfOxide.annotation_marked_deleted?(doc, 0, 0))
-      assert ok_or_error(PdfOxide.annotation_printable?(doc, 0, 0))
-      assert ok_or_error(PdfOxide.annotation_read_only?(doc, 0, 0))
-      assert ok_or_error(PdfOxide.link_annotation_uri(doc, 0, 0))
-      assert ok_or_error(PdfOxide.text_annotation_icon_name(doc, 0, 0))
-      assert ok_or_error(PdfOxide.highlight_quad_points_count(doc, 0, 0))
-      assert ok_or_error(PdfOxide.highlight_quad_point(doc, 0, 0, 0))
-      assert ok_or_error(PdfOxide.annotations_to_json(doc, 0))
+      assert {:error, 6} = PdfOxide.annotation_color(doc, 0, 0)
+      assert {:error, 6} = PdfOxide.annotation_creation_date(doc, 0, 0)
+      assert {:error, 6} = PdfOxide.annotation_modification_date(doc, 0, 0)
+      assert {:error, 6} = PdfOxide.annotation_hidden?(doc, 0, 0)
+      assert {:error, 6} = PdfOxide.annotation_marked_deleted?(doc, 0, 0)
+      assert {:error, 6} = PdfOxide.annotation_printable?(doc, 0, 0)
+      assert {:error, 6} = PdfOxide.annotation_read_only?(doc, 0, 0)
+      assert {:error, 6} = PdfOxide.link_annotation_uri(doc, 0, 0)
+      assert {:error, 6} = PdfOxide.text_annotation_icon_name(doc, 0, 0)
+      assert {:error, 6} = PdfOxide.highlight_quad_points_count(doc, 0, 0)
+      assert {:error, 6} = PdfOxide.highlight_quad_point(doc, 0, 0, 0)
+      assert {:ok, "[]"} = PdfOxide.annotations_to_json(doc, 0)
     end
 
     test "element accessors + elements_to_json", %{doc: doc} do
       assert {:ok, elems} = PdfOxide.page_elements(doc, 0)
       assert {:ok, n} = PdfOxide.element_count(elems)
       assert is_integer(n)
-      assert ok_or_error(PdfOxide.element_type(elems, 0))
-      assert ok_or_error(PdfOxide.element_text(elems, 0))
-      assert ok_or_error(PdfOxide.element_rect(elems, 0))
-      assert ok_or_error(PdfOxide.element_page_rect(elems, 0))
+      assert {:ok, "text"} = PdfOxide.element_type(elems, 0)
+      assert {:ok, "Coverage Doc"} = PdfOxide.element_text(elems, 0)
+      assert {:ok, %PdfOxide.Bbox{}} = PdfOxide.element_rect(elems, 0)
+      assert {:ok, %PdfOxide.Bbox{}} = PdfOxide.element_page_rect(elems, 0)
 
       # The sample is upright text, so the page-space rect is the run rect.
       case PdfOxide.element_rect(elems, 0) do
@@ -823,32 +873,38 @@ defmodule PdfOxideTest do
         {:error, _} -> :ok
       end
 
-      assert ok_or_error(PdfOxide.elements_to_json(elems))
+      assert {:ok, <<(~s([{"type":"text")), _::binary>>} = PdfOxide.elements_to_json(elems)
       PdfOxide.element_list_close(elems)
     end
 
     test "font_size + fonts_to_json + search_results_to_json", %{doc: doc} do
-      assert ok_or_error(PdfOxide.font_size(doc, 0, 0))
-      assert ok_or_error(PdfOxide.fonts_to_json(doc, 0))
-      assert ok_or_error(PdfOxide.search_results_to_json(doc, "Alpha"))
-      assert ok_or_error(PdfOxide.search_results_to_json(doc, "Alpha", true))
+      assert {:ok, size} = PdfOxide.font_size(doc, 0, 0)
+      assert is_float(size)
+      assert {:ok, <<(~s([{"name":")), _::binary>>} = PdfOxide.fonts_to_json(doc, 0)
+
+      assert {:ok, <<(~s([{"text":"Alpha")), _::binary>>} =
+               PdfOxide.search_results_to_json(doc, "Alpha")
+
+      assert {:ok, <<(~s([{"text":"Alpha")), _::binary>>} =
+               PdfOxide.search_results_to_json(doc, "Alpha", true)
     end
 
     test "crypto / FIPS" do
       assert {:ok, prov} = PdfOxide.crypto_active_provider()
       assert is_binary(prov)
-      assert ok_or_error(PdfOxide.crypto_cbom())
-      assert ok_or_error(PdfOxide.crypto_inventory())
-      assert ok_or_error(PdfOxide.crypto_policy())
+      assert {:ok, <<(~s({"bomFormat":"CycloneDX")), _::binary>>} = PdfOxide.crypto_cbom()
+      assert {:ok, _inventory} = PdfOxide.crypto_inventory()
+      assert {:ok, _policy} = PdfOxide.crypto_policy()
       assert is_integer(PdfOxide.crypto_fips_available())
       assert is_integer(PdfOxide.crypto_use_fips())
       assert is_integer(PdfOxide.crypto_set_policy("default"))
     end
 
     test "models / config" do
-      assert ok_or_error(PdfOxide.model_manifest())
+      assert {:ok, <<"{", _::binary>>} = PdfOxide.model_manifest()
       assert is_integer(PdfOxide.prefetch_available())
-      assert ok_or_error(PdfOxide.prefetch_models(""))
+      assert {:ok, path} = PdfOxide.prefetch_models("")
+      assert is_binary(path)
       assert is_integer(PdfOxide.set_max_ops_per_stream(1_000_000))
       assert is_integer(PdfOxide.set_preserve_unmapped_glyphs(0))
     end
@@ -860,6 +916,34 @@ defmodule PdfOxideTest do
 
     # A cert is unavailable here; return nil so sign/4 is only invoked when one
     # can actually be constructed.
-    defp wrap_or_skip_cert, do: {:ok, nil}
+  end
+
+  describe "viewer settings and open action" do
+    @fixtures Path.expand("../../tests/fixtures", __DIR__)
+
+    test "viewer_settings reads the catalog entries" do
+      assert {:ok, doc} = PdfOxide.open(Path.join(@fixtures, "viewer_settings_open_action.pdf"))
+      assert {:ok, s} = PdfOxide.viewer_settings(doc)
+      assert s["page_mode"] == "UseOutlines"
+      assert s["page_layout"] == "TwoColumnLeft"
+      assert s["preferences"]["hide_toolbar"] == true
+      assert s["preferences"]["right_to_left"] == true
+      :ok = PdfOxide.close(doc)
+    end
+
+    test "open_action is the destination the document opens at, or nil" do
+      assert {:ok, doc} = PdfOxide.open(Path.join(@fixtures, "viewer_settings_open_action.pdf"))
+
+      assert {:ok,
+              %{
+                "kind" => "destination",
+                "destination" => %{"type" => "explicit", "page" => 0, "fit" => "Fit"}
+              }} = PdfOxide.open_action(doc)
+
+      :ok = PdfOxide.close(doc)
+      assert {:ok, simple} = PdfOxide.open(Path.join(@fixtures, "simple.pdf"))
+      assert {:ok, nil} = PdfOxide.open_action(simple)
+      :ok = PdfOxide.close(simple)
+    end
   end
 end

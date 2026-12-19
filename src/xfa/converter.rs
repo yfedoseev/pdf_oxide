@@ -213,9 +213,11 @@ impl XfaConverter {
         for field in &xfa_page.fields {
             // Calculate field position
             let x = field.x.unwrap_or(self.options.margin_left);
-            let y = field.y.unwrap_or(y_position);
             let w = field.width.unwrap_or(self.options.default_field_width);
             let h = field.height.unwrap_or(self.options.default_field_height);
+            // XFA measures `y` down from the top of the page to the field's
+            // top edge; PDF measures up from the bottom to its bottom edge.
+            let y = field.y.map_or(y_position, |top| height - top - h);
 
             let rect = Rect::new(x, y, w, h);
 
@@ -275,9 +277,13 @@ impl XfaConverter {
         for field in fields {
             // Calculate field position
             let x = field.x.unwrap_or(self.options.margin_left);
-            let y = field.y.unwrap_or(y_position);
             let w = field.width.unwrap_or(self.options.default_field_width);
             let h = field.height.unwrap_or(self.options.default_field_height);
+            // XFA measures `y` down from the top of the page to the field's
+            // top edge; PDF measures up from the bottom to its bottom edge.
+            let y = field
+                .y
+                .map_or(y_position, |top| self.options.page_height - top - h);
 
             let rect = Rect::new(x, y, w, h);
 

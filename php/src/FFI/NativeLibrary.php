@@ -45,6 +45,14 @@ class NativeLibrary
     }
 
     /**
+     * Whether the native library is loaded, without loading it.
+     */
+    public static function isLoaded(): bool
+    {
+        return self::$ffi !== null;
+    }
+
+    /**
      * Shutdown hook: drop the cached FFI instance so PHP's GC can
      * unmap the dlopen'd cdylib before request teardown. Idempotent;
      * safe to call from `register_shutdown_function`.
@@ -81,14 +89,56 @@ class NativeLibrary
 
         try {
             $header = file_get_contents($headerPath);
-            return FFI::cdef($header, $libraryPath);
+            $ffi = FFI::cdef($header, $libraryPath);
         } catch (\FFI\Exception $e) {
+            // The default ffi.enable=preload allows FFI::cdef only in the CLI.
+            $hint = str_contains($e->getMessage(), 'ffi.enable')
+                ? ' Set ffi.enable=true in the php.ini of this SAPI (php-fpm, mod_php, ...);'
+                    . ' the default "preload" allows FFI::cdef only in the CLI.'
+                : '';
             throw new RuntimeException(
-                "Failed to load PDF Oxide library: " . $e->getMessage(),
+                "Failed to load PDF Oxide library: " . $e->getMessage() . $hint,
                 0,
                 $e
             );
         }
+
+        $mismatch = self::versionMismatch(self::loadedVersion($ffi), $libraryPath);
+        if ($mismatch !== null) {
+            throw new RuntimeException($mismatch);
+        }
+        return $ffi;
+    }
+
+    /** The version the loaded library reports (`pdf_oxide_version()`). */
+    private static function loadedVersion(FFI $ffi): string
+    {
+        /** @var mixed $ptr */
+        $ptr = $ffi->pdf_oxide_version();
+        if ($ptr === null) {
+            return '(unknown)';
+        }
+        $version = FFI::string($ptr);
+        $ffi->free_string($ptr);
+        return $version;
+    }
+
+    /**
+     * Why the library at `$path` cannot be used with this package, or null.
+     * A library of another version (an exported development build in
+     * PDF_OXIDE_LIB_PATH or PDF_OXIDE_LIB_DIR, a stale system copy) does not
+     * match the header this package binds, so it is refused rather than
+     * called.
+     */
+    private static function versionMismatch(string $loaded, string $path): ?string
+    {
+        $expected = \PdfOxide\Pdf::VERSION;
+        if ($loaded === $expected) {
+            return null;
+        }
+        return "The pdf_oxide native library at {$path} is version {$loaded}, but this package is "
+            . "version {$expected}. Point PDF_OXIDE_LIB_PATH or PDF_OXIDE_LIB_DIR at a {$expected} "
+            . 'library, or unset them to use the one the package installed.';
     }
 
     /**
@@ -98,10 +148,9 @@ class NativeLibrary
     {
         // Try multiple locations
         $candidates = [
-            // Relative to this file (in-tree dev / composer-installed)
+            // Relative to this file: `<package-root>/include/` (the split
+            // package a consumer installs, or `php/` in a checkout)
             __DIR__ . '/../../include/pdf_oxide.h',
-            // Composer vendor directory — package name `oxide/pdf-oxide`
-            dirname(__DIR__, 3) . '/vendor/oxide/pdf-oxide/include/pdf_oxide.h',
             // Installed in /usr/include
             '/usr/include/pdf_oxide.h',
             '/usr/local/include/pdf_oxide.h',
@@ -128,69 +177,216 @@ class NativeLibrary
         $platform = self::detectPlatform();
         $libName = self::getLibraryName($platform);
 
-        // Search paths in order of preference
-        $searchPaths = self::getSearchPaths($platform);
+        $fromEnvironment = self::libraryFromEnvironment($libName);
+        if ($fromEnvironment !== null) {
+            return $fromEnvironment;
+        }
+
+        // The package's copy, a source checkout's build, then the system.
+        $searchPaths = self::searchOrder($platform);
 
         foreach ($searchPaths as $basePath) {
             $fullPath = rtrim($basePath, '/') . '/' . $libName;
             if (file_exists($fullPath) && is_readable($fullPath)) {
-                return realpath($fullPath);
+                return (string) realpath($fullPath);
             }
         }
 
-        // Try the platform-specific compiled path
-        $compiledPath = dirname(__DIR__, 3) . '/target/release/' . $libName;
-        if (file_exists($compiledPath) && is_readable($compiledPath)) {
-            return realpath($compiledPath);
-        }
-
-        // Lazy fallback: Composer does NOT fire dependency-level
-        // post-install-cmd hooks, so end users of
-        // `composer require oxide/pdf-oxide` never trigger
-        // scripts/download-native-lib.php automatically. Detect the
-        // miss on first use and invoke the downloader once. Opt out
-        // with PDF_OXIDE_AUTO_DOWNLOAD=0 (e.g. air-gapped envs).
-        if (getenv('PDF_OXIDE_AUTO_DOWNLOAD') !== '0' && self::attemptLazyDownload()) {
-            $platformKey = self::detectPlatformKey($platform);
-            $stagedPath = dirname(__DIR__, 3) . '/lib/' . $platformKey . '/' . $libName;
-            if (file_exists($stagedPath) && is_readable($stagedPath)) {
-                return realpath($stagedPath);
+        // First-use fallback for installs where the package's Composer plugin
+        // did not run (plugins not allowed, `--no-plugins`, `--no-scripts`):
+        // run the same downloading, verifying installer once. Opt out with
+        // PDF_OXIDE_SKIP_DOWNLOAD=1, the switch the installer reads too (e.g.
+        // air-gapped hosts). CLI only: under a web SAPI PHP_BINARY is not a
+        // CLI interpreter that can run it.
+        $downloadReport = '';
+        $skipDownload = self::downloadIsSkipped();
+        if ($skipDownload) {
+            $downloadReport = "\nPDF_OXIDE_SKIP_DOWNLOAD=1 is set, so it was not downloaded.\n";
+        } elseif (PHP_SAPI === 'cli') {
+            [$downloaded, $downloadReport] = self::attemptLazyDownload();
+            if ($downloaded) {
+                $platformKey = self::detectPlatformKey($platform);
+                $stagedPath = dirname(__DIR__, 2) . '/lib/' . $platformKey . '/' . $libName;
+                if (file_exists($stagedPath) && is_readable($stagedPath)) {
+                    return (string) realpath($stagedPath);
+                }
             }
         }
 
         throw new RuntimeException(
             sprintf(
-                'PDF Oxide library not found for %s. Searched paths: %s. '
-                . 'Run `php vendor/oxide/pdf-oxide/php/scripts/download-native-lib.php` '
-                . 'to fetch the prebuilt cdylib for your platform.',
+                'PDF Oxide library not found for %s. Searched paths: %s.%s '
+                . 'Run `php vendor/oxide/pdf-oxide/scripts/download-native-lib.php` '
+                . 'to fetch and verify the prebuilt library for your platform, '
+                . 'or set PDF_OXIDE_LIB_PATH to a library you built (or PDF_OXIDE_LIB_DIR to its directory).',
                 $platform,
-                implode(', ', $searchPaths)
+                implode(', ', $searchPaths),
+                $downloadReport === '' || $skipDownload
+                    ? $downloadReport
+                    : "\nThe first-use download failed (full report on STDERR):\n" . $downloadReport . "\n"
             )
         );
     }
 
     /**
-     * Run the bundled downloader script in-process. Returns true if
-     * the script exited 0 (download succeeded), false otherwise.
-     * Output is suppressed unless PDF_OXIDE_DEBUG=1 is set.
+     * The library the environment names, in the order every binding reads it:
+     * `PDF_OXIDE_LIB_PATH` (the file; an error when it is not a readable
+     * file), then `PDF_OXIDE_LIB_DIR` (a directory holding `$libName`).
+     * `PDF_OXIDE_CDYLIB_PATH`, the former name of the first, is read only when
+     * `PDF_OXIDE_LIB_PATH` is unset, with a deprecation notice.
+     *
+     * @throws RuntimeException when a named file is missing
      */
-    private static function attemptLazyDownload(): bool
+    private static function libraryFromEnvironment(string $libName): ?string
+    {
+        $path = getenv('PDF_OXIDE_LIB_PATH');
+        $name = 'PDF_OXIDE_LIB_PATH';
+        $former = getenv('PDF_OXIDE_CDYLIB_PATH');
+        $former = is_string($former) ? $former : '';
+        if (!is_string($path) || $path === '') {
+            $path = $former;
+            $name = 'PDF_OXIDE_CDYLIB_PATH';
+            if ($path !== '') {
+                self::warnOnce('PDF_OXIDE_CDYLIB_PATH is deprecated; set PDF_OXIDE_LIB_PATH instead.');
+            }
+        } elseif ($former !== '' && $former !== $path) {
+            self::warnOnce(
+                "PDF_OXIDE_CDYLIB_PATH ({$former}) differs from PDF_OXIDE_LIB_PATH ({$path}); "
+                . 'PDF_OXIDE_LIB_PATH wins. Unset PDF_OXIDE_CDYLIB_PATH.'
+            );
+        }
+        if ($path !== '') {
+            if (!is_file($path) || !is_readable($path)) {
+                throw new RuntimeException("{$name} is set to {$path}, which is not a readable file.");
+            }
+            return (string) realpath($path);
+        }
+        $dir = getenv('PDF_OXIDE_LIB_DIR');
+        if (is_string($dir) && $dir !== '') {
+            $candidate = rtrim($dir, '/\\') . DIRECTORY_SEPARATOR . $libName;
+            if (is_file($candidate) && is_readable($candidate)) {
+                return (string) realpath($candidate);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Whether the package may not download the native library:
+     * `PDF_OXIDE_SKIP_DOWNLOAD`, `1`/`true` to skip and `0`/`false` to
+     * download. When it is unset, the former first-use-only switch
+     * `PDF_OXIDE_AUTO_DOWNLOAD=0` (deprecated) skips. Any other value of
+     * either is an error rather than a guess.
+     *
+     * @throws RuntimeException on a value that is not one of those
+     */
+    private static function downloadIsSkipped(): bool
+    {
+        $skip = self::switchValue('PDF_OXIDE_SKIP_DOWNLOAD', getenv('PDF_OXIDE_SKIP_DOWNLOAD'));
+        $auto = self::switchValue('PDF_OXIDE_AUTO_DOWNLOAD', getenv('PDF_OXIDE_AUTO_DOWNLOAD'));
+        if ($skip !== null) {
+            if ($auto !== null && $auto === $skip) {
+                self::warnOnce(
+                    'PDF_OXIDE_AUTO_DOWNLOAD (deprecated) disagrees with PDF_OXIDE_SKIP_DOWNLOAD; '
+                    . 'PDF_OXIDE_SKIP_DOWNLOAD wins. Unset PDF_OXIDE_AUTO_DOWNLOAD.'
+                );
+            }
+            return $skip;
+        }
+        if ($auto !== null) {
+            self::warnOnce('PDF_OXIDE_AUTO_DOWNLOAD is deprecated; set PDF_OXIDE_SKIP_DOWNLOAD=1 instead.');
+            return !$auto;
+        }
+        return false;
+    }
+
+    /**
+     * A boolean switch: true for `1`/`true`, false for `0`/`false`, null
+     * when unset or empty.
+     *
+     * @param string|false $raw the variable's value, as getenv() returns it
+     * @throws RuntimeException on any other value
+     */
+    private static function switchValue(string $name, string|false $raw): ?bool
+    {
+        if ($raw === false || trim($raw) === '') {
+            return null;
+        }
+        $value = strtolower(trim($raw));
+        if ($value === '1' || $value === 'true') {
+            return true;
+        }
+        if ($value === '0' || $value === 'false') {
+            return false;
+        }
+        throw new RuntimeException("{$name} is set to {$raw}; use 1 or true, or 0 or false.");
+    }
+
+    /**
+     * Raise a deprecation notice once. The record of what was raised is kept
+     * in memory only: in the CLI that is once per process; under php-fpm or
+     * mod_php, where PHP clears static state after every request, it is once
+     * per request, or once per server when APCu is enabled. Nothing is
+     * written to disk.
+     */
+    private static function warnOnce(string $message): void
+    {
+        static $emitted = [];
+        $key = 'pdf_oxide:notice:' . md5($message);
+        if (isset($emitted[$key])) {
+            return;
+        }
+        $emitted[$key] = true;
+        if (function_exists('apcu_enabled') && apcu_enabled() && !apcu_add($key, true)) {
+            return;
+        }
+        trigger_error($message, E_USER_DEPRECATED);
+    }
+
+    /**
+     * Run the bundled installer in a child process.
+     *
+     * Its full output goes to STDERR; the returned summary is only its
+     * `[pdf_oxide] error:` lines, for the exception. Both have credentials
+     * removed from any URL (a mirror URL may carry a password or token).
+     *
+     * @return array{0:bool,1:string} whether it exited 0, and the summary
+     */
+    private static function attemptLazyDownload(): array
     {
         $script = dirname(__DIR__, 2) . '/scripts/download-native-lib.php';
         if (!is_file($script)) {
-            return false;
+            return [false, 'the installer script is missing from the package'];
         }
-        $verbose = getenv('PDF_OXIDE_DEBUG') === '1';
-        if (!$verbose) {
-            fwrite(STDERR, "[pdf_oxide] Fetching native library on first use (set PDF_OXIDE_AUTO_DOWNLOAD=0 to disable)...\n");
+        if (defined('STDERR')) {
+            fwrite(STDERR, "[pdf_oxide] Fetching native library on first use (set PDF_OXIDE_SKIP_DOWNLOAD=1 to disable)...\n");
         }
-        $cmd = escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($script);
-        if (!$verbose) {
-            $cmd .= ' >/dev/null 2>&1';
-        }
+        $cmd = escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($script) . ' 2>&1';
         $rc = 0;
-        passthru($cmd, $rc);
-        return $rc === 0;
+        $out = [];
+        exec($cmd, $out, $rc);
+        $lines = array_map([self::class, 'scrubSecrets'], $out);
+        if ($rc !== 0 && defined('STDERR')) {
+            fwrite(STDERR, implode("\n", $lines) . "\n");
+        }
+        $errors = array_values(array_filter(
+            $lines,
+            static fn(string $line): bool => str_starts_with($line, '[pdf_oxide] error: '),
+        ));
+        $summary = $errors === []
+            ? "the installer exited with status {$rc}"
+            : implode("\n", $errors);
+        return [$rc === 0, $summary];
+    }
+
+    /**
+     * Remove the userinfo (`user:pass@`) and the query and fragment of every
+     * URL in `$text`.
+     */
+    private static function scrubSecrets(string $text): string
+    {
+        $text = (string) preg_replace('~\b([a-z][a-z0-9+.-]*://)[^/\s@]*@~i', '$1', $text);
+        return (string) preg_replace('~\b([a-z][a-z0-9+.-]*://[^\s?#]*)[?#]\S*~i', '$1', $text);
     }
 
     /**
@@ -252,13 +448,29 @@ class NativeLibrary
     }
 
     /**
+     * Directories searched after the environment, in order: the package's
+     * own copy, the build of a source checkout (`target/release` of the
+     * monorepo, the parent of `php/`), then the system's library directories.
+     *
+     * @return list<string>
+     */
+    private static function searchOrder(string $platform): array
+    {
+        $paths = self::getSearchPaths($platform);
+        $packageRoot = dirname(__DIR__, 2);
+        $package = [$packageRoot . '/lib/' . self::detectPlatformKey($platform), $packageRoot . '/lib', $packageRoot . '/bin'];
+        $system = array_values(array_filter($paths, static fn(string $p): bool => !in_array($p, $package, true)));
+        return [...$package, dirname($packageRoot) . '/target/release', ...$system];
+    }
+
+    /**
      * Get library search paths for a platform.
      *
      * @return string[] Array of paths to search
      */
     private static function getSearchPaths(string $platform): array
     {
-        $packageRoot = dirname(__DIR__, 3);
+        $packageRoot = dirname(__DIR__, 2);
         $platformKey = self::detectPlatformKey($platform);
         $paths = [
             // Composer post-install staging:

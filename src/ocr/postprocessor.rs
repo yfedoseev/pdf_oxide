@@ -250,7 +250,7 @@ fn min_area_rect(contour: &[[usize; 2]]) -> [[f32; 2]; 4] {
 /// the short axis (box stayed ~one glyph-band tall). The recogniser
 /// then received a horizontally-shifted, vertically-clipped sliver and
 /// produced garbled text — e.g. "OCR fidelity test hello world 2024"
-/// came out "OcR tdenfy test neno woridZoZ4 s" (#524 task 8). A uniform
+/// came out "OcR tdenfy test neno woridZoZ4 s" (task 8). A uniform
 /// offset expands height and width by the same absolute amount, so a
 /// long line is recovered to (about) its true height.
 fn unclip_polygon(polygon: &[[f32; 2]; 4], ratio: f32) -> [[f32; 2]; 4] {
@@ -316,7 +316,7 @@ mod tests {
         //   D = area * ratio / perimeter = (100*50)*1.5 / (2*(100+50))
         //     = 7500 / 300 = 25
         // => an even 25 px outset on every side (NOT a percent-of-
-        //    dimension scale — that anisotropy was the #524 garble bug).
+        //    dimension scale — that anisotropy was an earlier garble bug).
         let polygon = [[0.0, 0.0], [100.0, 0.0], [100.0, 50.0], [0.0, 50.0]];
         let e = unclip_polygon(&polygon, 1.5);
         let eps = 1e-3;

@@ -127,7 +127,7 @@ fn test_ocr_config_default() {
     // Default `box_threshold` is 0.6 (see src/ocr/config.rs and the
     // `test_ocr_config_builder` / detector unit tests). This assertion
     // had been left at the old 0.5 default — a stale pin, unrelated to
-    // the #524 backend work but fixed here so the OCR suite is green.
+    // the backend work but fixed here so the OCR suite is green.
     assert!((config.box_threshold - 0.6).abs() < 0.01);
     assert!((config.unclip_ratio - 1.5).abs() < 0.01);
     assert_eq!(config.det_max_side, 960);
@@ -172,9 +172,8 @@ fn test_ocr_config_clamping() {
 fn test_ocr_extract_options_default() {
     let options = OcrExtractOptions::default();
 
-    // Default assumes 300 DPI
-    let expected_scale = 300.0 / 72.0;
-    assert!((options.scale - expected_scale).abs() < 0.01);
+    // No resolution is assumed.
+    assert_eq!(options.scale, 0.0);
     assert!(options.fallback_to_native);
 }
 
@@ -279,7 +278,7 @@ fn test_ocr_output_reading_order() {
     };
 
     // Should sort by Y position (top to bottom)
-    assert_eq!(output.text_in_reading_order(), "Line1 Line2");
+    assert_eq!(output.text_in_reading_order(), "Line1\nLine2");
 }
 
 #[test]
@@ -411,7 +410,7 @@ fn test_extract_text_with_ocr_auto() {
     assert!(!ocr_text.is_empty());
 }
 
-/// #524 task 8 regression guard. The detection unclip used a
+/// Task 8 regression guard. The detection unclip used a
 /// percent-of-dimension scale instead of PaddleOCR's uniform
 /// `area*ratio/perimeter` offset; on a wide text line that left the
 /// box ~one glyph-band tall and shoved x off-image, so the recogniser

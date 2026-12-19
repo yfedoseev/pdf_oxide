@@ -1,5 +1,5 @@
-//! PAdES-B-LT Document Security Store writer (#235, feature plan §4.2,
-//! TODO #8) — the **2nd incremental update**.
+//! PAdES-B-LT Document Security Store writer — the **2nd incremental
+//! update**.
 //!
 //! B-LT = B-T + a DSS in the Catalog, added by a *separate* incremental
 //! update so the B-T signature's `/ByteRange` is **byte-identical**
@@ -27,8 +27,8 @@
 //! xref offset math, validated by the integrity invariants in the tests
 //! (I2: the pre-DSS file is a strict byte prefix of the post-DSS file;
 //! I3: re-parsing resolves the *new* Catalog and its `/DSS`). End-to-end
-//! CMS/B-LT conformance is gated by the EU-DSS validator (feature plan
-//! §5.5); the *append integrity* proven here is independent of it.
+//! CMS/B-LT conformance is gated by the EU-DSS validator; the *append
+//! integrity* proven here is independent of it.
 
 use super::RevocationMaterial;
 use crate::document::PdfDocument;
@@ -36,19 +36,6 @@ use crate::error::{Error, Result};
 use crate::object::{Object, ObjectRef};
 use crate::redaction::serialize::serialize_object;
 use std::collections::HashMap;
-
-/// Find the byte value of the last `startxref` in the file (for `/Prev`).
-/// Scans the tail (xref pointer is always near EOF).
-fn scan_last_startxref(pdf: &[u8]) -> Option<u64> {
-    let tail = &pdf[pdf.len().saturating_sub(2048)..];
-    let s = String::from_utf8_lossy(tail);
-    let idx = s.rfind("startxref")?;
-    s[idx + "startxref".len()..]
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
-}
 
 /// One classic xref entry: `nnnnnnnnnn ggggg n \r\n` (exactly 20 bytes).
 fn xref_in_use(offset: usize, gen: u16) -> String {
@@ -87,8 +74,7 @@ pub fn append_dss(
         .and_then(|o| o.as_integer())
         .ok_or_else(|| Error::InvalidPdf("DSS: trailer has no /Size".into()))?
         as u32;
-    let prev_startxref = scan_last_startxref(pdf)
-        .ok_or_else(|| Error::InvalidPdf("DSS: cannot find existing startxref".into()))?;
+    let prev_startxref = crate::signatures::incremental::previous_xref_offset(pdf)?;
 
     let old_catalog = doc.load_object(root_ref)?;
     let mut catalog = old_catalog
@@ -219,12 +205,11 @@ pub fn append_dss(
         i = j + 1;
     }
 
+    // Every previous trailer entry but /Size and /Prev (§7.5.6): /Root, and
+    // the /Info and /ID the update must not drop.
+    let carried = crate::signatures::incremental::carried_trailer_entries(doc)?;
     out.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Prev {} /Root {} {} R >>\n",
-            next_id, prev_startxref, root_ref.id, root_ref.gen
-        )
-        .as_bytes(),
+        format!("trailer\n<< /Size {next_id} /Prev {prev_startxref}{carried} >>\n").as_bytes(),
     );
     out.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
     Ok(out)

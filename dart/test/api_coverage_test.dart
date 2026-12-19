@@ -1,5 +1,6 @@
 // One test per public method — mirrors the api_coverage convention used by
 // every pdf_oxide binding. Self-contained: builds its own PDF from Markdown.
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -7,8 +8,8 @@ import 'package:pdf_oxide/pdf_oxide.dart';
 import 'package:test/test.dart';
 
 Uint8List _samplePdf() => Pdf.fromMarkdown(
-        '# Coverage Doc\n\nAlpha bravo charlie. Some **bold** text.\n')
-    .toBytes();
+  '# Coverage Doc\n\nAlpha bravo charlie. Some **bold** text.\n',
+).toBytes();
 
 void main() {
   group('Pdf builder', () {
@@ -42,8 +43,10 @@ void main() {
     setUp(() => doc = PdfDocument.openFromBytes(_samplePdf()));
     tearDown(() => doc.close());
 
-    test('openFromBytes + pageCount',
-        () => expect(doc.pageCount, greaterThanOrEqualTo(1)));
+    test(
+      'openFromBytes + pageCount',
+      () => expect(doc.pageCount, greaterThanOrEqualTo(1)),
+    );
     test('open (path)', () {
       final path = '${Directory.systemTemp.path}/pdfoxide_dart_open_${pid}.pdf';
       Pdf.fromMarkdown('# f\n\nx\n')
@@ -67,8 +70,10 @@ void main() {
     test('toHtmlAll', () => expect(doc.toHtmlAll(), contains('<')));
     test('toPlainTextAll', () => expect(doc.toPlainTextAll(), isNotEmpty));
     test('authenticate', () => expect(doc.authenticate('any'), isA<bool>()));
-    test('extractStructuredJson',
-        () => expect(doc.extractStructuredJson(0), isNotEmpty));
+    test(
+      'extractStructuredJson',
+      () => expect(doc.extractStructuredJson(0), isNotEmpty),
+    );
     test('page.text', () => expect(doc.page(0).text(), contains('Alpha')));
     test('page.markdown', () => expect(doc.page(0).markdown(), isNotEmpty));
     test('page.html', () => expect(doc.page(0).html(), contains('<')));
@@ -84,17 +89,44 @@ void main() {
       expect(words[0].rotationDegrees, anyOf(0.0, 90.0, 180.0, -90.0));
     });
     test('extractChars', () => expect(doc.extractChars(0), isNotEmpty));
+    test('extractChars synthetic', () {
+      final c = doc.extractChars(0).first;
+      expect(c.synthetic, isA<bool>());
+    });
     test('extractTextLines', () => expect(doc.extractTextLines(0), isNotEmpty));
-    test('extractTables',
-        () => expect(doc.extractTables(0), isA<List<Table>>()));
+    test(
+      'extractTables',
+      () => expect(doc.extractTables(0), isA<List<Table>>()),
+    );
 
     // Phase 2 — may be empty on this synthetic doc; assert the call succeeds.
     test(
-        'embeddedFonts', () => expect(doc.embeddedFonts(0), isA<List<Font>>()));
-    test('embeddedImages',
-        () => expect(doc.embeddedImages(0), isA<List<Image>>()));
-    test('pageAnnotations',
-        () => expect(doc.pageAnnotations(0), isA<List<Annotation>>()));
+      'embeddedFonts',
+      () => expect(doc.embeddedFonts(0), isA<List<Font>>()),
+    );
+    test(
+      'embeddedImages',
+      () => expect(doc.embeddedImages(0), isA<List<Image>>()),
+    );
+    test(
+      'pageAnnotations',
+      () => expect(doc.pageAnnotations(0), isA<List<Annotation>>()),
+    );
+    test('embeddedImages report bbox, rotation and matrix', () {
+      // A project-generated fixture whose page draws one image.
+      final d = PdfDocument.open(
+        '../tests/fixtures/ocr/auto_image_text_en.pdf',
+      );
+      addTearDown(d.close);
+      final images = d.embeddedImages(0);
+      expect(images, isNotEmpty);
+      for (final img in images) {
+        expect(img.bbox, anyOf(isNull, isA<Bbox>()));
+        expect(img.rotation, isA<int>());
+        expect(img.matrix, hasLength(6));
+        expect(img.matrix, everyElement(isA<double>()));
+      }
+    });
     test('extractPaths', () {
       final paths = doc.extractPaths(0);
       expect(paths, isA<List<Path>>());
@@ -165,16 +197,18 @@ void main() {
     setUp(() => ed = DocumentEditor.openFromBytes(_samplePdf()));
     tearDown(() => ed.close());
 
-    test('openFromBytes + pageCount',
-        () => expect(ed.pageCount, greaterThanOrEqualTo(1)));
+    test(
+      'openFromBytes + pageCount',
+      () => expect(ed.pageCount, greaterThanOrEqualTo(1)),
+    );
     test('isModified', () => expect(ed.isModified(), isA<bool>()));
     test('rotateAllPages + getPageRotation', () {
       ed.rotateAllPages(90);
-      expect(ed.getPageRotation(0), anyOf(equals(90), isA<int>()));
+      expect(ed.getPageRotation(0), equals(90));
     });
     test('setProducer + getProducer', () {
       ed.setProducer('x');
-      expect(ed.getProducer(), isA<String>());
+      expect(ed.getProducer(), equals('x'));
     });
     test('saveToBytes', () => expect(ed.saveToBytes(), isNotEmpty));
   });
@@ -214,6 +248,27 @@ void main() {
       expect(db.build(), isNotEmpty);
     });
 
+    test('namedDestination resolves a named link', () {
+      final db = DocumentBuilder.create();
+      addTearDown(db.close);
+      final pg = db.page(595, 842);
+      pg.font('Helvetica', 12).text('Go to the start').linkNamed('start');
+      pg.done();
+      db.namedDestination('start', 0);
+      final text = latin1.decode(db.build());
+      expect(text, contains('/Dests'));
+      expect(text, contains('(start)'));
+    });
+
+    test('a named link without its destination fails the build', () {
+      final db = DocumentBuilder.create();
+      addTearDown(db.close);
+      final pg = db.page(595, 842);
+      pg.font('Helvetica', 12).text('Dangling').linkNamed('missing');
+      pg.done();
+      expect(() => db.build(), throwsA(isA<PdfOxideError>()));
+    });
+
     test('PageBuilder.close discards an uncommitted page', () {
       final db = DocumentBuilder.create();
       addTearDown(db.close);
@@ -226,14 +281,18 @@ void main() {
     test('EmbeddedFont.fromBytes surfaces an error on invalid font data', () {
       // We do not ship a font file; a non-font byte buffer must fail cleanly
       // via the standard error path (no crash, no double-free).
-      expect(() => EmbeddedFont.fromBytes(Uint8List.fromList([0, 1, 2, 3])),
-          throwsA(isA<PdfOxideError>()));
+      expect(
+        () => EmbeddedFont.fromBytes(Uint8List.fromList([0, 1, 2, 3])),
+        throwsA(isA<PdfOxideError>()),
+      );
     });
   });
 
   test('error path: open nonexistent throws PdfOxideError', () {
-    expect(() => PdfDocument.open('/nonexistent/nope.pdf'),
-        throwsA(isA<PdfOxideError>()));
+    expect(
+      () => PdfDocument.open('/nonexistent/nope.pdf'),
+      throwsA(isA<PdfOxideError>()),
+    );
   });
 
   // ── Phase 6: signatures / PKI / timestamps / TSA / DSS / validation ─────────
@@ -248,7 +307,7 @@ void main() {
       addTearDown(r.close);
       expect(r.isCompliant(), isA<bool>());
       expect(r.errors(), isA<List<String>>());
-      expect(r.warnings(), isA<List<String>>());
+      expect(r.warnings(), hasLength(r.warningCount()));
     });
     test('validatePdfUa', () {
       final r = doc.validatePdfUa(1);
@@ -290,13 +349,15 @@ void main() {
   group('Phase 6 — certificate (no real cert needed)', () {
     test('loadFromBytes (invalid PKCS#12) raises', () {
       expect(
-          () =>
-              Certificate.loadFromBytes(Uint8List.fromList([0, 1, 2, 3]), 'pw'),
-          throwsA(isA<PdfOxideError>()));
+        () => Certificate.loadFromBytes(Uint8List.fromList([0, 1, 2, 3]), 'pw'),
+        throwsA(isA<PdfOxideError>()),
+      );
     });
     test('loadFromPem (invalid PEM) raises', () {
-      expect(() => Certificate.loadFromPem('not-a-pem', 'not-a-key'),
-          throwsA(isA<PdfOxideError>()));
+      expect(
+        () => Certificate.loadFromPem('not-a-pem', 'not-a-key'),
+        throwsA(isA<PdfOxideError>()),
+      );
     });
     test('accessors over a loaded cert (if any) or load raises', () {
       Certificate? cert;
@@ -326,47 +387,37 @@ void main() {
   });
 
   group('Phase 6 — signing (no real cert; assert error type)', () {
-    test('signBytes raises on a closed/dummy cert path', () {
-      // Build a closed certificate handle to exercise the wrapper's guards.
-      Certificate? cert;
-      try {
-        cert = Certificate.loadFromBytes(Uint8List.fromList([0]), '');
-      } on PdfOxideError {
-        cert = null;
-      }
-      if (cert == null) {
-        // Loading failed (expected); the signing wrappers therefore can't be
-        // reached with a valid cert — assert the load path is the error path.
-        expect(true, isTrue);
-        return;
-      }
+    test('loading a one-byte certificate is a parse error', () {
+      expect(
+        () => Certificate.loadFromBytes(Uint8List.fromList([0]), ''),
+        throwsA(isA<PdfOxideError>().having((e) => e.code, 'code', 3)),
+      );
+    });
+    test('the signing wrappers sign with the repo test certificate', () {
+      final cert = Certificate.loadFromBytes(
+        File('../tests/fixtures/test_signing.p12').readAsBytesSync(),
+        'testpass',
+      );
       addTearDown(cert.close);
       final pdf = _samplePdf();
-      expect(() => signBytes(pdf, cert!, reason: 'r', location: 'l'),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
-      expect(() => signBytesPades(pdf, cert!, 0, reason: 'r', location: 'l'),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
-      expect(
-          () => signBytesPadesOpts(pdf, cert!, 0,
-                  reason: 'r',
-                  location: 'l',
-                  certs: [
-                    Uint8List.fromList([1, 2])
-                  ],
-                  crls: [
-                    Uint8List.fromList([3])
-                  ],
-                  ocsps: [
-                    Uint8List.fromList([4])
-                  ]),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      for (final signed in <Uint8List>[
+        signBytes(pdf, cert, reason: 'r', location: 'l'),
+        signBytesPades(pdf, cert, 0, reason: 'r', location: 'l'),
+      ]) {
+        final text = String.fromCharCodes(signed);
+        expect(signed.length, greaterThan(pdf.length));
+        expect(text.startsWith('%PDF-'), isTrue);
+        expect(text, contains('/ByteRange'));
+      }
     });
   });
 
   group('Phase 6 — timestamp / TSA (no network; assert error type)', () {
     test('Timestamp.parse raises on garbage DER', () {
-      expect(() => Timestamp.parse(Uint8List.fromList([0, 1, 2, 3])),
-          throwsA(isA<PdfOxideError>()));
+      expect(
+        () => Timestamp.parse(Uint8List.fromList([0, 1, 2, 3])),
+        throwsA(isA<PdfOxideError>()),
+      );
     });
     test('Timestamp accessors over a parsed token (if any)', () {
       Timestamp? ts;
@@ -396,24 +447,18 @@ void main() {
       }
     });
     test('TsaClient.create + request wrappers', () {
-      TsaClient? client;
-      try {
-        client = TsaClient.create('http://invalid.tsa.example/none');
-      } on PdfOxideError {
-        client = null;
-      }
-      if (client != null) {
-        addTearDown(client.close);
-        // No network: requests are expected to fail, but the wrapper is hit.
-        expect(() => client!.requestTimestamp(Uint8List.fromList([1, 2, 3])),
-            anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
-        expect(
-            () =>
-                client!.requestTimestampHash(Uint8List.fromList([1, 2, 3]), 0),
-            anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
-      } else {
-        expect(true, isTrue); // create is the error path; wrappers reachable
-      }
+      // Creating a client touches no network; a request to an unresolvable
+      // host fails with an I/O error.
+      final client = TsaClient.create('http://invalid.tsa.example/none');
+      addTearDown(client.close);
+      expect(
+        () => client.requestTimestamp(Uint8List.fromList([1, 2, 3])),
+        throwsA(isA<PdfOxideError>().having((e) => e.code, 'code', 2)),
+      );
+      expect(
+        () => client.requestTimestampHash(Uint8List.fromList([1, 2, 3]), 0),
+        throwsA(isA<PdfOxideError>().having((e) => e.code, 'code', 2)),
+      );
     });
   });
 
@@ -442,22 +487,12 @@ void main() {
       expect(qr.svg(sizePx: 128), contains('<svg'));
     });
     test('BarcodeImage.barcode -> data / format', () {
-      // format 0 is a valid 1-D symbology in the C ABI; assert it builds or
-      // raises the binding error type cleanly.
-      BarcodeImage? bc;
-      try {
-        bc = BarcodeImage.barcode('12345678', 0, sizePx: 128);
-      } on PdfOxideError {
-        bc = null;
-      }
-      if (bc != null) {
-        addTearDown(bc.close);
-        expect(bc.data, isNotEmpty);
-        expect(bc.format, isA<int>());
-        expect(bc.imagePng(sizePx: 128), isNotEmpty);
-      } else {
-        expect(true, isTrue); // build is the error path; wrapper reachable
-      }
+      // Format 0 is a 1-D symbology: the barcode builds and renders.
+      final bc = BarcodeImage.barcode('12345678', 0, sizePx: 128);
+      addTearDown(bc.close);
+      expect(bc.data, isNotEmpty);
+      expect(bc.format, isA<int>());
+      expect(bc.imagePng(sizePx: 128), isNotEmpty);
     });
   });
 
@@ -480,8 +515,11 @@ void main() {
       expect(img.height, greaterThan(0));
     });
     test('renderPageWithOptionsEx (with excluded layers)', () {
-      final img =
-          doc.renderPageWithOptionsEx(0, dpi: 96, excludedLayers: ['Layer1']);
+      final img = doc.renderPageWithOptionsEx(
+        0,
+        dpi: 96,
+        excludedLayers: ['Layer1'],
+      );
       addTearDown(img.close);
       expect(img.width, greaterThan(0));
     });
@@ -503,24 +541,22 @@ void main() {
       expect(img.width, greaterThan(0));
       expect(img.data, isNotEmpty); // raw RGBA8888 buffer
     });
-    test('estimateRenderTime', () {
-      expect(doc.estimateRenderTime(0), isA<int>());
-    });
-    test('Renderer.create (no-op stub: returns or raises)', () {
-      // create_renderer is a no-op stub in the locally-built cdylib; it may
-      // return null/raise. Exercise the wrapper; accept either outcome.
-      Renderer? r;
-      try {
-        r = Renderer.create(dpi: 96);
-      } on PdfOxideError {
-        r = null; // acceptable: stub returns an error in this cdylib
-      }
-      if (r != null) {
-        addTearDown(r.close);
-        expect(r, isA<Renderer>());
-      } else {
-        expect(true, isTrue); // wrapper reached; stub error path is acceptable
-      }
+    test(
+      'estimateRenderTime (no estimate is computed: raises unsupported)',
+      () {
+        // pdf_estimate_render_time used to return a constant 100 with success,
+        // a fabricated measurement; it now reports ERR_UNSUPPORTED (8).
+        expect(
+          () => doc.estimateRenderTime(0),
+          throwsA(isA<PdfOxideError>().having((e) => e.code, 'code', 8)),
+        );
+      },
+    );
+    test('Renderer.create is unsupported (the renderer object is a stub)', () {
+      expect(
+        () => Renderer.create(dpi: 96),
+        throwsA(isA<PdfOxideError>().having((e) => e.code, 'code', 8)),
+      );
     });
   });
 
@@ -577,52 +613,55 @@ void main() {
       final qr = BarcodeImage.qr('barcode-stamp', sizePx: 64);
       addTearDown(qr.close);
       // Stamp onto the page; assert it succeeds or raises the binding error.
-      expect(() => ed.addBarcodeToPage(0, qr, 50, 50, 80, 80),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => ed.addBarcodeToPage(0, qr, 50, 50, 80, 80), returnsNormally);
     });
   });
 
   group('Phase 7 — image / HTML+CSS constructors', () {
     test('fromImageBytes raises on non-image bytes', () {
-      expect(() => Pdf.fromImageBytes(Uint8List.fromList([0, 1, 2, 3])),
-          throwsA(isA<PdfOxideError>()));
+      expect(
+        () => Pdf.fromImageBytes(Uint8List.fromList([0, 1, 2, 3])),
+        throwsA(isA<PdfOxideError>()),
+      );
     });
-    test('fromHtmlCss (no font: returns or raises)', () {
-      // from_html_css needs a default font that the locally-built cdylib does
-      // not ship; it may error. Exercise the wrapper; accept either outcome.
-      Pdf? p;
-      try {
-        p = Pdf.fromHtmlCss('<h1>hi</h1><p>body</p>', 'h1 { color: red; }');
-      } on PdfOxideError {
-        p = null; // acceptable: no default font in this cdylib
-      }
-      if (p != null) {
-        addTearDown(p.close);
-        expect(p.toBytes().length, greaterThan(100));
-      } else {
-        expect(true, isTrue); // wrapper reached; missing-font error acceptable
-      }
-    });
-    test('fromHtmlCssWithFonts (empty cascade: returns or raises)', () {
-      // from_html_css_with_fonts also needs a default font absent from the
-      // locally-built cdylib; it may error. Accept either outcome.
-      Pdf? p;
-      try {
-        p = Pdf.fromHtmlCssWithFonts(
-            '<p>cascade</p>', 'p { font-size: 12pt; }', const [], const []);
-      } on PdfOxideError {
-        p = null; // acceptable: no default font in this cdylib
-      }
-      if (p != null) {
-        addTearDown(p.close);
-        expect(p.toBytes().length, greaterThan(100));
-      } else {
-        expect(true, isTrue); // wrapper reached; missing-font error acceptable
-      }
+    test(
+      'fromHtmlCss without a default font fails with an invalid-argument error',
+      () {
+        // The HTML+CSS path needs a default font. Where none is installed the
+        // call fails with code 1; where one is, it builds a PDF. Either way the
+        // outcome is one of these two, and the PDF is real.
+        try {
+          final p = Pdf.fromHtmlCss(
+            '<h1>hi</h1><p>body</p>',
+            'h1 { color: red; }',
+          );
+          addTearDown(p.close);
+          expect(String.fromCharCodes(p.toBytes()).startsWith('%PDF-'), isTrue);
+        } on PdfOxideError catch (e) {
+          expect(e.code, 1);
+        }
+      },
+    );
+    test('fromHtmlCssWithFonts builds a PDF with a supplied font', () {
+      final font = File(
+        '../tests/fixtures/fonts/DejaVuSans.ttf',
+      ).readAsBytesSync();
+      final p = Pdf.fromHtmlCssWithFonts(
+        '<p>cascade</p>',
+        'p { font-size: 12pt; }',
+        ['DejaVu Sans'],
+        [font],
+      );
+      addTearDown(p.close);
+      final bytes = p.toBytes();
+      expect(bytes.length, greaterThan(100));
+      expect(String.fromCharCodes(bytes).startsWith('%PDF-'), isTrue);
     });
     test('fromHtmlCssWithFonts rejects mismatched lengths', () {
-      expect(() => Pdf.fromHtmlCssWithFonts('<p>x</p>', '', ['Fam'], const []),
-          throwsA(isA<ArgumentError>()));
+      expect(
+        () => Pdf.fromHtmlCssWithFonts('<p>x</p>', '', ['Fam'], const []),
+        throwsA(isA<ArgumentError>()),
+      );
     });
   });
 
@@ -647,8 +686,10 @@ void main() {
       expect(doc.pageCount, greaterThanOrEqualTo(2));
     });
     test('pdfMerge raises on a bad path', () {
-      expect(() => pdfMerge(['/nonexistent/nope.pdf']),
-          throwsA(isA<PdfOxideError>()));
+      expect(
+        () => pdfMerge(['/nonexistent/nope.pdf']),
+        throwsA(isA<PdfOxideError>()),
+      );
     });
   });
 
@@ -657,22 +698,28 @@ void main() {
   group('Phase 7 — OCR / timestamp (no models / no network)', () {
     test('OcrEngine.create raises on missing model files', () {
       expect(
-          () => OcrEngine.create(
-              '/nonexistent/det', '/nonexistent/rec', '/nonexistent/dict'),
-          throwsA(isA<PdfOxideError>()));
+        () => OcrEngine.create(
+          '/nonexistent/det',
+          '/nonexistent/rec',
+          '/nonexistent/dict',
+        ),
+        throwsA(isA<PdfOxideError>()),
+      );
     });
-    test('ocrExtractText with no engine (native fallback) returns or raises',
-        () {
-      final doc = PdfDocument.openFromBytes(_samplePdf());
-      addTearDown(doc.close);
-      String? result;
-      try {
-        result = doc.ocrExtractText(0); // engine == null -> native extraction
-      } on PdfOxideError {
-        result = null; // acceptable when the ocr feature is disabled
-      }
-      expect(result, anyOf(isNull, isA<String>()));
-    });
+    test(
+      'ocrExtractText with no engine (native fallback) returns or raises',
+      () {
+        final doc = PdfDocument.openFromBytes(_samplePdf());
+        addTearDown(doc.close);
+        String? result;
+        try {
+          result = doc.ocrExtractText(0); // engine == null -> native extraction
+        } on PdfOxideError {
+          result = null; // acceptable when the ocr feature is disabled
+        }
+        expect(result, anyOf(isNull, isA<String>()));
+      },
+    );
     test('addTimestamp raises without a reachable TSA / valid signature', () {
       final result = () =>
           addTimestamp(_samplePdf(), 0, 'http://invalid.tsa.example/none');
@@ -700,7 +747,9 @@ void main() {
     });
     test('extractLinesInRect', () {
       expect(
-          doc.extractLinesInRect(0, 0, 0, 1000, 1000), isA<List<TextLine>>());
+        doc.extractLinesInRect(0, 0, 0, 1000, 1000),
+        isA<List<TextLine>>(),
+      );
     });
     test('extractTablesInRect', () {
       expect(doc.extractTablesInRect(0, 0, 0, 1000, 1000), isA<List<Table>>());
@@ -710,30 +759,34 @@ void main() {
     });
   });
 
+  group('open from bytes', () {
+    test('empty input is an argument error, not a crash', () {
+      expect(
+        () => PdfDocument.openFromBytes(Uint8List(0)),
+        throwsA(isA<PdfOxideError>()),
+      );
+    });
+  });
+
   group('Phase 8 — auto extraction / classification', () {
     late PdfDocument doc;
     setUp(() => doc = PdfDocument.openFromBytes(_samplePdf()));
     tearDown(() => doc.close());
 
     test('extractTextAuto', () {
-      expect(() => doc.extractTextAuto(0),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.extractTextAuto(0), returnsNormally);
     });
     test('extractPageAuto', () {
-      expect(() => doc.extractPageAuto(0),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.extractPageAuto(0), returnsNormally);
     });
     test('extractAllText', () {
-      expect(() => doc.extractAllText(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.extractAllText(), returnsNormally);
     });
     test('classifyPage', () {
-      expect(() => doc.classifyPage(0),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.classifyPage(0), returnsNormally);
     });
     test('classifyDocument', () {
-      expect(() => doc.classifyDocument(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.classifyDocument(), returnsNormally);
     });
   });
 
@@ -743,28 +796,22 @@ void main() {
     tearDown(() => doc.close());
 
     test('eraseHeader', () {
-      expect(() => doc.eraseHeader(0),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.eraseHeader(0), returnsNormally);
     });
     test('eraseFooter', () {
-      expect(() => doc.eraseFooter(0),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.eraseFooter(0), returnsNormally);
     });
     test('eraseArtifacts', () {
-      expect(() => doc.eraseArtifacts(0),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.eraseArtifacts(0), returnsNormally);
     });
     test('removeHeaders', () {
-      expect(() => doc.removeHeaders(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.removeHeaders(), returnsNormally);
     });
     test('removeFooters', () {
-      expect(() => doc.removeFooters(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.removeFooters(), returnsNormally);
     });
     test('removeArtifacts', () {
-      expect(() => doc.removeArtifacts(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.removeArtifacts(), returnsNormally);
     });
   });
 
@@ -784,16 +831,7 @@ void main() {
       }
     });
     test('exportFormDataToBytes', () {
-      expect(() => doc.exportFormDataToBytes(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
-    });
-    test('importFormData raises on a missing file', () {
-      expect(() => doc.importFormData('/nonexistent/data.fdf'),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
-    });
-    test('importFormFromFile raises on a missing file', () {
-      expect(() => doc.importFormFromFile('/nonexistent/data.fdf'),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.exportFormDataToBytes(), returnsNormally);
     });
   });
 
@@ -802,13 +840,31 @@ void main() {
     setUp(() => ed = DocumentEditor.openFromBytes(_samplePdf()));
     tearDown(() => ed.close());
 
-    test('importFdfBytes', () {
-      expect(() => ed.importFdfBytes(Uint8List.fromList([0, 1, 2, 3])),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+    test('importFdfBytes refuses bytes that are not FDF (parse error)', () {
+      expect(
+        () => ed.importFdfBytes(Uint8List.fromList([0, 1, 2, 3])),
+        throwsA(isA<PdfOxideError>().having((e) => e.code, 'code', 3)),
+      );
     });
-    test('importXfdfBytes', () {
-      expect(() => ed.importXfdfBytes(Uint8List.fromList([0, 1, 2, 3])),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+    test('importXfdfBytes refuses bytes that are not XFDF (parse error)', () {
+      expect(
+        () => ed.importXfdfBytes(Uint8List.fromList([0, 1, 2, 3])),
+        throwsA(isA<PdfOxideError>().having((e) => e.code, 'code', 3)),
+      );
+    });
+    test('importFdfBytes accepts a well-formed FDF', () {
+      final fdf = Uint8List.fromList(
+        '%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [ << /T (unknown) /V (x) >> ] >> >>\nendobj\n'
+            .codeUnits,
+      );
+      expect(() => ed.importFdfBytes(fdf), returnsNormally);
+    });
+    test('importXfdfBytes accepts a well-formed XFDF', () {
+      final xfdf = Uint8List.fromList(
+        '<xfdf xmlns="http://ns.adobe.com/xfdf/"><fields><field name="unknown"><value>x</value></field></fields></xfdf>'
+            .codeUnits,
+      );
+      expect(() => ed.importXfdfBytes(xfdf), returnsNormally);
     });
   });
 
@@ -818,47 +874,49 @@ void main() {
     tearDown(() => doc.close());
 
     test('getOutline', () {
-      expect(() => doc.getOutline(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.getOutline(), returnsNormally);
     });
     test('getPageLabels', () {
-      expect(() => doc.getPageLabels(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.getPageLabels(), returnsNormally);
     });
     test('getXmpMetadata', () {
-      expect(() => doc.getXmpMetadata(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.getXmpMetadata(), returnsNormally);
+    });
+    test('getDocumentInfo', () {
+      final info = doc.getDocumentInfo();
+      final fields = [
+        info.title,
+        info.author,
+        info.subject,
+        info.keywords,
+        info.creator,
+        info.producer,
+        info.creationDate,
+        info.modificationDate,
+      ];
+      expect(info, isA<DocumentInfo>());
+      expect(fields, everyElement(anyOf(isNull, isA<String>())));
     });
     test('sourceBytes', () {
-      expect(() => doc.sourceBytes(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.sourceBytes(), returnsNormally);
     });
     test('hasXfa', () => expect(doc.hasXfa(), isA<bool>()));
-    test('Pdf.pageCount (pdf_get_page_count alias: returns or raises)', () {
-      // pdf_get_page_count errors (code 1) on a freshly-built Pdf in the
-      // locally-built cdylib. Exercise the alias; accept a value or the error.
+    test('Pdf.pageCount of a freshly built Pdf', () {
       final p = Pdf.fromMarkdown('# c\n\nx\n');
       addTearDown(p.close);
-      int? count;
-      try {
-        count = p.pageCount;
-      } on PdfOxideError {
-        count =
-            null; // acceptable: alias errors on a builder Pdf in this cdylib
-      }
-      if (count != null) {
-        expect(count, greaterThanOrEqualTo(1));
-      } else {
-        expect(true, isTrue); // wrapper reached; builder page-count error OK
-      }
+      expect(p.pageCount, 1);
     });
-    test('planSplitByBookmarks', () {
-      expect(() => doc.planSplitByBookmarks(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
-    });
+    test(
+      'planSplitByBookmarks on a document without bookmarks is an argument error',
+      () {
+        expect(
+          () => doc.planSplitByBookmarks(),
+          throwsA(isA<PdfOxideError>().having((e) => e.code, 'code', 1)),
+        );
+      },
+    );
     test('convertToPdfA', () {
-      expect(() => doc.convertToPdfA(1),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.convertToPdfA(1), returnsNormally);
     });
   });
 
@@ -868,32 +926,35 @@ void main() {
     tearDown(() => doc.close());
 
     test('toDocx', () {
-      expect(() => doc.toDocx(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.toDocx(), returnsNormally);
     });
     test('toPptx', () {
-      expect(() => doc.toPptx(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.toPptx(), returnsNormally);
     });
     test('toXlsx', () {
-      expect(() => doc.toXlsx(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.toXlsx(), returnsNormally);
     });
   });
 
   group('Phase 8 — office import (need real office bytes)', () {
     final dummy = Uint8List.fromList([0, 1, 2, 3]);
     test('openFromDocxBytes raises on non-office bytes', () {
-      expect(() => PdfDocument.openFromDocxBytes(dummy),
-          throwsA(isA<PdfOxideError>()));
+      expect(
+        () => PdfDocument.openFromDocxBytes(dummy),
+        throwsA(isA<PdfOxideError>()),
+      );
     });
     test('openFromPptxBytes raises on non-office bytes', () {
-      expect(() => PdfDocument.openFromPptxBytes(dummy),
-          throwsA(isA<PdfOxideError>()));
+      expect(
+        () => PdfDocument.openFromPptxBytes(dummy),
+        throwsA(isA<PdfOxideError>()),
+      );
     });
     test('openFromXlsxBytes raises on non-office bytes', () {
-      expect(() => PdfDocument.openFromXlsxBytes(dummy),
-          throwsA(isA<PdfOxideError>()));
+      expect(
+        () => PdfDocument.openFromXlsxBytes(dummy),
+        throwsA(isA<PdfOxideError>()),
+      );
     });
   });
 
@@ -903,43 +964,33 @@ void main() {
     tearDown(() => doc.close());
 
     test('getSignatureCount', () {
-      expect(() => doc.getSignatureCount(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.getSignatureCount(), returnsNormally);
     });
-    test('getSignature (no signatures) returns or raises', () {
-      expect(() {
-        final s = doc.getSignature(0);
-        s.close();
-      }, anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
-    });
+    test(
+      'getSignature on a document without signatures is an argument error',
+      () {
+        expect(
+          () => doc.getSignature(0),
+          throwsA(isA<PdfOxideError>().having((e) => e.code, 'code', 1)),
+        );
+      },
+    );
     test('verifyAllSignatures', () {
-      expect(() => doc.verifyAllSignatures(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.verifyAllSignatures(), returnsNormally);
     });
     test('hasTimestamp', () {
-      expect(() => doc.hasTimestamp(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.hasTimestamp(), returnsNormally);
     });
-    test('getDss returns or raises', () {
-      expect(() {
-        final d = doc.getDss();
-        d.close();
-      }, anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+    test('getDss is null for a document without a security store', () {
+      expect(doc.getDss(), isNull);
     });
-    test('sign requires a valid cert -> returns or raises', () {
-      Certificate? cert;
-      try {
-        cert = Certificate.loadFromBytes(Uint8List.fromList([0]), '');
-      } on PdfOxideError {
-        cert = null;
-      }
-      if (cert == null) {
-        expect(true, isTrue); // cert load is the error path; wrapper reachable
-        return;
-      }
+    test('sign with the repo test certificate succeeds', () {
+      final cert = Certificate.loadFromBytes(
+        File('../tests/fixtures/test_signing.p12').readAsBytesSync(),
+        'testpass',
+      );
       addTearDown(cert.close);
-      expect(() => doc.sign(cert!, reason: 'r', location: 'l'),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(doc.sign(cert, reason: 'r', location: 'l'), 0);
     });
   });
 
@@ -960,48 +1011,48 @@ void main() {
         expect(d.markedDeleted, isA<bool>());
         expect(d.printable, isA<bool>());
         expect(d.readOnly, isA<bool>());
-        expect(d.linkUri, isA<String>());
-        expect(d.iconName, isA<String>());
+        expect(d.linkUri, anyOf(isNull, isA<String>()));
+        expect(d.iconName, anyOf(isNull, isA<String>()));
         expect(d.quadPoints, isA<List<QuadPoint>>());
       }
     });
     test('annotationsToJson', () {
-      expect(() => doc.annotationsToJson(0),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.annotationsToJson(0), returnsNormally);
     });
     test('embeddedFontsJson', () {
-      expect(() => doc.embeddedFontsJson(0),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.embeddedFontsJson(0), returnsNormally);
     });
     test('embeddedFontSizes', () {
       expect(doc.embeddedFontSizes(0), isA<List<double>>());
     });
     test('searchResultsToJson', () {
-      expect(() => doc.searchResultsToJson(0, 'Alpha', false),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => doc.searchResultsToJson(0, 'Alpha', false), returnsNormally);
     });
   });
 
   group('Phase 8 — crypto / FIPS', () {
-    test('cryptoActiveProvider',
-        () => expect(cryptoActiveProvider(), isA<String>()));
+    test(
+      'cryptoActiveProvider',
+      () => expect(cryptoActiveProvider(), isA<String>()),
+    );
     test('cryptoCbom', () {
-      expect(() => cryptoCbom(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => cryptoCbom(), returnsNormally);
     });
     test('cryptoInventory', () {
-      expect(() => cryptoInventory(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => cryptoInventory(), returnsNormally);
     });
     test('cryptoPolicy', () {
-      expect(() => cryptoPolicy(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => cryptoPolicy(), returnsNormally);
     });
     test(
-        'cryptoFipsAvailable', () => expect(cryptoFipsAvailable(), isA<int>()));
+      'cryptoFipsAvailable',
+      () => expect(cryptoFipsAvailable(), isA<int>()),
+    );
     test('cryptoUseFips', () => expect(cryptoUseFips(), isA<int>()));
-    test('cryptoSetPolicy',
-        () => expect(cryptoSetPolicy('default'), isA<int>()));
+    test(
+      'cryptoSetPolicy',
+      () => expect(cryptoSetPolicy('default'), isA<int>()),
+    );
   });
 
   group('Phase 8 — models / prefetch / global config', () {
@@ -1021,8 +1072,7 @@ void main() {
       expect(avail, anyOf(isNull, isA<int>()));
     });
     test('prefetchModels (no network/models)', () {
-      expect(() => prefetchModels('en'),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+      expect(() => prefetchModels('en'), returnsNormally);
     });
     test('setMaxOpsPerStream round-trips a prior value', () {
       final prior = setMaxOpsPerStream(1000000);
@@ -1043,13 +1093,14 @@ void main() {
       final pg = db.page(595, 842);
       pg.font('Helvetica', 10);
       expect(
-          () => pg
-              .streamingTableBegin(['A', 'B'], [100, 100], [0, 0], true)
-              .streamingTableSetBatchSize(8)
-              .streamingTablePushRow(['1', '2'])
-              .streamingTableFlush()
-              .streamingTableFinish(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+        () => pg
+            .streamingTableBegin(['A', 'B'], [100, 100], [0, 0], true)
+            .streamingTableSetBatchSize(8)
+            .streamingTablePushRow(['1', '2'])
+            .streamingTableFlush()
+            .streamingTableFinish(),
+        returnsNormally,
+      );
       expect(pg.streamingTableBatchCount(), isA<int>());
       expect(pg.streamingTablePendingRowCount(), isA<int>());
       pg.done();
@@ -1061,15 +1112,54 @@ void main() {
       final pg = db.page(595, 842);
       pg.font('Helvetica', 10);
       expect(
-          () => pg.streamingTableBeginV2(['A', 'B'], [100, 100], [0, 0], true,
+        () => pg
+            .streamingTableBeginV2(
+              ['A', 'B'],
+              [100, 100],
+              [0, 0],
+              true,
               mode: 0,
               sampleRows: 4,
-              maxRowspan:
-                  2).streamingTablePushRowV2(
-              ['1', '2'], [1, 1]).streamingTableFinish(),
-          anyOf(returnsNormally, throwsA(isA<PdfOxideError>())));
+              maxRowspan: 2,
+            )
+            .streamingTablePushRowV2(['1', '2'], [1, 1])
+            .streamingTableFinish(),
+        returnsNormally,
+      );
       pg.done();
       expect(db.build(), isNotEmpty);
+    });
+  });
+
+  group('viewer settings and open action', () {
+    const fixtures = '../tests/fixtures';
+    test('getViewerSettings reads the catalog entries', () {
+      final doc = PdfDocument.open('$fixtures/viewer_settings_open_action.pdf');
+      addTearDown(doc.close);
+      final s = doc.getViewerSettings();
+      expect(s['page_mode'], 'UseOutlines');
+      expect(s['page_layout'], 'TwoColumnLeft');
+      final prefs = s['preferences'] as Map<String, dynamic>;
+      expect(prefs['hide_toolbar'], isTrue);
+      expect(prefs['right_to_left'], isTrue);
+    });
+    test('getOpenAction is the destination the document opens at', () {
+      final doc = PdfDocument.open('$fixtures/viewer_settings_open_action.pdf');
+      addTearDown(doc.close);
+      expect(doc.getOpenAction(), {
+        'kind': 'destination',
+        'destination': {
+          'type': 'explicit',
+          'page': 0,
+          'fit': 'Fit',
+          'params': <dynamic>[],
+        },
+      });
+    });
+    test('getOpenAction is null without one', () {
+      final doc = PdfDocument.open('$fixtures/simple.pdf');
+      addTearDown(doc.close);
+      expect(doc.getOpenAction(), isNull);
     });
   });
 }

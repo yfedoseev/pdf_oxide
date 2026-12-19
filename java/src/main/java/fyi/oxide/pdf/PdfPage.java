@@ -55,15 +55,9 @@ public final class PdfPage {
         return readBBox(true);
     }
 
-    /**
-     * @return the {@code /CropBox}, or {@link #mediaBox()} if absent.
-     *         v0.3.53: returns {@link #mediaBox()} unconditionally —
-     *         dedicated crop-box access is a follow-up
-     *         (pdf_oxide core's {@code get_page_crop_box} not yet
-     *         public; tracked in a future v0.3.54 issue).
-     */
+    /** @return the {@code /CropBox}, which defaults to {@link #mediaBox()} when the page has none. */
     public BBox cropBox() {
-        return mediaBox();
+        return readBBox(false);
     }
 
     /** @return page width in PDF user-space units. */
@@ -80,7 +74,7 @@ public final class PdfPage {
 
     /** @return clockwise page rotation in degrees (0, 90, 180, 270). */
     public int rotation() {
-        return nativeRotation(parent.requireHandleForCallers(), index);
+        return parent.withHandle(nativePtr -> nativeRotation(nativePtr, index));
     }
 
     /**
@@ -100,23 +94,53 @@ public final class PdfPage {
      */
     public String text(BBox region) {
         java.util.Objects.requireNonNull(region, "region");
-        return nativeTextInRect(
-                parent.requireHandleForCallers(), index, region.x0(), region.y0(), region.x1(), region.y1());
+        return parent.withHandle(
+                nativePtr -> nativeTextInRect(nativePtr, index, region.x0(), region.y0(), region.x1(), region.y1()));
     }
 
     /** @return list of words on this page, in reading order. */
     public List<TextWord> words() {
-        return nativeWords(parent.requireHandleForCallers(), index);
+        return parent.withHandle(nativePtr -> nativeWords(nativePtr, index));
     }
 
     /** @return list of text lines on this page, in reading order. */
     public List<TextLine> lines() {
-        return nativeLines(parent.requireHandleForCallers(), index);
+        return parent.withHandle(nativePtr -> nativeLines(nativePtr, index));
     }
 
     /** @return list of characters on this page, in reading order. */
     public List<TextChar> chars() {
-        return nativeChars(parent.requireHandleForCallers(), index);
+        return parent.withHandle(nativePtr -> nativeChars(nativePtr, index));
+    }
+
+    /**
+     * The page's characters as a JSON array of objects with the char, its box,
+     * font, {@code ascent}, {@code descent}, {@code rendered_advance},
+     * {@code matrix}, {@code sequence}, and {@code font_ascent} /
+     * {@code font_descent} (the font's own metrics in em, {@code null} when it
+     * declares none), the fill {@code color} and {@code stroke_color} as
+     * {@code {r, g, b}} objects ({@code stroke_color} {@code null} when the
+     * character does not record one), and the text rendering mode
+     * {@code render_mode} (0 to 7; 3 and 7 paint nothing).
+     *
+     * @param order {@link fyi.oxide.pdf.text.ReadingOrder#TOP_TO_BOTTOM} or
+     *     {@link fyi.oxide.pdf.text.ReadingOrder#CONTENT_STREAM} (sorted by
+     *     {@code sequence}); another order throws.
+     */
+    public String charsJson(fyi.oxide.pdf.text.ReadingOrder order) {
+        java.util.Objects.requireNonNull(order, "order");
+        return parent.withHandle(nativePtr -> nativeCharsJson(nativePtr, index, order.ordinal()));
+    }
+
+    /**
+     * The page's text spans in {@code order} as a JSON array of objects with
+     * the text, box, font and {@code sequence};
+     * {@link fyi.oxide.pdf.text.ReadingOrder#CONTENT_STREAM} gives one span per
+     * text run, unmerged, in drawing order.
+     */
+    public String spansJson(fyi.oxide.pdf.text.ReadingOrder order) {
+        java.util.Objects.requireNonNull(order, "order");
+        return parent.withHandle(nativePtr -> nativeSpansJson(nativePtr, index, order.ordinal()));
     }
 
     /**
@@ -127,7 +151,37 @@ public final class PdfPage {
      *         and on-page placement bbox (zero-rect if unknown).
      */
     public List<fyi.oxide.pdf.image.ExtractedImage> images() {
-        return nativeImages(parent.requireHandleForCallers(), index);
+        return parent.withHandle(nativePtr -> nativeImages(nativePtr, index));
+    }
+
+    /**
+     * @return the images this page paints, in paint order, read without
+     *         decoding any of them: each
+     *         {@link fyi.oxide.pdf.image.ImageHandle} carries the size,
+     *         colour space and depth its image dictionary declares and the
+     *         box, rotation and matrix the page paints it under. An Indexed
+     *         image reports the colour space {@code Indexed}; images
+     *         {@link #images()} leaves out as too small are listed.
+     */
+    public List<fyi.oxide.pdf.image.ImageHandle> imageHandles() {
+        Object[] packed = parent.withHandle(nativePtr -> nativeImageHandles(nativePtr, index));
+        double[] n = (double[]) packed[0];
+        String[] spaces = (String[]) packed[1];
+        final int fields = 15;
+        java.util.List<fyi.oxide.pdf.image.ImageHandle> out = new java.util.ArrayList<>(spaces.length);
+        for (int i = 0; i < spaces.length; i++) {
+            int o = i * fields;
+            out.add(new fyi.oxide.pdf.image.ImageHandle(
+                    (int) n[o],
+                    (int) n[o + 1],
+                    spaces[i],
+                    (int) n[o + 2],
+                    new fyi.oxide.pdf.geometry.BBox(n[o + 4], n[o + 5], n[o + 4] + n[o + 6], n[o + 5] + n[o + 7]),
+                    (int) n[o + 3],
+                    java.util.Arrays.copyOfRange(n, o + 8, o + 14),
+                    n[o + 14] != 0.0));
+        }
+        return java.util.Collections.unmodifiableList(out);
     }
 
     /**
@@ -137,7 +191,7 @@ public final class PdfPage {
      *         spans.
      */
     public List<fyi.oxide.pdf.table.Table> tables() {
-        return nativeTables(parent.requireHandleForCallers(), index);
+        return parent.withHandle(nativePtr -> nativeTables(nativePtr, index));
     }
 
     /**
@@ -147,7 +201,7 @@ public final class PdfPage {
      *         {@link fyi.oxide.pdf.annotation.AnnotationType#OTHER}.
      */
     public List<fyi.oxide.pdf.annotation.Annotation> annotations() {
-        return nativeAnnotations(parent.requireHandleForCallers(), index);
+        return parent.withHandle(nativePtr -> nativeAnnotations(nativePtr, index));
     }
 
     @Override
@@ -162,7 +216,7 @@ public final class PdfPage {
      * Java object to be constructible from JNI).
      */
     private BBox readBBox(boolean media) {
-        double[] xy = nativeReadBBox(parent.requireHandleForCallers(), index, media);
+        double[] xy = parent.withHandle(nativePtr -> nativeReadBBox(nativePtr, index, media));
         return new BBox(xy[0], xy[1], xy[2], xy[3]);
     }
 
@@ -182,7 +236,13 @@ public final class PdfPage {
 
     private static native List<TextChar> nativeChars(long handle, int pageIndex);
 
+    private static native String nativeCharsJson(long handle, int pageIndex, int order);
+
+    private static native String nativeSpansJson(long handle, int pageIndex, int order);
+
     private static native List<fyi.oxide.pdf.image.ExtractedImage> nativeImages(long handle, int pageIndex);
+
+    private static native Object[] nativeImageHandles(long handle, int pageIndex);
 
     private static native List<fyi.oxide.pdf.table.Table> nativeTables(long handle, int pageIndex);
 

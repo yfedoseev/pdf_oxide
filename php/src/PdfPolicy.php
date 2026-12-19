@@ -14,7 +14,7 @@ use PdfOxide\FFI\NativeLibrary;
 use PdfOxide\FFI\StringMarshaller;
 
 /**
- * Process-global crypto-governance policy (v0.3.50 #230).
+ * Process-global crypto-governance policy (v0.3.50).
  *
  * Mirrors `fyi.oxide.pdf.PdfPolicy` from the Java binding.
  *
@@ -102,6 +102,47 @@ final class PdfPolicy
         $out = \FFI::string($cStr);
         $ffi->free_string($cStr);
         return $out;
+    }
+
+    /**
+     * Install the FIPS-validated provider for the process. Call before any
+     * other crypto operation.
+     *
+     * @throws \PdfOxide\Exceptions\UnsupportedException when the FIPS provider is not compiled in
+     * @throws \PdfOxide\Exceptions\InternalError when a provider is already installed
+     */
+    public static function useFips(): void
+    {
+        $ffi = NativeLibrary::getInstance();
+        match ((int) $ffi->pdf_oxide_crypto_use_fips()) {
+            0 => null,
+            1 => throw new \PdfOxide\Exceptions\UnsupportedException('the FIPS provider is not compiled in'),
+            2 => throw new \PdfOxide\Exceptions\InternalError('a crypto provider is already installed'),
+            default => throw new \PdfOxide\Exceptions\InternalError('useFips failed'),
+        };
+    }
+
+    /**
+     * The algorithms exercised so far this process.
+     *
+     * @return list<string>
+     */
+    public static function cryptoInventory(): array
+    {
+        $ffi = NativeLibrary::getInstance();
+        $csv = \PdfOxide\FFI\Native::takeString($ffi->pdf_oxide_crypto_inventory()) ?? '';
+        return array_values(array_filter(array_map('trim', explode(',', $csv)), static fn(string $t): bool => $t !== ''));
+    }
+
+    /** A CycloneDX 1.6 cryptographic bill of materials (JSON) of the algorithms exercised so far. */
+    public static function cbom(): string
+    {
+        $ffi = NativeLibrary::getInstance();
+        $json = \PdfOxide\FFI\Native::takeString($ffi->pdf_oxide_crypto_cbom());
+        if ($json === null) {
+            throw new \PdfOxide\Exceptions\InternalError('the library returned no CBOM');
+        }
+        return $json;
     }
 
     // ─────────────── preset accessors ──────────────────────

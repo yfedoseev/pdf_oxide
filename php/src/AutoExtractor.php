@@ -104,37 +104,51 @@ final class AutoExtractor
     // ─────────────── typed AutoExtractResult ───────────────
 
     /**
-     * Extract a single page as a simplified {@see AutoExtractResult}.
+     * Extract a single page as a typed {@see AutoExtractResult}, carrying the
+     * reason, confidence, OCR flag and regions the library reported for it.
      *
-     * Limitation (parity with Java v0.3.53 surface): the returned
-     * value carries text + {@code OK} reason + confidence=1.0 +
-     * empty regions list. For the rich envelope (per-region bbox +
-     * confidence per region) use {@see extractPageJson()}.
+     * @throws \UnexpectedValueException when the library's reply is not a page envelope
      */
     public function extractAutoPage(int $pageIndex): AutoExtractResult
     {
-        $this->boundsCheck($pageIndex);
-        $text = $this->doc->extractTextAuto($pageIndex);
-        return new AutoExtractResult(
-            text: $text,
-            reason: AutoExtractResult::REASON_OK,
-            confidence: 1.0,
-            ocrUsed: false,
-            regions: [],
-            pagesNeedingOcr: [],
-        );
+        return self::resultFromEnvelope(self::decodeEnvelope($this->extractPageJson($pageIndex)));
     }
 
-    /** Whole-document simplified extraction. */
+    /**
+     * Whole-document typed extraction: the text of every page, the weakest
+     * page confidence, the first page's degraded reason (if any), and the pages
+     * that still need OCR.
+     */
     public function extractAutoDocument(): AutoExtractResult
     {
+        $texts = [];
+        $confidence = 1.0;
+        $reason = AutoExtractResult::REASON_OK;
+        $ocrUsed = false;
+        $regions = [];
+        $needingOcr = [];
+        for ($page = 0, $n = $this->doc->pageCount(); $page < $n; $page++) {
+            $result = $this->extractAutoPage($page);
+            $texts[] = $result->text;
+            $confidence = min($confidence, $result->confidence);
+            if ($reason === AutoExtractResult::REASON_OK && ! $result->isOk()) {
+                $reason = $result->reason;
+            }
+            $ocrUsed = $ocrUsed || $result->ocrUsed;
+            foreach ($result->regions as $region) {
+                $regions[] = $region;
+            }
+            foreach ($result->pagesNeedingOcr as $needing) {
+                $needingOcr[] = $needing;
+            }
+        }
         return new AutoExtractResult(
-            text: $this->extractText(),
-            reason: AutoExtractResult::REASON_OK,
-            confidence: 1.0,
-            ocrUsed: false,
-            regions: [],
-            pagesNeedingOcr: [],
+            text: implode("\n", $texts),
+            reason: $reason,
+            confidence: $confidence,
+            ocrUsed: $ocrUsed,
+            regions: $regions,
+            pagesNeedingOcr: array_values(array_unique($needingOcr)),
         );
     }
 
@@ -201,10 +215,17 @@ final class AutoExtractor
         return $this->bindings->pdfDocumentExtractPageAuto($this->doc->getHandle(), $pageIndex, null);
     }
 
-    /** Rich whole-document extraction as JSON. */
+    /**
+     * Rich whole-document extraction as JSON: `{"pages": [<page envelope>, ...]}`,
+     * one {@see extractPageJson()} envelope per page.
+     */
     public function extractDocumentJson(): string
     {
-        return $this->bindings->pdfDocumentClassifyDocument($this->doc->getHandle());
+        $pages = [];
+        for ($page = 0, $n = $this->doc->pageCount(); $page < $n; $page++) {
+            $pages[] = self::decodeEnvelope($this->extractPageJson($page));
+        }
+        return json_encode(['pages' => $pages], \JSON_THROW_ON_ERROR);
     }
 
     // ─────────────── accessors ─────────────────────────────
@@ -233,6 +254,35 @@ final class AutoExtractor
         } catch (\JsonException) {
             return [];
         }
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    private static function decodeEnvelope(string $json): array
+    {
+        $decoded = self::decodeJson($json);
+        if (! isset($decoded['text']) || ! is_string($decoded['text'])) {
+            throw new \UnexpectedValueException('the library did not return a page extraction envelope');
+        }
+        return $decoded;
+    }
+
+    /**
+     * @param array<string,mixed> $envelope
+     */
+    private static function resultFromEnvelope(array $envelope): AutoExtractResult
+    {
+        return new AutoExtractResult(
+            text: $envelope['text'],
+            reason: is_string($envelope['reason'] ?? null) ? $envelope['reason'] : AutoExtractResult::REASON_OK,
+            confidence: (float) ($envelope['confidence'] ?? 1.0),
+            ocrUsed: (bool) ($envelope['ocr_used'] ?? false),
+            regions: is_array($envelope['regions'] ?? null) ? array_values($envelope['regions']) : [],
+            pagesNeedingOcr: is_array($envelope['pages_needing_ocr'] ?? null)
+                ? array_map('intval', array_values($envelope['pages_needing_ocr']))
+                : [],
+        );
     }
 
     private function boundsCheck(int $pageIndex): void

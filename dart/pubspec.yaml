@@ -1,6 +1,6 @@
 name: pdf_oxide
 description: The fastest Dart/Flutter PDF library — 5× faster than the industry leaders, 100% pass rate on 3,830 PDFs. Text, Markdown & HTML extraction plus PDF creation via dart:ffi.
-version: 0.3.78
+version: 0.3.79
 repository: https://github.com/yfedoseev/pdf_oxide
 homepage: https://github.com/yfedoseev/pdf_oxide
 issue_tracker: https://github.com/yfedoseev/pdf_oxide/issues
@@ -10,11 +10,15 @@ topics:
   - text-extraction
   - markdown
 environment:
-  sdk: ^3.4.0
+  sdk: ^3.8.0
 
 dependencies:
-  ffi: ^2.1.0
+  crypto: ^3.0.8
+  ffi: ^2.1.4
+
+executables:
+  install:
 
 dev_dependencies:
-  test: ^1.25.0
-  lints: ^4.0.0
+  test: ^1.26.0
+  lints: ^6.0.0

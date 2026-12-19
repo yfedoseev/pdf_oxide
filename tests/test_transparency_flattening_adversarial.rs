@@ -301,16 +301,14 @@ fn adversarial_smask_tr_type3_inverted_encode_byte_exact() {
 }
 
 // ===========================================================================
-// /SMask /TR Type 0 — /BitsPerSample != 8 falls to Identity
+// /SMask /TR Type 0 — /BitsPerSample 16 is read as §7.10.2 packs it
 // ===========================================================================
 //
-// The Type 0 parser at `parse_type0_transfer_function` accepts only
-// /BitsPerSample 8 — other depths return None and the caller falls
-// back to Identity. Probe a /BitsPerSample 16 fixture so we pin the
-// fallback. Without the guard the parser would silently mis-interpret
-// the high-byte/low-byte ordering and emit a junk LUT.
+// Table 39 allows 1, 2, 4, 8, 12, 16, 24 and 32 bits per sample, each
+// sample big-endian. A 16-bit transfer function is evaluated like any
+// other, not replaced by Identity.
 
-fn fixture_smask_tr_type0_bps16_fallback() -> Vec<u8> {
+fn fixture_smask_tr_type0_bps16() -> Vec<u8> {
     let form_content = "0.5 g\n0 0 100 100 re\nf\n";
     let obj_5 = format!(
         "5 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] \
@@ -318,8 +316,7 @@ fn fixture_smask_tr_type0_bps16_fallback() -> Vec<u8> {
         form_content.len(),
         form_content
     );
-    // 256-entry 16-bit LUT — inverted ramp at 16-bit. The parser
-    // refuses /BitsPerSample 16 and falls to Identity.
+    // 256-entry 16-bit LUT — an inverted ramp.
     let mut lut = Vec::with_capacity(512);
     for i in 0..256u32 {
         let v = ((255 - i) * 257) as u16; // expand 8-bit ramp to 16-bit
@@ -346,20 +343,17 @@ fn fixture_smask_tr_type0_bps16_fallback() -> Vec<u8> {
 }
 
 #[test]
-fn adversarial_smask_tr_type0_bps16_falls_to_identity_byte_exact() {
-    let rgba = render_rgba(fixture_smask_tr_type0_bps16_fallback());
+fn adversarial_smask_tr_type0_bps16_is_applied_byte_exact() {
+    let rgba = render_rgba(fixture_smask_tr_type0_bps16());
     let (r, g, b, _) = pixel_at(&rgba, 50, 50);
-    // /BitsPerSample 16 path is rejected by parse_type0_transfer_function;
-    // the caller (`.or(Some(SMaskTransfer::Identity))`) substitutes
-    // Identity. m_out = m_initial = 128/255 ≈ 0.5020; inv_m = 0.4980.
-    // G = 0.4980 * 255 = 126.99 → byte 127. R = 255. Reference
-    // (255, 127, 127) — the same as no-/TR baseline.
+    // m_initial = 128/255 ≈ 0.5020; the inverted ramp gives m_out ≈ 0.4980,
+    // inv_m ≈ 0.5020. G = 0.5020 * 255 = 128. R = 255. The no-/TR baseline
+    // would be (255, 127, 127).
     assert_eq!(
         (r, g, b),
-        (255, 127, 127),
+        (255, 128, 128),
         "ISO 32000-1 §7.10.2 /SMask /TR Type 0 with /BitsPerSample 16 \
-         must fall to Identity (parser declines non-8-bit packing), \
-         yielding the no-/TR baseline (255, 127, 127); got ({r}, {g}, {b})"
+         is evaluated like any other depth; got ({r}, {g}, {b})"
     );
 }
 
@@ -642,9 +636,13 @@ fn adversarial_rgb_pure_black_paint_does_not_panic() {
 // not the converted backdrop.
 //
 // This pins the overprint-skip policy in the helper. Render must
-// complete without panicking; the visible RGB doesn't have a useful
-// reference under a constant ICC, so the probe checks only the
-// graceful-completion property.
+// complete without panicking.
+//
+// The visible RGB *does* have a reference, and it does not come from the ICC:
+// with `/OP true` ignored on a composite raster (§8.6.7, `pdf.md:12088`) the
+// pixel is plain source-over, which is arithmetic. See the assertion for why
+// the previous byte-exact value was the implementation's own output rather
+// than a reference.
 
 fn fixture_rgb_paint_with_overprint_does_not_mirror() -> Vec<u8> {
     let content = "1 1 1 rg\n0 0 100 100 re\nf\n\
@@ -659,25 +657,42 @@ fn fixture_rgb_paint_with_overprint_does_not_mirror() -> Vec<u8> {
 fn adversarial_rgb_overprint_paint_gamut_compresses_no_panic() {
     let rgba = render_rgba(fixture_rgb_paint_with_overprint_does_not_mirror());
     let (r, g, b, a) = pixel_at(&rgba, 50, 50);
-    // Mechanism: under /OP true the RGB paint is mirrored to CMYK
-    // (`resolve_rgb_paint_to_cmyk` -> `color::rgb_to_cmyk`) and the
-    // composite path projects that CMYK back through the process-ink
-    // `color::cmyk_to_rgb`. The green RGB(0, 1, 0) is OUT of the process
-    // gamut, so the round-trip gamut-compresses it toward the process
-    // green corner rather than reproducing (0, 255, 0). At α=0.5 over
-    // white the composite lands at (127, 209, 143) - close to, but not,
-    // the additive (127, 255, 127). This gamut compression of an
-    // out-of-gamut sRGB paint under overprint is the physically-correct
-    // consequence of unifying the composite path on process inks (the
-    // forward and inverse move together within the gamut). This probe
-    // pins the byte-exact composite AND the no-panic property.
-    let (r_ref, g_ref, b_ref, a_ref) = (127, 209, 143, 255);
+    // **This assertion was (127, 209, 143) and pinned a defect.**
+    //
+    // Its previous rationale called the shift "the physically-correct
+    // consequence of unifying the composite path on process inks", and
+    // §8.6.7 (`pdf.md:12088`) answers it in one sentence:
+    //
+    //   If overprinting is not supported, the value of the overprint
+    //   parameter shall be ignored.
+    //
+    // An RGB composite raster produces no physical separations, so it does not
+    // support overprinting, so `/OP true` must change nothing on it. There is
+    // no gamut to compress into, because no ink is being laid down.
+    //
+    // The correct value needs no ink model at all. `0 1 0 rg` over a white
+    // backdrop at α=0.5 is source-over:
+    //
+    //   R = 0.5·0   + 0.5·255 = 127.5 → 127
+    //   G = 0.5·255 + 0.5·255 = 255
+    //   B = 0.5·0   + 0.5·255 = 127.5 → 127
+    //
+    // CONTRIBUTING §1 requires a written reason to change an assertion, and
+    // there are two. The clause above is the first. The second is this test's
+    // own comment, four lines up from where the old value sat: *"the visible
+    // RGB doesn't have a useful reference under a constant ICC, so the probe
+    // checks only the graceful-completion property."* It then asserted a
+    // byte-exact RGB anyway — a value read off the implementation, which is the
+    // second kind of test CONTRIBUTING §1 names.
+    //
+    // The no-panic property it was written for is unaffected and still held.
+    let (r_ref, g_ref, b_ref, a_ref) = (127, 255, 127, 255);
     assert_eq!(
         (r, g, b, a),
         (r_ref, g_ref, b_ref, a_ref),
-        "RGB paint with /OP true under /ca 0.5: the composite RGB \
-         pixmap must be byte-exact ({r_ref}, {g_ref}, {b_ref}, {a_ref}) \
-         - the out-of-gamut green gamut-compresses through the process-ink \
-         round-trip. Got ({r}, {g}, {b}, {a})."
+        "RGB paint with /OP true under /ca 0.5 must composite as plain \
+         source-over ({r_ref}, {g_ref}, {b_ref}, {a_ref}): an RGB raster does \
+         not support overprinting, so §8.6.7 says the parameter is ignored \
+        . Got ({r}, {g}, {b}, {a})."
     );
 }

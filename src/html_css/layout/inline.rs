@@ -1,30 +1,30 @@
-//! Inline formatting context (LAYOUT-3).
+//! Inline formatting context.
 //!
-//! Phase LAYOUT's most complex sub-task: take a sequence of inline-
+//! The most complex part of layout: take a sequence of inline-
 //! level boxes from the box tree (text + inline elements + inline-
 //! block atomic boxes), break them into [`LineBox`]es that fit
 //! within a given content width, and position glyphs within each line.
 //!
-//! v0.3.35 first cut covers:
+//! This module covers:
 //!
 //! - **Greedy line breaking** at UAX #14 break opportunities
 //!   (`unicode-linebreak` crate). Mandatory breaks (`\n` in `pre`,
 //!   `<br>`) honoured; lookahead is single-pass (no Knuth-Plass
-//!   optimum line breaker — that's a v0.3.36 polish item).
+//!   optimum line breaker — that's a later polish item).
 //! - **BiDi reordering** at the line level via `unicode-bidi` once
 //!   per paragraph; mixed LTR/RTL paragraphs reorder correctly.
 //! - **`text-align`**: `left`/`right`/`center`/`justify`/`start`/`end`.
 //!   Justify distributes excess space across word gaps.
 //! - **`white-space`**: `normal`, `pre`, `pre-wrap`, `pre-line`,
 //!   `nowrap`. Whitespace collapsing per CSS Text 3 §4.1.
-//! - **Vertical alignment**: `baseline` only for v0.3.35; sub/super/
+//! - **Vertical alignment**: `baseline` only for now; sub/super/
 //!   numeric values are recorded but rendered at baseline. Refinement
-//!   in LAYOUT-3b.
+//!   later.
 //!
 //! Out of scope (lands later):
 //! - `::first-line` / `::first-letter` (cuts list R1).
 //! - Hyphenation (`hyphens: auto`).
-//! - Floats interacting with line boxes (LAYOUT-4).
+//! - Floats interacting with line boxes.
 //! - `text-decoration-skip-ink` advanced rules.
 
 use crate::html_css::css::Color;
@@ -37,9 +37,8 @@ pub enum InlineItem {
         /// The text characters.
         text: String,
         /// Font advance per character in px (assumes monospace-style
-        /// width measurement; LAYOUT-3 v1 uses this as the
-        /// approximation pending real per-glyph metrics from Phase
-        /// FONT's shape() output).
+        /// width measurement; an approximation, as no per-glyph metrics
+        /// are at hand here).
         char_width_px: f32,
         /// Pre-computed line-height in px.
         line_height_px: f32,
@@ -147,7 +146,7 @@ pub enum WhiteSpace {
 ///
 /// `available_width_px` is the width of the containing block's
 /// content box. Output lines stack top-down at `0,0` to
-/// `0,sum(line.height)`; the caller (LAYOUT-2 layout runner) places
+/// `0,sum(line.height)`; the caller (the layout runner) places
 /// them within the parent block.
 pub fn layout_paragraph(
     items: &[InlineItem],

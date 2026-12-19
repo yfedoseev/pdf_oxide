@@ -17,11 +17,14 @@ import time
 from pathlib import Path
 
 
-CORPORA = {
-    "veraPDF": Path(os.path.expanduser("~/projects/veraPDF-corpus")),
-    "pdfjs": Path(os.path.expanduser("~/projects/pdf_oxide_tests/pdfs_pdfjs")),
-    "safedocs": Path(os.path.expanduser("~/projects/pdf_oxide_tests/pdfs_safedocs")),
-}
+# The corpora are private and not distributed; name their roots in the
+# environment, each reported under its last path component:
+#   PDF_OXIDE_CORPUS="/path/to/veraPDF-corpus:/path/to/pdfjs/test/pdfs"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from corpus_env import named_corpora  # noqa: E402
+
+
+CORPORA = named_corpora()
 
 PASSWORDS = ["", "owner", "user", "asdfasdf", "password", "test", "123456", "ownerpass", "userpass"]
 SKIP_FILES = {"bomb_giant.pdf", "bomb.pdf"}

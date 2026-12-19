@@ -110,4 +110,39 @@ RSpec.describe 'C-ABI coverage: extended symbols' do
     expect(err.read_int32).to eq(1) # ERR_INVALID_ARG
     expect([x, y, w, h].map(&:read_float)).to all(eq(0.0)) # untouched zero-init buffers
   end
+
+  it 'binds the image placement accessors (bbox, rotation, matrix)' do
+    %i[pdf_oxide_image_get_bbox pdf_oxide_image_get_rotation pdf_oxide_image_get_matrix].each do |sym|
+      expect(PdfOxide::Bindings).to respond_to(sym)
+    end
+    path = fixture('ocr/auto_image_text_en.pdf')
+    skip "fixture not present: #{path}" unless File.exist?(path)
+
+    # Surface only: each accessor answers with the right shape over a real
+    # image list. What the values mean is tested in Rust.
+    PdfOxide::PdfDocument.open(path) do |doc|
+      err = ::FFI::MemoryPointer.new(:int32)
+      list = PdfOxide::Bindings.pdf_document_get_embedded_images(doc.handle, 0, err)
+      expect(err.read_int32).to eq(0)
+      begin
+        expect(PdfOxide::Bindings.pdf_oxide_image_count(list)).to be >= 1
+
+        box = Array.new(4) { ::FFI::MemoryPointer.new(:float) }
+        has_box = PdfOxide::Bindings.pdf_oxide_image_get_bbox(list, 0, *box, err)
+        expect(err.read_int32).to eq(0)
+        expect(has_box).to be(true).or be(false)
+        expect(box.map(&:read_float)).to all(be_a(Float))
+
+        expect(PdfOxide::Bindings.pdf_oxide_image_get_rotation(list, 0, err)).to be_a(Integer)
+        expect(err.read_int32).to eq(0)
+
+        matrix = ::FFI::MemoryPointer.new(:float, 6)
+        PdfOxide::Bindings.pdf_oxide_image_get_matrix(list, 0, matrix, err)
+        expect(err.read_int32).to eq(0)
+        expect(matrix.read_array_of_float(6).size).to eq(6)
+      ensure
+        PdfOxide::Bindings.pdf_oxide_image_list_free(list)
+      end
+    end
+  end
 end

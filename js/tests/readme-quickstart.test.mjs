@@ -1,4 +1,4 @@
-// Regression test for issue #648 — the documented Node.js quickstart must work,
+// Regression test for the documented Node.js quickstart must work,
 // and the common misuse (`new PdfDocument(path)`) must fail with an actionable
 // error instead of a cryptic native `invalid arguments` TypeError.
 import assert from 'node:assert';
@@ -10,7 +10,7 @@ import { PdfDocument } from '../lib/index.js';
 const here = dirname(fileURLToPath(import.meta.url));
 const fixture = join(here, '..', '..', 'tests', 'fixtures', 'simple.pdf');
 
-describe('README quickstart (#648)', () => {
+describe('README quickstart', () => {
   it('exposes the PdfDocument.open factory', () => {
     assert.strictEqual(typeof PdfDocument.open, 'function');
   });

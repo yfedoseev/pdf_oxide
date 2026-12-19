@@ -98,15 +98,15 @@ class PdfDocumentTest {
 
     @Test
     @org.junit.jupiter.api.Tag("legacy-crypto")
-    void encryptedPdfExtractsEmptyTextGracefully() {
+    void encryptedPdfTextWithoutItsPasswordThrowsTheEncryptionException() {
         Path enc = fixturesDir.resolve("encrypted_needs_password.pdf");
         org.junit.jupiter.api.Assumptions.assumeTrue(Files.exists(enc), "encrypted fixture not present");
         try (PdfDocument doc = PdfDocument.open(enc)) {
-            // open succeeded (it just parsed metadata). As of v0.3.60, content
-            // extraction on a PDF that cannot be decrypted with the empty
-            // password degrades gracefully to empty text (matching
-            // pdftotext / PyMuPDF) rather than throwing.
-            assertThat(doc.extractText(0)).isEmpty();
+            // open succeeded (it just parsed metadata). A document still locked
+            // after the empty password is tried refuses its text: empty text
+            // would read as a blank page.
+            assertThatThrownBy(() -> doc.extractText(0))
+                    .isInstanceOf(fyi.oxide.pdf.exception.PdfEncryptedException.class);
         }
     }
 
@@ -236,7 +236,29 @@ class PdfDocumentTest {
             assertThat(r.text()).isNotEmpty();
             assertThat(r.text()).containsIgnoringCase("hello");
             assertThat(r.reason()).isEqualTo(fyi.oxide.pdf.auto.ExtractReason.OK);
-            assertThat(r.regions()).isEmpty(); // simplified surface
+        }
+    }
+
+    @Test
+    void autoExtractorSimplifiedSurfaceReportsTheCoresResultNotConstants() {
+        Path hello = fixturesDir.resolve("hello_structure.pdf");
+        Path blank = fixturesDir.resolve("simple.pdf");
+        org.junit.jupiter.api.Assumptions.assumeTrue(
+                Files.exists(hello) && Files.exists(blank), "fixtures not present");
+        for (Path file : new Path[] {hello, blank}) {
+            try (PdfDocument doc = PdfDocument.open(file)) {
+                AutoExtractor extractor = AutoExtractor.of(doc);
+                fyi.oxide.pdf.auto.AutoResult simple = extractor.extractAutoPage(0);
+                fyi.oxide.pdf.auto.AutoResult typed = extractor.extractPage(0);
+                assertThat(simple.reason()).as(file.toString()).isEqualTo(typed.reason());
+                assertThat(simple.confidence()).as(file.toString()).isEqualTo(typed.confidence());
+                assertThat(simple.ocrUsed()).as(file.toString()).isEqualTo(typed.ocrUsed());
+                assertThat(simple.regions()).as(file.toString()).hasSameSizeAs(typed.regions());
+                fyi.oxide.pdf.auto.AutoResult whole = extractor.extractAutoDocument();
+                assertThat(whole.confidence())
+                        .as(file.toString())
+                        .isEqualTo(extractor.extractDocument().confidence());
+            }
         }
     }
 
@@ -391,6 +413,78 @@ class PdfDocumentTest {
             assertThatThrownBy(() -> PdfDocument.open(tmp)).isInstanceOf(PdfParseException.class);
         } finally {
             Files.deleteIfExists(tmp);
+        }
+    }
+
+    /** One page, with {@code info} as the trailer's information dictionary. */
+    private static byte[] pdfWithInfo(String info) {
+        String[] objects = {
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+            info,
+        };
+        StringBuilder out = new StringBuilder("%PDF-1.7\n");
+        int[] offsets = new int[objects.length];
+        for (int i = 0; i < objects.length; i++) {
+            offsets[i] = out.length();
+            out.append(i + 1).append(" 0 obj\n").append(objects[i]).append("\nendobj\n");
+        }
+        int xref = out.length();
+        out.append("xref\n0 ").append(objects.length + 1).append("\n0000000000 65535 f \n");
+        for (int off : offsets) {
+            out.append(String.format("%010d 00000 n \n", off));
+        }
+        out.append("trailer\n<< /Size ")
+                .append(objects.length + 1)
+                .append(" /Root 1 0 R /Info 4 0 R >>\nstartxref\n")
+                .append(xref)
+                .append("\n%%EOF\n");
+        return out.toString().getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+    }
+
+    @Test
+    void documentInfoReadsTheInformationDictionary() {
+        byte[] bytes = pdfWithInfo("<< /Title (Quarterly) /Author (Writer) /Creator (Editor) /Producer (Press) "
+                + "/ModDate (D:20240102030405Z) >>");
+        try (PdfDocument doc = PdfDocument.open(bytes)) {
+            fyi.oxide.pdf.metadata.DocumentInfo info = doc.documentInfo();
+            assertThat(info.title()).contains("Quarterly");
+            assertThat(info.author()).contains("Writer");
+            assertThat(info.creator()).contains("Editor");
+            assertThat(info.producer()).contains("Press");
+            assertThat(info.modificationDate()).contains("D:20240102030405Z");
+            assertThat(info.subject()).isEmpty();
+            assertThat(info.keywords()).isEmpty();
+            assertThat(info.creationDate()).isEmpty();
+        }
+    }
+
+    @Test
+    void viewerSettingsJsonReadsTheCatalogEntries() {
+        try (PdfDocument doc = PdfDocument.open(fixturesDir.resolve("viewer_settings_open_action.pdf"))) {
+            org.json.JSONObject s = new org.json.JSONObject(doc.viewerSettingsJson());
+            assertThat(s.getString("page_mode")).isEqualTo("UseOutlines");
+            assertThat(s.getString("page_layout")).isEqualTo("TwoColumnLeft");
+            assertThat(s.getJSONObject("preferences").getBoolean("hide_toolbar"))
+                    .isTrue();
+            assertThat(s.getJSONObject("preferences").getBoolean("right_to_left"))
+                    .isTrue();
+        }
+    }
+
+    @Test
+    void openActionJsonIsTheDestinationTheDocumentOpensAt() {
+        try (PdfDocument doc = PdfDocument.open(fixturesDir.resolve("viewer_settings_open_action.pdf"))) {
+            org.json.JSONObject a = new org.json.JSONObject(doc.openActionJson().orElseThrow());
+            assertThat(a.getString("kind")).isEqualTo("destination");
+            org.json.JSONObject d = a.getJSONObject("destination");
+            assertThat(d.getString("type")).isEqualTo("explicit");
+            assertThat(d.getInt("page")).isZero();
+            assertThat(d.getString("fit")).isEqualTo("Fit");
+        }
+        try (PdfDocument doc = PdfDocument.open(fixturesDir.resolve("simple.pdf"))) {
+            assertThat(doc.openActionJson()).isEmpty();
         }
     }
 }

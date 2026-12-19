@@ -90,7 +90,7 @@ pub fn pdf_to_ir(
     for page_idx in 0..page_count {
         let (_x1, _y1, _x2, _y2) = doc.get_page_media_box(page_idx)?;
         let page_h_for_filter = (_y2 - _y1).abs();
-        let mut spans = doc.extract_spans(page_idx)?;
+        let mut spans = doc.visible_spans_in_rows(page_idx)?;
         // Drop rotated text (typically arxiv-style page-edge watermarks
         // or rotated table headers). `TextSpan` carries no rotation
         // field, but `extract_chars` does — we identify rotated spans
@@ -102,7 +102,7 @@ pub fn pdf_to_ir(
         // title in flow-mode round-trips). Layout-mode writers also
         // benefit since rotated text would otherwise emit a horizontal
         // shape in the wrong place.
-        if let Ok(chars) = doc.extract_chars(page_idx) {
+        if let Ok(chars) = doc.extract_visible_chars(page_idx) {
             // `span_overlaps_rotated_chars` drops a span only when its nearest
             // char is rotated (>= 5deg). When the page has NO rotated char at
             // all (the overwhelming majority), the per-span nearest-char scan
@@ -191,7 +191,16 @@ pub fn pdf_to_ir(
     };
     populate_metadata_from_pdf_info(doc, &mut metadata);
 
-    Ok(DocumentIR { metadata, sections })
+    // `..Default::default()` so a field `office_oxide` adds to its IR (as
+    // 0.1.12 added `defined_names`) does not stop a fresh build of this crate
+    // resolving to the newer minor. When every field of the locked version is
+    // named, the update is empty, which is what the lint sees.
+    #[allow(clippy::needless_update)]
+    Ok(DocumentIR {
+        metadata,
+        sections,
+        ..Default::default()
+    })
 }
 
 /// Pull `/Title`, `/Author`, `/Subject`, `/Keywords`, `/Creator`,
@@ -842,9 +851,9 @@ fn merge_lines_into_spans(lines: &[Vec<TextSpan>]) -> Vec<TextSpan> {
                     // (a soft hyphen, e.g. "captur-" / "ing"): drop the
                     // trailing '-' and join. When it starts uppercase it is a
                     // hard hyphen in a wrapped compound (e.g. "sub-" /
-                    // "Neptune"): keep the hyphen, still no space. Mirrors the
-                    // `merge_hyphenated_spans` heuristic in
-                    // `docx_layout::merge_hyphenated_spans`.
+                    // "Neptune"): keep the hyphen, still no space. The same idea as
+                    // `converters::merge_hyphenated_spans`, applied to text runs
+                    // here rather than to spans (so its rules are its own).
                     if starts_lower {
                         let trimmed: String = prev_text[..prev_text.len() - 1].to_string()
                             + &prev.text[prev_text.len()..]; // preserve any trailing ws (none expected)
@@ -1098,7 +1107,7 @@ fn group_into_paragraphs_with_lines(
 ///       - dominant bins captured ≥ 25% of their list each,
 ///       - col2_left − col1_right ≥ 36 pt.
 fn detect_columns(all_lines: &[Vec<TextSpan>], page_w_pt: f32) -> Option<ColumnLayout> {
-    const MIN_GUTTER_PT: f32 = 36.0; // 0.5 inch
+    use crate::layout::column_thresholds::IR_COLUMN_SPLIT_MIN_PT;
     const BIN_PT: f32 = 5.0;
 
     if all_lines.len() < 8 {
@@ -1176,20 +1185,20 @@ fn detect_columns(all_lines: &[Vec<TextSpan>], page_w_pt: f32) -> Option<ColumnL
 
     // Estimate column-1 right edge. Use the 90th percentile of
     // confirmed two-column-line right-x's; fall back to col2_left −
-    // MIN_GUTTER_PT if too few samples.
+    // IR_COLUMN_SPLIT_MIN_PT if too few samples.
     let col1_right = if col1_rights_on_two_col_lines.len() >= 5 {
         let mut v = col1_rights_on_two_col_lines.clone();
         v.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
         v[(v.len() as f32 * 0.9) as usize]
     } else {
-        col2_left - MIN_GUTTER_PT
+        col2_left - IR_COLUMN_SPLIT_MIN_PT
     };
 
     let gutter = col2_left - col1_right;
-    if gutter < MIN_GUTTER_PT {
+    if gutter < IR_COLUMN_SPLIT_MIN_PT {
         return None;
     }
-    if col2_left <= col1_left + MIN_GUTTER_PT * 2.0 {
+    if col2_left <= col1_left + IR_COLUMN_SPLIT_MIN_PT * 2.0 {
         return None;
     }
 
@@ -1327,6 +1336,13 @@ fn real_font_name(raw: &str) -> Option<String> {
 ///     styling (e.g. red highlight, grey caption).
 ///   - Anything else → carried through.
 fn color_opt(c: &Color, counts: &HashMap<[u8; 3], u32>) -> Option<[u8; 3]> {
+    // The document's black inherits the destination theme's colour. CMYK
+    // black converts to the 000K process corner, not to (0, 0, 0), which the
+    // exact-zero test below cannot see (the layout writers ask the same
+    // predicate).
+    if crate::color::is_document_black(c.r, c.g, c.b) {
+        return None;
+    }
     let r = (c.r * 255.0).round() as u8;
     let g = (c.g * 255.0).round() as u8;
     let b = (c.b * 255.0).round() as u8;
@@ -1455,5 +1471,26 @@ mod merge_lines_tests {
             vec![5000, 5000],
             "tie must resolve to the smaller column-left bin (x=50 → 250 pt columns)"
         );
+    }
+
+    /// What the library infers to be chrome (a constant line at the page edge,
+    /// an overlay stamp, artwork an optional-content group names) is left in
+    /// the office export; what the file declares as pagination is dropped.
+    #[test]
+    fn test_inferred_chrome_is_not_dropped_from_the_office_export() {
+        use crate::extractors::text::{ArtifactType, PaginationSubtype};
+        let with = |a: Option<ArtifactType>| TextSpan {
+            artifact_type: a,
+            ..Default::default()
+        };
+        assert!(!is_page_artifact(&with(None)));
+        assert!(!is_page_artifact(&with(Some(ArtifactType::InferredRunningLine))));
+        assert!(!is_page_artifact(&with(Some(ArtifactType::InferredOverlay))));
+        assert!(is_page_artifact(&with(Some(ArtifactType::Pagination(
+            PaginationSubtype::Header
+        )))));
+        assert!(is_page_artifact(&with(Some(ArtifactType::Pagination(
+            PaginationSubtype::PageNumber
+        )))));
     }
 }

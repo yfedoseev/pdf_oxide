@@ -2,8 +2,8 @@
 //!
 //! Implements the W3C CSS Syntax L3 tokenization algorithm
 //! (<https://www.w3.org/TR/css-syntax-3/#tokenization>) closely enough
-//! to feed the parser (CSS-2) and the selector matcher (CSS-3..4)
-//! everything they need for the v0.3.35 supported surface.
+//! to feed the parser and the selector matcher
+//! everything they need for the supported surface.
 //!
 //! Token coverage matches the spec:
 //!
@@ -67,7 +67,7 @@ pub enum Token<'i> {
     AtKeyword(Cow<'i, str>),
     /// `#myid`, `#fff`, `#abcdef`. The bool flag distinguishes a
     /// "hash-id" (valid identifier after `#`) from "hash-unrestricted"
-    /// (any name) — selectors care about the difference (`#123` is
+    /// (any name) — selectors care about the difference (an earlier report is
     /// not a valid id selector but is a valid colour hash).
     Hash {
         /// The bytes after `#`.
@@ -142,13 +142,25 @@ impl SourceLocation {
 /// `BadString` / `BadUrl` / `Delim` recovery tokens rather than errors.
 #[derive(Debug, Error, PartialEq)]
 pub enum TokenizerError {
-    /// Input contained a NUL byte we couldn't substitute (CSS spec
-    /// requires NULs to be replaced with U+FFFD; we do that, this
-    /// variant is reserved for future strict-mode use).
-    #[error("nul byte at offset {offset}")]
+    /// Input contained a NUL. CSS Syntax 3 §3.3 replaces each with
+    /// U+FFFD before tokenizing; tokens borrow the input, so that
+    /// replacement is the caller's, and a NUL that reaches here is refused
+    /// rather than tokenized as something else.
+    #[error("nul byte at offset {offset}: replace NULs with U+FFFD before tokenizing")]
     NulByte {
         /// Byte offset of the NUL.
         offset: usize,
+    },
+    /// Blocks and functions nest deeper than
+    /// [`MAX_CSS_NESTING`](crate::html_css::css::parser::MAX_CSS_NESTING).
+    #[error("CSS nests blocks and functions deeper than {max} at line {line}, column {column}")]
+    NestingTooDeep {
+        /// The limit.
+        max: usize,
+        /// Line of the opener that passed it.
+        line: u32,
+        /// Column of the opener that passed it.
+        column: u32,
     },
 }
 
@@ -156,10 +168,13 @@ pub enum TokenizerError {
 /// pairs. `Whitespace` runs are coalesced. Trailing `Eof` is appended.
 ///
 /// Errors are non-fatal in CSS — malformed input produces recovery
-/// tokens (`BadString`, `BadUrl`, `Delim`). The `Result` exists for the
-/// strict-mode hook (`TokenizerError::NulByte`) which v0.3.35 doesn't
-/// surface but the API reserves space for.
+/// tokens (`BadString`, `BadUrl`, `Delim`). The input must already be
+/// preprocessed (CSS Syntax 3 §3.3): a NUL is refused as
+/// [`TokenizerError::NulByte`].
 pub fn tokenize(input: &str) -> Result<Vec<(Token<'_>, SourceLocation)>, TokenizerError> {
+    if let Some(offset) = input.find('\0') {
+        return Err(TokenizerError::NulByte { offset });
+    }
     let mut t = Tokenizer::new(input);
     let mut out = Vec::new();
     loop {

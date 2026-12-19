@@ -14,7 +14,7 @@ use PdfOxide\PdfSigner;
 
 /**
  * Real-cdylib sign() tests for {@see PdfSigner}, exercising the
- * v0.3.55 #546 PadesSignOptionsC struct-packing implementation.
+ * v0.3.55 PadesSignOptionsC struct-packing implementation.
  *
  * Mirrors `ruby/spec/pdf_signer_spec.rb` and the Java
  * `PdfSignerTest` sign cases. Auto-skips when the cdylib isn't

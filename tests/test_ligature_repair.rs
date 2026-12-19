@@ -1,3 +1,5 @@
+#![allow(deprecated)] // exercises the deprecated ligature repair
+
 use pdf_oxide::converters::text_post_processor::TextPostProcessor;
 
 #[test]

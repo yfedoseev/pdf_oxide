@@ -1,4 +1,4 @@
-//! PDF/UA accessibility feature tests (#234).
+//! PDF/UA accessibility feature tests.
 //!
 //! Verifies that `image_with_alt` writes an /Alt entry into the structure tree
 //! and that `image_artifact` marks decorative images with /Artifact in the

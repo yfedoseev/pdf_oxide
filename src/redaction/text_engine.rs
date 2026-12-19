@@ -1,4 +1,4 @@
-//! Content-stream text-redaction engine (#231, T4 + the text path of
+//! Content-stream text-redaction engine (T4 + the text path of
 //! T11 — guarantees G1 "no recoverable text" and G2 "no width/shift
 //! side channel").
 //!
@@ -27,6 +27,34 @@ use super::text_prune::{prune_run, Glyph, TextPruneResult};
 use crate::content::graphics_state::{GraphicsStateStack, Matrix};
 use crate::content::operators::{Operator, TextElement};
 use crate::geometry::Rect;
+use crate::object::Object;
+
+/// Where a named XObject paints, as far as redaction needs to know.
+#[derive(Debug, Clone, PartialEq)]
+pub enum XObjectPlacement {
+    /// An image: it fills the unit square under the CTM (§8.9.4).
+    Image,
+    /// A form: it paints inside its `/BBox`, mapped by its `/Matrix` and then
+    /// the CTM (§8.10.1).
+    Form {
+        /// The form's `/BBox`, `[llx, lly, urx, ury]` in form space.
+        bbox: [f32; 4],
+        /// The form's `/Matrix`, form space to user space.
+        matrix: [f32; 6],
+    },
+    /// The name resolves to nothing the page's resources describe.
+    Unknown,
+}
+
+/// The vertical extent, as fractions of the em above and below the baseline,
+/// every glyph is given at least: one em up and 0.3 em down, generous for
+/// any Latin face. A font's own metrics may widen it, never narrow it.
+pub(crate) const GLYPH_ENVELOPE: (f32, f32) = (1.0, -0.30);
+
+/// The widest declared extent taken from a font, in ems above and below the
+/// baseline; a larger declared value is implausible and the envelope is
+/// kept instead.
+pub(crate) const MAX_DECLARED_EXTENT: (f32, f32) = (2.0, 1.0);
 
 /// Glyph metrics + encoding for the fonts referenced by a content stream.
 ///
@@ -37,6 +65,51 @@ use crate::geometry::Rect;
 pub trait FontMetrics {
     /// Advance width of `code` in the current font, in /1000 units.
     fn width(&self, font: &str, code: u32) -> f32;
+
+    /// What the XObject resource `name` is. The default knows of none, so a
+    /// `Do` while regions exist is refused: taking a form for an image would
+    /// judge it by the unit square under the CTM rather than by its `/BBox`
+    /// (§8.10.1) and keep what it paints inside a region.
+    /// [`crate::redaction::FontInfoMetrics`] resolves the page's resources.
+    fn xobject(&self, _name: &str) -> XObjectPlacement {
+        XObjectPlacement::Unknown
+    }
+
+    /// Whether marked content tagged `/OC` with property-list name `name`
+    /// is hidden in the document's default optional-content configuration
+    /// (§8.11.4.3). The default knows of no hidden content.
+    fn property_is_hidden(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Whether the XObject resource `name` carries an `/OC` entry that is
+    /// hidden in the default configuration (§8.11.3.3).
+    fn xobject_is_hidden(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Whether the `/Shading` resource `name` is a smooth blend between
+    /// colours: an axial or radial shading (types 2, 3; §8.7.4.5.3-4) whose
+    /// functions hold no sampled data. Such a shading carries nothing of what
+    /// lies under it. Function-based and mesh shadings, and any sampled
+    /// function, can draw arbitrary pictures. The default knows of none.
+    fn shading_is_smooth(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Whether the `/Pattern` resource `name` is a shading pattern (type 2)
+    /// over a smooth shading. A tiling pattern's cell is content of its own
+    /// (§8.7.3). The default knows of none.
+    fn pattern_is_smooth(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// What the `/ExtGState` resource `name` does to the soft mask
+    /// (§11.6.5.2): `Some(true)` sets one, `Some(false)` clears it (`/None`),
+    /// `None` leaves it as it was. The default knows of none.
+    fn ext_gstate_soft_mask(&self, _name: &str) -> Option<bool> {
+        None
+    }
 
     /// Split a show string into `(code, source_bytes)` pairs in order.
     ///
@@ -49,17 +122,34 @@ pub trait FontMetrics {
         s.iter().map(|&b| (b as u32, vec![b])).collect()
     }
 
-    /// `true` if `code` is the single-byte space (only then does `Tw`
-    /// apply, ISO 32000-1 §9.3.3). Default: ASCII space.
-    fn is_word_space(&self, _font: &str, code: u32) -> bool {
-        code == 32
+    /// `true` if this is the single-byte code 32 — only then does `Tw`
+    /// apply (ISO 32000-1:2008 §9.3.3).
+    ///
+    /// `byte_width` is how many bytes of the show string this code consumed,
+    /// and it is a parameter rather than something an implementor may derive
+    /// because the rule has two halves and the second is not a property of
+    /// the font. A byte of value 32 *inside* a multi-byte code is not a word
+    /// space, and a font whose codespace mixes one- and two-byte ranges has
+    /// both kinds at once — so no test on the font's name or its dominant
+    /// byte mode can answer this, and one that tries will be wrong in both
+    /// directions.
+    fn is_word_space(&self, _font: &str, code: u32, byte_width: usize) -> bool {
+        byte_width == 1 && code == 32
     }
 
     /// Conservative glyph ascent/descent as fractions of the em
     /// (text-space units). Default envelopes the standard Latin range
     /// generously so a tall/low glyph never escapes the box.
     fn ascent_descent(&self, _font: &str) -> (f32, f32) {
-        (1.0, -0.30)
+        GLYPH_ENVELOPE
+    }
+
+    /// The vertical extent of the ink of `code`'s glyph, `(lowest, highest)`
+    /// in ems above the baseline (negative below it), when the font's
+    /// program or its standard 14 metrics give it. `None` keeps the glyph's
+    /// whole envelope ([`Self::ascent_descent`]), which is the default.
+    fn ink_extent(&self, _font: &str, _code: u32) -> Option<(f32, f32)> {
+        None
     }
 
     /// Whether per-glyph boxes for `font` can be reconstructed reliably
@@ -122,6 +212,17 @@ pub struct TextEngineResult {
     /// original stream would risk a silent under-redaction
     /// (feature plan §9 risk 6, fail closed).
     pub unsupported_font: bool,
+    /// `/MCID`s of the marked-content sequences that lost glyphs; their
+    /// structure elements carry replacement text to scrub too (§14.7.4).
+    pub touched_mcids: Vec<i64>,
+    /// Set when the stream nests graphics-state saves past the bound
+    /// ([`crate::content::graphics_state::MAX_SAVE_DEPTH`]) and regions
+    /// exist: the glyph positions computed after it may differ from a
+    /// reader's, so the caller refuses rather than risk missing text.
+    pub state_overflowed: bool,
+    /// Names of `/Properties` resources opening a sequence that lost glyphs;
+    /// the caller scrubs the named property lists (§14.6.2).
+    pub touched_property_names: Vec<String>,
 }
 
 /// Stable non-cryptographic hash of a font resource name → the `u32`
@@ -154,6 +255,10 @@ fn text_rendering_matrix(tfs: f32, th: f32, trise: f32, tm: &Matrix, ctm: &Matri
 /// Page-space box of a glyph occupying text-space `x ∈ [0, w0]`,
 /// `y ∈ [descent, ascent]` under `trm` (envelope of the 4 transformed
 /// corners — a conservative superset under rotation/shear).
+///
+/// A corner that is not a finite number (a matrix or size that overflows)
+/// makes the whole box not finite, which the pruning takes as touching every
+/// region: a glyph whose place cannot be computed is removed.
 fn glyph_box(w0: f32, ascent: f32, descent: f32, trm: &Matrix) -> Rect {
     let corners = [
         trm.transform_point(0.0, descent),
@@ -161,6 +266,12 @@ fn glyph_box(w0: f32, ascent: f32, descent: f32, trm: &Matrix) -> Rect {
         trm.transform_point(w0, ascent),
         trm.transform_point(0.0, ascent),
     ];
+    if corners
+        .iter()
+        .any(|p| !(p.x.is_finite() && p.y.is_finite()))
+    {
+        return Rect::new(f32::NAN, f32::NAN, f32::NAN, f32::NAN);
+    }
     let mut x0 = f32::INFINITY;
     let mut y0 = f32::INFINITY;
     let mut x1 = f32::NEG_INFINITY;
@@ -172,6 +283,15 @@ fn glyph_box(w0: f32, ascent: f32, descent: f32, trm: &Matrix) -> Rect {
         y1 = y1.max(p.y);
     }
     Rect::from_points(x0, y0, x1, y1)
+}
+
+/// Whether text render mode `mode` paints a glyph by filling its outline
+/// alone (§9.3.6, Table 106: modes 0 and 4), so that the outline bounds
+/// what it paints. A stroked mode (1, 2, 5, 6) inks past the outline by half
+/// the line width, and the invisible and clip-only modes (3, 7) paint
+/// nothing though the text is there to extract.
+fn ink_is_the_outline(mode: u8) -> bool {
+    matches!(mode, 0 | 4)
 }
 
 /// Minimal text state tracked between text-showing operators.
@@ -186,6 +306,8 @@ struct TextState {
     trise: f32,
     leading: f32,
     font: String,
+    /// `Tr` (§9.3.6).
+    render_mode: u8,
 }
 
 impl Default for TextState {
@@ -200,6 +322,7 @@ impl Default for TextState {
             trise: 0.0,
             leading: 0.0,
             font: String::new(),
+            render_mode: 0,
         }
     }
 }
@@ -222,9 +345,24 @@ fn show_string(
     let mut glyphs: Vec<Glyph> = Vec::with_capacity(decoded.len());
 
     for (code, src) in decoded {
+        // Captured before `src` moves into the glyph: §9.3.3's rule needs the
+        // code's byte width as well as its value.
+        let code_bytes = src.len();
         let trm = text_rendering_matrix(ts.tfs, ts.th, ts.trise, &ts.tm, ctm);
         let w0 = fonts.width(&ts.font, code) / 1000.0;
-        let bbox = glyph_box(w0, ascent, descent, &trm);
+        // Vertically the box is where the glyph is inked when the font
+        // program, or a standard 14 font's metrics, say so, and the whole
+        // envelope otherwise. Text that is stroked, invisible or only clips
+        // is not bounded by its outline's ink, so it keeps the envelope.
+        let ink = if !ink_is_the_outline(ts.render_mode) {
+            None
+        } else {
+            fonts
+                .ink_extent(&ts.font, code)
+                .filter(|&(low, high)| low.is_finite() && high.is_finite() && low <= high)
+        };
+        let (top, bottom) = ink.map_or((ascent, descent), |(low, high)| (high, low));
+        let bbox = glyph_box(w0, top, bottom, &trm);
         glyphs.push(Glyph {
             bytes: src,
             bbox,
@@ -232,7 +370,7 @@ fn show_string(
             code: (fid, code),
         });
         // Advance the text matrix: tx = ((w0 - 0) Tfs + Tc + Tw?) Th.
-        let tw = if fonts.is_word_space(&ts.font, code) {
+        let tw = if fonts.is_word_space(&ts.font, code, code_bytes) {
             ts.tw
         } else {
             0.0
@@ -281,11 +419,32 @@ pub fn redact_text_stream(
     let mut ts = TextState::default();
     let mut out: Vec<Operator> = Vec::with_capacity(ops.len());
     let mut result = TextEngineResult::default();
+    // Indices in `out` of the marked-content sequences open at each point,
+    // and the ones a removed glyph was drawn inside.
+    let mut open_marks: Vec<usize> = Vec::new();
+    let mut touched_marks: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    // The render mode is part of the graphics state (§8.4.1), saved by `q`
+    // and restored by `Q`.
+    let mut saved_render_modes: Vec<u8> = Vec::new();
 
     for op in ops {
+        let removed_before = result.glyphs_removed;
         match op {
             Operator::SaveState | Operator::RestoreState | Operator::Cm { .. } => {
+                match op {
+                    Operator::SaveState => saved_render_modes.push(ts.render_mode),
+                    Operator::RestoreState => {
+                        if let Some(mode) = saved_render_modes.pop() {
+                            ts.render_mode = mode;
+                        }
+                    },
+                    _ => {},
+                }
                 super::classify::apply_ctm(&mut stack, op);
+                out.push(op.clone());
+            },
+            Operator::Tr { render } => {
+                ts.render_mode = *render;
                 out.push(op.clone());
             },
             Operator::BeginText => {
@@ -479,9 +638,43 @@ pub fn redact_text_stream(
             },
             other => out.push(other.clone()),
         }
+        match op {
+            Operator::BeginMarkedContent { .. } | Operator::BeginMarkedContentDict { .. } => {
+                open_marks.push(out.len() - 1);
+            },
+            Operator::EndMarkedContent => {
+                open_marks.pop();
+            },
+            _ => {},
+        }
+        if result.glyphs_removed > removed_before {
+            touched_marks.extend(open_marks.iter().copied());
+        }
+    }
+
+    // A sequence that lost glyphs loses the text that stands in for them:
+    // `/ActualText` (§14.9.4), `/Alt` (§14.9.3) and `/E` (§14.9.5) would
+    // otherwise carry the redacted words through a property list re-emitted
+    // byte for byte.
+    for idx in touched_marks {
+        if let Some(Operator::BeginMarkedContentDict { properties, .. }) = out.get_mut(idx) {
+            match properties.as_mut() {
+                Object::Dictionary(d) => {
+                    for key in ["ActualText", "Alt", "E"] {
+                        d.remove(key);
+                    }
+                    if let Some(mcid) = d.get("MCID").and_then(|m| m.as_integer()) {
+                        result.touched_mcids.push(mcid);
+                    }
+                },
+                Object::Name(name) => result.touched_property_names.push(name.clone()),
+                _ => {},
+            }
+        }
     }
 
     result.operators = out;
+    result.state_overflowed = !regions.is_empty() && stack.overflowed();
     result
 }
 
@@ -595,7 +788,7 @@ mod tests {
                 .map(|p| (u32::from(u16::from_be_bytes([p[0], p[1]])), p.to_vec()))
                 .collect()
         }
-        fn is_word_space(&self, _f: &str, _c: u32) -> bool {
+        fn is_word_space(&self, _f: &str, _c: u32, _w: usize) -> bool {
             false
         }
         fn redaction_safe_show(&self, _f: &str, bytes: &[u8]) -> bool {
@@ -639,6 +832,23 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A stream nesting more saves than the graphics-state bound flags the
+    /// result when regions exist — glyph positions after it may differ from
+    /// a reader's — and not when there is nothing to redact.
+    #[test]
+    fn test_saves_past_the_bound_flag_the_result_for_refusal() {
+        let mut ops =
+            vec![Operator::SaveState; crate::content::graphics_state::MAX_SAVE_DEPTH + 10];
+        ops.extend(doc([1.0, 0.0, 0.0, 1.0, 100.0, 100.0], b"SECRET"));
+        let r = regions(90.0, 95.0, 140.0, 115.0);
+        assert!(redact_text_stream(&ops, &r, DEFAULT_EDGE_PADDING, &Stub).state_overflowed);
+        let none = RegionSet::new(0);
+        assert!(!redact_text_stream(&ops, &none, DEFAULT_EDGE_PADDING, &Stub).state_overflowed);
+        // Within the bound nothing is flagged.
+        let shallow = doc([1.0, 0.0, 0.0, 1.0, 100.0, 100.0], b"SECRET");
+        assert!(!redact_text_stream(&shallow, &r, DEFAULT_EDGE_PADDING, &Stub).state_overflowed);
     }
 
     #[test]
@@ -902,5 +1112,146 @@ mod tests {
         ];
         let r = regions(0.0, 0.0, 1000.0, 1000.0);
         let _ = redact_text_stream(&ops, &r, DEFAULT_EDGE_PADDING, &Stub);
+    }
+
+    // ========================================================================
+    // Word-space eligibility is a property of the code, not the font
+    // ========================================================================
+
+    /// A `FontMetrics` that answers only what these tests ask, so the default
+    /// `is_word_space` is the thing under test.
+    struct PlainMetrics;
+    impl FontMetrics for PlainMetrics {
+        fn width(&self, _f: &str, _c: u32) -> f32 {
+            500.0
+        }
+    }
+
+    /// ISO 32000-1:2008 §9.3.3, both halves of it.
+    /// A glyph whose ink the font cannot give keeps its whole envelope: a
+    /// region that reaches only its top or its bottom edge still takes it.
+    #[test]
+    fn test_a_region_at_the_edge_of_the_envelope_takes_the_glyph() {
+        // 10 pt at baseline 100: the envelope runs from 97 to 110.
+        let ops = doc([1.0, 0.0, 0.0, 1.0, 100.0, 100.0], b"S");
+        for (y0, y1) in [(109.6, 112.0), (94.0, 97.4)] {
+            let r = regions(100.0, y0, 105.0, y1);
+            let out = redact_text_stream(&ops, &r, DEFAULT_EDGE_PADDING, &Stub);
+            assert_eq!(out.glyphs_removed, 1, "region {y0}..{y1}");
+        }
+    }
+
+    /// Stub whose glyphs are inked from the baseline to 0.7 em.
+    struct InkStub;
+    impl FontMetrics for InkStub {
+        fn width(&self, _f: &str, _c: u32) -> f32 {
+            500.0
+        }
+        fn ink_extent(&self, _f: &str, _c: u32) -> Option<(f32, f32)> {
+            Some((0.0, 0.7))
+        }
+    }
+
+    /// A glyph whose ink is known is boxed by it: a region above the ink
+    /// leaves it, a region over the top of the ink takes it, and a stroked
+    /// glyph, inked past its outline, keeps the whole envelope.
+    #[test]
+    fn test_a_glyph_box_follows_its_ink_and_a_stroked_glyph_keeps_the_envelope() {
+        // 10 pt at baseline 100: ink from 100 to 107, envelope 97 to 110.
+        let ops = doc([1.0, 0.0, 0.0, 1.0, 100.0, 100.0], b"S");
+        let above = regions(100.0, 108.0, 105.0, 112.0);
+        let out = redact_text_stream(&ops, &above, DEFAULT_EDGE_PADDING, &InkStub);
+        assert_eq!(out.glyphs_removed, 0, "the region is clear of the ink");
+        let over_top = regions(100.0, 106.8, 105.0, 112.0);
+        let out = redact_text_stream(&ops, &over_top, DEFAULT_EDGE_PADDING, &InkStub);
+        assert_eq!(out.glyphs_removed, 1, "the region covers the top of the ink");
+        let mut stroked = vec![Operator::Tr { render: 2 }];
+        stroked.extend(ops.iter().cloned());
+        let out = redact_text_stream(&stroked, &above, DEFAULT_EDGE_PADDING, &InkStub);
+        assert_eq!(out.glyphs_removed, 1, "a stroked glyph keeps the envelope");
+        // `Q` restores the stroking mode a `q ... Q` pair changed.
+        let mut restored = vec![
+            Operator::Tr { render: 1 },
+            Operator::SaveState,
+            Operator::Tr { render: 0 },
+            Operator::RestoreState,
+        ];
+        restored.extend(ops.iter().cloned());
+        let out = redact_text_stream(&restored, &above, DEFAULT_EDGE_PADDING, &InkStub);
+        assert_eq!(out.glyphs_removed, 1, "the restored mode strokes");
+    }
+
+    /// Invisible text (render mode 3) and clip-only text (7) paint no ink,
+    /// yet their text is there to extract: such a glyph keeps its whole
+    /// envelope, however its outline is inked.
+    #[test]
+    fn test_invisible_and_clipping_text_keep_the_envelope() {
+        // 10 pt at baseline 100: ink from 100 to 107, envelope 97 to 110.
+        let above_ink = regions(100.0, 108.0, 105.0, 112.0);
+        for mode in [3u8, 7] {
+            let mut ops = vec![Operator::Tr { render: mode }];
+            ops.extend(doc([1.0, 0.0, 0.0, 1.0, 100.0, 100.0], b"S"));
+            let out = redact_text_stream(&ops, &above_ink, DEFAULT_EDGE_PADDING, &InkStub);
+            assert_eq!(out.glyphs_removed, 1, "render mode {mode}");
+        }
+    }
+
+    /// A glyph whose text-rendering matrix overflows has no finite box.
+    #[test]
+    fn test_an_overflowing_matrix_gives_a_box_that_is_not_finite() {
+        let big = 1.0e38_f32;
+        let tm = Matrix {
+            a: big,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            e: 100.0,
+            f: 700.0,
+        };
+        let trm = text_rendering_matrix(big, 1.0, 0.0, &tm, &Matrix::identity());
+        let b = glyph_box(0.5, 1.0, -0.3, &trm);
+        let finite = [b.x, b.y, b.width, b.height].iter().all(|v| v.is_finite());
+        assert!(!finite, "{b:?}");
+    }
+
+    #[test]
+    fn word_space_applies_to_a_single_byte_code_32() {
+        assert!(PlainMetrics.is_word_space("F1", 32, 1));
+    }
+
+    /// The half a font-name proxy cannot express: a code whose *value* is 32
+    /// but which consumed two bytes is a CID, not a space. Under Identity-H
+    /// that is CID 32, an arbitrary glyph.
+    #[test]
+    fn test_two_byte_code_of_value_32_is_not_a_word_space() {
+        assert!(!PlainMetrics.is_word_space("F1", 32, 2));
+    }
+
+    /// And the other direction, which is what makes the parameter necessary
+    /// rather than merely tidier: a font whose codespace mixes one- and
+    /// two-byte ranges has both kinds at once, so the same font must answer
+    /// differently for two of its own codes. No test on the font can.
+    #[test]
+    fn one_font_can_have_eligible_and_ineligible_codes() {
+        let mixed = "GBK-EUC-H";
+        assert!(
+            PlainMetrics.is_word_space(mixed, 32, 1),
+            "the single-byte 32 of a mixed codespace is a word space"
+        );
+        assert!(
+            !PlainMetrics.is_word_space(mixed, 32, 2),
+            "a two-byte code of the same value in the same font is not"
+        );
+    }
+
+    /// Nothing else is a word space, whatever its width.
+    #[test]
+    fn no_other_code_is_a_word_space() {
+        for code in [0u32, 9, 10, 31, 33, 65, 160, 0x3000, 0x20AC] {
+            assert!(!PlainMetrics.is_word_space("F1", code, 1), "code {code}");
+            assert!(!PlainMetrics.is_word_space("F1", code, 2), "code {code}");
+        }
+        // A zero-width code cannot be a single-byte code at all.
+        assert!(!PlainMetrics.is_word_space("F1", 32, 0));
     }
 }
