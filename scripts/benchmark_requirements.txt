@@ -7,7 +7,7 @@ pdfplumber>=0.11.10
 pypdf>=6.17.0
 pdfminer.six>=20260107
 pikepdf>=10.13.0
-pypdfium2>=5.13.0
+pypdfium2>=5.15.2
 
 # borb - Note: May have complex dependencies
 # borb>=2.1.0
