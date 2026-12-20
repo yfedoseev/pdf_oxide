@@ -100,6 +100,10 @@ def cold_time(lib, path):
             [sys.executable, "-I", "-c", COLD, lib, str(path)],
             capture_output=True,
             text=True,
+            # A document's text may hold bytes that are not UTF-8; the
+            # timing is the last line of stdout, so decode leniently.
+            encoding="utf-8",
+            errors="replace",
             timeout=120,
         )
     except subprocess.TimeoutExpired:

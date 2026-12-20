@@ -49,6 +49,10 @@ legacy-crypto = ["pdf_oxide/legacy-crypto"]
 # fallback contract (feedback_extraction_graceful_fallback).
 ocr = ["pdf_oxide/ocr"]
 
+# Mirror pdf_oxide's `ocr-ort` (ONNX Runtime backend for OCR). The
+# release build of the JVM natives enables it, so the shim must expose it.
+ocr-ort = ["pdf_oxide/ocr-ort"]
+
 # Mirror pdf_oxide's `signatures` feature for PAdES B-T / B-LT
 # signing + verification (v0.3.50 #235).
 signatures = ["pdf_oxide/signatures"]

@@ -1184,9 +1184,12 @@ jobs:
           # binding's JNI surface is exercised cross-OS in PR CI (an earlier report
           # follow-up: previously Linux-only). release.yml still fans out
           # to the five JAR-bundled arches for publishing.
+          # Linux carries the exact feature list release.yml builds the JVM
+          # natives with, so a feature the shim does not expose fails here
+          # and not at the tag.
           - os: ubuntu-latest
             variant: java-jni
-            features: "rendering,signatures,tsa-client"
+            features: "ocr-ort,rendering,signatures,barcodes,tsa-client"
             extra-target: ""
           - os: macos-latest
             variant: java-jni
