@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.80
+
+- Built on the pdf_oxide 0.3.80 core. The 0.3.79 changes below ship in this
+  release; see the main CHANGELOG.
+
 ## 0.3.79
 
 - Structured diagnostics: `structured_warnings/1` returns each warning as a
