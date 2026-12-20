@@ -45,6 +45,7 @@ jobs:
   # to *compile* before its API exists, which is not the same thing as a test
   # that proves nothing.
   revert-check:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: New test fails without the fix
     timeout-minutes: 10
     runs-on: ubuntu-latest

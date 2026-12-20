@@ -31,6 +31,21 @@ class Threshold(unittest.TestCase):
         self.assertFalse(met)
 
 
+class ColdTime(unittest.TestCase):
+    def test_non_utf8_output_does_not_crash_the_measurement(self):
+        bad = "import sys; sys.stdout.buffer.write(b'\\xa3 junk\\n0.5\\n')"
+        real_run = gate.subprocess.run
+
+        def run(cmd, **kw):
+            return real_run([cmd[0], "-I", "-c", bad], **kw)
+
+        gate.subprocess.run = run
+        try:
+            self.assertEqual(gate.cold_time("pdf_oxide", "x.pdf"), 0.5)
+        finally:
+            gate.subprocess.run = real_run
+
+
 class Readme(unittest.TestCase):
     def test_a_claim_the_readme_no_longer_quotes_fails(self):
         claims = json.loads((HERE.parent / "benchmarks" / "speed_claims.json").read_text())

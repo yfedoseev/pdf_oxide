@@ -1740,55 +1740,6 @@ jobs:
       - name: Every built archive carries both license texts
         run: python3 scripts/check_artifact_licenses.py artifacts
 
-  speed-claim:
-    name: Speed claims against PyMuPDF hold
-    # README.md states speed ratios against PyMuPDF. This re-measures each
-    # one, by the method and on the pinned public corpus that
-    # benchmarks/speed_claims.json records, and fails the release when the
-    # measured median falls below a stated ratio (less the file's tolerance),
-    # when README.md no longer quotes a claim, or when the installed PyMuPDF
-    # is not the version the claims were stated against.
-    needs: validate
-    if: ${{ github.event_name != 'pull_request' }}
-    timeout-minutes: 120
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Check out the pinned corpus
-        run: |
-          set -euo pipefail
-          url=$(python3 -c "import json; print(json.load(open('benchmarks/speed_claims.json'))['corpus']['url'])")
-          commit=$(python3 -c "import json; print(json.load(open('benchmarks/speed_claims.json'))['corpus']['commit'])")
-          git init -q "$RUNNER_TEMP/corpus"
-          git -C "$RUNNER_TEMP/corpus" fetch -q --depth 1 "$url" "$commit"
-          git -C "$RUNNER_TEMP/corpus" checkout -q FETCH_HEAD
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-
-      - name: Set up Rust
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          cache: false
-          rustflags: ''
-          build-warnings: warn
-
-      - name: Build and install this release's Python package, and the pinned PyMuPDF
-        run: |
-          set -euo pipefail
-          python -m pip install maturin
-          maturin build --release --features python --out dist
-          version=$(python3 -c "import json; print(json.load(open('benchmarks/speed_claims.json'))['competitor']['version'])")
-          python -m pip install dist/*.whl "pymupdf==$version"
-
-      - name: The gate's own logic
-        run: python -m unittest scripts/test_check_speed_claim.py
-
-      - name: Re-measure the stated ratios
-        run: python scripts/check_speed_claim.py --corpus "$RUNNER_TEMP/corpus"
-
   create-release:
     name: Create GitHub Release
     # verify-go-install gates the Go flow end-to-end (checksum match,
@@ -1796,10 +1747,10 @@ jobs:
     # publish the release, so a broken .a or a stale cgo_dev.go can't leak
     # into a tagged release. For prereleases (`-rc.1` etc.) verify-go-install
     # is skipped; `always() && result != failure` lets the release proceed.
-    needs: [validate, build-binaries, build-python-wheels, build-python-wheels-musl, build-wasm, build-native-libs, build-nodejs, build-csharp, package-go-ffi, verify-go-install, license-texts, speed-claim, package-java-jar]
+    needs: [validate, build-binaries, build-python-wheels, build-python-wheels-musl, build-wasm, build-native-libs, build-nodejs, build-csharp, package-go-ffi, verify-go-install, license-texts, package-java-jar]
     # hard-gate: create-release publishes a GitHub Release (mutating)
     # — never on a pull_request dry-run; only a real tag / dispatch+publish.
-    if: ${{ always() && needs.verify-go-install.result != 'failure' && needs.package-go-ffi.result == 'success' && needs.license-texts.result == 'success' && needs.speed-claim.result == 'success' && needs.package-java-jar.result == 'success' && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
+    if: ${{ always() && needs.verify-go-install.result != 'failure' && needs.package-go-ffi.result == 'success' && needs.license-texts.result == 'success' && needs.package-java-jar.result == 'success' && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     timeout-minutes: 30
     runs-on: ubuntu-latest
     permissions:

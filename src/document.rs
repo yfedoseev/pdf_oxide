@@ -1718,6 +1718,11 @@ pub(crate) const MAX_PAGE_TREE_DEPTH: usize = 64;
 /// that a document keeps pinned in its object cache.
 const MAX_PINNED_RECOVERED: usize = 100_000;
 
+/// How many times the object-stream sweep is run again because an object's
+/// body in the file could not be read: each run reads the file once, so a file
+/// of unreadable bodies cannot make every load pay for it.
+const MAX_CORRUPT_BODY_SWEEPS: usize = 4;
+
 /// A document's `/PageLabels` ranges as read; `None` when they could not be.
 type PageLabelRanges = Option<std::sync::Arc<Vec<crate::extractors::page_labels::PageLabelRange>>>;
 
@@ -2109,6 +2114,9 @@ pub struct PdfDocument {
     /// cache because the sweep is only triggered on free-entry misses that
     /// also failed the file-body scan — the common path never needs it.
     objstm_recovery_done: Mutex<bool>,
+    /// Times the sweep was run again for an object whose body in the file
+    /// could not be read ([`MAX_CORRUPT_BODY_SWEEPS`] at most).
+    corrupt_body_sweeps: std::sync::atomic::AtomicUsize,
     /// Held for the whole sweep, so a second thread waits for it to finish
     /// rather than read the objects it is recovering as null.
     objstm_recovery_lock: Mutex<()>,
@@ -4150,6 +4158,7 @@ impl PdfDocument {
             scanned_object_offsets: Mutex::new(prepopulated_scan),
             scanned_definitions: Mutex::new(None),
             objstm_recovery_done: Mutex::new(false),
+            corrupt_body_sweeps: std::sync::atomic::AtomicUsize::new(0),
             objstm_recovery_lock: Mutex::new(()),
             objstm_recovery_owner: Mutex::new(None),
             image_xobject_cache: Mutex::new(HashSet::new()),
@@ -8532,6 +8541,38 @@ impl PdfDocument {
                     );
                     return Ok(earlier);
                 }
+                // Failing that, an object stream may hold a whole copy of it.
+                // The sweep that reads them gives a copy to an object the
+                // table lists only when it is cached as null, and it runs
+                // once: so an unreadable body read before the sweep ran, or
+                // after it, read as null until something else had made the
+                // sweep run again, and a document read twice (or read, then
+                // saved) disagreed with itself. Cache the null the sweep
+                // looks for and run it again, a bounded number of times.
+                if self
+                    .corrupt_body_sweeps
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    < MAX_CORRUPT_BODY_SWEEPS
+                {
+                    self.object_cache
+                        .lock_or_recover()
+                        .insert(obj_ref, Object::Null);
+                    *self.objstm_recovery_done.lock_or_recover() = false;
+                    self.recover_from_object_streams();
+                    if let Some(found) = self.object_cache.lock_or_recover().get(&obj_ref).cloned()
+                    {
+                        if !matches!(*found, Object::Null) {
+                            log::warn!(
+                                "Object {} at offset {} is corrupted ({}); read from the copy in \
+                                 an object stream",
+                                obj_ref.id,
+                                offset,
+                                error_kind
+                            );
+                            return Ok(found);
+                        }
+                    }
+                }
                 log::warn!(
                     "Object {} at offset {} is corrupted ({}), using Null placeholder. \
                      This may result in missing content from the PDF.",
@@ -11076,6 +11117,23 @@ impl PdfDocument {
         Ok((*self.page_object(page_index)?).clone())
     }
 
+    /// The dictionary of a page tree node, `None` when the object is not one.
+    /// A node is a dictionary (§7.7.3.2). A stream carries a dictionary of its
+    /// own and some files put a page's on one, so a stream is read as a node
+    /// only when that dictionary says `/Type /Page`: a content stream the
+    /// tree lists among its kids is no page.
+    fn page_dictionary_of<'a>(&self, node: &'a Object) -> Option<&'a HashMap<String, Object>> {
+        match node {
+            Object::Dictionary(d) => Some(d),
+            Object::Stream { dict, .. }
+                if self.entry_name(dict, "Type").as_deref() == Some("Page") =>
+            {
+                Some(dict)
+            },
+            _ => None,
+        }
+    }
+
     /// The page dictionary `page_ref` names, with each inheritable attribute
     /// it leaves out (Table 30: `/Resources`, `/MediaBox`, `/CropBox`,
     /// `/Rotate`) taken from its nearest ancestor up the `/Parent` chain that
@@ -11088,7 +11146,7 @@ impl PdfDocument {
         const INHERITABLE: [&str; 4] = ["Resources", "MediaBox", "CropBox", "Rotate"];
         crate::work::add(crate::work::Work::PageTreeNodeLoads, 1);
         let page = self.load_object_shared(page_ref).ok()?;
-        let mut page_dict = page.as_dict()?.clone();
+        let mut page_dict = self.page_dictionary_of(&page)?.clone();
         if self.page_tree_node_kind(&page_dict).as_deref() != Some("Page") {
             return None;
         }
@@ -11243,7 +11301,7 @@ impl PdfDocument {
                     .and_then(|table| table.get(page_index).copied().flatten());
                 let not_a_page = |r: &ObjectRef| {
                     self.load_object(*r)
-                        .map_or(true, |obj| obj.as_dict().is_none())
+                        .map_or(true, |obj| self.page_dictionary_of(&obj).is_none())
                 };
                 if let Some(missing) = named.filter(not_a_page) {
                     return Err(Error::InvalidPdf(format!(
@@ -11845,7 +11903,7 @@ impl PdfDocument {
         let node = self
             .load_object_shared(node_ref)
             .inspect_err(|_| *current_index += 1)?;
-        let node_dict = match node.as_dict() {
+        let node_dict = match self.page_dictionary_of(&node) {
             Some(d) => d,
             None => {
                 // Null or non-dict node in page tree — skip it. It holds its

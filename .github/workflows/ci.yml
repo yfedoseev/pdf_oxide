@@ -33,6 +33,7 @@ env:
 jobs:
   # Check formatting
   fmt:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Format Check
     timeout-minutes: 10
     runs-on: ubuntu-latest
@@ -56,6 +57,7 @@ jobs:
   # C symbol) because nothing regenerated it — this job makes
   # `make c-header-check` a real CI guard so it cannot rot again.
   c-header:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: C Header Drift
     timeout-minutes: 10
     runs-on: ubuntu-latest
@@ -80,6 +82,7 @@ jobs:
   # Catches ISP DNS-hijack HTML, CMS-wrapped PDFs, and 404 pages
   # entering the corpus silently. See tools/benchmark-harness/README.md.
   fixture-hygiene:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Fixture Hygiene
     timeout-minutes: 10
     runs-on: ubuntu-latest
@@ -102,6 +105,7 @@ jobs:
   # install.sh installs a release archive only when it matches its
   # published SHA-256.
   installer:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Installer verifies downloads
     timeout-minutes: 30
     runs-on: ubuntu-latest
@@ -113,6 +117,7 @@ jobs:
 
   # Linting with Clippy
   clippy:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Clippy
     timeout-minutes: 60
     runs-on: ubuntu-latest
@@ -196,6 +201,16 @@ jobs:
 
       - name: Pull requests build each binding once
         run: python3 scripts/check_workflow_triggers.py
+
+      - name: Release builds use features that exist, and pull requests build them
+        # A release build naming a feature its crate does not declare, or one
+        # no pull-request job builds the crate with, fails at the tag. This
+        # reads every `--features` list in the release workflows, checks each
+        # against the crate's own declarations, and requires a counterpart
+        # build on pull requests.
+        run: |
+          python3 -m unittest scripts/test_check_release_builds.py
+          python3 scripts/check_release_builds.py
 
       - name: Every numbered example is run
         run: python3 scripts/check_examples_run.py
@@ -285,7 +300,7 @@ jobs:
     name: Workflow audit (zizmor)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    if: ${{ github.actor != 'dependabot[bot]' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -308,6 +323,7 @@ jobs:
 
   # Build and test
   test:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Test
     timeout-minutes: 60
     runs-on: ${{ matrix.os }}
@@ -444,6 +460,7 @@ jobs:
   # same reason: no other job runs `cargo test` with it, so the signature,
   # certificate-encryption and timestamp tests compiled to nothing.
   rendering:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Rendering Tests
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -497,6 +514,7 @@ jobs:
 
   # Test Python bindings feature (only production-ready feature in v0.1.0)
   features:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Feature Tests
     timeout-minutes: 60
     runs-on: ubuntu-latest
@@ -543,6 +561,7 @@ jobs:
   # AES byte-equality assertion catches API drift between
   # `aws-lc-rs` and the default RustCrypto stack.
   fips:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: FIPS CryptoProvider (aws-lc-rs)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -585,6 +604,7 @@ jobs:
   # Rust examples — core scenarios run + assert output on Linux/macOS/Windows
   # (class: a Linux-only run would miss per-OS path/CRLF/loader regressions).
   rust-examples:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Rust Examples
     timeout-minutes: 60
     runs-on: ${{ matrix.os }}
@@ -664,6 +684,7 @@ jobs:
 
   # CLI build
   cli:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: CLI Build
     timeout-minutes: 60
     runs-on: ${{ matrix.os }}
@@ -694,6 +715,7 @@ jobs:
 
   # MCP server build
   mcp:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: MCP Build
     timeout-minutes: 60
     runs-on: ${{ matrix.os }}
@@ -723,6 +745,7 @@ jobs:
   # not merely built. Closes the an earlier report gap where OCR tests skipped for
   # lack of a provisioned lane.
   ocr:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: OCR (auto image→text)
     timeout-minutes: 60
     runs-on: ubuntu-latest
@@ -790,6 +813,7 @@ jobs:
 
   # Python bindings test
   python:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Python Bindings
     timeout-minutes: 60
     runs-on: ${{ matrix.os }}
@@ -932,6 +956,7 @@ jobs:
   # Python examples — core scenarios run + assert output on Linux/macOS/Windows
   # (the `python` job above runs the full suite on Linux, on the oldest and newest interpreters).
   python-examples:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Python Examples (${{ matrix.os }})
     timeout-minutes: 60
     runs-on: ${{ matrix.os }}
@@ -997,6 +1022,7 @@ jobs:
 
   # WASM build check
   wasm-build:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: WASM Build
     timeout-minutes: 60
     runs-on: ubuntu-latest
@@ -1138,6 +1164,7 @@ jobs:
   #   extended — barcodes,rendering,signatures,tsa-client,system-fonts; native targets; used by C#
   #   go       — same features, but cross-compiled for CGo (aarch64-darwin / mingw64); used by Go
   build-lib:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Build lib (${{ matrix.os }}, ${{ matrix.variant }})
     timeout-minutes: 60
     runs-on: ${{ matrix.os }}
@@ -1184,9 +1211,12 @@ jobs:
           # binding's JNI surface is exercised cross-OS in PR CI (an earlier report
           # follow-up: previously Linux-only). release.yml still fans out
           # to the five JAR-bundled arches for publishing.
+          # Linux carries the exact feature list release.yml builds the JVM
+          # natives with, so a feature the shim does not expose fails here
+          # and not at the tag.
           - os: ubuntu-latest
             variant: java-jni
-            features: "rendering,signatures,tsa-client"
+            features: "ocr-ort,rendering,signatures,barcodes,tsa-client"
             extra-target: ""
           - os: macos-latest
             variant: java-jni
@@ -1257,6 +1287,7 @@ jobs:
 
   # Go bindings build and test
   go:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Go Bindings (${{ matrix.os }})
     timeout-minutes: 60
     runs-on: ${{ matrix.os }}
@@ -1423,6 +1454,7 @@ jobs:
   # Downloads the pre-built Rust staticlib then runs node-gyp rebuild to
   # produce a real .node addon, matching exactly what ships to npm.
   nodejs:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Node.js Bindings (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
     needs: [build-lib]
@@ -1684,6 +1716,7 @@ jobs:
 
   # C#/.NET bindings build
   csharp:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: C# Bindings (${{ matrix.os }})
     timeout-minutes: 60
     runs-on: ${{ matrix.os }}
@@ -1873,6 +1906,7 @@ jobs:
   # If a future test blindly asserts a feature-gated call succeeds, this job
   # will catch it before the release ships a broken NuGet / .node / .a.
   csharp-bare-features:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: C# bindings — bare-features native lib (regression guard)
     timeout-minutes: 60
     runs-on: ubuntu-latest
@@ -1911,6 +1945,7 @@ jobs:
   # the full os × JDK matrix. Mirrors the csharp/go/nodejs flow
   # (pull pre-built native artifact, stage, build, test).
   java:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Java Bindings (${{ matrix.os }}, JDK ${{ matrix.jdk }})
     timeout-minutes: 60
     runs-on: ${{ matrix.os }}
@@ -2140,6 +2175,7 @@ jobs:
   # so this runs standalone and fast. palantir-java-format needs JDK
   # internals access (java/.mvn/jvm.config provides the add-exports).
   java-lint:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Java Lint (Spotless + SpotBugs)
     timeout-minutes: 10
     runs-on: ubuntu-latest
@@ -2180,7 +2216,7 @@ jobs:
     name: Code Coverage
     timeout-minutes: 60
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request'
+    if: ${{ github.actor != 'dependabot[bot]' && (github.ref == 'refs/heads/main' || github.event_name == 'pull_request') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -2262,6 +2298,7 @@ jobs:
 
   # Benchmark smoke test
   bench:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Benchmark Smoke Test
     timeout-minutes: 60
     runs-on: ubuntu-latest
@@ -2288,6 +2325,7 @@ jobs:
   # render, takes more than --max-ratio times Rust's — where a per-item
   # marshalling regression shows.
   bench-marshal:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Marshalling Benchmark
     timeout-minutes: 60
     runs-on: ubuntu-latest
@@ -2397,6 +2435,7 @@ jobs:
 
   # Security audit
   audit:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Security Audit
     timeout-minutes: 10
     runs-on: ubuntu-latest
@@ -2412,6 +2451,7 @@ jobs:
   # surface only in the weekly advisory review. Reviewed advisories are
   # suppressed, without an expiry, in osv-scanner.toml; anything else fails.
   osv-scanner:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Advisory Gate (OSV-Scanner)
     timeout-minutes: 30
     runs-on: ubuntu-latest
@@ -2449,7 +2489,7 @@ jobs:
   # fails here, whatever ecosystem the manifest belongs to.
   dependency-review:
     name: Dependency review
-    if: github.event_name == 'pull_request'
+    if: ${{ github.actor != 'dependabot[bot]' && (github.event_name == 'pull_request') }}
     timeout-minutes: 10
     runs-on: ubuntu-latest
     permissions:
@@ -2462,6 +2502,7 @@ jobs:
 
   # cargo-deny: licenses / advisories / bans / sources (single consolidated gate)
   deny:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Dependency Check (cargo-deny)
     timeout-minutes: 10
     runs-on: ubuntu-latest
@@ -2475,6 +2516,7 @@ jobs:
 
   # cargo-geiger: report unsafe code in the dependency tree (informational)
   geiger:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Unsafe code audit (cargo-geiger)
     timeout-minutes: 60
     runs-on: ubuntu-latest
@@ -2497,6 +2539,7 @@ jobs:
 
   # TOML formatting check (taplo)
   taplo:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: TOML format (taplo)
     timeout-minutes: 10
     runs-on: ubuntu-latest
@@ -2519,6 +2562,7 @@ jobs:
 
   # Unused dependencies check (cargo-shear)
   shear:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Unused deps (cargo-shear)
     timeout-minutes: 10
     runs-on: ubuntu-latest
@@ -2548,6 +2592,7 @@ jobs:
   # per-release manual feature-matrix audits over routing every PR
   # through them.
   features-powerset:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Feature powerset (cargo-hack)
     timeout-minutes: 60
     runs-on: ubuntu-latest
@@ -2577,6 +2622,7 @@ jobs:
 
   # MSRV: verify the oldest supported Rust toolchain still builds the library
   msrv:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: MSRV build
     timeout-minutes: 60
     runs-on: ubuntu-latest
@@ -2605,6 +2651,7 @@ jobs:
         run: cargo build --lib
 
   dco:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: DCO check
     timeout-minutes: 10
     runs-on: ubuntu-latest

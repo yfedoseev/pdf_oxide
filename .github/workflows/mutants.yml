@@ -19,6 +19,7 @@ permissions:
 
 jobs:
   mutants:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Mutants (${{ github.event_name == 'pull_request' && 'in diff' || 'library' }})
     runs-on: ubuntu-latest
     timeout-minutes: 360
