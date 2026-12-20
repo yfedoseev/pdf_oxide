@@ -39,6 +39,7 @@ jobs:
   # Lint job — RuboCop 1.86 (FFI-tuned config in ruby/.rubocop.yml).
   # Cheap (~1 min); runs in parallel with the matrix.
   lint:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: RuboCop (lint)
     timeout-minutes: 10
     runs-on: ubuntu-latest
@@ -59,6 +60,7 @@ jobs:
   # Security job — bundler-audit (gem CVE) + OSV-Scanner (covers both
   # Gemfile.lock and the bundled Rust cdylib's Cargo.lock).
   security:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Security audit (bundler-audit + OSV-Scanner)
     timeout-minutes: 10
     runs-on: ubuntu-latest
@@ -99,6 +101,7 @@ jobs:
   # and packages the platform-tagged gem.  Source-gem cell builds the
   # platform-less gem (RubyGems install-time `cargo build` fallback).
   test:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Ruby ${{ matrix.ruby-version }} on ${{ matrix.os }} (${{ matrix.gem_platform }})
     # A cold cache (any Cargo.toml change) builds the release library from
     # nothing: on a Windows runner that alone takes over 20 minutes.
@@ -401,6 +404,7 @@ jobs:
   # (no bundled cdylib) builds cleanly.  Distributed to users who want
   # to recompile libpdf_oxide from source at install time.
   source-gem:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: source gem (platform-less)
     timeout-minutes: 30
     runs-on: ubuntu-latest

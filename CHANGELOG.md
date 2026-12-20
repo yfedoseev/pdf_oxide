@@ -2,7 +2,7 @@
 
 All notable changes to PDFOxide are documented here.
 
-## [0.3.79] - Unreleased
+## [0.3.79] - 2026-12-21
 
 > About 1,800 changes over about 1,780 issues: speed and memory, rendering, text and tables, security, and all 19 language bindings
 

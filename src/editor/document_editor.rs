@@ -5173,6 +5173,15 @@ impl DocumentEditor {
     /// `startxref` leads to one: a table (`xref`) or a stream (an indirect
     /// object). `None` when the original's own table could not be read.
     fn readable_prev_xref(&self, bytes: &[u8]) -> Option<u64> {
+        // A source whose table was rebuilt by scanning was not read through
+        // its last section, however much that section looks like a table:
+        // its trailer keyword may be damaged, which the update's own trailer
+        // would then end, so the update must not chain to it.
+        if self.source.structured_warnings().iter().any(|w| {
+            matches!(w.category, crate::extractors::warnings::WarningCategory::XrefRecovery)
+        }) {
+            return None;
+        }
         let offset = self.find_prev_xref_offset(bytes).ok()?;
         let at = bytes.get(usize::try_from(offset).ok()?..)?;
         let at = &at[at.iter().take_while(|b| b.is_ascii_whitespace()).count()..];

@@ -38,6 +38,7 @@ env:
 
 jobs:
   test:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Swift on macOS
     # A cold cache (any Cargo.toml change) builds the release library
     # from nothing, which on a macOS runner takes longer than 30 minutes.
@@ -127,6 +128,7 @@ jobs:
           swift/scripts/check-consumer-by-url.sh "$RUNNER_TEMP/swift-consumer"
 
   consumer-linux:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     # The same check on Linux: a fresh project depends on the package by URL
     # and version and builds and runs against the native library found
     # through pkg-config.

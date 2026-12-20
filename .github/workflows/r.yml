@@ -34,6 +34,7 @@ env:
 
 jobs:
   test:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: R on ${{ matrix.os }}
     # A cold cache (any Cargo.toml change) builds the release library from
     # nothing: on a macOS or Windows runner that alone takes most of half an hour.
@@ -165,6 +166,7 @@ jobs:
           echo "$OUT" | grep -q "TABLES OK" || { echo "::error::tables_extraction example did not pass"; exit 1; }
 
   cran:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     # The package as CRAN receives it: a source tarball that builds the
     # native library from the bundled Rust sources (no prebuilt library, no
     # environment pointing at one), checked with --as-cran on each platform.

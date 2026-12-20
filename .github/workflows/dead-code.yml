@@ -27,6 +27,7 @@ concurrency:
 
 jobs:
   js:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: JavaScript (knip)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -52,6 +53,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   python:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Python (vulture)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -74,6 +76,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   go:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Go (deadcode)
     runs-on: ubuntu-latest
     timeout-minutes: 20

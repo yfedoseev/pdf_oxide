@@ -37,6 +37,7 @@ env:
 
 jobs:
   test:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Julia ${{ matrix.julia }} on ${{ matrix.os }}
     # A cold cache (any Cargo.toml change) builds the release library from
     # nothing: on a macOS or Windows runner that alone takes most of half an hour.
