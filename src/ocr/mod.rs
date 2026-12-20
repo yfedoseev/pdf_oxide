@@ -168,7 +168,7 @@ pub struct OcrExtractOptions {
     /// built with ([`OcrEngine::new`]), which is where detection and
     /// recognition settings take effect.
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "never read; pass the configuration to OcrEngine::new. Removed in 0.4.0"
     )]
     pub config: OcrConfig,

@@ -24,7 +24,7 @@ use crate::text::CharacterInfo;
 /// Controls which patterns are detected and preserved during text extraction.
 #[derive(Debug, Clone)]
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "word boundaries are not decided by the shape of the text (an address or a link); link areas come from link annotations"
 )]
 pub struct PatternPreservationConfig {
@@ -54,7 +54,7 @@ impl Default for PatternPreservationConfig {
 /// sequences and mark them as protected from word boundary splitting.
 #[derive(Debug)]
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "word boundaries are not decided by the shape of the text (an address or a link); link areas come from link annotations"
 )]
 pub struct PatternDetector;

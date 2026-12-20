@@ -810,7 +810,7 @@ impl EncryptionConfig {
 /// of its own, so callers need not import the trait. The trait cannot be used
 /// as `dyn EditableDocument` (its save methods are generic).
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "call the same methods on `DocumentEditor` directly; the trait has one implementation and cannot be a trait object. Removed in 0.4.0"
 )]
 pub trait EditableDocument {

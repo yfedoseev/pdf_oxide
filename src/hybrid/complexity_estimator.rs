@@ -9,7 +9,7 @@ use crate::layout::text_block::TextBlock;
 /// Page complexity classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "nothing in the library calls it: the hybrid module's complexity score duplicates the page statistics of `layout::document_analyzer`, and its reading order is a plain top-to-bottom sort. Removed in 0.4.0"
 )]
 pub enum Complexity {
@@ -68,7 +68,7 @@ pub enum Complexity {
 /// let complexity = ComplexityEstimator::estimate_page_complexity(&blocks, 612.0, 792.0);
 /// ```
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "nothing in the library calls it: the hybrid module's complexity score duplicates the page statistics of `layout::document_analyzer`, and its reading order is a plain top-to-bottom sort. Removed in 0.4.0"
 )]
 pub struct ComplexityEstimator;

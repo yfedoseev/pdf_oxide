@@ -199,7 +199,7 @@ use crate::error::Result;
 ///
 /// Content streams contain the PDF operators that render content on a page.
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "no type implements it and nothing calls it; page content is written by `ContentStreamBuilder`. Removed in 0.4.0"
 )]
 pub trait ContentBuilder: Send + Sync {

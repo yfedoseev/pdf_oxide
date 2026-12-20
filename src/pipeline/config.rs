@@ -407,14 +407,14 @@ pub enum WordBoundaryMode {
 pub struct TextPipelineConfig {
     /// Spacing configuration for span merging. Not read.
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "no pipeline stage reads it: the word space between two runs is decided by each surface's bar in `pipeline::converters::word_space_bar`, so setting it has no effect; removal is planned for 0.4.0"
     )]
     pub spacing: SpacingConfig,
 
     /// TJ offset threshold configuration. Not read.
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "no pipeline stage reads it: TJ offsets are judged while the content stream is read, by `TextExtractionConfig` (or an `ExtractionProfile`), so setting it has no effect; removal is planned for 0.4.0"
     )]
     pub tj_threshold: TjThresholdConfig,
@@ -509,7 +509,7 @@ impl TextPipelineConfig {
 
     /// The former name of [`Self::simple_reading_order`].
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "renamed `simple_reading_order`, after what it configures; removal is planned for 0.4.0"
     )]
     pub fn pdfplumber_compatible() -> Self {
@@ -1014,7 +1014,7 @@ mod tests {
 /// Read by nothing: see the deprecation note.
 #[derive(Debug, Clone, Copy)]
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "no pipeline stage reads it: the word space between two runs is decided by each surface's bar in `pipeline::converters::word_space_bar`, so setting it has no effect; removal is planned for 0.4.0"
 )]
 pub struct SpacingConfig {
@@ -1038,7 +1038,7 @@ impl Default for SpacingConfig {
 /// Read by nothing: see the deprecation note.
 #[derive(Debug, Clone)]
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "no pipeline stage reads it: TJ offsets are judged while the content stream is read, by `TextExtractionConfig` (or an `ExtractionProfile`), so setting it has no effect; removal is planned for 0.4.0"
 )]
 pub struct TjThresholdConfig {

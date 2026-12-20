@@ -15,7 +15,7 @@ use std::path::Path;
 
 /// Formula rendering context for a document.
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "no converter calls it and its formula bounds are unreliable; formulas are not rendered as images. Removed in 0.4.0"
 )]
 pub struct FormulaRenderer {
@@ -31,7 +31,7 @@ pub struct FormulaRenderer {
 
 /// Rendered formula with base64 data URI
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "no converter calls it and its formula bounds are unreliable; formulas are not rendered as images. Removed in 0.4.0"
 )]
 #[derive(Debug, Clone)]

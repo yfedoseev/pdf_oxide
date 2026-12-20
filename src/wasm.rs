@@ -1092,7 +1092,7 @@ impl WasmPdfDocument {
     }
 
     /// The PDF version as `{ major, minor }` (the binding contract's named
-    /// value; before 0.3.79 it was the array `[major, minor]`).
+    /// value; before 0.3.80 it was the array `[major, minor]`).
     #[wasm_bindgen(
         js_name = "version",
         unchecked_return_type = "{ major: number; minor: number }"

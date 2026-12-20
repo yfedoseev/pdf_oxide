@@ -21,7 +21,7 @@ use crate::model::TextSpan;
 /// Spaces are determined purely by position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "no extraction path reads it: each surface decides a word space between two runs by its own bar, in `pipeline::converters::word_space_bar`; removal is planned for 0.4.0"
 )]
 pub struct SpaceInsertion {
@@ -48,7 +48,7 @@ impl SpaceInsertion {
 /// One margin, as a ratio of the previous character's size.
 #[derive(Debug, Clone, Copy)]
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "no extraction path reads it: each surface decides a word space between two runs by its own bar, in `pipeline::converters::word_space_bar`; removal is planned for 0.4.0"
 )]
 pub struct SpacingConfig {
@@ -112,7 +112,7 @@ impl SpacingConfig {
 ///
 /// `SpaceInsertion` indicating whether to insert a space.
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "no extraction path reads it: each surface decides a word space between two runs by its own bar, in `pipeline::converters::word_space_bar`; removal is planned for 0.4.0"
 )]
 pub fn should_insert_space(

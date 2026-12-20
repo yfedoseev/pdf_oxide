@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 /// Citation type enumeration.
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "not used by any extraction path; pattern-based citation detection conflicts with spec-based segmentation. Removed in 0.4.0"
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +27,7 @@ pub enum CitationType {
 
 /// A detected citation in text.
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "not used by any extraction path; pattern-based citation detection conflicts with spec-based segmentation. Removed in 0.4.0"
 )]
 #[derive(Debug, Clone)]
@@ -42,7 +42,7 @@ pub struct Citation {
 
 /// Detects and preserves citation references in text.
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "not used by any extraction path; pattern-based citation detection conflicts with spec-based segmentation. Removed in 0.4.0"
 )]
 #[derive(Debug, Clone)]

@@ -81,7 +81,7 @@ pub struct TextBlock {
     /// displayed-frame `bbox`. That is the failure the field exists to
     /// prevent, and it is silent: the cell lands somewhere plausible and wrong.
     ///
-    /// Added in 0.3.79 as a required field on a public struct that is not
+    /// Added in 0.3.80 as a required field on a public struct that is not
     /// `#[non_exhaustive]`, matching the two added to [`TextSpan`] earlier in
     /// this line. The alternative was to leave the pair separable, and a field
     /// that cannot be dropped is worth the break in a pre-1.0 line — an

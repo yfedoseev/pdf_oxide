@@ -196,7 +196,7 @@ impl NonTextDetector {
     /// This method analyzes spans and marks those that likely represent
     /// figures, diagrams, or other non-text content.
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "decides by the share of non-ASCII characters and by Unicode block, which drops \
                 real text in many scripts; whether a glyph is text is its Unicode mapping \
                 (`analyze_sequence`)"

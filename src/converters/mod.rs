@@ -327,21 +327,21 @@ pub struct ConversionOptions {
 
     /// Never read: no converter renders formulas as images. Deprecated.
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "never read by any converter. Removed in 0.4.0"
     )]
     pub render_formulas: bool,
 
     /// Never read. Deprecated with `render_formulas`.
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "never read by any converter. Removed in 0.4.0"
     )]
     pub page_images: Option<Vec<std::path::PathBuf>>,
 
     /// Never read. Deprecated with `render_formulas`.
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "never read by any converter. Removed in 0.4.0"
     )]
     pub page_dimensions: Option<(f32, f32)>,

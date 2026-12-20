@@ -292,7 +292,7 @@ fn cache() -> &'static RwLock<FifoFontCache> {
 /// use this function; it looks fonts up by their full SHA-256 identity, and
 /// an entry stored through [`global_font_cache_insert`] is never served to it.
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "unchecked 64-bit key; document loading looks fonts up by their full SHA-256 \
             identity and never reads entries stored through `global_font_cache_insert`"
 )]
@@ -310,7 +310,7 @@ pub fn global_font_cache_get(identity_hash: u64) -> Option<Arc<FontInfo>> {
 /// [`global_font_cache_get`] reads it back. It does count toward the cache's
 /// entry and byte bounds.
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "unchecked 64-bit key; document loading never serves an entry stored here, \
             it caches fonts by their full SHA-256 identity itself"
 )]

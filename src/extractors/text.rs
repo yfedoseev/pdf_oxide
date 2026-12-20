@@ -616,7 +616,7 @@ pub struct SpanMergingConfig {
     ///
     /// **Default**: false
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "word boundaries are not decided by the shape of the text (an address or a link); this has no effect"
     )]
     pub detect_email_patterns: bool,
@@ -633,7 +633,7 @@ pub struct SpanMergingConfig {
     /// - At 2.5×, handles typical email address separations with spaces
     /// - Typical gap between email parts: 4-8pt (after @, before TLD)
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "word boundaries are not decided by the shape of the text (an address or a link); this has no effect"
     )]
     pub email_threshold_multiplier: f32,
@@ -648,7 +648,7 @@ pub struct SpanMergingConfig {
     ///
     /// **Default**: false
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "a smaller, raised run is decided by the same word-gap rule as any other; this has no effect"
     )]
     pub detect_citation_markers: bool,
@@ -664,7 +664,7 @@ pub struct SpanMergingConfig {
     /// - Typical citation markers: 70-80% of text font size
     /// - Superscript usually: 50-80% of base font
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "a smaller, raised run is decided by the same word-gap rule as any other; this has no effect"
     )]
     pub citation_font_size_ratio: f32,

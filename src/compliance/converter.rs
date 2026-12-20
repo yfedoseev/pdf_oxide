@@ -102,7 +102,7 @@ impl ConversionConfig {
 
     /// Has no effect; see [`ConversionConfig::add_structure`](Self#structfield.add_structure).
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "tagging cannot be added by conversion; an untagged document is reported as \
                 unfixable for level A"
     )]

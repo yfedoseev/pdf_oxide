@@ -17,7 +17,7 @@ use crate::layout::text_block::TextBlock;
 /// is no longer performed as it is not PDF-spec-compliant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "nothing in the library calls it: the hybrid module's complexity score duplicates the page statistics of `layout::document_analyzer`, and its reading order is a plain top-to-bottom sort. Removed in 0.4.0"
 )]
 pub enum HeadingLevel {
@@ -51,7 +51,7 @@ pub enum HeadingLevel {
 /// let headings = analyzer.detect_headings(&blocks)?;
 /// ```
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "nothing in the library calls it: the hybrid module's complexity score duplicates the page statistics of `layout::document_analyzer`, and its reading order is a plain top-to-bottom sort. Removed in 0.4.0"
 )]
 pub struct SmartLayoutAnalyzer {
@@ -204,7 +204,7 @@ impl Default for SmartLayoutAnalyzer {
 /// Capabilities of the smart analyzer.
 #[derive(Debug, Clone)]
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "nothing in the library calls it: the hybrid module's complexity score duplicates the page statistics of `layout::document_analyzer`, and its reading order is a plain top-to-bottom sort. Removed in 0.4.0"
 )]
 pub struct AnalyzerCapabilities {

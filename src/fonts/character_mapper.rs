@@ -31,7 +31,7 @@ use std::collections::HashMap;
 /// - `"Identity"` - Identity mapping (CID == Unicode code point)
 #[derive(Clone, Debug)]
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "used only by the deprecated `CharacterMapper`. Removed in 0.4.0"
 )]
 pub struct PredefinedCMapConfig {
@@ -62,7 +62,7 @@ pub struct PredefinedCMapConfig {
 /// assert_eq!(mapper.map_character(0x20), Some(" ".to_string()));
 /// ```
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "no extraction path uses it: character codes are mapped to Unicode by the font (`FontInfo::char_to_unicode`, ISO 32000-1 §9.10.2), and this second implementation of that cascade was never called. Removed in 0.4.0"
 )]
 #[derive(Clone)]
