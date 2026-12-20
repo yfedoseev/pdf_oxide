@@ -220,6 +220,13 @@ jobs:
           python3 -m unittest scripts/test_check_release_archives.py
           python3 scripts/check_release_archives.py
 
+      - name: Release preconditions a tag would otherwise be the first to check
+        # Every published crate packages with the license texts, and the
+        # release guard waits on every job in the release workflow.
+        run: |
+          python3 -m unittest scripts/test_check_release_preflight.py
+          python3 scripts/check_release_preflight.py
+
       - name: Every numbered example is run
         run: python3 scripts/check_examples_run.py
 
