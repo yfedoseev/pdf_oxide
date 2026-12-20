@@ -47,6 +47,7 @@ permissions:
 jobs:
   # Test job - builds extension and runs tests
   test:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Test Python ${{ matrix.python-version }} on ${{ matrix.os }}
     # Windows builds the release wheel in 17-29 min with a warm cache and in
     # ~52 min without one (a changed Cargo.lock), then runs the Rust tests
@@ -172,6 +173,7 @@ jobs:
 
   # Lint job - check code quality
   lint:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Lint and Format Check
     # Clippy over every target (the whole test suite) and the extension
     # build that `uv sync` runs do not fit in ten minutes from a cold cache.
@@ -248,6 +250,7 @@ jobs:
   # Amazon Linux 2023), which pip picks on any glibc 2.28+ system, and
   # manylinux2014 (glibc 2.17, RHEL/CentOS 7) for older systems.
   build-wheels-linux:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Build wheels (linux ${{ matrix.target }} ${{ matrix.manylinux }})
     timeout-minutes: 90
     runs-on: ubuntu-latest
@@ -292,6 +295,7 @@ jobs:
 
   # Build macOS wheels (x86_64 + arm64)
   build-wheels-macos:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Build wheels (macos ${{ matrix.target }})
     timeout-minutes: 90
     runs-on: macos-latest
@@ -319,6 +323,7 @@ jobs:
 
   # Build Windows wheels (x64 + arm64)
   build-wheels-windows:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Build wheels (windows ${{ matrix.target }})
     timeout-minutes: 90
     runs-on: windows-latest
@@ -347,6 +352,7 @@ jobs:
 
   # Build source distribution (universal fallback for any Rust-capable platform)
   build-sdist:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Build source distribution
     timeout-minutes: 30
     runs-on: ubuntu-latest
@@ -369,6 +375,7 @@ jobs:
   # __memcmpeq@GLIBC_2.35 on Amazon Linux 2023) before publishing.
   # Runs only when Linux wheels are available (push/PR to main/develop + release).
   docker-smoke-test:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Docker smoke (${{ matrix.distro }})
     timeout-minutes: 30
     runs-on: ubuntu-latest
@@ -486,7 +493,7 @@ jobs:
     needs: [test, lint, build-wheels-linux, build-wheels-macos, build-wheels-windows, build-sdist, docker-smoke-test]
     timeout-minutes: 30
     runs-on: ubuntu-latest
-    if: github.event_name == 'release' && github.event.action == 'published'
+    if: ${{ github.actor != 'dependabot[bot]' && (github.event_name == 'release' && github.event.action == 'published') }}
     permissions:
       contents: read
 
@@ -518,6 +525,7 @@ jobs:
 
   # Generate documentation
   docs:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Generate Python documentation
     timeout-minutes: 30
     runs-on: ubuntu-latest

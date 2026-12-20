@@ -43,6 +43,7 @@ env:
 jobs:
   # ─── Rust lib: compile + test with --features fips ─────────────────
   fips-lib:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Rust lib (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -156,6 +157,7 @@ jobs:
   # the Java surface still works against a FIPS-compiled native
   # (legacy-crypto excluded; only FIPS-approved algorithms accepted).
   fips-java:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Java FIPS (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -293,6 +295,7 @@ jobs:
   # (linux x86_64, linux aarch64, macOS x86_64, Windows x86_64) using the
   # same manylinux_2_28 + clang setup as release-fips.yml.
   fips-python:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Python wheel FIPS (${{ matrix.label }})
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 40

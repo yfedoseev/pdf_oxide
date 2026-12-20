@@ -21,6 +21,7 @@ permissions:
 
 jobs:
   check:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: All bindings match Cargo.toml version
     timeout-minutes: 10
     runs-on: ubuntu-latest

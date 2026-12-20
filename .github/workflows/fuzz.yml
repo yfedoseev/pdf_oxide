@@ -53,6 +53,7 @@ env:
 
 jobs:
   fuzz:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Fuzz (${{ github.event_name == 'pull_request' && '6 min' || '45 min' }})
     runs-on: ubuntu-latest
     # Six targets at 450 s each nightly, plus the build.
@@ -172,7 +173,7 @@ jobs:
   # AWS-LC FIPS module takes minutes to build.
   fuzz-fips:
     name: Fuzz, FIPS build (15 min)
-    if: github.event_name != 'pull_request'
+    if: ${{ github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:

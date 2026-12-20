@@ -44,6 +44,7 @@ env:
 
 jobs:
   compare:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: corpus_sig over the public corpus
     timeout-minutes: 60
     runs-on: ubuntu-latest

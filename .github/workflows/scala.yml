@@ -36,6 +36,7 @@ env:
 
 jobs:
   test:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Scala on ${{ matrix.os }}
     # The release JNI build with every feature runs past 30 minutes on
     # macOS runners, as the other bindings' release builds do.

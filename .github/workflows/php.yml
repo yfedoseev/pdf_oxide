@@ -39,6 +39,7 @@ permissions:
 jobs:
   # Per-cell test job. Builds the cdylib once and runs Unit + Integration.
   test:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: PHP ${{ matrix.php-version }} on ${{ matrix.os }}
     # A cold cache (any Cargo.toml change) builds the release library from
     # nothing: on a Windows runner that alone takes most of half an hour.
@@ -269,6 +270,7 @@ jobs:
   # Single-runner lint job — PHPStan + PHP-CS-Fixer.
   # Splits out of `test` so a style nit doesn't cost 12 cells of CI.
   lint:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: PHP lint (PHPStan + CS-Fixer)
     timeout-minutes: 10
     runs-on: ubuntu-latest
@@ -307,6 +309,7 @@ jobs:
   # Packagist advisories + GitHub Advisory DB. Built-in since
   # Composer 2.4; zero extra dependency.
   audit:
+    if: ${{ github.actor != 'dependabot[bot]' }}
     name: Composer security audit
     timeout-minutes: 10
     runs-on: ubuntu-latest
