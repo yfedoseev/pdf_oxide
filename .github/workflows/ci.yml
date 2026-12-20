@@ -212,6 +212,14 @@ jobs:
           python3 -m unittest scripts/test_check_release_builds.py
           python3 scripts/check_release_builds.py
 
+      - name: Every release archive carries the license texts
+        # The release workflow refuses an archive with no MIT or Apache-2.0
+        # text, but only a tag runs that. This requires each step building an
+        # archive to stage both texts, so a pull request fails instead.
+        run: |
+          python3 -m unittest scripts/test_check_release_archives.py
+          python3 scripts/check_release_archives.py
+
       - name: Every numbered example is run
         run: python3 scripts/check_examples_run.py
 

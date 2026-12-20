@@ -284,7 +284,9 @@ jobs:
           VERSION="${RELEASE_VERSION}"
           mkdir -p dist
           cd target/${{ matrix.target }}/release
-          tar czf ../../../dist/${{ matrix.artifact_name }}-${VERSION}.tar.gz pdf-oxide pdf-oxide-mcp
+          # Both licenses require their text to travel with the software.
+          cp "$GITHUB_WORKSPACE/LICENSE-MIT" "$GITHUB_WORKSPACE/LICENSE-APACHE" "$GITHUB_WORKSPACE/NOTICE" .
+          tar czf ../../../dist/${{ matrix.artifact_name }}-${VERSION}.tar.gz pdf-oxide pdf-oxide-mcp LICENSE-MIT LICENSE-APACHE NOTICE
           # install.sh verifies the archive against this digest.
           cd ../../../dist
           shasum -a 256 "${{ matrix.artifact_name }}-${VERSION}.tar.gz" > "${{ matrix.artifact_name }}-${VERSION}.tar.gz.sha256"
@@ -298,7 +300,9 @@ jobs:
           $VERSION = "$env:RELEASE_VERSION"
           New-Item -ItemType Directory -Force -Path dist
           Set-Location target/${{ matrix.target }}/release
-          Compress-Archive -Path @("pdf-oxide.exe", "pdf-oxide-mcp.exe") -DestinationPath ../../../dist/${{ matrix.artifact_name }}-${VERSION}.zip
+          # Both licenses require their text to travel with the software.
+          Copy-Item "$env:GITHUB_WORKSPACE/LICENSE-MIT", "$env:GITHUB_WORKSPACE/LICENSE-APACHE", "$env:GITHUB_WORKSPACE/NOTICE" .
+          Compress-Archive -Path @("pdf-oxide.exe", "pdf-oxide-mcp.exe", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE") -DestinationPath ../../../dist/${{ matrix.artifact_name }}-${VERSION}.zip
           # install.ps1 verifies the archive against this digest.
           Set-Location ../../../dist
           $Zip = "${{ matrix.artifact_name }}-${VERSION}.zip"
@@ -563,7 +567,7 @@ jobs:
           path: native-out/
           retention-days: 7
 
-      # Per-platform tarball containing JUST the cdylib, named
+      # Per-platform tarball containing the cdylib and the license texts, named
       # `libpdf_oxide-vX.Y.Z-<php_key>.tar.gz`, for the bindings whose
       # packages carry no native library: the PHP installer
       # (php/scripts/download-native-lib.php, run by the package's Composer
@@ -587,7 +591,11 @@ jobs:
           esac
           version="v${RELEASE_VERSION}"
           outfile="libpdf_oxide-${version}-${php_key}.tar.gz"
-          tar -czf "${outfile}" -C native-out "${{ matrix.lib_name }}"
+          # Both licenses require their text to travel with the software.
+          # Staged apart from native-out, which is uploaded as the build's artifact.
+          rm -rf php-stage && mkdir php-stage
+          cp "native-out/${{ matrix.lib_name }}" LICENSE-MIT LICENSE-APACHE NOTICE php-stage/
+          tar -czf "${outfile}" -C php-stage "${{ matrix.lib_name }}" LICENSE-MIT LICENSE-APACHE NOTICE
           ls -la "${outfile}"
           echo "PHP_ASSET=${outfile}" >> "$GITHUB_ENV"
           echo "PHP_KEY=${php_key}" >> "$GITHUB_ENV"
@@ -966,11 +974,13 @@ jobs:
 
             cp "native-libs/$src_artifact/$src_lib" "$tmp/lib/$platform/libpdf_oxide.a"
             cp include/pdf_oxide_c/pdf_oxide.h "$tmp/include/pdf_oxide.h"
+            # Both licenses require their text to travel with the software.
+            cp LICENSE-MIT LICENSE-APACHE NOTICE "$tmp/"
 
             # Normalise platform name for the asset filename (darwin_arm64 -> darwin-arm64)
             local asset_name="${platform/_/-}"
             local tgz="$OUT/pdf_oxide-go-ffi-$asset_name.tar.gz"
-            tar -C "$tmp" -czf "$tgz" lib include
+            tar -C "$tmp" -czf "$tgz" lib include LICENSE-MIT LICENSE-APACHE NOTICE
 
             # sha256 file sits alongside the tarball on the release. The Go
             # installer downloads both and aborts if the hash doesn't match,
@@ -990,10 +1000,12 @@ jobs:
 
             cp "native-libs/$src_artifact/$src_lib" "$tmp/lib/$platform/$dest_lib"
             cp include/pdf_oxide_c/pdf_oxide.h "$tmp/include/pdf_oxide.h"
+            # Both licenses require their text to travel with the software.
+            cp LICENSE-MIT LICENSE-APACHE NOTICE "$tmp/"
 
             local asset_name="${platform/_/-}"
             local tgz="$OUT/pdf_oxide-go-ffi-shared-$asset_name.tar.gz"
-            tar -C "$tmp" -czf "$tgz" lib include
+            tar -C "$tmp" -czf "$tgz" lib include LICENSE-MIT LICENSE-APACHE NOTICE
 
             (cd "$OUT" && sha256sum "pdf_oxide-go-ffi-shared-$asset_name.tar.gz" > "pdf_oxide-go-ffi-shared-$asset_name.tar.gz.sha256")
           }
