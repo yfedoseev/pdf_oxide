@@ -202,6 +202,16 @@ jobs:
       - name: Pull requests build each binding once
         run: python3 scripts/check_workflow_triggers.py
 
+      - name: Release builds use features that exist, and pull requests build them
+        # A release build naming a feature its crate does not declare, or one
+        # no pull-request job builds the crate with, fails at the tag. This
+        # reads every `--features` list in the release workflows, checks each
+        # against the crate's own declarations, and requires a counterpart
+        # build on pull requests.
+        run: |
+          python3 -m unittest scripts/test_check_release_builds.py
+          python3 scripts/check_release_builds.py
+
       - name: Every numbered example is run
         run: python3 scripts/check_examples_run.py
 
