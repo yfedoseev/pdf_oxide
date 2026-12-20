@@ -1700,7 +1700,7 @@ wheels = [
 
 [[package]]
 name = "pdf-oxide"
-version = "0.3.79"
+version = "0.3.80"
 source = { editable = "." }
 
 [package.optional-dependencies]

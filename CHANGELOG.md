@@ -2,6 +2,17 @@
 
 All notable changes to PDFOxide are documented here.
 
+## [0.3.80] - 2026-12-21
+
+> The 0.3.79 content, released with the license texts in every archive
+
+The v0.3.79 tag was cut, but its release stopped at the license check before crates.io: the CLI, Go FFI and PHP native archives held only binaries. Nothing from that run reached a registry, and v0.3.79 is superseded, not republished.
+
+### Fixed
+
+- **Release archives carry the license texts.** The CLI, Go FFI and PHP native archives now include `LICENSE-MIT`, `LICENSE-APACHE` and `NOTICE`, and a pull-request check fails any release step that builds an archive without them.
+- Everything listed under 0.3.79 below is in this release.
+
 ## [0.3.79] - 2026-12-21
 
 > About 1,800 changes over about 1,780 issues: speed and memory, rendering, text and tables, security, and all 19 language bindings

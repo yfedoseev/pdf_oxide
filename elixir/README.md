@@ -16,7 +16,7 @@ Published to [Hex.pm](https://hex.pm/) as `pdf_oxide`:
 # mix.exs
 def deps do
   [
-    {:pdf_oxide, "~> 0.3.79"}
+    {:pdf_oxide, "~> 0.3.80"}
   ]
 end
 ```
