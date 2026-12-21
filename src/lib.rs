@@ -391,31 +391,8 @@ pub use parallel::{extract_all_markdown_parallel, extract_all_text_parallel, Par
 /// waits for a core, and the CPU time of the thread doing the work is what the
 /// work cost.
 #[cfg(test)]
-pub(crate) mod test_clock {
-    use std::time::Duration;
-
-    /// CPU time the calling thread has used so far.
-    #[cfg(unix)]
-    pub(crate) fn thread_cpu() -> Duration {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `ts` is a valid, writable `timespec` for the call's duration.
-        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-        assert_eq!(rc, 0, "the thread CPU clock is unavailable");
-        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-    }
-
-    /// Without a per-thread CPU clock, the time since the first call.
-    #[cfg(not(unix))]
-    pub(crate) fn thread_cpu() -> Duration {
-        use std::sync::OnceLock;
-        use std::time::Instant;
-        static START: OnceLock<Instant> = OnceLock::new();
-        START.get_or_init(Instant::now).elapsed()
-    }
-}
+#[path = "_tests/lib__test_clock.rs"]
+pub(crate) mod test_clock;
 
 pub(crate) mod utils;
 
@@ -427,17 +404,5 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const NAME: &str = env!("CARGO_PKG_NAME");
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_version() {
-        // VERSION is populated from CARGO_PKG_VERSION at compile time
-        assert!(VERSION.starts_with("0."));
-    }
-
-    #[test]
-    fn test_name() {
-        assert_eq!(NAME, "pdf_oxide");
-    }
-}
+#[path = "_tests/lib__tests.rs"]
+mod tests;

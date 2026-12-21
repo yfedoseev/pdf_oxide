@@ -18,7 +18,7 @@ dart pub add pdf_oxide
 ```yaml
 # or in pubspec.yaml
 dependencies:
-  pdf_oxide: ^0.3.79
+  pdf_oxide: ^0.3.80
 ```
 
 The package is pure Dart; the native `libpdf_oxide.{so,dylib,dll}` is not
@@ -150,6 +150,6 @@ dart/
 
 ### Verification (CI — same set as every binding)
 
-`.github/workflows/dart.yml` on Linux + macOS: build cdylib → `dart pub get` →
+`.github/workflows/bindings.yml` (the `dart-*` jobs) on Linux + macOS: build cdylib → `dart pub get` →
 `dart analyze` → `dart format` check → `dart test` (api-coverage) → run example
 with an output assertion.

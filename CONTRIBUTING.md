@@ -459,7 +459,7 @@ character-Levenshtein, which is blind to word-gluing.**
 #### The public corpus job
 
 Your own corpus stays private, and so does the project's. Public CI also reads
-real documents. `.github/workflows/public-corpus.yml` runs weekly and on pull
+real documents. `.github/workflows/quality.yml` runs weekly and on pull
 requests that touch `src/`. It fetches the openly licensed PDFs listed in
 `tests/public_corpus/manifest.json`, each from a URL pinned to a commit, and
 refuses any file whose SHA-256 differs. It also derives damaged-xref variants
@@ -795,7 +795,7 @@ Drafts are exempt from all three. The two intake gates additionally exempt
 ### Dependency updates
 
 - Dependabot opens weekly update pull requests for every ecosystem it
-  supports (`.github/dependabot.yml`). `.github/workflows/outdated.yml` runs a
+  supports (`.github/dependabot.yml`). The `outdated` job of `.github/workflows/quality.yml` runs a
   monthly report for the rest: cargo-outdated, sbt and Julia.
 - Security fixes do not wait for that schedule: every pull request runs the
   OSV-Scanner gate over every committed lockfile and a dependency review of

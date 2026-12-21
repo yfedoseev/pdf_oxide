@@ -10,9 +10,10 @@ Two checks, each failing loudly, naming the file and line:
 1. Every `--features` list a workflow passes to `cargo` or `maturin` names only
    features that the target crate declares (`-p <crate>`, else the root crate).
    Lists built at run time (`$VAR`, `${{ ... }}`) are skipped and reported.
-2. Every (crate, features) build in `release*.yml` is also built by a workflow
-   that runs on pull requests, with every one of those features. A release
-   build with no such counterpart fails until a pull-request job builds it or
+2. Every (crate, features) build of the release (RELEASE_FILES) is also built by a workflow
+   that runs on pull requests, in one build that has every one of those
+   features: two builds with half each do not show they build together. A
+   release build with no such counterpart fails until a pull-request job builds it or
    the pair is listed in UNMIRRORED with the reason.
 
 Exits non-zero on any violation.
@@ -27,9 +28,13 @@ from pathlib import Path
 import yaml
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from workflow_text import workflow_text  # noqa: E402
+
+
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
-RELEASE_FILES = ("release.yml", "release-fips.yml")
+RELEASE_FILES = ("release.yml", "fips-packages.yml")
 ROOT_CRATE = "pdf_oxide"
 
 # (crate, feature) pairs a release build uses and no pull-request job builds,
@@ -69,14 +74,31 @@ def logical_lines(text):
         i += 1
 
 
+ENV_DEF = re.compile(r"^\s+([A-Z][A-Z0-9_]*):\s*[\"']?([A-Za-z0-9_,.-]+)[\"']?\s*$", re.M)
+ENV_REF = re.compile(r"^\$\{?([A-Z][A-Z0-9_]*)\}?$")
+
+
+def env_values(text):
+    """{NAME: value} for every `NAME: literal` a workflow's `env:` gives exactly one value."""
+    seen = {}
+    for name, value in ENV_DEF.findall(text):
+        seen.setdefault(name, set()).add(value)
+    return {name: next(iter(v)) for name, v in seen.items() if len(v) == 1}
+
+
 def builds_in(path):
     """[(line, crate, features or None if built at run time)] from one workflow."""
     found = []
-    for n, line in logical_lines(path.read_text()):
+    text = workflow_text(path)
+    env = env_values(text)
+    for n, line in logical_lines(text):
         if line.lstrip().startswith("#") or "--features" not in line or not BUILD.search(line):
             continue
         crate = PACKAGE.search(line)
         feats = FEATURES.search(line).group(1)
+        ref = ENV_REF.match(feats)
+        if ref and ref.group(1) in env:
+            feats = env[ref.group(1)]
         found.append(
             (
                 n,
@@ -87,28 +109,32 @@ def builds_in(path):
     return found
 
 
-def matrix_builds_in(path):
-    """Java JNI matrix entries: `variant: java-jni` + `features:` build the JNI crate."""
-    doc = yaml.safe_load(path.read_text())
-    found = []
-    for job in (doc.get("jobs") or {}).values():
-        matrix = (job.get("strategy") or {}).get("matrix")
-        if not isinstance(matrix, dict) or not isinstance(matrix.get("include"), list):
-            continue
-        for entry in matrix["include"]:
-            if (
-                isinstance(entry, dict)
-                and entry.get("variant") == "java-jni"
-                and entry.get("features")
-            ):
-                found.append(("pdf_oxide_jni", frozenset(entry["features"].split(","))))
-    return found
+def include_entries(include):
+    """The entries of a matrix `include`: a list, or the `fromJSON(<event> && '[..]' || '[..]')`
+    a job uses to leave legs out on pull requests. The pull-request list is the one a
+    pull request builds, so that is the one read."""
+    if isinstance(include, list):
+        return include
+    if isinstance(include, str):
+        lists = re.findall(r"'(\[.*?\])'", include)
+        if lists:
+            return json.loads(lists[0])
+    return []
 
 
 def runs_on_pull_requests(path):
+    """Whether a pull request starts the workflow, or one it starts calls it."""
     doc = yaml.safe_load(path.read_text())
     on = doc.get(True) or doc.get("on") or {}
-    return "pull_request" in (on if isinstance(on, (dict, list)) else [on])
+    on = on if isinstance(on, (dict, list)) else [on]
+    if "pull_request" in on:
+        return True
+    return "workflow_call" in on and any(
+        f"uses: ./.github/workflows/{path.name}" in other.read_text()
+        and runs_on_pull_requests(other)
+        for other in path.parent.glob("*.yml")
+        if other != path
+    )
 
 
 def check(declared, workflows=WORKFLOWS):
@@ -130,17 +156,15 @@ def check(declared, workflows=WORKFLOWS):
 
     pr_builds = []
     for path in sorted(workflows.glob("*.yml")):
-        if path.name in RELEASE_FILES or not runs_on_pull_requests(path):
+        if path.name == "release.yml" or not runs_on_pull_requests(path):
             continue
         pr_builds += [(c, f) for _, c, f in builds_in(path) if f is not None]
-        pr_builds += matrix_builds_in(path)
 
     for where, crate, feats in release_builds:
-        missing = {f for f in feats if (crate, f) not in UNMIRRORED}
-        # a pull-request build of the same crate covers a feature if it names it
-        for pr_crate, pr_feats in pr_builds:
-            if pr_crate == crate:
-                missing -= pr_feats
+        needed = {f for f in feats if (crate, f) not in UNMIRRORED}
+        # What the closest pull-request build of the crate leaves out.
+        gaps = [needed - pr_feats for pr_crate, pr_feats in pr_builds if pr_crate == crate]
+        missing = min(gaps, key=len, default=needed or {"nothing else"})
         if missing:
             problems.append(
                 f"{where}: `{crate}` is released with {sorted(missing)}, which no pull-request "

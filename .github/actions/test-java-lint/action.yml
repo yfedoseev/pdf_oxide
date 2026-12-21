@@ -1,0 +1,27 @@
+name: Lint the Java binding
+description: >
+  Formatting (Spotless) and static analysis (SpotBugs).
+
+runs:
+  using: composite
+  steps:
+    - name: Set up JDK 17
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        distribution: temurin
+        java-version: '17'
+        # Maven Central answers some shared runners with "too many requests";
+        # Google's mirror of it is asked for what Central refuses.
+        mvn-repositories: central-mirror:https://maven-central.storage-download.googleapis.com/maven2/:false
+        mvn-plugin-repositories: central-mirror:https://maven-central.storage-download.googleapis.com/maven2/:false
+
+    - name: Spotless format check
+      working-directory: java
+      shell: bash
+      run: mvn -B -P!dev spotless:check
+
+    - name: SpotBugs static analysis
+      if: ${{ !cancelled() }}
+      working-directory: java
+      shell: bash
+      run: mvn -B -P!dev compile spotbugs:check

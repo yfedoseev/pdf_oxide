@@ -134,7 +134,7 @@ julia/
 
 ### Verification (CI — same set as every binding)
 
-`.github/workflows/julia.yml` on Linux + macOS: build cdylib → `Pkg.test()`
+`.github/workflows/bindings.yml` (the `julia-*` jobs) on Linux + macOS: build cdylib → `Pkg.test()`
 (api-coverage) → run example with an output assertion.
 
 ### Cleanup

@@ -41,7 +41,11 @@
           ],
           "ldflags": [
             "-static-libstdc++",
-            "-static-libgcc"
+            "-static-libgcc",
+            # The library's assembly does not say it needs no executable
+            # stack, and glibc 2.41 and later refuse to load an addon that
+            # asks for one.
+            "-Wl,-z,noexecstack"
           ]
         }],
         ["OS==\"mac\"", {

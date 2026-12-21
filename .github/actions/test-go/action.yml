@@ -1,0 +1,172 @@
+name: Test Go
+description: >
+  The checks of Go on one machine, with the native library already in
+  place. The Linux and Windows jobs and the macOS job run the same steps.
+
+inputs:
+  os:
+    description: Runner label.
+    required: true
+  codecov_token:
+    description: Codecov token.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        # go.mod names `go 1.26.0`, the oldest supported Go (purego 0.11
+        # needs 1.25); CI builds with the newest patched toolchain. Pinned
+        # rather than `stable` because the setup-go alias once lagged behind
+        # a patch release, which govulncheck flags
+        # for GO-2026-6218 (net/url resolvePath quadratic complexity),
+        # GO-2026-6090 (crypto/tls post-handshake message limit),
+        # GO-2026-5972 (encoding/asn1 recursion depth), and GO-2026-5026
+        # (golang.org/x/net/idna Punycode validation), all fixed in
+        # go1.26.6. Later patch releases (1.26.9, 1.26.10) fix further
+        # crypto/x509, crypto/tls, net/http and net/textproto advisories
+        # that govulncheck reports against 1.26.6, and 1.26.11 fixes
+        # GO-2026-6859 (net/http), reported against 1.26.10. The newest
+        # release, 1.27.5, carries all of them. Bump as new patch releases
+        # land.
+        go-version: '1.27.5'
+
+    # macos-latest is Apple Silicon: the library built there without a target
+    # is the one cgo_dev.go names by its target directory.
+    - name: Put the library where cgo looks for it (macOS)
+      if: runner.os == 'macOS'
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: |
+        mkdir -p target/aarch64-apple-darwin/release
+        cp target/release/libpdf_oxide.a target/aarch64-apple-darwin/release/
+
+    - name: Go build
+      working-directory: go
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: go build -tags pdf_oxide_dev ./...
+
+    - name: Go vet
+      working-directory: go
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: go vet -tags pdf_oxide_dev ./...
+
+    - name: Go format check
+      working-directory: go
+      shell: bash
+      run: |
+        diff=$(gofmt -l .)
+        if [ -n "$diff" ]; then
+          echo "The following Go files need formatting:"
+          echo "$diff"
+          echo
+          echo "Run 'gofmt -w .' to fix."
+          exit 1
+        fi
+
+    # golangci-lint v2 — single meta-linter replacing staticcheck /
+    # ineffassign / etc. Use the @v7 action because our
+    # `go/.golangci.yml` is the v2 schema; the @v6 action still
+    # defaults to pulling golangci-lint 1.x which rejects
+    # `linters.default` / `formatters`.
+    # Pin a v2 release built with a Go at least as new as the job's
+    # (1.27.5): an older build cannot typecheck the newer stdlib (v2.0.2,
+    # built with go1.24, failed on go1.26). v2.15.0 matches the pre-commit
+    # hook.
+    - name: golangci-lint
+      if: inputs.os == 'ubuntu-latest'
+      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+      with:
+        version: v2.15.0
+        working-directory: go
+        args: --build-tags pdf_oxide_dev --timeout 5m
+
+    # govulncheck — module-level vulnerability scanner.
+    - name: govulncheck
+      if: inputs.os == 'ubuntu-latest'
+      working-directory: go
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: |
+        go install golang.org/x/vuln/cmd/govulncheck@latest
+        govulncheck -tags pdf_oxide_dev ./...
+
+    # Race detector catches data races that survive linting.
+    - name: Go test -race
+      working-directory: go
+      # The coverage profile is uploaded from the Linux cell below. The
+      # flag is quoted: PowerShell splits an unquoted one at its dot.
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: go test -race -count=1 -p 1 -tags pdf_oxide_dev -covermode=atomic '-coverprofile=coverage.out' ./...
+
+    - name: Check the Go coverage report (Linux)
+      if: inputs.os == 'ubuntu-latest'
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: python3 scripts/check_coverage_report.py go/coverage.out github.com/yfedoseev/pdf_oxide/go/
+
+    - name: Upload Go coverage to Codecov
+      if: inputs.os == 'ubuntu-latest'
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      with:
+        files: go/coverage.out
+        flags: go
+        token: ${{ inputs.codecov_token }}
+        # Binding coverage is informational; never block the matrix.
+        fail_ci_if_error: false
+
+    # Core scenarios (01–07): run + assert output on Linux/macOS/Windows.
+    - name: Run Go examples (core, cross-OS, with assertions)
+      shell: bash
+      run: |
+        set -uo pipefail
+        . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
+        PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+        # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+        TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+        # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+        FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+        out_dir="${RUNNER_TEMP:-/tmp}"
+        go_ex() { # go_ex <example dir> <args...>, in a subshell of check
+          local dir="$1"; shift
+          cd "$GITHUB_WORKSPACE/examples/go/$dir" && go run -tags pdf_oxide_dev main.go "$@"
+        }
+        check 01-extract-text "Hello World" -- go_ex 01-extract-text "$TEXT"
+        check 02-convert-formats "Saved: output/page_1.md" -- go_ex 02-convert-formats "$TEXT"
+        check 03-create-pdf "from_markdown.pdf" -- go_ex 03-create-pdf
+        check 04-search-text "Found 2 total matches" -- go_ex 04-search-text "$TEXT" "World"
+        check 05-extract-structured "World" -- go_ex 05-extract-structured "$TEXT"
+        check 06-edit-document "Set title:" -- go_ex 06-edit-document "$TEXT" "$out_dir/edited_go.pdf"
+        check 07-forms-annotations "Ada" "Reviewed" -- go_ex 07-forms-annotations "$FORMS"
+
+    # Batch + feature showcases are OS-independent — run once on Linux.
+    - name: Run Go showcase examples (Linux only)
+      if: inputs.os == 'ubuntu-latest'
+      shell: bash
+      run: |
+        set -uo pipefail
+        . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
+        PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+        # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+        TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+        # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+        FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+        out_dir="${RUNNER_TEMP:-/tmp}"
+        go_ex() { # go_ex <example dir> <args...>, in a subshell of check
+          local dir="$1"; shift
+          cd "$GITHUB_WORKSPACE/examples/go/$dir" && go run -tags pdf_oxide_dev main.go "$@"
+        }
+        check 08-batch-processing "Done:" -- go_ex 08-batch-processing "$PDF" "$PDF"
+        check barcode_svg "All barcode SVG checks passed." -- go_ex 09-new-features/barcode_svg
+        check streaming_table "Written:" -- go_ex 09-new-features/streaming_table
+        check pdf_ua_image "Written:" -- go_ex 09-new-features/pdf_ua_image
+        check in_memory_roundtrip "chars from in-memory PDF" -- go_ex 09-new-features/in_memory_roundtrip
+        check pkcs12_signing "Signature verified: /ByteRange present." -- go_ex 09-new-features/pkcs12_signing
+        check rfc3161_timestamp "TsaClient created" -- go_ex 09-new-features/rfc3161_timestamp
+        check dashed_stroke "Written:" -- go_ex 09-new-features/dashed_stroke
+        check encrypted_bytes "Encrypted PDF size:" -- go_ex 09-new-features/encrypted_bytes
+        check page_extraction "Extracted PDF size:" -- go_ex 09-new-features/page_extraction
+        check pdfa_conversion "Written:" -- go_ex 09-new-features/pdfa_conversion
+        check compliance_validation "compliant:" -- go_ex 09-new-features/compliance_validation
+        check image_embedding "All image embedding checks passed." -- go_ex 09-new-features/image_embedding
+        check office_conversion "All office conversion checks passed." -- go_ex 09-new-features/office_conversion

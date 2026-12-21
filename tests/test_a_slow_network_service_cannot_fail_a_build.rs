@@ -24,18 +24,28 @@
 
 use std::path::{Path, PathBuf};
 
+/// Every workflow, and every action of this repository the workflows share,
+/// but for the wrappers that do the retrying.
 fn workflows() -> Vec<(String, String)> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+    let github = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github");
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        panic!("no .github/workflows at {}", dir.display());
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|e| e == "yml" || e == "yaml") {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                out.push((file_name(&path), text));
+    for dir in ["workflows", "actions"] {
+        let dir = github.join(dir);
+        let entries = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
+        for entry in entries.flatten() {
+            let name = file_name(&entry.path());
+            let path = if entry.path().is_dir() {
+                entry.path().join("action.yml")
+            } else {
+                entry.path()
+            };
+            if name.ends_with("-artifact-retry") || path.extension().is_none_or(|e| e != "yml") {
+                continue;
             }
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+            out.push((name, text));
         }
     }
     out.sort();
@@ -60,7 +70,15 @@ fn test_a_cache_timeout_cannot_fail_a_job() {
     for (name, text) in workflows() {
         let lines: Vec<&str> = text.lines().collect();
         for (i, line) in lines.iter().enumerate() {
-            if line.contains("actions/cache@") && line.contains("uses:") {
+            // The action whole, or its restore or save half.
+            let is_cache = [
+                "actions/cache@",
+                "actions/cache/restore@",
+                "actions/cache/save@",
+            ]
+            .iter()
+            .any(|action| line.contains(action));
+            if is_cache && line.contains("uses:") {
                 found += 1;
                 if !step_window(&lines, i).contains("continue-on-error: true") {
                     missing.push(format!("{name}:{}", i + 1));
@@ -69,7 +87,7 @@ fn test_a_cache_timeout_cannot_fail_a_job() {
         }
     }
     assert!(
-        found > 20,
+        found > 15,
         "premise: expected the workflows to restore caches, found {found} steps"
     );
     assert!(

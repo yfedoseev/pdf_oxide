@@ -20,12 +20,12 @@ Published to [Clojars](https://clojars.org/) as `fyi.oxide/pdf-oxide-clojure`:
 
 ```clojure
 ;; deps.edn
-{:deps {fyi.oxide/pdf-oxide-clojure {:mvn/version "0.3.79"}}}
+{:deps {fyi.oxide/pdf-oxide-clojure {:mvn/version "0.3.80"}}}
 ```
 
 ```clojure
 ;; Leiningen
-[fyi.oxide/pdf-oxide-clojure "0.3.79"]
+[fyi.oxide/pdf-oxide-clojure "0.3.80"]
 ```
 
 The JNI native library (`libpdf_oxide_jni`) comes through the Java artifact.
@@ -126,6 +126,6 @@ clojure/
 
 ### Verification (CI)
 
-`.github/workflows/clojure.yml` on Linux + macOS: build the JNI cdylib → install
+`.github/workflows/bindings.yml` (the `clojure-*` jobs) on Linux + macOS: build the JNI cdylib → install
 the Java binding to local Maven → JDK 17 + Clojure CLI → clj-kondo → `-M:test`
 (api-coverage) → run example with an output assertion.

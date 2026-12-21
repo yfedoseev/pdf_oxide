@@ -38,21 +38,18 @@ fn many_unended_xref_streams(n: usize) -> Vec<u8> {
     pdf
 }
 
-fn open_time(n: usize) -> f64 {
+fn open_time(n: usize) -> std::time::Duration {
     let pdf = many_unended_xref_streams(n);
     let start = thread_cpu();
     let _ = PdfDocument::from_bytes(pdf);
-    thread_cpu().saturating_sub(start).as_secs_f64()
+    thread_cpu().saturating_sub(start)
 }
 
 #[test]
 fn test_rebuilding_a_file_of_many_xref_stream_objects_is_linear() {
     let n = 3000;
-    // Warm up, then take the best of three for each size.
-    let _ = open_time(n / 4);
-    let best = |n: usize| (0..3).map(|_| open_time(n)).fold(f64::INFINITY, f64::min);
-    let one = best(n);
-    let two = best(2 * n);
+    let (one, two) = common::cost::least_costs(|| open_time(n), || open_time(2 * n));
+    let (one, two) = (one.as_secs_f64(), two.as_secs_f64());
     assert!(
         two < 3.0 * one.max(0.005),
         "doubling the objects took {:.1}x as long ({one:.3}s -> {two:.3}s): quadratic",

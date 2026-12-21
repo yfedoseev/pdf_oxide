@@ -1,0 +1,155 @@
+name: Test the PHP binding
+description: >
+  One PHP version against the native library at PDF_OXIDE_LIB_PATH: every
+  test suite and example. a job runs it once per version, so the versions
+  share a runner and its set-up.
+
+inputs:
+  version:
+    description: PHP version.
+    required: true
+  os:
+    description: Runner label, for artifact names.
+    required: true
+  coverage:
+    description: true to measure and upload coverage.
+    required: false
+    default: ''
+  codecov_token:
+    description: Codecov token.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    # Composer resolves each version's dependencies anew.
+    - name: Start from the checkout
+      shell: bash
+      run: git -c core.longpaths=true clean -qffdx php
+
+    - name: Set up PHP ${{ inputs.version }}
+      uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+      with:
+        php-version: ${{ inputs.version }}
+        extensions: ffi, mbstring, json
+        ini-values: ffi.enable=true, memory_limit=512M
+        coverage: ${{ inputs.coverage == 'true' && 'pcov' || 'none' }}
+        tools: composer:v2
+      env:
+        # setup-php does not patch a pre-installed PHP by default. The
+        # runner image can lag the latest patch release, and
+        # roave/security-advisories (a dev requirement) conflicts with PHP
+        # builds that carry known vulnerabilities, so Composer would refuse
+        # to install on a stale image.
+        update: true
+
+    - name: Validate composer.json
+      working-directory: php
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: composer validate --strict --no-check-publish
+
+    - name: Composer install
+      working-directory: php
+      # post-install download hook is benign here (no v0.3.55 release
+      # yet); PDF_OXIDE_SKIP_DOWNLOAD lets it no-op so CI doesn't
+      # depend on a future artifact.
+      env:
+        PDF_OXIDE_SKIP_DOWNLOAD: '1'
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: composer install --prefer-dist --no-progress --no-interaction
+
+    - name: PHP -l (lint) all PHP files
+      working-directory: php
+      shell: bash
+      run: |
+        set -e
+        find src tests scripts composer-plugin -name '*.php' -print0 | xargs -0 -n1 php -l > /tmp/php-lint.log 2>&1 || (cat /tmp/php-lint.log; exit 1)
+        echo "All PHP files lint cleanly."
+
+    - name: Run Unit testsuite (no cdylib needed)
+      working-directory: php
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: vendor/bin/phpunit --testsuite=Unit
+
+    - name: Run Integration testsuite (cdylib via env var)
+      if: ${{ inputs.coverage != 'true' }}
+      working-directory: php
+      env:
+        PDF_OXIDE_LIB_PATH: ${{ env.PDF_OXIDE_LIB_PATH }}
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: vendor/bin/phpunit --testsuite=Integration
+
+    # The measured cell runs Unit and Integration together under pcov,
+    # over src/ (phpunit.xml <source>).
+    - name: Run Unit and Integration testsuites with coverage
+      if: ${{ inputs.coverage == 'true' }}
+      working-directory: php
+      env:
+        PDF_OXIDE_LIB_PATH: ${{ env.PDF_OXIDE_LIB_PATH }}
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: vendor/bin/phpunit --testsuite=Unit,Integration --coverage-clover coverage/clover.xml
+
+    - name: Check the PHP coverage report
+      if: ${{ inputs.coverage == 'true' }}
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: python3 scripts/check_coverage_report.py php/coverage/clover.xml
+
+    - name: Upload PHP coverage to Codecov
+      if: ${{ inputs.coverage == 'true' }}
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      with:
+        files: php/coverage/clover.xml
+        flags: php
+        token: ${{ inputs.codecov_token }}
+        fail_ci_if_error: false
+
+    # Installs the package into a throwaway consumer project through
+    # Composer (plugin, download, checksum verification, first use) against
+    # a local file:// release built from the cdylib above. POSIX only: the
+    # fixture builds its release with tar and python3.
+    - name: Run Packaging testsuite (consumer install)
+      if: runner.os != 'Windows'
+      working-directory: php
+      env:
+        PDF_OXIDE_LIB_PATH: ${{ env.PDF_OXIDE_LIB_PATH }}
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: vendor/bin/phpunit --testsuite=Packaging
+
+    # The curated examples (01-06) run on Linux/macOS/Windows, each
+    # asserting its output — the cross-language cross-OS guard.
+    - name: Run PHP examples (01-06, with assertions)
+      shell: bash
+      env:
+        PDF_OXIDE_LIB_PATH: ${{ env.PDF_OXIDE_LIB_PATH }}
+      run: |
+        set -uo pipefail
+        . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
+        PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+        # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+        TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+        # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+        FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+        out_dir="${RUNNER_TEMP:-/tmp}"
+        php_ex() { # php_ex <example dir> <args...>
+          local dir="$1"; shift
+          php "$GITHUB_WORKSPACE/examples/php/$dir/main.php" "$@"
+        }
+        check 01-extract-text "Hello World" -- php_ex 01-extract-text "$TEXT"
+        check 02-convert-formats "Hello World" -- php_ex 02-convert-formats "$TEXT"
+        check 03-create-pdf "Text: Hello from pdf_oxide" -- php_ex 03-create-pdf "$out_dir/php_created.pdf"
+        check 04-search-text 'page 2: "World"' -- php_ex 04-search-text "$TEXT" "World"
+        check 05-extract-structured '"Hello" at' -- php_ex 05-extract-structured "$TEXT"
+        check 06-edit-document "Glyphs removed: 11" "Saved" -- php_ex 06-edit-document "$TEXT" "$out_dir/php_edited.pdf"
+
+    - name: Upload test artifacts on failure
+      if: failure()
+      uses: ./.github/actions/upload-artifact-retry
+      with:
+        name: php-test-artifacts-${{ inputs.os }}-${{ inputs.version }}
+        path: |
+          php/coverage/
+          php/tests/fixtures/
+          /tmp/php-lint.log
+        if-no-files-found: ignore
+        retention-days: 7

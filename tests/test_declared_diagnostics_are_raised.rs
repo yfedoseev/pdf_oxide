@@ -156,6 +156,8 @@ fn raised_variants_of(variants: &[String], enum_name: &str) -> BTreeSet<String> 
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     rs_files(&src, &mut files);
+    // The unit tests' own files hold no production code.
+    files.retain(|f| !f.components().any(|c| c.as_os_str() == "_tests"));
     let mut all = String::new();
     for f in &files {
         if let Ok(t) = std::fs::read_to_string(f) {

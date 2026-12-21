@@ -1,0 +1,154 @@
+name: Test release packaging
+description: >
+  The checks of release packaging on one machine, with the native library already in
+  place. The Linux and Windows jobs and the macOS job run the same steps.
+
+inputs:
+  os:
+    description: Runner label.
+    required: true
+  go:
+    description: true to install and link the Go archive.
+    required: false
+    default: ''
+  node:
+    description: Platform of the Node.js addon this machine loads.
+    required: false
+    default: ''
+  node_cross:
+    description: Platform of an addon it only links.
+    required: false
+    default: ''
+  host_as:
+    description: Directory of its library under native-libs/.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # Go and Node.js link the shrunk library, as in the release; the
+    # CocoaPods framework is made of the one cargo builds.
+    - name: Shrink the static libraries
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        for dir in native-libs/*/; do
+          case "$(basename "$dir")" in
+            native-linux-x86_64)  target=x86_64-unknown-linux-gnu ;;
+            native-linux-aarch64) target=aarch64-unknown-linux-gnu ;;
+            native-macos-x86_64)  target=x86_64-apple-darwin ;;
+            native-macos-aarch64) target=aarch64-apple-darwin ;;
+          esac
+          mkdir -p "target/$target/release"
+          cp "$dir/libpdf_oxide.a" "target/$target/release/"
+          rm -rf native-out && cp -r "$dir" native-out
+          $STEPS build-native-libs --matrix "target=$target" "Shrink staticlib"
+          cp native-out/libpdf_oxide.a "$dir"
+        done
+
+    - name: Set up Go
+      if: inputs.go == 'true'
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: '1.27.5'
+
+    # The other platforms' libraries are placeholders: only this machine's
+    # archive is installed.
+    - name: The Go archive is packed, installed and linked
+      if: inputs.go == 'true'
+      shell: bash
+      env:
+        INPUT_OS: ${{ inputs.os }}
+      run: |
+        for file in native-linux-x86_64/libpdf_oxide.{a,so} native-linux-aarch64/libpdf_oxide.{a,so} \
+                    native-macos-x86_64/libpdf_oxide.{a,dylib} native-macos-aarch64/libpdf_oxide.{a,dylib} \
+                    native-windows-x86_64-gnu/libpdf_oxide.a native-windows-x86_64/pdf_oxide.dll; do
+          mkdir -p "native-libs/$(dirname "$file")"
+          [ -e "native-libs/$file" ] || echo placeholder > "native-libs/$file"
+        done
+        # The release packs on Linux; macOS has shasum.
+        if ! command -v sha256sum > /dev/null; then
+          printf '#!/bin/sh\nexec shasum -a 256 "$@"\n' > "$RUNNER_TEMP/sha256sum"
+          chmod +x "$RUNNER_TEMP/sha256sum"
+          export PATH="$RUNNER_TEMP:$PATH"
+        fi
+        $STEPS package-go-ffi "Pack per-platform go-ffi tarballs + sha256"
+        mv go-ffi-out go-ffi-assets
+        $STEPS verify-go-install --matrix "os=${INPUT_OS}" \
+          "Verify checksum + extract FFI asset" "Build local consumer with replace directive"
+
+    # The binding, compiled ahead of time against the library just built.
+    - name: Set up .NET
+      if: inputs.go == 'true' && runner.os == 'Linux'
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      with:
+        dotnet-version: '10.0.x'
+
+    - name: The C# binding works in a NativeAOT program
+      if: inputs.go == 'true' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        mkdir -p target/release
+        cp native-libs/native-linux-x86_64/libpdf_oxide.so target/release/
+        $STEPS build-csharp "Verify NativeAOT publish"
+
+    - name: Set up Node.js
+      if: inputs.node != ''
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: '22'
+
+    - name: The Node.js addon links, for each platform built here
+      if: inputs.node != ''
+      env:
+        INPUT_HOST_AS: ${{ inputs.host_as }}
+        HOST: ${{ inputs.node }}
+        CROSS: ${{ inputs.node_cross }}
+      shell: bash
+      run: |
+        build() { # build <triple> <artifact>
+          rm -rf lib && cp -r "native-libs/$2" lib
+          strip=("Strip .node addon")
+          [ "$RUNNER_OS" = Windows ] && strip=()
+          $STEPS build-nodejs --matrix "triple=$1" "Install npm dependencies" \
+            "Build native addon with node-gyp" "${strip[@]}" \
+            "Verify .node architecture matches matrix triple"
+          mkdir -p "nodejs-artifacts/nodejs-$1"
+          cp js/build/Release/pdf_oxide.node "nodejs-artifacts/nodejs-$1/"
+        }
+        if [ -n "$CROSS" ]; then build "$CROSS" native-macos-x86_64; fi
+        build "$HOST" "${INPUT_HOST_AS}"
+        node -e 'require("./js/build/Release/pdf_oxide.node")'
+
+    - name: Upload the addons
+      if: inputs.node != ''
+      uses: ./.github/actions/upload-artifact-retry
+      with:
+        name: release-addons-${{ inputs.node }}
+        path: nodejs-artifacts/
+        retention-days: 1
+        if-no-files-found: error
+
+    - name: The CocoaPods framework is assembled and links
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        $STEPS package-cocoapods "Assemble PdfOxide.xcframework" \
+          "Zip pod source + xcframework as the release asset"
+        mkdir pod && unzip -q PdfOxide-objc-*.zip -d pod
+        lib="$(find pod/objc/Frameworks/PdfOxide.xcframework -name libpdf_oxide.a)"
+        lipo "$lib" -verify_arch arm64 x86_64
+        gem install cocoapods --no-document
+        # Linked with what the podspec names and nothing more, as in an app.
+        flags="$(pod ipc spec objc/PdfOxide.podspec | python3 -c '
+        import json, sys
+        spec = json.load(sys.stdin)
+        listed = lambda key: [spec[key]] if isinstance(spec[key], str) else spec[key]
+        print(*(f"-framework {name}" for name in listed("frameworks")), *(f"-l{name}" for name in listed("libraries")))
+        ')"
+        cd pod/objc
+        # shellcheck disable=SC2086
+        clang -fobjc-arc -Iinclude -I"$(dirname "$lib" | sed 's|^pod/objc/||')/Headers" \
+          examples/basic_extraction.m $(find src -name '*.m') "../../$lib" $flags -o ../basic
+        ../basic | tee ../basic.txt
+        grep -q "Hello pdf_oxide" ../basic.txt

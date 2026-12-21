@@ -4,7 +4,7 @@
 The library is dual-licensed (MIT or Apache-2.0), and both licenses require
 their text to travel with the software. This opens each archive under the
 given directories — crates, wheels, sdists, npm tarballs, gems, NuGet
-packages, jars, zips and tarballs of native libraries — and fails when one
+packages, jars, Debian packages, zips and tarballs of native libraries — and fails when one
 holds no MIT text or no Apache-2.0 text.
 
     check_artifact_licenses.py DIR [DIR ...]
@@ -22,7 +22,7 @@ import zipfile
 from pathlib import Path
 
 
-ARCHIVES = (".crate", ".whl", ".tar.gz", ".tgz", ".gem", ".nupkg", ".jar", ".zip")
+ARCHIVES = (".crate", ".whl", ".tar.gz", ".tgz", ".gem", ".nupkg", ".jar", ".zip", ".deb")
 MIT = b"Permission is hereby granted, free of charge"
 APACHE = b"Apache License"
 
@@ -55,8 +55,22 @@ def texts_in_tar(data: bytes):
                     yield from texts_in_tar(f.read())
 
 
+def texts_in_deb(data: bytes):
+    """A Debian package is an `ar` archive whose data.tar.* holds the files."""
+    pos = 8
+    while pos + 60 <= len(data):
+        name = data[pos : pos + 16].decode("ascii", "replace").strip()
+        size = int(data[pos + 48 : pos + 58])
+        body = data[pos + 60 : pos + 60 + size]
+        if name.startswith("data.tar"):
+            yield from texts_in_tar(body)
+        pos += 60 + size + size % 2
+
+
 def license_texts(path: Path):
     data = path.read_bytes()
+    if data.startswith(b"!<arch>\n"):
+        return list(texts_in_deb(data))
     if zipfile.is_zipfile(io.BytesIO(data)):
         return list(texts_in_zip(data))
     return list(texts_in_tar(data))

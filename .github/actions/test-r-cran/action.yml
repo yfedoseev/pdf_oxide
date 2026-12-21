@@ -1,0 +1,73 @@
+name: Test R source package
+description: >
+  The checks of R source package on one machine, with the native library already in
+  place. The Linux and Windows jobs and the macOS job run the same steps.
+
+runs:
+  using: composite
+  steps:
+    - name: Set up R
+      uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+      with:
+        r-version: 'release'
+        use-public-rspm: true
+
+    # CRAN's check machines have pandoc; without it the check notes that
+    # README.md and NEWS.md went unchecked, and any note fails this job.
+    - name: Set up pandoc
+      uses: r-lib/actions/setup-pandoc@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+
+    - name: Install R deps
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: Rscript -e 'install.packages(c("jsonlite", "tinytest"))'
+
+    - name: Make the Rust source bundle and the source tarball
+      shell: bash
+      env:
+        # The package builds its own library: none is pointed at.
+        PDF_OXIDE_LIB_DIR: ''
+        PDF_OXIDE_INCLUDE_DIR: ''
+        _R_CHECK_CRAN_INCOMING_REMOTE_: 'false'
+      run: r/tools/make-cran-tarball.sh "$RUNNER_TEMP/cran"
+
+    - name: R CMD check --as-cran
+      shell: bash
+      env:
+        # The package builds its own library: none is pointed at.
+        PDF_OXIDE_LIB_DIR: ''
+        PDF_OXIDE_INCLUDE_DIR: ''
+        _R_CHECK_CRAN_INCOMING_REMOTE_: 'false'
+      run: |
+        set -euo pipefail
+        export PDF_OXIDE_RSRC="$RUNNER_TEMP/cran/pdf_oxide-rsrc.tar.xz"
+        cd "$RUNNER_TEMP/cran"
+        # On a failed install, the reason is in 00install.out, which the
+        # check only points at: print it, so the log says what failed.
+        R CMD check --as-cran --no-manual pdfoxide_*.tar.gz | tee check.log \
+          || { cat pdfoxide.Rcheck/00install.out 2>/dev/null; exit 1; }
+        # A first submission's "New submission" note is expected, and so is
+        # the compiled-code warning for the abort/exit entry points the
+        # Rust standard library links (it names only libpdf_oxide.a); any
+        # other NOTE, and every other WARNING or ERROR, fails.
+        if grep -E "^\* .*\.\.\. ERROR" check.log; then exit 1; fi
+        # The runners lack the checkbashisms script that CRAN's machines have;
+        # that warning says only that the scripts went unchecked for it.
+        if sed -n '/checking top-level files/,/^\*/p' check.log | grep -q "needs the 'checkbashisms' script"; then
+          sed -i "/checking top-level files ... WARNING/d" check.log
+        fi
+        if grep -E "^\* .*\.\.\. WARNING" check.log | grep -v "checking compiled code"; then exit 1; fi
+        if sed -n '/checking compiled code/,/^\*/p' check.log | grep "Object:" | grep -v "rust/lib/libpdf_oxide.a"; then exit 1; fi
+        if grep -E "^\* .*\.\.\. NOTE" check.log | grep -v "CRAN incoming feasibility"; then exit 1; fi
+        if sed -n '/CRAN incoming feasibility/,/^\*/p' check.log | grep -v -E "^\*|Maintainer|New submission|^$"; then exit 1; fi
+
+    # Where the C compiler and linker look for the C library: printed only
+    # when the check fails, for a link that cannot find it.
+    - name: The C library the linker sees (on a failed check, Linux)
+      if: failure() && runner.os == 'Linux'
+      shell: bash
+      run: |
+        gcc -print-file-name=libc.so
+        ls -l /usr/lib/x86_64-linux-gnu/libc.so* /usr/lib/x86_64-linux-gnu/libc.a 2>&1 || true
+        dpkg -l 'libc6*' 2>&1 | tail -n +6 || true
+        gcc -print-search-dirs | sed -n 's/^libraries: =//p' | tr ':' '\n'
+        echo 'int main(void){return 0;}' > /tmp/c.c && gcc -shared -fpic /tmp/c.c -o /tmp/c.so -lc -v 2>&1 | tail -5

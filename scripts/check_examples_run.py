@@ -15,6 +15,10 @@ import sys
 from pathlib import Path
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from workflow_text import never_runs, workflow_text  # noqa: E402
+
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -34,7 +38,7 @@ def runnable_steps():
     """The non-comment text of every workflow step that can run."""
     steps = []
     for wf in sorted((ROOT / ".github/workflows").glob("*.yml")):
-        text = wf.read_text()
+        text = workflow_text(wf)
         for job in re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:\s*$)", text)[1:]:
             matrix = re.search(r"(?ms)^    strategy:\n(.*?)(?=^    \S)", job)
             matrix_text = matrix.group(1) if matrix else ""
@@ -42,6 +46,8 @@ def runnable_steps():
                 body = "\n".join(
                     line for line in step.split("\n") if not line.lstrip().startswith("#")
                 )
+                if never_runs(body):
+                    continue
                 gate = re.search(
                     r"""^\s*if:.*matrix\.([\w-]+)\s*==\s*['"]([^'"]+)['"]""", body, re.M
                 )

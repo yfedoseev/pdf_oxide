@@ -15,8 +15,8 @@
 //!
 //! ## Why it shipped
 //!
-//! Every job in `.github/workflows/elixir.yml` sets
-//! `PDF_OXIDE_INCLUDE_DIR: ${{ github.workspace }}/include` at the workflow
+//! Every `elixir-*` job in `.github/workflows/bindings.yml` sets
+//! `PDF_OXIDE_INCLUDE_DIR: ${{ github.workspace }}/include` at the job
 //! `env:` level, and `release.yml`'s `publish-elixir` sets the same two
 //! variables so `mix hex.publish` can compile *during packaging*. Every path
 //! that ever compiled this NIF compiled it from the monorepo, where
@@ -32,7 +32,7 @@
 //!
 //! The end-to-end proof — `mix hex.build`, extract outside the repository, then
 //! compile with the monorepo variables unset — needs `mix`, `erl` and a C
-//! compiler, so it lives in `elixir.yml` as `package-compiles-standalone`. It
+//! compiler, so it lives in `bindings.yml` as `elixir-package-compiles-standalone`. It
 //! is **not** silently skipped here: this file does not attempt it at all, and
 //! says so. (a test that passes because its fixture is absent is worse
 //! than no test.)
@@ -226,7 +226,7 @@ fn test_the_vendored_header_matches_the_canonical_one() {
 fn test_a_missing_native_library_stops_the_build_with_an_explanation() {
     // The header half of an earlier report is fixed in the package; the library half cannot
     // be, so it must fail legibly. The behaviour is exercised in
-    // elixir.yml's `package-compiles-standalone`; this pins the wiring, which
+    // bindings.yml's `elixir-package-compiles-standalone`; this pins the wiring, which
     // is the part a refactor drops.
     let makefile = read("elixir/Makefile");
     assert!(

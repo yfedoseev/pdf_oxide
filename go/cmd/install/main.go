@@ -48,7 +48,7 @@ const (
 	// taken from the build info and THIS constant is irrelevant. That's what
 	// lets `@latest` just work — each tagged release resolves to its own
 	// version automatically, without a sed step in release automation.
-	fallbackVersion = "0.3.79"
+	fallbackVersion = "0.3.80"
 	BaseURL         = "https://github.com/yfedoseev/pdf_oxide/releases/download"
 	// cacheSubdir lives under os.UserCacheDir() — XDG_CACHE_HOME on Linux,
 	// ~/Library/Caches on macOS (Time-Machine-excluded), %LocalAppData% on
@@ -414,7 +414,9 @@ func isWithin(target, base string) bool {
 func ldflagsFor(goos string, libPath string) string {
 	switch goos {
 	case "linux":
-		return libPath + " -lm -lpthread -ldl -lrt -lgcc_s -lutil -lc"
+		// noexecstack: the library's assembly does not say it needs no
+		// executable stack, so the linker would ask for one.
+		return libPath + " -lm -lpthread -ldl -lrt -lgcc_s -lutil -lc -Wl,-z,noexecstack"
 	case "darwin":
 		return libPath + " -framework CoreFoundation -framework Security -framework SystemConfiguration -liconv -lresolv"
 	case osWindows:

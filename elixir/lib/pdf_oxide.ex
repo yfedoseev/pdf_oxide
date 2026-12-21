@@ -445,7 +445,7 @@ defmodule PdfOxide do
 
   @doc """
   The version of the native library the binding is linked against, as
-  `{:ok, "0.3.79"}`: compare it with the package's own version to notice a
+  `{:ok, "0.3.80"}`: compare it with the package's own version to notice a
   package paired with the wrong library.
   """
   def library_version, do: Native.library_version()

@@ -18,12 +18,12 @@ release, downloaded and checked against the SHA-256 in `tools/rsrc.txt`.
 
 ```bash
 # from a release's source tarball (as CRAN builds it)
-R CMD INSTALL pdfoxide_0.3.79.tar.gz
+R CMD INSTALL pdfoxide_0.3.80.tar.gz
 
 # from this checkout: make the bundle and the tarball, then check it
 r/tools/make-cran-tarball.sh /tmp/pdfoxide-cran
 PDF_OXIDE_RSRC=/tmp/pdfoxide-cran/pdf_oxide-rsrc.tar.xz \
-  R CMD check --as-cran /tmp/pdfoxide-cran/pdfoxide_0.3.79.tar.gz
+  R CMD check --as-cran /tmp/pdfoxide-cran/pdfoxide_0.3.80.tar.gz
 ```
 
 For development, point the package at a library you built instead; then no
@@ -99,5 +99,5 @@ r/
 
 ### Verification (CI — same set as every binding)
 
-`.github/workflows/r.yml` on Linux + macOS: build cdylib → `R CMD INSTALL` →
+`.github/workflows/bindings.yml` (the `r-*` jobs) on Linux + macOS: build cdylib → `R CMD INSTALL` →
 `tinytest` (api-coverage) → run example with an output assertion.

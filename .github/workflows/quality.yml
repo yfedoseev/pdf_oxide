@@ -1,0 +1,805 @@
+name: Quality checks
+
+# The deep and scheduled checks of the repository, in one workflow: CodeQL,
+# the fuzz targets, mutation testing, the public corpus comparison, the dead
+# code scans, and the advisory and dependency freshness reports. They used to
+# be seven workflows of their own, so one pull request started five runs
+# beside the CI's. Each job runs on its own schedule, on a pull request that
+# touches the paths it listed, or on a manual run that names it.
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths-ignore:
+      - 'CHANGELOG.md'
+      - '**/*.md'
+      - 'docs/**'
+      - 'LICENSE*'
+      - '.gitignore'
+  pull_request:
+  schedule:
+    - cron: '0 2 * * 3'
+    - cron: '0 3 * * *'
+    - cron: '0 4 * * 1'
+    - cron: '0 5 * * 1'
+    - cron: '23 5 * * 1'
+    - cron: '40 5 * * 2'
+    - cron: '0 8 1 * *'
+  workflow_dispatch:
+    inputs:
+      only:
+        description: 'Which check to run'
+        type: choice
+        default: all
+        options: [all, codeql, fuzz, mutants, dead-code, public-corpus, advisory-review, outdated]
+
+# A newer push to a pull request cancels the run it supersedes. A push to main
+# is keyed by its commit and a scheduled run by its schedule, so none of those
+# cancels another.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.schedule || inputs.only }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Which checks a pull request touches: each lists the paths that concern it.
+  changes:
+    if: ${{ github.triggering_actor != 'dependabot[bot]' }}
+    name: Which checks apply
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      fuzz: ${{ steps.paths.outputs.fuzz }}
+      mutants: ${{ steps.paths.outputs.mutants }}
+      dead-code: ${{ steps.paths.outputs.dead-code }}
+      public-corpus: ${{ steps.paths.outputs.public-corpus }}
+    steps:
+      - id: paths
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          RULES: '{"fuzz":{"paths":["src/**","Cargo.toml","Cargo.lock","fuzz/**","tools/run_fuzz.py"]},"mutants":{"paths":["src/**"]},"dead-code":{"paths":["js/**","python/**","go/**"]},"public-corpus":{"paths":["src/**","Cargo.toml","Cargo.lock","tests/public_corpus/**","scripts/public_corpus.py"]}}'
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+
+          RULES = json.loads(os.environ["RULES"])
+
+          def glob_re(p):
+              # GitHub's filter patterns: `*` stays inside a path segment, `**` crosses
+              # segments, `?` is one character that is not a slash.
+              out, i = "", 0
+              while i < len(p):
+                  if p.startswith("**/", i):
+                      out += "(?:.*/)?"; i += 3
+                  elif p.startswith("**", i):
+                      out += ".*"; i += 2
+                  elif p[i] == "*":
+                      out += "[^/]*"; i += 1
+                  elif p[i] == "?":
+                      out += "[^/]"; i += 1
+                  else:
+                      out += re.escape(p[i]); i += 1
+              return re.compile("^" + out + "$")
+
+          names = None
+          if os.environ["EVENT"] == "pull_request":
+              done = subprocess.run(
+                  ["gh", "api", "--paginate", f"repos/{os.environ['REPO']}/pulls/{os.environ['PR']}/files",
+                   "--jq", ".[]|.filename,(.previous_filename//empty)"], capture_output=True, text=True)
+              if done.returncode != 0:
+                  print("::warning::could not list the changed files; every check runs")
+              else:
+                  names = done.stdout.splitlines()
+                  if len(names) >= 3000:
+                      names = None
+          out = {}
+          for name, rule in RULES.items():
+              if os.environ["EVENT"] != "pull_request":
+                  on = False
+              elif names is None or ".github/workflows/quality.yml" in names or any(n.startswith(".github/actions/") for n in names):
+                  on = True
+              else:
+                  pats = [glob_re(p) for p in rule["paths"]]
+                  on = any(p.match(n) for n in names for p in pats)
+              out[name] = "true" if on else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              for k, v in out.items():
+                  f.write(f"{k}={v}\n")
+          print(json.dumps(out, indent=1))
+          PY
+
+  # ══ codeql ══════════════════════════════════════════════════
+  codeql-analyze:
+    if: ${{ (github.triggering_actor != 'dependabot[bot]') && ((github.event_name == 'schedule' && github.event.schedule == '0 2 * * 3') || (github.event_name == 'workflow_dispatch' && (inputs.only == 'all' || inputs.only == 'codeql')) || github.event_name == 'push' || (github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'develop'))) }}
+    name: CodeQL analysis
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write  # upload SARIF results
+      actions: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          build-warnings: warn
+
+      # (Proposal 3): cache the cargo registry + target dir so the CodeQL
+      # `cargo build` reuses prior compilation. This was the only Rust-building
+      # workflow with no caching at all; the others already cache via
+      # actions/cache, so rust-cache is added here only.
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          languages: ${{ matrix.language }}
+          queries: security-extended
+          config-file: ./.github/codeql/codeql-config.yml
+
+      - name: Build for CodeQL
+        run: cargo build --lib
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  # ══ fuzz ══════════════════════════════════════════════════
+  fuzz:
+    if: ${{ (github.triggering_actor != 'dependabot[bot]') && ((github.event_name == 'schedule' && github.event.schedule == '0 3 * * *') || (github.event_name == 'workflow_dispatch' && (inputs.only == 'all' || inputs.only == 'fuzz')) || (github.event_name == 'pull_request' && needs.changes.outputs.fuzz == 'true')) }}
+    needs: [changes]
+    name: Fuzz (${{ github.event_name == 'pull_request' && '6 min' || '45 min' }})
+    runs-on: ubuntu-latest
+    # Seven targets at 450 s each nightly, plus the build; on a pull request
+    # 60 s each, and a second build when there is a find to run on the base.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: nightly
+          rustflags: ''
+          build-warnings: warn
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      # Each run starts from the committed seeds (fuzz/seeds, written by
+      # tools/gen_fuzz_seeds.py), every input that failed once
+      # (fuzz/regressions) and the corpus the nightly runs grew, so the budget
+      # is not spent rediscovering the %PDF syntax from nothing. Only the
+      # nightly run saves the corpus: a pull request reads it.
+      - name: Restore the grown corpus
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+
+      # The committed seeds are what the generator writes, so a seed edited
+      # by hand, or a generator change not re-run, is caught here.
+      - name: Seeds match their generator
+        run: |
+          python3 tools/gen_fuzz_seeds.py
+          git diff --exit-code -- fuzz/seeds fuzz/seeds_raw
+          test -z "$(git status --porcelain -- fuzz/seeds fuzz/seeds_raw)"
+
+      # No chance is involved here: each input that ever failed runs once.
+      - name: Replay every input that failed once
+        run: python3 tools/run_fuzz.py --replay
+
+      # What this finds depends on chance, so on a pull request it fails only
+      # for a find that does not fail on the base commit: one the change
+      # brought in. A find the base has too is a warning here, with its input
+      # in the artifact, and fails the nightly run until it is fixed.
+      - name: Look for new failures
+        if: ${{ !cancelled() }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE" ]; then
+            git fetch --depth=1 origin "$BASE"
+            python3 tools/run_fuzz.py --explore 60 --base "$BASE"
+          else
+            python3 tools/run_fuzz.py --explore 450
+          fi
+
+      - name: Save the grown corpus
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+
+      - name: Keep the failing inputs
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # The FIPS build swaps the cryptographic provider: R2-R4 encryption is
+  # refused, and every hash, cipher and signature check runs through AWS-LC
+  # instead of the pure-Rust provider. The two builds are mutually exclusive,
+  # so the default job cannot reach these paths. Nightly only: the
+  # AWS-LC FIPS module takes minutes to build.
+  fuzz-fips:
+    name: Fuzz, FIPS build (15 min)
+    if: ${{ (github.triggering_actor != 'dependabot[bot]' && (github.event_name != 'pull_request')) && ((github.event_name == 'schedule' && github.event.schedule == '0 3 * * *') || (github.event_name == 'workflow_dispatch' && (inputs.only == 'all' || inputs.only == 'fuzz'))) }}
+    needs: [changes]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      FEATURES: --no-default-features --features fips
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install build deps
+        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y cmake nasm golang-go
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: nightly
+          rustflags: ''
+          build-warnings: warn
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Restore the grown corpus
+        continue-on-error: true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-fips-corpus-${{ github.run_id }}
+          restore-keys: fuzz-fips-corpus-
+
+      - name: Fuzz the parsers the cryptographic provider changes
+        run: |
+          python3 tools/run_fuzz.py --explore 300 --features "$FEATURES" \
+            --target fuzz_encryption --target fuzz_signatures --target fuzz_parse
+
+      - name: Keep the failing inputs
+        if: failure()
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: fuzz-fips-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # ══ mutants ══════════════════════════════════════════════════
+  mutants:
+    if: ${{ (github.triggering_actor != 'dependabot[bot]') && ((github.event_name == 'schedule' && github.event.schedule == '0 4 * * 1') || (github.event_name == 'workflow_dispatch' && (inputs.only == 'all' || inputs.only == 'mutants')) || (github.event_name == 'pull_request' && needs.changes.outputs.mutants == 'true')) }}
+    needs: [changes]
+    name: Mutants (${{ github.event_name == 'pull_request' && 'in diff' || 'library' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # The tool builds the tree and a copy of it; a pull request whose diff
+      # touches most of src/ fills the hosted runner's disk, and a runner
+      # whose disk fills is shut down with no report at all.
+      - name: Free disk space
+        uses: ./.github/actions/free-disk-space
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          rustflags: ''
+          build-warnings: warn
+
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked
+
+      - name: Mutants in the pull request's diff
+        # A run that measured something passes, whatever the tests missed; one
+        # that measured nothing fails (scripts/run_mutants.py).
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          # No debug info: the tool builds the tree and a copy of it, and a
+          # runner whose disk fills is shut down with no report at all.
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_PROFILE_TEST_DEBUG: 0
+        run: |
+          git diff "origin/${BASE_REF}...HEAD" -- src/ > pr.diff
+          python3 scripts/run_mutants.py --sample 30 --minutes 80 -- --in-diff pr.diff
+
+      - name: Mutants across the library
+        if: github.event_name != 'pull_request'
+        # The library has far more mutants than a runner's six hours hold: each
+        # week tests one even sample, the next week the next one. What the
+        # tests missed is judged by the baseline step below.
+        shell: bash
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_PROFILE_TEST_DEBUG: 0
+        run: |
+          python3 scripts/run_mutants.py --sample 110 --minutes 240 --rotate
+
+      # The library run is measured against mutants-baseline.json: a file
+      # whose missed mutants rose fails the job, so a suite that stops
+      # noticing changes is seen. The counts are written beside the report as
+      # a proposed baseline; commit it to record files the baseline does not
+      # list yet, or to lower a count that fell.
+      - name: Missed mutants against the baseline
+        if: github.event_name != 'pull_request'
+        # `shell: bash` runs with pipefail, so the check's failure is not lost
+        # in the tee.
+        shell: bash
+        run: |
+          python3 scripts/check_mutants_baseline.py --out mutants.out \
+            --proposed mutants.out/proposed-baseline.json | tee mutants.out/baseline-check.txt
+
+      - name: Report
+        if: always()
+        run: |
+          {
+            echo "### cargo-mutants"
+            [ -f mutants.out/baseline-check.txt ] && { echo '```'; cat mutants.out/baseline-check.txt; echo '```'; }
+            for f in caught missed timeout unviable; do
+              [ -f "mutants.out/$f.txt" ] && echo "- $f: $(wc -l < mutants.out/$f.txt)"
+            done
+            if [ -f mutants.out/missed.txt ] && [ -s mutants.out/missed.txt ]; then
+              echo ""; echo "Missed (the tests did not notice):"; echo '```'; head -40 mutants.out/missed.txt; echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the full report
+        if: always()
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: mutants-out
+          path: mutants.out
+          if-no-files-found: ignore
+          # Kept a quarter, so the score's trend can be read across runs.
+          retention-days: 90
+
+  # ══ dead-code ══════════════════════════════════════════════════
+  dead-code-js:
+    if: ${{ (github.triggering_actor != 'dependabot[bot]') && ((github.event_name == 'schedule' && github.event.schedule == '0 5 * * 1') || (github.event_name == 'workflow_dispatch' && (inputs.only == 'all' || inputs.only == 'dead-code')) || (github.event_name == 'pull_request' && needs.changes.outputs.dead-code == 'true')) }}
+    needs: [changes]
+    name: JavaScript (knip)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        working-directory: js
+        # No package-lock.json is kept, so npm ci has nothing to install from.
+        run: npm install --ignore-scripts
+      - name: Unused files, exports and dependencies
+        working-directory: js
+        continue-on-error: true
+        shell: bash
+        run: |
+          {
+            echo "### JavaScript: knip"
+            echo '```'
+            npx --yes knip@6.47.0 --no-exit-code 2>&1 | head -200
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  dead-code-python:
+    if: ${{ (github.triggering_actor != 'dependabot[bot]') && ((github.event_name == 'schedule' && github.event.schedule == '0 5 * * 1') || (github.event_name == 'workflow_dispatch' && (inputs.only == 'all' || inputs.only == 'dead-code')) || (github.event_name == 'pull_request' && needs.changes.outputs.dead-code == 'true')) }}
+    needs: [changes]
+    name: Python (vulture)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Install vulture
+        run: python -m pip install vulture==2.16
+      - name: Unused functions, classes and names
+        continue-on-error: true
+        shell: bash
+        run: |
+          {
+            echo "### Python: vulture (confidence 80 % and above)"
+            echo '```'
+            vulture python/pdf_oxide --min-confidence 80 2>&1 | head -200 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  dead-code-go:
+    if: ${{ (github.triggering_actor != 'dependabot[bot]') && ((github.event_name == 'schedule' && github.event.schedule == '0 5 * * 1') || (github.event_name == 'workflow_dispatch' && (inputs.only == 'all' || inputs.only == 'dead-code')) || (github.event_name == 'pull_request' && needs.changes.outputs.dead-code == 'true')) }}
+    needs: [changes]
+    name: Go (deadcode)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+      - name: Unreachable functions
+        working-directory: go
+        continue-on-error: true
+        shell: bash
+        # The purego backend builds without the native library, so the
+        # package loads on a bare runner.
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          {
+            echo "### Go: deadcode (purego build)"
+            echo '```'
+            go run golang.org/x/tools/cmd/deadcode@v0.52.0 -test ./... 2>&1 | head -200 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ══ public-corpus ══════════════════════════════════════════════════
+  public-corpus-compare:
+    if: ${{ (github.triggering_actor != 'dependabot[bot]') && ((github.event_name == 'schedule' && github.event.schedule == '23 5 * * 1') || (github.event_name == 'workflow_dispatch' && (inputs.only == 'all' || inputs.only == 'public-corpus')) || (github.event_name == 'pull_request' && needs.changes.outputs.public-corpus == 'true' && github.base_ref == 'main')) }}
+    needs: [changes]
+    name: corpus_sig over the public corpus
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          build-warnings: warn
+
+      - name: Cache the corpus downloads
+        # A cache is an optimisation: a miss downloads the files again, and a
+        # cached copy is used only if its SHA-256 matches the manifest.
+        continue-on-error: true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/public-corpus-cache
+          key: public-corpus-${{ hashFiles('tests/public_corpus/manifest.json') }}
+
+      - name: Check the compare script on synthetic input
+        run: python3 scripts/public_corpus.py selftest
+
+      - name: Fetch the corpus (SHA-256 verified, outside the checkout)
+        run: |
+          python3 scripts/public_corpus.py fetch \
+            --dest "$RUNNER_TEMP/public-corpus" \
+            --cache "$RUNNER_TEMP/public-corpus-cache"
+
+      - name: Build corpus_sig
+        run: cargo build --release --bin corpus_sig
+
+      - name: Sign the corpus
+        run: ./target/release/corpus_sig --sketch "$RUNNER_TEMP/public-corpus" > "$RUNNER_TEMP/head.tsv"
+
+      - name: Compare against the committed baseline
+        run: |
+          python3 scripts/public_corpus.py compare \
+            --head "$RUNNER_TEMP/head.tsv" \
+            --baseline tests/public_corpus/baseline.tsv \
+            --min-jaccard 0.9
+
+      - name: Upload the head signatures
+        if: always()
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: public-corpus-head
+          path: ${{ runner.temp }}/head.tsv
+          retention-days: 14
+
+  # ══ advisory-review ══════════════════════════════════════════════════
+  advisory-review:
+    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '40 5 * * 2') || (github.event_name == 'workflow_dispatch' && (inputs.only == 'all' || inputs.only == 'advisory-review')) }}
+    name: Review suppressed advisories
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Unsuppressed scan. The suppressed advisories are EXPECTED here — the
+      # point is to see them with their current upstream metadata, in
+      # particular whether a fixed version has appeared. `|| true` because a
+      # findings-present exit code is the normal outcome, not a failure.
+      - name: OSV-Scanner without suppressions
+        run: |
+          {
+            echo '## OSV-Scanner — suppressions disabled'
+            echo
+            echo 'Suppressed advisories are expected below. What matters is the'
+            echo '`FIXED VERSION` column: anything other than `--` means that entry'
+            echo 'can now be retired from `osv-scanner.toml`.'
+            echo
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          docker run --rm -v "$PWD":/src -w /src \
+            ghcr.io/google/osv-scanner:v2.3.8 \
+            --lockfile=Cargo.lock --lockfile=ruby/Gemfile.lock \
+            2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      # Suppressed scan. Surfaces "unused ignores" — an entry that no longer
+      # matches anything in the lock is dead config and should be deleted, the
+      # way RUSTSEC-2026-0173 was once proc-macro-error2 left the tree.
+      - name: OSV-Scanner with suppressions (unused-ignore check)
+        run: |
+          {
+            echo
+            echo '## OSV-Scanner — suppressions applied'
+            echo
+            echo 'Any entry reported as an *unused ignore* is suppressing nothing and'
+            echo 'should be removed from `osv-scanner.toml`.'
+            echo
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          docker run --rm -v "$PWD":/src -w /src \
+            ghcr.io/google/osv-scanner:v2.3.8 \
+            --config=osv-scanner.toml \
+            --lockfile=Cargo.lock --lockfile=ruby/Gemfile.lock \
+            2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      # cargo-audit sees the RustSec database directly, which carries the
+      # `patched` metadata OSV summarises. Note it does NOT report
+      # RUSTSEC-2023-0071: with no patched range, semver will not match the
+      # `rsa` pre-release against the advisory's open range. Both scanners run
+      # here precisely because neither alone is sufficient.
+      - name: cargo-audit
+        run: |
+          cargo install cargo-audit --locked --version '^0.21' || true
+          {
+            echo
+            echo '## cargo-audit'
+            echo
+            echo 'Reads the RustSec database directly. Does not report'
+            echo '`RUSTSEC-2023-0071` — semver will not match the `rsa` pre-release'
+            echo 'against an advisory with no patched range. Cross-read with OSV above.'
+            echo
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cargo audit --color never 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      # RUSTSEC-2026-0192 (`ttf-parser` unmaintained) retires when the crate's
+      # own font code is ported to skrifa, already in the tree via subsetter
+      # and harfrust. Each week: which crates still pull ttf-parser in, and
+      # how many of our call sites remain. No path but our own, and no call
+      # site left, means the dependency and its suppression can go. The
+      # listing resolves every feature of every workspace member: a path that
+      # exists only under `rendering` still ships in the bindings. `cargo tree`
+      # only resolves the graph, so `--all-features` builds nothing (the fips
+      # caveat for test runs does not apply).
+      - name: ttf-parser retirement status
+        run: |
+          {
+            echo
+            echo '## ttf-parser (RUSTSEC-2026-0192) retirement'
+            echo
+            echo 'Crates that depend on `ttf-parser`, resolved for every feature of'
+            echo 'every workspace member (only `pdf_oxide` means no third-party path'
+            echo 'is left):'
+            echo
+            echo '```'
+            cargo tree -q -i ttf-parser -e normal --workspace --all-features --prefix none 2>&1 | sort -u
+            echo '```'
+            echo
+            echo "Call sites of \`ttf_parser::\` under \`src/\`: $(grep -rn 'ttf_parser::' src | wc -l)"
+            echo
+            echo '```'
+            grep -rn 'ttf_parser::' src | cut -d: -f1 | sort | uniq -c
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ══ outdated ══════════════════════════════════════════════════
+  outdated:
+    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 8 1 * *') || (github.event_name == 'workflow_dispatch' && (inputs.only == 'all' || inputs.only == 'outdated')) }}
+    name: cargo outdated
+    permissions:
+      contents: read
+      # Opens or updates the monthly report issue.
+      issues: write
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          build-warnings: warn
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: outdated
+
+      - name: Install libgit2 (required by cargo-outdated)
+        run: sudo apt-get -o Acquire::Retries=3 install -y libgit2-dev pkg-config
+
+      - name: Install cargo-outdated
+        run: cargo install --locked cargo-outdated
+
+      - name: Check for outdated dependencies
+        id: outdated
+        run: |
+          # --exit-code 1 makes cargo-outdated exit 1 when outdated deps are found
+          OUTPUT=$(cargo outdated --workspace --exit-code 1 2>&1) && HAS=false || HAS=true
+          echo "$OUTPUT"
+          echo "has_outdated=$HAS" >> "$GITHUB_OUTPUT"
+          if [ "$HAS" = "true" ]; then
+            {
+              echo "report<<EOF"
+              echo "$OUTPUT"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open issue for outdated deps
+        if: steps.outdated.outputs.has_outdated == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const title = `chore: outdated dependencies (${new Date().toISOString().slice(0,7)})`;
+            const body = [
+              "Monthly dependency freshness check found outdated crates.\n",
+              "```",
+              process.env.REPORT,
+              "```",
+              "\nRun `cargo update` or bump versions in `Cargo.toml` as appropriate.",
+            ].join("\n");
+
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "open",
+              labels: "dependencies",
+            });
+
+            const existing = issues.find(i => i.title.startsWith("chore: outdated dependencies"));
+            if (existing) {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: ["dependencies"],
+              });
+            }
+        env:
+          REPORT: ${{ steps.outdated.outputs.report }}
+
+  # Ecosystems Dependabot does not support: a monthly report of outdated
+  # dependencies in the job summary.
+  outdated-sbt:
+    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 8 1 * *') || (github.event_name == 'workflow_dispatch' && (inputs.only == 'all' || inputs.only == 'outdated')) }}
+    name: sbt dependency updates
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: scala
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: sbt/setup-sbt@7e114eae4f32ec3f93c851c2793376a77f384409 # v1.5.15
+      - name: Report outdated dependencies
+        # bash runs with pipefail, so an sbt failure fails the job.
+        shell: bash
+        run: |
+          # The report's plugin is added for this job only, not to the build.
+          mkdir -p ~/.sbt/1.0/plugins
+          echo 'addSbtPlugin("com.timushev.sbt" % "sbt-updates" % "0.7.1")' > ~/.sbt/1.0/plugins/updates.sbt
+          sbt -batch dependencyUpdates | tee report.txt
+          { echo '## sbt'; echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  outdated-julia:
+    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 8 1 * *') || (github.event_name == 'workflow_dispatch' && (inputs.only == 'all' || inputs.only == 'outdated')) }}
+    name: Julia outdated packages
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: julia
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: julia-actions/setup-julia@da908477b5db94c10ffce8cfea9f2b3b9d5db687 # v3.0.3
+      - name: Report outdated dependencies
+        # bash runs with pipefail, so a Julia failure fails the job.
+        shell: bash
+        run: |
+          julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.status(; outdated = true)' 2>&1 | tee report.txt
+          { echo '## Julia'; echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  # ══ Aggregate ══════════════════════════════════════════════════════
+  # One result for the deep checks.
+  # Branch protection requires this one job instead of every job name, so a
+  # job can be renamed or added without editing the rules. It runs even when
+  # something upstream failed: a job whose dependency failed is
+  # reported as skipped, and a skipped job counts as a pass, so without this
+  # job a broken build would leave its consumers "skipped" and the PR green.
+  # A job skipped by its own `if:` (path gating, the event) is fine; only a
+  # failed or cancelled job fails the gate.
+  # On a pull request it is `!cancelled()`, not `always()`: a superseded run
+  # whose last job insists on running waits for a runner to do so, and holds
+  # the concurrency group the newer run is waiting for.
+  quality-success:
+    name: Quality success
+    if: ${{ !cancelled() || github.event_name != 'pull_request' }}
+    # `mutants` reports and does not block, and may run for hours: not waited for.
+    needs: [changes, codeql-analyze, fuzz, fuzz-fips, dead-code-js, dead-code-python, dead-code-go, public-corpus-compare, advisory-review, outdated, outdated-sbt, outdated-julia]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail when any job failed or was cancelled
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          needs = json.loads(os.environ["NEEDS"])
+          bad = {k: v["result"] for k, v in needs.items() if v["result"] in ("failure", "cancelled")}
+          for k, v in sorted(needs.items()):
+              print(f"{v['result']:>10}  {k}")
+          if bad:
+              raise SystemExit("::error::" + ", ".join(f"{k} {v}" for k, v in sorted(bad.items())))
+          PY

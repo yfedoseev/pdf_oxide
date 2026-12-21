@@ -64,7 +64,7 @@ fn test_pairs_sharing_an_offset_parse_it_once() {
             .min()
             .expect("three runs")
     };
-    let (single, quadruple) = (cost(2000), cost(8000));
+    let (single, quadruple) = common::cost::least_costs(|| cost(2000), || cost(8000));
     let ratio = quadruple.as_secs_f64() / single.as_secs_f64().max(1e-6);
     assert!(
         ratio < 8.0 || quadruple < Duration::from_millis(50),

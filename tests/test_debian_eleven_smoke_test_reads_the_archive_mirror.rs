@@ -10,11 +10,11 @@ use std::path::PathBuf;
 
 #[test]
 fn test_bullseye_reads_archive_debian_org_without_the_validity_check() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/python.yml");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/bindings.yml");
     let wf = std::fs::read_to_string(&path).unwrap();
     let at = wf
         .find("ubuntu|debian)")
-        .expect("python.yml has no debian branch in its smoke test");
+        .expect("bindings.yml has no debian branch in its smoke test");
     let branch = &wf[at..];
     let branch = &branch[..branch.find(";;").expect("unterminated case branch")];
     for needle in [

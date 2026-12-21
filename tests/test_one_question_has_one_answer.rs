@@ -157,6 +157,11 @@ const DIFFERENT_QUESTIONS: &[(&str, &str)] = &[
         "a CCITT test's coded row (a bit string) vs the row height a glyph-centre grid buckets by (points)",
     ),
     (
+        "DEJAVU",
+        "one fixture file, named by the path relative to the file that includes it: a unit-test module moved \
+         into a `_tests/` directory is one level deeper than the module it came from",
+    ),
+    (
         "STEPS",
         "two test-only work counters, each scoped to the module it counts",
     ),

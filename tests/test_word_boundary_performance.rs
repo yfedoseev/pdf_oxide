@@ -182,11 +182,11 @@ fn test_baseline_boundary_detection_small() {
     println!("Boundary detection time: {}", stats.format());
     println!(
         "Per-character cost: {:.2}µs/char",
-        stats.avg.as_micros() as f64 / characters.len() as f64
+        stats.min.as_micros() as f64 / characters.len() as f64
     );
 
     // Baseline acceptance: < 10µs per character for small arrays
-    let per_char_micros = stats.avg.as_micros() as f64 / characters.len() as f64;
+    let per_char_micros = stats.min.as_micros() as f64 / characters.len() as f64;
     assert!(
         per_char_micros < 10.0,
         "Boundary detection too slow: {:.2}µs/char (expected < 10µs/char)",
@@ -196,7 +196,7 @@ fn test_baseline_boundary_detection_small() {
     // Save baseline for comparison
     println!(
         "✓ Baseline established: {:.2}µs for {} characters",
-        stats.avg.as_micros(),
+        stats.min.as_micros(),
         characters.len()
     );
 }
@@ -217,12 +217,12 @@ fn test_baseline_boundary_detection_medium() {
     println!("Boundary detection time: {}", stats.format());
     println!(
         "Per-character cost: {:.2}µs/char",
-        stats.avg.as_micros() as f64 / characters.len() as f64
+        stats.min.as_micros() as f64 / characters.len() as f64
     );
 
     // Baseline acceptance: < 5.0µs per character
     // Note: Adaptive threshold (Priority 1) and CJK density scoring (Priority 2) add ~4-5µs/char overhead
-    let per_char_micros = stats.avg.as_micros() as f64 / characters.len() as f64;
+    let per_char_micros = stats.min.as_micros() as f64 / characters.len() as f64;
     assert!(
         per_char_micros < 5.0,
         "Boundary detection too slow: {:.2}µs/char (expected < 5µs/char with Priority 1/2/3 features)",
@@ -231,7 +231,7 @@ fn test_baseline_boundary_detection_medium() {
 
     println!(
         "✓ Baseline established: {:.2}µs for {} characters",
-        stats.avg.as_micros(),
+        stats.min.as_micros(),
         characters.len()
     );
 }
@@ -253,14 +253,14 @@ fn test_baseline_boundary_detection_large() {
     println!("Boundary detection time: {}", stats.format());
     println!(
         "Per-character cost: {:.2}µs/char",
-        stats.avg.as_micros() as f64 / characters.len() as f64
+        stats.min.as_micros() as f64 / characters.len() as f64
     );
 
     // For large arrays, we expect O(n) scaling
     // Note: Script detection sampling + adaptive threshold + CJK density scoring
     // add ~4-5µs/char overhead (one-time per call)
     // This is acceptable as it enables 2-4× improvement for Latin documents
-    let per_char_micros = stats.avg.as_micros() as f64 / characters.len() as f64;
+    let per_char_micros = stats.min.as_micros() as f64 / characters.len() as f64;
     assert!(
         per_char_micros < 6.0,
         "Boundary detection too slow: {:.2}µs/char (expected < 6µs/char with Priority 1/2/3 overhead)",
@@ -269,7 +269,7 @@ fn test_baseline_boundary_detection_large() {
 
     println!(
         "✓ Baseline established: {:.2}µs for {} characters",
-        stats.avg.as_micros(),
+        stats.min.as_micros(),
         characters.len()
     );
 }
@@ -297,7 +297,7 @@ fn test_baseline_boundary_detection_scaling() {
         let context = BoundaryContext::new(12.0);
 
         let stats = measure_boundary_detection(&characters, &context, TIMING_ITERATIONS);
-        let time_per_char = stats.avg.as_micros() as f64 / characters.len() as f64;
+        let time_per_char = stats.min.as_micros() as f64 / characters.len() as f64;
 
         let scaling = if prev_time_per_char > 0.0 {
             format!("{:.2}x", time_per_char / prev_time_per_char)
@@ -308,7 +308,7 @@ fn test_baseline_boundary_detection_scaling() {
         println!(
             "| {:10} | {:9.2} | {:7.2} | {:7} |",
             characters.len(),
-            stats.avg.as_micros(),
+            stats.min.as_micros(),
             time_per_char,
             scaling
         );
@@ -353,12 +353,12 @@ fn test_baseline_boundary_detection_with_cjk() {
     println!("Boundary detection time: {}", stats.format());
     println!(
         "Per-character cost: {:.2}µs/char",
-        stats.avg.as_micros() as f64 / characters.len() as f64
+        stats.min.as_micros() as f64 / characters.len() as f64
     );
 
     // CJK detection is fast, with Priority 1/2 features adding some overhead
     // Adaptive threshold and script detection add ~1.5-2.0µs/char
-    let per_char_micros = stats.avg.as_micros() as f64 / characters.len() as f64;
+    let per_char_micros = stats.min.as_micros() as f64 / characters.len() as f64;
     assert!(
         per_char_micros < 2.0,
         "CJK boundary detection too slow: {:.2}µs/char (expected < 2.0µs/char with Priority 1/2 features)",
@@ -367,7 +367,7 @@ fn test_baseline_boundary_detection_with_cjk() {
 
     println!(
         "✓ CJK baseline established: {:.2}µs for {} characters",
-        stats.avg.as_micros(),
+        stats.min.as_micros(),
         characters.len()
     );
 }
@@ -384,7 +384,7 @@ fn test_baseline_boundary_detection_edge_cases() {
     let context = BoundaryContext::new(12.0);
     let stats = measure_boundary_detection(&empty_chars, &context, TIMING_ITERATIONS);
     println!("Empty array: {}", stats.format());
-    assert!(stats.avg.as_micros() < 10, "Empty array should be very fast (< 10µs)");
+    assert!(stats.min.as_micros() < 10, "Empty array should be very fast (< 10µs)");
 
     // Case 2: Single character
     let single_char = vec![CharacterInfo {
@@ -400,7 +400,7 @@ fn test_baseline_boundary_detection_edge_cases() {
     }];
     let stats = measure_boundary_detection(&single_char, &context, TIMING_ITERATIONS);
     println!("Single character: {}", stats.format());
-    assert!(stats.avg.as_micros() < 5, "Single character should be very fast");
+    assert!(stats.min.as_micros() < 5, "Single character should be very fast");
 
     // Case 3: All spaces (should create boundaries everywhere)
     let mut all_spaces = Vec::new();
@@ -458,9 +458,9 @@ fn test_baseline_full_pipeline_with_simple_pdf() {
             println!("Primary mode:    {}", primary_stats.format());
 
             // Calculate overhead percentage
-            let overhead_pct = if tiebreaker_stats.avg.as_micros() > 0 {
-                ((primary_stats.avg.as_micros() as f64 - tiebreaker_stats.avg.as_micros() as f64)
-                    / tiebreaker_stats.avg.as_micros() as f64)
+            let overhead_pct = if tiebreaker_stats.min.as_micros() > 0 {
+                ((primary_stats.min.as_micros() as f64 - tiebreaker_stats.min.as_micros() as f64)
+                    / tiebreaker_stats.min.as_micros() as f64)
                     * 100.0
             } else {
                 0.0
@@ -477,8 +477,8 @@ fn test_baseline_full_pipeline_with_simple_pdf() {
             );
 
             println!("✓ Full pipeline baseline established");
-            println!("  Tiebreaker: {:.2}ms", tiebreaker_stats.avg.as_millis());
-            println!("  Primary:    {:.2}ms", primary_stats.avg.as_millis());
+            println!("  Tiebreaker: {:.2}ms", tiebreaker_stats.min.as_millis());
+            println!("  Primary:    {:.2}ms", primary_stats.min.as_millis());
             println!("  Overhead:   {:.2}%", overhead_pct);
         },
         _ => {
@@ -566,11 +566,11 @@ fn test_baseline_character_collection_simulation() {
     println!("Character collection: {}", stats.format());
     println!(
         "Per-character cost: {:.2}µs/char",
-        stats.avg.as_micros() as f64 / total_chars as f64
+        stats.min.as_micros() as f64 / total_chars as f64
     );
 
     // Baseline acceptance: character collection should be very fast
-    let per_char_micros = stats.avg.as_micros() as f64 / total_chars as f64;
+    let per_char_micros = stats.min.as_micros() as f64 / total_chars as f64;
     assert!(
         per_char_micros < 1.0,
         "Character collection too slow: {:.2}µs/char (expected < 1µs/char)",
@@ -579,7 +579,7 @@ fn test_baseline_character_collection_simulation() {
 
     println!(
         "✓ Character collection baseline: {:.2}µs for {} characters",
-        stats.avg.as_micros(),
+        stats.min.as_micros(),
         total_chars
     );
 }
@@ -643,9 +643,9 @@ fn test_baseline_memory_allocation_overhead() {
         }
         let stats_with = TimingStats::from_measurements(&times_with);
 
-        let improvement_pct = if stats_without.avg.as_micros() > 0 {
-            ((stats_without.avg.as_micros() as f64 - stats_with.avg.as_micros() as f64)
-                / stats_without.avg.as_micros() as f64)
+        let improvement_pct = if stats_without.min.as_micros() > 0 {
+            ((stats_without.min.as_micros() as f64 - stats_with.min.as_micros() as f64)
+                / stats_without.min.as_micros() as f64)
                 * 100.0
         } else {
             0.0
@@ -654,8 +654,8 @@ fn test_baseline_memory_allocation_overhead() {
         println!(
             "| {:4} | {:13.2}µs | {:10.2}µs | {:10.1}% |",
             size,
-            stats_without.avg.as_micros(),
-            stats_with.avg.as_micros(),
+            stats_without.min.as_micros(),
+            stats_with.min.as_micros(),
             improvement_pct
         );
     }

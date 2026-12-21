@@ -53,6 +53,13 @@ on:
         type: boolean
         default: false
 
+# One run per ref. A newer push to a pull request cancels the older dry-run
+# (they used to pile up, each holding a queue of macOS jobs); a tag or
+# manual run is never cancelled by anything.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read   # global default — jobs that need write declare it locally
 
@@ -67,7 +74,9 @@ jobs:
     runs-on: ubuntu-latest
     # (maintainer-directed 2026-05-17): the no-publish PR dry-run
     # runs ONLY on release/* branch PRs (where pre-tag validation is
-    # the point) — never on ordinary feature PRs. Every other job
+    # the point) — never on ordinary feature PRs, where ci.yml and
+    # bindings.yml run these steps through scripts/run_release_steps.py
+    # (its tests fail when a step is not covered there). Every other job
     # `needs: validate`, so skipping it here makes release.yml a no-op
     # on non-release PRs. Real tag-push / dispatch releases are
     # unaffected (`github.event_name != 'pull_request'`).
@@ -284,7 +293,9 @@ jobs:
           VERSION="${RELEASE_VERSION}"
           mkdir -p dist
           cd target/${{ matrix.target }}/release
-          tar czf ../../../dist/${{ matrix.artifact_name }}-${VERSION}.tar.gz pdf-oxide pdf-oxide-mcp
+          # Both licenses require their text to travel with the software.
+          cp "$GITHUB_WORKSPACE/LICENSE-MIT" "$GITHUB_WORKSPACE/LICENSE-APACHE" "$GITHUB_WORKSPACE/NOTICE" .
+          tar czf ../../../dist/${{ matrix.artifact_name }}-${VERSION}.tar.gz pdf-oxide pdf-oxide-mcp LICENSE-MIT LICENSE-APACHE NOTICE
           # install.sh verifies the archive against this digest.
           cd ../../../dist
           shasum -a 256 "${{ matrix.artifact_name }}-${VERSION}.tar.gz" > "${{ matrix.artifact_name }}-${VERSION}.tar.gz.sha256"
@@ -298,7 +309,9 @@ jobs:
           $VERSION = "$env:RELEASE_VERSION"
           New-Item -ItemType Directory -Force -Path dist
           Set-Location target/${{ matrix.target }}/release
-          Compress-Archive -Path @("pdf-oxide.exe", "pdf-oxide-mcp.exe") -DestinationPath ../../../dist/${{ matrix.artifact_name }}-${VERSION}.zip
+          # Both licenses require their text to travel with the software.
+          Copy-Item "$env:GITHUB_WORKSPACE/LICENSE-MIT", "$env:GITHUB_WORKSPACE/LICENSE-APACHE", "$env:GITHUB_WORKSPACE/NOTICE" .
+          Compress-Archive -Path @("pdf-oxide.exe", "pdf-oxide-mcp.exe", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE") -DestinationPath ../../../dist/${{ matrix.artifact_name }}-${VERSION}.zip
           # install.ps1 verifies the archive against this digest.
           Set-Location ../../../dist
           $Zip = "${{ matrix.artifact_name }}-${VERSION}.zip"
@@ -563,7 +576,7 @@ jobs:
           path: native-out/
           retention-days: 7
 
-      # Per-platform tarball containing JUST the cdylib, named
+      # Per-platform tarball containing the cdylib and the license texts, named
       # `libpdf_oxide-vX.Y.Z-<php_key>.tar.gz`, for the bindings whose
       # packages carry no native library: the PHP installer
       # (php/scripts/download-native-lib.php, run by the package's Composer
@@ -587,7 +600,11 @@ jobs:
           esac
           version="v${RELEASE_VERSION}"
           outfile="libpdf_oxide-${version}-${php_key}.tar.gz"
-          tar -czf "${outfile}" -C native-out "${{ matrix.lib_name }}"
+          # Both licenses require their text to travel with the software.
+          # Staged apart from native-out, which is uploaded as the build's artifact.
+          rm -rf php-stage && mkdir php-stage
+          cp "native-out/${{ matrix.lib_name }}" LICENSE-MIT LICENSE-APACHE NOTICE php-stage/
+          tar -czf "${outfile}" -C php-stage "${{ matrix.lib_name }}" LICENSE-MIT LICENSE-APACHE NOTICE
           ls -la "${outfile}"
           echo "PHP_ASSET=${outfile}" >> "$GITHUB_ENV"
           echo "PHP_KEY=${php_key}" >> "$GITHUB_ENV"
@@ -607,7 +624,9 @@ jobs:
   # per-platform classifier jars.
   build-java-native:
     name: Build Java JNI native (${{ matrix.target }})
-    needs: validate
+    # After the programs: an account runs five macOS jobs at a time,
+    # and one that waits too long for a machine is cancelled.
+    needs: [validate, build-binaries]
     timeout-minutes: 90
     runs-on: ${{ matrix.os }}
     strategy:
@@ -684,7 +703,7 @@ jobs:
           # crate does not re-export it (only `pdf_oxide` does); it is
           # pulled in transitively by `rendering`, so listing it here
           # errors with "package does not contain this feature". FIPS
-          # Java builds in ci-fips.yml continue to opt out (no ocr).
+          # Java FIPS builds in ci.yml (fips-java) continue to opt out (no ocr).
           cargo build --release -p pdf_oxide_jni \
             --features ocr-ort,rendering,signatures,barcodes,tsa-client \
             --target ${{ matrix.target }}
@@ -966,11 +985,13 @@ jobs:
 
             cp "native-libs/$src_artifact/$src_lib" "$tmp/lib/$platform/libpdf_oxide.a"
             cp include/pdf_oxide_c/pdf_oxide.h "$tmp/include/pdf_oxide.h"
+            # Both licenses require their text to travel with the software.
+            cp LICENSE-MIT LICENSE-APACHE NOTICE "$tmp/"
 
             # Normalise platform name for the asset filename (darwin_arm64 -> darwin-arm64)
             local asset_name="${platform/_/-}"
             local tgz="$OUT/pdf_oxide-go-ffi-$asset_name.tar.gz"
-            tar -C "$tmp" -czf "$tgz" lib include
+            tar -C "$tmp" -czf "$tgz" lib include LICENSE-MIT LICENSE-APACHE NOTICE
 
             # sha256 file sits alongside the tarball on the release. The Go
             # installer downloads both and aborts if the hash doesn't match,
@@ -990,10 +1011,12 @@ jobs:
 
             cp "native-libs/$src_artifact/$src_lib" "$tmp/lib/$platform/$dest_lib"
             cp include/pdf_oxide_c/pdf_oxide.h "$tmp/include/pdf_oxide.h"
+            # Both licenses require their text to travel with the software.
+            cp LICENSE-MIT LICENSE-APACHE NOTICE "$tmp/"
 
             local asset_name="${platform/_/-}"
             local tgz="$OUT/pdf_oxide-go-ffi-shared-$asset_name.tar.gz"
-            tar -C "$tmp" -czf "$tgz" lib include
+            tar -C "$tmp" -czf "$tgz" lib include LICENSE-MIT LICENSE-APACHE NOTICE
 
             (cd "$OUT" && sha256sum "pdf_oxide-go-ffi-shared-$asset_name.tar.gz" > "pdf_oxide-go-ffi-shared-$asset_name.tar.gz.sha256")
           }
@@ -1078,7 +1101,9 @@ jobs:
   # `replace` so we avoid touching sum.golang.org before the tag propagates.
   verify-go-install:
     name: Verify Go build (${{ matrix.os }})
-    needs: [validate, package-go-ffi]
+    # After the Node.js addons: an account runs five macOS jobs at a time,
+    # and one that waits too long for a machine is cancelled.
+    needs: [validate, package-go-ffi, build-nodejs]
     timeout-minutes: 30
     runs-on: ${{ matrix.os }}
     # hard-gate: a pull_request (PR dry-run) can NEVER publish;
@@ -1141,7 +1166,7 @@ jobs:
           set -euxo pipefail
 
           case "${{ matrix.os }}" in
-            ubuntu-latest) CGO_LDFLAGS="${LIB_DIR}/libpdf_oxide.a -lm -lpthread -ldl -lrt -lgcc_s -lutil -lc" ;;
+            ubuntu-latest) CGO_LDFLAGS="${LIB_DIR}/libpdf_oxide.a -lm -lpthread -ldl -lrt -lgcc_s -lutil -lc -Wl,-z,noexecstack" ;;
             macos-latest)  CGO_LDFLAGS="${LIB_DIR}/libpdf_oxide.a -framework CoreFoundation -framework Security -framework SystemConfiguration -liconv -lresolv" ;;
           esac
           export CGO_LDFLAGS
@@ -1312,6 +1337,12 @@ jobs:
             exit 1
           fi
           echo "OK — .node architecture matches expected '${{ matrix.expected_arch }}'"
+          # glibc 2.41 and later refuse to load an addon that asks for an
+          # executable stack.
+          if [ "${{ runner.os }}" = Linux ] && readelf -lW "$NODE_FILE" | grep 'GNU_STACK.*RWE'; then
+            echo "::error::Built .node asks for an executable stack" >&2
+            exit 1
+          fi
 
       - name: Upload .node artifact
         uses: ./.github/actions/upload-artifact-retry
@@ -1376,28 +1407,9 @@ jobs:
           dotnet pack -c Release -o ../../nuget-out /p:Version=${RELEASE_VERSION}
 
       - name: Verify every runtime's native library is packed
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          pkgs=(nuget-out/*.nupkg)
-          shopt -u nullglob
-          [ "${#pkgs[@]}" -eq 1 ] || { echo "::error::expected exactly one nuget-out/*.nupkg, found: ${pkgs[*]:-<none>}"; exit 1; }
-          listing=$(unzip -Z1 "${pkgs[0]}")
-          missing=0
-          for path in runtimes/win-x64/native/pdf_oxide.dll \
-                      runtimes/win-arm64/native/pdf_oxide.dll \
-                      runtimes/linux-x64/native/libpdf_oxide.so \
-                      runtimes/linux-arm64/native/libpdf_oxide.so \
-                      runtimes/osx-x64/native/libpdf_oxide.dylib \
-                      runtimes/osx-arm64/native/libpdf_oxide.dylib; do
-            if ! grep -qxF "$path" <<<"$listing"; then
-              echo "::error::${pkgs[0]} is missing $path"
-              missing=1
-            fi
-          done
-          [ "$missing" -eq 0 ]
-          echo "::notice::all six runtimes packed in ${pkgs[0]}"
+        # scripts/check_nupkg_runtimes.py: the same check runs on pull
+        # requests against a package of placeholder libraries.
+        run: python3 scripts/check_nupkg_runtimes.py nuget-out
 
       - name: Verify NativeAOT publish
         working-directory: csharp/PdfOxide
@@ -1499,7 +1511,9 @@ jobs:
   # Build Python wheels
   build-python-wheels:
     name: Build Python wheels (${{ matrix.target }})
-    needs: [validate, generate-python-stubs]
+    # After the JNI libraries: an account runs five macOS jobs at a time,
+    # and one that waits too long for a machine is cancelled.
+    needs: [validate, generate-python-stubs, build-java-native]
     timeout-minutes: 90
     runs-on: ${{ matrix.os }}
     strategy:
@@ -1582,7 +1596,7 @@ jobs:
       # Debian 11. Building directly on ubuntu-latest tags wheels with the
       # runner's glibc (2_35+) and locks those distros out.
       # comment thread on 0.3.42/0.3.43 install failure on Lambda Python.
-      # Feature set matches python.yml CI exactly: `python,ocr-ort,barcodes`.
+      # Feature set matches bindings.yml's Python jobs exactly: `python,ocr-ort,barcodes`.
       # Previously the published wheel only carried `python`, so PyPI users
       # got a Python wheel without OCR even though CI tested the OCR path.
       # v0.3.52 enabled OCR for Node / Go / C# prebuilts; Python was missed
@@ -1686,7 +1700,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           manylinux: musllinux_1_2
-          # Mirrors the glibc Python wheel feature set above and python.yml CI:
+          # Mirrors the glibc Python wheel feature set above and bindings.yml's Python jobs:
           # `python,ocr-ort,barcodes`. Without `ocr`, musl Python users (Alpine,
           # distroless-musl images) cannot use OCR at all.
           args: --release --features python,ocr-ort,barcodes --out dist
@@ -2288,7 +2302,9 @@ jobs:
   # in the gemspec is the floor — so one cell per platform suffices.
   build-ruby-gems:
     name: Build Ruby gem (${{ matrix.gem_platform }})
-    needs: [validate]
+    # After the wheels: an account runs five macOS jobs at a time,
+    # and one that waits too long for a machine is cancelled.
+    needs: [validate, build-python-wheels]
     timeout-minutes: 90
     runs-on: ${{ matrix.os }}
     strategy:
@@ -2339,7 +2355,7 @@ jobs:
           build-warnings: warn
 
       - name: Build cdylib (release, target ${{ matrix.cargo_target }})
-        # Mirror ruby.yml's feature set — must match the cdylib that
+        # Mirror the ruby-test job's (bindings.yml) feature set — must match the cdylib that
         # end users get when they bundle the platform-tagged gem.
         run: cargo rustc --release --target ${{ matrix.cargo_target }} --lib --crate-type cdylib --crate-type staticlib --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
 
@@ -2839,12 +2855,13 @@ jobs:
 
       - name: Assemble PdfOxide.xcframework
         run: |
-          mkdir -p build/macos/Headers
+          mkdir -p build/macos/Headers/pdf_oxide_c
           lipo -create \
             target/aarch64-apple-darwin/release/libpdf_oxide.a \
             target/x86_64-apple-darwin/release/libpdf_oxide.a \
             -output build/macos/libpdf_oxide.a
-          cp include/pdf_oxide_c/pdf_oxide.h build/macos/Headers/
+          # The sources import <pdf_oxide_c/pdf_oxide.h>.
+          cp include/pdf_oxide_c/pdf_oxide.h build/macos/Headers/pdf_oxide_c/
           rm -rf objc/Frameworks/PdfOxide.xcframework
           mkdir -p objc/Frameworks
           xcodebuild -create-xcframework \
@@ -2902,7 +2919,9 @@ jobs:
     name: Release guard
     timeout-minutes: 10
     runs-on: ubuntu-latest
-    if: always()
+    # On a pull request's dry run a superseded run must end at once: waiting
+    # for a runner here holds the concurrency group the newer run waits for.
+    if: ${{ !cancelled() || github.event_name != 'pull_request' }}
     needs:
       - validate
       - build-binaries

@@ -48,6 +48,8 @@
 //! too.
 
 const CLUSTERING: &str = include_str!("../src/layout/clustering.rs");
+/// The module's unit tests, which sit in a file beside it.
+const CLUSTERING_TESTS: &str = include_str!("../src/layout/_tests/clustering__tests.rs");
 
 /// Lines that gate code on the `ml` feature, as `(1-based line, text)`.
 ///
@@ -138,13 +140,13 @@ fn test_the_tests_that_encode_the_clustering_numbers_still_exist() {
         "fn test_column_gap_threshold_is_font_relative_not_flat(",
     ] {
         assert!(
-            CLUSTERING.contains(name),
-            "src/layout/clustering.rs no longer declares `{name}` — the test \
+            CLUSTERING_TESTS.contains(name),
+            "src/layout/_tests/clustering__tests.rs no longer declares `{name}` — the test \
              that pins the clustering counts the design was decided by"
         );
     }
     assert!(
-        !CLUSTERING.contains("cfg_attr"),
+        !CLUSTERING.contains("cfg_attr") && !CLUSTERING_TESTS.contains("cfg_attr"),
         "a `cfg_attr` in src/layout/clustering.rs can ignore those tests per \
          tier, which is the same hole as a gated implementation"
     );

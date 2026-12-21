@@ -1,0 +1,92 @@
+name: Test the Julia binding
+description: >
+  One Julia version against the native library in PDF_OXIDE_LIB_DIR: format,
+  tests and examples. a job runs it once per version, so the versions
+  share a runner and its set-up.
+
+inputs:
+  version:
+    description: Julia version.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # The manifest one version resolved is not the other's.
+    - name: Start from the checkout
+      shell: bash
+      run: git -c core.longpaths=true clean -qffdx julia
+
+    - name: Set up Julia
+      uses: julia-actions/setup-julia@da908477b5db94c10ffce8cfea9f2b3b9d5db687 # v3.0.3
+      with:
+        version: ${{ inputs.version }}
+
+    - name: Format check (JuliaFormatter)
+      working-directory: julia
+      shell: bash
+      run: |
+        julia -e 'using Pkg; Pkg.add("JuliaFormatter")'
+        julia -e 'using JuliaFormatter; ok = format("."; overwrite=false); ok || (println("Run JuliaFormatter.format(\".\")"); exit(1))'
+
+    - name: Test (api-coverage)
+      working-directory: julia
+      shell: bash
+      env:
+        PDF_OXIDE_SKIP_DOWNLOAD: '1'
+      run: |
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
+
+    - name: Run example (basic_extraction, with assertion)
+      working-directory: julia
+      shell: bash
+      env:
+        PDF_OXIDE_SKIP_DOWNLOAD: '1'
+      run: |
+        set -uo pipefail
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(julia --project=. examples/basic_extraction.jl)"
+        echo "$OUT"
+        echo "$OUT" | grep -q "Hello pdf_oxide" || { echo "::error::example output missing expected text"; exit 1; }
+
+    - name: Run example (html_extraction, with assertion)
+      working-directory: julia
+      shell: bash
+      env:
+        PDF_OXIDE_SKIP_DOWNLOAD: '1'
+      run: |
+        set -uo pipefail
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(julia --project=. examples/html_extraction.jl)"
+        echo "$OUT"
+        echo "$OUT" | grep -q "HTML OK" || { echo "::error::html_extraction example did not pass"; exit 1; }
+
+    - name: Run example (words_geometry, with assertion)
+      working-directory: julia
+      shell: bash
+      env:
+        PDF_OXIDE_SKIP_DOWNLOAD: '1'
+      run: |
+        set -uo pipefail
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(julia --project=. examples/words_geometry.jl)"
+        echo "$OUT"
+        echo "$OUT" | grep -q "WORDS OK" || { echo "::error::words_geometry example did not pass"; exit 1; }
+
+    - name: Run example (tables_extraction, with assertion)
+      working-directory: julia
+      shell: bash
+      env:
+        PDF_OXIDE_SKIP_DOWNLOAD: '1'
+      run: |
+        set -uo pipefail
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(julia --project=. examples/tables_extraction.jl)"
+        echo "$OUT"
+        echo "$OUT" | grep -q "TABLES OK" || { echo "::error::tables_extraction example did not pass"; exit 1; }

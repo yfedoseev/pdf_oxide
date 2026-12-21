@@ -1,5 +1,5 @@
 {
-  "about": "The public corpus of public-corpus.yml: openly licensed PDFs, fetched at run time from a URL pinned to a commit and refused unless the SHA-256 matches. The repository holds this list and a signature baseline, never the documents or their text. scripts/public_corpus.py fetches them and derives the damaged variants.",
+  "about": "The public corpus of quality.yml: openly licensed PDFs, fetched at run time from a URL pinned to a commit and refused unless the SHA-256 matches. The repository holds this list and a signature baseline, never the documents or their text. scripts/public_corpus.py fetches them and derives the damaged variants.",
   "license_note": "Every file of py-pdf/sample-files is CC-BY-SA-4.0 (its README). The files are downloaded for reading, not redistributed by this repository.",
   "documents": [
     {

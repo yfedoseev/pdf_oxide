@@ -1,0 +1,175 @@
+name: Test the Python binding
+description: >
+  One Python version with the wheel in dist/: stubs, the Rust tests with the
+  python feature on Windows, the Python tests and, as `suite` says, the
+  feature-guard tests and the examples. python-test runs it once per version, so the versions share a runner, its set-up and its Rust build.
+
+inputs:
+  version:
+    description: Python version.
+    required: true
+  suite:
+    description: full adds the feature-guard tests and every example, examples the core examples.
+    required: false
+    default: ''
+  coverage:
+    description: true to measure and upload the Python package's coverage.
+    required: false
+    default: ''
+  codecov_token:
+    description: Codecov token.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python ${{ inputs.version }}
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.version }}
+
+    - name: Install the wheel the build job made
+      # UV_NO_SYNC keeps it: a syncing `uv run` compiles the package again,
+      # without its shipped features, and installs that over the wheel.
+      shell: bash
+      run: |
+        uv venv --clear --python "$(python -c 'import sys; print(sys.executable)')"
+        uv pip install pytest dist/*.whl
+        uv run --no-project python -c "import pdf_oxide; print(pdf_oxide.__file__); assert 'site-packages' in pdf_oxide.__file__"
+
+    - name: Generate stubs and verify symbol parity
+      # Regenerate .pyi stub (using rylai.toml features, i.e. --features python)
+      # then confirm every stub symbol exists in the installed wheel.
+      # Uses the test wheel (python,ocr-ort,barcodes) which is a superset of the
+      # release wheel; any stub symbol absent here is certainly absent at release.
+      shell: bash
+      run: |
+        uvx rylai -o python/pdf_oxide/
+        uv run python scripts/check_stub_parity.py python/pdf_oxide/pdf_oxide.pyi
+
+    - name: Run Rust tests with Python feature
+      # Skip on macOS due to extension-module linking restrictions.
+      # Skip on Linux: main CI runs full cargo test on Linux.
+      # CARGO_BUILD_JOBS=2 caps concurrent link-worker spawns so the
+      # parallel-link burst stays under the hosted-runner 7 GB RAM
+      # ceiling against the rust-lld SIGBUS flake.
+      # Only the library's tests: the feature changes library code, no
+      # integration test needs it, and the main test matrix runs the
+      # integration suite on Windows; linking all of it again, two at a
+      # time, does not fit in the hour.
+      if: runner.os == 'Windows'
+      env:
+        CARGO_BUILD_JOBS: "2"
+        CARGO_INCREMENTAL: "0"
+      shell: bash
+      run: cargo test --lib --features python
+
+    - name: Run Python tests
+      shell: bash
+      run: uv run pytest tests/test_python.py -v
+
+    - name: Smoke-test Python bindings
+      if: ${{ inputs.suite == 'full' }}
+      shell: bash
+      run: uv run python -c "import pdf_oxide; print(pdf_oxide.VERSION)"
+
+    - name: Run Python feature-guard tests
+      if: ${{ inputs.suite == 'full' }}
+      env:
+        COVERAGE: ${{ inputs.coverage == 'true' && '1' || '' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        # importlib mode: pytest's default puts python/ first on the path and
+        # tests the source tree there, not the installed wheel.
+        # The measured cell reports the installed package's Python layer
+        # (pdf_oxide/*.py); the native module is Rust, measured by the
+        # coverage job.
+        if [ -n "$COVERAGE" ]; then
+          uv pip install pytest-cov
+          uv run pytest python/tests/ --import-mode=importlib -v --tb=short \
+            --cov=pdf_oxide --cov-report=xml:coverage-python.xml
+        else
+          uv run pytest python/tests/ --import-mode=importlib -v --tb=short
+        fi
+
+    # pytest-cov names the files where the package was imported from; the
+    # check rewrites them to python/pdf_oxide/... and fails on an empty report.
+    - name: Check the Python coverage report
+      if: ${{ inputs.suite == 'full' && inputs.coverage == 'true' }}
+      shell: bash
+      run: python3 scripts/check_coverage_report.py coverage-python.xml python/pdf_oxide/ --rebase pdf_oxide/=python/pdf_oxide/
+
+    - name: Upload Python coverage to Codecov
+      if: ${{ inputs.suite == 'full' && inputs.coverage == 'true' }}
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      with:
+        files: coverage-python.xml
+        flags: python
+        token: ${{ inputs.codecov_token }}
+        fail_ci_if_error: false
+
+    - name: Run Python examples
+      if: ${{ inputs.suite == 'full' }}
+      shell: bash
+      run: |
+        set -uo pipefail
+        . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
+        PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+        # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+        TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+        # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+        FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+        out_dir="${RUNNER_TEMP:-/tmp}"
+        py() { # py <example dir> <args...>, in a subshell of check
+          local dir="$1"; shift
+          cd "$GITHUB_WORKSPACE/examples/python/$dir" && uv run --project "$GITHUB_WORKSPACE" python main.py "$@"
+        }
+        check 01-extract-text "Hello World" -- py 01-extract-text "$TEXT"
+        check 02-convert-formats "Saved: output/page_1.md" -- py 02-convert-formats "$TEXT"
+        check 03-create-pdf "from_markdown.pdf" -- py 03-create-pdf
+        check 04-search-text "Found 2 total matches" -- py 04-search-text "$TEXT" "World"
+        check 05-extract-structured "World" -- py 05-extract-structured "$TEXT"
+        check 06-edit-document "Set title:" -- py 06-edit-document "$TEXT" "$out_dir/edited_py_all.pdf"
+        check 07-forms-annotations "Ada" "Reviewed" -- py 07-forms-annotations "$FORMS"
+        check 08-batch-processing "Done:" -- py 08-batch-processing "$PDF" "$PDF"
+        check barcode_svg "All barcode SVG checks passed." -- py 09-new-features/barcode_svg
+        check streaming_table "Written:" -- py 09-new-features/streaming_table
+        check pdf_ua_image "Written:" -- py 09-new-features/pdf_ua_image
+        check in_memory_roundtrip "chars from in-memory PDF" -- py 09-new-features/in_memory_roundtrip
+        check pkcs12_signing "Signature verified: /ByteRange present." -- py 09-new-features/pkcs12_signing
+        check rfc3161_timestamp "TsaClient created" -- py 09-new-features/rfc3161_timestamp
+        check dashed_stroke "Written:" -- py 09-new-features/dashed_stroke
+        check pdfa_conversion "Written:" -- py 09-new-features/pdfa_conversion
+        check page_extraction "Single-page file written:" -- py 09-new-features/page_extraction
+        check encrypted_bytes "Encrypted PDF size:" -- py 09-new-features/encrypted_bytes
+        check compliance_validation "is_compliant:" -- py 09-new-features/compliance_validation
+        check image_embedding "All image embedding checks passed." -- py 09-new-features/image_embedding
+        check office_conversion "All office conversion checks passed." -- py 09-new-features/office_conversion
+        check ocr_scanned_pdf "OcrEngine and OcrConfig are available in this build." -- py 09-new-features/ocr_scanned_pdf
+
+    # Core scenarios (01–07): run + assert output on every OS.
+    - name: Run Python examples (core, cross-OS, with assertions)
+      if: ${{ inputs.suite == 'examples' }}
+      shell: bash
+      run: |
+        set -uo pipefail
+        . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
+        PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+        # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+        TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+        # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+        FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+        out_dir="${RUNNER_TEMP:-/tmp}"
+        py() { # py <example dir> <args...>, in a subshell of check
+          local dir="$1"; shift
+          cd "$GITHUB_WORKSPACE/examples/python/$dir" && uv run --project "$GITHUB_WORKSPACE" python main.py "$@"
+        }
+        check 01-extract-text "Hello World" -- py 01-extract-text "$TEXT"
+        check 02-convert-formats "Saved: output/page_1.md" -- py 02-convert-formats "$TEXT"
+        check 03-create-pdf "from_markdown.pdf" -- py 03-create-pdf
+        check 04-search-text "Found 2 total matches" -- py 04-search-text "$TEXT" "World"
+        check 05-extract-structured "World" -- py 05-extract-structured "$TEXT"
+        check 06-edit-document "Set title:" -- py 06-edit-document "$TEXT" "$out_dir/edited_py.pdf"
+        check 07-forms-annotations "Ada" "Reviewed" -- py 07-forms-annotations "$FORMS"

@@ -322,15 +322,24 @@ fn test_every_unconditional_release_job_is_guarded() {
 
 #[test]
 fn test_the_guard_runs_even_when_a_job_fails() {
-    // Without `if: always()` the guard is itself skipped by the failure it
-    // exists to report, which is the defect wearing a hat.
+    // Without a status function in its `if:` the guard is itself skipped by
+    // the failure it exists to report, which is the defect wearing a hat. At a
+    // tag it always runs. On a pull request's dry run it gives way to a
+    // cancelled run only: a superseded run waiting for a runner to say so held
+    // back the run that replaced it.
     let yaml = read("release.yml");
     let guard = yaml
         .split("release-guard:")
         .nth(1)
         .expect("release-guard must exist");
-    let head: String = guard.chars().take(400).collect();
-    assert!(head.contains("if: always()"), "release-guard must run `if: always()`.\n{head}");
+    let condition = guard
+        .lines()
+        .find_map(|l| l.strip_prefix("    if: "))
+        .expect("release-guard has an `if:`");
+    assert_eq!(
+        condition, "${{ !cancelled() || github.event_name != 'pull_request' }}",
+        "release-guard must run after a failure, and after anything at a tag"
+    );
 }
 
 /// The guard's shell script, cut from release.yml: the `run: |` block of its

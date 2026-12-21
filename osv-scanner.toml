@@ -16,7 +16,7 @@
 # closed by any action of ours (see each entry). Their real end conditions are
 # upstream events, not calendar dates, so a dated review only re-arms the trap.
 #
-# Review still happens — see `.github/workflows/advisory-review.yml`, which runs
+# Review still happens — see `.github/workflows/quality.yml`, which runs
 # weekly, reports the live status of every entry below, and flags any that has
 # gained a fixed version upstream. That job is scheduled-only: it can never
 # fail a pull request.
@@ -49,6 +49,18 @@ id = "RUSTSEC-2026-0192"
 # RETIRES WHEN: the font-stack migration ports those direct call sites to
 # skrifa. With ab_glyph gone that migration is the only remaining work —
 # there is no third-party consumer left to wait on.
+
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+# `pillow` (CVE-2026-137940) — dividing an image of 32-bit integers by -1 in
+# `ImageMath` crashes the process. A CVE of medium severity with no fixed
+# version: 13.0.0, the newest release, is affected.
+#
+# Not exploitable here: nothing in the repository calls `ImageMath`, and no
+# package we ship depends on Pillow. It is in uv.lock only through pdfplumber
+# and pikepdf, two libraries the `benchmark` dependency group compares against.
+#
+# RETIRES WHEN: Pillow releases a fix; raise the lock and delete this entry.
 
 # RUSTSEC-2026-0319 (`anymap2` unmaintained) was ignored while it reached the
 # tree via tract-onnx -> tract-nnef -> liquid -> liquid-core. tract 0.23 drops

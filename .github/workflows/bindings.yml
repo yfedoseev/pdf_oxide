@@ -1,0 +1,2277 @@
+name: Bindings CI
+
+# One workflow for every language binding. Each binding used to be a workflow
+# of its own, so a pull request started fourteen of them at once, and their
+# macOS jobs queued against one another for the five macOS runners the account
+# has. They are jobs of this one workflow now: the `changes` job lists the
+# files a push or pull request touches and the jobs of a binding run only when
+# a path that binding listed changed, as each workflow's own `paths` filter
+# did. A release event runs the Python jobs and publishes nothing: release.yml
+# alone publishes the wheels, behind its license and build gates.
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+  release:
+    types: [published]
+
+# A newer push to a pull request cancels the run it supersedes; pushes to main
+# and releases are keyed by their commit and never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Which bindings the change touches. The path lists are each binding's former
+  # workflow `paths` / `paths-ignore` filter, matched the way GitHub matches
+  # them; where the changed files cannot be listed, every binding runs.
+  changes:
+    if: ${{ github.triggering_actor != 'dependabot[bot]' }}
+    name: Which bindings changed
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      bench: ${{ steps.paths.outputs.bench }}
+      clojure: ${{ steps.paths.outputs.clojure }}
+      cpp: ${{ steps.paths.outputs.cpp }}
+      dart: ${{ steps.paths.outputs.dart }}
+      elixir: ${{ steps.paths.outputs.elixir }}
+      java: ${{ steps.paths.outputs.java }}
+      julia: ${{ steps.paths.outputs.julia }}
+      kotlin: ${{ steps.paths.outputs.kotlin }}
+      objc: ${{ steps.paths.outputs.objc }}
+      php: ${{ steps.paths.outputs.php }}
+      python: ${{ steps.paths.outputs.python }}
+      r: ${{ steps.paths.outputs.r }}
+      release: ${{ steps.paths.outputs.release }}
+      ruby: ${{ steps.paths.outputs.ruby }}
+      scala: ${{ steps.paths.outputs.scala }}
+      swift: ${{ steps.paths.outputs.swift }}
+      zig: ${{ steps.paths.outputs.zig }}
+    steps:
+      - id: paths
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+          RULES: '{"clojure":{"pull_request":{"paths":["clojure/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]},"push":{"paths":["clojure/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]},"release":false},"cpp":{"pull_request":{"paths":["cpp/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["cpp/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"release":false},"dart":{"pull_request":{"paths":["dart/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock",".github/workflows/release.yml","scripts/run_release_steps.py"]},"push":{"paths":["dart/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock",".github/workflows/release.yml","scripts/run_release_steps.py"]},"release":false},"elixir":{"pull_request":{"paths":["elixir/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["elixir/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"release":false},"julia":{"pull_request":{"paths":["julia/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["julia/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"release":false},"kotlin":{"pull_request":{"paths":["kotlin/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]},"push":{"paths":["kotlin/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]},"release":false},"objc":{"pull_request":{"paths":["objc/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["objc/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"release":false},"php":{"pull_request":{"paths":["php/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["php/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"release":false},"python":{"pull_request":{"paths":["python/**","src/**","Cargo.toml","Cargo.lock","pyproject.toml","uv.lock","tests/test_python.py","tests/smoke_docker.py","tests/fixtures/**","**/*.py","build.rs",".cargo/**","scripts/check_stub_parity.py",".github/workflows/release.yml","examples/python/**","scripts/check_example_output.sh","scripts/check_coverage_report.py"]},"push":{"ignore":["CHANGELOG.md","**/*.md","docs/**","LICENSE*",".gitignore"]},"release":true},"r":{"pull_request":{"paths":["r/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["r/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"release":false},"ruby":{"pull_request":{"paths":["ruby/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock","osv-scanner.toml",".github/workflows/release.yml","scripts/run_release_steps.py"]},"push":{"paths":["ruby/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock","osv-scanner.toml",".github/workflows/release.yml","scripts/run_release_steps.py"]},"release":false},"scala":{"pull_request":{"paths":["scala/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]},"push":{"paths":["scala/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]},"release":false},"swift":{"pull_request":{"paths":["swift/**","Package.swift","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["swift/**","Package.swift","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"release":false},"zig":{"pull_request":{"paths":["zig/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["zig/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"release":false},"release":{"pull_request":{"paths":["src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock","build.rs",".cargo/**","go/**","js/**","objc/**","scripts/run_release_steps.py","scripts/shrink-staticlib.sh",".github/workflows/release.yml","csharp/**","scripts/check_artifact_licenses.py",".github/actions/**"]},"push":{"paths":["src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock","build.rs",".cargo/**","go/**","js/**","objc/**","scripts/run_release_steps.py","scripts/shrink-staticlib.sh",".github/workflows/release.yml","csharp/**","scripts/check_artifact_licenses.py",".github/actions/**"]},"release":false},"java":{"pull_request":{"paths":["java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","build.rs",".cargo/**","examples/java/**","tests/fixtures/**","scripts/stage_jvm_natives.py","scripts/check_example_output.sh","scripts/check_coverage_report.py",".github/workflows/release.yml"]},"push":{"ignore":["CHANGELOG.md","**/*.md","docs/**","LICENSE*",".gitignore"]},"release":false},"bench":{"pull_request":{"paths":["bench/**","src/**","include/**","Cargo.toml","Cargo.lock","build.rs",".cargo/**","go/**","js/**","java/**","pdf_oxide_jni/**","python/**","pyproject.toml"]},"push":{"ignore":["CHANGELOG.md","**/*.md","docs/**","LICENSE*",".gitignore"]},"release":false}}'
+        run: |
+          python3 - <<'PY'
+          import fnmatch, json, os, re, subprocess, sys
+
+          RULES = json.loads(os.environ["RULES"])
+          event = os.environ["EVENT"]
+
+          def glob_re(p):
+              # GitHub's filter patterns: `*` stays inside a path segment, `**` crosses
+              # segments, `?` is one character that is not a slash.
+              out, i = "", 0
+              while i < len(p):
+                  if p.startswith("**/", i):
+                      out += "(?:.*/)?"; i += 3
+                  elif p.startswith("**", i):
+                      out += ".*"; i += 2
+                  elif p[i] == "*":
+                      out += "[^/]*"; i += 1
+                  elif p[i] == "?":
+                      out += "[^/]"; i += 1
+                  else:
+                      out += re.escape(p[i]); i += 1
+              return re.compile("^" + out + "$")
+
+          def files():
+              repo = os.environ["REPO"]
+              if event == "pull_request":
+                  cmd = ["gh", "api", "--paginate", f"repos/{repo}/pulls/{os.environ['PR']}/files", "--jq", ".[]|.filename,(.previous_filename//empty)"]
+              else:
+                  before, sha = os.environ["BEFORE"], os.environ["SHA"]
+                  if set(before) == {"0"}:
+                      return None
+                  cmd = ["gh", "api", f"repos/{repo}/compare/{before}...{sha}", "--jq", ".files[]|.filename,(.previous_filename//empty)"]
+              done = subprocess.run(cmd, capture_output=True, text=True)
+              if done.returncode != 0:
+                  print("::warning::could not list the changed files; every binding runs")
+                  return None
+              names = done.stdout.splitlines()
+              # The compare API stops at 300 files, the pull request one at 3000.
+              if len(names) >= (3000 if event == "pull_request" else 300):
+                  return None
+              return names
+
+          def wanted(rule, names):
+              if not rule:
+                  return True
+              if "paths" in rule:
+                  pats = [glob_re(p) for p in rule["paths"]]
+                  return any(p.match(n) for n in names for p in pats)
+              pats = [glob_re(p) for p in rule["ignore"]]
+              return any(not any(p.match(n) for p in pats) for n in names)
+
+          names = None
+          if event in ("pull_request", "push"):
+              names = files()
+          out = {}
+          for name, rules in RULES.items():
+              if event == "release":
+                  on = rules["release"]
+              elif names is None:
+                  on = True
+              elif ".github/workflows/bindings.yml" in names or any(n.startswith(".github/actions/") for n in names):
+                  on = True
+              else:
+                  on = wanted(rules[event], names)
+              out[name] = "true" if on else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              for k, v in out.items():
+                  f.write(f"{k}={v}\n")
+          print(json.dumps(out, indent=1))
+          PY
+
+  # ══ Shared native libraries ════════════════════════════════════════
+  native-lib:
+    name: Native library (${{ matrix.os }})
+    needs: [changes]
+    if: ${{ github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.elixir == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true' || needs.changes.outputs.zig == 'true') }}
+    env:
+      CARGO_TERM_COLOR: always
+    # Built once here and handed to every job that used to build it itself.
+    # Those jobs run unless cancelled: when one OS's build fails, the other
+    # OS's tests still report, and the failed OS's stop at the download.
+    # A cold cache builds the release library from nothing.
+    timeout-minutes: 90
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          build-warnings: warn
+
+      - name: Cache Cargo dependencies
+        # Only main writes: a pull request's cache serves no other branch, and
+        # all of them share one 10 GB allowance.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: native-cdylib
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build
+        run: cargo rustc --release --lib --crate-type cdylib --crate-type staticlib --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
+
+
+      - name: Upload the native library
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: native-lib-${{ runner.os }}
+          path: |
+            target/release/libpdf_oxide.so
+            target/release/libpdf_oxide.a
+          retention-days: 1
+          if-no-files-found: error
+
+  # The targets only Ruby and PHP test: a job of its own, so the other bindings
+  # do not wait for them.
+  native-lib-more:
+    name: Native library (${{ matrix.target }})
+    needs: [changes]
+    if: ${{ github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.ruby == 'true') }}
+    env:
+      CARGO_TERM_COLOR: always
+    timeout-minutes: 90
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          target: ${{ matrix.target }}
+          build-warnings: warn
+
+      - name: Cache Cargo dependencies
+        # Only main writes: a pull request's cache serves no other branch, and
+        # all of them share one 10 GB allowance.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: native-cdylib-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build
+        run: cargo rustc --release --target ${{ matrix.target }} --lib --crate-type cdylib --crate-type staticlib --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
+
+      - name: Upload the native library
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: native-lib-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/libpdf_oxide.so
+            target/${{ matrix.target }}/release/pdf_oxide.dll
+            target/${{ matrix.target }}/release/libpdf_oxide.a
+            target/${{ matrix.target }}/release/pdf_oxide.lib
+          retention-days: 1
+          if-no-files-found: error
+
+  native-jni:
+    name: JNI native library (${{ matrix.os }})
+    needs: [changes]
+    if: ${{ github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.bench == 'true') }}
+    env:
+      CARGO_TERM_COLOR: always
+    # Built once here and handed to every job that used to build it itself.
+    # Those jobs run unless cancelled: when one OS's build fails, the other
+    # OS's tests still report, and the failed OS's stop at the download.
+    # A cold cache builds the release library from nothing.
+    timeout-minutes: 90
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          build-warnings: warn
+
+      - name: Cache Cargo dependencies
+        # Only main writes: a pull request's cache serves no other branch, and
+        # all of them share one 10 GB allowance.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: native-jni
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The feature list release.yml builds the JVM natives with, so a feature
+      # the shim does not expose fails here and not at the tag.
+      - name: Build
+        run: cargo build --release -p pdf_oxide_jni --features ocr-ort,rendering,signatures,barcodes,tsa-client
+
+      # `full`, for who builds the shim from source, leaves out ONNX Runtime.
+      - name: Check the `full` feature set
+        if: runner.os == 'Linux'
+        run: cargo check -p pdf_oxide_jni --features full
+
+      - name: Upload the native library
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: native-jni-${{ runner.os }}
+          path: |
+            target/release/libpdf_oxide_jni.so
+            target/release/libpdf_oxide_jni.dylib
+            target/release/pdf_oxide_jni.dll
+          retention-days: 1
+          if-no-files-found: error
+
+  # ══ macOS ══════════════════════════════════════════════════════════
+  # An account runs five macOS jobs at a time, and a job that waits too long for
+  # a machine is cancelled. So each of these does the work of many: it builds the
+  # library and tests every binding on it, with the steps the Linux and Windows
+  # jobs run, and none waits for a library from another macOS job. Each step runs
+  # whatever the one before gave. check_workflow_triggers.py counts the jobs.
+  mac-native:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') }}
+    needs: [changes]
+    name: macOS, the bindings of the C library
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: &mac-native-env
+      CARGO_TERM_COLOR: always
+      STEPS: uv run --no-project --with pyyaml==6.0.3 python scripts/run_release_steps.py
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: &mac-native
+      # Tells a job that ran from one GitHub found no machine for.
+      - name: Note that the job has a machine
+        id: started
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          target: x86_64-apple-darwin
+          build-warnings: warn
+      - name: Cache Cargo dependencies
+        # Only main writes: a pull request's cache serves no other branch, and
+        # all of them share one 10 GB allowance.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mac-native
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the library
+        id: library
+        run: |
+          cargo rustc --release --lib --crate-type cdylib --crate-type staticlib --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
+          # What links a macOS library records the install name written in it,
+          # and looks there when it loads. cargo writes the path of its own copy,
+          # in a directory that moves between cargo versions.
+          LIB="$GITHUB_WORKSPACE/target/release/libpdf_oxide.dylib"
+          install_name_tool -id "$LIB" "$LIB"
+          codesign --force --sign - "$LIB"
+          otool -D "$LIB" | grep -Fx "$LIB"
+      - name: Build the library for Intel Macs
+        id: library-x86
+        if: ${{ !cancelled() && (needs.changes.outputs.release == 'true' || needs.changes.outputs.ruby == 'true') }}
+        run: cargo rustc --release --target x86_64-apple-darwin --lib --crate-type cdylib --crate-type staticlib --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
+      # Ruby comes first: it finds the library in the gem, as its users do, and
+      # the variables set below for the others would name another.
+      - name: Put the library where the gem takes it from
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        run: |
+          mkdir -p target/aarch64-apple-darwin/release
+          cp target/release/libpdf_oxide.dylib target/aarch64-apple-darwin/release/
+      - name: Ruby 4.0 (arm64-darwin)
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.ruby == 'true' }}
+        uses: ./.github/actions/test-ruby
+        with:
+          version: '4.0'
+          os: macos-latest
+          cargo_target: aarch64-apple-darwin
+          gem_platform: arm64-darwin
+          cdylib: libpdf_oxide.dylib
+      - name: Ruby 3.4 (arm64-darwin)
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.ruby == 'true' }}
+        uses: ./.github/actions/test-ruby
+        with:
+          version: '3.4'
+          os: macos-latest
+          cargo_target: aarch64-apple-darwin
+          gem_platform: arm64-darwin
+          cdylib: libpdf_oxide.dylib
+      - name: Ruby 3.3 (arm64-darwin)
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.ruby == 'true' }}
+        uses: ./.github/actions/test-ruby
+        with:
+          version: '3.3'
+          os: macos-latest
+          cargo_target: aarch64-apple-darwin
+          gem_platform: arm64-darwin
+          cdylib: libpdf_oxide.dylib
+      # An arm64 machine cannot load these: the gem is built, not run.
+      - name: Ruby 4.0 (x86_64-darwin)
+        if: ${{ !cancelled() && steps.library-x86.outcome == 'success' && needs.changes.outputs.ruby == 'true' }}
+        uses: ./.github/actions/test-ruby
+        with:
+          version: '4.0'
+          os: macos-latest
+          cargo_target: x86_64-apple-darwin
+          gem_platform: x86_64-darwin
+          cdylib: libpdf_oxide.dylib
+          cross_compiled: 'true'
+      - name: Ruby 3.4 (x86_64-darwin)
+        if: ${{ !cancelled() && steps.library-x86.outcome == 'success' && needs.changes.outputs.ruby == 'true' }}
+        uses: ./.github/actions/test-ruby
+        with:
+          version: '3.4'
+          os: macos-latest
+          cargo_target: x86_64-apple-darwin
+          gem_platform: x86_64-darwin
+          cdylib: libpdf_oxide.dylib
+          cross_compiled: 'true'
+      - name: Ruby 3.3 (x86_64-darwin)
+        if: ${{ !cancelled() && steps.library-x86.outcome == 'success' && needs.changes.outputs.ruby == 'true' }}
+        uses: ./.github/actions/test-ruby
+        with:
+          version: '3.3'
+          os: macos-latest
+          cargo_target: x86_64-apple-darwin
+          gem_platform: x86_64-darwin
+          cdylib: libpdf_oxide.dylib
+          cross_compiled: 'true'
+      - name: Point the bindings at the library
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        run: |
+          echo "PDF_OXIDE_LIB_DIR=$GITHUB_WORKSPACE/target/release" >> "$GITHUB_ENV"
+          echo "PDF_OXIDE_INCLUDE_DIR=$GITHUB_WORKSPACE/include" >> "$GITHUB_ENV"
+      - name: C++
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.cpp == 'true' }}
+        uses: ./.github/actions/test-cpp
+      - name: Dart stable
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.dart == 'true' }}
+        uses: ./.github/actions/test-dart
+        with:
+          version: stable
+          os: macos-latest
+      - name: Dart 3.8
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.dart == 'true' }}
+        uses: ./.github/actions/test-dart
+        with:
+          version: '3.8'
+          os: macos-latest
+      - name: Julia 1
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.julia == 'true' }}
+        uses: ./.github/actions/test-julia
+        with:
+          version: '1'
+      - name: Julia lts
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.julia == 'true' }}
+        uses: ./.github/actions/test-julia
+        with:
+          version: 'lts'
+      - name: Objective-C
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.objc == 'true' }}
+        uses: ./.github/actions/test-objc
+      - name: R
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.r == 'true' }}
+        uses: ./.github/actions/test-r
+      - name: Swift
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.swift == 'true' }}
+        uses: ./.github/actions/test-swift
+      - name: Point PHP at the library
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        run: echo "PDF_OXIDE_LIB_PATH=$GITHUB_WORKSPACE/target/release/libpdf_oxide.dylib" >> "$GITHUB_ENV"
+      - name: PHP 8.3
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.php == 'true' }}
+        uses: ./.github/actions/test-php
+        with:
+          version: '8.3'
+          os: macos-latest
+      - name: PHP 8.4
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.php == 'true' }}
+        uses: ./.github/actions/test-php
+        with:
+          version: '8.4'
+          os: macos-latest
+      - name: PHP 8.5
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.php == 'true' }}
+        uses: ./.github/actions/test-php
+        with:
+          version: '8.5'
+          os: macos-latest
+      - name: PHP 8.6
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.php == 'true' }}
+        uses: ./.github/actions/test-php
+        with:
+          version: '8.6'
+          os: macos-latest
+      # Last: it shrinks its copies of the libraries in target/, and its programs
+      # find the library as a release's do.
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.release == 'true' }}
+      - name: Lay the libraries out as the release's downloads
+        id: laid-out
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && steps.library-x86.outcome == 'success' && needs.changes.outputs.release == 'true' }}
+        run: |
+          for name in PDF_OXIDE_LIB_DIR PDF_OXIDE_INCLUDE_DIR PDF_OXIDE_LIB_PATH; do
+            echo "$name=" >> "$GITHUB_ENV"
+          done
+          mkdir -p native-libs/native-macos-aarch64 native-libs/native-macos-x86_64
+          cp target/release/libpdf_oxide.a target/release/libpdf_oxide.dylib native-libs/native-macos-aarch64/
+          cp target/x86_64-apple-darwin/release/libpdf_oxide.a \
+            target/x86_64-apple-darwin/release/libpdf_oxide.dylib native-libs/native-macos-x86_64/
+      - name: Release packages
+        if: ${{ !cancelled() && steps.laid-out.outcome == 'success' && needs.changes.outputs.release == 'true' }}
+        uses: ./.github/actions/test-release-packages
+        with:
+          os: macos-latest
+          go: 'true'
+          node: darwin-arm64
+          node_cross: darwin-x64
+          host_as: native-macos-aarch64
+
+  # GitHub cancels a job it finds no machine for; such a job is asked for again.
+  mac-native-attempt-2:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' }}
+    needs: [changes, mac-native]
+    name: macOS, the bindings of the C library (second attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-native-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-native
+
+  mac-native-attempt-3:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' && needs.mac-native-attempt-2.outputs.started != 'true' }}
+    needs: [changes, mac-native, mac-native-attempt-2]
+    name: macOS, the bindings of the C library (third attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-native-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-native
+
+  mac-native-attempt-4:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' && needs.mac-native-attempt-2.outputs.started != 'true' && needs.mac-native-attempt-3.outputs.started != 'true' }}
+    needs: [changes, mac-native, mac-native-attempt-2, mac-native-attempt-3]
+    name: macOS, the bindings of the C library (fourth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-native-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-native
+
+  mac-native-attempt-5:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' && needs.mac-native-attempt-2.outputs.started != 'true' && needs.mac-native-attempt-3.outputs.started != 'true' && needs.mac-native-attempt-4.outputs.started != 'true' }}
+    needs: [changes, mac-native, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4]
+    name: macOS, the bindings of the C library (fifth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-native-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-native
+
+  # macos-15, not macos-latest: erlef/setup-beam could not map the macos26
+  # image, and Zig 0.15.1's build runner failed to link against its SDK. Kept
+  # until a run of both on macos-latest passes.
+  mac-elixir-zig:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') }}
+    needs: [changes]
+    name: macOS 15, Elixir and Zig
+    timeout-minutes: 120
+    runs-on: macos-15
+    env: &mac-elixir-zig-env
+      CARGO_TERM_COLOR: always
+      PDF_OXIDE_INCLUDE_DIR: ${{ github.workspace }}/include
+      PDF_OXIDE_LIB_DIR: ${{ github.workspace }}/target/release
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: &mac-elixir-zig
+      # Tells a job that ran from one GitHub found no machine for.
+      - name: Note that the job has a machine
+        id: started
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          build-warnings: warn
+      - name: Cache Cargo dependencies
+        # Only main writes: a pull request's cache serves no other branch, and
+        # all of them share one 10 GB allowance.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mac-elixir-zig
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the library
+        id: library
+        run: |
+          cargo rustc --release --lib --crate-type cdylib --crate-type staticlib --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
+          # What links a macOS library records the install name written in it,
+          # and looks there when it loads. cargo writes the path of its own copy,
+          # in a directory that moves between cargo versions.
+          LIB="$GITHUB_WORKSPACE/target/release/libpdf_oxide.dylib"
+          install_name_tool -id "$LIB" "$LIB"
+          codesign --force --sign - "$LIB"
+          otool -D "$LIB" | grep -Fx "$LIB"
+      - name: Elixir
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.elixir == 'true' }}
+        uses: ./.github/actions/test-elixir
+        with:
+          version: '1.20'
+          otp: '29'
+      - name: Zig
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.zig == 'true' }}
+        uses: ./.github/actions/test-zig
+
+  # GitHub cancels a job it finds no machine for; such a job is asked for again.
+  mac-elixir-zig-attempt-2:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' }}
+    needs: [changes, mac-elixir-zig]
+    name: macOS 15, Elixir and Zig (second attempt)
+    timeout-minutes: 120
+    runs-on: macos-15
+    env: *mac-elixir-zig-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-elixir-zig
+
+  mac-elixir-zig-attempt-3:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' && needs.mac-elixir-zig-attempt-2.outputs.started != 'true' }}
+    needs: [changes, mac-elixir-zig, mac-elixir-zig-attempt-2]
+    name: macOS 15, Elixir and Zig (third attempt)
+    timeout-minutes: 120
+    runs-on: macos-15
+    env: *mac-elixir-zig-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-elixir-zig
+
+  mac-elixir-zig-attempt-4:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' && needs.mac-elixir-zig-attempt-2.outputs.started != 'true' && needs.mac-elixir-zig-attempt-3.outputs.started != 'true' }}
+    needs: [changes, mac-elixir-zig, mac-elixir-zig-attempt-2, mac-elixir-zig-attempt-3]
+    name: macOS 15, Elixir and Zig (fourth attempt)
+    timeout-minutes: 120
+    runs-on: macos-15
+    env: *mac-elixir-zig-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-elixir-zig
+
+  mac-elixir-zig-attempt-5:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' && needs.mac-elixir-zig-attempt-2.outputs.started != 'true' && needs.mac-elixir-zig-attempt-3.outputs.started != 'true' && needs.mac-elixir-zig-attempt-4.outputs.started != 'true' }}
+    needs: [changes, mac-elixir-zig, mac-elixir-zig-attempt-2, mac-elixir-zig-attempt-3, mac-elixir-zig-attempt-4]
+    name: macOS 15, Elixir and Zig (fifth attempt)
+    timeout-minutes: 120
+    runs-on: macos-15
+    env: *mac-elixir-zig-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-elixir-zig
+
+  mac-python-jvm:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') }}
+    needs: [changes, python-stubs]
+    name: macOS, Python wheels, the JVM bindings and the CRAN check
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: &mac-python-jvm-env
+      CARGO_TERM_COLOR: always
+      UV_NO_SYNC: '1'
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: &mac-python-jvm
+      # Tells a job that ran from one GitHub found no machine for.
+      - name: Note that the job has a machine
+        id: started
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          target: x86_64-apple-darwin
+          build-warnings: warn
+      - name: Cache Cargo dependencies
+        # Only main writes: a pull request's cache serves no other branch, and
+        # all of them share one 10 GB allowance.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mac-python-jvm
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Set up Python
+        if: ${{ !cancelled() && needs.changes.outputs.python == 'true' }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Download type stubs
+        id: stubs
+        if: ${{ !cancelled() && needs.changes.outputs.python == 'true' }}
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: python-type-stubs
+          path: python/pdf_oxide/
+      - name: Build the aarch64 wheel
+        id: wheel
+        if: ${{ !cancelled() && needs.changes.outputs.python == 'true' && steps.stubs.outcome == 'success' }}
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: aarch64
+          args: --release --features python,ocr-ort,barcodes --out dist
+      - name: Upload the aarch64 wheel
+        if: ${{ !cancelled() && needs.changes.outputs.python == 'true' && steps.wheel.outcome == 'success' }}
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: wheels-macos-aarch64
+          path: dist/*.whl
+          retention-days: 7
+      # Not into dist/: the tests install every wheel there.
+      - name: Build the x86_64 wheel
+        id: wheel-x86
+        if: ${{ !cancelled() && needs.changes.outputs.python == 'true' && steps.stubs.outcome == 'success' }}
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: x86_64
+          args: --release --features python,ocr-ort,barcodes --out dist-x86_64
+      - name: Upload the x86_64 wheel
+        if: ${{ !cancelled() && needs.changes.outputs.python == 'true' && steps.wheel-x86.outcome == 'success' }}
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: wheels-macos-x86_64
+          path: dist-x86_64/*.whl
+          retention-days: 7
+      - name: Install uv
+        if: ${{ !cancelled() && needs.changes.outputs.python == 'true' }}
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Python 3.11
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' && needs.changes.outputs.python == 'true' }}
+        uses: ./.github/actions/test-python
+        with:
+          version: '3.11'
+      - name: Python 3.12
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' && needs.changes.outputs.python == 'true' }}
+        uses: ./.github/actions/test-python
+        with:
+          version: '3.12'
+          suite: examples
+      - name: Python 3.13
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' && needs.changes.outputs.python == 'true' }}
+        uses: ./.github/actions/test-python
+        with:
+          version: '3.13'
+      - name: Python 3.14
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' && needs.changes.outputs.python == 'true' }}
+        uses: ./.github/actions/test-python
+        with:
+          version: '3.14'
+      - name: Python 3.15
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' && needs.changes.outputs.python == 'true' }}
+        uses: ./.github/actions/test-python
+        with:
+          version: '3.15'
+      # The feature list release.yml builds the JVM natives with.
+      - name: Build the JNI library
+        id: jni
+        if: ${{ !cancelled() && (needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true') }}
+        run: cargo build --release -p pdf_oxide_jni --features ocr-ort,rendering,signatures,barcodes,tsa-client
+      - name: Java 21
+        if: ${{ !cancelled() && steps.jni.outcome == 'success' && needs.changes.outputs.java == 'true' }}
+        uses: ./.github/actions/test-java
+        with:
+          version: '21'
+          os: macos-latest
+      - name: Clojure
+        if: ${{ !cancelled() && steps.jni.outcome == 'success' && needs.changes.outputs.clojure == 'true' }}
+        uses: ./.github/actions/test-clojure
+      - name: Kotlin
+        if: ${{ !cancelled() && steps.jni.outcome == 'success' && needs.changes.outputs.kotlin == 'true' }}
+        uses: ./.github/actions/test-kotlin
+      - name: Scala
+        if: ${{ !cancelled() && steps.jni.outcome == 'success' && needs.changes.outputs.scala == 'true' }}
+        uses: ./.github/actions/test-scala
+      - name: CRAN check from the source tarball
+        if: ${{ !cancelled() && needs.changes.outputs.r == 'true' }}
+        uses: ./.github/actions/test-r-cran
+
+  # GitHub cancels a job it finds no machine for; such a job is asked for again.
+  mac-python-jvm-attempt-2:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' }}
+    needs: [changes, python-stubs, mac-python-jvm]
+    name: macOS, Python wheels, the JVM bindings and the CRAN check (second attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-python-jvm-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-python-jvm
+
+  mac-python-jvm-attempt-3:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' && needs.mac-python-jvm-attempt-2.outputs.started != 'true' }}
+    needs: [changes, python-stubs, mac-python-jvm, mac-python-jvm-attempt-2]
+    name: macOS, Python wheels, the JVM bindings and the CRAN check (third attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-python-jvm-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-python-jvm
+
+  mac-python-jvm-attempt-4:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' && needs.mac-python-jvm-attempt-2.outputs.started != 'true' && needs.mac-python-jvm-attempt-3.outputs.started != 'true' }}
+    needs: [changes, python-stubs, mac-python-jvm, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3]
+    name: macOS, Python wheels, the JVM bindings and the CRAN check (fourth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-python-jvm-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-python-jvm
+
+  mac-python-jvm-attempt-5:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' && needs.mac-python-jvm-attempt-2.outputs.started != 'true' && needs.mac-python-jvm-attempt-3.outputs.started != 'true' && needs.mac-python-jvm-attempt-4.outputs.started != 'true' }}
+    needs: [changes, python-stubs, mac-python-jvm, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3, mac-python-jvm-attempt-4]
+    name: macOS, Python wheels, the JVM bindings and the CRAN check (fifth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-python-jvm-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-python-jvm
+
+  # ══ Linux and Windows ══════════════════════════════════════════════
+  # As on macOS, one machine tests many bindings on the library built once; each
+  # step runs whatever the one before gave, and only when its binding changed.
+  linux-native:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.elixir == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.zig == 'true') }}
+    needs: [changes, native-lib]
+    name: Linux, the bindings of the C library
+    timeout-minutes: 150
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          build-warnings: warn
+      - name: Download the native library
+        id: library
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: native-lib-Linux
+          path: target/release
+      # Ruby comes first: it finds the library in the gem, as its users do, and
+      # the variables set below for the others would name another.
+      - name: Put the library where the gem takes it from
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        shell: bash
+        run: |
+          mkdir -p target/x86_64-unknown-linux-gnu/release
+          cp target/release/libpdf_oxide.so target/x86_64-unknown-linux-gnu/release/
+      - name: Ruby 4.0
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.ruby == 'true' }}
+        uses: ./.github/actions/test-ruby
+        with:
+          version: '4.0'
+          os: ubuntu-latest
+          cargo_target: x86_64-unknown-linux-gnu
+          gem_platform: x86_64-linux
+          cdylib: libpdf_oxide.so
+      - name: Ruby 3.4
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.ruby == 'true' }}
+        uses: ./.github/actions/test-ruby
+        with:
+          version: '3.4'
+          os: ubuntu-latest
+          cargo_target: x86_64-unknown-linux-gnu
+          gem_platform: x86_64-linux
+          cdylib: libpdf_oxide.so
+          coverage: 'true'
+          codecov_token: ${{ secrets.CODECOV_TOKEN }}
+      - name: Ruby 3.3
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.ruby == 'true' }}
+        uses: ./.github/actions/test-ruby
+        with:
+          version: '3.3'
+          os: ubuntu-latest
+          cargo_target: x86_64-unknown-linux-gnu
+          gem_platform: x86_64-linux
+          cdylib: libpdf_oxide.so
+      - name: Point the bindings at the library
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        run: |
+          echo "PDF_OXIDE_LIB_DIR=$GITHUB_WORKSPACE/target/release" >> "$GITHUB_ENV"
+          echo "PDF_OXIDE_INCLUDE_DIR=$GITHUB_WORKSPACE/include" >> "$GITHUB_ENV"
+      - name: C++
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.cpp == 'true' }}
+        uses: ./.github/actions/test-cpp
+      # The current stable and the declared SDK floor (pubspec ^3.8.0).
+      - name: Dart stable
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.dart == 'true' }}
+        uses: ./.github/actions/test-dart
+        with:
+          version: stable
+          os: ubuntu-latest
+      - name: Dart 3.8
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.dart == 'true' }}
+        uses: ./.github/actions/test-dart
+        with:
+          version: '3.8'
+          os: ubuntu-latest
+      - name: Elixir 1.20
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.elixir == 'true' }}
+        uses: ./.github/actions/test-elixir
+        with:
+          version: '1.20'
+          otp: '29'
+      # The floor mix.exs declares (~> 1.16), on the newest OTP it runs on.
+      - name: Elixir 1.16
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.elixir == 'true' }}
+        uses: ./.github/actions/test-elixir
+        with:
+          version: '1.16'
+          otp: '26'
+      # The latest release and the long-term support line, the compat floor.
+      - name: Julia 1
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.julia == 'true' }}
+        uses: ./.github/actions/test-julia
+        with:
+          version: '1'
+      - name: Julia lts
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.julia == 'true' }}
+        uses: ./.github/actions/test-julia
+        with:
+          version: 'lts'
+      - name: R
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.r == 'true' }}
+        uses: ./.github/actions/test-r
+      - name: Zig
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.zig == 'true' }}
+        uses: ./.github/actions/test-zig
+      - name: Point PHP at the library
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        run: echo "PDF_OXIDE_LIB_PATH=$GITHUB_WORKSPACE/target/release/libpdf_oxide.so" >> "$GITHUB_ENV"
+      # PHP 8.3 is the floor: 8.2's security support ends 2026-12-31, and
+      # PHPUnit 12 needs 8.3.
+      - name: PHP 8.3
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.php == 'true' }}
+        uses: ./.github/actions/test-php
+        with:
+          version: '8.3'
+          os: ubuntu-latest
+      - name: PHP 8.4
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.php == 'true' }}
+        uses: ./.github/actions/test-php
+        with:
+          version: '8.4'
+          os: ubuntu-latest
+          coverage: 'true'
+          codecov_token: ${{ secrets.CODECOV_TOKEN }}
+      - name: PHP 8.5
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.php == 'true' }}
+        uses: ./.github/actions/test-php
+        with:
+          version: '8.5'
+          os: ubuntu-latest
+      - name: PHP 8.6
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.php == 'true' }}
+        uses: ./.github/actions/test-php
+        with:
+          version: '8.6'
+          os: ubuntu-latest
+
+  linux-jvm:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true') }}
+    needs: [changes, native-jni]
+    name: Linux, the JVM bindings
+    timeout-minutes: 120
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          build-warnings: warn
+      - name: Download the JNI library
+        id: library
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: native-jni-Linux
+          path: target/release
+      # Linux runs every supported JDK; macOS and Windows one each.
+      - name: Java 11
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.java == 'true' }}
+        uses: ./.github/actions/test-java
+        with:
+          version: '11'
+          os: ubuntu-latest
+      - name: Java 17, measured
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.java == 'true' }}
+        uses: ./.github/actions/test-java
+        with:
+          version: '17'
+          os: ubuntu-latest
+          coverage: 'true'
+          codecov_token: ${{ secrets.CODECOV_TOKEN }}
+      - name: Java 21
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.java == 'true' }}
+        uses: ./.github/actions/test-java
+        with:
+          version: '21'
+          os: ubuntu-latest
+      - name: Java lint (Spotless and SpotBugs)
+        if: ${{ !cancelled() && needs.changes.outputs.java == 'true' }}
+        uses: ./.github/actions/test-java-lint
+      - name: Clojure
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.clojure == 'true' }}
+        uses: ./.github/actions/test-clojure
+      - name: Kotlin
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.kotlin == 'true' }}
+        uses: ./.github/actions/test-kotlin
+      - name: Scala
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.scala == 'true' }}
+        uses: ./.github/actions/test-scala
+
+  windows:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.java == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.ruby == 'true') }}
+    needs: [changes, native-lib-more, native-jni]
+    name: Windows, Ruby, PHP and Java
+    timeout-minutes: 120
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download the native library
+        id: library
+        if: ${{ !cancelled() && (needs.changes.outputs.php == 'true' || needs.changes.outputs.ruby == 'true') }}
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: native-lib-x86_64-pc-windows-msvc
+          path: target/release
+      - name: Download the JNI library
+        id: jni
+        if: ${{ !cancelled() && needs.changes.outputs.java == 'true' }}
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: native-jni-Windows
+          path: target/release
+      # Ruby comes first: it finds the library in the gem, as its users do, and
+      # the variables set below for the others would name another.
+      - name: Put the library where the gem takes it from
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        shell: bash
+        run: |
+          mkdir -p target/x86_64-pc-windows-msvc/release
+          cp target/release/pdf_oxide.dll target/x86_64-pc-windows-msvc/release/
+      # Ruby 3.1+ uses UCRT64: the gem platform is x64-mingw-ucrt, and a gem
+      # tagged x64-mingw32 cannot be installed there.
+      - name: Ruby 4.0
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.ruby == 'true' }}
+        uses: ./.github/actions/test-ruby
+        with:
+          version: '4.0'
+          os: windows-latest
+          cargo_target: x86_64-pc-windows-msvc
+          gem_platform: x64-mingw-ucrt
+          cdylib: pdf_oxide.dll
+      - name: Ruby 3.4
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.ruby == 'true' }}
+        uses: ./.github/actions/test-ruby
+        with:
+          version: '3.4'
+          os: windows-latest
+          cargo_target: x86_64-pc-windows-msvc
+          gem_platform: x64-mingw-ucrt
+          cdylib: pdf_oxide.dll
+      - name: Ruby 3.3
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.ruby == 'true' }}
+        uses: ./.github/actions/test-ruby
+        with:
+          version: '3.3'
+          os: windows-latest
+          cargo_target: x86_64-pc-windows-msvc
+          gem_platform: x64-mingw-ucrt
+          cdylib: pdf_oxide.dll
+      - name: Java 21
+        if: ${{ !cancelled() && steps.jni.outcome == 'success' && needs.changes.outputs.java == 'true' }}
+        uses: ./.github/actions/test-java
+        with:
+          version: '21'
+          os: windows-latest
+      - name: Point PHP at the library
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        shell: bash
+        run: |
+          echo "PDF_OXIDE_LIB_DIR=$GITHUB_WORKSPACE/target/release" >> "$GITHUB_ENV"
+          echo "PDF_OXIDE_LIB_PATH=$GITHUB_WORKSPACE/target/release/pdf_oxide.dll" >> "$GITHUB_ENV"
+      - name: PHP 8.3
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.php == 'true' }}
+        uses: ./.github/actions/test-php
+        with:
+          version: '8.3'
+          os: windows-latest
+      - name: PHP 8.4
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.php == 'true' }}
+        uses: ./.github/actions/test-php
+        with:
+          version: '8.4'
+          os: windows-latest
+      - name: PHP 8.5
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.php == 'true' }}
+        uses: ./.github/actions/test-php
+        with:
+          version: '8.5'
+          os: windows-latest
+      - name: PHP 8.6
+        if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.php == 'true' }}
+        uses: ./.github/actions/test-php
+        with:
+          version: '8.6'
+          os: windows-latest
+
+  # ══ Elixir bindings ══════════════════════════════════════════════════
+  elixir-package-compiles-standalone:
+    if: ${{ !cancelled() && needs.changes.outputs.elixir == 'true' && (github.triggering_actor != 'dependabot[bot]') }}
+    needs: [changes, native-lib]
+    env:
+      CARGO_TERM_COLOR: always
+      PDF_OXIDE_INCLUDE_DIR: ${{ github.workspace }}/include
+      PDF_OXIDE_LIB_DIR: ${{ github.workspace }}/target/release
+    name: Published Hex package compiles standalone
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          build-warnings: warn
+
+      - name: Download the native library
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: native-lib-${{ runner.os }}
+          path: target/release
+
+      - name: Set up Erlang/Elixir
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          otp-version: '29'
+          elixir-version: '1.20'
+
+      - name: Build the Hex package
+        working-directory: elixir
+        run: |
+          mix deps.get
+          mix hex.build --output "$RUNNER_TEMP/pdf_oxide.tar"
+
+      - name: Extract outside the repository
+        run: |
+          set -euo pipefail
+          PKG="$RUNNER_TEMP/pkg"
+          mkdir -p "$PKG/contents"
+          tar -xf "$RUNNER_TEMP/pdf_oxide.tar" -C "$PKG"
+          tar -xzf "$PKG/contents.tar.gz" -C "$PKG/contents"
+          echo "PKG=$PKG/contents" >> "$GITHUB_ENV"
+          echo "--- published files ---"
+          find "$PKG/contents" -type f | sed "s|$PKG/contents/||" | sort
+
+      - name: The header is in the package
+        run: |
+          set -euo pipefail
+          test -f "$PKG/c_src/pdf_oxide_c/pdf_oxide.h" \
+            || { echo "::error::the Hex package does not ship pdf_oxide_c/pdf_oxide.h"; exit 1; }
+          # It must be the same header the library was built from.
+          cmp "$PKG/c_src/pdf_oxide_c/pdf_oxide.h" include/pdf_oxide_c/pdf_oxide.h \
+            || { echo "::error::the vendored header differs from include/pdf_oxide_c/pdf_oxide.h"; exit 1; }
+
+      # Control. Without this the next step could pass because some ambient
+      # include path happened to carry the header, which is the failure mode
+      # this whole job exists to rule out.
+      - name: Control — the compile fails when the package's own header is hidden
+        working-directory: ${{ env.PKG }}
+        run: |
+          set -uo pipefail
+          if env -u PDF_OXIDE_LIB_DIR PDF_OXIDE_INCLUDE_DIR="$RUNNER_TEMP/no-such-include" make; then
+            echo "::error::the NIF compiled without the package's header, so the next step measures nothing"
+            exit 1
+          fi
+          echo "control ok: hiding the header fails the build"
+
+      - name: A missing native library stops the build with an explanation
+        working-directory: ${{ env.PKG }}
+        run: |
+          set -uo pipefail
+          OUT="$(env -u PDF_OXIDE_INCLUDE_DIR PDF_OXIDE_LIB_DIR="$RUNNER_TEMP/no-such-lib" make 2>&1 || true)"
+          echo "$OUT"
+          echo "$OUT" | grep -q 'PDF_OXIDE_LIB_DIR' \
+            || { echo "::error::a missing libpdf_oxide must be reported by name, not as a linker error"; exit 1; }
+          echo "$OUT" | grep -q 'releases' \
+            || { echo "::error::the message must say where to get the library"; exit 1; }
+
+      - name: The reporter's path — mix compile, from the package, monorepo vars unset
+        working-directory: ${{ env.PKG }}
+        run: |
+          set -euo pipefail
+          env -u PDF_OXIDE_INCLUDE_DIR \
+              PDF_OXIDE_LIB_DIR="$GITHUB_WORKSPACE/target/release" \
+              make
+          test -f priv/pdf_oxide_nif.so \
+            || { echo "::error::the NIF did not build from the published package"; exit 1; }
+          echo "the published package compiles and links standalone"
+
+  # ══ PHP bindings ══════════════════════════════════════════════════
+  php-lint:
+    if: ${{ needs.changes.outputs.php == 'true' && (github.triggering_actor != 'dependabot[bot]') }}
+    needs: [changes]
+    env:
+      CARGO_TERM_COLOR: always
+      PDF_OXIDE_LIB_DIR: ${{ github.workspace }}/target/release
+    name: PHP lint (PHPStan + CS-Fixer)
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up PHP 8.4
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.4'
+          extensions: ffi, mbstring, json
+          ini-values: ffi.enable=true, memory_limit=1G
+          coverage: none
+          tools: composer:v2
+
+      - name: Composer install
+        working-directory: php
+        env:
+          PDF_OXIDE_SKIP_DOWNLOAD: '1'
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: PHPStan analyse
+        working-directory: php
+        run: vendor/bin/phpstan analyse --no-progress --error-format=github
+
+      - name: PHP-CS-Fixer (dry-run + diff)
+        working-directory: php
+        # PHP_CS_FIXER_IGNORE_ENV=1 lets the fixer run against newer
+        # PHP than its declared supported floor (relevant once 8.5
+        # ships rules CS-Fixer hasn't yet whitelisted).
+        env:
+          PHP_CS_FIXER_IGNORE_ENV: '1'
+        run: vendor/bin/php-cs-fixer fix --dry-run --diff --using-cache=no
+
+  # Dedicated security audit job — composer audit against
+  # Packagist advisories + GitHub Advisory DB. Built-in since
+  # Composer 2.4; zero extra dependency.
+  php-audit:
+    if: ${{ needs.changes.outputs.php == 'true' && (github.triggering_actor != 'dependabot[bot]') }}
+    needs: [changes]
+    env:
+      CARGO_TERM_COLOR: always
+      PDF_OXIDE_LIB_DIR: ${{ github.workspace }}/target/release
+    name: Composer security audit
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up PHP 8.4
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.4'
+          extensions: ffi, mbstring, json
+          ini-values: ffi.enable=true
+          coverage: none
+          tools: composer:v2
+
+      - name: Composer install (creates composer.lock if absent)
+        working-directory: php
+        env:
+          PDF_OXIDE_SKIP_DOWNLOAD: '1'
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: composer audit --locked
+        working-directory: php
+        # `--abandoned=report` keeps abandoned-package warnings visible
+        # in the log without failing the build. Real security
+        # advisories (the actual purpose of this gate) still fail the
+        # job; abandoned transitive dev-deps from PHPUnit are a
+        # marketplace-drift signal that requires a coordinated dev-dep
+        # upgrade, not a release blocker.
+        run: composer audit --locked --no-interaction --abandoned=report
+
+  # ══ Python bindings ══════════════════════════════════════════════════
+  python-test:
+    if: ${{ !cancelled() && needs.changes.outputs.python == 'true' && (github.triggering_actor != 'dependabot[bot]') }}
+    needs: [changes, python-build-wheels-linux, python-build-wheels-windows]
+    env:
+      CARGO_TERM_COLOR: always
+      UV_NO_SYNC: '1'
+    name: Test Python on ${{ matrix.os }}
+    # Windows also compiles and runs the library's Rust tests.
+    timeout-minutes: 90
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Rust
+        if: runner.os == 'Windows'
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          build-warnings: warn
+
+      - name: Cache Cargo dependencies
+        if: runner.os == 'Windows'
+        # Only main writes: a pull request's cache serves no other branch, and
+        # all of them share one 10 GB allowance.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: python-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Download the wheel
+        id: wheel
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: wheels-${{ runner.os == 'Linux' && 'linux-x86_64-manylinux_2_28' || 'windows-x64' }}
+          path: dist
+
+      # Every supported Python: 3.11 is the floor (requires-python), as
+      # 3.9 and 3.10 are end of life.
+      # Each runs, whatever the one before gave. The feature-guard tests and all
+      # the examples run on the oldest and the newest, the core examples on every
+      # system.
+      - name: Python 3.11
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        uses: ./.github/actions/test-python
+        with:
+          version: '3.11'
+          suite: ${{ runner.os == 'Linux' && 'full' || '' }}
+
+      - name: Python 3.12
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        uses: ./.github/actions/test-python
+        with:
+          version: '3.12'
+          suite: examples
+
+      - name: Python 3.13
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        uses: ./.github/actions/test-python
+        with:
+          version: '3.13'
+
+      - name: Python 3.14
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        uses: ./.github/actions/test-python
+        with:
+          version: '3.14'
+
+      - name: Python 3.15
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        uses: ./.github/actions/test-python
+        with:
+          version: '3.15'
+          suite: ${{ runner.os == 'Linux' && 'full' || '' }}
+          coverage: ${{ runner.os == 'Linux' }}
+          codecov_token: ${{ secrets.CODECOV_TOKEN }}
+
+  python-lint:
+    if: ${{ needs.changes.outputs.python == 'true' && (github.triggering_actor != 'dependabot[bot]') }}
+    needs: [changes]
+    env:
+      CARGO_TERM_COLOR: always
+    name: Lint and Format Check
+    # Clippy over every target (the whole test suite) and the extension
+    # build that `uv sync` runs do not fit in ten minutes from a cold cache.
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          components: rustfmt, clippy
+          build-warnings: warn
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy with Python feature
+        run: cargo clippy --features python --all-targets --workspace -- -D warnings
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Pin Python version
+        run: uv python pin 3.11
+
+      - name: Install dependencies
+        run: uv sync --group dev
+
+      - name: Generate .pyi from Rust
+        # rylai's default emits PEP-585 / PEP-604 syntax with
+        # `from __future__ import annotations` at the top; runtime
+        # support for the oldest supported Python is unaffected because .pyi is a
+        # type-checker artifact, not a runtime module.
+        run: uvx rylai -o python/pdf_oxide/
+
+      # ruff runs without --fix in CI (CI verifies; developers auto-fix locally).
+      - name: Ruff lint
+        run: uv run ruff check . --output-format=github
+
+      - name: Ruff format --check
+        run: uv run ruff format --check .
+
+      # Project's existing type checker
+      - name: Run ty check
+        run: uv run ty check .
+
+      # basedpyright — stricter fork of pyright that catches issues ty misses.
+      # Hard gate now that #44 is closed (0 errors, 0 warnings on a clean tree).
+      - name: basedpyright (type check)
+        run: |
+          uv pip install basedpyright==1.40.2
+          uv run basedpyright python/pdf_oxide
+
+      # pip-audit the dependency graph (uv-locked), excluding the
+      # current project itself — pdf-oxide is not on PyPI until the
+      # release job publishes it, so `--strict` on the live venv would
+      # flag our own package as "not found". Export deps-only and audit
+      # from requirements. `--no-deps` is required because uv-exported
+      # requirements are not hashed; the export already contains the
+      # full resolved dependency set.
+      - name: pip-audit (project deps)
+        run: |
+          uv export --no-emit-project --format requirements-txt --no-hashes > /tmp/pip-audit-requirements.txt
+          uv pip install pip-audit
+          uv run pip-audit --strict --disable-pip --no-deps -r /tmp/pip-audit-requirements.txt
+
+  # The type stubs every wheel ships, generated once, as the release does.
+  python-stubs:
+    if: ${{ (needs.changes.outputs.python == 'true' || needs.changes.outputs.bench == 'true') && (github.triggering_actor != 'dependabot[bot]') }}
+    needs: [changes]
+    name: Python type stubs
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Generate type stubs
+        run: python3 scripts/run_release_steps.py generate-python-stubs "Generate type stubs"
+
+      - name: Upload type stubs
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: python-type-stubs
+          path: python/pdf_oxide/*.pyi
+          retention-days: 1
+          if-no-files-found: error
+
+  # Build Linux wheels (manylinux + musllinux, x86_64 + aarch64)
+  # Uses PyO3/maturin-action, which handles cross-compilation via Docker + zig.
+  # Two glibc floors: manylinux_2_28 (RHEL 8 / Ubuntu 20.04 / Debian 11 /
+  # Amazon Linux 2023), which pip picks on any glibc 2.28+ system, and
+  # manylinux2014 (glibc 2.17, RHEL/CentOS 7) for older systems.
+  python-build-wheels-linux:
+    if: ${{ (needs.changes.outputs.python == 'true' || needs.changes.outputs.bench == 'true') && (github.triggering_actor != 'dependabot[bot]') }}
+    needs: [changes, python-stubs]
+    env:
+      CARGO_TERM_COLOR: always
+    name: Build wheels (linux ${{ matrix.target }} ${{ matrix.manylinux }})
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64
+            manylinux: manylinux_2_28
+          - target: aarch64
+            manylinux: manylinux_2_28
+          - target: x86_64
+            manylinux: manylinux2014
+          - target: aarch64
+            manylinux: manylinux2014
+          - target: x86_64
+            manylinux: musllinux_1_2
+          - target: aarch64
+            manylinux: musllinux_1_2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Download type stubs
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: python-type-stubs
+          path: python/pdf_oxide/
+      - name: Build wheels
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        env:
+          # The manylinux2014 aarch64 cross compiler predates the ACLE macro
+          # that ring's assembly needs; every aarch64 CPU implements ARMv8.
+          CFLAGS_aarch64_unknown_linux_gnu: ${{ matrix.target == 'aarch64' && matrix.manylinux == 'manylinux2014' && '-D__ARM_ARCH=8' || '' }}
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --features python,ocr-ort,barcodes --out dist
+      - name: Upload wheels as artifacts
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: wheels-linux-${{ matrix.target }}-${{ matrix.manylinux }}
+          path: dist/*.whl
+          retention-days: 7
+
+  python-build-wheels-windows:
+    if: ${{ needs.changes.outputs.python == 'true' && (github.triggering_actor != 'dependabot[bot]') }}
+    needs: [changes, python-stubs]
+    env:
+      CARGO_TERM_COLOR: always
+    name: Build wheels (windows ${{ matrix.target }})
+    timeout-minutes: 90
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x64, aarch64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Download type stubs
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: python-type-stubs
+          path: python/pdf_oxide/
+      - name: Build wheels
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.target }}
+          args: --release --features python,ocr-ort,barcodes --out dist
+      - name: Upload wheels as artifacts
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: wheels-windows-${{ matrix.target }}
+          path: dist/*.whl
+          retention-days: 7
+
+  # Build source distribution (universal fallback for any Rust-capable platform)
+  python-build-sdist:
+    if: ${{ needs.changes.outputs.python == 'true' && (github.triggering_actor != 'dependabot[bot]') }}
+    needs: [changes, python-stubs]
+    env:
+      CARGO_TERM_COLOR: always
+    name: Build source distribution
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download type stubs
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: python-type-stubs
+          path: python/pdf_oxide/
+      - name: Build sdist
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: sdist
+          args: --out dist
+      - name: Upload sdist as artifact
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          retention-days: 7
+
+  # Docker smoke tests — install the manylinux / musllinux wheel inside the
+  # actual target distro containers so we catch libc symbol issues (e.g.
+  # __memcmpeq@GLIBC_2.35 on Amazon Linux 2023) before publishing.
+  # Runs only when Linux wheels are available (push/PR to main/develop + release).
+  python-docker-smoke-test:
+    if: ${{ needs.changes.outputs.python == 'true' && (github.triggering_actor != 'dependabot[bot]') }}
+    name: Docker smoke (${{ matrix.distro }})
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    needs: [changes, python-build-wheels-linux]
+    env:
+      CARGO_TERM_COLOR: always
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Each image runs a Python the package supports (requires-python
+          # >= 3.11): Amazon Linux 2023 through its python3.11 package, and
+          # Debian 11 (glibc 2.31, the oldest glibc covered) through the
+          # official python:3.11 image built on it.
+          - distro: amazonlinux-2023
+            image: amazonlinux:2023
+            artifact: wheels-linux-x86_64-manylinux_2_28
+          # ubuntu-20.04 (focal) dropped 2026-05-05: standard LTS support
+          # ended 2025-04-30 and Canonical's archive.ubuntu.com /
+          # security.ubuntu.com mirrors for focal stopped serving (port 80
+          # connection timeouts), while old-releases.ubuntu.com hasn't
+          # received focal yet (ESM at esm.ubuntu.com is paywalled).
+          # `apt-get update` fails before pip even runs. debian-11 below
+          # covers the same glibc 2.31 floor.
+          - distro: debian-11
+            image: python:3.11-slim-bullseye
+            artifact: wheels-linux-x86_64-manylinux_2_28
+          # glibc 2.17: the manylinux2014 build image itself, which ships
+          # CPython 3.11 under /opt/python (CentOS 7's own Python is 3.6 and
+          # its mirrors are gone).
+          - distro: manylinux2014
+            image: quay.io/pypa/manylinux2014_x86_64
+            artifact: wheels-linux-x86_64-manylinux2014
+          - distro: alpine-3
+            image: alpine:3.19
+            artifact: wheels-linux-x86_64-musllinux_1_2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download wheel
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/
+
+      # `docker run` pulls the image implicitly, and that pull has no retry:
+      # when Docker Hub is slow the daemon gives up and the step exits 125
+      # before any project code runs, so a branch that passes goes red for a
+      # reason that has nothing to do with the change under test. The
+      # step inside the container has retried its own package fetch
+      # (`apt-get -o Acquire::Retries=3`) all along; the pull that must
+      # succeed first had none. Three attempts, the count every other
+      # hand-rolled retry in this repository uses.
+      - name: Pull ${{ matrix.image }} (retried)
+        run: |
+          for n in 1 2 3; do
+            if docker pull "${{ matrix.image }}"; then
+              exit 0
+            fi
+            echo "pull attempt $n failed; retrying in $((n * 10))s"
+            sleep $((n * 10))
+          done
+          echo "::error::could not pull ${{ matrix.image }} after three attempts"
+          exit 1
+
+      - name: Smoke test in ${{ matrix.distro }}
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/dist:/wheels:ro" \
+            -v "$GITHUB_WORKSPACE/tests/fixtures:/fixtures:ro" \
+            -v "$GITHUB_WORKSPACE/tests/smoke_docker.py:/smoke_docker.py:ro" \
+            "${{ matrix.image }}" \
+            sh -c '
+              set -e
+              OS_ID=$(. /etc/os-release 2>/dev/null && echo "$ID" || echo unknown)
+              PY=python3
+              case "$OS_ID" in
+                amzn)
+                  dnf install -y python3.11 python3.11-pip > /dev/null 2>&1
+                  PY=python3.11
+                  ;;
+                ubuntu|debian)
+                  # Debian 11 left LTS on 2026-08-31. deb.debian.org still
+                  # serves bullseye, but its last bullseye-security Release
+                  # file is valid only until 2026-09-07; after that
+                  # apt-get update refuses the repository (exit 100) and the
+                  # smoke test dies before pip runs. Read bullseye from
+                  # archive.debian.org instead: it has no security suite,
+                  # and its Release files are past their validity window by
+                  # design.
+                  CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME")
+                  APT_OPTS="-o Acquire::Retries=3"
+                  if [ "$CODENAME" = bullseye ]; then
+                    printf "deb http://archive.debian.org/debian bullseye main\n" > /etc/apt/sources.list
+                    rm -f /etc/apt/sources.list.d/*
+                    APT_OPTS="$APT_OPTS -o Acquire::Check-Valid-Until=false"
+                  fi
+                  apt-get $APT_OPTS update -qq
+                  DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -qq -y python3-pip python3-venv
+                  ;;
+                alpine)
+                  apk add --no-cache python3 py3-pip > /dev/null 2>&1
+                  ;;
+                centos)
+                  PY=/opt/python/cp311-cp311/bin/python
+                  ;;
+              esac
+              "$PY" -m venv /venv
+              . /venv/bin/activate
+              pip install --quiet --upgrade pip
+              pip install --quiet /wheels/*.whl
+              python3 /smoke_docker.py
+            '
+
+  # Generate documentation
+  python-docs:
+    if: ${{ !cancelled() && needs.changes.outputs.python == 'true' && (github.triggering_actor != 'dependabot[bot]') }}
+    needs: [changes, python-build-wheels-linux]
+    env:
+      CARGO_TERM_COLOR: always
+    name: Generate Python documentation
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Download the wheel
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: wheels-linux-x86_64-manylinux_2_28
+          path: dist
+
+      - name: Install the wheel
+        run: pip install pdoc3 dist/*.whl
+
+      - name: Generate docs
+        run: pdoc --html --output-dir docs-python pdf_oxide
+
+      - name: Upload docs
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: python-docs
+          path: docs-python/
+          retention-days: 7
+
+  # ══ R bindings ══════════════════════════════════════════════════
+  r-cran:
+    if: ${{ needs.changes.outputs.r == 'true' && (github.triggering_actor != 'dependabot[bot]') }}
+    needs: [changes]
+    # The package as CRAN receives it: a source tarball that builds the
+    # native library from the bundled Rust sources (no prebuilt library, no
+    # environment pointing at one), checked with --as-cran on each platform.
+    name: CRAN check from the source tarball on ${{ matrix.os }}
+    timeout-minutes: 90
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      CARGO_TERM_COLOR: always
+      PDF_OXIDE_LIB_DIR: ''
+      PDF_OXIDE_INCLUDE_DIR: ''
+      _R_CHECK_CRAN_INCOMING_REMOTE_: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          target: ${{ matrix.os == 'windows-latest' && 'x86_64-pc-windows-gnu' || '' }}
+          build-warnings: warn
+      - name: Test R source package
+        uses: ./.github/actions/test-r-cran
+
+  # ══ Ruby bindings ══════════════════════════════════════════════════
+  ruby-lint:
+    if: ${{ needs.changes.outputs.ruby == 'true' && (github.triggering_actor != 'dependabot[bot]') }}
+    needs: [changes]
+    env:
+      CARGO_TERM_COLOR: always
+    name: RuboCop (lint)
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Ruby 3.3
+        uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
+        with:
+          ruby-version: '3.3'
+          working-directory: ruby
+          bundler-cache: true
+
+      - name: Run RuboCop
+        working-directory: ruby
+        run: bundle exec rubocop lib/ spec/
+
+  # Security job — bundler-audit (gem CVE) + OSV-Scanner (covers both
+  # Gemfile.lock and the bundled Rust cdylib's Cargo.lock).
+  ruby-security:
+    if: ${{ needs.changes.outputs.ruby == 'true' && (github.triggering_actor != 'dependabot[bot]') }}
+    needs: [changes]
+    env:
+      CARGO_TERM_COLOR: always
+    name: Security audit (bundler-audit + OSV-Scanner)
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Ruby 3.3
+        uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
+        with:
+          ruby-version: '3.3'
+          working-directory: ruby
+          bundler-cache: true
+
+      - name: Install bundler-audit
+        run: gem install bundler-audit -v '~> 0.9.3' --no-document
+
+      - name: bundler-audit (Gemfile.lock CVE scan)
+        working-directory: ruby
+        run: bundle-audit check --update
+
+      # OSV-Scanner picks up Cargo.lock for the Rust cdylib's transitive
+      # deps that bundler-audit can't see. Single step covers both.
+      # osv-scanner.toml at repo root documents the (small) set of
+      # known-upstream advisories with no available fix + justifications.
+      - name: OSV-Scanner (Gemfile.lock + Cargo.lock)
+        uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+        with:
+          scan-args: |-
+            --config=osv-scanner.toml
+            --lockfile=ruby/Gemfile.lock
+            --lockfile=Cargo.lock
+
+  # Per-cell test job — builds the cdylib for the matrix target, stages
+  # it into ruby/ext/pdf_oxide/, runs the real-FFI integration suite,
+  # and packages the platform-tagged gem.  Source-gem cell builds the
+  # platform-less gem (RubyGems install-time `cargo build` fallback).
+  ruby-test:
+    if: ${{ !cancelled() && needs.changes.outputs.ruby == 'true' && (github.triggering_actor != 'dependabot[bot]') }}
+    needs: [changes, native-lib-more]
+    env:
+      CARGO_TERM_COLOR: always
+    name: Ruby on ${{ matrix.os }} (${{ matrix.gem_platform }})
+    timeout-minutes: 75
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04-arm
+            cargo_target: aarch64-unknown-linux-gnu
+            gem_platform: aarch64-linux
+            cdylib: libpdf_oxide.so
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Built once per target, with the feature set release.yml ships, so
+      # `bundle exec rspec` exercises the surface end users hit and no Ruby
+      # version compiles the library again.
+      - name: Download the native library
+        id: library
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: native-lib-${{ matrix.cargo_target }}
+          path: target/${{ matrix.cargo_target }}/release
+
+      # Every version runs, whatever the one before gave.
+      - name: Ruby 4.0
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        uses: ./.github/actions/test-ruby
+        with:
+          version: '4.0'
+          os: ${{ matrix.os }}
+          cargo_target: ${{ matrix.cargo_target }}
+          gem_platform: ${{ matrix.gem_platform }}
+          cdylib: ${{ matrix.cdylib }}
+
+      - name: Ruby 3.4
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        uses: ./.github/actions/test-ruby
+        with:
+          version: '3.4'
+          os: ${{ matrix.os }}
+          cargo_target: ${{ matrix.cargo_target }}
+          gem_platform: ${{ matrix.gem_platform }}
+          cdylib: ${{ matrix.cdylib }}
+
+      - name: Ruby 3.3
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        uses: ./.github/actions/test-ruby
+        with:
+          version: '3.3'
+          os: ${{ matrix.os }}
+          cargo_target: ${{ matrix.cargo_target }}
+          gem_platform: ${{ matrix.gem_platform }}
+          cdylib: ${{ matrix.cdylib }}
+
+  ruby-source-gem:
+    if: ${{ needs.changes.outputs.ruby == 'true' && (github.triggering_actor != 'dependabot[bot]') }}
+    needs: [changes]
+    env:
+      CARGO_TERM_COLOR: always
+    name: source gem (platform-less)
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Ruby 3.3
+        uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
+        with:
+          ruby-version: '3.3'
+          working-directory: ruby
+          bundler-cache: true
+
+      - name: Build source gem
+        working-directory: ruby
+        run: bundle exec rake native:source
+
+      - name: Upload source gem artifact
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: ruby-gem-source
+          path: ruby/pdf_oxide-*.gem
+          if-no-files-found: error
+          retention-days: 7
+
+  # ══ Swift bindings ══════════════════════════════════════════════════
+  swift-consumer-linux:
+    if: ${{ !cancelled() && needs.changes.outputs.swift == 'true' && (github.triggering_actor != 'dependabot[bot]') }}
+    needs: [changes, native-lib]
+    env:
+      CARGO_TERM_COLOR: always
+      PDF_OXIDE_INCLUDE_DIR: ${{ github.workspace }}/include
+      PDF_OXIDE_LIB_DIR: ${{ github.workspace }}/target/release
+      PKG_CONFIG_PATH: ${{ github.workspace }}/target/pkgconfig
+    # The same check on Linux: a fresh project depends on the package by URL
+    # and version and builds and runs against the native library found
+    # through pkg-config.
+    name: Swift package consumed by URL on Linux
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the native library
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: native-lib-Linux
+          path: target/release
+
+      - name: Write pdf_oxide.pc
+        run: swift/scripts/write-pkg-config.sh "$PDF_OXIDE_LIB_DIR" "$PDF_OXIDE_INCLUDE_DIR" "$PKG_CONFIG_PATH"
+
+      - name: The manifest resolves
+        run: swift package describe
+
+      - name: A fresh project builds against the package by URL and version
+        shell: bash
+        run: |
+          export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+          swift/scripts/check-consumer-by-url.sh "$RUNNER_TEMP/swift-consumer"
+
+  # ══ What the bindings publish ══════════════════════════════════════════
+  # The license check of the release, on the real wheels, sdist and gems the
+  # jobs above built.
+  package-licenses:
+    name: Wheels, sdist and gems carry the license texts
+    needs: [changes, mac-native, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4, mac-native-attempt-5, mac-python-jvm, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3, mac-python-jvm-attempt-4, mac-python-jvm-attempt-5, linux-native, windows, python-build-wheels-linux, python-build-wheels-windows, python-build-sdist, ruby-test, ruby-source-gem]
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.ruby == 'true') }}
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the wheels and the sdist
+        if: needs.changes.outputs.python == 'true'
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          pattern: '{wheels-*,sdist}'
+          path: packages
+
+      - name: Download the gems
+        if: needs.changes.outputs.ruby == 'true'
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          pattern: ruby-gem-*
+          path: packages
+
+      - name: Every package carries both license texts
+        run: python3 scripts/check_artifact_licenses.py packages
+
+      # What the release checks of its wheels: the stubs are inside, and Linux
+      # has one for each glibc it supports.
+      - name: The wheels carry their type stubs and the tags the release expects
+        if: needs.changes.outputs.python == 'true'
+        run: |
+          for arch in x86_64 aarch64; do
+            rm -rf dist && mkdir dist
+            cp packages/wheels-linux-"$arch"-*/*.whl dist/
+            python3 scripts/run_release_steps.py build-python-wheels \
+              --matrix "target=$arch-unknown-linux-gnu" "Verify the manylinux_2_28 and manylinux2014 tags"
+            python3 scripts/run_release_steps.py build-python-wheels-musl \
+              --matrix "target=$arch" "Check the wheels carry their type stubs"
+          done
+          python3 scripts/check_wheel_stubs.py packages/wheels-*/
+
+  # ══ Release packages ═══════════════════════════════════════════════
+  # What the release makes of the native library beyond the bindings' own
+  # tests, by the release's own steps (scripts/run_release_steps.py) on the
+  # libraries built above, which have the features the release ships: the Go
+  # archive installed and linked, the Node.js addon for every platform, the
+  # CocoaPods framework. ci.yml links Go and Node.js against a library without
+  # OCR, so a link only the shipped one breaks used to be found by the tag.
+  release-packages:
+    name: Release packages (${{ matrix.os }})
+    needs: [changes, native-lib, native-lib-more]
+    if: ${{ !cancelled() && needs.changes.outputs.release == 'true' && github.triggering_actor != 'dependabot[bot]' }}
+    timeout-minutes: 40
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, go: true, host: native-lib-Linux, host_as: native-linux-x86_64 }
+          - { os: ubuntu-22.04, node: linux-x64-gnu, host: native-lib-Linux, host_as: native-linux-x86_64 }
+          - { os: ubuntu-22.04-arm, node: linux-arm64-gnu, host: native-lib-aarch64-unknown-linux-gnu, host_as: native-linux-aarch64 }
+          - { os: windows-latest, node: win32-x64-msvc, host: native-lib-x86_64-pc-windows-msvc, host_as: native-windows-x86_64 }
+    defaults:
+      run:
+        shell: bash
+    env:
+      STEPS: uv run --no-project --with pyyaml==6.0.3 python scripts/run_release_steps.py
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Download the native library
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: ${{ matrix.host }}
+          path: native-libs/${{ matrix.host_as }}
+
+      - name: Test release packaging
+        uses: ./.github/actions/test-release-packages
+        with:
+          os: ${{ matrix.os }}
+          go: ${{ matrix.go }}
+          node: ${{ matrix.node }}
+          host_as: ${{ matrix.host_as }}
+
+  npm-package:
+    name: npm package installs and works
+    needs: [changes, mac-native, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4, mac-native-attempt-5, release-packages]
+    if: ${{ !cancelled() && needs.changes.outputs.release == 'true' && github.triggering_actor != 'dependabot[bot]' }}
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: Download every platform's addon
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          pattern: release-addons-*
+          path: nodejs-artifacts
+          merge-multiple: true
+
+      - name: Pack, install and use the package
+        run: |
+          set -euo pipefail
+          python3 scripts/run_release_steps.py publish-npm-native \
+            "Collect prebuilds" "Install devDependencies (TypeScript etc.)"
+          for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
+            test -s "js/prebuilds/$platform/pdf_oxide.node" ||
+              { echo "::error::no addon was built for $platform"; exit 1; }
+          done
+          mkdir "$RUNNER_TEMP/packed" "$RUNNER_TEMP/consumer"
+          (cd js && npm pack --pack-destination "$RUNNER_TEMP/packed")
+          python3 scripts/check_artifact_licenses.py "$RUNNER_TEMP/packed"
+          cd "$RUNNER_TEMP/consumer"
+          npm init -y > /dev/null
+          npm install "$RUNNER_TEMP"/packed/pdf-oxide-*.tgz
+          cat > check.mjs <<'EOT'
+          import { PdfDocument } from "pdf-oxide";
+          const doc = PdfDocument.open(process.argv[2]);
+          const text = doc.extractText(0);
+          doc.close();
+          if (!text.includes("Hello World")) throw new Error(`read: ${text}`);
+          EOT
+          node check.mjs "$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+
+  # ══ Marshalling benchmark ════════════════════════════════════════════
+  # Cross-language marshalling benchmark (bench/README.md): every runner
+  # reads the same synthetic fixture, written by bench/make_fixture.py, and
+  # bench/check_runs.py fails when two languages read different counts, or
+  # when a binding's word, character, line or table read, or its page
+  # render, takes more than --max-ratio times Rust's — where a per-item
+  # marshalling regression shows.
+  bench-marshal:
+    if: ${{ needs.changes.outputs.bench == 'true' && (github.triggering_actor != 'dependabot[bot]') }}
+    name: Marshalling Benchmark
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    needs: [changes, native-jni, python-build-wheels-linux]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          build-warnings: warn
+
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: bench-marshal
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: Set up JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+
+      # The actions are pinned by commit, Go modules by go.sum, Maven
+      # plugins and dependencies by the versions pom.xml names (cached in
+      # ~/.m2), and the Python package is the wheel python-build-wheels-linux built.
+      # The JS packages install from package.json's ranges, as in every
+      # other JS job: the repository keeps no package-lock.json.
+      - name: Cache Maven local repository
+        continue-on-error: true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ hashFiles('java/pom.xml') }}
+          restore-keys: |
+            maven-${{ runner.os }}-
+
+      - name: Download the JNI library
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: native-jni-Linux
+          path: target/release
+
+      - name: Download the Python wheel
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: wheels-linux-x86_64-manylinux_2_28
+          path: dist
+
+      # The Rust runner and the library the Go and JS runners link, with the
+      # features the native-lib artifact the bindings test against carries.
+      - name: Build the Rust runner and the native library
+        run: |
+          cargo build --release --bin rust_bench --features rendering
+          cargo rustc --release --lib --crate-type cdylib --crate-type staticlib --features rendering
+
+      - name: Write the fixture
+        run: python3 bench/make_fixture.py bench_fixtures/dense.pdf --pages 20
+
+      - name: Build the Go, JS and Java runners
+        run: |
+          (cd go && go build -tags pdf_oxide_dev -o ../target/go_bench ./cmd/bench)
+          mkdir -p lib && cp target/release/libpdf_oxide.a lib/
+          (cd js && npm install --ignore-scripts && npx node-gyp rebuild)
+          (cd java && mvn -B -q -P!dev compile dependency:build-classpath \
+            -Dmdep.includeScope=runtime -Dmdep.outputFile="$PWD/../java_cp.txt")
+          python3 -m pip install dist/*.whl
+
+      - name: Run every runner and check them against each other
+        run: |
+          set -euo pipefail
+          F=bench_fixtures/dense.pdf
+          export LD_LIBRARY_PATH="$PWD/target/release"
+          {
+            target/release/rust_bench "$F"
+            target/go_bench "$F"
+            (cd js && node tests/bench.mjs "../$F")
+            python3 bench/python_bench.py "$F"
+            java -cp "java/target/classes:$(cat java_cp.txt)" \
+              -Dfyi.oxide.pdf.lib.path="$PWD/target/release/libpdf_oxide_jni.so" \
+              bench/JavaBench.java "$F"
+          } | tee bench.ndjson
+          # Every runner must report every read; the Python wheel is built
+          # without rendering. One run's ratio to Rust moves by up to twice
+          # between runs on a busy machine, so a binding fails when its
+          # ratio is more than double the committed baseline's (the per-item
+          # marshalling this gate guards cost 5 to 30 times Rust's) or past
+          # 10x Rust's.
+          python3 bench/check_runs.py --expect rust,go,js,python,java --no-render python \
+            --max-ratio 10 --baseline bench/baseline.json --tolerance 1.0 < bench.ndjson
+
+  # ══ Aggregate ══════════════════════════════════════════════════════
+  # One result for every binding.
+  # Branch protection requires this one job instead of every job name, so a
+  # job can be renamed or added without editing the rules. It runs even when
+  # something upstream failed: a job whose dependency failed is
+  # reported as skipped, and a skipped job counts as a pass, so without this
+  # job a broken build would leave its consumers "skipped" and the PR green.
+  # A job skipped by its own `if:` (path gating, the event) is fine; only a
+  # failed or cancelled job fails the gate.
+  # On a pull request it is `!cancelled()`, not `always()`: a superseded run
+  # whose last job insists on running waits for a runner to do so, and holds
+  # the concurrency group the newer run is waiting for.
+  bindings-success:
+    name: Bindings success
+    if: ${{ !cancelled() || github.event_name != 'pull_request' }}
+    needs: [changes, native-lib, native-lib-more, native-jni, mac-native, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4, mac-native-attempt-5, mac-elixir-zig, mac-elixir-zig-attempt-2, mac-elixir-zig-attempt-3, mac-elixir-zig-attempt-4, mac-elixir-zig-attempt-5, mac-python-jvm, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3, mac-python-jvm-attempt-4, mac-python-jvm-attempt-5, linux-native, linux-jvm, windows, elixir-package-compiles-standalone, php-lint, php-audit, python-test, python-lint, python-stubs, python-build-wheels-linux, python-build-wheels-windows, python-build-sdist, python-docker-smoke-test, python-docs, r-cran, ruby-lint, ruby-security, ruby-test, ruby-source-gem, swift-consumer-linux, package-licenses, release-packages, npm-package, bench-marshal]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail when any job failed or was cancelled
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          needs = json.loads(os.environ["NEEDS"])
+          # A job GitHub found no machine for counts as its last attempt.
+          last = {}
+          for k, v in sorted(needs.items()):
+              job = k.partition("-attempt-")[0]
+              if v["result"] != "skipped" or job not in last:
+                  last[job] = v["result"]
+          bad = {k: r for k, r in last.items() if r not in ("success", "skipped")}
+          for k, v in sorted(needs.items()):
+              print(f"{v['result']:>10}  {k}")
+          if bad:
+              raise SystemExit("::error::" + ", ".join(f"{k} {v}" for k, v in sorted(bad.items())))
+          PY

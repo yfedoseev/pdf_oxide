@@ -685,14 +685,29 @@ fn synthesize_catalog_from_pages<R: Read + Seek>(
 ) -> Result<(ObjectRef, Vec<(ObjectRef, Object)>)> {
     // Free object numbers for the objects we invent: above every surviving one.
     //
-    // Both operands come from the file's own object numbering, and this path
+    // The numbers come from the file's own object numbering, and this path
     // runs only on files that are already malformed — so hostile input is
     // guaranteed here rather than merely possible. `max_obj + 1` on a file
     // containing `4294967295 0 obj` panics in debug and wraps in release (no
     // profile sets `overflow-checks`), and the wrapped number then collides
     // with a real object, placing the synthetic page tree on top of it.
+    //
+    // A number the file only NAMES is not free either: a page whose /Contents
+    // points at an object the file lost still names it, and a synthetic
+    // Catalog numbered there would read as that content stream (and the save
+    // would write the number twice). Such numbers are stepped over, not
+    // numbered past: the names are read from raw bytes, where a page's text or
+    // binary data can look like a reference to any number at all.
     let max_obj = xref.all_object_numbers().max().unwrap_or(0);
-    let Some(catalog_num) = max_obj.checked_add(1) else {
+    let named = referenced_object_numbers_above(reader, max_obj);
+    let next_free = |after: u32| -> Option<u32> {
+        let mut n = after.checked_add(1)?;
+        while named.contains(&n) {
+            n = n.checked_add(1)?;
+        }
+        Some(n)
+    };
+    let Some(catalog_num) = next_free(max_obj) else {
         return Err(Error::InvalidPdf(
             "Cannot reconstruct: the file's object numbering leaves no free number \
              for a synthesized Catalog"
@@ -758,7 +773,7 @@ fn synthesize_catalog_from_pages<R: Read + Seek>(
     }
     page_objs.sort_unstable();
     log::info!("Recovery: synthesizing flat /Pages over {} orphan pages", page_objs.len());
-    let Some(pages_num) = max_obj.checked_add(2) else {
+    let Some(pages_num) = next_free(catalog_num) else {
         return Err(Error::InvalidPdf(
             "Cannot reconstruct: the file's object numbering leaves no free number \
              for a synthesized /Pages node"
@@ -794,6 +809,79 @@ fn synthesize_catalog_from_pages<R: Read + Seek>(
             (ObjectRef::new(catalog_num, 0), catalog),
         ],
     ))
+}
+
+/// Every object number above `floor` that an `N G R` indirect reference in the
+/// file names. Scanned over the raw bytes, so it also sees references inside
+/// bodies the reader cannot parse, and text that merely looks like one. A
+/// number past Annex C.2's limit is no object's and is left out.
+pub(crate) fn referenced_object_numbers_above<R: Read + Seek>(
+    reader: &mut R,
+    floor: u32,
+) -> std::collections::HashSet<u32> {
+    // A reference is at most two numbers and `R`; this much carries over
+    // between reads so one split across a chunk edge is still seen.
+    const CARRY: usize = 40;
+    const CHUNK: usize = 1 << 20;
+    let mut named = std::collections::HashSet::new();
+    if reader.seek(SeekFrom::Start(0)).is_err() {
+        return named;
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; CHUNK];
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        scan_references(&buf, |id| {
+            if id > floor && id <= crate::xref::MAX_OBJECT_NUMBER {
+                named.insert(id);
+            }
+        });
+        let keep = buf.len().saturating_sub(CARRY);
+        buf.drain(..keep);
+    }
+    named
+}
+
+/// Calls `found` with the object number of each reference in one buffer.
+fn scan_references(buf: &[u8], mut found: impl FnMut(u32)) {
+    let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0);
+    for (r, &b) in buf.iter().enumerate() {
+        if b != b'R' || r == 0 || !is_ws(buf[r - 1]) {
+            continue;
+        }
+        // Walk back over `<id> <ws> <gen> <ws>` from the R.
+        let mut i = r;
+        while i > 0 && is_ws(buf[i - 1]) {
+            i -= 1;
+        }
+        let gen_end = i;
+        while i > 0 && buf[i - 1].is_ascii_digit() {
+            i -= 1;
+        }
+        if i == gen_end || i == 0 || !is_ws(buf[i - 1]) {
+            continue;
+        }
+        while i > 0 && is_ws(buf[i - 1]) {
+            i -= 1;
+        }
+        let id_end = i;
+        while i > 0 && buf[i - 1].is_ascii_digit() {
+            i -= 1;
+        }
+        if i == id_end {
+            continue;
+        }
+        if let Some(id) = std::str::from_utf8(&buf[i..id_end])
+            .ok()
+            .and_then(|t| t.parse::<u32>().ok())
+        {
+            found(id);
+        }
+    }
 }
 
 /// A minimal `<< /Type /Catalog /Pages ref >>`.
@@ -1111,141 +1199,5 @@ pub fn search_nearby_for_object<R: Read + Seek>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-
-    #[test]
-    fn test_reconstruct_simple_pdf() {
-        let pdf_data = b"%PDF-1.4\n\
-            1 0 obj\n\
-            << /Type /Catalog /Pages 2 0 R >>\n\
-            endobj\n\
-            2 0 obj\n\
-            << /Type /Pages /Count 0 /Kids [] >>\n\
-            endobj\n\
-            trailer\n\
-            << /Root 1 0 R /Size 3 >>\n\
-            startxref\n\
-            0\n\
-            %%EOF";
-
-        let mut cursor = Cursor::new(pdf_data);
-        let result = reconstruct_xref(&mut cursor);
-
-        assert!(result.is_ok());
-        let (xref, trailer, _synthetic) = result.unwrap();
-
-        // Should find objects 1 and 2
-        assert!(xref.contains(1));
-        assert!(xref.contains(2));
-
-        // Trailer should have Root entry
-        if let Some(dict) = trailer.as_dict() {
-            assert!(dict.contains_key("Root"));
-        } else {
-            panic!("Trailer is not a dictionary");
-        }
-    }
-
-    /// Annex C (Table C.1) caps a file at 8,388,607 indirect objects, so a
-    /// larger number before `0 obj` is not an object header: here it is a
-    /// date string's digits followed by the next object's header text. Kept,
-    /// it made every object number up to it part of the file.
-    #[test]
-    fn test_reconstruction_skips_an_object_number_past_the_file_limit() {
-        let pdf_data = b"%PDF-1.4\n\
-            1 0 obj\n\
-            << /Type /Catalog /Pages 2 0 R /M (D:20240102 0 obj\n<< >>) >>\n\
-            endobj\n\
-            2 0 obj\n\
-            << /Type /Pages /Count 0 /Kids [] >>\n\
-            endobj\n\
-            8388607 0 obj\n\
-            << >>\n\
-            endobj\n\
-            trailer\n\
-            << /Root 1 0 R /Size 3 >>\n\
-            %%EOF";
-
-        let (xref, _, _) = reconstruct_xref(&mut Cursor::new(&pdf_data[..])).unwrap();
-        assert!(xref.contains(1) && xref.contains(2));
-        assert!(xref.contains(8_388_607), "the largest object number a file may use is kept");
-        assert!(!xref.contains(20_240_102), "a number past the limit is not an object");
-    }
-
-    /// A file with no cross-reference table whose object headers and
-    /// trailer fall on the scan's window boundaries.
-    fn spanning_windows(headers_at: &[usize], trailer_at: usize) -> Vec<u8> {
-        let mut pdf = b"%PDF-1.4\n".to_vec();
-        let put = |pdf: &mut Vec<u8>, at: usize, bytes: &[u8]| {
-            assert!(pdf.len() < at, "the fixture's parts are in order");
-            pdf.push(b'%');
-            pdf.resize(at - 1, b'.');
-            pdf.push(b'\n');
-            pdf.extend_from_slice(bytes);
-        };
-        let bodies: [&[u8]; 3] = [
-            b"12 0 obj\n<< /Type /Catalog /Pages 13 0 R >>\nendobj\n",
-            b"13 0 obj\n<< /Type /Pages /Kids [14 0 R] /Count 1 >>\nendobj\n",
-            b"14 0 obj % the page\n<< /Type /Page /Parent 13 0 R /MediaBox [0 0 9 9] >>\nendobj\n",
-        ];
-        for (at, body) in headers_at.iter().zip(bodies) {
-            put(&mut pdf, *at, body);
-        }
-        put(&mut pdf, trailer_at, b"trailer\n<< /Size 15 /Root 12 0 R >>\n");
-        // The trailer is not in the last window: the file runs on past the
-        // window it ends.
-        let end = trailer_at + SCAN_OVERLAP + 16;
-        put(&mut pdf, end, b"%%EOF\n");
-        pdf
-    }
-
-    /// The scan reads the file a window at a time; a header or trailer cut
-    /// by a window's end is found once, at its own offset, and a header
-    /// whose number the cut splits is not read as a smaller number.
-    #[test]
-    fn test_reconstruction_finds_what_straddles_its_windows() {
-        let step = SCAN_STEP;
-        let headers = [step - 1, 2 * step - 4, 2 * step + SCAN_OVERLAP - 2];
-        let pdf = spanning_windows(&headers, 3 * step - 3);
-        let (xref, trailer, synthetic) =
-            reconstruct_xref(&mut Cursor::new(&pdf)).expect("reconstructed");
-        assert!(synthetic.is_empty());
-        for (id, at) in [12u32, 13, 14].into_iter().zip(headers) {
-            assert_eq!(xref.get(id).map(|e| e.offset), Some(at as u64), "object {id}");
-        }
-        assert!(!xref.contains(2) && !xref.contains(3) && !xref.contains(4));
-        assert_eq!(
-            trailer
-                .as_dict()
-                .and_then(|d| d.get("Root"))
-                .and_then(|r| r.as_reference()),
-            Some(ObjectRef::new(12, 0))
-        );
-    }
-
-    #[test]
-    fn test_is_catalog() {
-        let mut dict = HashMap::new();
-        dict.insert("Type".to_string(), Object::Name("Catalog".to_string()));
-        let catalog = Object::Dictionary(dict);
-
-        assert!(is_catalog(&catalog));
-
-        let not_catalog = Object::Integer(42);
-        assert!(!is_catalog(&not_catalog));
-    }
-
-    #[test]
-    fn test_reconstruct_no_objects() {
-        let pdf_data = b"%PDF-1.4\n\
-            This is not a valid PDF with objects\n\
-            %%EOF";
-
-        let mut cursor = Cursor::new(pdf_data);
-        let result = reconstruct_xref(&mut cursor);
-
-        assert!(result.is_err());
-    }
-}
+#[path = "_tests/xref_reconstruction__tests.rs"]
+mod tests;

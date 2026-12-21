@@ -29,9 +29,9 @@ fn page(heading: bool) -> Vec<u8> {
 
 fn spans_time(pdf: Vec<u8>) -> (std::time::Duration, usize) {
     let doc = PdfDocument::from_bytes(pdf).unwrap();
-    let start = std::time::Instant::now();
+    let start = common::cost::thread_cpu();
     let spans = doc.extract_spans(0).unwrap();
-    (start.elapsed(), spans.len())
+    (common::cost::thread_cpu().saturating_sub(start), spans.len())
 }
 
 #[test]

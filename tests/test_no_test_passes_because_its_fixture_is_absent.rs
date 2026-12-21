@@ -98,8 +98,8 @@ fn self_skipping_sites(text: &str) -> Vec<usize> {
 }
 
 /// Every test source: the integration tests (with their helper modules)
-/// and the test code of the library — each `src/` file from its first
-/// `#[cfg(test)]` on, the lines before it blanked so line numbers stay
+/// and the test code of the library — a `_tests/` file whole, any other
+/// `src/` file from its first `#[cfg(test)]` on, the lines before it blanked so line numbers stay
 /// true. `src/bin` is left out: a tool that checks its input exists is
 /// doing its job.
 fn test_files() -> Vec<(String, String)> {
@@ -128,7 +128,7 @@ fn test_files() -> Vec<(String, String)> {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            let text = if rel.starts_with("src/") {
+            let text = if rel.starts_with("src/") && !rel.contains("/_tests/") {
                 let mut seen = false;
                 text.lines()
                     .map(|l| {
@@ -158,6 +158,13 @@ fn test_no_new_test_passes_because_its_fixture_is_absent() {
         files.len() > 50,
         "premise: expected many integration tests, found {}",
         files.len()
+    );
+
+    assert!(
+        files
+            .iter()
+            .any(|(rel, text)| rel.contains("/_tests/") && text.contains("#[test]")),
+        "premise: the library's unit tests, in `_tests/`, are read"
     );
 
     let listed: BTreeSet<&str> = NOT_YET_CONVERTED.iter().copied().collect();

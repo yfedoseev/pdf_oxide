@@ -222,7 +222,7 @@ impl TextPostProcessor {
     /// // Ensures spacing is correct around β character
     /// ```
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "inserts spaces by character class (Greek, mathematical symbols); word boundaries come from the glyph positions"
     )]
     pub fn ensure_special_char_spacing(text: &str) -> String {
@@ -329,7 +329,7 @@ impl TextPostProcessor {
     /// assert_eq!(TextPostProcessor::repair_ligatures("Hello!"), "Hello!");
     /// ```
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "rewrites punctuation between lowercase letters as ligatures by spelling; a ligature is recovered from the font mapping"
     )]
     pub fn repair_ligatures(text: &str) -> String {
@@ -720,7 +720,7 @@ impl TextPostProcessor {
     /// suggests code.
     ///
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "inserts spaces at letter-case changes, which is wrong in some language for each case pattern; word boundaries come from the glyph positions"
     )]
     pub fn repair_run_boundary_space(text: &str) -> String {
@@ -775,7 +775,7 @@ impl TextPostProcessor {
     /// like `function`/`return`/`let`/`var`/`const`/`if`/`while`/`for`.
     ///
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "removes spaces around punctuation by pattern; spacing in a listing comes from the glyph positions"
     )]
     pub fn repair_monospace_punctuation_spacing(text: &str) -> String {

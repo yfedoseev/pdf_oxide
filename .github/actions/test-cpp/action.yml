@@ -1,0 +1,100 @@
+name: Test C++
+description: >
+  The checks of C++ on one machine, with the native library already in
+  place. The Linux and Windows jobs and the macOS job run the same steps.
+
+runs:
+  using: composite
+  steps:
+    - name: Install clang tooling
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y clang-format clang-tidy
+      if: runner.os == 'Linux'
+
+    - name: clang-format check (blocking)
+      # clang-format is apt-installed on Linux only (step above); formatting is
+      # platform-independent so the Linux check covers all sources. macOS
+      # runners don't ship clang-format (the unconditional step exited 127).
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        # vendor/ holds third-party headers kept as their authors ship them.
+        files=$(find cpp/include cpp/examples cpp/tests -path cpp/include/pdf_oxide/vendor -prune -o \( -name '*.hpp' -o -name '*.cpp' \) -print)
+        echo "$files" | xargs clang-format --dry-run --Werror --style=file:cpp/.clang-format
+
+    - name: clang-tidy (static analysis)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        for f in cpp/examples/*.cpp cpp/tests/*.cpp; do
+          clang-tidy "$f" --config-file=cpp/.clang-tidy -- \
+            -std=c++17 -Icpp/include -I"${PDF_OXIDE_INCLUDE_DIR:-include}"
+        done
+
+    - name: Configure (CMake)
+      shell: bash
+      run: cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release -DPDF_OXIDE_LIB_DIR="${PDF_OXIDE_LIB_DIR}"
+
+    - name: Build (examples + tests)
+      shell: bash
+      run: cmake --build cpp/build --config Release -j
+
+    - name: Run tests (ctest — includes api-coverage)
+      shell: bash
+      run: ctest --test-dir cpp/build --output-on-failure
+
+    - name: Run example (01_basic_extraction, with assertion)
+      shell: bash
+      run: |
+        set -uo pipefail
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(cpp/build/example_01_basic_extraction)"
+        echo "$OUT"
+        echo "$OUT" | grep -q "Hello pdf_oxide" || { echo "::error::example output missing expected text"; exit 1; }
+
+    - name: Run example (02_html_extraction, with assertion)
+      shell: bash
+      run: |
+        set -uo pipefail
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(cpp/build/example_02_html_extraction)"
+        echo "$OUT"
+        echo "$OUT" | grep -q "HTML OK" || { echo "::error::02_html_extraction missing 'HTML OK'"; exit 1; }
+
+    - name: Run example (03_words_geometry, with assertion)
+      shell: bash
+      run: |
+        set -uo pipefail
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(cpp/build/example_03_words_geometry)"
+        echo "$OUT"
+        echo "$OUT" | grep -q "WORDS OK" || { echo "::error::03_words_geometry missing 'WORDS OK'"; exit 1; }
+
+    - name: Run example (04_tables_extraction, with assertion)
+      shell: bash
+      run: |
+        set -uo pipefail
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(cpp/build/example_04_tables_extraction)"
+        echo "$OUT"
+        echo "$OUT" | grep -q "TABLES OK" || { echo "::error::04_tables_extraction missing 'TABLES OK'"; exit 1; }
+
+    # Sanitizer lane: compile the api-coverage test with ASan+UBSan and run it.
+    # Catches memory/lifetime bugs at the C-ABI boundary that clang-tidy misses
+    # (e.g. a heap-buffer-overflow from freeing a byte buffer as a C string).
+    # detect_leaks=0 — leaks inside the Rust cdylib are out of this wrapper's scope.
+    - name: ASan + UBSan (api-coverage test)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -uo pipefail
+        c++ -std=c++17 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
+          -Icpp/include -I"${PDF_OXIDE_INCLUDE_DIR}" \
+          cpp/tests/test_api_coverage.cpp -L"${PDF_OXIDE_LIB_DIR}" -lpdf_oxide -o /tmp/cov_asan
+        LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}" \
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+          /tmp/cov_asan

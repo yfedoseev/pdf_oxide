@@ -1,0 +1,33 @@
+name: Build a release target
+description: >
+  What the release builds for one target, with its own steps.
+
+inputs:
+  target:
+    description: Rust target.
+    required: true
+  jobs:
+    description: Release jobs to run the build steps of.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Build as the release does
+      shell: bash
+      env:
+        JOBS: ${{ inputs.jobs }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        for job in $JOBS; do
+          case "$job" in
+            build-binaries)    steps=("Build binaries") ;;
+            build-native-libs) steps=("Build cdylib + staticlib") ;;
+            build-java-native) steps=("Build pdf_oxide_jni cdylib") ;;
+          esac
+          if [ "$job" = build-native-libs ] && [ "$RUNNER_OS" = Linux ]; then
+            steps+=("Shrink staticlib")
+          fi
+          uv run --no-project --with pyyaml==6.0.3 python scripts/run_release_steps.py \
+            "$job" --matrix "target=$TARGET" "${steps[@]}"
+        done

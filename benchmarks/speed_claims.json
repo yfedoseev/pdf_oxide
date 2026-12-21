@@ -1,5 +1,5 @@
 {
-  "about": "The speed ratios against PyMuPDF that README.md states, each with the method and the corpus it was measured on. scripts/check_speed_claim.py re-measures them and fails a release when one is not met; a README sentence quoting a ratio must match an entry here.",
+  "about": "The speed ratios against PyMuPDF that README.md states, each with the method and the corpus it was measured on. scripts/check_speed_claim.py re-measures them and fails when one is not met (run by hand: no workflow runs it); a README sentence quoting a ratio must match an entry here.",
   "corpus": {
     "name": "veraPDF-corpus",
     "url": "https://github.com/veraPDF/veraPDF-corpus",

@@ -18,7 +18,7 @@ from your `Podfile` (no Trunk account required, works indefinitely):
 ```ruby
 # Podfile
 pod 'PdfOxide', :podspec =>
-  'https://github.com/yfedoseev/pdf_oxide/releases/download/v0.3.79/PdfOxide.podspec'
+  'https://github.com/yfedoseev/pdf_oxide/releases/download/v0.3.80/PdfOxide.podspec'
 ```
 
 The pod vendors a prebuilt `PdfOxide.xcframework` (the Rust native static lib),
@@ -181,5 +181,5 @@ objc/
 
 ### Verification (CI — same set as every binding)
 
-`.github/workflows/objc.yml` on macOS: build cdylib → `make build` (clang/ARC) →
+`.github/workflows/bindings.yml` (the `objc-*` jobs) on macOS: build cdylib → `make build` (clang/ARC) →
 run `test_api_coverage` (api-coverage) → run example with an output assertion.

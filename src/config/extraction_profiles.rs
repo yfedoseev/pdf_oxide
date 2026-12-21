@@ -88,7 +88,7 @@ pub struct ExtractionProfile {
     ///
     /// **Not read by the extractor; setting it has no effect.**
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "no extraction code reads it; word gaps come from the `TJ` offset threshold and the page geometry, so setting it has no effect"
     )]
     pub space_threshold_em_ratio: f32,
@@ -97,7 +97,7 @@ pub struct ExtractionProfile {
     ///
     /// **Not read by the extractor; setting it has no effect.**
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "no extraction code reads it; word gaps come from the `TJ` offset threshold and the page geometry, so setting it has no effect"
     )]
     pub space_char_multiplier: f32,
@@ -113,7 +113,7 @@ pub struct ExtractionProfile {
     /// **Not implemented; setting it has no effect.** Choose a profile with
     /// [`ExtractionProfile::for_document_type`].
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "the detection it names is not implemented, so setting it has no effect"
     )]
     pub enable_document_type_detection: bool,
@@ -123,7 +123,7 @@ pub struct ExtractionProfile {
     /// **Not implemented; setting it has no effect.** Word gaps are decided
     /// from geometry and `TJ` offsets, not from what the text looks like.
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "the detection it names is not implemented, so setting it has no effect"
     )]
     pub enable_email_detection: bool,
@@ -133,7 +133,7 @@ pub struct ExtractionProfile {
     /// **Not implemented; setting it has no effect.** A smaller, raised run
     /// takes the same word-gap rule as any other.
     #[deprecated(
-        since = "0.3.79",
+        since = "0.3.80",
         note = "the detection it names is not implemented, so setting it has no effect"
     )]
     pub enable_citation_detection: bool,
@@ -334,47 +334,5 @@ impl ExtractionProfile {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_profile_creation() {
-        assert_eq!(ExtractionProfile::CONSERVATIVE.name, "Conservative (Default)");
-        assert_eq!(ExtractionProfile::ACADEMIC.name, "Academic");
-        assert_eq!(ExtractionProfile::POLICY.name, "Policy");
-    }
-
-    #[test]
-    fn test_profiles_by_document_type() {
-        assert_eq!(
-            ExtractionProfile::for_document_type(DocumentType::Academic),
-            ExtractionProfile::ACADEMIC
-        );
-        assert_eq!(
-            ExtractionProfile::for_document_type(DocumentType::Policy),
-            ExtractionProfile::POLICY
-        );
-    }
-
-    /// Email, citation and document-type detection are not implemented, so
-    /// a profile that switches one on promises a behaviour that never runs.
-    #[test]
-    #[allow(deprecated)] // reads the deprecated switches on purpose
-    fn test_no_built_in_profile_switches_on_an_unimplemented_detection() {
-        for name in ExtractionProfile::all_profiles() {
-            let p = ExtractionProfile::by_name(name).unwrap();
-            assert!(
-                !p.enable_email_detection
-                    && !p.enable_citation_detection
-                    && !p.enable_document_type_detection,
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_profile_by_name() {
-        assert!(ExtractionProfile::by_name("Academic").is_some());
-        assert!(ExtractionProfile::by_name("InvalidProfile").is_none());
-    }
-}
+#[path = "_tests/extraction_profiles__tests.rs"]
+mod tests;

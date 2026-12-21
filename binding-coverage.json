@@ -6,12 +6,12 @@
    "report": "lcov.info"
   },
   "ruby": {
-   "workflow": "ruby.yml",
+   "workflow": "bindings.yml",
    "report": "ruby/coverage/lcov.info",
    "producer": "ruby/spec/spec_helper.rb"
   },
   "python": {
-   "workflow": "ci.yml",
+   "workflow": "bindings.yml",
    "report": "coverage-python.xml"
   },
   "node": {
@@ -27,12 +27,12 @@
    "report": "coverage-csharp.cobertura.xml"
   },
   "java": {
-   "workflow": "ci.yml",
+   "workflow": "bindings.yml",
    "report": "java/target/site/jacoco/jacoco.xml",
    "producer": "java/pom.xml"
   },
   "php": {
-   "workflow": "php.yml",
+   "workflow": "bindings.yml",
    "report": "php/coverage/clover.xml"
   }
  },

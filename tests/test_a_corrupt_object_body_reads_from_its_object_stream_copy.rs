@@ -48,6 +48,42 @@ fn test_a_corrupt_page_body_is_read_from_its_object_stream_copy_on_the_first_rea
     assert_eq!(doc.extract_text(0).unwrap().trim(), "Packed");
 }
 
+/// `count` pages whose own definitions are all cut short, each with a whole
+/// copy in one object stream.
+fn pdf_with_damaged_pages(count: usize) -> Vec<u8> {
+    let (mut header, mut bodies, mut kids) = (String::new(), String::new(), String::new());
+    for i in 0..count {
+        header.push_str(&format!("{} {} ", 10 + i, bodies.len()));
+        bodies
+            .push_str(&format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 {}] >> ", 300 + i));
+        kids.push_str(&format!("{} 0 R ", 10 + i));
+    }
+    let mut out = String::from("%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    out.push_str(&format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {count} >>\nendobj\n"));
+    out.push_str(&format!(
+        "6 0 obj\n<< /Type /ObjStm /N {count} /First {} /Length {} >>\nstream\n{header}{bodies}\nendstream\nendobj\n",
+        header.len(),
+        header.len() + bodies.len()
+    ));
+    for i in 0..count {
+        out.push_str(&format!("{} 0 obj\n<< /Type /Page /Ann n\nendobj\n", 10 + i));
+    }
+    out.push_str("trailer\n<< /Root 1 0 R >>\n%%EOF\n");
+    out.into_bytes()
+}
+
+#[test]
+fn test_every_damaged_page_is_read_from_its_copy_however_many_there_are() {
+    let doc = PdfDocument::from_bytes(pdf_with_damaged_pages(40)).unwrap();
+    assert_eq!(doc.page_count().unwrap(), 40);
+    for page in 0..40 {
+        let size = doc
+            .get_page_media_box(page)
+            .unwrap_or_else(|e| panic!("page {page}: {e}"));
+        assert_eq!(size.3 as usize, 300 + page, "page {page} is its own copy");
+    }
+}
+
 #[test]
 fn test_a_saved_document_reads_the_page_the_original_reads() {
     let original = PdfDocument::from_bytes(pdf()).unwrap();

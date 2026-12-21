@@ -117,7 +117,10 @@ download_file() {
         # 429/5xx/timeouts. Without these, a hiccup wrote the error page into
         # det.onnx/rec.onnx, the step "succeeded", and ort later failed to load
         # the bogus model so OCR silently fell back to empty text.
-        curl -fL --retry 5 --retry-delay 3 --retry-all-errors --max-time 600 \
+        # No --retry-delay: curl then waits as long as the server's Retry-After
+        # says, or twice as long each time. A fixed three seconds asked a server
+        # answering "too many requests" five more times in a quarter of a minute.
+        curl -fL --retry 8 --retry-all-errors --max-time 600 \
             --progress-bar "$url" -o "$output" || {
             echo -e "${RED}ERROR: download failed for $name${NC}"
             rm -f "$output"

@@ -80,7 +80,17 @@ fn test_every_workflow_that_consumes_an_ffi_artifact_asks_for_one() {
         if path.extension().is_none_or(|e| e != "yml") {
             continue;
         }
-        let text = std::fs::read_to_string(&path).expect("read workflow");
+        let mut text = std::fs::read_to_string(&path).expect("read workflow");
+        // The steps of this repository's own actions are the workflow's too.
+        let own: Vec<String> = text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("uses: ./.github/actions/"))
+            .map(|name| format!(".github/actions/{}/action.yml", name.trim()))
+            .collect();
+        for action in own {
+            text += &std::fs::read_to_string(repo().join(&action))
+                .unwrap_or_else(|e| panic!("cannot read {action}: {e}"));
+        }
 
         // Does this workflow use a built FFI artifact of *this* crate?
         let consumes = ["libpdf_oxide.so", "libpdf_oxide.a", "libpdf_oxide.dylib"]

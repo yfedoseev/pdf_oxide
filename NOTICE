@@ -25,8 +25,8 @@ Cargo.lock and the per-binding package manifests).
 Adobe CMap and character-collection data
 --------------------------------------------------------------------------------
 
-The predefined CMap table (src/fonts/predefined_cmaps.bin) and the CID to
-Unicode tables (src/fonts/cid_mappings/adobe_{japan1,gb1,cns1,korea1,kr}.rs)
+The predefined CMap table (src/fonts/predefined_cmaps.bin.br) and the CID to
+Unicode tables (src/fonts/cid_mappings/adobe_{japan1,gb1,cns1,korea1,kr}.bin)
 are generated from Adobe's
 cmap-resources (https://github.com/adobe-type-tools/cmap-resources) and
 mapping-resources-pdf (https://github.com/adobe-type-tools/mapping-resources-pdf)

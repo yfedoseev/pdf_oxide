@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   validate-changelog:
-    if: ${{ github.actor != 'dependabot[bot]' }}
+    if: ${{ github.triggering_actor != 'dependabot[bot]' }}
     name: Validate CHANGELOG for Cargo.toml version
     timeout-minutes: 10
     runs-on: ubuntu-latest

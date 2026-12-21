@@ -16,7 +16,7 @@ Published to [Hex.pm](https://hex.pm/) as `pdf_oxide`:
 # mix.exs
 def deps do
   [
-    {:pdf_oxide, "~> 0.3.79"}
+    {:pdf_oxide, "~> 0.3.80"}
   ]
 end
 ```
@@ -146,6 +146,6 @@ elixir/
 
 ### Verification (CI — same set as every binding)
 
-`.github/workflows/elixir.yml` on Linux + macOS: build cdylib → OTP/Elixir →
+`.github/workflows/bindings.yml` (the `elixir-*` jobs) on Linux + macOS: build cdylib → OTP/Elixir →
 `mix compile` (builds the NIF) → `mix test` (api-coverage) → run example with an
 output assertion.

@@ -80,8 +80,7 @@ fn cost(lines: usize, tries: usize) -> Duration {
 
 #[test]
 fn test_snapping_rows_with_a_script_on_every_line_is_linear() {
-    let small = cost(60, 3);
-    let large = cost(480, 1);
+    let (small, large) = common::cost::least_costs(|| cost(60, 1), || cost(480, 1));
     // Linear work: about 8x. Quadratic work: about 64x.
     let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
     assert!(

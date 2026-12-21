@@ -28,10 +28,11 @@
 //! ## Why this test measures a ratio and not a duration
 //!
 //! A wall-clock ceiling is machine-dependent and flaky, and a fast machine
-//! hides a quadratic. A ratio is neither: doubling the page count doubles
-//! linear work and **quadruples** quadratic work, so a threshold of 3 sits
-//! between them with margin on both sides and needs no reference machine. It
-//! holds for anything up to about `n^1.58`.
+//! hides a quadratic. A ratio is neither: eight times the pages is eight times
+//! linear work and **sixty-four** times quadratic work, so a threshold of 20
+//! sits between them and needs no reference machine. Twice the pages left too
+//! little room: linear work doubles and quadratic work quadruples, and a
+//! machine that slows down for a few seconds makes up the difference.
 //!
 //! The fixture is synthetic (CONTRIBUTING §2) and is the shape that reproduces:
 //! one `/Pages` node, a flat `/Kids`, one short text run per page.
@@ -39,6 +40,7 @@
 mod common;
 
 use pdf_oxide::PdfDocument;
+use std::time::Duration;
 
 /// `pages` pages under a single `/Pages` node with a flat `/Kids` array.
 ///
@@ -94,7 +96,7 @@ fn flat_kids_document(pages: usize) -> Vec<u8> {
 
 /// Extract every page, returning the elapsed time and the total characters, so
 /// a fix that got fast by producing nothing is visible.
-fn extract_all(pages: usize) -> (u128, usize) {
+fn extract_all(pages: usize) -> (Duration, usize) {
     let doc = PdfDocument::from_bytes(flat_kids_document(pages)).expect("fixture parses");
     // The page-reading pass runs on worker threads of its own, so the process's
     // CPU time is what the extraction cost, not the calling thread's.
@@ -103,13 +105,14 @@ fn extract_all(pages: usize) -> (u128, usize) {
     for p in 0..pages {
         chars += doc.extract_text(p).map(|s| s.len()).unwrap_or(0);
     }
-    (common::cost::process_cpu().saturating_sub(t).as_millis(), chars)
+    (common::cost::process_cpu().saturating_sub(t), chars)
 }
 
 const SMALL: usize = 600;
-const LARGE: usize = 1200;
+const LARGE: usize = 4800;
 
-/// **The gate.** Twice the pages must not cost far more than twice the time.
+/// **The gate.** Eight times the pages must not cost far more than eight times
+/// the time.
 #[test]
 fn test_extraction_cost_is_linear_in_page_count() {
     // Warm the process: the first run pays for lazily initialised tables that
@@ -117,37 +120,39 @@ fn test_extraction_cost_is_linear_in_page_count() {
     // would inflate the ratio.
     let _ = extract_all(20);
 
-    // Each arm is the fastest of three runs. One wall-clock sample is at the
-    // mercy of whatever else the machine runs — a parallel test suite put one
-    // arm at 3x on a linear build — while the fastest run of quadratic work is
-    // still quadratic.
-    let best = |pages| {
-        (0..3)
-            .map(|_| extract_all(pages))
-            .min_by_key(|(ms, _)| *ms)
-            .expect("three runs")
-    };
-    let (small_ms, small_chars) = best(SMALL);
-    let (large_ms, large_chars) = best(LARGE);
+    let (mut small_chars, mut large_chars) = (0, 0);
+    let (small, large) = common::cost::least_costs(
+        || {
+            let (cost, chars) = extract_all(SMALL);
+            small_chars = chars;
+            cost
+        },
+        || {
+            let (cost, chars) = extract_all(LARGE);
+            large_chars = chars;
+            cost
+        },
+    );
 
     assert!(
-        small_chars > 0 && large_chars > 2 * small_chars - SMALL * 2,
+        small_chars > 0 && large_chars >= LARGE / SMALL * small_chars,
         "the fixture stopped producing text ({small_chars} then {large_chars}); \
          a cost test whose document extracts nothing measures nothing"
     );
     assert!(
-        small_ms >= 5,
-        "the {SMALL}-page arm took {small_ms} ms, too little to divide by. \
+        small >= Duration::from_millis(5),
+        "the {SMALL}-page arm took {small:?}, too little to divide by. \
          Raise SMALL until it does not."
     );
 
-    let ratio = large_ms as f64 / small_ms as f64;
+    let ratio = large.as_secs_f64() / small.as_secs_f64();
     assert!(
-        ratio < 3.0,
-        "doubling the page count multiplied the cost by {ratio:.2} \
-         ({small_ms} ms for {SMALL} pages, {large_ms} ms for {LARGE} pages). \
-         Linear work doubles and quadratic work quadruples, so this is \
-         quadratic in the page count: something per page is resolving the \
-         page tree, and this fixture's /Kids array is flat."
+        ratio < 20.0,
+        "{} times the pages multiplied the cost by {ratio:.1} \
+         ({small:?} for {SMALL} pages, {large:?} for {LARGE} pages). \
+         Linear work grows by as much as the pages and quadratic work by its \
+         square, so this is quadratic in the page count: something per page \
+         is resolving the page tree, and this fixture's /Kids array is flat.",
+        LARGE / SMALL
     );
 }

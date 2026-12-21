@@ -1,0 +1,170 @@
+name: Build the FIPS library of one target
+description: >
+  One build of the library with the FIPS module, and what the npm, NuGet and Go
+  packages take from it, uploaded.
+
+inputs:
+  target:
+    description: Rust target.
+    required: true
+  prebuild_dir:
+    description: Directory of the npm prebuild.
+    required: true
+  node_arch:
+    description: The addon's architecture, as Node.js names it.
+    required: true
+  rid:
+    description: .NET runtime identifier.
+    required: true
+  lib_name:
+    description: File name of the shared library.
+    required: true
+  go_dir:
+    description: Directory of the Go library.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # Another target's files are not this one's.
+    - name: Start clean
+      shell: bash
+      run: rm -rf lib js/build staging staging-go
+
+    - name: Build FIPS Rust libs
+      id: build
+      shell: bash
+      env:
+        INPUT_TARGET: ${{ inputs.target }}
+      run: cargo rustc --release --lib --crate-type cdylib --crate-type staticlib --target ${INPUT_TARGET} --no-default-features --features fips,icc
+
+    - name: Stage staticlib for node-gyp
+      shell: bash
+      env:
+        INPUT_TARGET: ${{ inputs.target }}
+      run: |
+        set -euo pipefail
+        mkdir -p lib
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          cp target/${INPUT_TARGET}/release/pdf_oxide.lib lib/
+        else
+          cp target/${INPUT_TARGET}/release/libpdf_oxide.a lib/
+        fi
+
+    - name: Merge aws-lc-fips crypto lib into pdf_oxide.lib (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        INPUT_TARGET: ${{ inputs.target }}
+      run: |
+        # aws-lc-fips-sys on Windows compiles a separate crypto static lib.
+        # The Rust staticlib references its symbols but does not bundle them.
+        # Use lib.exe to merge so node-gyp/MSBuild can resolve them.
+        $target = "$env:INPUT_TARGET"
+        $fipsLib = Get-ChildItem -Recurse `
+            -Path "target\$target\release\build" `
+            -Filter "aws_lc_fips_*_crypto.lib" `
+            -ErrorAction SilentlyContinue |
+          Select-Object -First 1 -ExpandProperty FullName
+        if (-not $fipsLib) {
+          Write-Host "aws_lc_fips_*_crypto.lib not found under target\$target\release\build; skipping merge"
+          exit 0
+        }
+        Write-Host "Merging FIPS lib: $fipsLib"
+        $libExe = Get-ChildItem -Recurse `
+            -Path "C:\Program Files\Microsoft Visual Studio" `
+            -Filter "lib.exe" -ErrorAction SilentlyContinue |
+          Where-Object { $_.FullName -match "HostX64\\x64\\lib\.exe" } |
+          Select-Object -First 1 -ExpandProperty FullName
+        if (-not $libExe) { Write-Error "lib.exe not found in VS installation"; exit 1 }
+        & $libExe /nologo /OUT:lib\pdf_oxide_merged.lib lib\pdf_oxide.lib $fipsLib
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Move-Item -Force lib\pdf_oxide_merged.lib lib\pdf_oxide.lib
+        Write-Host "Merged lib size: $((Get-Item lib\pdf_oxide.lib).Length) bytes"
+
+    - name: Install npm dependencies
+      working-directory: js
+      shell: bash
+      run: npm install --ignore-scripts
+
+    - name: Build native NAPI addon with node-gyp
+      working-directory: js
+      shell: bash
+      env:
+        INPUT_NODE_ARCH: ${{ inputs.node_arch }}
+      run: npx node-gyp rebuild --arch=${INPUT_NODE_ARCH}
+
+    - name: Stage prebuild
+      shell: bash
+      env:
+        INPUT_PREBUILD_DIR: ${{ inputs.prebuild_dir }}
+      run: |
+        set -euo pipefail
+        mkdir -p js/prebuilds/${INPUT_PREBUILD_DIR}
+        cp js/build/Release/pdf_oxide.node \
+           js/prebuilds/${INPUT_PREBUILD_DIR}/pdf_oxide.node
+
+    - name: Upload the npm prebuild
+      uses: ./.github/actions/upload-artifact-retry
+      with:
+        name: pdf_oxide_fips-npm-prebuild-${{ inputs.prebuild_dir }}
+        path: js/prebuilds/${{ inputs.prebuild_dir }}/
+        retention-days: 30
+
+    - name: Stage RID-specific lib
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      shell: bash
+      env:
+        INPUT_RID: ${{ inputs.rid }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_LIB_NAME: ${{ inputs.lib_name }}
+      run: |
+        set -euo pipefail
+        mkdir -p staging/runtimes/${INPUT_RID}/native
+        cp target/${INPUT_TARGET}/release/${INPUT_LIB_NAME} \
+           staging/runtimes/${INPUT_RID}/native/
+
+    - name: Upload the NuGet runtime
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      uses: ./.github/actions/upload-artifact-retry
+      with:
+        name: pdf_oxide_fips-nuget-runtime-${{ inputs.rid }}
+        path: staging/runtimes/${{ inputs.rid }}/
+        retention-days: 30
+
+    # Strip the per-object LLVM bitcode (.llvmbc / __LLVM,__bitcode) and
+    # DWARF, as release.yml does for the non-FIPS Go libs. Go 1.26's cgo
+    # refuses an archive in #cgo LDFLAGS that carries an LTO section
+    # ("disallowed LTO section .llvmbc"), so an unstripped lib failed the
+    # bundle smoke test. MSVC .lib is left as is (no binutils on Windows),
+    # as in release.yml.
+    - name: Shrink staticlib
+      if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os != 'Windows' }}
+      shell: bash
+      env:
+        INPUT_TARGET: ${{ inputs.target }}
+      run: bash scripts/shrink-staticlib.sh "target/${INPUT_TARGET}/release/libpdf_oxide.a" "${INPUT_TARGET}"
+
+    - name: Stage go-fips lib
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      shell: bash
+      env:
+        INPUT_GO_DIR: ${{ inputs.go_dir }}
+        INPUT_TARGET: ${{ inputs.target }}
+      run: |
+        set -euo pipefail
+        mkdir -p staging-go/${INPUT_GO_DIR}
+        # On Windows, MSVC produces pdf_oxide.lib; on Unix, libpdf_oxide.a.
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          cp target/${INPUT_TARGET}/release/pdf_oxide.lib staging-go/${INPUT_GO_DIR}/
+        else
+          cp target/${INPUT_TARGET}/release/libpdf_oxide.a staging-go/${INPUT_GO_DIR}/
+        fi
+
+    - name: Upload the Go library
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      uses: ./.github/actions/upload-artifact-retry
+      with:
+        name: pdf_oxide_fips-go-${{ inputs.go_dir }}
+        path: staging-go/${{ inputs.go_dir }}/
+        retention-days: 30

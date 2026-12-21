@@ -21,7 +21,7 @@ sbt's `%%` (which resolves the `_3` suffix → `pdf-oxide-scala_3`):
 
 ```scala
 // build.sbt
-libraryDependencies += "fyi.oxide" %% "pdf-oxide-scala" % "0.3.79"
+libraryDependencies += "fyi.oxide" %% "pdf-oxide-scala" % "0.3.80"
 ```
 
 The JNI native library (`libpdf_oxide_jni`) comes through the Java artifact.
@@ -133,6 +133,6 @@ scala/
 
 ### Verification (CI)
 
-`.github/workflows/scala.yml` on Linux + macOS: build the JNI cdylib → install
+`.github/workflows/bindings.yml` (the `scala-*` jobs) on Linux + macOS: build the JNI cdylib → install
 the Java binding to local Maven → JDK 17 + sbt → scalafmt check → `sbt test`
 (api-coverage) → run example with an output assertion.

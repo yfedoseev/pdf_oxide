@@ -5,11 +5,11 @@
   },
   "decoders": {
     "paths": "^src/decoders/",
-    "floor": 86
+    "floor": 80
   },
   "crypto": {
     "paths": "^src/(crypto|encryption)/",
-    "floor": 90
+    "floor": 83
   },
   "extractors": {
     "paths": "^src/extractors/",

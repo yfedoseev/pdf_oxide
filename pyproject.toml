@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pdf_oxide"
-version = "0.3.79"
+version = "0.3.80"
 description = "The fastest Python PDF library — median 0.8 ms per document and 5× faster than the industry leaders on 3,830 conformance and regression PDFs, all of which pass. Text extraction, Markdown/HTML conversion, PDF creation and editing."
 readme = "python/README.md"
 requires-python = ">=3.11"
@@ -202,7 +202,7 @@ lint = { composite = [
 # `pdm run stub_gen`.
 stub_gen = "uvx rylai -o python/pdf_oxide/"
 
-# basedpyright — stricter pyright fork. CI-enforced (see .github/workflows/python.yml).
+# basedpyright — stricter pyright fork. CI-enforced (see .github/workflows/bindings.yml).
 # The auto-generated pdf_oxide.pyi is produced by rylai upstream and
 # unavoidably types some pyo3 surfaces with `Any` (e.g.
 # context-manager __enter__/__exit__ objects). We silence that subset

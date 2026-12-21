@@ -29,7 +29,7 @@ fn cost(conditionals: usize, runs: usize) -> Duration {
 
 #[test]
 fn test_compiling_conditionals_costs_linear_time() {
-    let (single, quadruple) = (cost(20_000, 3), cost(80_000, 3));
+    let (single, quadruple) = common::cost::least_costs(|| cost(20_000, 1), || cost(80_000, 1));
     let ratio = quadruple.as_secs_f64() / single.as_secs_f64().max(1e-6);
     assert!(
         ratio < 8.0 || quadruple < Duration::from_millis(50),

@@ -1,0 +1,275 @@
+name: Test Node.js
+description: >
+  The checks of Node.js on one machine, with the native library already in
+  place. The Linux and Windows jobs and the macOS job run the same steps.
+
+inputs:
+  version:
+    description: Version of the language.
+    required: true
+  os:
+    description: Runner label.
+    required: true
+  coverage:
+    description: true to measure and upload coverage.
+    required: false
+    default: ''
+  codecov_token:
+    description: Codecov token.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    # Another version's modules and addon are not this one's.
+    - name: Start from the checkout
+      shell: bash
+      run: git -c core.longpaths=true clean -qffdx js examples/javascript
+
+
+    - name: Set up Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: ${{ inputs.version }}
+
+    - name: Stage staticlib for node-gyp
+      shell: bash
+      env:
+        INPUT_OS: ${{ inputs.os }}
+      run: |
+        mkdir -p lib
+        case "${INPUT_OS}" in
+          ubuntu-latest)
+            cp target/release/libpdf_oxide.a lib/
+            ;;
+          macos-latest)
+            cp target/release/libpdf_oxide.a lib/
+            ;;
+          windows-latest)
+            cp target/release/pdf_oxide.lib lib/
+            ;;
+        esac
+
+    - name: Install dependencies
+      working-directory: js
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: npm install --ignore-scripts
+
+    - name: TypeScript type check
+      working-directory: js
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: npx tsc --noEmit
+
+    # Build lib/ on every OS via the canonical build (tsc + fix-esm-imports).
+    # `lib/*.js` is gitignored and generated, and the test/example steps below
+    # import the package through it, so it must exist on macOS/Windows too —
+    # not just Linux. Bare `tsc` is NOT enough: the source uses extensionless
+    # relative imports, and `fix-esm-imports.js` rewrites them to explicit
+    # `.js` paths that Node's ESM resolver requires at runtime. publint /
+    # arethetypeswrong also need these real .js + .d.ts files that
+    # package.json's `main` / `types` / `exports` entries point at.
+    - name: Build lib/ (tsc + ESM import fixups)
+      working-directory: js
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: npm run build:ts
+
+    # Biome v2 replaces eslint + prettier with a single Rust-core tool.
+    - name: Biome lint+format check
+      if: inputs.os == 'ubuntu-latest'
+      working-directory: js
+      # Pinned to the version js/biome.json is written for, like every
+      # other lint tool: `@latest` let a new Biome
+      # release change the rules a pull request is judged by.
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: npx --yes @biomejs/biome@2.6.8 ci .
+
+    # publint — validates package.json so the published tarball works in every module system.
+    - name: publint
+      if: inputs.os == 'ubuntu-latest'
+      working-directory: js
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: npx --yes publint
+
+    # @arethetypeswrong/cli — checks that types resolve for every
+    # exports condition. Ignored rules (all node10-specific):
+    # - cjs-resolves-to-esm — our package is ESM-only
+    #   (`"type": "module"`, `engines.node: >=18`); the node 10 CJS
+    #   resolver is the only path that can even hit this.
+    # - no-resolution / internal-resolution-error — the ESM subpath
+    #   exports (`./builders`, `./managers`, `./errors`) don't
+    #   simulate cleanly under node10's CJS resolver. Same
+    #   justification.
+    #
+    # This tolerates ONLY one specific upstream attw crash, not arbitrary
+    # attw failures — a real types-vs-runtime regression still fails CI.
+    # The crash: attw's `extractTarball` (@arethetypeswrong/core
+    # createPackage.js) does
+    # `new Gunzip((chunk) => (unzipped = chunk)).push(tgz, true)`, keeping
+    # only the LAST fflate gunzip chunk. Any package whose *decompressed*
+    # tarball spans multiple fflate chunks (ours is ~1.16 MB / 118 files of
+    # legit .js + .d.ts) ends with an empty final chunk, so `untar` sees no
+    # files and attw aborts with exactly:
+    # "Cannot read properties of undefined (reading 'filename')".
+    # Reproduced against every attw 0.15.0–0.18.2 — no version to pin, and
+    # the package can't be shrunk (no maps/tests/source shipped; all real
+    # API surface). It "used to work" only while the package fit one chunk.
+    # We swallow ONLY that exact signature; any other non-zero exit (i.e. a
+    # genuine export/type problem) still fails the job, as do all other
+    # Node-binding gates. Drop this wrapper once attw fixes chunk handling.
+    - name: arethetypeswrong (types vs runtime)
+      if: inputs.os == 'ubuntu-latest'
+      working-directory: js
+      shell: bash
+      run: |
+        set +e
+        out="$(npx --yes @arethetypeswrong/cli --pack . \
+          --ignore-rules cjs-resolves-to-esm no-resolution internal-resolution-error 2>&1)"
+        rc=$?
+        printf '%s\n' "$out"
+        if [ "$rc" -eq 0 ]; then
+          exit 0
+        fi
+        if printf '%s' "$out" | grep -qF "Cannot read properties of undefined (reading 'filename')"; then
+          echo "::warning::attw hit the known upstream tarball-extraction bug (multi-chunk gunzip drops files); tolerated — see the comment above this step in ci.yml."
+          exit 0
+        fi
+        echo "::error::attw reported a real types-vs-runtime problem (not the known upstream crash)."
+        exit "$rc"
+
+    # npm audit fails on high+ severity transitive vulns.
+    - name: npm audit (prod deps, high severity)
+      if: inputs.os == 'ubuntu-latest'
+      working-directory: js
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: npm audit --omit=dev --audit-level=high
+
+    - name: Build native addon with node-gyp
+      working-directory: js
+      shell: bash
+      run: |
+        npx node-gyp rebuild
+        ls -la build/Release/pdf_oxide.node
+
+    # Stage the freshly-built addon into the per-OS prebuilds dir the package
+    # resolves at runtime (linux-x64 / darwin-arm64 / win32-x64). This must
+    # run BEFORE the tests below: the compiled lib/ loads the native addon
+    # from prebuilds/, so the lib-backed tests (core-parity, readme-quickstart)
+    # can only load it once it's staged here — on every OS, not just Linux.
+    - name: Stage node-gyp build as prebuilt
+      working-directory: js
+      shell: bash
+      run: |
+        dir="prebuilds/$(node -e "process.stdout.write(process.platform + '-' + process.arch)")"
+        mkdir -p "$dir"
+        cp build/Release/pdf_oxide.node "$dir/pdf_oxide.node"
+        ls -la "$dir"
+
+    - name: Run Node.js tests
+      if: ${{ inputs.coverage != 'true' }}
+      working-directory: js
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: npm test
+
+    # lib/ is rebuilt with source maps so the report names the TypeScript
+    # sources (src/..., made repository-relative below), and the file list
+    # is the one `npm test` runs (its script minus `node --test`).
+    - name: Run Node.js tests with coverage (Linux, Node 22)
+      if: ${{ inputs.coverage == 'true' }}
+      working-directory: js
+      shell: bash
+      run: |
+        set -euo pipefail
+        npx tsc --sourceMap
+        node scripts/fix-esm-imports.js
+        files="$(node -p "require('./package.json').scripts.test.replace(/^node --test /, '')")"
+        # shellcheck disable=SC2086 # the file list is meant to split
+        node --test --enable-source-maps --experimental-test-coverage \
+          --test-coverage-exclude='tests/**' \
+          --test-reporter=spec --test-reporter-destination=stdout \
+          --test-reporter=lcov --test-reporter-destination=lcov.info \
+          $files
+        grep -q '^SF:src/' lcov.info || { echo "ASSERT FAILED: the coverage report names no src/ file"; exit 1; }
+        sed -i 's|^SF:src/|SF:js/src/|' lcov.info
+
+    - name: Check the Node.js coverage report
+      if: ${{ inputs.coverage == 'true' }}
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: python3 scripts/check_coverage_report.py js/lcov.info js/src/
+
+    - name: Upload Node.js coverage to Codecov
+      if: ${{ inputs.coverage == 'true' }}
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      with:
+        files: js/lcov.info
+        flags: node
+        token: ${{ inputs.codecov_token }}
+        fail_ci_if_error: false
+
+    - name: Install examples workspace dependencies
+      working-directory: examples/javascript
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: npm install --ignore-scripts
+
+    # Core scenarios (01–07): run + assert output on Linux/macOS/Windows. This
+    # is the direct an earlier report guard (a Windows-Node ESM/loader regression must fail
+    # CI). No `timeout` — macOS/Windows git-bash lack it; the job timeout covers
+    # hangs.
+    - name: Run JavaScript examples (core, cross-OS, with assertions)
+      shell: bash
+      env:
+        NODE_PATH: "${{ github.workspace }}/examples/javascript/node_modules"
+      run: |
+        set -uo pipefail
+        . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
+        PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+        # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+        TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+        # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+        FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+        out_dir="${RUNNER_TEMP:-/tmp}"
+        cd "$GITHUB_WORKSPACE/examples/javascript"
+        check 01-extract-text "Hello World" -- node 01-extract-text/index.js "$TEXT"
+        check 02-convert-formats "Saved: output/page_1.md" -- node 02-convert-formats/index.js "$TEXT"
+        check 03-create-pdf "from_markdown.pdf" -- node 03-create-pdf/index.js
+        check 04-search-text "Found 2 total matches" -- node 04-search-text/index.js "$TEXT" "World"
+        check 05-extract-structured "World" -- node 05-extract-structured/index.js "$TEXT"
+        check 06-edit-document "Set title:" "Deleted page 2" -- node 06-edit-document/index.js "$TEXT" "$out_dir/edited_js.pdf"
+        check 07-forms-annotations "Ada" "Reviewed" -- node 07-forms-annotations/index.js "$FORMS"
+
+    # Batch + feature showcases are OS-independent — run once on Linux.
+    - name: Run JavaScript showcase examples (Linux only)
+      if: inputs.os == 'ubuntu-latest'
+      shell: bash
+      env:
+        NODE_PATH: "${{ github.workspace }}/examples/javascript/node_modules"
+      run: |
+        set -uo pipefail
+        . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
+        PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+        # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+        TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+        # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+        FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+        out_dir="${RUNNER_TEMP:-/tmp}"
+        cd "$GITHUB_WORKSPACE/examples/javascript"
+        check 08-batch-processing "Done:" -- timeout 120 node 08-batch-processing/index.js "$PDF" "$PDF"
+        check barcode_svg "All barcode SVG checks passed." -- timeout 120 node 09-new-features/barcode_svg/index.js
+        check streaming_table "Written:" -- timeout 120 node 09-new-features/streaming_table/index.js
+        check pdf_ua_image "Written:" -- timeout 120 node 09-new-features/pdf_ua_image/index.js
+        check in_memory_roundtrip "chars from in-memory PD" -- timeout 120 node 09-new-features/in_memory_roundtrip/index.js
+        check pkcs12_signing "Signature verified: /ByteRange present." -- timeout 120 node 09-new-features/pkcs12_signing/index.js
+        check rfc3161_timestamp "TsaClient created" -- timeout 120 node 09-new-features/rfc3161_timestamp/index.js
+        check dashed_stroke "Written:" -- timeout 120 node 09-new-features/dashed_stroke/index.js
+        check encrypted_bytes "Encrypted PDF size:" -- timeout 120 node 09-new-features/encrypted_bytes/index.js
+        check page_extraction "Produced" -- timeout 120 node 09-new-features/page_extraction/index.js
+        check compliance_validation "compliant:" -- timeout 120 node 09-new-features/compliance_validation/index.js
+        check pdfa_conversion "Written:" -- timeout 120 node 09-new-features/pdfa_conversion/index.js
+        check image_embedding "All image embedding checks passed." -- timeout 120 node 09-new-features/image_embedding/index.js
+        check office_conversion "All office conversion checks passed." -- timeout 120 node 09-new-features/office_conversion/index.js
+
+    - name: Compile TypeScript examples
+      if: inputs.os == 'ubuntu-latest'
+      working-directory: examples/javascript
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: npx tsc -p tsconfig.json --noEmit

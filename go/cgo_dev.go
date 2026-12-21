@@ -18,8 +18,8 @@
 package pdfoxide
 
 /*
-#cgo linux,amd64 LDFLAGS: ${SRCDIR}/../target/release/libpdf_oxide.a -lm -lpthread -ldl -lrt -lgcc_s -lutil -lc
-#cgo linux,arm64 LDFLAGS: ${SRCDIR}/../target/aarch64-unknown-linux-gnu/release/libpdf_oxide.a -lm -lpthread -ldl -lrt -lgcc_s -lutil -lc
+#cgo linux,amd64 LDFLAGS: ${SRCDIR}/../target/release/libpdf_oxide.a -lm -lpthread -ldl -lrt -lgcc_s -lutil -lc -Wl,-z,noexecstack
+#cgo linux,arm64 LDFLAGS: ${SRCDIR}/../target/aarch64-unknown-linux-gnu/release/libpdf_oxide.a -lm -lpthread -ldl -lrt -lgcc_s -lutil -lc -Wl,-z,noexecstack
 #cgo darwin,amd64 LDFLAGS: ${SRCDIR}/../target/release/libpdf_oxide.a -framework CoreFoundation -framework Security -framework SystemConfiguration -liconv -lresolv
 #cgo darwin,arm64 LDFLAGS: ${SRCDIR}/../target/aarch64-apple-darwin/release/libpdf_oxide.a -framework CoreFoundation -framework Security -framework SystemConfiguration -liconv -lresolv
 #cgo windows,amd64 LDFLAGS: ${SRCDIR}/../target/x86_64-pc-windows-gnu/release/libpdf_oxide.a -lws2_32 -luserenv -lbcrypt -ladvapi32 -lcrypt32 -lsynchronization -lntdll -lkernel32 -lntoskrnl -lole32 -lshell32
