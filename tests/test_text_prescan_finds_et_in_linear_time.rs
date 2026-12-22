@@ -8,7 +8,7 @@
 //! one pass and each `BT` looks its one up.
 //!
 //! A ratio, not a duration (see `test_page_cost_does_not_grow_with_page_count`):
-//! four times the stream is four times linear work and sixteen times
+//! eight times the stream is eight times linear work and 64 times
 //! quadratic.
 
 mod common;
@@ -26,16 +26,6 @@ fn cost(bytes: usize) -> Duration {
 
 #[test]
 fn test_bt_without_et_costs_linear_time() {
-    // Small and large runs alternate, so a busy stretch of the machine slows
-    // both arms; each arm is the fastest of its runs.
-    let (mut single, mut quadruple) = (Duration::MAX, Duration::MAX);
-    for _ in 0..3 {
-        single = single.min(cost(300_000));
-        quadruple = quadruple.min(cost(1_200_000));
-    }
-    let ratio = quadruple.as_secs_f64() / single.as_secs_f64().max(1e-6);
-    assert!(
-        ratio < 8.0 || quadruple < Duration::from_millis(50),
-        "300 KB took {single:?}, 1.2 MB took {quadruple:?}: ratio {ratio:.1}"
-    );
+    // Both streams are long enough to be prescanned.
+    common::cost::assert_linear(8, || cost(270_000), || cost(2_160_000));
 }

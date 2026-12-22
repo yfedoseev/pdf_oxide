@@ -1,6 +1,6 @@
 //! Many runs drawn over other text and repeated from page to page, at
 //! places that drift, do not make the reading of a document cost more than
-//! its size: four times the pages cost far less than sixteen times as much.
+//! its size: sixteen times the pages cost far less than 256 times as much.
 
 mod common;
 
@@ -34,24 +34,20 @@ fn hostile(pages: usize, pairs: usize) -> Vec<u8> {
 }
 
 /// The time to read the first page of a document of `pages` pages, which
-/// reads the whole document's chrome once.
+/// reads the whole document's chrome once, on worker threads: the time is the
+/// process's.
 fn time_for(pages: usize) -> Duration {
     let doc = PdfDocument::from_bytes(hostile(pages, 60)).unwrap();
-    let started = common::cost::thread_cpu();
+    let started = common::cost::process_cpu();
     let spans = doc.extract_spans(0).unwrap();
     assert!(!spans.is_empty());
-    common::cost::thread_cpu().saturating_sub(started)
+    common::cost::process_cpu().saturating_sub(started)
 }
 
 /// A guard: the work is linear in the pages by construction (one hit per
-/// page and text, a grid for the places), so quadruple the pages is not
-/// sixteen times the time.
+/// page and text, a grid for the places), so sixteen times the pages is not
+/// 256 times the time.
 #[test]
 fn test_many_overlapping_repeated_runs_are_read_in_time_that_grows_with_the_pages() {
-    let (small, large) = common::cost::least_costs(|| time_for(75), || time_for(300));
-    let small = small.max(Duration::from_millis(20));
-    assert!(
-        large < small * 12,
-        "four times the pages took {large:?} against {small:?}: more than linear growth"
-    );
+    common::cost::assert_linear(16, || time_for(20), || time_for(320));
 }

@@ -47,12 +47,5 @@ fn open_time(n: usize) -> std::time::Duration {
 
 #[test]
 fn test_rebuilding_a_file_of_many_xref_stream_objects_is_linear() {
-    let n = 3000;
-    let (one, two) = common::cost::least_costs(|| open_time(n), || open_time(2 * n));
-    let (one, two) = (one.as_secs_f64(), two.as_secs_f64());
-    assert!(
-        two < 3.0 * one.max(0.005),
-        "doubling the objects took {:.1}x as long ({one:.3}s -> {two:.3}s): quadratic",
-        two / one
-    );
+    common::cost::assert_linear(8, || open_time(1_000), || open_time(8_000));
 }

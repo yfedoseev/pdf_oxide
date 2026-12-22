@@ -271,16 +271,23 @@ mod tests {
     /// before the fix and far past a one-page document.
     #[test]
     fn test_a_range_past_the_document_is_refused_before_it_is_expanded() {
-        let started = std::time::Instant::now();
-        let err = match resolve_pages(Some("1-100000000"), 1) {
-            Ok(pages) => panic!("a one-page document gave {} pages", pages.len()),
-            Err(e) => e.to_string(),
-        };
-        assert!(err.contains("out of range"), "{err}");
+        // The least of three: expanding the range is slow each time, a machine
+        // that stops for half a second is not.
+        let least = (0..3)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let err = match resolve_pages(Some("1-100000000"), 1) {
+                    Ok(pages) => panic!("a one-page document gave {} pages", pages.len()),
+                    Err(e) => e.to_string(),
+                };
+                assert!(err.contains("out of range"), "{err}");
+                started.elapsed()
+            })
+            .min()
+            .expect("three runs");
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(500),
-            "the range was expanded before it was checked ({:?})",
-            started.elapsed()
+            least < std::time::Duration::from_millis(500),
+            "the range was expanded before it was checked ({least:?})"
         );
     }
 

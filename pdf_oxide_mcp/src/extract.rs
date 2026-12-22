@@ -617,13 +617,20 @@ mod tests {
             "output_path": out.to_str().unwrap(),
             "pages": "1-100000000"
         });
-        let started = std::time::Instant::now();
-        let err = run(&args).unwrap_err();
-        assert!(err.1.contains("out of range"), "{err:?}");
+        // The least of three: expanding the range is slow each time, a machine
+        // that stops for half a second is not.
+        let least = (0..3)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let err = run(&args).unwrap_err();
+                assert!(err.1.contains("out of range"), "{err:?}");
+                started.elapsed()
+            })
+            .min()
+            .expect("three runs");
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(500),
-            "the range was expanded before it was checked ({:?})",
-            started.elapsed()
+            least < std::time::Duration::from_millis(500),
+            "the range was expanded before it was checked ({least:?})"
         );
     }
 

@@ -12,10 +12,11 @@ use std::time::Duration;
 
 const FONT: &[u8] = include_bytes!("fixtures/fonts/DejaVuSans.ttf");
 
+/// The conversion runs on a thread of its own: the time is the process's.
 fn time_of(html: &str) -> Duration {
-    let started = common::cost::thread_cpu();
+    let started = common::cost::process_cpu();
     let pdf = Pdf::from_html_css(html, "", FONT.to_vec());
-    let took = common::cost::thread_cpu().saturating_sub(started);
+    let took = common::cost::process_cpu().saturating_sub(started);
     assert!(pdf.is_ok(), "{:?}", pdf.err());
     took
 }
@@ -25,6 +26,7 @@ fn assert_linear(small: &str, large: &str) {
     // Four times the input: linear is 4x, quadratic 16x. The bound leaves room
     // for noise and for the page count growing with the text.
     assert!(n4.as_secs_f64() < n.as_secs_f64() * 9.0 + 1.0, "n took {n:?}, 4n took {n4:?}");
+    assert!(n > Duration::from_millis(10), "{n:?} is not the time of the conversion");
     // A hang guard, not a speed bound.
     assert!(n4 < Duration::from_secs(300), "4n took {n4:?}");
 }

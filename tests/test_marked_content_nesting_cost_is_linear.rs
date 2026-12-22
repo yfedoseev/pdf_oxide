@@ -7,7 +7,7 @@
 //! sequence now carries what it inherits from those around it.
 //!
 //! A ratio, not a duration (see `test_page_cost_does_not_grow_with_page_count`):
-//! four times the nesting is four times linear work and sixteen times
+//! sixteen times the nesting is sixteen times linear work and 256 times
 //! quadratic.
 
 mod common;
@@ -68,10 +68,5 @@ fn cost(depth: usize, runs: usize) -> Duration {
 fn test_nested_marked_content_costs_linear_time() {
     // Both streams stay under the 256 KB at which the text prescan takes
     // over and skips marked content outside text.
-    let (single, quadruple) = common::cost::least_costs(|| cost(3_000, 1), || cost(12_000, 1));
-    let ratio = quadruple.as_secs_f64() / single.as_secs_f64().max(1e-6);
-    assert!(
-        ratio < 8.0 || quadruple < Duration::from_millis(50),
-        "depth 3000 took {single:?}, 12000 took {quadruple:?}: ratio {ratio:.1}"
-    );
+    common::cost::assert_linear(16, || cost(750, 1), || cost(12_000, 1));
 }

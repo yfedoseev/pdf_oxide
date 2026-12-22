@@ -9829,17 +9829,17 @@ mod tests {
         let time = |data: &[u8]| {
             let mut best = std::time::Duration::MAX;
             for _ in 0..3 {
-                let t = std::time::Instant::now();
+                let started = crate::test_clock::thread_cpu();
                 parse_and_execute_text_only(data, |_| Ok(())).unwrap();
-                best = best.min(t.elapsed());
+                best = best.min(crate::test_clock::thread_cpu().saturating_sub(started));
             }
             best
         };
-        let (small, large) = (line(2000), line(8000));
+        let (small, large) = (line(2000), line(32_000));
         let (ts, tl) = (time(&small), time(&large));
-        // Four times the clips: linear work takes about four times as long,
-        // quadratic sixteen.
-        assert!(tl < ts * 9, "{tl:?} for 8000 clips against {ts:?} for 2000");
+        // Sixteen times the clips: linear work takes about sixteen times as
+        // long, quadratic 256. The bound lies halfway between as factors.
+        assert!(tl < ts * 64, "{tl:?} for 32,000 clips against {ts:?} for 2,000");
     }
 
     #[test]

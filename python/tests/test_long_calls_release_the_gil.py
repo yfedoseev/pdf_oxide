@@ -9,6 +9,7 @@ wrappers blocked the event loop they promise to leave free.
 import http.server
 import threading
 import time
+from functools import partial
 
 import pytest
 
@@ -16,16 +17,16 @@ import pdf_oxide
 
 
 def _heavy_page_pdf() -> bytes:
-    """One page of 6000 short words: enough work to take a while."""
+    """One page of 24,000 short words: enough work to take a while."""
     ops = []
-    for row in range(150):
+    for row in range(600):
         for col in range(40):
-            ops.append(f"BT /F1 4 Tf {10 + col * 15} {780 - row * 5} Td (w{row}x{col}) Tj ET")
+            ops.append(f"BT /F1 4 Tf {10 + col * 15} {3030 - row * 5} Td (w{row}x{col}) Tj ET")
     content = "\n".join(ops).encode()
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 3042] "
         b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
         b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",
@@ -120,16 +121,28 @@ CALLS = {
 }
 
 
+def _assert_other_threads_run(name, data, call) -> None:
+    """`call` on a document fresh from `data` leaves the main thread running.
+
+    Each round reads a new document: a page read once is kept, and reading it
+    again is too short to measure. A held GIL stalls the main thread for the
+    whole call in every round; a busy machine stalls it now and then, so one
+    round that is free of it is enough.
+    """
+    rounds = []
+    for _ in range(5):
+        doc = pdf_oxide.PdfDocument.from_bytes(data)
+        duration, stall = _longest_stall(partial(call, doc))
+        assert duration > 0.02, f"{name} took {duration * 1000:.1f} ms, too short to measure"
+        rounds.append(f"{stall:.3f}s of {duration:.3f}s")
+        if stall < duration * 0.5:
+            return
+    pytest.fail(f"{name}: main thread stalled " + ", ".join(rounds))
+
+
 @pytest.mark.parametrize("name", sorted(CALLS))
 def test_extraction_lets_other_threads_run(name):
-    doc = pdf_oxide.PdfDocument.from_bytes(_heavy_page_pdf())
-    call = CALLS[name]
-    call(doc)  # warm the page cache so the measured call is the work itself
-    duration, stall = _longest_stall(lambda: call(doc))
-    if duration < 0.02:
-        pytest.skip(f"{name} took {duration * 1000:.1f} ms, too short to measure")
-    # Holding the GIL stalls the main thread for the whole call.
-    assert stall < duration * 0.5, f"{name}: main thread stalled {stall:.3f}s of {duration:.3f}s"
+    _assert_other_threads_run(name, _heavy_page_pdf(), CALLS[name])
 
 
 def test_a_timestamp_request_lets_other_threads_run():
@@ -170,12 +183,5 @@ def test_a_timestamp_request_lets_other_threads_run():
 
 
 def test_building_the_search_index_lets_other_threads_run():
-    # The first build reads every page (about 0.4 s a page here), so it is long
-    # enough to measure; a second call would find the index already built.
-    doc = pdf_oxide.PdfDocument.from_bytes(_many_page_pdf(2))
-    duration, stall = _longest_stall(doc.prepare_search)
-    if duration < 0.05:
-        pytest.skip(f"prepare_search took {duration * 1000:.1f} ms, too short to measure")
-    assert stall < duration * 0.5, (
-        f"prepare_search: main thread stalled {stall:.3f}s of {duration:.3f}s"
-    )
+    # The first build reads every page; a second would find the index built.
+    _assert_other_threads_run("prepare_search", _many_page_pdf(8), lambda doc: doc.prepare_search())

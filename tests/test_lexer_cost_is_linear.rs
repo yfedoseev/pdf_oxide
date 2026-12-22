@@ -25,21 +25,6 @@ fn cost(n: usize) -> Duration {
 
 #[test]
 fn test_tokenizing_sixteen_times_the_input_costs_about_sixteen_times_the_time() {
-    // Small and large runs alternate, so a busy stretch of the machine slows
-    // both arms, and each arm is the fastest of its runs. Sixteen times the
-    // input is sixteen times linear work and far more quadratic work (the
-    // old lexer measured over 90), so a threshold of 48 leaves room for a
-    // busy machine on both sides.
     let n = 50_000;
-    let (mut single, mut large) = (Duration::MAX, Duration::MAX);
-    for _ in 0..3 {
-        single = single.min(cost(n));
-        large = large.min(cost(16 * n));
-    }
-    let ratio = large.as_secs_f64() / single.as_secs_f64().max(1e-6);
-    assert!(
-        ratio < 48.0 || large < Duration::from_millis(50),
-        "{n} tokens took {single:?}, {} took {large:?}: ratio {ratio:.1}",
-        16 * n
-    );
+    common::cost::assert_linear(16, || cost(n), || cost(16 * n));
 }
