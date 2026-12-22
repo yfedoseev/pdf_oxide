@@ -12,6 +12,8 @@
 
 #![cfg(feature = "signatures")]
 
+mod common;
+
 use pdf_oxide::signatures::{
     sign_pdf_bytes_targeted, verify_all_signatures, DocMdpPermission, DocumentSignatureVerdict,
     SignOptions, SignTarget, SigningCredentials,
@@ -292,9 +294,13 @@ fn test_a_new_annotation_needs_the_annotation_level() {
 fn test_a_large_file_is_judged_in_bounded_time() {
     let certified = certify(&base(30_000), DocMdpPermission::FormFill);
     let filled = update(&certified, &[(5, &FIELD.replace("(before)", "(after)"))]);
-    let started = std::time::Instant::now();
+    let started = common::cost::thread_cpu();
     assert_eq!(verdict(&filled), Verdict::Modified);
-    assert!(started.elapsed().as_secs() < 60, "took {:?}", started.elapsed());
+    assert!(
+        common::cost::thread_cpu().saturating_sub(started).as_secs() < 60,
+        "took {:?}",
+        common::cost::thread_cpu().saturating_sub(started)
+    );
 }
 
 /// Append an update that defines `objects` and frees `freed` with

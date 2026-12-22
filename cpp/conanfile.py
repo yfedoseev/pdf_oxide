@@ -23,7 +23,7 @@ from conan.tools.files import copy
 
 class PdfOxideCppConan(ConanFile):
     name = "pdf_oxide_cpp"
-    version = "0.3.79"
+    version = "0.3.80"
     license = "MIT"
     url = "https://github.com/yfedoseev/pdf_oxide"
     homepage = "https://github.com/yfedoseev/pdf_oxide"

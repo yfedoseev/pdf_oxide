@@ -58,17 +58,11 @@ fn cost(stream: &[u8]) -> Duration {
     common::cost::thread_cpu().saturating_sub(start)
 }
 
-/// The least of three measurements: the one least disturbed by the rest of the
-/// machine.
-fn least_cost(stream: &[u8]) -> Duration {
-    (0..3).map(|_| cost(stream)).min().expect("three runs")
-}
-
 /// The same dense text measured above the size the prescan starts at and
 /// below it: 600 KiB of `BT` every three bytes against three times 200 KiB of
 /// it, which no prescan reads. A prescan that reads each byte once adds little;
 /// one that rereads a window of kilobytes at every `BT` costs several times the
-/// unscanned parse. The least of three runs of each is compared, so the bound
+/// unscanned parse. The least of several runs of each is compared, so the bound
 /// holds on a busy machine.
 #[test]
 fn test_a_stream_of_dense_text_operators_is_prescanned_in_linear_time() {
@@ -76,8 +70,8 @@ fn test_a_stream_of_dense_text_operators_is_prescanned_in_linear_time() {
     const SMALL: usize = 200 * 1024;
     let large = b"BT ".repeat(LARGE / 3);
     let small = b"BT ".repeat(SMALL / 3);
-    let base = least_cost(&small) * 3;
-    let took = least_cost(&large);
+    let (third, took) = common::cost::least_costs(|| cost(&small), || cost(&large));
+    let base = third * 3;
     let ratio = took.as_secs_f64() / base.as_secs_f64().max(1e-6);
     eprintln!(
         "3 x {} bytes {base:?}, {} bytes {took:?}, ratio {ratio:.1}",

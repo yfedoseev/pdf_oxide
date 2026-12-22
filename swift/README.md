@@ -16,7 +16,7 @@ registry upload is required. Depend on the package by URL + version:
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/yfedoseev/pdf_oxide", from: "0.3.79"),
+    .package(url: "https://github.com/yfedoseev/pdf_oxide", from: "0.3.80"),
 ],
 targets: [
     .target(name: "YourTarget", dependencies: [
@@ -172,5 +172,5 @@ swift/
 
 ### Verification (CI — same set as every binding)
 
-`.github/workflows/swift.yml` on macOS: build cdylib → `swift test`
+`.github/workflows/bindings.yml` (the `swift-*` jobs) on macOS: build cdylib → `swift test`
 (api-coverage) → `swift run basic_extraction` with an output assertion.

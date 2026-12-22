@@ -39,6 +39,10 @@ import sys
 from pathlib import Path
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from workflow_text import never_runs, workflow_text  # noqa: E402
+
+
 ROOT = Path(__file__).resolve().parent.parent
 MATRIX = ROOT / "examples/operations.json"
 MANIFEST = ROOT / "binding-api-manifest.json"
@@ -122,9 +126,14 @@ def bindings():
     return sorted({SAME_BINDING.get(b, b) for b in tiers})
 
 
-def workflow_steps(name):
-    """step name -> non-comment body of each step that can run, in a workflow."""
-    text = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+def workflow_steps(name, binding=None):
+    """step name -> non-comment body of each step that can run, in a workflow.
+
+    A job of `bindings.yml` tests many bindings, each with the steps of
+    `.github/actions/test-<binding>`; given `binding`, no other binding's
+    are read, as steps of two bindings can share a name."""
+    only = f"test-{binding}" if binding and name == "bindings.yml" else None
+    text = workflow_text(ROOT / ".github/workflows" / name, only)
     out = {}
     for job in re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:\s*$)", text)[1:]:
         matrix = re.search(r"(?ms)^    strategy:\n(.*?)(?=^    \S)", job)
@@ -132,11 +141,11 @@ def workflow_steps(name):
         for step in re.split(r"(?m)^      - ", job)[1:]:
             body = "\n".join(ln for ln in step.split("\n") if not ln.lstrip().startswith("#"))
             m = re.match(r"name:\s*(.+)", body)
-            if not m:
+            if not m or never_runs(body):
                 continue
             gate = re.search(r"""^\s*if:.*matrix\.([\w-]+)\s*==\s*['"]([^'"]+)['"]""", body, re.M)
             if gate and not re.search(
-                rf"""{re.escape(gate.group(1))}:.*['"\[\s]{re.escape(gate.group(2))}['"\],\s]""",
+                rf"""["']?{re.escape(gate.group(1))}["']?:.*['"\[\s]{re.escape(gate.group(2))}['"\],\s]""",
                 matrix_text + "\n",
             ):
                 continue
@@ -219,7 +228,7 @@ def main(argv):
         if not wf or not (ROOT / ".github/workflows" / wf).is_file():
             failures.append(f"{b}: workflow {wf!r} does not exist")
             continue
-        steps = workflow_steps(wf)
+        steps = workflow_steps(wf, b)
         shown = {}
         for ex in row.get("examples", []):
             path = ex["path"]

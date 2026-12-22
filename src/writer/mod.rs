@@ -199,7 +199,7 @@ use crate::error::Result;
 ///
 /// Content streams contain the PDF operators that render content on a page.
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "no type implements it and nothing calls it; page content is written by `ContentStreamBuilder`. Removed in 0.4.0"
 )]
 pub trait ContentBuilder: Send + Sync {
@@ -208,13 +208,5 @@ pub trait ContentBuilder: Send + Sync {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_module_exports() {
-        // Verify key types are exported
-        let _serializer = ObjectSerializer::new();
-        let _builder = ContentStreamBuilder::new();
-    }
-}
+#[path = "_tests/mod__tests.rs"]
+mod tests;

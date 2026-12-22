@@ -1,0 +1,90 @@
+name: Test the library
+description: >
+  The library built, tested and documented with one toolchain. The Linux and
+  Windows jobs and the macOS job run the same steps.
+
+inputs:
+  rust:
+    description: Toolchain, for artifact names and the warnings held to.
+    required: true
+  os:
+    description: Runner label, for artifact names.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Build
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: cargo build --verbose
+      if: runner.os != 'Linux'
+
+    - name: Install reference PDF readers (Linux)
+      # qpdf, poppler (pdftotext) and mupdf (mutool) judge files the library
+      # writes; tests that use them fail rather than skip here.
+      if: runner.os == 'Linux'
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y qpdf poppler-utils mupdf-tools
+
+    - name: Install cargo-nextest
+      uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      with:
+        tool: cargo-nextest
+
+    # One binary per test file outgrew the macOS runner's disk: the test
+    # files are built as a few binaries (scripts/ci_test_binaries.py).
+    - name: Build the integration tests as a few binaries
+      shell: bash
+      run: |
+        "$(command -v python3 || command -v python)" scripts/ci_test_binaries.py
+
+    # cargo-nextest runs each test in its own process, with the per-test
+    # timeout and slow-test report of the `ci` profile (.config/nextest.toml).
+    - name: Run tests
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: cargo nextest run --profile ci
+      env:
+        PDF_OXIDE_ORACLES_REQUIRED: ${{ runner.os == 'Linux' && '1' || '' }}
+        CARGO_INCREMENTAL: "0"
+        # Cap parallel link-worker spawns: nightly's bundled rust-lld
+        # SIGBUSes when many test/example binaries link at once on
+        # resource-constrained runners. Same mitigation as the coverage
+        # job. an earlier report.
+        CARGO_BUILD_JOBS: "2"
+
+    # nextest does not run doctests.
+    - name: Run doctests
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: cargo test --doc
+      env:
+        CARGO_INCREMENTAL: "0"
+        CARGO_BUILD_JOBS: "2"
+
+    - name: Upload test report
+      if: always()
+      uses: ./.github/actions/upload-artifact-retry
+      with:
+        name: junit-${{ inputs.os }}-${{ inputs.rust }}
+        path: target/nextest/ci/junit.xml
+        if-no-files-found: ignore
+        retention-days: 14
+
+    - name: Build documentation (warnings as errors on stable)
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: cargo doc --no-deps --workspace
+      env:
+        # deny rustdoc warnings only on stable; beta/nightly
+        # still run `cargo doc` (real doc breakage hard-fails) but a
+        # new beta/nightly rustdoc lint must not red `main`.
+        RUSTDOCFLAGS: ${{ inputs.rust == 'stable' && '-D warnings' || '' }}
+
+    # Reclaim disk before the implicit rust-cache save step. The beta
+    # ubuntu job has hit "No space left on device" during cache save
+    # once target/ + target/doc filled the ~48 GB left after
+    # free-disk-space. doc/ and incremental/ are throwaway and not
+    # cached, so dropping them here is free headroom. Reuses the
+    # `rm -rf target/` cleanup pattern from the coverage job.
+    - name: Reclaim disk before cache save
+      if: runner.os == 'Linux'
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: rm -rf target/doc target/debug/incremental

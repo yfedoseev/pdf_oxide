@@ -1,0 +1,69 @@
+name: Test Zig
+description: >
+  The checks of Zig on one machine, with the native library already in
+  place. The Linux and Windows jobs and the macOS job run the same steps.
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Zig (pinned — pre-1.0 API drift)
+      uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      with:
+        version: 0.17.1
+
+    - name: Format check (zig fmt)
+      working-directory: zig
+      shell: bash
+      run: zig fmt --check build.zig lib examples
+
+    - name: Test (api-coverage)
+      working-directory: zig
+      shell: bash
+      run: |
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        zig build test -DPDF_OXIDE_INCLUDE_DIR="${PDF_OXIDE_INCLUDE_DIR}" -DPDF_OXIDE_LIB_DIR="${PDF_OXIDE_LIB_DIR}"
+
+    - name: Run example (basic_extraction, with assertion)
+      working-directory: zig
+      shell: bash
+      run: |
+        set -uo pipefail
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(zig build example -DPDF_OXIDE_INCLUDE_DIR="${PDF_OXIDE_INCLUDE_DIR}" -DPDF_OXIDE_LIB_DIR="${PDF_OXIDE_LIB_DIR}")"
+        echo "$OUT"
+        echo "$OUT" | grep -q "Hello pdf_oxide" || { echo "::error::example output missing expected text"; exit 1; }
+
+    - name: Run example (html_extraction, with assertion)
+      working-directory: zig
+      shell: bash
+      run: |
+        set -uo pipefail
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(zig build example-html -DPDF_OXIDE_INCLUDE_DIR="${PDF_OXIDE_INCLUDE_DIR}" -DPDF_OXIDE_LIB_DIR="${PDF_OXIDE_LIB_DIR}")"
+        echo "$OUT"
+        echo "$OUT" | grep -q "HTML OK" || { echo "::error::html_extraction missing 'HTML OK'"; exit 1; }
+
+    - name: Run example (words_geometry, with assertion)
+      working-directory: zig
+      shell: bash
+      run: |
+        set -uo pipefail
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(zig build example-words -DPDF_OXIDE_INCLUDE_DIR="${PDF_OXIDE_INCLUDE_DIR}" -DPDF_OXIDE_LIB_DIR="${PDF_OXIDE_LIB_DIR}")"
+        echo "$OUT"
+        echo "$OUT" | grep -q "WORDS OK" || { echo "::error::words_geometry missing 'WORDS OK'"; exit 1; }
+
+    - name: Run example (tables_extraction, with assertion)
+      working-directory: zig
+      shell: bash
+      run: |
+        set -uo pipefail
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(zig build example-tables -DPDF_OXIDE_INCLUDE_DIR="${PDF_OXIDE_INCLUDE_DIR}" -DPDF_OXIDE_LIB_DIR="${PDF_OXIDE_LIB_DIR}")"
+        echo "$OUT"
+        echo "$OUT" | grep -q "TABLES OK" || { echo "::error::tables_extraction missing 'TABLES OK'"; exit 1; }

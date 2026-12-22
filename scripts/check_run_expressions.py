@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""No `${{ }}` expression inside a workflow step's `run:` script.
+"""No `${{ }}` expression inside the `run:` script of a workflow's or action's step.
 
 GitHub expands `${{ ... }}` into the script text before the shell reads it,
 so a value someone typed (a tag, a branch name, a dispatch input, a pull
@@ -17,7 +17,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent.parent
-WORKFLOWS = ROOT / ".github" / "workflows"
+GITHUB = ROOT / ".github"
 EXPR = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
 ALLOWED = re.compile(r"^(matrix|runner|env|secrets)\.[\w.\-\[\]'\"]+$")
 RUN = re.compile(r"^(\s*)(?:-\s+)?run:\s*(.*)$")
@@ -49,7 +49,7 @@ def run_bodies(text):
 
 def main():
     found = []
-    for path in sorted(WORKFLOWS.glob("*.y*ml")):
+    for path in sorted([*GITHUB.glob("workflows/*.y*ml"), *GITHUB.glob("actions/*/action.yml")]):
         for number, line in run_bodies(path.read_text()):
             for expr in EXPR.findall(line):
                 if not ALLOWED.match(expr):

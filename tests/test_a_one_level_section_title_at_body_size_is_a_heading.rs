@@ -79,12 +79,12 @@ fn test_a_line_of_twenty_thousand_runs_is_read_in_bounded_time() {
     let page: Vec<_> = (0..20_000)
         .map(|k| bold(10.0 + 0.01 * k as f32, 700.0, 6.0, "1."))
         .collect();
-    let started = std::time::Instant::now();
+    let started = common::cost::thread_cpu();
     let _ = md_of(page);
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(60),
+        common::cost::thread_cpu().saturating_sub(started) < std::time::Duration::from_secs(60),
         "{:?}",
-        started.elapsed()
+        common::cost::thread_cpu().saturating_sub(started)
     );
 }
 

@@ -2,11 +2,13 @@
 //! places that drift, do not make the reading of a document cost more than
 //! its size: four times the pages cost far less than sixteen times as much.
 
+mod common;
+
 mod layout_support;
 
 use layout_support::pages_from_streams;
 use pdf_oxide::PdfDocument;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// `pages` pages of `pairs` pairs of runs, each pair one run over another.
 /// The texts repeat on every page; their places drift page by page, so no
@@ -35,10 +37,10 @@ fn hostile(pages: usize, pairs: usize) -> Vec<u8> {
 /// reads the whole document's chrome once.
 fn time_for(pages: usize) -> Duration {
     let doc = PdfDocument::from_bytes(hostile(pages, 60)).unwrap();
-    let started = Instant::now();
+    let started = common::cost::thread_cpu();
     let spans = doc.extract_spans(0).unwrap();
     assert!(!spans.is_empty());
-    started.elapsed()
+    common::cost::thread_cpu().saturating_sub(started)
 }
 
 /// A guard: the work is linear in the pages by construction (one hit per
@@ -46,8 +48,8 @@ fn time_for(pages: usize) -> Duration {
 /// sixteen times the time.
 #[test]
 fn test_many_overlapping_repeated_runs_are_read_in_time_that_grows_with_the_pages() {
-    let small = time_for(75).max(Duration::from_millis(20));
-    let large = time_for(300);
+    let (small, large) = common::cost::least_costs(|| time_for(75), || time_for(300));
+    let small = small.max(Duration::from_millis(20));
     assert!(
         large < small * 12,
         "four times the pages took {large:?} against {small:?}: more than linear growth"

@@ -1,0 +1,178 @@
+name: Test the Ruby binding
+description: >
+  One Ruby version against the native library the job has downloaded: the gem
+  loads, the specs and examples pass, and the platform gem builds. ruby-test
+  runs it once per version, so the versions share a runner and its set-up.
+
+inputs:
+  version:
+    description: Ruby version.
+    required: true
+  os:
+    description: Runner label, for artifact names.
+    required: true
+  cargo_target:
+    description: Rust target of the library.
+    required: true
+  gem_platform:
+    description: Platform tag of the gem.
+    required: true
+  cdylib:
+    description: File name of the library.
+    required: true
+  cross_compiled:
+    description: true when this machine cannot load the library.
+    required: false
+    default: ''
+  coverage:
+    description: true to measure and upload coverage.
+    required: false
+    default: ''
+  codecov_token:
+    description: Codecov token.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    # Gems and builds of the version before are not this one's.
+    - name: Start from the checkout
+      shell: bash
+      run: git -c core.longpaths=true clean -qffdx ruby
+
+    - name: Set up Ruby ${{ inputs.version }}
+      uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
+      with:
+        ruby-version: ${{ inputs.version }}
+        # The current Bundler, not each Ruby's stock one, so every cell
+        # resolves the platform gems (ffi) the same way.
+        bundler: '4.1'
+        working-directory: ruby
+        bundler-cache: true
+
+    - name: Stage cdylib into ext/pdf_oxide/ (POSIX)
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        INPUT_CARGO_TARGET: ${{ inputs.cargo_target }}
+        INPUT_CDYLIB: ${{ inputs.cdylib }}
+      run: |
+        mkdir -p ruby/ext/pdf_oxide
+        src="target/${INPUT_CARGO_TARGET}/release/${INPUT_CDYLIB}"
+        test -f "$src" || { echo "::error::cdylib not produced at $src"; exit 1; }
+        cp "$src" "ruby/ext/pdf_oxide/${INPUT_CDYLIB}"
+        ls -la ruby/ext/pdf_oxide
+
+    - name: Stage cdylib into ext/pdf_oxide/ (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        INPUT_CARGO_TARGET: ${{ inputs.cargo_target }}
+        INPUT_CDYLIB: ${{ inputs.cdylib }}
+      run: |
+        New-Item -ItemType Directory -Force -Path ruby/ext/pdf_oxide | Out-Null
+        $src = "target/$env:INPUT_CARGO_TARGET/release/$env:INPUT_CDYLIB"
+        if (-not (Test-Path $src)) {
+          Write-Error "cdylib not produced at $src"
+          exit 1
+        }
+        Copy-Item $src "ruby/ext/pdf_oxide/$env:INPUT_CDYLIB"
+        Get-ChildItem ruby/ext/pdf_oxide
+
+    # Use `bundle exec ruby -rbundler/setup` to force the bundler
+    # context.  Plain `bundle exec ruby -Ilib` was flaky on Ruby
+    # 3.1.7-Bundler-2.3.27 where `require 'ffi'` from a -e snippet
+    # bypassed bundler activation and failed with LoadError even
+    # though `bundle install` succeeded.
+    - name: Verify gem loads against cdylib
+      # Cross-compiled cells (cargo_target != host arch) can't load
+      # the cdylib at runtime — the build alone proves the gem packs
+      # cleanly; runtime coverage comes from the native-arch cells.
+      if: ${{ inputs.cross_compiled != 'true' }}
+      working-directory: ruby
+      shell: bash
+      run: |
+        bundle exec ruby -rbundler/setup -Ilib -rpdf_oxide -e 'puts PdfOxide::VERSION'
+
+    - name: Run integration spec suite (real cdylib)
+      if: ${{ inputs.cross_compiled != 'true' }}
+      working-directory: ruby
+      shell: bash
+      env:
+        # Emit lcov for the Codecov upload (one cell only).
+        COVERAGE_LCOV: ${{ inputs.coverage == 'true' && '1' || '' }}
+      run: bundle exec rspec spec/
+
+    # The curated examples (01-07) run on every native-arch cell
+    # (Linux/macOS/Windows), each asserting its output — the
+    # cross-language cross-OS guard.
+    - name: Run Ruby examples (01-07, with assertions)
+      if: ${{ inputs.cross_compiled != 'true' }}
+      working-directory: ruby
+      shell: bash
+      run: |
+        set -uo pipefail
+        . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
+        PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+        # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+        TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+        # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+        FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+        out_dir="${RUNNER_TEMP:-/tmp}"
+        rb_ex() { # rb_ex <example dir> <args...>
+          local dir="$1"; shift
+          bundle exec ruby -rbundler/setup -Ilib "$GITHUB_WORKSPACE/examples/ruby/$dir/main.rb" "$@"
+        }
+        check 01-extract-text "Hello World" -- rb_ex 01-extract-text "$TEXT"
+        check 02-convert-formats "Hello World" -- rb_ex 02-convert-formats "$TEXT"
+        check 03-create-pdf "Text: Hello from pdf_oxide" -- rb_ex 03-create-pdf "$out_dir/rb_created.pdf"
+        check 04-search-text 'page 2: "World"' -- rb_ex 04-search-text "$TEXT" "World"
+        check 05-extract-structured '"Hello World" at' -- rb_ex 05-extract-structured "$TEXT"
+        check 06-edit-document "Queued redactions on page 1: 1" "Saved" -- rb_ex 06-edit-document "$TEXT" "$out_dir/rb_edited.pdf"
+        check 07-forms-annotations "= Ada" -- rb_ex 07-forms-annotations "$FORMS"
+
+    - name: Check the coverage report before the upload
+      if: inputs.coverage == 'true'
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: python3 scripts/check_coverage_report.py ruby/coverage/lcov.info
+
+    - name: Upload coverage to Codecov
+      if: inputs.coverage == 'true'
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      with:
+        files: ruby/coverage/lcov.info
+        flags: ruby
+        token: ${{ inputs.codecov_token }}
+        # Coverage is informational on PRs; never block the matrix.
+        fail_ci_if_error: false
+
+    - name: Build platform-tagged gem
+      working-directory: ruby
+      shell: bash
+      env:
+        INPUT_GEM_PLATFORM: ${{ inputs.gem_platform }}
+        PDF_OXIDE_LIB_PATH: ${{ github.workspace }}/target/${{ inputs.cargo_target }}/release/${{ inputs.cdylib }}
+      run: |
+        # Rakefile native:<plat> task stages cdylib + builds platform-tagged gem.
+        bundle exec rake native:${INPUT_GEM_PLATFORM}
+        ls -la *.gem
+
+    - name: Upload platform gem artifact
+      uses: ./.github/actions/upload-artifact-retry
+      with:
+        name: ruby-gem-${{ inputs.gem_platform }}-ruby${{ inputs.version }}
+        path: ruby/*.gem
+        if-no-files-found: error
+        retention-days: 7
+
+    - name: Upload test artifacts on failure
+      if: failure()
+      uses: ./.github/actions/upload-artifact-retry
+      with:
+        name: ruby-test-failures-${{ inputs.os }}-ruby${{ inputs.version }}-${{ inputs.gem_platform }}
+        path: |
+          ruby/coverage/
+          ruby/ext/pdf_oxide/
+        if-no-files-found: ignore
+        retention-days: 7

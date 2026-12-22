@@ -27,7 +27,7 @@ target_link_libraries(your_target PRIVATE pdf_oxide_cpp)
 ```ini
 # Conan — conanfile.txt
 [requires]
-pdf_oxide_cpp/0.3.79
+pdf_oxide_cpp/0.3.80
 ```
 
 The wrapper links the native `libpdf_oxide` cdylib (built from the Rust source);
@@ -39,7 +39,7 @@ The wrapper ships CMake install/export rules, so after `cmake --install` a
 downstream project can locate it with `find_package`:
 
 ```cmake
-find_package(pdf_oxide_cpp 0.3.79 CONFIG REQUIRED)
+find_package(pdf_oxide_cpp 0.3.80 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE pdf_oxide::pdf_oxide_cpp)
 ```
 
@@ -61,7 +61,7 @@ Consume it from a downstream `conanfile.txt`:
 
 ```ini
 [requires]
-pdf_oxide_cpp/0.3.79
+pdf_oxide_cpp/0.3.80
 
 [generators]
 CMakeDeps
@@ -195,6 +195,6 @@ cpp/
 
 ### Verification (CI — same set as every binding)
 
-`.github/workflows/cpp.yml` on Linux + macOS: build cdylib → CMake build →
+`.github/workflows/bindings.yml` (the `cpp-*` jobs) on Linux + macOS: build cdylib → CMake build →
 `ctest` (unit + **api-coverage**) → run example with an output assertion →
 clang-format check.

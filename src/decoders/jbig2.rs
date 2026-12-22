@@ -24,7 +24,7 @@
 //! PDF Spec: ISO 32000-1:2008, Section 7.4.7 - JBIG2Decode Filter
 
 use crate::decoders::StreamDecoder;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// JBIG2Decode filter implementation.
 ///
@@ -50,29 +50,141 @@ impl StreamDecoder for Jbig2Decoder {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_jbig2_decode_passthrough() {
-        let decoder = Jbig2Decoder;
-        let jbig2_data = b"\x97\x4A\x42\x32\x0D\x0A\x1A\x0A"; // JBIG2 magic header
-        let output = decoder.decode(jbig2_data).unwrap();
-        assert_eq!(output, jbig2_data);
+/// The part of a JBIG2 stream that can be decoded at a cost its page warrants:
+/// all of it, or what comes before a region segment whose size does not fit.
+///
+/// Each region segment (§7.4: generic, text, halftone and refinement regions)
+/// opens with its own width and height, which the decoder allocates and fills
+/// whatever the page says: a few bytes naming a region tens of thousands of
+/// pixels on a side cost minutes. The segment headers are read here, as far
+/// as they are well formed. A region must fit the budget every other image
+/// buffer is held to, and may not be far larger than the page it is drawn on.
+/// Encoders do round a region up to a byte or a strip, so it is refused only
+/// past both [`REGION_FREE_AREA`] and four times the page.
+///
+/// A region that does not fit ends the stream there, and the regions before it
+/// are kept, as for any region that fails to decode; with none before it there
+/// is no image, and that is an error.
+///
+/// ISO 32000-1:2008 §7.4.7 and ITU-T T.88 §7.2 (segment header), §7.4.1
+/// (region segment information field).
+#[cfg_attr(not(feature = "rendering"), allow(dead_code))]
+pub(crate) fn decodable_part(data: &[u8]) -> Result<&[u8]> {
+    let be32 = |at: usize| -> Option<u32> {
+        data.get(at..at.checked_add(4)?)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let mut at = 0usize;
+    let mut page_area: Option<u64> = None;
+    let mut drawn = false;
+    // A segment that cannot be read is left to the decoder to report.
+    while let Some((kind, body, length)) = segment_header(data, at) {
+        // The page information segment (§7.4.8) gives the page bitmap's size;
+        // a height of 0xFFFFFFFF is a page of unknown height (striped).
+        if kind == 48 {
+            if let (Some(w), Some(h)) = (be32(body), be32(body + 4)) {
+                page_area = (h != u32::MAX).then(|| u64::from(w) * u64::from(h));
+            }
+        }
+        // An unknown length (immediate generic region, §7.2.7) ends at a
+        // marker, and the row count after it replaces the declared height,
+        // which is only an upper bound (§7.4.6.4).
+        let (length, rows) = if length == u32::MAX {
+            let Some(length) = unknown_length(&data[body..]) else {
+                break;
+            };
+            (length, be32(body + length - 4))
+        } else {
+            (length as usize, None)
+        };
+        if matches!(kind, 4 | 6 | 7 | 20 | 22 | 23 | 36 | 38 | 39 | 40 | 42 | 43) {
+            if let (Some(w), Some(h)) = (be32(body), rows.or_else(|| be32(body + 4))) {
+                if let Err(refused) = check_region(w, h, page_area) {
+                    if !drawn {
+                        return Err(refused);
+                    }
+                    log::warn!("{refused}; the regions before it are kept");
+                    return Ok(&data[..at]);
+                }
+            }
+            // The other kinds are intermediate: kept for a later segment.
+            drawn |= !matches!(kind, 4 | 20 | 36 | 40);
+        }
+        at = match body.checked_add(length) {
+            Some(next) => next,
+            None => break,
+        };
     }
+    Ok(data)
+}
 
-    #[test]
-    fn test_jbig2_decode_empty() {
-        let decoder = Jbig2Decoder;
-        let input = b"";
-        let output = decoder.decode(input).unwrap();
-        assert_eq!(output, b"");
-    }
+/// A region up to this many pixels (a letter page is 8.4 million at 300 dpi)
+/// is decoded whatever its page: it costs a fraction of a second.
+const REGION_FREE_AREA: u64 = 1 << 22;
 
-    #[test]
-    fn test_jbig2_decoder_name() {
-        let decoder = Jbig2Decoder;
-        assert_eq!(decoder.name(), "JBIG2Decode");
+fn check_region(w: u32, h: u32, page_area: Option<u64>) -> Result<()> {
+    crate::limits::sample_buffer_len(w, h, 1, "JBIG2 region")?;
+    let area = u64::from(w) * u64::from(h);
+    match page_area {
+        Some(page) if area > REGION_FREE_AREA.max(page.saturating_mul(4)) => Err(Error::Decode(
+            format!("JBIG2 region of {w}x{h} pixels is far larger than its {page}-pixel page"),
+        )),
+        _ => Ok(()),
     }
 }
+
+/// The type, data offset and data length of the segment at `at` (§7.2).
+fn segment_header(data: &[u8], at: usize) -> Option<(u8, usize, u32)> {
+    let be32 = |at: usize| -> Option<u32> {
+        data.get(at..at.checked_add(4)?)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let number = be32(at)?;
+    let flags = *data.get(at + 4)?;
+    let page_assoc_len = if flags & 0x40 != 0 { 4 } else { 1 };
+    let counts = *data.get(at + 5)?;
+    let (referred, refs_at) = if counts >> 5 == 7 {
+        let n = (be32(at + 5)? & 0x1FFF_FFFF) as usize;
+        (n, at + 9 + (n + 1).div_ceil(8))
+    } else {
+        ((counts >> 5) as usize, at + 6)
+    };
+    let width_of_number = match number {
+        0..=256 => 1,
+        257..=65536 => 2,
+        _ => 4,
+    };
+    let length_at = referred
+        .checked_mul(width_of_number)?
+        .checked_add(refs_at)?
+        .checked_add(page_assoc_len)?;
+    let length = be32(length_at)?;
+    Some((flags & 0x3F, length_at + 4, length))
+}
+
+/// The data length of an immediate generic region that does not state it: up
+/// to its end marker and the four-byte row count after it (§7.2.7). `None`
+/// when there is no marker.
+fn unknown_length(body: &[u8]) -> Option<usize> {
+    // The eighteenth byte holds the coding flags; the adaptive template
+    // positions (§7.4.6.3) follow it and may contain the marker's bytes.
+    let flags = *body.get(17)?;
+    let mmr = flags & 1 != 0;
+    let template_bytes = match (mmr, (flags >> 1) & 3, flags & 0x10 != 0) {
+        (true, _, _) => 0,
+        (false, 0, false) => 8,
+        (false, 0, true) => 24,
+        (false, _, _) => 2,
+    };
+    let marker: &[u8] = if mmr { &[0, 0] } else { &[0xFF, 0xAC] };
+    let start = 18 + template_bytes;
+    let found = body
+        .get(start..)?
+        .windows(6)
+        .position(|w| w[..2] == *marker)?;
+    Some(start + found + 6)
+}
+
+#[cfg(test)]
+#[path = "_tests/jbig2__tests.rs"]
+mod tests;

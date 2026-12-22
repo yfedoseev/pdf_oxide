@@ -1,0 +1,147 @@
+name: Test Kotlin
+description: >
+  The checks of Kotlin on one machine, with the native library already in
+  place. The Linux and Windows jobs and the macOS job run the same steps.
+
+runs:
+  using: composite
+  steps:
+    # What another JVM binding left behind on this machine is not this one's.
+    - name: Start from the checkout
+      shell: bash
+      run: |
+        git checkout -q -- java
+        git -c core.longpaths=true clean -qffdx java
+        rm -rf "$RUNNER_TEMP/jni-cache" "$RUNNER_TEMP/jni-release"
+
+
+    - name: Resolve JNI library path (per OS)
+      shell: bash
+      run: |
+        if [ "$RUNNER_OS" = "macOS" ]; then
+          echo "PDF_OXIDE_JNI_LIB=$GITHUB_WORKSPACE/target/release/libpdf_oxide_jni.dylib" >> "$GITHUB_ENV"
+        else
+          echo "PDF_OXIDE_JNI_LIB=$GITHUB_WORKSPACE/target/release/libpdf_oxide_jni.so" >> "$GITHUB_ENV"
+        fi
+
+    - name: Set up JDK 17
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        distribution: temurin
+        java-version: '17'
+        # Maven Central answers some shared runners with "too many requests";
+        # Google's mirror of it is asked for what Central refuses.
+        mvn-repositories: central-mirror:https://maven-central.storage-download.googleapis.com/maven2/:false
+        mvn-plugin-repositories: central-mirror:https://maven-central.storage-download.googleapis.com/maven2/:false
+
+    - name: Set up Gradle
+      # Held on v5: v6 moves caching into a closed-source component that
+      # requires accepting the Gradle Terms of Use, a licence decision
+      # rather than a version bump.
+      uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+
+    # Install the Java binding to the local Maven repo so the facade resolves
+    # `fyi.oxide:pdf-oxide`. Skip the `dev` profile (it would rebuild the Rust
+    # JNI lib via rust-maven-plugin — we already built it above) and its tests.
+    # The download path. The jar installed below carries the digest of the
+    # library built above, and no library. A later step runs an example
+    # with the path override pointing nowhere, so NativeLoader has to fetch
+    # the library from this file:// copy of a release and verify it.
+    - name: Stage a file:// release for the download path
+      shell: bash
+      run: |
+        python3 scripts/stage_jvm_natives.py --host "${PDF_OXIDE_JNI_LIB}" \
+          --digests java/src/main/resources/fyi/oxide/pdf/native/natives.sha256 \
+          --release-dir "$RUNNER_TEMP/jni-release"
+
+    - name: Build & install Java binding to local Maven repo
+      working-directory: java
+      shell: bash
+      run: mvn -q -B -P'!dev' -DskipTests install
+
+    - name: Install ktlint (pinned + checksum-verified)
+      shell: bash
+      run: |
+        curl -sSLO https://github.com/pinterest/ktlint/releases/download/1.8.0/ktlint
+        echo "a3fd620207d5c40da6ca789b95e7f823c54e854b7fade7f613e91096a3706d75  ktlint" | sha256sum -c -
+        chmod +x ktlint && sudo mv ktlint /usr/local/bin/
+
+    - name: ktlint check
+      working-directory: kotlin
+      shell: bash
+      run: ktlint "src/**/*.kt"
+
+    - name: detekt (static analysis)
+      working-directory: kotlin
+      shell: bash
+      run: gradle detekt --no-daemon --console=plain
+
+    - name: Test (api-coverage, JNI lib via fyi.oxide.pdf.lib.path)
+      working-directory: kotlin
+      shell: bash
+      run: gradle test --no-daemon --console=plain -DPDF_OXIDE_JNI_LIB="${PDF_OXIDE_JNI_LIB}"
+
+    - name: The package publishes to a local repository, as the release publishes it
+      if: runner.os == 'Linux'
+      working-directory: kotlin
+      shell: bash
+      run: |
+        # Signed as the release signs, with a key that lives for this step.
+        GNUPGHOME="$(mktemp -d)"; export GNUPGHOME
+        gpg --batch --quiet --passphrase '' --quick-gen-key ci@example.invalid rsa3072 sign never
+        ORG_GRADLE_PROJECT_signingInMemoryKey="$(gpg --batch --armor --export-secret-keys)"
+        export ORG_GRADLE_PROJECT_signingInMemoryKey
+        gradle publishToMavenLocal --no-daemon --console=plain
+        ls ~/.m2/repository/fyi/oxide/pdf-oxide-kotlin/*/*.pom.asc ~/.m2/repository/fyi/oxide/pdf-oxide-kotlin/*/*-sources.jar.asc
+
+    - name: Run example (BasicExtraction, with assertion)
+      working-directory: kotlin
+      shell: bash
+      run: |
+        set -uo pipefail
+        OUT="$(gradle runExample --no-daemon --console=plain -q -DPDF_OXIDE_JNI_LIB="${PDF_OXIDE_JNI_LIB}")"
+        echo "$OUT"
+        echo "$OUT" | grep -q "Hello pdf_oxide" || { echo "::error::example output missing expected text"; exit 1; }
+
+    - name: Run example (html_extraction, with assertion)
+      working-directory: kotlin
+      shell: bash
+      run: |
+        set -uo pipefail
+        OUT="$(gradle runHtmlExample --no-daemon --console=plain -q -DPDF_OXIDE_JNI_LIB="${PDF_OXIDE_JNI_LIB}")"
+        echo "$OUT"
+        echo "$OUT" | grep -q "HTML OK" || { echo "::error::html_extraction example failed"; exit 1; }
+
+    - name: Run example (words_geometry, with assertion)
+      working-directory: kotlin
+      shell: bash
+      run: |
+        set -uo pipefail
+        OUT="$(gradle runWordsExample --no-daemon --console=plain -q -DPDF_OXIDE_JNI_LIB="${PDF_OXIDE_JNI_LIB}")"
+        echo "$OUT"
+        echo "$OUT" | grep -q "WORDS OK" || { echo "::error::words_geometry example failed"; exit 1; }
+
+    - name: Run example (tables_extraction, with assertion)
+      working-directory: kotlin
+      shell: bash
+      run: |
+        set -uo pipefail
+        OUT="$(gradle runTablesExample --no-daemon --console=plain -q -DPDF_OXIDE_JNI_LIB="${PDF_OXIDE_JNI_LIB}")"
+        echo "$OUT"
+        echo "$OUT" | grep -q "TABLES OK" || { echo "::error::tables_extraction example failed"; exit 1; }
+
+    - name: Run an example through the release download path
+      working-directory: kotlin
+      shell: bash
+      env:
+        PDF_OXIDE_JNI_LIB: /nonexistent/download-path
+        JAVA_TOOL_OPTIONS: >-
+          -Dfyi.oxide.pdf.download.url=file://${{ runner.temp }}/jni-release
+          -Dfyi.oxide.pdf.cache.dir=${{ runner.temp }}/jni-cache
+      run: |
+        set -uo pipefail
+        OUT="$(gradle runExample --no-daemon --console=plain -q -DPDF_OXIDE_JNI_LIB="${PDF_OXIDE_JNI_LIB}")"
+        echo "$OUT"
+        echo "$OUT" | grep -q "Hello pdf_oxide" || { echo "::error::the example failed on the download path"; exit 1; }
+        find "$RUNNER_TEMP/jni-cache" -name 'libpdf_oxide_jni.*' | grep -q . \
+          || { echo "::error::the library was not downloaded into the cache"; exit 1; }

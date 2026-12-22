@@ -1,0 +1,68 @@
+name: Test Swift
+description: >
+  The checks of Swift on one machine, with the native library already in
+  place. The Linux and Windows jobs and the macOS job run the same steps.
+
+runs:
+  using: composite
+  steps:
+    - name: Name the pkg-config directory
+      shell: bash
+      run: echo "PKG_CONFIG_PATH=$GITHUB_WORKSPACE/target/pkgconfig" >> "$GITHUB_ENV"
+
+    - name: Write pdf_oxide.pc
+      shell: bash
+      run: swift/scripts/write-pkg-config.sh "$PDF_OXIDE_LIB_DIR" "$PDF_OXIDE_INCLUDE_DIR" "$PKG_CONFIG_PATH"
+
+    - name: Format check (swift-format)
+      working-directory: swift
+      shell: bash
+      run: swift format lint --strict --recursive --configuration .swift-format Sources Tests
+
+    - name: Test (api-coverage)
+      shell: bash
+      run: |
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        swift test
+
+    - name: Run example (basic_extraction, with assertion)
+      shell: bash
+      run: |
+        set -uo pipefail
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(swift run basic_extraction)"
+        echo "$OUT"
+        echo "$OUT" | grep -q "Hello pdf_oxide" || { echo "::error::example output missing expected text"; exit 1; }
+
+    - name: Run example (html_extraction, with assertion)
+      shell: bash
+      run: |
+        set -uo pipefail
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(swift run html_extraction)"
+        echo "$OUT"
+        echo "$OUT" | grep -q "HTML OK" || { echo "::error::html_extraction missing 'HTML OK'"; exit 1; }
+
+    - name: Run example (words_geometry, with assertion)
+      shell: bash
+      run: |
+        set -uo pipefail
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(swift run words_geometry)"
+        echo "$OUT"
+        echo "$OUT" | grep -q "WORDS OK" || { echo "::error::words_geometry missing 'WORDS OK'"; exit 1; }
+
+    - name: Run example (tables_extraction, with assertion)
+      shell: bash
+      run: |
+        set -uo pipefail
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(swift run tables_extraction)"
+        echo "$OUT"
+        echo "$OUT" | grep -q "TABLES OK" || { echo "::error::tables_extraction missing 'TABLES OK'"; exit 1; }
+
+    - name: A fresh project builds against the package by URL and version
+      shell: bash
+      run: |
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        swift/scripts/check-consumer-by-url.sh "$RUNNER_TEMP/swift-consumer"

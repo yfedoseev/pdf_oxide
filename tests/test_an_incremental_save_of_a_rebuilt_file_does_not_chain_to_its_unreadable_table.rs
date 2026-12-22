@@ -49,6 +49,8 @@ fn test_a_page_read_before_an_incremental_save_of_a_rebuilt_file_reads_after_it(
     let before = original.extract_text(0).expect("the original page reads");
 
     let mut editor = DocumentEditor::from_bytes(pdf()).unwrap();
+    // Reading the document's warnings must not change what a save writes.
+    editor.source().take_structured_warnings();
     let saved = editor
         .save_to_bytes_with_options(SaveOptions::incremental())
         .unwrap();

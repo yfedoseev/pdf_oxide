@@ -64,11 +64,29 @@ class ReleaseBuilds(unittest.TestCase):
         problems, _ = run(release, PR)
         self.assertEqual(problems, [])
 
+    def test_a_workflow_a_pull_request_calls_counts_as_built_on_it(self):
+        called = PR.replace("{pull_request: {}}", "{workflow_call: {}}")
+        caller = "on: {pull_request: {}}\njobs:\n  a:\n    uses: ./.github/workflows/packages.yml\n"
+        for trigger, problems in ((caller, 0), (caller.replace("pull_request", "schedule"), 1)):
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / "release.yml").write_text(RELEASE.replace("ocr-ort,", ""))
+                (Path(d) / "packages.yml").write_text(called)
+                (Path(d) / "ci.yml").write_text(trigger)
+                self.assertEqual(len(gate.check(DECLARED, Path(d))[0]), problems)
+
     def test_features_built_at_run_time_are_reported_not_checked(self):
         release = RELEASE.replace("ocr-ort,rendering", '"$FEATURES"')
         problems, skipped = run(release, PR)
         self.assertEqual(problems, [])
         self.assertEqual(len(skipped), 1)
+
+    def test_features_named_by_an_env_variable_are_checked(self):
+        release = RELEASE.replace("ocr-ort,rendering", '"$FEATURES"').replace(
+            "    steps:", "    env:\n      FEATURES: ocr-ort,rendering\n    steps:"
+        )
+        problems, skipped = run(release, PR)
+        self.assertEqual(skipped, [])
+        self.assertTrue(any("declares no feature `ocr-ort`" in p for p in problems), problems)
 
     def test_a_backslash_continuation_is_one_command(self):
         lines = list(gate.logical_lines("cargo build \\\n  --features a,b\nnext"))

@@ -19,12 +19,12 @@ fn test_a_hostile_outline_costs_bounded_time_and_keeps_ordinary_headings() {
     let mut entries: Vec<(&str, usize, usize)> = vec![("Overview", 0, 0)];
     entries.extend(long.iter().map(|t| (t.as_str(), 0usize, 0usize)));
     let doc = PdfDocument::from_bytes(text_pdf(&[page], &entries)).unwrap();
-    let started = std::time::Instant::now();
+    let started = common::cost::thread_cpu();
     let md = doc.to_markdown(0, &ConversionOptions::default()).unwrap();
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(120),
+        common::cost::thread_cpu().saturating_sub(started) < std::time::Duration::from_secs(120),
         "{:?}",
-        started.elapsed()
+        common::cost::thread_cpu().saturating_sub(started)
     );
     assert!(md.lines().any(|l| l == "# Overview"), "{md:?}");
 }

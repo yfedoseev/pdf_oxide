@@ -10,7 +10,7 @@ use crate::layout::TextBlock;
 ///
 /// Converts detected table structures to valid markdown table syntax.
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "no converter uses it; markdown tables are written by the pipeline converters from detected tables. Removed in 0.4.0"
 )]
 pub struct MarkdownTableFormatter;

@@ -8,6 +8,8 @@
 //! networks — were never evaluated, so a file breaking one of them was never
 //! reported for it.
 
+mod common;
+
 use pdf_oxide::compliance::{
     validate_pdf_x, PdfXLevel, PdfXValidator, XErrorCode, PDFX_UNAUDITED_CLAUSES,
     PDFX_UNCHECKED_RULES,
@@ -439,8 +441,10 @@ fn test_a_trailer_size_far_past_the_objects_is_not_walked() {
         .position(|w| w == b"/Size 5 ")
         .expect("trailer");
     bytes.splice(at..at + 8, b"/Size 2147483648 ".iter().copied());
-    let started = std::time::Instant::now();
+    let started = common::cost::thread_cpu();
     let doc = PdfDocument::from_bytes(bytes).expect("open");
     validate_pdf_x(&doc, PdfXLevel::X4).expect("validate");
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(
+        common::cost::thread_cpu().saturating_sub(started) < std::time::Duration::from_secs(10)
+    );
 }

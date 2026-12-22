@@ -22,7 +22,7 @@ Published to Maven Central as `fyi.oxide:pdf-oxide-kotlin`:
 ```kotlin
 // build.gradle.kts
 dependencies {
-    implementation("fyi.oxide:pdf-oxide-kotlin:0.3.79")
+    implementation("fyi.oxide:pdf-oxide-kotlin:0.3.80")
 }
 ```
 
@@ -147,6 +147,6 @@ kotlin/
 
 ### Verification (CI)
 
-`.github/workflows/kotlin.yml` on Linux + macOS: build the JNI cdylib → install
+`.github/workflows/bindings.yml` (the `kotlin-*` jobs) on Linux + macOS: build the JNI cdylib → install
 the Java binding to local Maven → JDK 17 + Gradle → ktlint + detekt → `gradle
 test` (api-coverage) → run example with an output assertion.

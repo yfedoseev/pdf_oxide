@@ -1,0 +1,608 @@
+name: FIPS packages
+
+# Builds and tests every package of the FIPS variant and publishes none: the
+# Python wheels, the npm, NuGet and Go libraries, and the packed npm, NuGet and
+# Go packages. ci.yml calls it for pull requests and main, release-fips.yml for
+# a release, so what is checked before the tag is what the tag builds.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'The tag or commit to build; the commit of the run when empty'
+        type: string
+        required: false
+        default: ''
+      macos:
+        description: 'Build the macOS libraries; false when the calling run uploads them itself'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  build-fips-python:
+    name: Python wheel (${{ matrix.label }})
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux x86_64
+            runs-on: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: pdf_oxide_fips-python-linux-x86_64
+          - label: linux aarch64
+            runs-on: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: pdf_oxide_fips-python-linux-aarch64
+          # macOS FIPS wheels (both x86_64 and arm64) are deferred: aws-lc-fips
+          # links its dylib against the runner's build SDK and ignores
+          # MACOSX_DEPLOYMENT_TARGET, so the bundled dylib's minimum OS keeps
+          # rising with the runner image and delocate rejects any portable wheel
+          # tag. macos-latest is now arm64 macOS 26, and the x86_64 wheel is
+          # cross-compiled on that same runner, so it hits the identical 26.0
+          # floor (it only built before because macos-latest used to be Intel).
+          # FIPS deployments are predominantly Linux/x86_64; macOS is tracked as
+          # a follow-up (needs a native Intel runner or an aws-lc-fips fix).
+          - label: windows x86_64
+            runs-on: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: pdf_oxide_fips-python-windows-x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Install build deps (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y cmake nasm golang-go
+
+      - name: Install build deps (macOS)
+        if: runner.os == 'macOS'
+        # Retry: Homebrew on hosted macOS runners intermittently fails the
+        # formula download on transient DNS/network blips.
+        run: |
+          n=0
+          until brew install cmake nasm go; do
+            n=$((n + 1))
+            [ "$n" -ge 3 ] && { echo "brew install failed after $n attempts"; exit 1; }
+            echo "brew install failed (attempt $n/3), retrying in 15s..."
+            sleep 15
+          done
+
+      - name: Install build deps (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          choco install nasm -y
+          # cmake ships with windows-latest runner image already.
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          target: ${{ matrix.target }}
+          build-warnings: warn
+
+      - name: Cache cargo registry
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          # v3: drop poisoned caches whose aws-lc-fips dylib was built against
+          # the macOS-26 SDK (min target 15.0). cargo/cmake don't rebuild that
+          # dylib just because MACOSX_DEPLOYMENT_TARGET changed, so a restored
+          # 15.0 dylib lands in an 11.0-tagged wheel and delocate rejects it.
+          # Busting the key forces a clean build that honors the 11.0 target.
+          key: ${{ runner.os }}-${{ matrix.target }}-fips-cargo-v3-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ matrix.target }}-fips-cargo-v3-
+
+      - name: Patch package name to pdf_oxide_fips (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          sed -i.bak 's/^name = "pdf_oxide"$/name = "pdf_oxide_fips"/' pyproject.toml
+          rm pyproject.toml.bak
+
+      - name: Patch package name to pdf_oxide_fips (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          (Get-Content pyproject.toml) -replace '^name = "pdf_oxide"$', 'name = "pdf_oxide_fips"' |
+            Set-Content pyproject.toml
+
+      # Linux glibc wheels: build inside manylinux_2_28 container so the
+      # tag matches the platform floor advertised in the v0.3.44 release
+      # notes (AL2023 / AWS Lambda Python, RHEL 8, Ubuntu 20.04, Debian 11).
+      # Building natively on ubuntu-latest tags wheels with the runner's
+      # glibc (2_35+) and excludes those distros — same regression that
+      # hit the default wheels in 0.3.42/0.3.43.
+      - name: Build FIPS wheel (linux glibc — manylinux_2_28)
+        if: runner.os == 'Linux'
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.target }}
+          manylinux: '2_28'
+          # AWS-LC FIPS build needs nasm, cmake, golang (for delocate codegen),
+          # and clang.  GCC in manylinux_2_28 emits .data.rel.ro.local sections
+          # that the FIPS delocator rejects as a boundary violation; clang avoids
+          # this.  cmake is preinstalled in the image; the others are not.
+          before-script-linux: |
+            if command -v dnf >/dev/null 2>&1; then
+              dnf install -y nasm golang clang || (dnf install -y epel-release && dnf install -y nasm golang clang)
+            else
+              yum install -y nasm golang clang || (yum install -y epel-release && yum install -y nasm golang clang)
+            fi
+            export CC=clang CXX=clang++
+          args: --release --target ${{ matrix.target }} --no-default-features --features python,fips,icc --out dist
+
+      - name: Verify manylinux_2_28 tag
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! ls dist/*manylinux_2_28*.whl >/dev/null 2>&1; then
+            echo "::error::Expected a manylinux_2_28 FIPS wheel for ${{ matrix.target }} but found:"
+            ls -la dist/
+            exit 1
+          fi
+          echo "manylinux_2_28 FIPS wheel produced:"
+          ls dist/*manylinux_2_28*.whl
+
+      - name: Build FIPS wheel (macOS / Windows)
+        if: runner.os != 'Linux'
+        shell: bash
+        # maturin builds via `uv tool install maturin` in uv's own isolated
+        # interpreter. On the macOS-26-SDK (Tahoe) runner it would otherwise tag
+        # the wheel `macosx_26_0`; pin to the portable 11.0 floor, matching the
+        # non-FIPS wheels in release.yml. Only x86_64 macOS reaches here — the
+        # arm64 FIPS wheel is deferred (see the matrix note) because aws-lc-fips
+        # floors its arm64 dylib at the build SDK and delocate rejects any tag.
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          uv tool install maturin
+          # delocate/delvewheel bundle the aws-lc-fips shared library into the
+          # wheel so it is self-contained (aws-lc-fips-sys builds a .dylib on
+          # macOS and a .dll on Windows rather than a static archive).
+          if [ "$RUNNER_OS" = "macOS" ]; then pip install delocate; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then pip install delvewheel; fi
+          maturin build --release \
+            --target ${{ matrix.target }} \
+            --no-default-features --features python,fips,icc \
+            --out dist
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            # DYLD_LIBRARY_PATH lets delocate resolve the @rpath reference to
+            # libaws_lc_fips_*_crypto.dylib which lives in the cargo build dir.
+            FIPS_LIB_DIR=$(find target -name "libaws_lc_fips_*_crypto.dylib" -exec dirname {} \; 2>/dev/null | head -1)
+            DYLD_LIBRARY_PATH="${FIPS_LIB_DIR}${DYLD_LIBRARY_PATH:+:${DYLD_LIBRARY_PATH}}" delocate-wheel dist/*.whl
+          fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            DLL_DIR=$(find target -name "aws_lc_fips_*_crypto.dll" -exec dirname {} \; 2>/dev/null | head -1)
+            [ -n "$DLL_DIR" ] && delvewheel repair dist/*.whl --add-path "$DLL_DIR" --wheel-dir dist
+          fi
+
+      - name: Smoke-test wheel
+        # Cross-build target wheels can't always run on the host —
+        # only smoke-test when the target matches the runner.
+        if: |
+          (matrix.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' && runner.arch == 'X64') ||
+          (matrix.target == 'aarch64-unknown-linux-gnu' && runner.os == 'Linux' && runner.arch == 'ARM64') ||
+          (matrix.target == 'x86_64-apple-darwin' && runner.os == 'macOS' && runner.arch == 'X64') ||
+          (matrix.target == 'x86_64-pc-windows-msvc' && runner.os == 'Windows')
+        shell: bash
+        run: |
+          uv venv
+          uv pip install dist/*.whl
+          uv run --no-sync python -c "import pdf_oxide; pre=pdf_oxide.crypto_active_provider(); assert pre=='rust-crypto (default, lazy)',pre; providers=pdf_oxide.crypto_available_providers(); assert 'aws-lc-rs' in providers,providers; pdf_oxide.crypto_use_fips(); assert pdf_oxide.crypto_active_provider()=='aws-lc-rs'; print('FIPS smoke test passed:',providers)"
+
+      - name: Upload artifact
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*.whl
+          retention-days: 30
+
+  # Everything the FIPS packages take from Rust, one job per platform: the
+  # library is compiled once, and npm, NuGet and Go each stage what they ship
+  # of it. The three parts do not depend on each other, so each runs, and
+  # reports, whatever happened to the one before.
+  build-fips-libs:
+    name: Native packages (${{ matrix.target }})
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runs-on: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            prebuild_dir: linux-x64
+            node_arch: x64
+            rid: linux-x64
+            lib_name: libpdf_oxide.so
+            go_dir: linux_amd64
+          - runs-on: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            prebuild_dir: linux-arm64
+            node_arch: arm64
+            rid: linux-arm64
+            lib_name: libpdf_oxide.so
+            go_dir: linux_arm64
+          - runs-on: windows-latest
+            target: x86_64-pc-windows-msvc
+            prebuild_dir: win32-x64
+            node_arch: x64
+            rid: win-x64
+            lib_name: pdf_oxide.dll
+            go_dir: windows_amd64
+    steps: &fips-libs
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Install build deps (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y cmake nasm golang-go
+
+      - name: Install build deps (macOS)
+        if: runner.os == 'macOS'
+        # Retry: Homebrew on hosted macOS runners intermittently fails the
+        # formula download on transient DNS/network blips.
+        run: |
+          n=0
+          until brew install cmake nasm go; do
+            n=$((n + 1))
+            [ "$n" -ge 3 ] && { echo "brew install failed after $n attempts"; exit 1; }
+            echo "brew install failed (attempt $n/3), retrying in 15s..."
+            sleep 15
+          done
+
+      - name: Install build deps (Windows)
+        if: runner.os == 'Windows'
+        run: choco install nasm -y
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          target: ${{ matrix.target }}
+          build-warnings: warn
+
+      - name: Cache cargo registry
+        # A cache is an optimisation. When the cache service times out
+        # ('The operation was aborted due to timeout') the restore step
+        # fails the job before any project code runs, so a branch that
+        # passes goes red for a reason that has nothing to do with the
+        # change under test. Missing the cache costs time; it
+        # cannot make a correct build wrong.
+        continue-on-error: true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          # v3: drop poisoned caches whose aws-lc-fips dylib was built against
+          # the macOS-26 SDK (min target 15.0). cargo/cmake don't rebuild that
+          # dylib just because MACOSX_DEPLOYMENT_TARGET changed, so a restored
+          # 15.0 dylib lands in an 11.0-tagged wheel and delocate rejects it.
+          # Busting the key forces a clean build that honors the 11.0 target.
+          key: ${{ runner.os }}-${{ matrix.target }}-fips-cargo-v3-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ matrix.target }}-fips-cargo-v3-
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: Build the packages' libraries
+        uses: ./.github/actions/build-fips-library
+        with:
+          target: ${{ matrix.target }}
+          prebuild_dir: ${{ matrix.prebuild_dir }}
+          node_arch: ${{ matrix.node_arch }}
+          rid: ${{ matrix.rid }}
+          lib_name: ${{ matrix.lib_name }}
+          go_dir: ${{ matrix.go_dir }}
+
+      - name: Build the packages' libraries for Apple silicon
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        uses: ./.github/actions/build-fips-library
+        with:
+          target: aarch64-apple-darwin
+          prebuild_dir: darwin-arm64
+          node_arch: arm64
+          rid: osx-arm64
+          lib_name: libpdf_oxide.dylib
+          go_dir: darwin_arm64
+
+  build-fips-macos:
+    if: ${{ inputs.macos }}
+    name: Native packages (macOS, both architectures)
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 150
+    strategy:
+      matrix:
+        include:
+          # Both macOS targets on one machine: an account gets five at a time.
+          - runs-on: macos-latest
+            target: x86_64-apple-darwin
+            prebuild_dir: darwin-x64
+            node_arch: x64
+            rid: osx-x64
+            lib_name: libpdf_oxide.dylib
+            go_dir: darwin_amd64
+    steps: *fips-libs
+
+  build-fips-npm-pack:
+    name: Pack pdf-oxide-fips tarball
+    needs: [build-fips-libs, build-fips-macos]
+    # Skipped, the macOS libraries are the calling run's.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Download all prebuilds
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          path: js/prebuilds-staging
+          pattern: pdf_oxide_fips-npm-prebuild-*
+
+      - name: Stage prebuilds into js/prebuilds
+        run: |
+          set -euo pipefail
+          mkdir -p js/prebuilds
+          for dir in js/prebuilds-staging/*/; do
+            name=$(basename "$dir" | sed 's/^pdf_oxide_fips-npm-prebuild-//')
+            mkdir -p "js/prebuilds/$name"
+            cp "$dir"/* "js/prebuilds/$name/"
+          done
+          ls -la js/prebuilds/
+
+      - name: Determine release version
+        # A release has checked that its tag names this version.
+        run: |
+          CARGO_VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
+          echo "VERSION=v${CARGO_VERSION}" >> $GITHUB_ENV
+
+      - name: Patch package name + version
+        run: |
+          cd js
+          npm version --no-git-tag-version --allow-same-version "${VERSION#v}"
+          node -e "
+          const pkg = require('./package.json');
+          pkg.name = 'pdf-oxide-fips';
+          pkg.description = '[FIPS 140-3 validated build] ' + pkg.description;
+          require('fs').writeFileSync('./package.json', JSON.stringify(pkg, null, 2) + '\n');
+          "
+
+      - name: Build TypeScript
+        working-directory: js
+        run: |
+          npm install --ignore-scripts
+          npm run build:ts
+
+      - name: Smoke-test on this runner
+        working-directory: js
+        run: |
+          node -e "
+          const oxide = require('./lib/index.js');
+          if (typeof oxide.useFipsCryptoProvider !== 'function') throw new Error('useFipsCryptoProvider missing');
+          if (!oxide.isFipsCryptoAvailable()) throw new Error('FIPS not available');
+          oxide.useFipsCryptoProvider();
+          if (oxide.getActiveCryptoProvider() !== 'aws-lc-rs') throw new Error('FIPS provider not active');
+          console.log('FIPS npm smoke test passed');
+          // The module-level WorkerPool singleton keeps the event loop alive;
+          // force-exit so the step completes instead of hanging indefinitely.
+          process.exit(0);
+          "
+
+      - name: Pack tarball
+        working-directory: js
+        run: |
+          mkdir -p ../dist-npm
+          npm pack --pack-destination ../dist-npm
+
+      - name: Upload artifact
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: pdf-oxide-fips-npm-tarball
+          path: dist-npm/*.tgz
+          retention-days: 30
+
+  build-fips-nuget-pack:
+    name: Pack PdfOxide.Fips NuGet package
+    needs: [build-fips-libs, build-fips-macos]
+    # Skipped, the macOS libraries are the calling run's.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Download all RID-specific runtimes
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          path: csharp/PdfOxide/runtimes-staging
+          pattern: pdf_oxide_fips-nuget-runtime-*
+
+      - name: Stage runtimes/ directory
+        run: |
+          set -euo pipefail
+          mkdir -p csharp/PdfOxide/runtimes
+          for dir in csharp/PdfOxide/runtimes-staging/*/; do
+            rid=$(basename "$dir" | sed 's/^pdf_oxide_fips-nuget-runtime-//')
+            mkdir -p "csharp/PdfOxide/runtimes/$rid/native"
+            cp "$dir"/native/* "csharp/PdfOxide/runtimes/$rid/native/"
+          done
+          ls -laR csharp/PdfOxide/runtimes/
+
+      - name: Patch PackageId to PdfOxide.Fips
+        run: |
+          cd csharp/PdfOxide
+          sed -i 's|<PackageId>PdfOxide</PackageId>|<PackageId>PdfOxide.Fips</PackageId>|' PdfOxide.csproj
+          sed -i 's|<Description>|<Description>[FIPS 140-3 validated build] |' PdfOxide.csproj || true
+
+      - name: Determine release version
+        # A release has checked that its tag names this version.
+        run: |
+          CARGO_VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
+          echo "VERSION=v${CARGO_VERSION}" >> $GITHUB_ENV
+
+      - name: Pack
+        working-directory: csharp/PdfOxide
+        run: |
+          dotnet pack -c Release \
+            -p:Version=${VERSION#v} \
+            -p:PackageVersion=${VERSION#v} \
+            -o ../../dist-nuget
+
+      - name: Upload artifact
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: PdfOxide.Fips-nuget
+          path: dist-nuget/*.nupkg
+          retention-days: 30
+
+  bundle-fips-go:
+    name: Bundle go-fips submodule
+    needs: [build-fips-libs, build-fips-macos]
+    # Skipped, the macOS libraries are the calling run's.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 'stable'
+
+      - name: Download all platform libs
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          path: go-staging
+          pattern: pdf_oxide_fips-go-*
+
+      - name: Stage go-fips submodule
+        run: |
+          set -euo pipefail
+          rm -rf go-fips
+          cp -r go go-fips
+          cd go-fips
+          sed -i 's|module github.com/yfedoseev/pdf_oxide/go$|module github.com/yfedoseev/pdf_oxide/go-fips|' go.mod
+          # Update all import paths in .go source files to match the renamed module.
+          # Anchor the match with a trailing quote so sub-paths (e.g. .../go-fips/...)
+          # are not affected.
+          find . -name "*.go" -exec sed -i \
+            's|"github.com/yfedoseev/pdf_oxide/go"|"github.com/yfedoseev/pdf_oxide/go-fips"|g' {} +
+          mkdir -p lib
+          for dir in ../go-staging/*/; do
+            arch=$(basename "$dir" | sed 's/^pdf_oxide_fips-go-//')
+            mkdir -p "lib/$arch"
+            cp "$dir"/* "lib/$arch/"
+          done
+          ls -laR lib/
+          # Generate cgo_flags.go so `go vet` (and downstream consumers of the
+          # tarball) can find the prebuilt FIPS static libs via SRCDIR-relative
+          # paths.  The dev path (cgo_dev.go, gated on pdf_oxide_dev tag) is
+          # skipped here via the !pdf_oxide_dev build constraint.
+          cat > cgo_flags.go <<'GOFLAG'
+          // Code generated by CI (bundle-fips-go). DO NOT EDIT.
+          //go:build !pdf_oxide_dev
+
+          package pdfoxide
+
+          /*
+          #cgo linux,amd64 LDFLAGS: ${SRCDIR}/lib/linux_amd64/libpdf_oxide.a -lm -lpthread -ldl -lrt -lgcc_s -lutil -lc -Wl,-z,noexecstack
+          #cgo linux,arm64 LDFLAGS: ${SRCDIR}/lib/linux_arm64/libpdf_oxide.a -lm -lpthread -ldl -lrt -lgcc_s -lutil -lc -Wl,-z,noexecstack
+          #cgo darwin,amd64 LDFLAGS: ${SRCDIR}/lib/darwin_amd64/libpdf_oxide.a -framework CoreFoundation -framework Security -framework SystemConfiguration -liconv -lresolv
+          #cgo darwin,arm64 LDFLAGS: ${SRCDIR}/lib/darwin_arm64/libpdf_oxide.a -framework CoreFoundation -framework Security -framework SystemConfiguration -liconv -lresolv
+          #cgo windows,amd64 LDFLAGS: ${SRCDIR}/lib/windows_amd64/pdf_oxide.lib -lws2_32 -luserenv -lbcrypt -ladvapi32 -lcrypt32 -lsynchronization -lntdll -lkernel32 -lntoskrnl -lole32 -lshell32
+          */
+          import "C"
+          GOFLAG
+          go vet ./...
+
+      - name: Smoke-test go-fips on this runner
+        run: |
+          set -euo pipefail
+          cd go-fips
+          cat > /tmp/fips_smoke.go <<'EOF'
+          package main
+          import (
+            "fmt"
+            "log"
+            pdf "github.com/yfedoseev/pdf_oxide/go-fips"
+          )
+          func main() {
+            if !pdf.IsFipsCryptoAvailable() {
+              log.Fatal("FIPS not available in this build")
+            }
+            if err := pdf.UseFipsCryptoProvider(); err != nil {
+              log.Fatalf("UseFipsCryptoProvider: %v", err)
+            }
+            if got := pdf.ActiveCryptoProvider(); got != "aws-lc-rs" {
+              log.Fatalf("expected aws-lc-rs, got %s", got)
+            }
+            fmt.Println("FIPS go-fips smoke test passed")
+          }
+          EOF
+          go run /tmp/fips_smoke.go
+
+      - name: Tar go-fips submodule
+        run: tar czf pdf_oxide_fips-go-bundle.tar.gz go-fips/ LICENSE-MIT LICENSE-APACHE NOTICE
+
+      - name: Upload artifact
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: pdf_oxide_fips-go-bundle
+          path: pdf_oxide_fips-go-bundle.tar.gz
+          retention-days: 30

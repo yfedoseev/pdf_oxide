@@ -110,7 +110,7 @@ read or render more than `--max-ratio` (default 3) times Rust's:
 cat *.ndjson | python3 bench/check_runs.py --max-ratio 3
 ```
 
-CI runs this check (the `bench-marshal` job in `.github/workflows/ci.yml`)
+CI runs this check (the `bench-marshal` job in `.github/workflows/bindings.yml`)
 on the 20-page synthetic fixture with the Rust, Go, JS, Python and Java
 runners. The job fails when the input is empty, a runner or the Rust run is
 missing, a run lacks a timing key (only the Python wheel, built without

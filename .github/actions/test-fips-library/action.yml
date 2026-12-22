@@ -1,0 +1,50 @@
+name: Test the FIPS library
+description: >
+  The library built and tested with the FIPS module. The integration tests
+  must already be declared as a few binaries.
+
+runs:
+  using: composite
+  steps:
+    - name: Build --no-default-features --features fips,icc
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: cargo build --no-default-features --features fips,icc
+
+    - name: Test --no-default-features --features fips,icc
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: cargo nextest run --profile ci --no-default-features --features fips,icc
+
+    # nextest runs no doc tests; these are what `cargo test` ran beside them.
+    - name: Doc tests (fips,icc)
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: cargo test --doc --no-default-features --features fips,icc
+
+    # FIPS-safe example run (cross-OS): the core scenarios use no weak crypto,
+    # so they must work under the FIPS build. Demonstrates extraction /
+    # conversion / create / search / edit / forms on Linux/macOS/Windows.
+    # The FIPS *rejection* path (Standard Security R≤4 needs MD5+RC4 → refused;
+    # only AES-256/SHA-2 R=6 is permitted, ISO 32000-1 §7.6) is covered by the
+    # `cargo test --features fips,icc` step above (encryption handler unit tests).
+    - name: Run FIPS-safe Rust examples (cross-OS, with assertions)
+      shell: bash
+      run: |
+        set -uo pipefail
+        PDF=tests/fixtures/simple.pdf
+        out_dir="${RUNNER_TEMP:-/tmp}"
+        FEAT="--no-default-features --features fips,icc"
+        fail() { echo "ASSERT FAILED: $1"; exit 1; }
+        run() { # run <expect> -- <cargo-run-args...>
+          local expect="$1"; shift; [ "$1" = "--" ] && shift
+          echo "::group::$*"
+          local out; out="$("$@" 2>&1)" || { echo "$out"; fail "non-zero exit: $*"; }
+          echo "$out"
+          [ -n "$(printf '%s' "$out" | tr -d '[:space:]')" ] || fail "empty output: $*"
+          [ -z "$expect" ] || printf '%s' "$out" | grep -qF "$expect" || fail "missing '$expect': $*"
+          echo "::endgroup::"
+        }
+        run "Pages:" -- cargo run $FEAT --quiet --example tutorial_extract_text -- "$PDF"
+        run ""       -- cargo run $FEAT --quiet --example tutorial_convert_formats -- "$PDF"
+        run ""       -- cargo run $FEAT --quiet --example tutorial_create_pdf
+        run ""       -- cargo run $FEAT --quiet --example tutorial_search_text -- "$PDF" "PDF"
+        run ""       -- cargo run $FEAT --quiet --example tutorial_edit_document -- "$PDF" "$out_dir/fips_edited.pdf"
+        run ""       -- cargo run $FEAT --quiet --example tutorial_forms_annotations -- "$PDF"

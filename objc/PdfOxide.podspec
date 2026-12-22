@@ -14,7 +14,7 @@
 # rule is added here — that wiring is intentionally left to the release tooling).
 Pod::Spec.new do |spec|
   spec.name         = 'PdfOxide'
-  spec.version      = '0.3.79'
+  spec.version      = '0.3.80'
   spec.summary      = 'The fastest Objective-C PDF library — 5× faster than the industry leaders on 3,830 conformance and regression PDFs, all of which pass.'
   spec.description  = <<-DESC
     Objective-C bindings over the pdf_oxide C ABI. NSObject wrappers (POXDocument,
@@ -50,6 +50,8 @@ Pod::Spec.new do |spec|
   # release job from the Rust static libs — see objc/PUBLISHING.md).
   spec.vendored_frameworks = 'objc/Frameworks/PdfOxide.xcframework'
 
-  spec.frameworks   = 'Foundation'
+  # What the static library links: its own code uses these.
+  spec.frameworks   = 'Foundation', 'CoreFoundation', 'Security', 'SystemConfiguration'
+  spec.libraries    = 'c++', 'iconv', 'resolv'
   spec.requires_arc = true
 end

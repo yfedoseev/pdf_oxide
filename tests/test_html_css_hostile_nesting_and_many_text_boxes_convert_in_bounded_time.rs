@@ -5,24 +5,23 @@
 //! 4n), so a loaded machine does not fail the test and a quadratic pipeline
 //! does.
 
+mod common;
+
 use pdf_oxide::api::Pdf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const FONT: &[u8] = include_bytes!("fixtures/fonts/DejaVuSans.ttf");
 
 fn time_of(html: &str) -> Duration {
-    let started = Instant::now();
+    let started = common::cost::thread_cpu();
     let pdf = Pdf::from_html_css(html, "", FONT.to_vec());
-    let took = started.elapsed();
+    let took = common::cost::thread_cpu().saturating_sub(started);
     assert!(pdf.is_ok(), "{:?}", pdf.err());
     took
 }
 
-/// The time of the smaller document is the better of two runs, which keeps a
-/// pause on a busy machine from making the ratio look small.
 fn assert_linear(small: &str, large: &str) {
-    let n = time_of(small).min(time_of(small));
-    let n4 = time_of(large);
+    let (n, n4) = common::cost::least_costs(|| time_of(small), || time_of(large));
     // Four times the input: linear is 4x, quadratic 16x. The bound leaves room
     // for noise and for the page count growing with the text.
     assert!(n4.as_secs_f64() < n.as_secs_f64() * 9.0 + 1.0, "n took {n:?}, 4n took {n4:?}");

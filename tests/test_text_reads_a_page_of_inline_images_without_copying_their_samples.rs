@@ -165,7 +165,7 @@ fn test_the_text_of_a_page_of_inline_images_costs_in_proportion_to_the_images() 
             .min()
             .unwrap()
     };
-    let (small, large) = (cost(1_000), cost(8_000));
+    let (small, large) = common::cost::least_costs(|| cost(1_000), || cost(8_000));
     assert!(
         large <= small * 9 + std::time::Duration::from_millis(20),
         "1,000 images {small:?}, 8,000 images {large:?}"

@@ -76,7 +76,7 @@ Former name of `PDF_OXIDE_LIB_PATH` in the PHP and Ruby loaders and the Ruby gem
 Directory holding the pdf_oxide native library. A runtime loader looks there second, after `PDF_OXIDE_LIB_PATH`; a binding built against the C header (C++, Elixir, Objective-C, R, Swift, Zig) links against the library in it.
 
 - Default: unset (each build names its default, normally `../target/release`)
-- Read by: `.github/workflows/cpp.yml`, `.github/workflows/elixir.yml`, `.github/workflows/julia.yml`, `.github/workflows/objc.yml`, `.github/workflows/php.yml`, `.github/workflows/r.yml`, `.github/workflows/swift.yml`, `.github/workflows/zig.yml`, `csharp/PdfOxide/Internal/NativeLibraryLoader.cs`, `dart/lib/pdf_oxide.dart`, `dart/test/native_install_test.dart`, `elixir/Makefile`, `go/native_library_lookup_purego_test.go`, `go/pdf_oxide_purego.go`, `julia/src/PdfOxide.jl`, `julia/test/native_install.jl`, `objc/Makefile`, `php/src/FFI/NativeLibrary.php`, `php/tests/bootstrap.php`, `r/configure`, `ruby/lib/pdf_oxide/ffi/library.rb`, `ruby/spec/native_library_lookup_spec.rb`
+- Read by: `.github/actions/test-cpp/action.yml`, `.github/actions/test-elixir/action.yml`, `.github/actions/test-julia/action.yml`, `.github/actions/test-objc/action.yml`, `.github/actions/test-r/action.yml`, `.github/actions/test-swift/action.yml`, `.github/actions/test-zig/action.yml`, `.github/workflows/bindings.yml`, `csharp/PdfOxide/Internal/NativeLibraryLoader.cs`, `dart/lib/pdf_oxide.dart`, `dart/test/native_install_test.dart`, `elixir/Makefile`, `go/native_library_lookup_purego_test.go`, `go/pdf_oxide_purego.go`, `julia/src/PdfOxide.jl`, `julia/test/native_install.jl`, `objc/Makefile`, `php/src/FFI/NativeLibrary.php`, `php/tests/bootstrap.php`, `r/configure`, `ruby/lib/pdf_oxide/ffi/library.rb`, `ruby/spec/native_library_lookup_spec.rb`
 
 ### `PDF_OXIDE_LIB_PATH`
 
@@ -185,14 +185,14 @@ Ruby: build a platform gem for this platform, carrying the native library.
 Directory holding `pdf_oxide_c/pdf_oxide.h`, for bindings compiled against the C header.
 
 - Default: unset (each build names its default, normally `../include`)
-- Read by: `.github/workflows/cpp.yml`, `.github/workflows/objc.yml`, `.github/workflows/swift.yml`, `.github/workflows/zig.yml`, `elixir/Makefile`, `objc/Makefile`, `r/configure`
+- Read by: `.github/actions/test-cpp/action.yml`, `.github/actions/test-objc/action.yml`, `.github/actions/test-swift/action.yml`, `.github/actions/test-zig/action.yml`, `.github/workflows/bindings.yml`, `elixir/Makefile`, `objc/Makefile`, `r/configure`
 
 ### `PDF_OXIDE_JNI_LIB`
 
 Full path of the JNI library (`libpdf_oxide_jni`) the Kotlin, Scala and Clojure builds load in their tests. The Java package itself reads the system property `fyi.oxide.pdf.lib.path` instead.
 
 - Default: `../target/release/libpdf_oxide_jni.so`
-- Read by: `.github/workflows/clojure.yml`, `.github/workflows/kotlin.yml`, `.github/workflows/scala.yml`, `kotlin/build.gradle.kts`, `scala/build.sbt`
+- Read by: `.github/actions/test-clojure/action.yml`, `.github/actions/test-kotlin/action.yml`, `.github/actions/test-scala/action.yml`, `kotlin/build.gradle.kts`, `scala/build.sbt`
 
 ### `PDF_OXIDE_RSRC`
 
@@ -287,7 +287,7 @@ Office-conversion probe: print the date fields it parses.
 Set by GitHub Actions: the file a step appends Markdown to for the run summary. The public-corpus compare writes its report there as well as to stdout.
 
 - Default: unset outside GitHub Actions (no summary is written)
-- Read by: `scripts/public_corpus.py`
+- Read by: `scripts/public_corpus.py`, `scripts/run_mutants.py`
 
 ### `N`
 
@@ -373,7 +373,7 @@ Path of the running Cargo, used by a test that builds a dependent crate.
 Directory of the crate being built; tests and fixtures resolve paths against it.
 
 - Default: set by Cargo
-- Read by: `pdf_oxide_cli/tests/split_bookmarks.rs`, `pdf_oxide_cli/tests/structured_format.rs`, `pdf_oxide_mcp/src/extract.rs`, `src/batch.rs`, `src/fonts/font_subsetter.rs`, `src/fonts/truetype_parser.rs`, `src/parallel.rs`, `tests/test_a_slow_network_service_cannot_fail_a_build.rs`, `tests/test_artifact_switch_is_documented_where_it_is_used.rs`, `tests/test_barcode_bars_are_drawn_in_tree.rs`, `tests/test_c_header_declares_every_export.rs`, `tests/test_ccitt_streams_are_decoded_in_tree.rs`, `tests/test_cjk_predefined_cidfont_render.rs`, `tests/test_comments_do_not_contradict_the_code.rs`, `tests/test_compliance.rs`, `tests/test_debian_eleven_smoke_test_reads_the_archive_mirror.rs`, `tests/test_declared_diagnostics_are_raised.rs`, `tests/test_dependent_crate_builds_only_an_rlib.rs`, `tests/test_document_pipeline_integration.rs`, `tests/test_documented_bool_defaults_match_the_default_impl.rs`, `tests/test_elixir_package_is_self_contained.rs`, `tests/test_every_action_pin_names_its_release.rs`, `tests/test_every_artifact_upload_declares_a_retention_window.rs`, `tests/test_every_binding_declares_the_release_version.rs`, `tests/test_every_spec_citation_names_a_real_clause.rs`, `tests/test_extract_chars_integration.rs`, `tests/test_first_publish_provisioning_fails_with_the_remedy.rs`, `tests/test_font_parser_advisory_suppression_is_rechecked.rs`, `tests/test_fuzz_seeds_reach_their_decoders.rs`, `tests/test_go_lint_hook_matches_its_config_schema.rs`, `tests/test_jvm_bindings_publish_to_central_the_same_way.rs`, `tests/test_jvm_native_libraries_come_from_the_release.rs`, `tests/test_lzw_streams_are_decoded_in_tree.rs`, `tests/test_manifest_declares_the_features_the_code_uses.rs`, `tests/test_native_library_checksums_ship_with_the_release.rs`, `tests/test_no_absolute_fixture_paths.rs`, `tests/test_no_exempted_dependency_is_unused.rs`, `tests/test_no_name_in_the_code_is_another_products.rs`, `tests/test_no_shebang_in_crate_sources.rs`, `tests/test_no_test_passes_because_its_fixture_is_absent.rs`, `tests/test_object_resolution.rs`, `tests/test_ocr_defaults_to_the_pure_rust_backend.rs`, `tests/test_one_question_has_one_answer.rs`, `tests/test_path_extraction.rs`, `tests/test_pdf_header_parsing.rs`, `tests/test_php_package_publishes_from_a_split_tree.rs`, `tests/test_public_corpus_job_compares_against_a_pinned_baseline.rs`, `tests/test_render_resolution_pipeline_qa_wave1.rs`, `tests/test_saslprep_is_done_in_tree.rs`, `tests/test_spec_deviations_point_at_real_code.rs`, `tests/test_the_fallback_font_metrics_are_named_once.rs`, `tests/test_the_release_chain_cannot_fail_silently.rs`, `tests/test_the_shared_helpers_sit_below_the_layers_that_use_them.rs`, `tests/test_the_shipped_wasm_binary_is_the_gated_binary.rs`, `tests/test_the_text_model_depends_on_no_layer_above_it.rs`, `tests/test_untrusted_codec_decoders_are_pinned.rs`, `tests/test_writer_exports_are_reachable.rs`, `tests/test_written_dates_keep_their_formats.rs`, `tests/test_xobject_path_extraction.rs`
+- Read by: `pdf_oxide_cli/tests/split_bookmarks.rs`, `pdf_oxide_cli/tests/structured_format.rs`, `pdf_oxide_mcp/src/extract.rs`, `src/_tests/batch__tests.rs`, `src/_tests/parallel__tests.rs`, `src/fonts/_tests/font_subsetter__tests.rs`, `src/fonts/_tests/truetype_parser__tests.rs`, `tests/test_a_slow_network_service_cannot_fail_a_build.rs`, `tests/test_artifact_switch_is_documented_where_it_is_used.rs`, `tests/test_barcode_bars_are_drawn_in_tree.rs`, `tests/test_c_header_declares_every_export.rs`, `tests/test_ccitt_streams_are_decoded_in_tree.rs`, `tests/test_cjk_predefined_cidfont_render.rs`, `tests/test_comments_do_not_contradict_the_code.rs`, `tests/test_compliance.rs`, `tests/test_debian_eleven_smoke_test_reads_the_archive_mirror.rs`, `tests/test_declared_diagnostics_are_raised.rs`, `tests/test_dependent_crate_builds_only_an_rlib.rs`, `tests/test_document_pipeline_integration.rs`, `tests/test_documented_bool_defaults_match_the_default_impl.rs`, `tests/test_elixir_package_is_self_contained.rs`, `tests/test_every_action_pin_names_its_release.rs`, `tests/test_every_artifact_upload_declares_a_retention_window.rs`, `tests/test_every_binding_declares_the_release_version.rs`, `tests/test_every_spec_citation_names_a_real_clause.rs`, `tests/test_extract_chars_integration.rs`, `tests/test_first_publish_provisioning_fails_with_the_remedy.rs`, `tests/test_font_parser_advisory_suppression_is_rechecked.rs`, `tests/test_fuzz_seeds_reach_their_decoders.rs`, `tests/test_go_lint_hook_matches_its_config_schema.rs`, `tests/test_jvm_bindings_publish_to_central_the_same_way.rs`, `tests/test_jvm_native_libraries_come_from_the_release.rs`, `tests/test_lzw_streams_are_decoded_in_tree.rs`, `tests/test_manifest_declares_the_features_the_code_uses.rs`, `tests/test_native_library_checksums_ship_with_the_release.rs`, `tests/test_no_absolute_fixture_paths.rs`, `tests/test_no_exempted_dependency_is_unused.rs`, `tests/test_no_name_in_the_code_is_another_products.rs`, `tests/test_no_shebang_in_crate_sources.rs`, `tests/test_no_test_passes_because_its_fixture_is_absent.rs`, `tests/test_object_resolution.rs`, `tests/test_ocr_defaults_to_the_pure_rust_backend.rs`, `tests/test_one_question_has_one_answer.rs`, `tests/test_path_extraction.rs`, `tests/test_pdf_header_parsing.rs`, `tests/test_php_package_publishes_from_a_split_tree.rs`, `tests/test_public_corpus_job_compares_against_a_pinned_baseline.rs`, `tests/test_render_resolution_pipeline_qa_wave1.rs`, `tests/test_saslprep_is_done_in_tree.rs`, `tests/test_spec_deviations_point_at_real_code.rs`, `tests/test_the_fallback_font_metrics_are_named_once.rs`, `tests/test_the_release_chain_cannot_fail_silently.rs`, `tests/test_the_shared_helpers_sit_below_the_layers_that_use_them.rs`, `tests/test_the_shipped_wasm_binary_is_the_gated_binary.rs`, `tests/test_the_text_model_depends_on_no_layer_above_it.rs`, `tests/test_untrusted_codec_decoders_are_pinned.rs`, `tests/test_writer_exports_are_reachable.rs`, `tests/test_written_dates_keep_their_formats.rs`, `tests/test_xobject_path_extraction.rs`
 
 ### `CARGO_PKG_NAME`
 
@@ -387,7 +387,7 @@ Crate name, exposed as `pdf_oxide::NAME`.
 Crate version, exposed as `pdf_oxide::VERSION` and written as the producer of created PDFs.
 
 - Default: set by Cargo
-- Read by: `pdf_oxide_mcp/src/protocol.rs`, `src/crypto/cbom.rs`, `src/ffi.rs`, `src/lib.rs`, `src/python.rs`, `src/writer/pdf_writer.rs`, `src/writer/xmp_metadata.rs`, `tests/core_parity.rs`
+- Read by: `pdf_oxide_mcp/src/protocol.rs`, `src/_tests/ffi__tests.rs`, `src/crypto/cbom.rs`, `src/ffi.rs`, `src/lib.rs`, `src/python.rs`, `src/writer/pdf_writer.rs`, `src/writer/xmp_metadata.rs`, `tests/core_parity.rs`
 
 ## Set by the operating system or the shell
 

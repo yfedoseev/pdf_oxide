@@ -1,0 +1,234 @@
+name: Test Java
+description: >
+  The checks of Java on one machine, with the native library already in
+  place. The Linux and Windows jobs and the macOS job run the same steps.
+
+inputs:
+  version:
+    description: Version of the language.
+    required: true
+  os:
+    description: Runner label.
+    required: true
+  coverage:
+    description: true to measure and upload coverage.
+    required: false
+    default: ''
+  codecov_token:
+    description: Codecov token.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    # What another JVM binding left behind on this machine is not this one's.
+    - name: Start from the checkout
+      shell: bash
+      run: |
+        git checkout -q -- java
+        git -c core.longpaths=true clean -qffdx java
+        rm -rf "$RUNNER_TEMP/jni-cache" "$RUNNER_TEMP/jni-release"
+
+
+    - name: Set up JDK ${{ inputs.version }}
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        distribution: 'temurin'
+        java-version: ${{ inputs.version }}
+        # Maven Central answers some shared runners with "too many requests";
+        # Google's mirror of it is asked for what Central refuses.
+        mvn-repositories: central-mirror:https://maven-central.storage-download.googleapis.com/maven2/:false
+        mvn-plugin-repositories: central-mirror:https://maven-central.storage-download.googleapis.com/maven2/:false
+
+    - name: Cache Maven local repository
+      # A cache is an optimisation. When the cache service times out
+      # ('The operation was aborted due to timeout') the restore step
+      # fails the job before any project code runs, so a branch that
+      # passes goes red for a reason that has nothing to do with the
+      # change under test. Missing the cache costs time; it
+      # cannot make a correct build wrong.
+      continue-on-error: true
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.m2/repository
+        key: maven-${{ runner.os }}-${{ hashFiles('java/pom.xml') }}
+        restore-keys: |
+          maven-${{ runner.os }}-
+
+    - name: Stage native lib into Maven resources
+      shell: bash
+      run: |
+        # The Java NativeLoader resolves
+        # /fyi/oxide/pdf/native/{OS}/{ARCH}/<libname> from the JAR
+        # (see internal/NativeLoader.java). Stage the freshly-built JNI
+        # cdylib at the path matching THIS runner's OS/arch before mvn
+        # package so the embedded-native + JNI tests run cross-OS.
+        case "${{ runner.os }}" in
+          Linux)   OSDIR=Linux;   LIB=libpdf_oxide_jni.so ;;
+          macOS)   OSDIR=Mac;     LIB=libpdf_oxide_jni.dylib ;;
+          Windows) OSDIR=Windows; LIB=pdf_oxide_jni.dll ;;
+          *) echo "::error::unsupported runner.os ${{ runner.os }}"; exit 1 ;;
+        esac
+        # GitHub runners: ubuntu/windows are x86_64; macos-latest is arm64.
+        case "${{ runner.arch }}" in
+          X64)   ARCHDIR=x86_64 ;;
+          ARM64) ARCHDIR=aarch64 ;;
+          *) echo "::error::unsupported runner.arch ${{ runner.arch }}"; exit 1 ;;
+        esac
+        DEST="java/src/main/resources/fyi/oxide/pdf/native/$OSDIR/$ARCHDIR"
+        mkdir -p "$DEST"
+        cp "target/release/$LIB" "$DEST/$LIB"
+        ls -la "$DEST"
+
+    - name: mvn compile
+      working-directory: java
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: mvn -B -P!dev compile
+
+    - name: mvn test (Surefire — JNI-backed JUnit)
+      if: ${{ inputs.coverage != 'true' }}
+      working-directory: java
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: mvn -B -P!dev test
+
+    # One cell runs the same tests under the JaCoCo agent (profile
+    # `coverage` in pom.xml), which writes target/site/jacoco/jacoco.xml.
+    - name: mvn test with JaCoCo coverage
+      if: ${{ inputs.coverage == 'true' }}
+      working-directory: java
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: mvn -B -P!dev,coverage test
+
+    - name: Check the Java coverage report
+      if: ${{ inputs.coverage == 'true' }}
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: python3 scripts/check_coverage_report.py java/target/site/jacoco/jacoco.xml fyi/oxide/pdf
+
+    - name: Upload Java coverage to Codecov
+      if: ${{ inputs.coverage == 'true' }}
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      with:
+        files: java/target/site/jacoco/jacoco.xml
+        flags: java
+        token: ${{ inputs.codecov_token }}
+        fail_ci_if_error: false
+
+    - name: mvn package — build publishable JAR
+      working-directory: java
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: mvn -B -P!dev -DskipTests package
+
+    - name: Verify JAR contains embedded native + manifest
+      shell: bash
+      working-directory: java
+      run: |
+        # Resolve the built JAR by glob so this survives version bumps
+        # (pom.xml's <version> is the single source of truth).
+        shopt -s nullglob
+        jars=(target/pdf-oxide-*.jar)
+        shopt -u nullglob
+        [ "${#jars[@]}" -eq 1 ] || { echo "::error::expected exactly one target/pdf-oxide-*.jar, found: ${jars[*]:-<none>}"; exit 1; }
+        JAR="${jars[0]}"
+        # The embedded native path matches THIS runner's OS/arch (the JAR
+        # built on each host bundles only that host's native; release.yml
+        # builds the all-arch fat JAR).
+        case "${{ runner.os }}" in
+          Linux)   NATIVE=fyi/oxide/pdf/native/Linux/x86_64/libpdf_oxide_jni.so ;;
+          macOS)   NATIVE=fyi/oxide/pdf/native/Mac/aarch64/libpdf_oxide_jni.dylib ;;
+          Windows) NATIVE=fyi/oxide/pdf/native/Windows/x86_64/pdf_oxide_jni.dll ;;
+        esac
+        jar tf "$JAR" | grep -q "$NATIVE" \
+          || { echo "::error::Native lib ($NATIVE) missing from JAR"; exit 1; }
+        # The JDK's jar reads the manifest: Windows runners have no unzip.
+        rm -rf target/manifest-check && mkdir -p target/manifest-check
+        (cd target/manifest-check && jar xf "../../$JAR" META-INF/MANIFEST.MF)
+        grep -q "Automatic-Module-Name: fyi.oxide.pdf" target/manifest-check/META-INF/MANIFEST.MF \
+          || { echo "::error::Manifest missing Automatic-Module-Name"; exit 1; }
+        # Portable file size: GNU stat (-c%s) on Linux, BSD stat (-f%z) on macOS.
+        SIZE=$(stat -c%s "$JAR" 2>/dev/null || stat -f%z "$JAR")
+        echo "::notice::JAR validated: $JAR ($SIZE bytes, native $NATIVE)"
+
+    # Core example (01-extract-text): compile + run against the built JAR
+    # (which self-loads its embedded JNI native lib) and assert output.
+    # Runs once per host OS (Linux's JDK 11 row + the single macOS/Windows
+    # rows) so the JNI load path is exercised on Linux, macOS, and Windows.
+    - name: Run Java examples (01-07, with assertions)
+      if: inputs.version == '11' || inputs.os != 'ubuntu-latest'
+      shell: bash
+      working-directory: java
+      run: |
+        set -uo pipefail
+        . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
+        PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+        # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+        TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+        # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+        FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+        out_dir="${RUNNER_TEMP:-/tmp}"
+        case "${{ runner.os }}" in Windows) SEP=';' ;; *) SEP=':' ;; esac
+        JAR=$(ls target/pdf-oxide-*.jar | head -n1)
+        mvn -B -P!dev -q dependency:build-classpath \
+          -DincludeScope=runtime -Dmdep.outputFile="$RUNNER_TEMP/cp.txt"
+        DEPS=$(cat "$RUNNER_TEMP/cp.txt")
+        EX="$GITHUB_WORKSPACE/examples/java"
+        mkdir -p "$RUNNER_TEMP/javaex"
+        javac -cp "$JAR" -d "$RUNNER_TEMP/javaex" \
+          "$EX/01-extract-text/ExtractText.java" \
+          "$EX/02-convert-formats/ConvertFormats.java" \
+          "$EX/03-create-pdf/CreatePdf.java" \
+          "$EX/04-search-text/SearchText.java" \
+          "$EX/05-extract-structured/ExtractStructured.java" \
+          "$EX/06-edit-document/EditDocument.java" \
+          "$EX/07-forms-annotations/FormsAnnotations.java"
+        java_ex() { java -cp "$JAR$SEP$RUNNER_TEMP/javaex$SEP$DEPS" "$@"; }
+        check ExtractText "Hello World" -- java_ex ExtractText "$TEXT"
+        check ConvertFormats "Hello World" -- java_ex ConvertFormats "$TEXT"
+        check CreatePdf "Text: Hello from pdf_oxide" -- java_ex CreatePdf "$out_dir/java_created.pdf"
+        check SearchText 'page 2: "World"' -- java_ex SearchText "$TEXT" "World"
+        check ExtractStructured '"Hello" at' -- java_ex ExtractStructured "$TEXT"
+        check EditDocument "Redacted regions: 1" "Saved" -- java_ex EditDocument "$TEXT" "$out_dir/java_edited.pdf"
+        check FormsAnnotations "= Ada" "Reviewed" -- java_ex FormsAnnotations "$FORMS"
+
+
+    - name: Upload Java JAR artifact
+      if: inputs.version == '11' || inputs.os != 'ubuntu-latest'
+      uses: ./.github/actions/upload-artifact-retry
+      with:
+        name: java-jar-${{ inputs.os }}
+        retention-days: 7
+        path: java/target/pdf-oxide-*.jar
+
+    # The download path of a release jar: no library in the jar, only the
+    # digest of the one built for this runner. The library moves out of the
+    # jar's resources into a file:// copy of a release, and an example has
+    # to load it from there: fetched, checked against the digest, cached.
+    # (Windows is left out: the file:// URL of a runner temp path is not
+    # what this step tests.)
+    - name: Run an example through the release download path
+      if: runner.os != 'Windows' && (inputs.version == '11' || inputs.os != 'ubuntu-latest')
+      shell: bash
+      run: |
+        set -euo pipefail
+        NATIVE_DIR=java/src/main/resources/fyi/oxide/pdf/native
+        LIB=$(find "$NATIVE_DIR" -type f \( -name '*.so' -o -name '*.dylib' \) | head -n1)
+        [ -n "$LIB" ] || { echo "::error::no staged library under $NATIVE_DIR"; exit 1; }
+        mv "$LIB" "$RUNNER_TEMP/$(basename "$LIB")"
+        find "$NATIVE_DIR" -mindepth 1 -type d -empty -delete
+        python3 scripts/stage_jvm_natives.py --host "$RUNNER_TEMP/$(basename "$LIB")" \
+          --digests "$NATIVE_DIR/natives.sha256" \
+          --release-dir "$RUNNER_TEMP/jni-release"
+        # `clean`: the earlier steps compiled the library into target/classes.
+        (cd java && mvn -B -q -P!dev clean -DskipTests package)
+        JAR=$(ls java/target/pdf-oxide-*.jar | grep -v -e '-sources' -e '-javadoc' | head -n1)
+        if unzip -l "$JAR" | grep -E '\.(so|dylib|dll)$'; then
+          echo "::error::$JAR still carries a library"; exit 1
+        fi
+        TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+        OUT=$(java -Dfyi.oxide.pdf.download.url=file://"$RUNNER_TEMP/jni-release" \
+          -Dfyi.oxide.pdf.cache.dir="$RUNNER_TEMP/jni-cache" \
+          -cp "$JAR:$RUNNER_TEMP/javaex:$(cat "$RUNNER_TEMP/cp.txt")" ExtractText "$TEXT")
+        echo "$OUT"
+        grep -q "Hello World" <<<"$OUT" || { echo "::error::the example failed on the download path"; exit 1; }
+        find "$RUNNER_TEMP/jni-cache" -name "$(basename "$LIB")" | grep -q . \
+          || { echo "::error::the library was not downloaded into the cache"; exit 1; }

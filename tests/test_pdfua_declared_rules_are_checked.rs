@@ -7,6 +7,8 @@
 //! descriptions and Unicode mapping — are now checked; each is raised by a
 //! document that breaks it and not by one that keeps it.
 
+mod common;
+
 use pdf_oxide::compliance::{
     unchecked_ua_rule_reason, validate_pdf_ua, ComplianceStatus, PdfUaLevel, PdfUaValidator,
     UaErrorCode, PDFUA_UNCHECKED_RULES,
@@ -464,14 +466,16 @@ fn test_huge_cell_spans_are_judged_within_a_bound() {
             ],
         )
     };
-    let started = std::time::Instant::now();
+    let started = common::cost::thread_cpu();
     let code = UaErrorCode::InvalidStructureNesting;
     // Spans whose product passes any integer: the grid is not built.
     let wide = "/A << /O /Table /RowSpan 2 /ColSpan 9223372036854775807 >>";
     assert_eq!(count(table(wide), code), 0);
     let tall = "/A << /O /Table /RowSpan 9223372036854775807 /ColSpan 9223372036854775807 >>";
     assert_eq!(count(table(tall), code), 1, "spans past the last row");
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(
+        common::cost::thread_cpu().saturating_sub(started) < std::time::Duration::from_secs(10)
+    );
 }
 
 #[test]
@@ -488,9 +492,11 @@ fn test_a_rendition_selector_that_names_itself_terminates() {
             "<< /S /SR /R [7 0 R 8 0 R 7 0 R 8 0 R] >>".to_string(),
         ],
     );
-    let started = std::time::Instant::now();
+    let started = common::cost::thread_cpu();
     assert_eq!(count(pdf, UaErrorCode::MultimediaNoCaptions), 0);
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(
+        common::cost::thread_cpu().saturating_sub(started) < std::time::Duration::from_secs(10)
+    );
 }
 
 #[test]

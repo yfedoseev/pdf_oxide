@@ -172,9 +172,9 @@ fn test_ink_list_that_multiplies_references_is_read_within_a_bound() {
             (21, &format!("[{}]", numbers.join(" "))),
         ],
     );
-    let started = std::time::Instant::now();
+    let started = common::cost::thread_cpu();
     let annots = doc.get_annotations(0).unwrap();
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(common::cost::thread_cpu().saturating_sub(started) < std::time::Duration::from_secs(5));
     assert_eq!(annots.len(), 1);
     assert!(
         doc.structured_warnings()
@@ -260,9 +260,11 @@ fn test_many_annotations_naming_one_large_array_share_one_bounded_budget() {
         "/Subtype /Highlight /Rect [0 0 10 10] /QuadPoints 5 0 R /Contents 6 0 R",
         &[(5, numbers(56_000)), (6, "(note)".to_string())],
     );
-    let started = std::time::Instant::now();
+    let started = common::cost::thread_cpu();
     let annots = doc.get_annotations(0).unwrap();
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(
+        common::cost::thread_cpu().saturating_sub(started) < std::time::Duration::from_secs(10)
+    );
     assert_eq!(annots.len(), 2_000);
     assert!(annots[0].quad_points.is_some(), "the first annotation resolves");
     assert!(annots[1_999].quad_points.is_none(), "the last does not fit what is left");
@@ -356,9 +358,9 @@ fn test_a_repeated_annotation_reference_is_read_once() {
             format!("<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] /Contents {big} >>"),
         )],
     );
-    let started = std::time::Instant::now();
+    let started = common::cost::thread_cpu();
     let annots = doc.get_annotations(0).unwrap();
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(common::cost::thread_cpu().saturating_sub(started) < std::time::Duration::from_secs(5));
     assert_eq!(annots.len(), 1);
     let repeats = doc
         .structured_warnings()
@@ -593,9 +595,11 @@ fn test_long_cyclic_and_heavy_parent_chains_are_bounded() {
     }
     let refs: Vec<String> = (0..count).map(|i| format!("{} 0 R", 100 + i)).collect();
     let doc = page_from(&refs.join(" "), objects);
-    let started = std::time::Instant::now();
+    let started = common::cost::thread_cpu();
     let annots = doc.get_annotations(0).unwrap();
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(
+        common::cost::thread_cpu().saturating_sub(started) < std::time::Duration::from_secs(10)
+    );
     assert_eq!(annots.len(), count as usize);
     let held: usize = annots
         .iter()

@@ -81,8 +81,7 @@ fn cost(runs: usize, tries: usize) -> Duration {
 
 #[test]
 fn test_merging_the_runs_of_a_dense_page_is_linear() {
-    let small = cost(3_000, 3);
-    let large = cost(24_000, 1);
+    let (small, large) = common::cost::least_costs(|| cost(3_000, 1), || cost(24_000, 1));
     // Linear work: about 8x. Quadratic work: about 64x.
     let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
     assert!(

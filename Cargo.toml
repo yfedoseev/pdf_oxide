@@ -65,7 +65,7 @@ manual_checked_ops = "allow"
 
 [package]
 name = "pdf_oxide"
-version = "0.3.79"
+version = "0.3.80"
 # MSRV 1.92, raised from 1.88 for v0.3.79 so every dependency can be at its
 # latest release (Rust 1.92 shipped about ten months before 1.100):
 #   - default features: aes 0.9.3+, uuid 1.27+ and zip 9.8+ (via office_oxide)
@@ -87,12 +87,20 @@ include = [
     "/src/**/*",
     "/benches/**/*",
     "/Cargo.toml",
+    # The build script sets the `legacy_crypto` cfg; a package without it
+    # compiles, with the legacy (MD5, RC4) decryption paths silently off.
+    "/build.rs",
     "/LICENSE-MIT",
     "/LICENSE-APACHE",
     "/NOTICE",
     "/TRADEMARKS.md",
     "/README.md",
     "/include/**/*",
+    # Unit tests live beside the code in `_tests/` directories and in
+    # `*_tests.rs` files; the published crate does not need them.
+    "!/src/**/_tests/**",
+    "!/src/**/*_tests.rs",
+    "!/src/**/test_support.rs",
 ]
 edition = "2021"
 authors = ["Yury Fedoseev <yfedoseev@gmail.com>"]

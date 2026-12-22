@@ -233,8 +233,8 @@ Swift's idiomatic channel is SwiftPM by git tag — no upload. Pushing the
    manifest reads the `Cargo.toml` version (Cargo.toml, `build.gradle.kts`, `build.sbt`,
    `build.clj`, `pubspec.yaml`, `mix.exs`, `DESCRIPTION`, `Project.toml`,
    `build.zig.zon`, `PdfOxide.podspec`, `CMakeLists.txt`).
-2. **Green CI** — the established `release.yml` pipeline plus the per-binding
-   workflows (`kotlin.yml`, `scala.yml`, … `zig.yml`) all pass.
+2. **Green CI** — the established `release.yml` pipeline plus every
+   binding's jobs in `bindings.yml` all pass.
 3. **Tag** — merge the release branch and push the `v<version>` tag (this alone releases
    Swift and Zig).
 4. **JVM trio** — publish the Java binding first (Kotlin/Scala/Clojure depend on

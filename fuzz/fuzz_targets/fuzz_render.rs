@@ -29,13 +29,16 @@ const MAX_PAGES: usize = 4;
 // hang. A malformed document must surface as `Err`.
 //
 // Rendered at a low DPI so a hostile `/MediaBox` cannot turn a fuzz case into
-// an allocation the fuzzer reads as a hang rather than a bug.
+// an allocation the fuzzer reads as a hang rather than a bug, and at a small
+// pixel budget for the same reason: a page may name any size, and encoding the
+// default budget's 16 million pixels twice takes seconds when instrumented.
 fuzz_target!(init: provider::install(), |data: &[u8]| {
     let Ok(doc) = PdfDocument::from_bytes(data.to_vec()) else {
         return;
     };
     let mut options = RenderOptions::default();
     options.dpi = 18;
+    options.max_output_pixels = 1_000_000;
     for page in 0..doc.page_count().unwrap_or(0).min(MAX_PAGES) {
         render_twice(&doc, page, &options);
     }

@@ -92,6 +92,11 @@ def rules() -> list[tuple[str, str, bool]]:
         ("dart/pubspec.yaml", r"(?m)^version:\s*([0-9][^\s]+)", False),
         ("dart/lib/src/native_install.dart", r"packageVersion = '([^']+)'", False),
         ("r/DESCRIPTION", r"(?m)^Version:\s*([0-9][^\s]+)", False),
+        # The R source tarball is fetched from the release of this version.
+        ("r/tools/rsrc.txt", r"releases/download/v([0-9][^/]+)/", False),
+        ("swift/scripts/write-pkg-config.sh", r'version="\$\{4:-([^}]+)\}"', False),
+        # The fuzz crate's own lock names the core it builds against.
+        ("fuzz/Cargo.lock", r'name = "pdf_oxide"\nversion = "([^"]+)"', False),
         ("r/README.md", r"pdfoxide_([0-9][^\s/]*?)\.tar\.gz", True),
         ("julia/Project.toml", r'(?m)^version\s*=\s*"([^"]+)"', False),
         ("kotlin/build.gradle.kts", r'(?m)^version\s*=\s*"([^"]+)"', False),

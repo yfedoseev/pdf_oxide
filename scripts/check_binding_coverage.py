@@ -31,6 +31,10 @@ import sys
 from pathlib import Path
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from workflow_text import workflow_text  # noqa: E402
+
+
 ROOT = Path(__file__).resolve().parent.parent
 DECLARATION = ROOT / "binding-coverage.json"
 MANIFEST = ROOT / "binding-api-manifest.json"
@@ -48,12 +52,10 @@ def bindings():
     return sorted({SAME_BINDING.get(b, b) for b in tiers} - {CORE})
 
 
-def steps(workflow_text):
+def steps(text):
     """The non-comment text of each step of a workflow."""
     out = []
-    for step in re.split(
-        r"(?m)^\s+- (?=name:|uses:|run:|if:|id:|shell:|env:|with:)", workflow_text
-    )[1:]:
+    for step in re.split(r"(?m)^\s+- (?=name:|uses:|run:|if:|id:|shell:|env:|with:)", text)[1:]:
         out.append("\n".join(ln for ln in step.splitlines() if not ln.lstrip().startswith("#")))
     return out
 
@@ -157,7 +159,7 @@ def main(argv):
             failures.append(f"{b}: workflow {spec['workflow']} does not exist")
             continue
         report = spec["report"]
-        all_steps = steps(wf_path.read_text(encoding="utf-8"))
+        all_steps = steps(workflow_text(wf_path))
         uploads = [
             s
             for s in all_steps

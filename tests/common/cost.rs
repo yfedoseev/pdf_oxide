@@ -8,27 +8,32 @@
 
 use std::time::Duration;
 
-/// CPU time the calling thread has used so far.
-#[cfg(unix)]
-pub fn thread_cpu() -> Duration {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid, writable `timespec` for the call's duration.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    assert_eq!(rc, 0, "the thread CPU clock is unavailable");
-    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-}
+// The library's own unit tests measure with the same clock.
+#[path = "../../src/_tests/lib__test_clock.rs"]
+mod clock;
+pub(crate) use clock::thread_cpu;
 
-/// Without a per-thread CPU clock the elapsed time since the first call is
-/// the best there is.
-#[cfg(not(unix))]
-pub fn thread_cpu() -> Duration {
-    use std::sync::OnceLock;
-    use std::time::Instant;
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed()
+/// The least cost of a small and of a large input. The two alternate, so a
+/// busy stretch of the machine slows both, and the least of each is the
+/// measurement disturbed least: a single sample of either can be several times
+/// what the work costs.
+pub fn least_costs(
+    mut small: impl FnMut() -> Duration,
+    mut large: impl FnMut() -> Duration,
+) -> (Duration, Duration) {
+    let (mut least_small, mut least_large) = (Duration::MAX, Duration::MAX);
+    let mut spent = Duration::ZERO;
+    for round in 0..5 {
+        // Work of seconds is disturbed little: two rounds of it do.
+        if round >= 2 && spent > Duration::from_secs(5) {
+            break;
+        }
+        let (s, l) = (small(), large());
+        spent += s + l;
+        least_small = least_small.min(s);
+        least_large = least_large.min(l);
+    }
+    (least_small, least_large)
 }
 
 /// CPU time the whole process has used so far, for work that runs on worker
@@ -46,7 +51,24 @@ pub fn process_cpu() -> Duration {
     Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn process_cpu() -> Duration {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn QueryProcessCycleTime(process: *mut c_void, cycles: *mut u64) -> i32;
+    }
+    let rate = clock::cycles_per_second();
+    let mut cycles = 0u64;
+    // SAFETY: the pseudo-handle of the calling process is always valid, and
+    // `cycles` is a valid, writable `u64` for the call's duration.
+    let ok = unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut cycles) };
+    assert_ne!(ok, 0, "the process cycle counter is unavailable");
+    Duration::from_secs_f64(cycles as f64 / rate)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn process_cpu() -> Duration {
     thread_cpu()
 }

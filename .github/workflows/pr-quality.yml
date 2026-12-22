@@ -420,7 +420,7 @@ jobs:
             });
 
             // A test is a new #[test]/#[tokio::test]/#[rstest] attribute anywhere
-            // in the diff — this crate keeps unit tests inline under #[cfg(test)]
+            // in the diff — this crate keeps unit tests in src/**/_tests/
             // as well as in tests/, so looking only at tests/ would be wrong.
             const addsTest = files.some(f =>
               (f.patch || '')

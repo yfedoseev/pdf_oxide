@@ -50,12 +50,12 @@ fn test_suppression_is_present_exactly_while_the_crate_is_locked() {
 
 #[test]
 fn test_weekly_review_lists_dependents_under_every_feature_and_member() {
-    let wf = read(".github/workflows/advisory-review.yml");
-    assert!(wf.contains("schedule:"), "advisory-review.yml is not scheduled");
+    let wf = read(".github/workflows/quality.yml");
+    assert!(wf.contains("schedule:"), "quality.yml is not scheduled");
     let tree = wf
         .lines()
         .find(|l| l.contains("cargo tree") && l.contains("ttf-parser"))
-        .expect("advisory-review.yml does not list the crates that pull ttf-parser in");
+        .expect("quality.yml does not list the crates that pull ttf-parser in");
     for flag in ["--workspace", "--all-features"] {
         assert!(
             tree.contains(flag),
@@ -65,6 +65,6 @@ fn test_weekly_review_lists_dependents_under_every_feature_and_member() {
     }
     assert!(
         wf.contains("grep -rn 'ttf_parser::' src"),
-        "advisory-review.yml does not count the remaining call sites"
+        "quality.yml does not count the remaining call sites"
     );
 }

@@ -22,7 +22,7 @@
  },
  "bindings": {
   "clojure": {
-   "workflow": "clojure.yml",
+   "workflow": "bindings.yml",
    "examples": [
     {
      "path": "clojure/src/pdf_oxide/example.clj",
@@ -87,7 +87,7 @@
    }
   },
   "cpp": {
-   "workflow": "cpp.yml",
+   "workflow": "bindings.yml",
    "examples": [
     {
      "path": "cpp/examples/01_basic_extraction.cpp",
@@ -279,7 +279,7 @@
    }
   },
   "dart": {
-   "workflow": "dart.yml",
+   "workflow": "bindings.yml",
    "examples": [
     {
      "path": "dart/example/basic_extraction.dart",
@@ -344,7 +344,7 @@
    }
   },
   "elixir": {
-   "workflow": "elixir.yml",
+   "workflow": "bindings.yml",
    "examples": [
     {
      "path": "elixir/examples/basic_extraction.exs",
@@ -534,7 +534,7 @@
    }
   },
   "java": {
-   "workflow": "ci.yml",
+   "workflow": "bindings.yml",
    "examples": [
     {
      "path": "examples/java/01-extract-text",
@@ -630,7 +630,7 @@
    }
   },
   "julia": {
-   "workflow": "julia.yml",
+   "workflow": "bindings.yml",
    "examples": [
     {
      "path": "julia/examples/basic_extraction.jl",
@@ -695,7 +695,7 @@
    }
   },
   "kotlin": {
-   "workflow": "kotlin.yml",
+   "workflow": "bindings.yml",
    "examples": [
     {
      "path": "kotlin/src/main/kotlin/examples/BasicExtraction.kt",
@@ -885,7 +885,7 @@
    }
   },
   "objc": {
-   "workflow": "objc.yml",
+   "workflow": "bindings.yml",
    "examples": [
     {
      "path": "objc/examples/basic_extraction.m",
@@ -950,7 +950,7 @@
    }
   },
   "php": {
-   "workflow": "php.yml",
+   "workflow": "bindings.yml",
    "examples": [
     {
      "path": "examples/php/01-extract-text",
@@ -1029,7 +1029,7 @@
    }
   },
   "python": {
-   "workflow": "ci.yml",
+   "workflow": "bindings.yml",
    "examples": [
     {
      "path": "examples/python/01-extract-text",
@@ -1157,7 +1157,7 @@
    }
   },
   "r": {
-   "workflow": "r.yml",
+   "workflow": "bindings.yml",
    "examples": [
     {
      "path": "r/inst/examples/basic_extraction.R",
@@ -1222,7 +1222,7 @@
    }
   },
   "ruby": {
-   "workflow": "ruby.yml",
+   "workflow": "bindings.yml",
    "examples": [
     {
      "path": "examples/ruby/01-extract-text",
@@ -1435,7 +1435,7 @@
    }
   },
   "scala": {
-   "workflow": "scala.yml",
+   "workflow": "bindings.yml",
    "examples": [
     {
      "path": "scala/src/main/scala/examples/BasicExtraction.scala",
@@ -1500,7 +1500,7 @@
    }
   },
   "swift": {
-   "workflow": "swift.yml",
+   "workflow": "bindings.yml",
    "examples": [
     {
      "path": "swift/Sources/Example",
@@ -1598,7 +1598,7 @@
    }
   },
   "zig": {
-   "workflow": "zig.yml",
+   "workflow": "bindings.yml",
    "examples": [
     {
      "path": "zig/examples/basic_extraction.zig",

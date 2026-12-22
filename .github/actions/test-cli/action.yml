@@ -1,0 +1,27 @@
+name: Build the CLI
+description: >
+  The release's own build of both programs for one target.
+
+inputs:
+  target:
+    description: Rust target.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # The release's own step: both programs, with the release profile. The
+    # other targets are built the same way by release-targets.
+    - name: Build CLI
+      shell: bash
+      env:
+        INPUT_TARGET: ${{ inputs.target }}
+      run: |
+        uv run --no-project --with pyyaml==6.0.3 python scripts/run_release_steps.py \
+          build-binaries --matrix "target=${INPUT_TARGET}" "Build binaries"
+
+    - name: Test CLI --help
+      shell: bash
+      env:
+        INPUT_TARGET: ${{ inputs.target }}
+      run: ./target/${INPUT_TARGET}/release/pdf-oxide --help

@@ -1,0 +1,67 @@
+name: Run the Rust examples
+description: >
+  Every example builds; the core ones run on every system, the others on Linux.
+
+inputs:
+  os:
+    description: Runner label.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Build examples (default features)
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: cargo build --examples
+
+    # Core tutorial scenarios (01–07): run on every OS and assert real output,
+    # not just exit code, so a silent empty/garbage regression fails CI.
+    - name: Run core Rust examples (cross-OS, with assertions)
+      shell: bash
+      run: |
+        set -uo pipefail
+        . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
+        PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+        # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+        TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+        # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+        FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+        out_dir="${RUNNER_TEMP:-/tmp}"
+        check tutorial_extract_text "Hello World" -- cargo run --quiet --example tutorial_extract_text -- "$TEXT"
+        check tutorial_convert_formats "Saved: output/page_1.md" -- cargo run --quiet --example tutorial_convert_formats -- "$TEXT"
+        check tutorial_create_pdf "from_markdown.pdf" -- cargo run --quiet --example tutorial_create_pdf
+        check tutorial_search_text "Found 2 total matches" -- cargo run --quiet --example tutorial_search_text -- "$TEXT" "World"
+        check tutorial_extract_structured "World" -- cargo run --quiet --example tutorial_extract_structured -- "$TEXT"
+        check tutorial_edit_document "Set title:" -- cargo run --quiet --example tutorial_edit_document -- "$TEXT" "$out_dir/edited_rust.pdf"
+        check tutorial_forms_annotations "Ada" "Reviewed" -- cargo run --quiet --example tutorial_forms_annotations -- "$FORMS"
+
+    # Batch + feature showcases are OS-independent (pure-Rust core) — run once
+    # on Linux to bound CI minutes.
+    - name: Run showcase Rust examples (Linux only)
+      if: inputs.os == 'ubuntu-latest'
+      shell: bash
+      run: |
+        set -euo pipefail
+        . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
+        PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+        # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+        TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+        # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+        FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+        out_dir="${RUNNER_TEMP:-/tmp}"
+        # `signatures` and `rendering` gate examples the default-feature build skips.
+        cargo build --examples --features signatures,rendering
+        check tutorial_batch_processing "Done in" -- cargo run --quiet --example tutorial_batch_processing -- "$PDF" "$PDF"
+        check showcase_barcode_svg "All barcode SVG checks passed." -- cargo run --quiet --example showcase_barcode_svg --features barcodes
+        check showcase_compliance_validation "is_compliant:" -- cargo run --quiet --example showcase_compliance_validation
+        check showcase_dashed_stroke "Wrote" -- cargo run --quiet --example showcase_dashed_stroke
+        check showcase_encrypted_bytes "encrypted)" -- cargo run --quiet --example showcase_encrypted_bytes
+        check showcase_page_extraction "Wrote" -- cargo run --quiet --example showcase_page_extraction
+        check showcase_streaming_table "Written:" -- cargo run --quiet --example showcase_streaming_table
+        check showcase_image_embedding "All image embedding checks passed." -- cargo run --quiet --example showcase_image_embedding
+        check showcase_pdf_ua_image "Written:" -- cargo run --quiet --example showcase_pdf_ua_image
+        check showcase_in_memory_roundtrip "chars from in-memory PDF" -- cargo run --quiet --example showcase_in_memory_roundtrip
+        check showcase_pdfa_conversion "All scenarios passed" -- cargo run --quiet --example showcase_pdfa_conversion
+        check showcase_office_conversion "All office conversion checks passed" -- cargo run --quiet --example showcase_office_conversion
+        check showcase_pkcs12_signing "Signature verified: /ByteRange present." -- cargo run --quiet --example showcase_pkcs12_signing --features signatures
+        check showcase_rfc3161_timestamp "TsaClient created" -- cargo run --quiet --example showcase_rfc3161_timestamp --features tsa-client

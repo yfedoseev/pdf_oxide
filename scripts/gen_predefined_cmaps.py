@@ -3,7 +3,7 @@
 
 Reads Adobe's CMap files from a checkout of
 https://github.com/adobe-type-tools/cmap-resources (BSD-3-Clause) and writes
-`src/fonts/predefined_cmaps.bin`, read by `src/fonts/predefined_cmap.rs`.
+`src/fonts/predefined_cmaps.bin.br`, read by `src/fonts/predefined_cmap.rs`.
 
     python3 scripts/gen_predefined_cmaps.py /path/to/cmap-resources
 
@@ -219,9 +219,15 @@ def main():
             f"parent={c['parent']} codes={len(c['mapping'])} runs={len(r)}",
             file=sys.stderr,
         )
-    out = Path(__file__).resolve().parent.parent / "src/fonts/predefined_cmaps.bin"
-    out.write_bytes(bytes(head + body))
-    print(f"wrote {out}: {len(head) + len(body)} bytes, {total} runs", file=sys.stderr)
+    import brotli  # pip install brotli
+
+    raw = bytes(head + body)
+    out = Path(__file__).resolve().parent.parent / "src/fonts/predefined_cmaps.bin.br"
+    out.write_bytes(brotli.compress(raw, quality=11, lgwin=24))
+    print(
+        f"wrote {out}: {len(raw)} bytes, Brotli-compressed, {total} runs",
+        file=sys.stderr,
+    )
 
 
 if __name__ == "__main__":

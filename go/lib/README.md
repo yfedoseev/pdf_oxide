@@ -33,7 +33,7 @@ It then prints the `CGO_CFLAGS` / `CGO_LDFLAGS` you need to export (Linux exampl
 
 ```
 export CGO_CFLAGS="-I$HOME/.cache/pdf_oxide/v0.3.38/include"
-export CGO_LDFLAGS="$HOME/.cache/pdf_oxide/v0.3.38/lib/linux_amd64/libpdf_oxide.a -lm -lpthread -ldl -lrt -lgcc_s -lutil -lc"
+export CGO_LDFLAGS="$HOME/.cache/pdf_oxide/v0.3.38/lib/linux_amd64/libpdf_oxide.a -lm -lpthread -ldl -lrt -lgcc_s -lutil -lc -Wl,-z,noexecstack"
 ```
 
 After that, `go build` / `go test` work normally.

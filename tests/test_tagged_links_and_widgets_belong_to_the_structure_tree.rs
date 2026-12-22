@@ -7,6 +7,8 @@
 //! writer emitted only marked-content ids, so a link or a widget had no
 //! element and no key, and the PDF/UA check did not look.
 
+mod common;
+
 use pdf_oxide::compliance::{PdfUaLevel, PdfUaValidator, UaErrorCode};
 use pdf_oxide::object::{Object, ObjectRef};
 use pdf_oxide::writer::DocumentBuilder;
@@ -200,7 +202,7 @@ fn test_a_parent_tree_that_lists_itself_as_a_kid_is_walked_in_bounded_time() {
         "<< /Kids [6 0 R 6 0 R] >>",
     );
     let doc = PdfDocument::from_bytes(pdf).expect("parse");
-    let started = std::time::Instant::now();
+    let started = common::cost::thread_cpu();
     let codes: Vec<UaErrorCode> = PdfUaValidator::new()
         .validate(&doc, PdfUaLevel::Ua1)
         .expect("validate")
@@ -208,6 +210,10 @@ fn test_a_parent_tree_that_lists_itself_as_a_kid_is_walked_in_bounded_time() {
         .iter()
         .map(|e| e.code)
         .collect();
-    assert!(started.elapsed().as_secs() < 20, "took {:?}", started.elapsed());
+    assert!(
+        common::cost::thread_cpu().saturating_sub(started).as_secs() < 20,
+        "took {:?}",
+        common::cost::thread_cpu().saturating_sub(started)
+    );
     assert!(codes.contains(&UaErrorCode::AnnotationNotTagged), "{codes:?}");
 }

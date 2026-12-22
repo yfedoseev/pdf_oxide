@@ -1,0 +1,104 @@
+name: Test Elixir
+description: >
+  The checks of Elixir on one machine, with the native library already in
+  place. The Linux and Windows jobs and the macOS job run the same steps.
+
+inputs:
+  version:
+    description: Version of the language.
+    required: true
+  otp:
+    description: Erlang/OTP version.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # What another version compiled is not this one's. setup-beam unpacks
+    # over the Erlang and Elixir before it, and an older Erlang cannot load
+    # the modules a newer one leaves there.
+    - name: Start from the checkout
+      shell: bash
+      run: |
+        git -c core.longpaths=true clean -qffdx elixir
+        rm -rf "$RUNNER_TEMP/.setup-beam"
+
+    - name: Set up Erlang/Elixir
+      uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+      with:
+        otp-version: ${{ inputs.otp }}
+        elixir-version: ${{ inputs.version }}
+
+    - name: Deps + compile (builds NIF via elixir_make, warnings as errors)
+      working-directory: elixir
+      shell: bash
+      run: |
+        mix deps.get
+        mix compile --warnings-as-errors
+
+    - name: Format check (mix format)
+      working-directory: elixir
+      shell: bash
+      run: mix format --check-formatted
+
+    - name: Lint (Credo)
+      working-directory: elixir
+      shell: bash
+      run: mix credo --strict
+
+    - name: Static analysis (Dialyzer)
+      working-directory: elixir
+      shell: bash
+      run: mix dialyzer
+
+    - name: Test (api-coverage)
+      working-directory: elixir
+      shell: bash
+      run: |
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        mix test
+
+    - name: Run example (basic_extraction, with assertion)
+      working-directory: elixir
+      shell: bash
+      run: |
+        set -uo pipefail
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(mix run examples/basic_extraction.exs)"
+        echo "$OUT"
+        echo "$OUT" | grep -q "Hello pdf_oxide" || { echo "::error::example output missing expected text"; exit 1; }
+
+    - name: Run example (html_extraction, with assertion)
+      working-directory: elixir
+      shell: bash
+      run: |
+        set -uo pipefail
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(mix run examples/html_extraction.exs)"
+        echo "$OUT"
+        echo "$OUT" | grep -q "HTML OK" || { echo "::error::html_extraction example did not pass"; exit 1; }
+
+    - name: Run example (words_geometry, with assertion)
+      working-directory: elixir
+      shell: bash
+      run: |
+        set -uo pipefail
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(mix run examples/words_geometry.exs)"
+        echo "$OUT"
+        echo "$OUT" | grep -q "WORDS OK" || { echo "::error::words_geometry example did not pass"; exit 1; }
+
+    - name: Run example (tables_extraction, with assertion)
+      working-directory: elixir
+      shell: bash
+      run: |
+        set -uo pipefail
+        export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+        export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+        OUT="$(mix run examples/tables_extraction.exs)"
+        echo "$OUT"
+        echo "$OUT" | grep -q "TABLES OK" || { echo "::error::tables_extraction example did not pass"; exit 1; }

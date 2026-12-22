@@ -18,7 +18,7 @@
 //! one file missed it and nothing noticed for three months, because an
 //! uncapped upload is invisible until a bill or a quota arrives.
 //!
-//! `fuzz.yml` and `mutants.yml` were uncapped too and hold **0 bytes live** —
+//! the `fuzz` and `mutants` jobs of `quality.yml` were uncapped too and hold **0 bytes live** —
 //! they run rarely enough that the gap never bit. That is the argument for
 //! fixing the class rather than the instance: the two harmless ones are the
 //! same defect as the 50 GB one, and which of them is expensive is decided by

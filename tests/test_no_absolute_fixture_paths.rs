@@ -96,15 +96,15 @@ fn absolute_literal_count(src: &str) -> usize {
 const NOT_FIXTURES: &[(&str, &str)] = &[
     // The path an earlier implementation wrote form data to; the test takes
     // it with a directory to prove the export no longer touches the disk.
-    ("src/wasm.rs", "/tmp/pdf_oxide_form_export_wasm.tmp"),
+    ("src/_tests/wasm__tests.rs", "/tmp/pdf_oxide_form_export_wasm.tmp"),
     // A hostile OCR language code, checked never to name a file, and the
     // path its doc comment shows it would have named.
-    ("src/extractors/auto.rs", "/tmp/evil"),
-    ("src/extractors/auto.rs", "/tmp/evil_dict.txt"),
+    ("src/extractors/_tests/auto__tests.rs", "/tmp/evil"),
+    ("src/extractors/_tests/auto__tests.rs", "/tmp/evil_dict.txt"),
 ];
 
-/// Every test file and the test code of the library — each `src/` file
-/// from its first `#[cfg(test)]` on — with its count of absolute literals.
+/// Every test file and the test code of the library — a `_tests/` file whole,
+/// any other `src/` file from its first `#[cfg(test)]` on — with its count of absolute literals.
 /// `src/bin` is left out: a tool is given its paths.
 fn scan() -> BTreeMap<String, usize> {
     let mut found = scan_dir(&tests_dir().join("tests"));
@@ -127,12 +127,17 @@ fn scan() -> BTreeMap<String, usize> {
                 continue;
             }
             let src = std::fs::read_to_string(&path).expect("source is readable");
-            let Some(start) = src.find("#[cfg(test)]") else {
+            let start = if rel.contains("/_tests/") {
+                0
+            } else if let Some(at) = src.find("#[cfg(test)]") {
+                at
+            } else {
                 continue;
             };
             let mut test_code = src[start..].to_string();
             for (file, literal) in NOT_FIXTURES {
                 if *file == rel {
+                    assert!(test_code.contains(literal), "{file} no longer names {literal}");
                     test_code = test_code.replace(&format!("\"{literal}\""), "\"\"");
                 }
             }

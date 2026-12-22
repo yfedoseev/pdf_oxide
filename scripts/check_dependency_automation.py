@@ -3,7 +3,7 @@
 
 Each tracked file whose name is a dependency manifest (MANIFEST) must match a
 rule in RULES: covered by a `.github/dependabot.yml` block for its ecosystem
-and directory, by a scheduled report job in `.github/workflows/outdated.yml`
+and directory, by a scheduled report job in `.github/workflows/quality.yml`
 for an ecosystem Dependabot does not support, or excluded with the reason. A
 manifest no rule names fails, so a new binding's manifest is covered or
 excluded before it merges. Exits non-zero, naming each violation.
@@ -24,7 +24,7 @@ MANIFEST = re.compile(
 )
 
 # (path pattern, kind, detail): kind is "dependabot" (detail = (ecosystem,
-# directory)), "report" (detail = outdated.yml job id) or "excluded" (detail
+# directory)), "report" (detail = quality.yml job id) or "excluded" (detail
 # = the reason).
 RULES = [
     (r"Cargo\.toml", "dependabot", ("cargo", "/")),
@@ -44,8 +44,8 @@ RULES = [
     (r"php/composer\.json", "dependabot", ("composer", "/php")),
     (r"elixir/mix\.exs", "dependabot", ("mix", "/elixir")),
     (r"Package\.swift", "dependabot", ("swift", "/")),
-    (r"scala/build\.sbt", "report", "sbt"),
-    (r"julia/Project\.toml", "report", "julia"),
+    (r"scala/build\.sbt", "report", "outdated-sbt"),
+    (r"julia/Project\.toml", "report", "outdated-julia"),
     (
         r"examples/go/.+/go\.mod",
         "excluded",
@@ -99,7 +99,7 @@ def report_jobs(text):
 
 def main():
     dependabot = dependabot_blocks((ROOT / ".github/dependabot.yml").read_text())
-    outdated = report_jobs((ROOT / ".github/workflows/outdated.yml").read_text())
+    outdated = report_jobs((ROOT / ".github/workflows/quality.yml").read_text())
     tracked = subprocess.run(
         ["git", "ls-files"], cwd=ROOT, capture_output=True, text=True
     ).stdout.split()
@@ -118,7 +118,7 @@ def main():
         if kind == "dependabot" and detail not in dependabot:
             problems.append(f"{f}: no dependabot block for {detail[0]} in {detail[1]}")
         elif kind == "report" and detail not in outdated:
-            problems.append(f"{f}: no `{detail}` job in .github/workflows/outdated.yml")
+            problems.append(f"{f}: no `{detail}` job in .github/workflows/quality.yml")
     if problems:
         print("dependency manifests without update automation:\n  " + "\n  ".join(problems))
         return 1

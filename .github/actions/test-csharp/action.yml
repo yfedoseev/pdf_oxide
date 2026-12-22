@@ -1,0 +1,186 @@
+name: Test C#
+description: >
+  The checks of C# on one machine, with the native library already in
+  place. The Linux and Windows jobs and the macOS job run the same steps.
+
+inputs:
+  os:
+    description: Runner label.
+    required: true
+  codecov_token:
+    description: Codecov token.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Set up .NET
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      with:
+        dotnet-version: '10.0.x'
+
+    - name: Build C# library
+      working-directory: csharp/PdfOxide
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: dotnet build -c Release -p:TreatWarningsAsErrors=true
+
+    - name: Build C# tests
+      working-directory: csharp/PdfOxide.Tests
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: dotnet build -c Release -p:TreatWarningsAsErrors=true
+
+    # dotnet format verifies whitespace + style conformance without mutating files.
+    - name: dotnet format --verify-no-changes
+      if: inputs.os == 'ubuntu-latest'
+      working-directory: csharp
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: dotnet format PdfOxide/PdfOxide.csproj --verify-no-changes --severity warn
+
+    - name: dotnet format tests --verify-no-changes
+      if: inputs.os == 'ubuntu-latest'
+      working-directory: csharp
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: dotnet format PdfOxide.Tests/PdfOxide.Tests.csproj --verify-no-changes --severity warn
+
+    # dotnet list package --vulnerable surfaces known CVEs in transitive NuGet deps.
+    - name: dotnet list package --vulnerable (PdfOxide)
+      if: inputs.os == 'ubuntu-latest'
+      working-directory: csharp/PdfOxide
+      shell: bash
+      run: |
+        output=$(dotnet list package --vulnerable --include-transitive 2>&1)
+        echo "$output"
+        # Exit non-zero if any vulnerabilities are reported
+        if echo "$output" | grep -qi "has the following vulnerable packages"; then
+          echo "::error::Vulnerable NuGet packages detected in PdfOxide"
+          exit 1
+        fi
+
+    - name: dotnet list package --vulnerable (PdfOxide.Tests)
+      if: inputs.os == 'ubuntu-latest'
+      working-directory: csharp/PdfOxide.Tests
+      shell: bash
+      run: |
+        output=$(dotnet list package --vulnerable --include-transitive 2>&1)
+        echo "$output"
+        if echo "$output" | grep -qi "has the following vulnerable packages"; then
+          echo "::error::Vulnerable NuGet packages detected in PdfOxide.Tests"
+          exit 1
+        fi
+
+    - name: Stage native lib for C# tests
+      shell: bash
+      env:
+        INPUT_OS: ${{ inputs.os }}
+      run: |
+        case "${INPUT_OS}" in
+          ubuntu-latest)
+            cp target/release/libpdf_oxide.so csharp/PdfOxide.Tests/bin/Release/net10.0/
+            ;;
+          macos-latest)
+            cp target/release/libpdf_oxide.dylib csharp/PdfOxide.Tests/bin/Release/net10.0/
+            ;;
+          windows-latest)
+            cp target/release/pdf_oxide.dll csharp/PdfOxide.Tests/bin/Release/net10.0/
+            ;;
+        esac
+
+    - name: Run C# tests
+      working-directory: csharp/PdfOxide.Tests
+      # coverlet.collector (referenced by the test project) writes a
+      # Cobertura report per run; the Linux cell uploads it.
+      shell: bash
+      run: |
+        set -euo pipefail
+        dotnet test -c Release --no-build --verbosity normal \
+          --collect:"XPlat Code Coverage" --results-directory "$GITHUB_WORKSPACE/coverage-csharp"
+
+    - name: Collect the C# coverage report (Linux)
+      if: inputs.os == 'ubuntu-latest'
+      shell: bash
+      run: |
+        set -euo pipefail
+        reports=("$GITHUB_WORKSPACE"/coverage-csharp/*/coverage.cobertura.xml)
+        [ "${#reports[@]}" -eq 1 ] && [ -f "${reports[0]}" ] \
+          || { echo "::error::expected one Cobertura report, found: ${reports[*]}"; exit 1; }
+        cp "${reports[0]}" "$GITHUB_WORKSPACE/coverage-csharp.cobertura.xml"
+
+    - name: Check the C# coverage report (Linux)
+      if: inputs.os == 'ubuntu-latest'
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: python3 scripts/check_coverage_report.py coverage-csharp.cobertura.xml
+
+    - name: Upload C# coverage to Codecov
+      if: inputs.os == 'ubuntu-latest'
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      with:
+        files: coverage-csharp.cobertura.xml
+        flags: csharp
+        token: ${{ inputs.codecov_token }}
+        fail_ci_if_error: false
+
+    # Core scenarios (01–07): run + assert output on Linux/macOS/Windows. The
+    # native lib is resolved per-OS (LD/DYLD_LIBRARY_PATH on Linux/macOS, PATH
+    # on Windows).
+    - name: Run C# examples (core, cross-OS, with assertions)
+      shell: bash
+      env:
+        LD_LIBRARY_PATH: "${{ github.workspace }}/target/release"
+        DYLD_LIBRARY_PATH: "${{ github.workspace }}/target/release"
+      run: |
+        set -uo pipefail
+        . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
+        PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+        # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+        TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+        # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+        FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+        out_dir="${RUNNER_TEMP:-/tmp}"
+        export PATH="$GITHUB_WORKSPACE/target/release:$PATH" # Windows dll search
+        cs_ex() { # cs_ex <csproj> <args...>
+          local proj="$1"; shift
+          dotnet run --project "$proj" -- "$@"
+        }
+        check 01-extract-text "Hello World" -- cs_ex examples/csharp/01-extract-text/ExtractText.csproj "$TEXT"
+        check 02-convert-formats "Saved: output/page_1.md" -- cs_ex examples/csharp/02-convert-formats/ConvertFormats.csproj "$TEXT"
+        check 03-create-pdf "from_markdown.pdf" -- cs_ex examples/csharp/03-create-pdf/CreatePdf.csproj
+        check 04-search-text "Found 2 total matches" -- cs_ex examples/csharp/04-search-text/SearchText.csproj "$TEXT" "World"
+        check 05-extract-structured "World" -- cs_ex examples/csharp/05-extract-structured/ExtractStructured.csproj "$TEXT"
+        check 06-edit-document "Set title:" -- cs_ex examples/csharp/06-edit-document/EditDocument.csproj "$TEXT" "$out_dir/edited_cs.pdf"
+        check 07-forms-annotations "Ada" -- cs_ex examples/csharp/07-forms-annotations/FormsAnnotations.csproj "$FORMS"
+
+    # Batch + feature showcases are OS-independent — run once on Linux.
+    - name: Run C# showcase examples (Linux only)
+      if: inputs.os == 'ubuntu-latest'
+      shell: bash
+      env:
+        LD_LIBRARY_PATH: "${{ github.workspace }}/target/release"
+      run: |
+        set -euo pipefail
+        . "$GITHUB_WORKSPACE/scripts/check_example_output.sh"
+        PDF="$GITHUB_WORKSPACE/tests/fixtures/simple.pdf"
+        # Two pages of text: "Hello World", then "Goodbye Cruel World...".
+        TEXT="$GITHUB_WORKSPACE/tests/fixtures/hello_structure.pdf"
+        # A filled text field `Name` = "Ada" and a text annotation "Reviewed".
+        FORMS="$GITHUB_WORKSPACE/tests/fixtures/forms_annotations.pdf"
+        out_dir="${RUNNER_TEMP:-/tmp}"
+        export PATH="$GITHUB_WORKSPACE/target/release:$PATH" # Windows dll search
+        cs_ex() { # cs_ex <csproj> <args...>
+          local proj="$1"; shift
+          dotnet run --project "$proj" -- "$@"
+        }
+        check 08-batch-processing "Done:" -- cs_ex examples/csharp/08-batch-processing/BatchProcessing.csproj "$PDF" "$PDF"
+        check BarcodeSvg "All barcode SVG checks passed." -- cs_ex examples/csharp/09-new-features/BarcodeSvg/BarcodeSvg.csproj
+        check StreamingTable "Written:" -- cs_ex examples/csharp/09-new-features/StreamingTable/StreamingTable.csproj
+        check PdfUaImage "Written:" -- cs_ex examples/csharp/09-new-features/PdfUaImage/PdfUaImage.csproj
+        check InMemoryRoundtrip "chars from in-memory PDF" -- cs_ex examples/csharp/09-new-features/InMemoryRoundtrip/InMemoryRoundtrip.csproj
+        check Pkcs12Signing "Signature verified: /ByteRange present." -- cs_ex examples/csharp/09-new-features/Pkcs12Signing/Pkcs12Signing.csproj
+        check Rfc3161Timestamp "TsaClient created" -- cs_ex examples/csharp/09-new-features/Rfc3161Timestamp/Rfc3161Timestamp.csproj
+        check DashedStroke "Written:" -- cs_ex examples/csharp/09-new-features/DashedStroke/DashedStroke.csproj
+        check EncryptedBytes "Encrypted:" -- cs_ex examples/csharp/09-new-features/EncryptedBytes/EncryptedBytes.csproj
+        check PageExtraction "Extracted page 0:" -- cs_ex examples/csharp/09-new-features/PageExtraction/PageExtraction.csproj
+        check PdfaConversion "Written:" -- cs_ex examples/csharp/09-new-features/PdfaConversion/PdfaConversion.csproj
+        check ComplianceValidation "is_compliant:" -- cs_ex examples/csharp/09-new-features/ComplianceValidation/ComplianceValidation.csproj
+        check ImageEmbedding "All image embedding checks passed." -- cs_ex examples/csharp/09-new-features/ImageEmbedding/ImageEmbedding.csproj
+        check OfficeConversion "All office conversion checks passed." -- cs_ex examples/csharp/09-new-features/OfficeConversion/OfficeConversion.csproj

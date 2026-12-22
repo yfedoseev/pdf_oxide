@@ -1,0 +1,229 @@
+use super::*;
+use crate::geometry::Rect;
+use crate::layout::{Color, FontWeight};
+
+fn mock_char(c: char, x: f32, y: f32) -> TextChar {
+    let bbox = Rect::new(x, y, 10.0, 12.0);
+    TextChar {
+        synthetic: false,
+        sequence: 0,
+        char: c,
+        bbox,
+        font_name: "Times".to_string(),
+        font_size: 12.0,
+        font_weight: FontWeight::Normal,
+        color: Color::black(),
+        stroke_color: None,
+        render_mode: 0,
+        mcid: None,
+        is_italic: false,
+        is_monospace: false,
+        origin_x: bbox.x,
+        origin_y: bbox.y,
+        rotation_degrees: 0.0,
+        advance_width: bbox.width,
+        rendered_advance: bbox.width,
+        ascent: crate::layout::text_block::DEFAULT_ASCENT_EM * 12.0,
+        font_ascent: None,
+        font_descent: None,
+        descent: crate::layout::text_block::DEFAULT_DESCENT_EM * 12.0,
+        matrix: None,
+        clipped: false,
+    }
+}
+
+#[test]
+fn test_cluster_chars_empty() {
+    let chars = vec![];
+    let clusters = cluster_chars_into_words(&chars, 8.0);
+    assert_eq!(clusters.len(), 0);
+}
+
+#[test]
+fn test_cluster_chars_single() {
+    let chars = vec![mock_char('A', 0.0, 0.0)];
+    let clusters = cluster_chars_into_words(&chars, 8.0);
+    assert_eq!(clusters.len(), 1);
+    assert_eq!(clusters[0], vec![0]);
+}
+
+#[test]
+fn test_cluster_chars_into_words() {
+    // "Hello World" - two words
+    let chars = vec![
+        mock_char('H', 0.0, 0.0),
+        mock_char('e', 11.0, 0.0),
+        mock_char('l', 22.0, 0.0),
+        mock_char('l', 33.0, 0.0),
+        mock_char('o', 44.0, 0.0),
+        // Big gap
+        mock_char('W', 100.0, 0.0),
+        mock_char('o', 111.0, 0.0),
+        mock_char('r', 122.0, 0.0),
+        mock_char('l', 133.0, 0.0),
+        mock_char('d', 144.0, 0.0),
+    ];
+
+    let clusters = cluster_chars_into_words(&chars, 20.0);
+
+    // Should have 2 clusters
+    assert_eq!(clusters.len(), 2);
+
+    // First cluster: "Hello" (indices 0-4)
+    assert!(clusters[0].contains(&0));
+    assert!(clusters[0].contains(&1));
+    assert!(clusters[0].contains(&2));
+    assert!(clusters[0].contains(&3));
+    assert!(clusters[0].contains(&4));
+
+    // Second cluster: "World" (indices 5-9)
+    assert!(clusters[1].contains(&5));
+    assert!(clusters[1].contains(&6));
+    assert!(clusters[1].contains(&7));
+    assert!(clusters[1].contains(&8));
+    assert!(clusters[1].contains(&9));
+}
+
+// PDX-2 (liteparse report): char clustering was O(n²) (BFS scanning all
+// unvisited chars per frontier member), making dense pages quadratic. The
+// sort-then-group rewrite is O(n log n). This guard clusters a large input
+// (50 words × 5 chars across 50 lines = 2500 chars); pre-fix this was
+// millions of inner-loop iterations, post-fix it returns promptly and with
+// the correct cluster count. A plain wall-clock assert would be flaky on a
+// shared CI box, so we pin correctness on a large input — a quadratic
+// regression would manifest as a hang well inside the test timeout.
+#[test]
+fn test_pdx2_clustering_scales_on_large_input() {
+    let mut chars = Vec::new();
+    let words = 50usize;
+    let lines = 50usize;
+    for line in 0..lines {
+        let y = line as f32 * 20.0;
+        for w in 0..words {
+            // Each word: 5 glyphs at ~11pt pitch, words separated by a big gap.
+            let word_x0 = w as f32 * 80.0;
+            for g in 0..5 {
+                chars.push(mock_char('a', word_x0 + g as f32 * 11.0, y));
+            }
+        }
+    }
+    assert_eq!(chars.len(), words * lines * 5);
+
+    let clusters = cluster_chars_into_words(&chars, 20.0);
+
+    // Exactly one cluster per word per line — no cross-word or cross-line merges.
+    assert_eq!(
+        clusters.len(),
+        words * lines,
+        "PDX-2 regression: expected {} word clusters, got {}",
+        words * lines,
+        clusters.len()
+    );
+    assert!(
+        clusters.iter().all(|c| c.len() == 5),
+        "PDX-2 regression: every word cluster should contain its 5 glyphs"
+    );
+}
+
+#[test]
+fn test_cluster_words_empty() {
+    let words: Vec<TextBlock> = vec![];
+    let clusters = cluster_words_into_lines(&words, 5.0);
+    assert_eq!(clusters.len(), 0);
+}
+
+#[test]
+fn test_cluster_words_single() {
+    let chars = vec![mock_char('A', 0.0, 0.0)];
+    let word = TextBlock::from_chars(chars);
+    let words = vec![word];
+
+    let clusters = cluster_words_into_lines(&words, 5.0);
+    assert_eq!(clusters.len(), 1);
+    assert_eq!(clusters[0], vec![0]);
+}
+
+#[test]
+fn test_cluster_words_into_lines() {
+    // Two lines: "Hello World" on line 1, "Foo Bar" on line 2.
+    // Gap kept under the font-relative column threshold
+    // (`line_break_gap_pt(12.0)` = 36 pt) so these read as ordinary
+    // same-line word spacing rather than a column boundary.
+    let word1 = TextBlock::from_chars(vec![mock_char('H', 0.0, 0.0)]);
+    let word2 = TextBlock::from_chars(vec![mock_char('W', 20.0, 1.0)]); // Same line
+    let word3 = TextBlock::from_chars(vec![mock_char('F', 0.0, 30.0)]); // Different line
+    let word4 = TextBlock::from_chars(vec![mock_char('B', 20.0, 31.0)]); // Same as word3
+
+    let words = vec![word1, word2, word3, word4];
+    let lines = cluster_words_into_lines(&words, 5.0);
+
+    // Should have 2 lines
+    assert_eq!(lines.len(), 2);
+
+    // Verify clustering - Y-descending order
+    // Line 1: words 2 and 3 (y=30)
+    assert!(lines[0].contains(&2));
+    assert!(lines[0].contains(&3));
+
+    // Line 2: words 0 and 1 (y=0)
+    assert!(lines[1].contains(&0));
+    assert!(lines[1].contains(&1));
+}
+
+#[test]
+fn test_words_sorted_by_x_in_line() {
+    // Create words in reverse order (right to left) on same line
+    // Using realistic word spacing (< 36pt font-relative column gap threshold)
+    let word1 = TextBlock::from_chars(vec![mock_char('W', 40.0, 0.0)]); // "World" at x=40
+    let word2 = TextBlock::from_chars(vec![mock_char('H', 0.0, 1.0)]); // "Hello" at x=0
+
+    let words = vec![word1, word2];
+    let lines = cluster_words_into_lines(&words, 5.0);
+
+    assert_eq!(lines.len(), 1);
+    // Should be sorted: index 1 (x=0) before index 0 (x=40)
+    assert_eq!(lines[0], vec![1, 0]);
+}
+
+/// A 3-column row whose words are wide enough that the inter-column
+/// gap shrinks to 40pt (under the old flat 50pt split threshold, so it
+/// wrongly merged into one line-cluster) must still split into 3
+/// separate clusters — same as a header row above it with shorter
+/// words and a 70pt gap, which always split correctly. Mirrors the
+/// `form_row_line_split.pdf` repro: a label row splits per-cell while
+/// the value row directly below it (same columns, narrower gap) was
+/// wrongly merged into a single line.
+#[test]
+fn test_column_gap_threshold_is_font_relative_not_flat() {
+    fn word_spanning(start_x: f32, width: f32, y: f32) -> TextBlock {
+        let count = (width / 10.0).round() as i32;
+        let chars = (0..count)
+            .map(|i| mock_char('X', start_x + i as f32 * 10.0, y))
+            .collect();
+        TextBlock::from_chars(chars)
+    }
+
+    // Header row: narrow words, 90pt column step -> 70pt gap.
+    let header = vec![
+        word_spanning(0.0, 20.0, 700.0),
+        word_spanning(90.0, 20.0, 700.0),
+        word_spanning(180.0, 20.0, 700.0),
+    ];
+    let header_lines = cluster_words_into_lines(&header, 5.0);
+    assert_eq!(header_lines.len(), 3, "narrow-word header row should split into 3 cells");
+
+    // Value row: wide words, same 90pt column step -> 40pt gap (under
+    // the old flat 50pt threshold but over the new font-relative one).
+    let value = vec![
+        word_spanning(0.0, 50.0, 600.0),
+        word_spanning(90.0, 50.0, 600.0),
+        word_spanning(180.0, 50.0, 600.0),
+    ];
+    let value_lines = cluster_words_into_lines(&value, 5.0);
+    assert_eq!(
+        value_lines.len(),
+        3,
+        "wide-word value row with the same column gutters must also split into 3 cells, \
+             not merge into 1 just because its words are wider"
+    );
+}

@@ -3,7 +3,7 @@
 //!
 //! Every PDF the test suite opens is a synthetic fixture built in code, and the
 //! project's real-document gate (`corpus_sig` over a contributor's own corpus)
-//! is private and manual. `public-corpus.yml` adds a public signal from what
+//! is private and manual. `quality.yml` adds a public signal from what
 //! can be public:
 //!
 //! - `tests/public_corpus/manifest.json` lists openly licensed PDFs. Each entry
@@ -176,13 +176,13 @@ fn test_corpus_sig_can_print_a_word_sketch() {
 
 #[test]
 fn test_public_corpus_workflow_fetches_runs_and_compares() {
-    let wf: String = read(".github/workflows/public-corpus.yml")
+    let wf: String = read(".github/workflows/quality.yml")
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n");
     for trigger in ["schedule:", "workflow_dispatch:", "pull_request:"] {
-        assert!(wf.contains(trigger), "public-corpus.yml has no `{trigger}` trigger");
+        assert!(wf.contains(trigger), "quality.yml has no `{trigger}` trigger");
     }
     let fetch = wf
         .find("scripts/public_corpus.py fetch")
@@ -212,7 +212,7 @@ fn test_public_corpus_workflow_fetches_runs_and_compares() {
 fn test_contributing_explains_the_public_corpus_and_its_refresh() {
     let doc = read("CONTRIBUTING.md");
     for needle in [
-        "public-corpus.yml",
+        "quality.yml",
         "scripts/public_corpus.py",
         "--write-baseline",
         "private",

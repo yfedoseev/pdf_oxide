@@ -313,6 +313,19 @@ const MAX_COEFFICIENTS_PER_BYTE: u64 = 1 << 16;
 /// or over [`MAX_COEFFICIENTS_PER_BYTE`] for the codestream's length.
 #[cfg(feature = "jpeg2000")]
 fn check_tile_budget(bytes: &[u8]) -> Result<()> {
+    // Every tile has a tile-part of its own (ISO/IEC 15444-1 A.4.2: a start
+    // of tile marker segment of 12 bytes, then the start of data marker), so a
+    // codestream cannot hold more tiles than it has bytes. A header declaring
+    // a million tiles over a few dozen bytes is not an image, and the
+    // decoder's work follows the tile count.
+    if let Some(tiles) = declared_tile_count(bytes) {
+        if tiles > bytes.len() as u64 {
+            return Err(Error::Image(format!(
+                "JPXDecode: {tiles} tiles declared in a {}-byte codestream; it is not decoded",
+                bytes.len()
+            )));
+        }
+    }
     let per_bytes = (bytes.len() as u64).saturating_mul(MAX_COEFFICIENTS_PER_BYTE);
     match largest_tile_coefficients(bytes) {
         Some(n) if n > MAX_TILE_COEFFICIENTS => Err(Error::Image(format!(
@@ -325,6 +338,27 @@ fn check_tile_budget(bytes: &[u8]) -> Result<()> {
         ))),
         _ => Ok(()),
     }
+}
+
+/// The number of tiles the SIZ marker declares (ISO/IEC 15444-1 B.3), or
+/// `None` when no SIZ is found.
+#[cfg(feature = "jpeg2000")]
+fn declared_tile_count(bytes: &[u8]) -> Option<u64> {
+    let at = bytes
+        .windows(4)
+        .position(|w| w == [0xFF, 0x4F, 0xFF, 0x51])?
+        + 4;
+    let siz = bytes.get(at..at + 40)?;
+    let u32_at =
+        |o: usize| u64::from(u32::from_be_bytes([siz[o], siz[o + 1], siz[o + 2], siz[o + 3]]));
+    let (xsiz, ysiz) = (u32_at(4), u32_at(8));
+    let (xtsiz, ytsiz, xtosiz, ytosiz) = (u32_at(20), u32_at(24), u32_at(28), u32_at(32));
+    if xtsiz == 0 || ytsiz == 0 {
+        return None;
+    }
+    let across = xsiz.saturating_sub(xtosiz).div_ceil(xtsiz);
+    let down = ysiz.saturating_sub(ytosiz).div_ceil(ytsiz);
+    Some(across.saturating_mul(down))
 }
 
 /// The number of coefficients the largest tile holds across its components,
@@ -565,6 +599,16 @@ mod declared_size_tests {
         let bomb = j2k(32_768, 32_768, 1, 5);
         assert!(bomb.len() < 1024);
         assert!(super::check_tile_budget(&bomb).is_err());
+    }
+
+    /// A header declaring a million 8 x 8 tiles over a codestream of a few
+    /// dozen bytes: each tile is a tile-part of at least 12 bytes, so the
+    /// stream cannot hold them, and the decoder's work follows the count.
+    #[test]
+    fn test_more_tiles_than_the_codestream_has_bytes_are_refused() {
+        let many_tiles = j2k_tiled(8, 1_000_000, 8, 8, 1, 0);
+        assert!(many_tiles.len() < 128);
+        assert!(super::check_tile_budget(&many_tiles).is_err());
     }
 
     /// **The control.** A small image of the same shape decodes at full size.

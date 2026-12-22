@@ -38,22 +38,29 @@ nightly workflow runs both.
 
 Run a target locally:
 
+    tools/run_fuzz.py --replay
     cargo +nightly fuzz run fuzz_render fuzz/corpus/fuzz_render fuzz/seeds -- -max_total_time=300
     cargo +nightly fuzz run fuzz_encryption fuzz/corpus/fuzz_encryption fuzz/seeds_raw/fuzz_encryption
     cargo +nightly fuzz run --no-default-features --features fips fuzz_encryption
 
-## Slow units
+## What a red fuzz job means
 
-libFuzzer writes `slow-unit-*` to `fuzz/artifacts/<target>/` for an input
-slower than `-report_slow_units` seconds, and keeps going. Each one is an
-input whose cost is out of proportion to its size — the denial-of-service
-class `src/limits.rs` exists to stop — and is triaged like a crash:
+`tools/run_fuzz.py` runs the targets in CI, in two parts.
 
-    tools/triage_fuzz_slow_units.py --budget 5
+**Replay** (`--replay`) runs every file of `fuzz/regressions/<target>/` once:
+each is an input that failed and was fixed. Nothing random is involved, so a
+failure here means the change broke something that worked.
 
-runs every slow-unit and timeout artifact once through its built target and
-reports its time; one over the budget is a defect to fix with a synthetic
-regression test, one under it no longer reproduces on the current tree. The
-fuzz workflow runs with `-report_slow_units=5` and the script with
-`--fail-on-any`, so any slow-unit or timeout artifact fails the job; the
-re-run times in the log are the triage.
+**Exploration** (`--explore SECONDS`) looks for new inputs and depends on
+chance. On a pull request each find is run again on the base commit: the job
+fails only for one the change brought in, and reports one the base has too as
+a warning. The nightly run fails on any find. Either way the run goes on after
+a find, so it reports all it found, and leaves the inputs in the artifact.
+
+A slow input is a find too: its cost is out of proportion to its size, the
+denial-of-service class `src/limits.rs` exists to stop. libFuzzer reports one
+over 5 seconds; the script times it three times and counts it when the best
+is over half of that, so a busy runner does not decide.
+
+To fix a find: write a synthetic unit test for its cause, fix it, and commit
+the input to `fuzz/regressions/<target>/`.

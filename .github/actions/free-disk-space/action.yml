@@ -46,11 +46,18 @@ inputs:
 runs:
   using: composite
   steps:
+    # Current runner images start with 86-90 GB free, and the clean-up takes
+    # one to several minutes: it runs only when the room is not already there.
     - name: 'df -h before reclaim'
+      id: before
       shell: bash
-      run: df -h / /mnt 2>/dev/null || df -h /
+      run: |
+        df -h / /mnt 2>/dev/null || df -h /
+        free=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+        echo "low=$([ "$free" -lt 60 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
     - name: 'Reclaim disk'
+      if: steps.before.outputs.low == 'true'
       uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
       with:
         # v2 named it preinstalled-runtimes; tool-cache is its deprecated alias.

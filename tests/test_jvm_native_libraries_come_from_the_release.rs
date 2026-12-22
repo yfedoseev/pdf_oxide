@@ -290,23 +290,26 @@ fn test_pom_keeps_natives_out_of_the_sources_jar_and_attaches_classifiers() {
 
 #[test]
 fn test_every_jvm_binding_ci_runs_through_the_download_path() {
-    for (file, job) in [
-        ("ci.yml", "java"),
-        ("kotlin.yml", "test"),
-        ("scala.yml", "test"),
-        ("clojure.yml", "test"),
-    ] {
-        let yaml = read(&format!(".github/workflows/{file}"));
-        let block = code_lines(job_block(&yaml, job));
-        let stage = block
+    let workflow = code_lines(&read(".github/workflows/bindings.yml"));
+    for binding in ["java", "kotlin", "scala", "clojure"] {
+        let action = format!(".github/actions/test-{binding}");
+        // Linux and macOS, at least: the loader picks a file per platform.
+        for job in ["linux-jvm", "mac-python-jvm"] {
+            assert!(
+                job_block(&workflow, job).contains(&format!("uses: ./{action}\n")),
+                "bindings.yml `{job}` does not run `{action}`"
+            );
+        }
+        let steps = code_lines(&read(&format!("{action}/action.yml")));
+        let stage = steps
             .find("scripts/stage_jvm_natives.py")
             .unwrap_or_else(|| {
-                panic!("{file} `{job}` does not stage a digest table for the download path")
+                panic!("`{action}` does not stage a digest table for the download path")
             });
-        let after = &block[stage..];
+        let after = &steps[stage..];
         assert!(
             after.contains("-DskipTests install") || after.contains("-DskipTests package"),
-            "{file} `{job}`: the jar must be built after the digest table is staged"
+            "`{action}`: the jar must be built after the digest table is staged"
         );
         for needle in [
             "-Dfyi.oxide.pdf.download.url=file://",
@@ -314,8 +317,8 @@ fn test_every_jvm_binding_ci_runs_through_the_download_path() {
             "download path",
         ] {
             assert!(
-                block.contains(needle),
-                "{file} `{job}` has no download-path step using `{needle}`"
+                steps.contains(needle),
+                "`{action}` has no download-path step using `{needle}`"
             );
         }
     }

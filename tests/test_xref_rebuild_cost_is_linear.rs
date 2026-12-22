@@ -18,19 +18,14 @@ mod common;
 use pdf_oxide::PdfDocument;
 use std::time::Duration;
 
-fn open_cost(pdf: &[u8], runs: usize) -> Duration {
-    (0..runs)
-        .map(|_| {
-            let start = common::cost::thread_cpu();
-            let _ = PdfDocument::from_bytes(pdf.to_vec());
-            common::cost::thread_cpu().saturating_sub(start)
-        })
-        .min()
-        .expect("at least one run")
+fn open_cost(pdf: &[u8]) -> Duration {
+    let start = common::cost::thread_cpu();
+    let _ = PdfDocument::from_bytes(pdf.to_vec());
+    common::cost::thread_cpu().saturating_sub(start)
 }
 
 fn assert_linear(small: &[u8], large: &[u8]) {
-    let (single, quadruple) = (open_cost(small, 3), open_cost(large, 1));
+    let (single, quadruple) = common::cost::least_costs(|| open_cost(small), || open_cost(large));
     let ratio = quadruple.as_secs_f64() / single.as_secs_f64().max(1e-6);
     assert!(
         ratio < 8.0 || quadruple < Duration::from_millis(50),

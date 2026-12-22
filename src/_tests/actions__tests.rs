@@ -1,0 +1,79 @@
+use super::*;
+
+fn js() -> Object {
+    let mut d = Dict::new();
+    d.insert("S".into(), Object::Name("JavaScript".into()));
+    Object::Dictionary(d)
+}
+
+fn action(s: &str, next: Option<Object>) -> Object {
+    let mut d = Dict::new();
+    d.insert("S".into(), Object::Name(s.into()));
+    if let Some(n) = next {
+        d.insert("Next".into(), n);
+    }
+    Object::Dictionary(d)
+}
+
+#[test]
+fn test_action_types_follow_next_dictionaries_and_arrays() {
+    let none = |_| None;
+    let chain = action("GoTo", Some(Object::Array(vec![action("URI", Some(js()))])));
+    assert_eq!(action_types(&chain, &none), ["GoTo", "URI", "JavaScript"]);
+}
+
+#[test]
+fn test_a_rendition_action_with_a_script_reaches_javascript() {
+    let none = |_| None;
+    let mut d = Dict::new();
+    d.insert("S".into(), Object::Name("Rendition".into()));
+    d.insert("JS".into(), Object::String(b"x".to_vec()));
+    let types = action_types(&Object::Dictionary(d), &none);
+    assert_eq!(types, ["Rendition", "JavaScript"]);
+}
+
+#[test]
+fn test_an_action_that_is_a_stream_is_seen() {
+    let stream = |dict: Dict| Object::Stream {
+        dict,
+        data: Vec::new().into(),
+    };
+    let mut d = Dict::new();
+    d.insert("S".into(), Object::Name("Rendition".into()));
+    d.insert("JS".into(), Object::String(b"x".to_vec()));
+    let direct = stream(d.clone());
+    let none = |_| None;
+    assert_eq!(action_types(&direct, &none), ["Rendition", "JavaScript"]);
+    let r = ObjectRef::new(4, 0);
+    let load = move |q: ObjectRef| (q == r).then(|| stream(d.clone()));
+    assert_eq!(action_types(&Object::Reference(r), &load), ["Rendition", "JavaScript"]);
+}
+
+#[test]
+fn test_a_destination_array_is_not_an_action() {
+    let none = |_| None;
+    assert!(action_types(&Object::Array(vec![js()]), &none).is_empty());
+}
+
+/// An action whose `/Next` refers back to itself is visited once.
+#[test]
+fn test_a_next_cycle_ends() {
+    let r = ObjectRef::new(7, 0);
+    let load = move |q: ObjectRef| (q == r).then(|| action("GoTo", Some(Object::Reference(r))));
+    assert_eq!(action_types(&Object::Reference(r), &load), ["GoTo"]);
+}
+
+#[test]
+fn test_removing_the_last_additional_action_drops_aa() {
+    let none = |_| None;
+    let mut aa = Dict::new();
+    aa.insert("K".into(), js());
+    let mut owner = Dict::new();
+    owner.insert("AA".into(), Object::Dictionary(aa));
+    owner.insert("A".into(), action("URI", None));
+    let found = triggers_reaching(&owner, "JavaScript", &none);
+    assert_eq!(found, [Trigger::Additional("K".into())]);
+    let out = without_triggers(&owner, &found, &none);
+    assert!(!out.contains_key("AA"));
+    assert!(out.contains_key("A"));
+}

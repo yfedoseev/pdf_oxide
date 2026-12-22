@@ -1,5 +1,5 @@
 # Update policy: Dependabot opens weekly update PRs for every ecosystem it
-# supports (below); .github/workflows/outdated.yml runs monthly freshness
+# supports (below); .github/workflows/quality.yml (job `outdated`) runs monthly freshness
 # reports for the rest (cargo-outdated, sbt, Julia); R imports carry no version bound. Security updates
 # come out of band through the vulnerability scans in CI.
 # scripts/check_dependency_automation.py fails CI when a manifest is left out.

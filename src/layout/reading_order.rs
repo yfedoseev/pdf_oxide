@@ -22,7 +22,7 @@ use crate::layout::text_block::TextBlock;
 ///
 /// A vector of block indices in reading order.
 #[deprecated(
-    since = "0.3.79",
+    since = "0.3.80",
     note = "nothing in the library orders blocks by it: reading order comes from the structure tree, or for untagged pages from the pipeline strategies; removal is planned for 0.4.0"
 )]
 pub fn graph_based_reading_order(blocks: &[TextBlock]) -> Vec<usize> {
