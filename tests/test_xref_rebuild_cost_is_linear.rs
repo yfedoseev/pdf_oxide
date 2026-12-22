@@ -25,14 +25,7 @@ fn open_cost(pdf: &[u8]) -> Duration {
 }
 
 fn assert_linear(small: &[u8], large: &[u8]) {
-    let (single, quadruple) = common::cost::least_costs(|| open_cost(small), || open_cost(large));
-    let ratio = quadruple.as_secs_f64() / single.as_secs_f64().max(1e-6);
-    assert!(
-        ratio < 8.0 || quadruple < Duration::from_millis(50),
-        "{} bytes took {single:?}, {} took {quadruple:?}: ratio {ratio:.1}",
-        small.len(),
-        large.len()
-    );
+    common::cost::assert_linear(16, || open_cost(small), || open_cost(large));
 }
 
 /// No cross-reference table, and `count` unterminated `trailer <<`.
@@ -56,10 +49,10 @@ fn long_object(lines: usize) -> Vec<u8> {
 
 #[test]
 fn test_many_unterminated_trailers_cost_linear_time() {
-    assert_linear(&many_trailers(1_000), &many_trailers(4_000));
+    assert_linear(&many_trailers(1_000), &many_trailers(16_000));
 }
 
 #[test]
 fn test_an_object_of_many_lines_costs_linear_time() {
-    assert_linear(&long_object(20_000), &long_object(80_000));
+    assert_linear(&long_object(20_000), &long_object(320_000));
 }

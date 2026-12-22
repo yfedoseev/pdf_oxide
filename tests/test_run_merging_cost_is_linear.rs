@@ -6,13 +6,12 @@
 //!
 //! The page holds rows of 40 two-letter words in Helvetica at 10 pt, each
 //! word drawn by its own `BT … ET`, 14 pt from the start of the next (a
-//! 2.9 pt gap). Two pages are measured, one with eight times the runs of
-//! the other. Expected: the larger page costs about eight times the smaller
-//! (linear work), not about sixty-four times (quadratic work), and both
-//! finish well within a generous bound.
+//! 2.9 pt gap). Two pages are measured, one with sixteen times the runs
+//! of the other. Expected: the larger page costs about sixteen times the
+//! smaller (linear work), not about 256 times (quadratic work).
 //!
-//! A ratio, not only a duration (as in the marked-content nesting cost test):
-//! eight times the runs is eight times linear work and sixty-four times
+//! A ratio, not a duration (as in the marked-content nesting cost test):
+//! sixteen times the runs is sixteen times linear work and 256 times
 //! quadratic.
 //!
 //! ISO 32000-1:2008 §9.4.4 places each run by its own text matrix; nothing
@@ -81,15 +80,5 @@ fn cost(runs: usize, tries: usize) -> Duration {
 
 #[test]
 fn test_merging_the_runs_of_a_dense_page_is_linear() {
-    let (small, large) = common::cost::least_costs(|| cost(3_000, 1), || cost(24_000, 1));
-    // Linear work: about 8x. Quadratic work: about 64x.
-    let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
-    assert!(
-        ratio < 20.0 || large < Duration::from_millis(250),
-        "3,000 runs took {small:?}, 24,000 took {large:?}: ratio {ratio:.1}"
-    );
-    assert!(
-        large < Duration::from_secs(30),
-        "24,000 runs took {large:?}, beyond any linear cost"
-    );
+    common::cost::assert_linear(16, || cost(1_500, 1), || cost(24_000, 1));
 }

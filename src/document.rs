@@ -67382,13 +67382,14 @@ mod tests {
                 ..crate::layout::TextSpan::default()
             })
             .collect();
-        let started = std::time::Instant::now();
+        let started = crate::test_clock::thread_cpu();
         let edges = PdfDocument::run_edges(&spans);
         let stood: usize = spans
             .iter()
             .filter(|s| PdfDocument::band_line_stands_apart(s, &edges, &page))
             .count();
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let took = crate::test_clock::thread_cpu().saturating_sub(started);
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
         assert!(stood < spans.len());
     }
 

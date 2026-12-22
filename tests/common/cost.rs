@@ -36,6 +36,33 @@ pub fn least_costs(
     (least_small, least_large)
 }
 
+/// Fails unless `times` the input costs about `times` as much.
+///
+/// Linear work costs `times` as much and quadratic work `times` squared. The
+/// bound lies halfway between them as factors, at `times` to the power 1.5: at
+/// sixteen times the input, a bound of 64 is four times what linear work costs
+/// and a quarter of what quadratic work does. Neither a busy machine nor a
+/// coverage build, which slows some code more than other code, moves a
+/// measurement that far. Below the square root of `times` the measurement is
+/// not of the work: it ran on another thread, or a cap ended it early.
+#[track_caller]
+pub fn assert_linear(times: u32, small: impl FnMut() -> Duration, large: impl FnMut() -> Duration) {
+    let (small, large) = least_costs(small, large);
+    let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
+    let times = f64::from(times);
+    eprintln!("{times} times the input: {small:?}, then {large:?}, ratio {ratio:.1}");
+    assert!(
+        ratio < times.powf(1.5),
+        "{times} times the input took {ratio:.1} times as long ({small:?}, then {large:?}): \
+         more than linear growth"
+    );
+    assert!(
+        ratio > times.sqrt(),
+        "{times} times the input took only {ratio:.1} times as long ({small:?}, then \
+         {large:?}): the work is not what was measured"
+    );
+}
+
 /// CPU time the whole process has used so far, for work that runs on worker
 /// threads of its own, which the calling thread's clock does not see. Other
 /// tests of the same binary running at once add to it.

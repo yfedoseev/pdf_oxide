@@ -7,7 +7,7 @@
 //! conditionals cost O(n²) to compile. It now builds the list in one pass.
 //!
 //! A ratio, not a duration (see `test_page_cost_does_not_grow_with_page_count`):
-//! four times the program is four times linear work and sixteen times
+//! sixteen times the program is sixteen times linear work and 256 times
 //! quadratic.
 
 mod common;
@@ -29,10 +29,5 @@ fn cost(conditionals: usize, runs: usize) -> Duration {
 
 #[test]
 fn test_compiling_conditionals_costs_linear_time() {
-    let (single, quadruple) = common::cost::least_costs(|| cost(20_000, 1), || cost(80_000, 1));
-    let ratio = quadruple.as_secs_f64() / single.as_secs_f64().max(1e-6);
-    assert!(
-        ratio < 8.0 || quadruple < Duration::from_millis(50),
-        "20000 conditionals took {single:?}, 80000 took {quadruple:?}: ratio {ratio:.1}"
-    );
+    common::cost::assert_linear(16, || cost(10_000, 1), || cost(160_000, 1));
 }

@@ -108,27 +108,48 @@ def _longest_stall(call) -> tuple[float, float]:
     return timing["duration"], longest
 
 
-def _assert_other_threads_ran(name: str, duration: float, stall: float) -> None:
-    if duration < 0.05:
-        pytest.skip(f"{name} took {duration * 1000:.1f} ms, too short to measure")
-    # Holding the GIL stalls the main thread for the whole call.
-    assert stall < duration * 0.5, f"{name}: main thread stalled {stall:.3f}s of {duration:.3f}s"
+def _assert_other_threads_run(name: str, prepare) -> None:
+    """The call `prepare` returns leaves the main thread running.
+
+    A held GIL stalls the main thread for the whole call in every round; a busy
+    machine stalls it now and then, so one round that is free of it is enough.
+    """
+    rounds = []
+    for _ in range(5):
+        duration, stall = _longest_stall(prepare())
+        assert duration > 0.02, f"{name} took {duration * 1000:.1f} ms, too short to measure"
+        rounds.append(f"{stall:.3f}s of {duration:.3f}s")
+        if stall < duration * 0.5:
+            return
+    pytest.fail(f"{name}: main thread stalled " + ", ".join(rounds))
 
 
 def test_saving_to_bytes_lets_other_threads_run():
-    doc = pdf_oxide.PdfDocument.from_bytes(_large_uncompressed_stream_pdf(48))
-    duration, stall = _longest_stall(lambda: doc.to_bytes(compress=True, garbage_collect=True))
-    _assert_other_threads_ran("to_bytes", duration, stall)
+    data = _large_uncompressed_stream_pdf(48)
+
+    def prepare():
+        doc = pdf_oxide.PdfDocument.from_bytes(data)
+        return lambda: doc.to_bytes(compress=True, garbage_collect=True)
+
+    _assert_other_threads_run("to_bytes", prepare)
 
 
 def test_merging_a_document_lets_other_threads_run():
-    target = pdf_oxide.PdfDocument.from_bytes(_large_uncompressed_stream_pdf(1))
+    small = _large_uncompressed_stream_pdf(1)
     source = _large_uncompressed_stream_pdf(96)
-    duration, stall = _longest_stall(lambda: target.merge_from(source))
-    _assert_other_threads_ran("merge_from", duration, stall)
+
+    def prepare():
+        target = pdf_oxide.PdfDocument.from_bytes(small)
+        return lambda: target.merge_from(source)
+
+    _assert_other_threads_run("merge_from", prepare)
 
 
 def test_extracting_images_lets_other_threads_run():
-    doc = pdf_oxide.PdfDocument.from_bytes(_large_image_pdf(6000))
-    duration, stall = _longest_stall(lambda: doc.extract_images(0))
-    _assert_other_threads_ran("extract_images", duration, stall)
+    data = _large_image_pdf(6000)
+
+    def prepare():
+        doc = pdf_oxide.PdfDocument.from_bytes(data)
+        return lambda: doc.extract_images(0)
+
+    _assert_other_threads_run("extract_images", prepare)

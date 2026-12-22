@@ -13,7 +13,7 @@
 //! The allocator below counts the whole process, so this file's tests take
 //! turns (`ONE_AT_A_TIME`). The same page is classified (text, scan,
 //! figures) without copying the samples, and a page of eight times the
-//! images costs at most nine times the time.
+//! images costs about eight times the time, not sixty-four.
 
 mod common;
 
@@ -144,8 +144,8 @@ fn page_of(images: usize) -> Vec<u8> {
 }
 
 /// Reading the text of a page of inline images costs in proportion to the
-/// images: eight times the images cost at most nine times the CPU time (the
-/// best of three reads of each, on this thread).
+/// images: eight times the images cost about eight times the CPU time, not
+/// sixty-four times (the best of three reads of each, on this thread).
 #[test]
 fn test_the_text_of_a_page_of_inline_images_costs_in_proportion_to_the_images() {
     let _one = ONE_AT_A_TIME
@@ -165,11 +165,9 @@ fn test_the_text_of_a_page_of_inline_images_costs_in_proportion_to_the_images() 
             .min()
             .unwrap()
     };
-    let (small, large) = common::cost::least_costs(|| cost(1_000), || cost(8_000));
-    assert!(
-        large <= small * 9 + std::time::Duration::from_millis(20),
-        "1,000 images {small:?}, 8,000 images {large:?}"
-    );
+    // Both content streams are longer than the 256 KiB past which text
+    // regions are found by a prescan: the two sizes take the same path.
+    common::cost::assert_linear(8, || cost(4_000), || cost(32_000));
 }
 
 /// Telling what kind of page it is (text, scan, figures) reads the render

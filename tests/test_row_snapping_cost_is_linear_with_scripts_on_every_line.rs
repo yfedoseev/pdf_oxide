@@ -9,8 +9,8 @@
 //!
 //! The page holds lines of ten pairs: a word at 10 pt and a mark at 7 pt
 //! raised 3 pt where the word's advance ends, each its own text object. Two pages are
-//! measured, one with eight times the lines of the other. Expected: the
-//! larger costs about eight times the smaller, not about sixty-four, and
+//! measured, one with sixteen times the lines of the other. Expected: the
+//! larger costs about sixteen times the smaller, not about 256, and
 //! every word and mark is read.
 
 mod common;
@@ -80,11 +80,5 @@ fn cost(lines: usize, tries: usize) -> Duration {
 
 #[test]
 fn test_snapping_rows_with_a_script_on_every_line_is_linear() {
-    let (small, large) = common::cost::least_costs(|| cost(60, 1), || cost(480, 1));
-    // Linear work: about 8x. Quadratic work: about 64x.
-    let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
-    assert!(
-        ratio < 20.0 || large < Duration::from_millis(250),
-        "60 lines took {small:?}, 480 took {large:?}: ratio {ratio:.1}"
-    );
+    common::cost::assert_linear(16, || cost(30, 1), || cost(480, 1));
 }

@@ -8,8 +8,9 @@
 //! few bytes read each byte once per `BT` whose window covers it — thousands
 //! of times. The same dense text is measured above that size and below it
 //! (where no prescan runs): read once, the prescanned stream costs about two
-//! and a half times three unscanned thirds of it; reread at every `BT`, it
-//! cost about nineteen times.
+//! and a half times three unscanned thirds of it, and five times in a coverage
+//! build; reread at every `BT`, it cost about nineteen times, and forty-six in
+//! a coverage build.
 //!
 //! ISO 32000-1:2008 §9.4.1 (text objects) and §8.4.2 (`q`/`Q` save and
 //! restore the graphics state); nothing in locating a text object's
@@ -79,7 +80,7 @@ fn test_a_stream_of_dense_text_operators_is_prescanned_in_linear_time() {
         large.len()
     );
     assert!(
-        ratio < 6.0 || took < Duration::from_millis(500),
+        ratio < 12.0,
         "three unscanned streams of dense text operators took {base:?}, one prescanned \
          stream of their length {took:?}: ratio {ratio:.1}"
     );

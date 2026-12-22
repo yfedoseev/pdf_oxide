@@ -12,7 +12,6 @@ mod common;
 use pdf_oxide::object::Object;
 use pdf_oxide::objstm::parse_object_stream;
 use std::collections::HashMap;
-use std::time::Duration;
 
 /// `n` pairs `k 0`, every one naming offset 0, over one `n`-element array.
 fn shared_offset_stream(n: usize) -> Object {
@@ -52,7 +51,7 @@ fn test_pairs_sharing_an_offset_parse_it_once() {
     assert_eq!(objects.len(), 1, "only the first pair names that offset");
 
     // A ratio, not a duration (see `test_page_cost_does_not_grow_with_page_count`):
-    // four times the pairs is four times linear work, sixteen times quadratic.
+    // sixteen times the pairs is sixteen times linear work, 256 times quadratic.
     let cost = |n: usize| {
         let stream = shared_offset_stream(n);
         (0..3)
@@ -64,10 +63,5 @@ fn test_pairs_sharing_an_offset_parse_it_once() {
             .min()
             .expect("three runs")
     };
-    let (single, quadruple) = common::cost::least_costs(|| cost(2000), || cost(8000));
-    let ratio = quadruple.as_secs_f64() / single.as_secs_f64().max(1e-6);
-    assert!(
-        ratio < 8.0 || quadruple < Duration::from_millis(50),
-        "2000 pairs took {single:?}, 8000 took {quadruple:?}: ratio {ratio:.1}"
-    );
+    common::cost::assert_linear(16, || cost(2_000), || cost(32_000));
 }
