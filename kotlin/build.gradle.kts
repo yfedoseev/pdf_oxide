@@ -9,7 +9,7 @@
 // taken from a classifier jar, or the `-Dfyi.oxide.pdf.lib.path=<file>` /
 // `-Dfyi.oxide.pdf.use.systemlib=true` overrides.
 plugins {
-    kotlin("jvm") version "2.4.21"
+    kotlin("jvm") version "2.5.0"
     `java-library`
     id("io.gitlab.arturbosch.detekt") version "1.23.8"
     // Publishing to Maven Central via the post-OSSRH Sonatype Central Portal
