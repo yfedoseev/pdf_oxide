@@ -1,13 +1,18 @@
-"""The NuGet runtime check, on synthetic packages.
+"""The NuGet runtime check, on synthetic packages, and where the FIPS package's
+libraries are staged.
 
 python3 -m unittest scripts/test_check_nupkg_runtimes.py
 """
 
 import importlib.util
+import re
+import subprocess
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+
+import yaml
 
 
 HERE = Path(__file__).resolve().parent
@@ -45,6 +50,48 @@ class NupkgRuntimes(unittest.TestCase):
             package(gate.RUNTIME_LIBRARIES, d, "a.nupkg")
             package(gate.RUNTIME_LIBRARIES, d, "b.nupkg")
             self.assertEqual(gate.main(["", d]), 1)
+
+    def test_only_the_named_runtimes_are_asked_for(self):
+        with tempfile.TemporaryDirectory() as d:
+            package(["runtimes/linux-x64/native/libpdf_oxide.so"], d)
+            self.assertEqual(gate.main(["", d, "linux-x64"]), 0)
+            self.assertEqual(gate.main(["", d, "linux-x64", "win-x64"]), 1)
+            with self.assertRaises(SystemExit):
+                gate.main(["", d, "linux-x86"])
+
+
+class FipsPackage(unittest.TestCase):
+    def test_the_csproj_packs_the_libraries_where_they_are_staged(self):
+        root = HERE.parent
+        workflow = (root / ".github/workflows/fips-packages.yml").read_text()
+        jobs = yaml.safe_load(workflow)["jobs"]
+        steps = {s.get("name"): s for s in jobs["build-fips-nuget-pack"]["steps"]}
+        runtimes = re.findall(r"\b(?:linux|osx|win)-\w+", steps["Pack"]["run"])
+        built = set(re.findall(r"^ +rid: (\S+)$", workflow, re.MULTILINE))
+        self.assertEqual(set(runtimes), built)
+        csproj = (root / "csharp/PdfOxide/PdfOxide.csproj").read_text()
+        packed_from = {
+            Path(to).parent.name: source
+            for source, to in re.findall(
+                r'Include="\.\./\.\./(target/[^"]+)" Pack="true" PackagePath="([^"]+)"', csproj
+            )
+        }
+        with tempfile.TemporaryDirectory() as d:
+            for library in gate.libraries_of(runtimes):
+                _, runtime, native, name = library.split("/")
+                staging = Path(
+                    d,
+                    "csharp/PdfOxide/runtimes-staging",
+                    f"pdf_oxide_fips-nuget-runtime-{runtime}",
+                    native,
+                )
+                staging.mkdir(parents=True)
+                (staging / name).write_text(runtime)
+            subprocess.run(
+                ["bash", "-c", steps["Stage native libraries for NuGet"]["run"]], cwd=d, check=True
+            )
+            for runtime in runtimes:
+                self.assertEqual(Path(d, packed_from[runtime]).read_text(), runtime)
 
 
 if __name__ == "__main__":

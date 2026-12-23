@@ -38,7 +38,7 @@ runs:
     # Batch + feature showcases are OS-independent (pure-Rust core) — run once
     # on Linux to bound CI minutes.
     - name: Run showcase Rust examples (Linux only)
-      if: inputs.os == 'ubuntu-latest'
+      if: startsWith(inputs.os, 'ubuntu')
       shell: bash
       run: |
         set -euo pipefail

@@ -313,7 +313,7 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, tools: musl-tools, jobs: build-binaries }
-          - { os: ubuntu-latest, target: aarch64-unknown-linux-gnu, tools: gcc-aarch64-linux-gnu, jobs: build-binaries build-native-libs build-java-native }
+          - { os: ubuntu-22.04, target: aarch64-unknown-linux-gnu, glibc: true, tools: gcc-aarch64-linux-gnu, jobs: build-binaries build-native-libs build-java-native }
           - { os: ubuntu-latest, target: x86_64-pc-windows-gnu, tools: gcc-mingw-w64-x86-64, jobs: build-native-libs }
           - { os: windows-latest, target: aarch64-pc-windows-msvc, jobs: build-native-libs }
     steps:
@@ -342,35 +342,12 @@ jobs:
         with:
           target: ${{ matrix.target }}
           jobs: ${{ matrix.jobs }}
-
-  release-deb:
-    if: ${{ github.triggering_actor != 'dependabot[bot]' }}
-    name: Release .deb package
-    timeout-minutes: 30
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          cache: false
-          rustflags: ''
-          build-warnings: warn
-
-      - name: Install cargo-deb
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
-        with:
-          tool: cargo-deb
-
-      - name: Package the CLI as a .deb, with a placeholder binary
+      - name: What it links loads on the oldest glibc supported
+        if: matrix.glibc
         run: |
-          mkdir -p target/release
-          echo placeholder > target/release/pdf-oxide
-          cargo deb -p pdf_oxide_cli --no-build --no-strip
-
-      - name: The .deb carries the license texts
-        run: python3 scripts/check_artifact_licenses.py target/debian
+          mkdir linked
+          cp target/${{ matrix.target }}/release/{pdf-oxide,pdf-oxide-mcp,libpdf_oxide.so,libpdf_oxide_jni.so} linked/
+          python3 scripts/check_glibc_floor.py linked
 
   release-nuget:
     if: ${{ github.triggering_actor != 'dependabot[bot]' }}
@@ -428,9 +405,12 @@ jobs:
 
       - name: Build with the release profile, without signing
         # Publishing runs `mvn deploy` with this profile; building it here
-        # catches a plugin or metadata error before the tag.
-        working-directory: java
-        run: mvn -B -P'!dev,release' -Dgpg.skip -DskipTests verify
+        # catches a plugin or metadata error before the tag. With the
+        # classifier jars, which only a minor release publishes.
+        run: |
+          mkdir -p java/target/native-classifiers
+          cp java-native-classifiers/*.jar java/target/native-classifiers/
+          cd java && mvn -B -P'!dev,release,native-classifiers' -Dgpg.skip -DskipTests verify
 
       - name: The thin jar stays under the Central budget
         working-directory: java
@@ -551,7 +531,7 @@ jobs:
       - name: Pull requests build each binding once
         run: |
           python3 -m unittest scripts/test_check_workflow_triggers.py scripts/test_run_fuzz.py \
-            scripts/test_run_mutants.py
+            scripts/test_run_mutants.py scripts/test_rerun_dropped_jobs.py
           python3 scripts/check_workflow_triggers.py
 
       - name: Release builds use features that exist, and pull requests build them
@@ -579,7 +559,7 @@ jobs:
         # Every published crate packages with the license texts, and the
         # release guard waits on every job in the release workflow.
         run: |
-          python3 -m unittest scripts/test_check_release_preflight.py scripts/test_check_artifact_licenses.py scripts/test_check_nupkg_runtimes.py
+          python3 -m unittest scripts/test_check_release_preflight.py scripts/test_check_artifact_licenses.py scripts/test_check_nupkg_runtimes.py scripts/test_check_glibc_floor.py
           python3 scripts/check_release_preflight.py
 
       - name: Every numbered example is run
@@ -710,10 +690,9 @@ jobs:
     # re-blanket-soften warnings.
     env:
       RUSTFLAGS: ${{ matrix.rust == 'stable' && '-D warnings' || '' }}
-    # Two tiers. A pull request runs the toolchain we ship (stable) on the
-    # three OSes (macOS in mac-core); a push to main/develop adds beta on each
-    # OS (macOS in mac-beta) and nightly on Ubuntu (the early warning for
-    # upcoming Rust changes).
+    # The toolchain we ship (stable) and beta on the three OSes (macOS in
+    # mac-core), and nightly on Ubuntu: the early warning for upcoming Rust
+    # changes. The same on pull requests as on main, so main finds nothing first.
     # Not sharded: a cell is bound by compiling the test binaries (8-16 min
     # per cell, the library's unit tests run in under 2 min), and each shard
     # would compile them again.
@@ -721,8 +700,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        rust: ${{ fromJSON(github.event_name == 'pull_request' && '["stable"]' || '["stable","beta"]') }}
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[]' || '[{"os":"ubuntu-latest","rust":"nightly"}]') }}
+        rust: [stable, beta]
+        include:
+          - { os: ubuntu-latest, rust: nightly }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -790,6 +770,8 @@ jobs:
         with:
           key: mac-core
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The job ends with a beta build, which stable cannot reuse.
+          cache-targets: "false"
           cache-bin: "false"
       # As in `test`: warnings fail the library's own build.
       - name: Hold the build to no warnings
@@ -865,6 +847,32 @@ jobs:
           rid: osx-arm64
           lib_name: libpdf_oxide.dylib
           go_dir: darwin_arm64
+
+      # Last, on the machine the job has: a macOS job of its own would wait for
+      # another one.
+      - name: Make room for the beta build
+        if: ${{ !cancelled() }}
+        run: |
+          # As in `test`: a new beta lint is no error.
+          echo "RUSTFLAGS=" >> "$GITHUB_ENV"
+          # scripts/ci_test_binaries.py declares the tests in it once.
+          git checkout -- Cargo.toml
+          rm -rf target
+          df -h .
+      - name: Set up beta Rust
+        if: ${{ !cancelled() }}
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          rustflags: ''
+          toolchain: beta
+          build-warnings: warn
+      - name: Test the library on beta Rust
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/test-core
+        with:
+          rust: beta
+          os: macos-latest
 
   # GitHub cancels a job it finds no machine for; such a job is asked for again.
   mac-core-attempt-2:
@@ -1016,83 +1024,6 @@ jobs:
     outputs:
       started: ${{ steps.started.outputs.started }}
     steps: *mac-release
-
-  # Main only, and after the others: a sixth macOS job at once would wait.
-  mac-beta:
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.triggering_actor != 'dependabot[bot]' }}
-    needs: [mac-core, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4, mac-core-attempt-5, fips-packages]
-    name: macOS, library tests on beta Rust
-    timeout-minutes: 60
-    runs-on: macos-latest
-    outputs:
-      started: ${{ steps.started.outputs.started }}
-    steps: &mac-beta
-      # Tells a job that ran from one GitHub found no machine for.
-      - name: Note that the job has a machine
-        id: started
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Rust
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          cache: false
-          rustflags: ''
-          toolchain: beta
-          build-warnings: warn
-      - name: Cache Cargo dependencies
-        # Only main writes: a pull request's cache serves no other branch, and
-        # all of them share one 10 GB allowance.
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: mac-beta
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-bin: "false"
-      - name: Test the library
-        uses: ./.github/actions/test-core
-        with:
-          rust: beta
-          os: macos-latest
-
-  # GitHub cancels a job it finds no machine for; such a job is asked for again.
-  mac-beta-attempt-2:
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.triggering_actor != 'dependabot[bot]' && needs.mac-beta.outputs.started != 'true' }}
-    needs: [mac-core, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4, mac-core-attempt-5, fips-packages, mac-beta]
-    name: macOS, library tests on beta Rust (second attempt)
-    timeout-minutes: 60
-    runs-on: macos-latest
-    outputs:
-      started: ${{ steps.started.outputs.started }}
-    steps: *mac-beta
-
-  mac-beta-attempt-3:
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.triggering_actor != 'dependabot[bot]' && needs.mac-beta.outputs.started != 'true' && needs.mac-beta-attempt-2.outputs.started != 'true' }}
-    needs: [mac-core, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4, mac-core-attempt-5, fips-packages, mac-beta, mac-beta-attempt-2]
-    name: macOS, library tests on beta Rust (third attempt)
-    timeout-minutes: 60
-    runs-on: macos-latest
-    outputs:
-      started: ${{ steps.started.outputs.started }}
-    steps: *mac-beta
-
-  mac-beta-attempt-4:
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.triggering_actor != 'dependabot[bot]' && needs.mac-beta.outputs.started != 'true' && needs.mac-beta-attempt-2.outputs.started != 'true' && needs.mac-beta-attempt-3.outputs.started != 'true' }}
-    needs: [mac-core, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4, mac-core-attempt-5, fips-packages, mac-beta, mac-beta-attempt-2, mac-beta-attempt-3]
-    name: macOS, library tests on beta Rust (fourth attempt)
-    timeout-minutes: 60
-    runs-on: macos-latest
-    outputs:
-      started: ${{ steps.started.outputs.started }}
-    steps: *mac-beta
-
-  mac-beta-attempt-5:
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.triggering_actor != 'dependabot[bot]' && needs.mac-beta.outputs.started != 'true' && needs.mac-beta-attempt-2.outputs.started != 'true' && needs.mac-beta-attempt-3.outputs.started != 'true' && needs.mac-beta-attempt-4.outputs.started != 'true' }}
-    needs: [mac-core, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4, mac-core-attempt-5, fips-packages, mac-beta, mac-beta-attempt-2, mac-beta-attempt-3, mac-beta-attempt-4]
-    name: macOS, library tests on beta Rust (fifth attempt)
-    timeout-minutes: 60
-    runs-on: macos-latest
-    outputs:
-      started: ${{ steps.started.outputs.started }}
-    steps: *mac-beta
 
   # Rendering / test-support integration tier.
   #
@@ -1263,7 +1194,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          # The machine the release links on (scripts/check_glibc_floor.py).
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1295,6 +1227,22 @@ jobs:
         uses: ./.github/actions/test-cli
         with:
           target: ${{ matrix.target }}
+      - name: The programs load on the oldest glibc supported
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          mkdir linked
+          cp target/${{ matrix.target }}/release/{pdf-oxide,pdf-oxide-mcp} linked/
+          python3 scripts/check_glibc_floor.py linked
+      # The release's own .deb: what it depends on is read from the program.
+      - name: Package the CLI as a .deb
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          uv run --no-project --with pyyaml==6.0.3 python scripts/run_release_steps.py \
+            build-binaries --matrix "target=${{ matrix.target }}" "Build .deb package (Linux x86_64 glibc)"
+          python3 scripts/check_glibc_floor.py target/${{ matrix.target }}/debian
+          python3 scripts/check_artifact_licenses.py target/${{ matrix.target }}/debian
+          sudo apt-get install -y ./target/${{ matrix.target }}/debian/*.deb
+          pdf-oxide --help
 
   # OCR auto-surface end-to-end: provisions the models + ONNX Runtime
   # so the AutoExtractor OCR path (image → text) is actually EXERCISED,
@@ -2327,7 +2275,7 @@ jobs:
   ci-success:
     name: CI success
     if: ${{ !cancelled() || github.event_name != 'pull_request' }}
-    needs: [changes, mac-core, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4, mac-core-attempt-5, mac-release, mac-release-attempt-2, mac-release-attempt-3, mac-release-attempt-4, mac-release-attempt-5, mac-beta, mac-beta-attempt-2, mac-beta-attempt-3, mac-beta-attempt-4, mac-beta-attempt-5, fmt, c-header, fixture-hygiene, installer, package-crate, release-archives, release-targets, release-deb, release-nuget, release-java-profile, release-sbom, clippy, zizmor, test, rendering, features, fips, rust-examples, ocr, wasm-build, build-lib, go-nodejs-csharp, csharp-bare-features, coverage, bench, audit, osv-scanner, dependency-review, deny, geiger, taplo, shear, features-powerset, msrv, dco, fips-lib, fips-java, fips-packages, version-consistency]
+    needs: [changes, mac-core, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4, mac-core-attempt-5, mac-release, mac-release-attempt-2, mac-release-attempt-3, mac-release-attempt-4, mac-release-attempt-5, fmt, c-header, fixture-hygiene, installer, package-crate, release-archives, release-targets, release-nuget, release-java-profile, release-sbom, clippy, zizmor, test, rendering, features, fips, rust-examples, ocr, wasm-build, build-lib, go-nodejs-csharp, csharp-bare-features, coverage, bench, audit, osv-scanner, dependency-review, deny, geiger, taplo, shear, features-powerset, msrv, dco, fips-lib, fips-java, fips-packages, version-consistency]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

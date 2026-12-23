@@ -178,9 +178,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # A Linux program or library runs on no glibc older than the one it
+        # was linked with, and `ubuntu-latest` moves to newer ones: Linux
+        # targets are linked on 22.04 (glibc 2.35, scripts/check_glibc_floor.py).
         include:
           # Linux x86_64 (glibc)
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             artifact_name: pdf_oxide-linux-x86_64
             use_cross: false
@@ -192,7 +195,7 @@ jobs:
             use_cross: false
 
           # Linux ARM64
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
             artifact_name: pdf_oxide-linux-aarch64
             use_cross: true
@@ -448,13 +451,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Linux on 22.04 for its glibc, as in build-binaries.
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             artifact_name: native-linux-x86_64
             lib_name: libpdf_oxide.so
             staticlib_name: libpdf_oxide.a
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
             artifact_name: native-linux-aarch64
             lib_name: libpdf_oxide.so
@@ -632,13 +636,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Linux on 22.04 for its glibc, as in build-binaries.
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             artifact_name: java-native-linux-x86_64
             lib_name: libpdf_oxide_jni.so
             jar_arch_dir: Linux/x86_64
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
             artifact_name: java-native-linux-aarch64
             lib_name: libpdf_oxide_jni.so
@@ -1754,17 +1759,21 @@ jobs:
       - name: Every built archive carries both license texts
         run: python3 scripts/check_artifact_licenses.py artifacts
 
+      - name: Every Linux library loads on the oldest glibc supported
+        run: python3 scripts/check_glibc_floor.py artifacts
+
   create-release:
     name: Create GitHub Release
     # verify-go-install gates the Go flow end-to-end (checksum match,
     # CGO_LDFLAGS recipe, FromMarkdown→Save→Open→PageCount) before we ever
     # publish the release, so a broken .a or a stale cgo_dev.go can't leak
     # into a tagged release. For prereleases (`-rc.1` etc.) verify-go-install
-    # is skipped; `always() && result != failure` lets the release proceed.
+    # is skipped, which lets the release proceed; one that failed, or that
+    # GitHub had no machine for, does not.
     needs: [validate, build-binaries, build-python-wheels, build-python-wheels-musl, build-wasm, build-native-libs, build-nodejs, build-csharp, package-go-ffi, verify-go-install, license-texts, package-java-jar]
     # hard-gate: create-release publishes a GitHub Release (mutating)
     # — never on a pull_request dry-run; only a real tag / dispatch+publish.
-    if: ${{ always() && needs.verify-go-install.result != 'failure' && needs.package-go-ffi.result == 'success' && needs.license-texts.result == 'success' && needs.package-java-jar.result == 'success' && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
+    if: ${{ always() && contains(fromJSON('["success", "skipped"]'), needs.verify-go-install.result) && needs.package-go-ffi.result == 'success' && needs.license-texts.result == 'success' && needs.package-java-jar.result == 'success' && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
     timeout-minutes: 30
     runs-on: ubuntu-latest
     permissions:
@@ -2302,9 +2311,7 @@ jobs:
   # in the gemspec is the floor — so one cell per platform suffices.
   build-ruby-gems:
     name: Build Ruby gem (${{ matrix.gem_platform }})
-    # After the wheels: an account runs five macOS jobs at a time,
-    # and one that waits too long for a machine is cancelled.
-    needs: [validate, build-python-wheels]
+    needs: [validate, build-native-libs]
     timeout-minutes: 90
     runs-on: ${{ matrix.os }}
     strategy:
@@ -2315,26 +2322,29 @@ jobs:
             cargo_target: x86_64-unknown-linux-gnu
             gem_platform: x86_64-linux
             cdylib: libpdf_oxide.so
+            native_artifact: native-linux-x86_64
           - os: ubuntu-24.04-arm
             cargo_target: aarch64-unknown-linux-gnu
             gem_platform: aarch64-linux
             cdylib: libpdf_oxide.so
-          # macos-13 (Intel) free-tier runner pool was retired 2025-12;
-          # cross-compile x86_64-apple-darwin from macos-latest (arm64).
-          # The arm64 host can't load the x86_64 cdylib, but the gem
-          # build only needs the artifact present at PDF_OXIDE_LIB_PATH.
-          - os: macos-latest
+            native_artifact: native-linux-aarch64
+          # Packing a macOS gem runs nothing of macOS, whose machines are
+          # the scarce ones.
+          - os: ubuntu-latest
             cargo_target: x86_64-apple-darwin
             gem_platform: x86_64-darwin
             cdylib: libpdf_oxide.dylib
-          - os: macos-latest
+            native_artifact: native-macos-x86_64
+          - os: ubuntu-latest
             cargo_target: aarch64-apple-darwin
             gem_platform: arm64-darwin
             cdylib: libpdf_oxide.dylib
+            native_artifact: native-macos-aarch64
           - os: windows-latest
             cargo_target: x86_64-pc-windows-msvc
             gem_platform: x64-mingw-ucrt
             cdylib: pdf_oxide.dll
+            native_artifact: native-windows-x86_64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -2346,18 +2356,13 @@ jobs:
           working-directory: ruby
           bundler-cache: true
 
-      - name: Set up Rust (target ${{ matrix.cargo_target }})
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      # The library build-native-libs built for the other bindings, with the
+      # features the gem's own tests (bindings.yml) use.
+      - name: Download the library
+        uses: ./.github/actions/download-artifact-retry
         with:
-          cache: false
-          rustflags: ''
-          target: ${{ matrix.cargo_target }}
-          build-warnings: warn
-
-      - name: Build cdylib (release, target ${{ matrix.cargo_target }})
-        # Mirror the ruby-test job's (bindings.yml) feature set — must match the cdylib that
-        # end users get when they bundle the platform-tagged gem.
-        run: cargo rustc --release --target ${{ matrix.cargo_target }} --lib --crate-type cdylib --crate-type staticlib --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
+          name: ${{ matrix.native_artifact }}
+          path: target/${{ matrix.cargo_target }}/release/
 
       - name: Stage cdylib into ext/pdf_oxide/ (POSIX)
         if: runner.os != 'Windows'
@@ -2835,7 +2840,8 @@ jobs:
     permissions:
       contents: write   # upload the xcframework zip + podspec as release assets
     env:
-      FEATURES: ocr,rendering,signatures,barcodes,tsa-client,system-fonts
+      # As bindings.yml's mac-native builds and links them on pull requests.
+      FEATURES: ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
       VERSION: ${{ needs.validate.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

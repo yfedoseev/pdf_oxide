@@ -240,7 +240,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runs-on: ubuntu-latest
+          # 22.04 for its glibc: `ubuntu-latest` moves to newer ones, and what
+          # is linked there loads on nothing older.
+          - runs-on: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             prebuild_dir: linux-x64
             node_arch: x64
@@ -314,8 +316,10 @@ jobs:
           # dylib just because MACOSX_DEPLOYMENT_TARGET changed, so a restored
           # 15.0 dylib lands in an 11.0-tagged wheel and delocate rejects it.
           # Busting the key forces a clean build that honors the 11.0 target.
-          key: ${{ runner.os }}-${{ matrix.target }}-fips-cargo-v3-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-${{ matrix.target }}-fips-cargo-v3-
+          # By the machine, not its OS alone: a build script linked on a newer
+          # Ubuntu does not start on an older one.
+          key: ${{ matrix.runs-on }}-${{ matrix.target }}-fips-cargo-v3-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ matrix.runs-on }}-${{ matrix.target }}-fips-cargo-v3-
 
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -439,6 +443,7 @@ jobs:
         run: |
           mkdir -p ../dist-npm
           npm pack --pack-destination ../dist-npm
+          python3 ../scripts/check_glibc_floor.py ../dist-npm
 
       - name: Upload artifact
         uses: ./.github/actions/upload-artifact-retry
@@ -470,16 +475,19 @@ jobs:
           path: csharp/PdfOxide/runtimes-staging
           pattern: pdf_oxide_fips-nuget-runtime-*
 
-      - name: Stage runtimes/ directory
+      - name: Stage native libraries for NuGet
+        # The csproj packs a library from target/ and only if it is there:
+        # anywhere else, the package is built without it.
         run: |
           set -euo pipefail
-          mkdir -p csharp/PdfOxide/runtimes
-          for dir in csharp/PdfOxide/runtimes-staging/*/; do
-            rid=$(basename "$dir" | sed 's/^pdf_oxide_fips-nuget-runtime-//')
-            mkdir -p "csharp/PdfOxide/runtimes/$rid/native"
-            cp "$dir"/native/* "csharp/PdfOxide/runtimes/$rid/native/"
-          done
-          ls -laR csharp/PdfOxide/runtimes/
+          staged=csharp/PdfOxide/runtimes-staging/pdf_oxide_fips-nuget-runtime
+          mkdir -p target/release target/aarch64-unknown-linux-gnu/release \
+            target/aarch64-apple-darwin/release
+          cp "$staged-linux-x64/native/libpdf_oxide.so" target/release/
+          cp "$staged-osx-x64/native/libpdf_oxide.dylib" target/release/
+          cp "$staged-win-x64/native/pdf_oxide.dll" target/release/
+          cp "$staged-linux-arm64/native/libpdf_oxide.so" target/aarch64-unknown-linux-gnu/release/
+          cp "$staged-osx-arm64/native/libpdf_oxide.dylib" target/aarch64-apple-darwin/release/
 
       - name: Patch PackageId to PdfOxide.Fips
         run: |
@@ -500,6 +508,9 @@ jobs:
             -p:Version=${VERSION#v} \
             -p:PackageVersion=${VERSION#v} \
             -o ../../dist-nuget
+          python3 ../../scripts/check_nupkg_runtimes.py ../../dist-nuget \
+            linux-x64 linux-arm64 osx-x64 osx-arm64 win-x64
+          python3 ../../scripts/check_glibc_floor.py ../../dist-nuget
 
       - name: Upload artifact
         uses: ./.github/actions/upload-artifact-retry
