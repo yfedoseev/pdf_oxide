@@ -328,7 +328,7 @@ jobs:
           build-warnings: warn
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Install the target's C toolchain
         if: matrix.tools != ''
@@ -943,7 +943,7 @@ jobs:
           key: mac-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Build the library with its default features
         run: cargo rustc --release --lib --crate-type cdylib --crate-type staticlib
       - name: Build the library with the bindings' features
@@ -1221,7 +1221,7 @@ jobs:
         run: cargo build -p pdf_oxide_mcp
       - name: Install uv
         if: ${{ !cancelled() }}
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Build the CLI
         if: ${{ !cancelled() }}
         uses: ./.github/actions/test-cli

@@ -498,7 +498,7 @@ jobs:
       # Last: it shrinks its copies of the libraries in target/, and its programs
       # find the library as a release's do.
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.release == 'true' }}
       - name: Lay the libraries out as the release's downloads
         id: laid-out
@@ -740,7 +740,7 @@ jobs:
           retention-days: 7
       - name: Install uv
         if: ${{ !cancelled() && needs.changes.outputs.python == 'true' }}
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Python 3.11
         if: ${{ !cancelled() && steps.wheel.outcome == 'success' && needs.changes.outputs.python == 'true' }}
         uses: ./.github/actions/test-python
@@ -1346,7 +1346,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Download the wheel
         id: wheel
@@ -1424,7 +1424,7 @@ jobs:
         run: cargo clippy --features python --all-targets --workspace -- -D warnings
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Pin Python version
         run: uv python pin 3.11
@@ -1481,7 +1481,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Generate type stubs
         run: python3 scripts/run_release_steps.py generate-python-stubs "Generate type stubs"
@@ -2090,7 +2090,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Download the native library
         uses: ./.github/actions/download-artifact-retry
