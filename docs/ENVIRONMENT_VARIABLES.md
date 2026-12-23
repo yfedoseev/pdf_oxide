@@ -97,7 +97,7 @@ Upper bound, in MiB, on the bytes one compressed stream may decode to; a stream 
 Directory holding the OCR and layout model files.
 
 - Default: `<cache>/pdf_oxide/models`, where `<cache>` is `XDG_CACHE_HOME`, else `~/.cache` (`%LOCALAPPDATA%` on Windows)
-- Read by: `src/extractors/auto.rs`, `src/ocr/backend.rs`, `tests/test_ocr.rs`
+- Read by: `elixir/test/pdf_oxide_test.exs`, `src/extractors/auto.rs`, `src/ocr/backend.rs`, `tests/test_ocr.rs`
 
 ## Read by an installer or a package's download step
 

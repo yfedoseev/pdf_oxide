@@ -1071,8 +1071,12 @@ void main() {
       }
       expect(avail, anyOf(isNull, isA<int>()));
     });
-    test('prefetchModels (no network/models)', () {
-      expect(() => prefetchModels('en'), returnsNormally);
+    test('prefetchModels (needs models/network: returns or raises)', () {
+      try {
+        expect(prefetchModels('en'), isNotEmpty);
+      } on PdfOxideError catch (e) {
+        expect(e.code, isNot(0));
+      }
     });
     test('setMaxOpsPerStream round-trips a prior value', () {
       final prior = setMaxOpsPerStream(1000000);
