@@ -538,6 +538,11 @@ pub struct PageRenderer {
 
     /// Current Form XObject nesting depth; see [`MAX_FORM_DEPTH`].
     form_depth: u32,
+    /// The work repeated forms may add up to in one render.
+    form_budget: crate::limits::FormBudget,
+    /// Soft masks still to be made inside other soft masks, per render
+    /// ([`MAX_NESTED_SOFT_MASKS`]).
+    nested_smasks_left: u32,
 
     /// Current tiling-pattern nesting depth; see [`MAX_PATTERN_DEPTH`].
     pattern_depth: u32,
@@ -702,6 +707,10 @@ pub(crate) const MAX_TYPE3_DEPTH: u32 = 8;
 /// glyphs are not drawn, and the render says so once.
 pub(crate) const MAX_TYPE3_GLYPHS_DRAWN: u32 = 50_000;
 
+/// What drawing a transparency group (§11.4.7) counts for beside its content, in
+/// the bytes of [`crate::limits::MAX_REPEATED_FORM_CONTENT`].
+const GROUP_CONTENT: usize = 2048;
+
 /// Maximum Form XObject nesting depth. A form's own `/Resources /XObject`
 /// may name the form itself (directly, or through a cycle of several), and
 /// nothing in the file format forbids it — §8.10 describes forms as
@@ -716,6 +725,11 @@ pub(crate) const MAX_FORM_DEPTH: u32 = 16;
 /// [`MAX_FORM_DEPTH`]: a `/PatternType 1` content stream may set the very
 /// pattern it is painting.
 pub(crate) const MAX_PATTERN_DEPTH: u32 = 8;
+
+/// How many soft masks one render makes inside other soft masks. A mask whose
+/// group paints twice under a mask of its own doubles them at every level,
+/// which [`MAX_SMASK_DEPTH`] alone lets run to 2^32.
+const MAX_NESTED_SOFT_MASKS: u32 = 10_000;
 
 impl PageRenderer {
     /// Create a new page renderer with the specified options.
@@ -733,6 +747,8 @@ impl PageRenderer {
             tint_program_cache: TintProgramCache::new(),
             smask_depth: 0,
             form_depth: 0,
+            form_budget: crate::limits::FormBudget::default(),
+            nested_smasks_left: MAX_NESTED_SOFT_MASKS,
             pattern_depth: 0,
             footprint_cap: None,
             empty_smask_reported: false,
@@ -907,6 +923,8 @@ impl PageRenderer {
         doc: &PdfDocument,
     ) -> Result<RenderedImage> {
         // The Type 3 budgets and their reports are per render.
+        self.form_budget = crate::limits::FormBudget::default();
+        self.nested_smasks_left = MAX_NESTED_SOFT_MASKS;
         self.type3_glyphs_left = MAX_TYPE3_GLYPHS_DRAWN;
         self.type3_budget_reported = false;
         self.type3_knockout_pixels = TYPE3_KNOCKOUT_PIXEL_BUDGET;
@@ -8175,6 +8193,16 @@ impl PageRenderer {
             report_skipped(format!("Form XObject nesting reached MAX_FORM_DEPTH={MAX_FORM_DEPTH};                  skipping this form (the file may be self-referential)"));
             return Ok(());
         }
+        // A transparency group takes a surface of the page's size as well.
+        let surface = if dict.contains_key("Group") {
+            GROUP_CONTENT
+        } else {
+            0
+        };
+        if !self.form_budget.enter(form_ref) || !self.form_budget.read_content(data.len() + surface)
+        {
+            return Ok(());
+        }
         self.form_depth += 1;
         let result = self.render_form_xobject_inner(
             pixmap,
@@ -8191,6 +8219,7 @@ impl PageRenderer {
             inherited,
         );
         self.form_depth -= 1;
+        self.form_budget.leave();
         result
     }
 
@@ -11892,6 +11921,18 @@ impl PageRenderer {
                 MAX_SMASK_DEPTH
             ));
             return Ok(());
+        }
+        if self.smask_depth > 0 {
+            if self.nested_smasks_left == 0 {
+                return Ok(());
+            }
+            self.nested_smasks_left -= 1;
+            if self.nested_smasks_left == 0 {
+                report_skipped(format!(
+                    "soft masks inside soft masks came to more than {MAX_NESTED_SOFT_MASKS} on \
+                     one page; the rest are not applied"
+                ));
+            }
         }
         self.smask_depth += 1;
         let result = self.apply_smask_after_paint_inner(

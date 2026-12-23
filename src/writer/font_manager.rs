@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 /// Font manager for PDF generation.
 ///
@@ -123,6 +124,13 @@ impl FontManager {
         // Symbol and ZapfDingbats
         self.register_font(FontInfo::base14_symbol("Symbol"));
         self.register_font(FontInfo::base14_symbol("ZapfDingbats"));
+    }
+
+    /// The metrics of the standard fonts, built once for the process: a
+    /// measurement must not cost the tables of fourteen fonts.
+    pub(crate) fn base14() -> &'static Self {
+        static BASE_14: LazyLock<FontManager> = LazyLock::new(FontManager::new);
+        &BASE_14
     }
 
     /// Register a font.

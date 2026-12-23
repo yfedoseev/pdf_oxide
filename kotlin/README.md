@@ -22,7 +22,7 @@ Published to Maven Central as `fyi.oxide:pdf-oxide-kotlin`:
 ```kotlin
 // build.gradle.kts
 dependencies {
-    implementation("fyi.oxide:pdf-oxide-kotlin:0.3.80")
+    implementation("fyi.oxide:pdf-oxide-kotlin:0.3.81")
 }
 ```
 

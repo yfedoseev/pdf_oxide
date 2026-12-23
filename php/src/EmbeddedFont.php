@@ -33,7 +33,7 @@ final class EmbeddedFont
     {
         $ffi = Native::ffi();
         $err = Native::err();
-        $handle = $ffi->pdf_embedded_font_from_file($path, FFI::addr($err));
+        $handle = $ffi->pdf_embedded_font_from_file(Native::text($path), FFI::addr($err));
         Native::check($err, 'EmbeddedFont::fromFile', Native::isNull($handle));
         return new self($handle);
     }
@@ -44,7 +44,7 @@ final class EmbeddedFont
         $ffi = Native::ffi();
         $err = Native::err();
         $buf = Native::bytes($data);
-        $handle = $ffi->pdf_embedded_font_from_bytes($buf, strlen($data), $name, FFI::addr($err));
+        $handle = $ffi->pdf_embedded_font_from_bytes($buf, strlen($data), Native::text($name), FFI::addr($err));
         Native::check($err, 'EmbeddedFont::fromBytes', Native::isNull($handle));
         return new self($handle);
     }
@@ -78,6 +78,9 @@ final class EmbeddedFont
             $this->handle = null;
         }
     }
+
+    /** Not copyable: a copy would free the same native handle again. */
+    private function __clone() {}
 
     public function __destruct()
     {

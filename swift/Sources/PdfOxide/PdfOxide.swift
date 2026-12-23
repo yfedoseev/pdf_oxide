@@ -16,6 +16,17 @@ public struct PdfOxideError: Error, CustomStringConvertible {
     public var description: String { "PdfOxideError: \(op) failed (error code \(code))" }
 }
 
+/// The core reads a string up to its first NUL: one with a NUL inside is
+/// refused, not cut there.
+private func checkNoNUL(_ args: String?...) throws {
+    try checkNoNUL(args.compactMap { $0 })
+}
+private func checkNoNUL(_ args: [String]) throws {
+    if args.contains(where: { $0.utf8.contains(0) }) {
+        throw PdfOxideError(code: 1, op: "passing a string with a NUL inside")
+    }
+}
+
 /// PDF version (e.g. 1.7).
 public struct PdfVersion: CustomStringConvertible {
     public let major: Int
@@ -310,6 +321,7 @@ public final class RenderedImage {
 
     /// Save the rendered image to `path` using the renderer's own encoder.
     public func save(_ path: String) throws {
+        try checkNoNUL(path)
         var code: Int32 = 0
         if pdf_save_rendered_image(try ptr(), path, &code) != 0 {
             throw PdfOxideError(code: code, op: "RenderedImage.save")
@@ -458,6 +470,7 @@ public final class Document {
 
     /// Open a PDF from a filesystem path.
     public static func open(_ path: String) throws -> Document {
+        try checkNoNUL(path)
         var code: Int32 = 0
         guard let h = pdf_document_open(path, &code) else {
             throw PdfOxideError(code: code, op: "open")
@@ -477,6 +490,7 @@ public final class Document {
 
     /// Open a password-protected PDF.
     public static func openWithPassword(_ path: String, password: String) throws -> Document {
+        try checkNoNUL(path, password)
         var code: Int32 = 0
         guard let h = pdf_document_open_with_password(path, password, &code) else {
             throw PdfOxideError(code: code, op: "openWithPassword")
@@ -522,6 +536,7 @@ public final class Document {
     /// One read of the C ABI's `pdf_document_read_json`, decoded (`nil` for
     /// JSON null; byte strings as base64 text).
     private func readJson(_ name: String, _ pageIndex: Int, _ arg: String?) throws -> Any? {
+        try checkNoNUL(name, arg)
         var code: Int32 = 0
         let p = try ptr()
         let json: String
@@ -708,6 +723,7 @@ public final class Document {
     /// password cannot be tried (a security handler the library does not
     /// support, or a decryption failure).
     public func authenticate(_ password: String) throws -> Bool {
+        try checkNoNUL(password)
         var code: Int32 = 0
         let ok = pdf_document_authenticate(try ptr(), password, &code)
         return try checked(ok, code, "authenticate")
@@ -1026,6 +1042,7 @@ public final class Document {
     public func search(_ pageIndex: Int, _ term: String, _ caseSensitive: Bool) throws
         -> [SearchResult]
     {
+        try checkNoNUL(term)
         var code: Int32 = 0
         guard
             let list = pdf_document_search_page(
@@ -1038,6 +1055,7 @@ public final class Document {
 
     /// Search the entire document for `term`.
     public func searchAll(_ term: String, _ caseSensitive: Bool) throws -> [SearchResult] {
+        try checkNoNUL(term)
         var code: Int32 = 0
         guard let list = pdf_document_search_all(try ptr(), term, caseSensitive, &code) else {
             throw PdfOxideError(code: code, op: "searchAll")
@@ -1131,6 +1149,7 @@ public final class Document {
         jpegQuality: Int32 = 90,
         excludedLayers: [String] = []
     ) throws -> RenderedImage {
+        try checkNoNUL(excludedLayers)
         let h = try ptr()
         var code: Int32 = 0
         let img = withCStringArray(excludedLayers) { layersPtr in
@@ -1507,6 +1526,7 @@ public final class Document {
     }
     /// Auto-extract a single (0-based) page with an options-JSON string.
     public func extractPageAuto(_ pageIndex: Int, optionsJson: String = "{}") throws -> String {
+        try checkNoNUL(optionsJson)
         var code: Int32 = 0
         return try takeString(
             pdf_document_extract_page_auto(try ptr(), Int32(pageIndex), optionsJson, &code),
@@ -1703,6 +1723,7 @@ public final class Document {
 
     /// Plan a split-by-bookmarks operation; returns a JSON plan.
     public func planSplitByBookmarks(optionsJson: String = "{}") throws -> String {
+        try checkNoNUL(optionsJson)
         var code: Int32 = 0
         return try takeString(
             pdf_document_plan_split_by_bookmarks(try ptr(), optionsJson, &code),
@@ -1715,6 +1736,7 @@ public final class Document {
     /// Sign this document in place with `certificate`. Returns the status code.
     @discardableResult
     public func sign(_ certificate: Certificate, reason: String, location: String) throws -> Int32 {
+        try checkNoNUL(reason, location)
         var code: Int32 = 0
         let r = pdf_document_sign(
             UnsafeMutableRawPointer(try ptr()), try certificate.rawPtr(), reason, location, &code
@@ -1807,6 +1829,7 @@ public final class Document {
     public func searchResultsToJson(_ pageIndex: Int, _ term: String, caseSensitive: Bool) throws
         -> String
     {
+        try checkNoNUL(term)
         var code: Int32 = 0
         guard
             let list = pdf_document_search_page(
@@ -1919,6 +1942,7 @@ public final class Pdf {
     }
 
     public static func fromMarkdown(_ md: String) throws -> Pdf {
+        try checkNoNUL(md)
         var code: Int32 = 0
         guard let h = pdf_from_markdown(md, &code) else {
             throw PdfOxideError(code: code, op: "fromMarkdown")
@@ -1926,6 +1950,7 @@ public final class Pdf {
         return Pdf(h)
     }
     public static func fromHtml(_ html: String) throws -> Pdf {
+        try checkNoNUL(html)
         var code: Int32 = 0
         guard let h = pdf_from_html(html, &code) else {
             throw PdfOxideError(code: code, op: "fromHtml")
@@ -1933,6 +1958,7 @@ public final class Pdf {
         return Pdf(h)
     }
     public static func fromText(_ text: String) throws -> Pdf {
+        try checkNoNUL(text)
         var code: Int32 = 0
         guard let h = pdf_from_text(text, &code) else {
             throw PdfOxideError(code: code, op: "fromText")
@@ -1944,6 +1970,7 @@ public final class Pdf {
 
     /// Build a single-page PDF wrapping the image at `path`.
     public static func fromImage(_ path: String) throws -> Pdf {
+        try checkNoNUL(path)
         var code: Int32 = 0
         guard let h = pdf_from_image(path, &code) else {
             throw PdfOxideError(code: code, op: "fromImage")
@@ -1964,6 +1991,7 @@ public final class Pdf {
     /// Build a PDF from HTML + CSS with a single optional embedded font.
     public static func fromHtmlCss(html: String, css: String, fontBytes: [UInt8] = []) throws -> Pdf
     {
+        try checkNoNUL(html, css)
         var code: Int32 = 0
         let h = fontBytes.withUnsafeBufferPointer { buf in
             pdf_from_html_css(
@@ -1978,6 +2006,8 @@ public final class Pdf {
     public static func fromHtmlCssWithFonts(
         html: String, css: String, families: [String], fonts: [[UInt8]]
     ) throws -> Pdf {
+        try checkNoNUL(html, css)
+        try checkNoNUL(families)
         var code: Int32 = 0
         let h = withCStringArray(families) { famPtr -> OpaquePointer? in
             withByteArrayArray(fonts) { fontPtrs, fontLens in
@@ -1990,6 +2020,7 @@ public final class Pdf {
     }
 
     public func save(_ path: String) throws {
+        try checkNoNUL(path)
         var code: Int32 = 0
         if pdf_save(try ptr(), path, &code) != 0 { throw PdfOxideError(code: code, op: "save") }
     }
@@ -2039,6 +2070,7 @@ public final class DocumentEditor {
 
     /// Open a PDF for editing from a filesystem path.
     public static func openEditor(_ path: String) throws -> DocumentEditor {
+        try checkNoNUL(path)
         var code: Int32 = 0
         guard let h = document_editor_open(path, &code) else {
             throw PdfOxideError(code: code, op: "openEditor")
@@ -2097,6 +2129,7 @@ public final class DocumentEditor {
             document_editor_get_producer(try ptr(), &code), code, "getProducer")
     }
     public func setProducer(_ value: String) throws {
+        try checkNoNUL(value)
         var code: Int32 = 0
         if document_editor_set_producer(try ptr(), value, &code) != 0 {
             throw PdfOxideError(code: code, op: "setProducer")
@@ -2110,6 +2143,7 @@ public final class DocumentEditor {
             document_editor_get_creation_date(try ptr(), &code), code, "getCreationDate")
     }
     public func setCreationDate(_ date: String) throws {
+        try checkNoNUL(date)
         var code: Int32 = 0
         if document_editor_set_creation_date(try ptr(), date, &code) != 0 {
             throw PdfOxideError(code: code, op: "setCreationDate")
@@ -2373,6 +2407,7 @@ public final class DocumentEditor {
     // ── forms / merge / embed / convert ──────────────────────────────────────
 
     public func setFormFieldValue(_ name: String, _ value: String) throws {
+        try checkNoNUL(name, value)
         var code: Int32 = 0
         if document_editor_set_form_field_value(try ptr(), name, value, &code) != 0 {
             throw PdfOxideError(code: code, op: "setFormFieldValue")
@@ -2380,6 +2415,7 @@ public final class DocumentEditor {
     }
 
     public func mergeFrom(_ sourcePath: String) throws {
+        try checkNoNUL(sourcePath)
         var code: Int32 = 0
         if document_editor_merge_from(try ptr(), sourcePath, &code) != 0 {
             throw PdfOxideError(code: code, op: "mergeFrom")
@@ -2403,6 +2439,7 @@ public final class DocumentEditor {
     }
 
     public func embedFile(_ name: String, _ data: [UInt8]) throws {
+        try checkNoNUL(name)
         let h = try ptr()
         var code: Int32 = 0
         let status = data.withUnsafeBufferPointer { buf in
@@ -2451,6 +2488,7 @@ public final class DocumentEditor {
     // ── save ─────────────────────────────────────────────────────────────────
 
     public func save(_ path: String) throws {
+        try checkNoNUL(path)
         var code: Int32 = 0
         if document_editor_save(try ptr(), path, &code) != 0 {
             throw PdfOxideError(code: code, op: "save")
@@ -2475,6 +2513,7 @@ public final class DocumentEditor {
     }
 
     public func saveEncrypted(_ path: String, userPassword: String, ownerPassword: String) throws {
+        try checkNoNUL(path, userPassword, ownerPassword)
         var code: Int32 = 0
         if document_editor_save_encrypted(try ptr(), path, userPassword, ownerPassword, &code) != 0
         {
@@ -2484,6 +2523,7 @@ public final class DocumentEditor {
 
     public func saveEncryptedToBytes(userPassword: String, ownerPassword: String) throws -> [UInt8]
     {
+        try checkNoNUL(userPassword, ownerPassword)
         var code: Int32 = 0
         var len = 0
         let p = document_editor_save_encrypted_to_bytes(
@@ -2508,6 +2548,7 @@ public final class EmbeddedFont {
 
     /// Load a TTF/OTF font from a filesystem path.
     public static func fromFile(_ path: String) throws -> EmbeddedFont {
+        try checkNoNUL(path)
         var code: Int32 = 0
         guard let h = pdf_embedded_font_from_file(path, &code) else {
             throw PdfOxideError(code: code, op: "EmbeddedFont.fromFile")
@@ -2518,6 +2559,7 @@ public final class EmbeddedFont {
     /// Load a font from a byte buffer. `name` may be nil to use the font's own
     /// PostScript name.
     public static func fromBytes(_ bytes: [UInt8], name: String? = nil) throws -> EmbeddedFont {
+        try checkNoNUL(name)
         var code: Int32 = 0
         let h = bytes.withUnsafeBufferPointer { buf in
             pdf_embedded_font_from_bytes(buf.baseAddress, UInt(buf.count), name, &code)
@@ -2572,19 +2614,23 @@ public final class PageBuilder {
     // ── text / layout ─────────────────────────────────────────────────────────
 
     @discardableResult public func font(_ name: String, _ size: Float) throws -> PageBuilder {
-        try op("font") { pdf_page_builder_font($0, name, size, &$1) }
+        try checkNoNUL(name)
+        return try op("font") { pdf_page_builder_font($0, name, size, &$1) }
     }
     @discardableResult public func at(_ x: Float, _ y: Float) throws -> PageBuilder {
         try op("at") { pdf_page_builder_at($0, x, y, &$1) }
     }
     @discardableResult public func text(_ text: String) throws -> PageBuilder {
-        try op("text") { pdf_page_builder_text($0, text, &$1) }
+        try checkNoNUL(text)
+        return try op("text") { pdf_page_builder_text($0, text, &$1) }
     }
     @discardableResult public func heading(_ level: Int, _ text: String) throws -> PageBuilder {
-        try op("heading") { pdf_page_builder_heading($0, UInt8(level), text, &$1) }
+        try checkNoNUL(text)
+        return try op("heading") { pdf_page_builder_heading($0, UInt8(level), text, &$1) }
     }
     @discardableResult public func paragraph(_ text: String) throws -> PageBuilder {
-        try op("paragraph") { pdf_page_builder_paragraph($0, text, &$1) }
+        try checkNoNUL(text)
+        return try op("paragraph") { pdf_page_builder_paragraph($0, text, &$1) }
     }
     @discardableResult public func space(_ points: Float) throws -> PageBuilder {
         try op("space") { pdf_page_builder_space($0, points, &$1) }
@@ -2595,29 +2641,35 @@ public final class PageBuilder {
     @discardableResult public func columns(_ columnCount: UInt32, _ gapPt: Float, _ text: String)
         throws -> PageBuilder
     {
-        try op("columns") { pdf_page_builder_columns($0, columnCount, gapPt, text, &$1) }
+        try checkNoNUL(text)
+        return try op("columns") { pdf_page_builder_columns($0, columnCount, gapPt, text, &$1) }
     }
     @discardableResult public func footnote(_ refMark: String, _ noteText: String) throws
         -> PageBuilder
     {
-        try op("footnote") { pdf_page_builder_footnote($0, refMark, noteText, &$1) }
+        try checkNoNUL(refMark, noteText)
+        return try op("footnote") { pdf_page_builder_footnote($0, refMark, noteText, &$1) }
     }
 
     // ── inline runs ─────────────────────────────────────────────────────────────
 
     @discardableResult public func inline(_ text: String) throws -> PageBuilder {
-        try op("inline") { pdf_page_builder_inline($0, text, &$1) }
+        try checkNoNUL(text)
+        return try op("inline") { pdf_page_builder_inline($0, text, &$1) }
     }
     @discardableResult public func inlineBold(_ text: String) throws -> PageBuilder {
-        try op("inlineBold") { pdf_page_builder_inline_bold($0, text, &$1) }
+        try checkNoNUL(text)
+        return try op("inlineBold") { pdf_page_builder_inline_bold($0, text, &$1) }
     }
     @discardableResult public func inlineItalic(_ text: String) throws -> PageBuilder {
-        try op("inlineItalic") { pdf_page_builder_inline_italic($0, text, &$1) }
+        try checkNoNUL(text)
+        return try op("inlineItalic") { pdf_page_builder_inline_italic($0, text, &$1) }
     }
     @discardableResult public func inlineColor(_ r: Float, _ g: Float, _ b: Float, _ text: String)
         throws -> PageBuilder
     {
-        try op("inlineColor") { pdf_page_builder_inline_color($0, r, g, b, text, &$1) }
+        try checkNoNUL(text)
+        return try op("inlineColor") { pdf_page_builder_inline_color($0, r, g, b, text, &$1) }
     }
     @discardableResult public func newline() throws -> PageBuilder {
         try op("newline") { pdf_page_builder_newline($0, &$1) }
@@ -2626,37 +2678,46 @@ public final class PageBuilder {
     // ── links ─────────────────────────────────────────────────────────────────
 
     @discardableResult public func linkUrl(_ url: String) throws -> PageBuilder {
-        try op("linkUrl") { pdf_page_builder_link_url($0, url, &$1) }
+        try checkNoNUL(url)
+        return try op("linkUrl") { pdf_page_builder_link_url($0, url, &$1) }
     }
     @discardableResult public func linkPage(_ page: Int) throws -> PageBuilder {
         try op("linkPage") { pdf_page_builder_link_page($0, UInt(page), &$1) }
     }
     @discardableResult public func linkNamed(_ destination: String) throws -> PageBuilder {
-        try op("linkNamed") { pdf_page_builder_link_named($0, destination, &$1) }
+        try checkNoNUL(destination)
+        return try op("linkNamed") { pdf_page_builder_link_named($0, destination, &$1) }
     }
     @discardableResult public func linkJavascript(_ script: String) throws -> PageBuilder {
-        try op("linkJavascript") { pdf_page_builder_link_javascript($0, script, &$1) }
+        try checkNoNUL(script)
+        return try op("linkJavascript") { pdf_page_builder_link_javascript($0, script, &$1) }
     }
 
     // ── page / field actions ─────────────────────────────────────────────────────
 
     @discardableResult public func onOpen(_ script: String) throws -> PageBuilder {
-        try op("onOpen") { pdf_page_builder_on_open($0, script, &$1) }
+        try checkNoNUL(script)
+        return try op("onOpen") { pdf_page_builder_on_open($0, script, &$1) }
     }
     @discardableResult public func onClose(_ script: String) throws -> PageBuilder {
-        try op("onClose") { pdf_page_builder_on_close($0, script, &$1) }
+        try checkNoNUL(script)
+        return try op("onClose") { pdf_page_builder_on_close($0, script, &$1) }
     }
     @discardableResult public func fieldKeystroke(_ script: String) throws -> PageBuilder {
-        try op("fieldKeystroke") { pdf_page_builder_field_keystroke($0, script, &$1) }
+        try checkNoNUL(script)
+        return try op("fieldKeystroke") { pdf_page_builder_field_keystroke($0, script, &$1) }
     }
     @discardableResult public func fieldFormat(_ script: String) throws -> PageBuilder {
-        try op("fieldFormat") { pdf_page_builder_field_format($0, script, &$1) }
+        try checkNoNUL(script)
+        return try op("fieldFormat") { pdf_page_builder_field_format($0, script, &$1) }
     }
     @discardableResult public func fieldValidate(_ script: String) throws -> PageBuilder {
-        try op("fieldValidate") { pdf_page_builder_field_validate($0, script, &$1) }
+        try checkNoNUL(script)
+        return try op("fieldValidate") { pdf_page_builder_field_validate($0, script, &$1) }
     }
     @discardableResult public func fieldCalculate(_ script: String) throws -> PageBuilder {
-        try op("fieldCalculate") { pdf_page_builder_field_calculate($0, script, &$1) }
+        try checkNoNUL(script)
+        return try op("fieldCalculate") { pdf_page_builder_field_calculate($0, script, &$1) }
     }
 
     // ── text-markup annotations ──────────────────────────────────────────────────
@@ -2685,15 +2746,18 @@ public final class PageBuilder {
     // ── notes / stamps / watermarks ──────────────────────────────────────────────
 
     @discardableResult public func stickyNote(_ text: String) throws -> PageBuilder {
-        try op("stickyNote") { pdf_page_builder_sticky_note($0, text, &$1) }
+        try checkNoNUL(text)
+        return try op("stickyNote") { pdf_page_builder_sticky_note($0, text, &$1) }
     }
     @discardableResult public func stickyNoteAt(_ x: Float, _ y: Float, _ text: String) throws
         -> PageBuilder
     {
-        try op("stickyNoteAt") { pdf_page_builder_sticky_note_at($0, x, y, text, &$1) }
+        try checkNoNUL(text)
+        return try op("stickyNoteAt") { pdf_page_builder_sticky_note_at($0, x, y, text, &$1) }
     }
     @discardableResult public func watermark(_ text: String) throws -> PageBuilder {
-        try op("watermark") { pdf_page_builder_watermark($0, text, &$1) }
+        try checkNoNUL(text)
+        return try op("watermark") { pdf_page_builder_watermark($0, text, &$1) }
     }
     @discardableResult public func watermarkConfidential() throws -> PageBuilder {
         try op("watermarkConfidential") { pdf_page_builder_watermark_confidential($0, &$1) }
@@ -2702,12 +2766,14 @@ public final class PageBuilder {
         try op("watermarkDraft") { pdf_page_builder_watermark_draft($0, &$1) }
     }
     @discardableResult public func stamp(_ typeName: String) throws -> PageBuilder {
-        try op("stamp") { pdf_page_builder_stamp($0, typeName, &$1) }
+        try checkNoNUL(typeName)
+        return try op("stamp") { pdf_page_builder_stamp($0, typeName, &$1) }
     }
     @discardableResult public func freetext(
         _ x: Float, _ y: Float, _ w: Float, _ h: Float, _ text: String
     ) throws -> PageBuilder {
-        try op("freetext") { pdf_page_builder_freetext($0, x, y, w, h, text, &$1) }
+        try checkNoNUL(text)
+        return try op("freetext") { pdf_page_builder_freetext($0, x, y, w, h, text, &$1) }
     }
 
     // ── form fields ──────────────────────────────────────────────────────────────
@@ -2715,22 +2781,34 @@ public final class PageBuilder {
     @discardableResult public func textField(
         _ name: String, _ x: Float, _ y: Float, _ w: Float, _ h: Float, defaultValue: String? = nil
     ) throws -> PageBuilder {
-        try op("textField") { pdf_page_builder_text_field($0, name, x, y, w, h, defaultValue, &$1) }
+        try checkNoNUL(name, defaultValue)
+        return try op("textField") {
+            pdf_page_builder_text_field($0, name, x, y, w, h, defaultValue, &$1)
+        }
     }
     @discardableResult public func checkbox(
         _ name: String, _ x: Float, _ y: Float, _ w: Float, _ h: Float, checked: Bool
     ) throws -> PageBuilder {
-        try op("checkbox") { pdf_page_builder_checkbox($0, name, x, y, w, h, checked ? 1 : 0, &$1) }
+        try checkNoNUL(name)
+        return try op("checkbox") {
+            pdf_page_builder_checkbox($0, name, x, y, w, h, checked ? 1 : 0, &$1)
+        }
     }
     @discardableResult public func pushButton(
         _ name: String, _ x: Float, _ y: Float, _ w: Float, _ h: Float, _ caption: String
     ) throws -> PageBuilder {
-        try op("pushButton") { pdf_page_builder_push_button($0, name, x, y, w, h, caption, &$1) }
+        try checkNoNUL(name, caption)
+        return try op("pushButton") {
+            pdf_page_builder_push_button($0, name, x, y, w, h, caption, &$1)
+        }
     }
     @discardableResult public func signatureField(
         _ name: String, _ x: Float, _ y: Float, _ w: Float, _ h: Float
     ) throws -> PageBuilder {
-        try op("signatureField") { pdf_page_builder_signature_field($0, name, x, y, w, h, &$1) }
+        try checkNoNUL(name)
+        return try op("signatureField") {
+            pdf_page_builder_signature_field($0, name, x, y, w, h, &$1)
+        }
     }
 
     /// Add a dropdown combo-box. `selected` may be nil for no initial selection.
@@ -2738,6 +2816,8 @@ public final class PageBuilder {
         _ name: String, _ x: Float, _ y: Float, _ w: Float, _ h: Float, options: [String],
         selected: String? = nil
     ) throws -> PageBuilder {
+        try checkNoNUL(name, selected)
+        try checkNoNUL(options)
         let h0 = try ptr()
         var code: Int32 = 0
         let status = withCStringArray(options) { optsPtr in
@@ -2753,6 +2833,8 @@ public final class PageBuilder {
         _ name: String, values: [String], xs: [Float], ys: [Float], ws: [Float], hs: [Float],
         selected: String? = nil
     ) throws -> PageBuilder {
+        try checkNoNUL(name, selected)
+        try checkNoNUL(values)
         let h0 = try ptr()
         var code: Int32 = 0
         let count = values.count
@@ -2780,12 +2862,16 @@ public final class PageBuilder {
     @discardableResult public func barcode1d(
         _ barcodeType: Int32, _ data: String, _ x: Float, _ y: Float, _ w: Float, _ h: Float
     ) throws -> PageBuilder {
-        try op("barcode1d") { pdf_page_builder_barcode_1d($0, barcodeType, data, x, y, w, h, &$1) }
+        try checkNoNUL(data)
+        return try op("barcode1d") {
+            pdf_page_builder_barcode_1d($0, barcodeType, data, x, y, w, h, &$1)
+        }
     }
     @discardableResult public func barcodeQr(_ data: String, _ x: Float, _ y: Float, _ size: Float)
         throws -> PageBuilder
     {
-        try op("barcodeQr") { pdf_page_builder_barcode_qr($0, data, x, y, size, &$1) }
+        try checkNoNUL(data)
+        return try op("barcodeQr") { pdf_page_builder_barcode_qr($0, data, x, y, size, &$1) }
     }
 
     // ── images ───────────────────────────────────────────────────────────────────
@@ -2804,6 +2890,7 @@ public final class PageBuilder {
     @discardableResult public func imageWithAlt(
         _ bytes: [UInt8], _ x: Float, _ y: Float, _ w: Float, _ h: Float, altText: String
     ) throws -> PageBuilder {
+        try checkNoNUL(altText)
         let h0 = try ptr()
         var code: Int32 = 0
         let status = bytes.withUnsafeBufferPointer { buf in
@@ -2889,7 +2976,10 @@ public final class PageBuilder {
     @discardableResult public func textInRect(
         _ x: Float, _ y: Float, _ w: Float, _ h: Float, _ text: String, align: Int32
     ) throws -> PageBuilder {
-        try op("textInRect") { pdf_page_builder_text_in_rect($0, x, y, w, h, text, align, &$1) }
+        try checkNoNUL(text)
+        return try op("textInRect") {
+            pdf_page_builder_text_in_rect($0, x, y, w, h, text, align, &$1)
+        }
     }
     @discardableResult public func newPageSameSize() throws -> PageBuilder {
         try op("newPageSameSize") { pdf_page_builder_new_page_same_size($0, &$1) }
@@ -2902,6 +2992,7 @@ public final class PageBuilder {
         nColumns: Int, widths: [Float], aligns: [Int32], nRows: Int, cellStrings: [String],
         hasHeader: Bool
     ) throws -> PageBuilder {
+        try checkNoNUL(cellStrings)
         let h0 = try ptr()
         var code: Int32 = 0
         let status = widths.withUnsafeBufferPointer { wP in
@@ -2920,6 +3011,7 @@ public final class PageBuilder {
     @discardableResult public func streamingTableBegin(
         nColumns: Int, headers: [String], widths: [Float], aligns: [Int32], repeatHeader: Bool
     ) throws -> PageBuilder {
+        try checkNoNUL(headers)
         let h0 = try ptr()
         var code: Int32 = 0
         let status = widths.withUnsafeBufferPointer { wP in
@@ -2940,6 +3032,7 @@ public final class PageBuilder {
         nColumns: Int, headers: [String], widths: [Float], aligns: [Int32], repeatHeader: Bool,
         mode: Int32, sampleRows: Int, minColWidthPt: Float, maxColWidthPt: Float, maxRowspan: Int
     ) throws -> PageBuilder {
+        try checkNoNUL(headers)
         let h0 = try ptr()
         var code: Int32 = 0
         let status = widths.withUnsafeBufferPointer { wP in
@@ -2975,6 +3068,7 @@ public final class PageBuilder {
     }
 
     @discardableResult public func streamingTablePushRow(_ cells: [String]) throws -> PageBuilder {
+        try checkNoNUL(cells)
         let h0 = try ptr()
         var code: Int32 = 0
         let status = withCStringArray(cells) { cellsPtr in
@@ -2987,6 +3081,7 @@ public final class PageBuilder {
     @discardableResult public func streamingTablePushRowV2(_ cells: [String], rowspans: [Int]?)
         throws -> PageBuilder
     {
+        try checkNoNUL(cells)
         let h0 = try ptr()
         var code: Int32 = 0
         let spans = rowspans
@@ -3066,28 +3161,35 @@ public final class DocumentBuilder {
     // ── metadata ─────────────────────────────────────────────────────────────────
 
     @discardableResult public func setTitle(_ title: String) throws -> DocumentBuilder {
-        try op("setTitle") { pdf_document_builder_set_title($0, title, &$1) }
+        try checkNoNUL(title)
+        return try op("setTitle") { pdf_document_builder_set_title($0, title, &$1) }
     }
     @discardableResult public func setAuthor(_ author: String) throws -> DocumentBuilder {
-        try op("setAuthor") { pdf_document_builder_set_author($0, author, &$1) }
+        try checkNoNUL(author)
+        return try op("setAuthor") { pdf_document_builder_set_author($0, author, &$1) }
     }
     @discardableResult public func setSubject(_ subject: String) throws -> DocumentBuilder {
-        try op("setSubject") { pdf_document_builder_set_subject($0, subject, &$1) }
+        try checkNoNUL(subject)
+        return try op("setSubject") { pdf_document_builder_set_subject($0, subject, &$1) }
     }
     @discardableResult public func setKeywords(_ keywords: String) throws -> DocumentBuilder {
-        try op("setKeywords") { pdf_document_builder_set_keywords($0, keywords, &$1) }
+        try checkNoNUL(keywords)
+        return try op("setKeywords") { pdf_document_builder_set_keywords($0, keywords, &$1) }
     }
     @discardableResult public func setCreator(_ creator: String) throws -> DocumentBuilder {
-        try op("setCreator") { pdf_document_builder_set_creator($0, creator, &$1) }
+        try checkNoNUL(creator)
+        return try op("setCreator") { pdf_document_builder_set_creator($0, creator, &$1) }
     }
     @discardableResult public func onOpen(_ script: String) throws -> DocumentBuilder {
-        try op("onOpen") { pdf_document_builder_on_open($0, script, &$1) }
+        try checkNoNUL(script)
+        return try op("onOpen") { pdf_document_builder_on_open($0, script, &$1) }
     }
     @discardableResult public func taggedPdfUa1() throws -> DocumentBuilder {
         try op("taggedPdfUa1") { pdf_document_builder_tagged_pdf_ua1($0, &$1) }
     }
     @discardableResult public func language(_ lang: String) throws -> DocumentBuilder {
-        try op("language") { pdf_document_builder_language($0, lang, &$1) }
+        try checkNoNUL(lang)
+        return try op("language") { pdf_document_builder_language($0, lang, &$1) }
     }
     /// Register a named destination: `name` goes to the (0-based) page
     /// `page`. A page's `linkNamed` must name a registered destination, or
@@ -3095,6 +3197,7 @@ public final class DocumentBuilder {
     @discardableResult public func namedDestination(_ name: String, page: Int) throws
         -> DocumentBuilder
     {
+        try checkNoNUL(name)
         guard page >= 0 else { throw PdfOxideError(code: 1, op: "namedDestination") }
         return try op("namedDestination") {
             pdf_document_builder_named_destination($0, name, UInt(page), &$1)
@@ -3103,7 +3206,8 @@ public final class DocumentBuilder {
     @discardableResult public func roleMap(custom: String, standard: String) throws
         -> DocumentBuilder
     {
-        try op("roleMap") { pdf_document_builder_role_map($0, custom, standard, &$1) }
+        try checkNoNUL(custom, standard)
+        return try op("roleMap") { pdf_document_builder_role_map($0, custom, standard, &$1) }
     }
 
     /// Register a TTF/OTF font under `name`. On success the builder **consumes**
@@ -3111,6 +3215,7 @@ public final class DocumentBuilder {
     @discardableResult public func registerEmbeddedFont(_ name: String, _ font: EmbeddedFont) throws
         -> DocumentBuilder
     {
+        try checkNoNUL(name)
         let h = try ptr()
         guard let fontHandle = font.handle else {
             throw PdfOxideError(code: 0, op: "registerEmbeddedFont: font already consumed")
@@ -3164,6 +3269,7 @@ public final class DocumentBuilder {
 
     /// Build and save the PDF to `path`.
     public func save(_ path: String) throws {
+        try checkNoNUL(path)
         var code: Int32 = 0
         if pdf_document_builder_save(try ptr(), path, &code) != 0 {
             throw PdfOxideError(code: code, op: "save")
@@ -3172,6 +3278,7 @@ public final class DocumentBuilder {
 
     /// Build and save with AES-256 encryption.
     public func saveEncrypted(_ path: String, userPassword: String, ownerPassword: String) throws {
+        try checkNoNUL(path, userPassword, ownerPassword)
         var code: Int32 = 0
         if pdf_document_builder_save_encrypted(try ptr(), path, userPassword, ownerPassword, &code)
             != 0
@@ -3182,6 +3289,7 @@ public final class DocumentBuilder {
 
     /// Build encrypted bytes (AES-256).
     public func toBytesEncrypted(userPassword: String, ownerPassword: String) throws -> [UInt8] {
+        try checkNoNUL(userPassword, ownerPassword)
         var len = 0, code: Int32 = 0
         let p = pdf_document_builder_to_bytes_encrypted(
             try ptr(), userPassword, ownerPassword, &len, &code)
@@ -3244,6 +3352,7 @@ public final class Certificate {
 
     /// Load a PKCS#12 (PFX) certificate + key from bytes, decrypting with `password`.
     public static func loadFromBytes(_ bytes: [UInt8], password: String) throws -> Certificate {
+        try checkNoNUL(password)
         var code: Int32 = 0
         let h = bytes.withUnsafeBufferPointer { buf in
             pdf_certificate_load_from_bytes(buf.baseAddress, Int32(buf.count), password, &code)
@@ -3254,6 +3363,7 @@ public final class Certificate {
 
     /// Load signing credentials from PEM-encoded certificate + private-key strings.
     public static func loadFromPem(certPem: String, keyPem: String) throws -> Certificate {
+        try checkNoNUL(certPem, keyPem)
         var code: Int32 = 0
         guard let h = pdf_certificate_load_from_pem(certPem, keyPem, &code) else {
             throw PdfOxideError(code: code, op: "Certificate.loadFromPem")
@@ -3527,6 +3637,7 @@ public final class TsaClient {
         url: String, username: String? = nil, password: String? = nil,
         timeout: Int32 = 30, hashAlgo: Int32 = 0, useNonce: Bool = true, certReq: Bool = true
     ) throws -> TsaClient {
+        try checkNoNUL(url, username, password)
         var code: Int32 = 0
         guard
             let h = pdf_tsa_client_create(
@@ -3798,6 +3909,7 @@ public final class PdfXResults {
 public func signBytes(
     _ pdf: [UInt8], certificate: Certificate, reason: String? = nil, location: String? = nil
 ) throws -> [UInt8] {
+    try checkNoNUL(reason, location)
     let cert = try certificate.rawPtr()
     var outLen: UInt = 0, code: Int32 = 0
     let p = pdf.withUnsafeBufferPointer { buf in
@@ -3816,6 +3928,7 @@ public func signBytesIntoField(
     _ pdf: [UInt8], certificate: Certificate, fieldName: String,
     reason: String? = nil, location: String? = nil
 ) throws -> [UInt8] {
+    try checkNoNUL(fieldName, reason, location)
     let cert = try certificate.rawPtr()
     var outLen: UInt = 0, code: Int32 = 0
     let p = pdf.withUnsafeBufferPointer { buf in
@@ -3833,6 +3946,7 @@ public func signBytesPades(
     tsaUrl: String? = nil, reason: String? = nil, location: String? = nil,
     certs: [[UInt8]] = [], crls: [[UInt8]] = [], ocsps: [[UInt8]] = []
 ) throws -> [UInt8] {
+    try checkNoNUL(tsaUrl, reason, location)
     let cert = try certificate.rawPtr()
     var outLen: UInt = 0, code: Int32 = 0
     let p = withByteArrayArray(certs) { certsPtr, certLens in
@@ -3860,6 +3974,7 @@ public func signBytesPadesOpts(
     tsaUrl: String? = nil, reason: String? = nil, location: String? = nil,
     certs: [[UInt8]] = [], crls: [[UInt8]] = [], ocsps: [[UInt8]] = []
 ) throws -> [UInt8] {
+    try checkNoNUL(tsaUrl, reason, location)
     let cert = try certificate.rawPtr()
     var outLen: UInt = 0, code: Int32 = 0
 
@@ -3909,6 +4024,7 @@ public func getLogLevel() -> Int32 {
 
 /// Merge the PDFs at `paths` (in order) into a single in-memory PDF.
 public func merge(_ paths: [String]) throws -> [UInt8] {
+    try checkNoNUL(paths)
     var dataLen: Int32 = 0, code: Int32 = 0
     let p = withCStringArray(paths) { pathsPtr in
         pdf_merge(pathsPtr, Int32(paths.count), &dataLen, &code)
@@ -3922,6 +4038,7 @@ public func merge(_ paths: [String]) throws -> [UInt8] {
 /// Add an RFC 3161 timestamp to the signature at `sigIndex` in `pdfData`,
 /// fetched from `tsaUrl`. Returns the re-saved PDF bytes.
 public func addTimestamp(_ pdfData: [UInt8], sigIndex: Int32, tsaUrl: String) throws -> [UInt8] {
+    try checkNoNUL(tsaUrl)
     var outData: UnsafeMutablePointer<UInt8>? = nil
     var outLen: UInt = 0
     var code: Int32 = 0
@@ -4043,6 +4160,7 @@ public final class BarcodeImage {
     public static func generateQrCode(
         _ data: String, errorCorrection: Int32 = 1, sizePx: Int32 = 256
     ) throws -> BarcodeImage {
+        try checkNoNUL(data)
         var code: Int32 = 0
         guard let h = pdf_generate_qr_code(data, errorCorrection, sizePx, &code) else {
             throw PdfOxideError(code: code, op: "BarcodeImage.generateQrCode")
@@ -4054,6 +4172,7 @@ public final class BarcodeImage {
     public static func generateBarcode(_ data: String, format: Int32, sizePx: Int32 = 256) throws
         -> BarcodeImage
     {
+        try checkNoNUL(data)
         var code: Int32 = 0
         guard let h = pdf_generate_barcode(data, format, sizePx, &code) else {
             throw PdfOxideError(code: code, op: "BarcodeImage.generateBarcode")
@@ -4124,6 +4243,7 @@ public final class OcrEngine {
     public static func create(detModelPath: String, recModelPath: String, dictPath: String) throws
         -> OcrEngine
     {
+        try checkNoNUL(detModelPath, recModelPath, dictPath)
         var code: Int32 = 0
         guard let h = pdf_ocr_engine_create(detModelPath, recModelPath, dictPath, &code) else {
             throw PdfOxideError(code: code, op: "OcrEngine.create")
@@ -4245,7 +4365,8 @@ public enum PdfOxide {
     }
     /// Set the crypto policy from a spec string. Returns the status code.
     @discardableResult public static func cryptoSetPolicy(_ spec: String) -> Int32 {
-        pdf_oxide_crypto_set_policy(spec)
+        if spec.utf8.contains(0) { return 1 }  // the core's invalid argument
+        return pdf_oxide_crypto_set_policy(spec)
     }
     /// Switch to the FIPS provider. Returns the status code.
     @discardableResult public static func cryptoUseFips() -> Int32 { pdf_oxide_crypto_use_fips() }
@@ -4262,6 +4383,7 @@ public enum PdfOxide {
     public static func prefetchAvailable() -> Int32 { pdf_oxide_prefetch_available() }
     /// Prefetch models for the comma-separated language codes; returns a JSON result.
     public static func prefetchModels(languagesCsv: String) throws -> String {
+        try checkNoNUL(languagesCsv)
         var code: Int32 = 0
         return try takeString(
             pdf_oxide_prefetch_models(languagesCsv, &code), code, "prefetchModels")

@@ -223,11 +223,13 @@ pub fn build_segments(
 
     // 1-based ordinal + collision-free stems (` (2)`, ` (3)` …, the
     // CoolUtils-style human-readable form; suffix applied *after*
-    // slugify so the base is already filesystem-safe).
+    // slugify so the base is already filesystem-safe). Counted without
+    // regard to case: stems that differ in case alone name one file on a
+    // case-insensitive filesystem.
     let mut counts: HashMap<String, usize> = HashMap::new();
     for (idx, seg) in segs.iter_mut().enumerate() {
         seg.index = idx + 1;
-        let n = counts.entry(seg.file_stem.clone()).or_insert(0);
+        let n = counts.entry(seg.file_stem.to_lowercase()).or_insert(0);
         *n += 1;
         if *n > 1 {
             seg.file_stem = format!("{} ({})", seg.file_stem, *n);
@@ -287,6 +289,10 @@ pub fn split_by_bookmarks_to_bytes(
 /// returning the written paths in document order. Creates `dir` if
 /// missing. The CLI uses this.
 ///
+/// The names come from the document's bookmarks, so a file that is already
+/// there is never replaced: the split fails, naming it, before anything is
+/// written. [`split_by_bookmarks_to_dir_replacing`] replaces it instead.
+///
 /// NOTE (deviation from an earlier report plan §4): the planned `password` parameter
 /// is omitted in v0.3.50. This helper `std::fs::read`s `src_path` and
 /// operates on **raw bytes** — it does NOT decrypt, so encrypted inputs
@@ -299,22 +305,121 @@ pub fn split_by_bookmarks_to_bytes(
 ///
 /// # Errors
 /// Propagates planning errors and any filesystem error
-/// ([`Error::Io`]).
+/// ([`Error::Io`]), of kind [`std::io::ErrorKind::AlreadyExists`] when a
+/// segment's file is already there.
 pub fn split_by_bookmarks_to_dir(
     src_path: &std::path::Path,
     dir: &std::path::Path,
     opts: &SplitByBookmarksOptions,
 ) -> Result<Vec<std::path::PathBuf>> {
+    split_to_dir(src_path, dir, opts, false)
+}
+
+/// As [`split_by_bookmarks_to_dir`], but a file already in `dir` under a
+/// segment's name is replaced. The input never is: a segment named as it is
+/// fails the split before anything is written.
+///
+/// # Errors
+/// Propagates planning errors and any filesystem error ([`Error::Io`]);
+/// [`Error::InvalidOperation`] when a segment would replace the input.
+pub fn split_by_bookmarks_to_dir_replacing(
+    src_path: &std::path::Path,
+    dir: &std::path::Path,
+    opts: &SplitByBookmarksOptions,
+) -> Result<Vec<std::path::PathBuf>> {
+    split_to_dir(src_path, dir, opts, true)
+}
+
+fn split_to_dir(
+    src_path: &std::path::Path,
+    dir: &std::path::Path,
+    opts: &SplitByBookmarksOptions,
+    replace: bool,
+) -> Result<Vec<std::path::PathBuf>> {
     let bytes = std::fs::read(src_path)?;
-    let parts = split_by_bookmarks_to_bytes(&bytes, opts)?;
-    std::fs::create_dir_all(dir)?;
-    let mut written = Vec::with_capacity(parts.len());
-    for (seg, blob) in parts {
-        let path = dir.join(format!("{}.pdf", seg.file_stem));
-        std::fs::write(&path, blob)?;
-        written.push(path);
+    let parts: Vec<(std::path::PathBuf, Vec<u8>)> = split_by_bookmarks_to_bytes(&bytes, opts)?
+        .into_iter()
+        .map(|(seg, blob)| (dir.join(format!("{}.pdf", seg.file_stem)), blob))
+        .collect();
+
+    // Every name is checked before the first file is written.
+    let input = std::fs::canonicalize(src_path).ok();
+    for (path, _) in &parts {
+        if input.is_some() && std::fs::canonicalize(path).ok() == input {
+            return Err(Error::InvalidOperation(format!(
+                "a bookmark names the segment {}, which is the input file; nothing was written",
+                path.display()
+            )));
+        }
+        // A symbolic link counts, whether or not what it names is there.
+        if !replace && std::fs::symlink_metadata(path).is_ok() {
+            return Err(already_exists(path, "nothing was written"));
+        }
     }
-    Ok(written)
+
+    std::fs::create_dir_all(dir)?;
+    if replace {
+        for (path, blob) in &parts {
+            replace_file(path, blob)?;
+        }
+    } else {
+        create_files(&parts)?;
+    }
+    Ok(parts.into_iter().map(|(path, _)| path).collect())
+}
+
+/// Write new files, all or none: a failure takes away the ones written before
+/// it, so the same split can be run again.
+fn create_files(parts: &[(std::path::PathBuf, Vec<u8>)]) -> Result<()> {
+    for (n, (path, blob)) in parts.iter().enumerate() {
+        if let Err(e) = create_file(path, blob) {
+            for (written, _) in &parts[..n] {
+                let _ = std::fs::remove_file(written);
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn already_exists(path: &std::path::Path, outcome: &str) -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("{} already exists; {outcome}", path.display()),
+    ))
+}
+
+/// Write a new file at `path`. One that appeared there since the names were
+/// checked is an error, not replaced.
+fn create_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    // The file is closed at the end of this statement, so that a partly written
+    // one can be removed on every system.
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => already_exists(path, "it was not replaced"),
+            _ => Error::Io(e),
+        })?
+        .write_all(bytes);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(path);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Replace what is at `path`: a symbolic link is itself replaced, not
+/// written through.
+fn replace_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return crate::temporary_file::write_through_temporary(path, |writer| {
+        Ok(std::io::Write::write_all(writer, bytes)?)
+    });
+    #[cfg(target_arch = "wasm32")]
+    Ok(std::fs::write(path, bytes)?)
 }
 
 #[cfg(test)]

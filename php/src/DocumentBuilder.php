@@ -59,45 +59,45 @@ final class DocumentBuilder
     public function setTitle(string $title): self
     {
         return $this->status('setTitle', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_document_builder_set_title($h, $title, $e));
+            => $ffi->pdf_document_builder_set_title($h, Native::text($title), $e));
     }
 
     public function setAuthor(string $author): self
     {
         return $this->status('setAuthor', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_document_builder_set_author($h, $author, $e));
+            => $ffi->pdf_document_builder_set_author($h, Native::text($author), $e));
     }
 
     public function setSubject(string $subject): self
     {
         return $this->status('setSubject', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_document_builder_set_subject($h, $subject, $e));
+            => $ffi->pdf_document_builder_set_subject($h, Native::text($subject), $e));
     }
 
     public function setKeywords(string $keywords): self
     {
         return $this->status('setKeywords', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_document_builder_set_keywords($h, $keywords, $e));
+            => $ffi->pdf_document_builder_set_keywords($h, Native::text($keywords), $e));
     }
 
     public function setCreator(string $creator): self
     {
         return $this->status('setCreator', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_document_builder_set_creator($h, $creator, $e));
+            => $ffi->pdf_document_builder_set_creator($h, Native::text($creator), $e));
     }
 
     /** JavaScript run when the document opens (the catalog's /OpenAction). */
     public function onOpen(string $script): self
     {
         return $this->status('onOpen', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_document_builder_on_open($h, $script, $e));
+            => $ffi->pdf_document_builder_on_open($h, Native::text($script), $e));
     }
 
     /** The document's natural language (/Lang), e.g. "en-US". */
     public function language(string $lang): self
     {
         return $this->status('language', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_document_builder_language($h, $lang, $e));
+            => $ffi->pdf_document_builder_language($h, Native::text($lang), $e));
     }
 
     /** Write a tagged PDF/UA-1 document. */
@@ -111,7 +111,7 @@ final class DocumentBuilder
     public function roleMap(string $custom, string $standard): self
     {
         return $this->status('roleMap', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_document_builder_role_map($h, $custom, $standard, $e));
+            => $ffi->pdf_document_builder_role_map($h, Native::text($custom), Native::text($standard), $e));
     }
 
     /**
@@ -122,7 +122,7 @@ final class DocumentBuilder
     {
         $handle = $font->getHandle();
         $this->status('registerEmbeddedFont', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_document_builder_register_embedded_font($h, $name, $handle, $e));
+            => $ffi->pdf_document_builder_register_embedded_font($h, Native::text($name), $handle, $e));
         $font->consumed();
         return $this;
     }
@@ -138,7 +138,7 @@ final class DocumentBuilder
             throw new ValidationException('pageIndex must be >= 0');
         }
         return $this->status('namedDestination', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_document_builder_named_destination($h, $name, $pageIndex, $e));
+            => $ffi->pdf_document_builder_named_destination($h, Native::text($name), $pageIndex, $e));
     }
 
     /**
@@ -196,14 +196,14 @@ final class DocumentBuilder
     public function save(string $path): void
     {
         $this->status('save', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_document_builder_save($h, $path, $e));
+            => $ffi->pdf_document_builder_save($h, Native::text($path), $e));
     }
 
     /** Write the PDF encrypted (AES-256) to `$path`. */
     public function saveEncrypted(string $path, string $userPassword, string $ownerPassword): void
     {
         $this->status('saveEncrypted', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_document_builder_save_encrypted($h, $path, $userPassword, $ownerPassword, $e));
+            => $ffi->pdf_document_builder_save_encrypted($h, Native::text($path), Native::text($userPassword), Native::text($ownerPassword), $e));
     }
 
     /** @return string the encrypted PDF's bytes */
@@ -214,8 +214,8 @@ final class DocumentBuilder
         $err = Native::err();
         $ptr = $ffi->pdf_document_builder_to_bytes_encrypted(
             $this->getHandle(),
-            $userPassword,
-            $ownerPassword,
+            Native::text($userPassword),
+            Native::text($ownerPassword),
             FFI::addr($len),
             FFI::addr($err),
         );
@@ -236,6 +236,9 @@ final class DocumentBuilder
             $this->handle = null;
         }
     }
+
+    /** Not copyable: a copy would free the same native handle again. */
+    private function __clone() {}
 
     public function __destruct()
     {

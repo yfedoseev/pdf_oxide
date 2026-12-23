@@ -384,12 +384,9 @@ def test_graphics_primitives():
     assert "Graphics primitives demo" in doc.extract_text(0)
 
 
-def test_version_is_038_or_newer():
-    """Sanity check that we're running against a build that has the
-    #384 write-side API — if the binding was rebuilt from a pre-0.3.38
-    source tree we'd be testing a stale wheel."""
-    version = pdf_oxide.VERSION
-    assert version.startswith("0.3.3") or version.startswith("0.4.") or version.startswith("1.")
+def test_the_build_has_the_writing_api():
+    """The module under test is a build that has the document builder."""
+    assert tuple(int(n) for n in pdf_oxide.VERSION.split("-")[0].split(".")) >= (0, 3, 38)
     # Confirm the symbols we rely on are actually exported.
     assert hasattr(pdf_oxide, "DocumentBuilder")
     assert hasattr(pdf_oxide, "FluentPageBuilder")
@@ -756,10 +753,20 @@ def test_issue_401_two_embedded_fonts_save_encrypted(tmp_path):
 
     raw = out.read_bytes()
     assert b"/Encrypt" in raw, "encrypted PDF must contain /Encrypt dict"
-    # Two font programs → even more data → must be >25 KB.
-    assert len(raw) > 25_000, (
-        f"two-font encrypted PDF ({len(raw)} B) is too small; "
-        "font sub-objects for both fonts are likely missing"
+    # The second font program adds several KB to a file that holds one.
+    single = pdf_oxide.DocumentBuilder().register_embedded_font(
+        "Regular", pdf_oxide.EmbeddedFont.from_file(str(FIXTURE_FONT))
+    )
+    page = single.a4_page().font("Regular", 10.5)
+    for y, line in (
+        (780.0, "Rust is fast and memory-efficient."),
+        (725.0, "Rust's type system ensures memory and thread safety."),
+    ):
+        page = page.at(30.0, y).text(line)
+    alone = len(page.done().to_bytes_encrypted("123456", "123456"))
+    assert len(raw) >= alone + 5_000, (
+        f"two-font encrypted PDF ({len(raw)} B) is not substantially larger "
+        f"than the one-font one ({alone} B); a font program is likely missing"
     )
 
 

@@ -651,8 +651,22 @@ impl PdfDocument {
             Some(dict) => match dict.get("Annots") {
                 Some(Object::Array(arr)) => arr.clone(),
                 Some(Object::Reference(annot_ref)) => {
-                    // Annotations can be indirect
-                    match self.load_object(*annot_ref)? {
+                    // Annotations can be indirect. A reference to an object
+                    // the file does not hold is null (§7.3.10), and /Annots
+                    // is optional, so the page still has its content.
+                    let loaded = match self.load_object(*annot_ref) {
+                        Err(_) if self.names_no_object(*annot_ref) => {
+                            skipped(format!(
+                                "page {page_index}: /Annots {annot_ref} is not in the file; \
+                                 no annotations read"
+                            ));
+                            return Ok(Vec::new());
+                        },
+                        // One that is there and cannot be read may hold
+                        // annotations: a redaction must not pass over them.
+                        loaded => loaded?,
+                    };
+                    match loaded {
                         Object::Array(arr) => arr,
                         Object::Null => return Ok(Vec::new()),
                         other => {

@@ -1980,12 +1980,15 @@ impl Pdf {
 
     /// Convert to PDF bytes, consuming the Pdf.
     ///
-    /// For opened PDFs, this serializes the document to bytes.
+    /// For opened PDFs, this serializes the document to bytes. A failure
+    /// there cannot be returned: it is logged as an error and the result is
+    /// empty. Call [`Self::to_bytes`] to have the error itself.
     pub fn into_bytes(mut self) -> Vec<u8> {
         if self.editor.is_some() && self.bytes.is_empty() {
             // Opened PDF - serialize it
-            if let Ok(bytes) = self.to_bytes() {
-                return bytes;
+            match self.to_bytes() {
+                Ok(bytes) => return bytes,
+                Err(e) => log::error!("into_bytes: the document could not be serialized: {e}"),
             }
         }
         self.bytes
@@ -1993,21 +1996,10 @@ impl Pdf {
 
     /// Get the document as bytes.
     ///
-    /// For opened/modified PDFs, this serializes the current state.
+    /// For opened/modified PDFs, this serializes the current state in memory:
+    /// the bytes [`Self::save`] writes, as [`Self::save_to_bytes`] returns.
     pub fn to_bytes(&mut self) -> Result<Vec<u8>> {
-        if let Some(ref mut editor) = self.editor {
-            // Use a temporary file to get bytes
-            let temp_path =
-                std::env::temp_dir().join(format!("pdf_oxide_temp_{}.pdf", std::process::id()));
-            editor.save(&temp_path)?;
-            let bytes = fs::read(&temp_path)?;
-            let _ = fs::remove_file(&temp_path);
-            Ok(bytes)
-        } else if !self.bytes.is_empty() {
-            Ok(self.bytes.clone())
-        } else {
-            Err(Error::InvalidOperation("No document to serialize".to_string()))
-        }
+        self.save_to_bytes()
     }
 
     /// Save the PDF to a file.

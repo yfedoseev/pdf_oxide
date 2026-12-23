@@ -80,7 +80,7 @@ module PdfOxide
         raise ::PdfOxide::ArgumentError, 'expected an Array of strings, not nested collections'
       end
 
-      ptrs = strings.map { |s| ::FFI::MemoryPointer.from_string(s.to_s) }
+      ptrs = strings.map { |s| StringMarshaller.to_c_string(s.to_s) }
       mem = ::FFI::MemoryPointer.new(:pointer, [ptrs.length, 1].max)
       mem.write_array_of_pointer(ptrs) unless ptrs.empty?
       [mem, ptrs]

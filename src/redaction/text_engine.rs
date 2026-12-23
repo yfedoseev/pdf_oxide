@@ -111,6 +111,12 @@ pub trait FontMetrics {
         None
     }
 
+    /// Whether the `/ExtGState` resource `name` selects a font (`/Font`,
+    /// Table 58). The default knows of none.
+    fn ext_gstate_sets_font(&self, _name: &str) -> bool {
+        false
+    }
+
     /// Split a show string into `(code, source_bytes)` pairs in order.
     ///
     /// Simple fonts map one byte to one code; the default does exactly
@@ -149,6 +155,14 @@ pub trait FontMetrics {
     /// program or its standard 14 metrics give it. `None` keeps the glyph's
     /// whole envelope ([`Self::ascent_descent`]), which is the default.
     fn ink_extent(&self, _font: &str, _code: u32) -> Option<(f32, f32)> {
+        None
+    }
+
+    /// The box, `[x0, y0, x1, y1]` in ems from the glyph's origin, that the
+    /// glyph of `code` may draw anywhere in, whatever its width: a Type 3
+    /// font's glyphs are drawings of any size (§9.6.5). The default knows of
+    /// none.
+    fn drawn_box(&self, _font: &str, _code: u32) -> Option<[f32; 4]> {
         None
     }
 
@@ -259,12 +273,12 @@ fn text_rendering_matrix(tfs: f32, th: f32, trise: f32, tm: &Matrix, ctm: &Matri
 /// A corner that is not a finite number (a matrix or size that overflows)
 /// makes the whole box not finite, which the pruning takes as touching every
 /// region: a glyph whose place cannot be computed is removed.
-fn glyph_box(w0: f32, ascent: f32, descent: f32, trm: &Matrix) -> Rect {
+fn glyph_box(x0: f32, x1: f32, ascent: f32, descent: f32, trm: &Matrix) -> Rect {
     let corners = [
-        trm.transform_point(0.0, descent),
-        trm.transform_point(w0, descent),
-        trm.transform_point(w0, ascent),
-        trm.transform_point(0.0, ascent),
+        trm.transform_point(x0, descent),
+        trm.transform_point(x1, descent),
+        trm.transform_point(x1, ascent),
+        trm.transform_point(x0, ascent),
     ];
     if corners
         .iter()
@@ -362,7 +376,17 @@ fn show_string(
                 .filter(|&(low, high)| low.is_finite() && high.is_finite() && low <= high)
         };
         let (top, bottom) = ink.map_or((ascent, descent), |(low, high)| (high, low));
-        let bbox = glyph_box(w0, top, bottom, &trm);
+        let mut bbox = glyph_box(0.0, w0, top, bottom, &trm);
+        if let Some([x0, y0, x1, y1]) = fonts.drawn_box(&ts.font, code) {
+            // Beyond what a number holds, its place is not known, which the
+            // union of the two would not say.
+            let drawn = glyph_box(x0, x1, y1, y0, &trm);
+            bbox = if drawn.x.is_nan() {
+                drawn
+            } else {
+                bbox.union(&drawn)
+            };
+        }
         glyphs.push(Glyph {
             bytes: src,
             bbox,
@@ -402,6 +426,42 @@ fn emit_runs(out: &mut Vec<Operator>, res: &TextPruneResult) {
     }
 }
 
+/// The `Tm` that sets `m`.
+fn text_matrix(m: &Matrix) -> Operator {
+    Operator::Tm {
+        a: m.a,
+        b: m.b,
+        c: m.c,
+        d: m.d,
+        e: m.e,
+        f: m.f,
+    }
+}
+
+/// Emit `op`, a move to the next text line, which `ts` has made: as it is
+/// while a reader of `out` is on the same line, and otherwise by the place it
+/// comes to.
+fn next_line(
+    out: &mut Vec<Operator>,
+    op: &Operator,
+    ts: &TextState,
+    line_moved: &mut bool,
+    text_moved: &mut bool,
+) {
+    if *line_moved {
+        // `TD` sets the leading as well (Table 108).
+        if matches!(op, Operator::TD { .. }) {
+            out.push(Operator::TL {
+                leading: ts.leading,
+            });
+        }
+        out.push(text_matrix(&ts.tlm));
+    } else {
+        out.push(op.clone());
+    }
+    (*line_moved, *text_moved) = (false, false);
+}
+
 /// Redact text in `ops` that intersects `regions` (page space).
 ///
 /// Non-text operators pass through unchanged; the graphics-state CTM and
@@ -423,24 +483,43 @@ pub fn redact_text_stream(
     // and the ones a removed glyph was drawn inside.
     let mut open_marks: Vec<usize> = Vec::new();
     let mut touched_marks: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
-    // The render mode is part of the graphics state (§8.4.1), saved by `q`
-    // and restored by `Q`.
-    let mut saved_render_modes: Vec<u8> = Vec::new();
+    // The text state is part of the graphics state (§8.4.1, Table 52), saved
+    // by `q` and restored by `Q`: the font and its size, the spacings, the
+    // scale, the leading, the rise and the render mode. The text matrices are
+    // not (§9.4.1).
+    let mut saved_text_states: Vec<TextState> = Vec::new();
+
+    // Where a reader of `out` is: `emit_runs` places each run with a `Tm`, which
+    // moves the text line too (§9.4.2). After it, what is placed by the line
+    // (`Td`, `T*`) or by the end of the text before (a show) is placed anew.
+    let mut line_moved = false;
+    let mut text_moved = false;
 
     for op in ops {
         let removed_before = result.glyphs_removed;
         match op {
             Operator::SaveState | Operator::RestoreState | Operator::Cm { .. } => {
                 match op {
-                    Operator::SaveState => saved_render_modes.push(ts.render_mode),
+                    Operator::SaveState => saved_text_states.push(ts.clone()),
                     Operator::RestoreState => {
-                        if let Some(mode) = saved_render_modes.pop() {
-                            ts.render_mode = mode;
+                        if let Some(saved) = saved_text_states.pop() {
+                            let (tm, tlm) = (ts.tm, ts.tlm);
+                            ts = TextState { tm, tlm, ..saved };
                         }
                     },
                     _ => {},
                 }
                 super::classify::apply_ctm(&mut stack, op);
+                out.push(op.clone());
+            },
+            // A graphics state dictionary's `/Font` (Table 58) selects a font
+            // by object, not by a name of the page's `/Font` resources, so its
+            // glyphs cannot be measured: text shown in it is refused while a
+            // region is to be redacted, never kept unseen.
+            Operator::SetExtGState { dict_name } => {
+                if fonts.ext_gstate_sets_font(dict_name) {
+                    ts.font = format!("\0gs {dict_name}");
+                }
                 out.push(op.clone());
             },
             Operator::Tr { render } => {
@@ -450,6 +529,7 @@ pub fn redact_text_stream(
             Operator::BeginText => {
                 ts.tm = Matrix::identity();
                 ts.tlm = Matrix::identity();
+                (line_moved, text_moved) = (false, false);
                 out.push(op.clone());
             },
             Operator::EndText => out.push(op.clone()),
@@ -489,7 +569,7 @@ pub fn redact_text_stream(
                 }
                 .multiply(&ts.tlm);
                 ts.tm = ts.tlm;
-                out.push(op.clone());
+                next_line(&mut out, op, &ts, &mut line_moved, &mut text_moved);
             },
             Operator::TD { tx, ty } => {
                 ts.leading = -*ty;
@@ -503,7 +583,7 @@ pub fn redact_text_stream(
                 }
                 .multiply(&ts.tlm);
                 ts.tm = ts.tlm;
-                out.push(op.clone());
+                next_line(&mut out, op, &ts, &mut line_moved, &mut text_moved);
             },
             Operator::Tm { a, b, c, d, e, f } => {
                 let m = Matrix {
@@ -516,6 +596,7 @@ pub fn redact_text_stream(
                 };
                 ts.tm = m;
                 ts.tlm = m;
+                (line_moved, text_moved) = (false, false);
                 out.push(op.clone());
             },
             Operator::TStar => {
@@ -529,111 +610,123 @@ pub fn redact_text_stream(
                 }
                 .multiply(&ts.tlm);
                 ts.tm = ts.tlm;
-                out.push(op.clone());
+                next_line(&mut out, op, &ts, &mut line_moved, &mut text_moved);
             },
-            Operator::Tj { text } => {
+            Operator::Tj { .. }
+            | Operator::TJ { .. }
+            | Operator::Quote { .. }
+            | Operator::DoubleQuote { .. } => {
                 if refuse_unsupported(fonts, &ts.font, regions, &mut result, &mut out, op) {
                     continue;
                 }
-                let ctm = stack.current().ctm;
-                let res = show_string(text, &mut ts, &ctm, fonts, regions, min_padding);
-                account(&mut result, text.len(), &res);
-                emit_runs(&mut out, &res);
-            },
-            Operator::Quote { text } => {
-                if refuse_unsupported(fonts, &ts.font, regions, &mut result, &mut out, op) {
-                    continue;
+                if let Operator::DoubleQuote {
+                    word_space,
+                    char_space,
+                    ..
+                } = op
+                {
+                    ts.tw = *word_space;
+                    ts.tc = *char_space;
                 }
-                // `'` = T* then show.
-                ts.tlm = Matrix {
-                    a: 1.0,
-                    b: 0.0,
-                    c: 0.0,
-                    d: 1.0,
-                    e: 0.0,
-                    f: -ts.leading,
-                }
-                .multiply(&ts.tlm);
-                ts.tm = ts.tlm;
-                let ctm = stack.current().ctm;
-                let res = show_string(text, &mut ts, &ctm, fonts, regions, min_padding);
-                account(&mut result, text.len(), &res);
-                emit_runs(&mut out, &res);
-            },
-            Operator::DoubleQuote {
-                word_space,
-                char_space,
-                text,
-            } => {
-                if refuse_unsupported(fonts, &ts.font, regions, &mut result, &mut out, op) {
-                    continue;
-                }
-                ts.tw = *word_space;
-                ts.tc = *char_space;
-                ts.tlm = Matrix {
-                    a: 1.0,
-                    b: 0.0,
-                    c: 0.0,
-                    d: 1.0,
-                    e: 0.0,
-                    f: -ts.leading,
-                }
-                .multiply(&ts.tlm);
-                ts.tm = ts.tlm;
-                let ctm = stack.current().ctm;
-                let res = show_string(text, &mut ts, &ctm, fonts, regions, min_padding);
-                account(&mut result, text.len(), &res);
-                emit_runs(&mut out, &res);
-            },
-            Operator::TJ { array } => {
-                if refuse_unsupported(fonts, &ts.font, regions, &mut result, &mut out, op) {
-                    continue;
-                }
-                // Concatenate the string elements (offsets are positional
-                // hints we deliberately discard on rewrite — G2). Per
-                // §9.4.4 a positive TJ number moves left by n/1000·Tfs·Th.
-                let ctm = stack.current().ctm;
-                let mut any_removed = false;
-                let mut tj_orig = 0usize;
-                let mut survived_runs = TextPruneResult::default();
-                for el in array {
-                    match el {
-                        TextElement::String(s) => {
-                            tj_orig += s.len();
-                            let r = show_string(s, &mut ts, &ctm, fonts, regions, min_padding);
-                            if r.glyphs_removed > 0 {
-                                any_removed = true;
-                            }
-                            for c in &r.removed_codes {
-                                if !survived_runs.removed_codes.contains(c) {
-                                    survived_runs.removed_codes.push(*c);
-                                }
-                            }
-                            survived_runs.glyphs_removed += r.glyphs_removed;
-                            survived_runs.runs.extend(r.runs);
-                        },
-                        TextElement::Offset(off) => {
-                            let dx = (-*off / 1000.0) * ts.tfs * ts.th;
-                            ts.tm = Matrix {
-                                a: 1.0,
-                                b: 0.0,
-                                c: 0.0,
-                                d: 1.0,
-                                e: dx,
-                                f: 0.0,
-                            }
-                            .multiply(&ts.tm);
-                        },
+                let new_line = matches!(op, Operator::Quote { .. } | Operator::DoubleQuote { .. });
+                if new_line {
+                    // `'` and `"` = T* then show.
+                    ts.tlm = Matrix {
+                        a: 1.0,
+                        b: 0.0,
+                        c: 0.0,
+                        d: 1.0,
+                        e: 0.0,
+                        f: -ts.leading,
                     }
+                    .multiply(&ts.tlm);
+                    ts.tm = ts.tlm;
                 }
-                account(&mut result, tj_orig, &survived_runs);
-                if any_removed {
-                    emit_runs(&mut out, &survived_runs);
-                } else {
-                    // Nothing redacted in this TJ — emit it byte-identical
-                    // (perf + minimal diff; no side channel since nothing
-                    // was removed).
+                let start = ts.tm;
+                let ctm = stack.current().ctm;
+                let mut shown = TextPruneResult::default();
+                let mut length = 0usize;
+                let mut show = |s: &[u8], ts: &mut TextState| {
+                    length += s.len();
+                    let r = show_string(s, ts, &ctm, fonts, regions, min_padding);
+                    for c in &r.removed_codes {
+                        if !shown.removed_codes.contains(c) {
+                            shown.removed_codes.push(*c);
+                        }
+                    }
+                    shown.glyphs_removed += r.glyphs_removed;
+                    shown.runs.extend(r.runs);
+                };
+                match op {
+                    Operator::TJ { array } => {
+                        for el in array {
+                            match el {
+                                TextElement::String(s) => show(s, &mut ts),
+                                // Per §9.4.4 a positive TJ number moves left
+                                // by n/1000·Tfs·Th. On rewrite it is discarded:
+                                // the runs are placed (G2).
+                                TextElement::Offset(off) => {
+                                    let dx = (-*off / 1000.0) * ts.tfs * ts.th;
+                                    ts.tm = Matrix {
+                                        a: 1.0,
+                                        b: 0.0,
+                                        c: 0.0,
+                                        d: 1.0,
+                                        e: dx,
+                                        f: 0.0,
+                                    }
+                                    .multiply(&ts.tm);
+                                },
+                            }
+                        }
+                    },
+                    Operator::Tj { text }
+                    | Operator::Quote { text }
+                    | Operator::DoubleQuote { text, .. } => show(text, &mut ts),
+                    _ => {},
+                }
+                account(&mut result, length, &shown);
+                let placed = if new_line { line_moved } else { text_moved };
+                if shown.glyphs_removed == 0 && !placed {
+                    // Nothing redacted in this show, or before it on its line —
+                    // emit it byte-identical (perf + minimal diff; no side
+                    // channel since nothing was removed).
                     out.push(op.clone());
+                    text_moved = false;
+                } else {
+                    // `"` sets the spacings for what follows it as well.
+                    if let Operator::DoubleQuote {
+                        word_space,
+                        char_space,
+                        ..
+                    } = op
+                    {
+                        out.push(Operator::Tw {
+                            word_space: *word_space,
+                        });
+                        out.push(Operator::Tc {
+                            char_space: *char_space,
+                        });
+                    }
+                    if shown.glyphs_removed == 0 {
+                        out.push(text_matrix(&start));
+                        out.push(match op {
+                            Operator::TJ { array } => Operator::TJ {
+                                array: array.clone(),
+                            },
+                            Operator::Tj { text }
+                            | Operator::Quote { text }
+                            | Operator::DoubleQuote { text, .. } => {
+                                Operator::Tj { text: text.clone() }
+                            },
+                            other => other.clone(),
+                        });
+                        text_moved = false;
+                        line_moved = !new_line;
+                    } else {
+                        emit_runs(&mut out, &shown);
+                        (line_moved, text_moved) = (true, true);
+                    }
                 }
             },
             other => out.push(other.clone()),

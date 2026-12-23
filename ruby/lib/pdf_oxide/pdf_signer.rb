@@ -259,7 +259,7 @@ module PdfOxide
     def self.string_ptr(str)
       return nil if str.nil?
 
-      ::FFI::MemoryPointer.from_string(str.to_s.encode('UTF-8'))
+      StringMarshaller.to_c_string(str.to_s.encode('UTF-8'))
     end
     private_class_method :string_ptr
   end

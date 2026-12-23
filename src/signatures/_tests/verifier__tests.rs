@@ -247,3 +247,15 @@ fn test_trusted_roots() {
     verifier.add_trusted_root(test_cert.clone());
     assert!(verifier.is_certificate_trusted(&test_cert));
 }
+
+/// White space between the digits of a hex string is ignored (§7.3.4.3); the
+/// same bytes outside the delimiters are bytes nothing signed.
+#[test]
+fn test_white_space_inside_the_contents_string_is_part_of_it() {
+    let data = b"0123<AB\n C D>5678";
+    assert!(gap_is_the_contents_string(data, &[0, 4, 13, 4]));
+    assert!(gap_holds_these_contents(data, &[0, 4, 13, 4], &[0xAB, 0xCD]));
+    assert!(!gap_holds_these_contents(data, &[0, 4, 13, 4], &[0xAB, 0xCE]));
+    assert!(!gap_is_the_contents_string(b"0123<ABCD> 5678", &[0, 4, 11, 4]));
+    assert!(!gap_is_the_contents_string(b"0123 <ABCD>5678", &[0, 4, 11, 4]));
+}

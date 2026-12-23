@@ -20,12 +20,12 @@ Published to [Clojars](https://clojars.org/) as `fyi.oxide/pdf-oxide-clojure`:
 
 ```clojure
 ;; deps.edn
-{:deps {fyi.oxide/pdf-oxide-clojure {:mvn/version "0.3.80"}}}
+{:deps {fyi.oxide/pdf-oxide-clojure {:mvn/version "0.3.81"}}}
 ```
 
 ```clojure
 ;; Leiningen
-[fyi.oxide/pdf-oxide-clojure "0.3.80"]
+[fyi.oxide/pdf-oxide-clojure "0.3.81"]
 ```
 
 The JNI native library (`libpdf_oxide_jni`) comes through the Java artifact.

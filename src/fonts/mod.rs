@@ -32,6 +32,7 @@ pub mod global_cache;
 pub(crate) mod int_hash;
 pub(crate) mod mac_glyph_order;
 pub mod non_text_detection;
+pub(crate) mod outline_cost;
 /// Adobe predefined CIDFont base-name registry for substitution when the PDF
 /// references one of the Adobe-Japan1 / Adobe-GB1 / Adobe-CNS1 / Adobe-Korea1
 /// faces (Ryumin-Light, GothicBBB-Medium, STSong-Light, …) without embedding
@@ -43,6 +44,7 @@ pub use crate::model::provenance;
 pub(crate) mod std14_ink_extents;
 pub(crate) mod std14_upper_widths;
 pub(crate) mod symbol_dingbats_widths;
+mod symbol_font_codes;
 pub(crate) mod symbol_names;
 /// TrueType font CMap parsing for glyph-to-character mapping.
 pub mod truetype_cmap;

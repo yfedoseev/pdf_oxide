@@ -1,6 +1,6 @@
 #!/bin/sh
 # Universal installer for pdf-oxide CLI
-# Usage: curl -fsSL oxide.fyi/install.sh | sh
+# Usage: curl -fsSL https://oxide.fyi/install.sh | sh
 set -eu
 
 REPO="yfedoseev/pdf_oxide"
@@ -48,7 +48,7 @@ detect_platform() {
 get_latest_version() {
     [ -n "$VERSION" ] && return 0
     if command -v curl >/dev/null 2>&1; then
-        VERSION=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
+        VERSION=$(curl --proto '=https' -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
             | grep '"tag_name"' | head -1 | sed 's/.*"v\(.*\)".*/\1/')
     elif command -v wget >/dev/null 2>&1; then
         VERSION=$(wget -qO- "https://api.github.com/repos/${REPO}/releases/latest" \
@@ -64,7 +64,12 @@ get_latest_version() {
 
 fetch() {
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$1" -o "$2"
+        # An https download is not redirected to anything else. A mirror named
+        # by PDF_OXIDE_RELEASE_BASE may use another protocol.
+        case "$1" in
+            https://*) curl --proto '=https' -fsSL "$1" -o "$2" ;;
+            *)         curl -fsSL "$1" -o "$2" ;;
+        esac
     else
         wget -qO "$2" "$1"
     fi

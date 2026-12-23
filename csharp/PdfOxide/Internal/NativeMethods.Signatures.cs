@@ -86,11 +86,9 @@ namespace PdfOxide.Internal
         /// <param name="notBefore">Output parameter for not_before timestamp.</param>
         /// <param name="notAfter">Output parameter for not_after timestamp.</param>
         /// <param name="errorCode">Output parameter for error code.</param>
-        /// <returns>True on success, false on error.</returns>
         [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        [return: MarshalAs(UnmanagedType.I1)]
-        public static partial bool pdf_certificate_get_validity(
+        public static partial void pdf_certificate_get_validity(
             NativeHandle certHandle,
             out long notBefore,
             out long notAfter,
@@ -101,11 +99,10 @@ namespace PdfOxide.Internal
         /// </summary>
         /// <param name="certHandle">The certificate handle.</param>
         /// <param name="errorCode">Output parameter for error code.</param>
-        /// <returns>True if valid, false otherwise.</returns>
+        /// <returns>1 if valid, 0 otherwise.</returns>
         [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        [return: MarshalAs(UnmanagedType.I1)]
-        public static partial bool pdf_certificate_is_valid(
+        public static partial int pdf_certificate_is_valid(
             NativeHandle certHandle,
             out int errorCode);
 
@@ -157,7 +154,7 @@ namespace PdfOxide.Internal
         // Phase 1 Enterprise Signing: Certificate Inspection
 
         /// <summary>Load signing credentials from PEM-encoded certificate and private key strings.</summary>
-        [LibraryImport(LibName, EntryPoint = "pdf_certificate_load_from_pem", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "pdf_certificate_load_from_pem", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial IntPtr PdfCertificateLoadFromPem(
             string certPem, string keyPem, out int errorCode);
@@ -166,7 +163,7 @@ namespace PdfOxide.Internal
         /// Applies a CMS/PKCS#7 detached signature to raw PDF bytes and returns the signed PDF.
         /// The caller must free the returned buffer with <see cref="FreeBytes"/>.
         /// </summary>
-        [LibraryImport(LibName, EntryPoint = "pdf_sign_bytes", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "pdf_sign_bytes", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static unsafe partial byte* PdfSignBytes(
             byte* pdfData, nuint pdfLen,
@@ -179,7 +176,7 @@ namespace PdfOxide.Internal
         /// named <paramref name="fieldName"/> and returns the signed PDF.
         /// The caller must free the returned buffer with <see cref="FreeBytes"/>.
         /// </summary>
-        [LibraryImport(LibName, EntryPoint = "pdf_sign_bytes_into_field", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "pdf_sign_bytes_into_field", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static unsafe partial byte* PdfSignBytesIntoField(
             byte* pdfData, nuint pdfLen,
@@ -191,7 +188,7 @@ namespace PdfOxide.Internal
         // --- PAdES LTV ---
 
         /// <summary>Signs raw PDF bytes at a PAdES baseline level. Free the result with FreeBytes.</summary>
-        [LibraryImport(LibName, EntryPoint = "pdf_sign_bytes_pades", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "pdf_sign_bytes_pades", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static unsafe partial byte* PdfSignBytesPades(
             byte* pdf, nuint pdfLen,
@@ -274,14 +271,14 @@ namespace PdfOxide.Internal
         /// <param name="outLen">Output length of timestamped PDF bytes.</param>
         /// <param name="errorCode">Output parameter for error code.</param>
         /// <returns>True on success, false on error.</returns>
-        [LibraryImport(LibName, EntryPoint = "pdf_add_timestamp", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "pdf_add_timestamp", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         [return: MarshalAs(UnmanagedType.I1)]
         public static partial bool pdf_add_timestamp_bytes(
             IntPtr pdfData,
             UIntPtr pdfLen,
             int signatureIndex,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string tsaUrl,
+            string tsaUrl,
             out IntPtr outData,
             out UIntPtr outLen,
             out int errorCode);
@@ -294,12 +291,12 @@ namespace PdfOxide.Internal
 
         // FreeBytes is defined in Utility Functions region above - removed duplicate
 
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial IntPtr pdf_tsa_client_create(
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string url,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string username,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string password,
+            string url,
+            string username,
+            string password,
             int timeoutSeconds, int hashAlgorithm,
             [MarshalAs(UnmanagedType.I1)] bool useNonce,
             [MarshalAs(UnmanagedType.I1)] bool certReq,
@@ -374,7 +371,7 @@ namespace PdfOxide.Internal
 
         // --- Certificate functions used by SignaturesManager ---
 
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial NativeHandle pdf_certificate_load_from_bytes(
             byte[] certData,

@@ -298,3 +298,32 @@ fn an_equal_mass_size_tie_resolves_to_the_larger_size() {
     ];
     assert_eq!(PageFontStats::from_spans(&spans).dominant_em, 8.0);
 }
+
+/// The body size of glyphs is the size most of them are set in, however
+/// their sizes alternate: two sizes in turn, a tie, and sizes that are no
+/// size.
+#[test]
+fn test_the_body_size_of_glyphs_counts_each_glyph_once() {
+    let of = |sizes: &[f32]| {
+        let chars: Vec<TextChar> = sizes
+            .iter()
+            .map(|&size| {
+                TextChar::simple(
+                    'a',
+                    crate::geometry::Rect::new(0.0, 0.0, 5.0, 10.0),
+                    "F".to_string(),
+                    size,
+                )
+            })
+            .collect();
+        let mut one_by_one = SizeMass::default();
+        sizes.iter().for_each(|&size| one_by_one.add(size, 1));
+        let em = PageFontStats::dominant_em_of(&chars);
+        assert_eq!(em, one_by_one.body_size().unwrap_or(12.0), "{sizes:?}");
+        em
+    };
+    assert_eq!(of(&[]), 12.0);
+    assert_eq!(of(&[0.0, f32::NAN, f32::INFINITY]), 12.0);
+    assert_eq!(of(&[10.0, 8.0, 10.0, 8.0, 8.0, 10.0]), 10.0);
+    assert_eq!(of(&[10.0, 8.0, 8.0, 10.02, f32::NAN, 8.0]), 8.0);
+}

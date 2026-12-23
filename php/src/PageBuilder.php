@@ -53,7 +53,7 @@ final class PageBuilder
     public function font(string $name, float $size): self
     {
         return $this->op('font', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_font($h, $name, $size, $e));
+            => $ffi->pdf_page_builder_font($h, Native::text($name), $size, $e));
     }
 
     /** Move the cursor to `($x, $y)`. */
@@ -67,14 +67,14 @@ final class PageBuilder
     public function text(string $text): self
     {
         return $this->op('text', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_text($h, $text, $e));
+            => $ffi->pdf_page_builder_text($h, Native::text($text), $e));
     }
 
     /** A wrapped paragraph. */
     public function paragraph(string $text): self
     {
         return $this->op('paragraph', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_paragraph($h, $text, $e));
+            => $ffi->pdf_page_builder_paragraph($h, Native::text($text), $e));
     }
 
     /** Vertical space. */
@@ -95,28 +95,28 @@ final class PageBuilder
     public function inline(string $text): self
     {
         return $this->op('inline', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_inline($h, $text, $e));
+            => $ffi->pdf_page_builder_inline($h, Native::text($text), $e));
     }
 
     /** A bold inline run. */
     public function inlineBold(string $text): self
     {
         return $this->op('inlineBold', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_inline_bold($h, $text, $e));
+            => $ffi->pdf_page_builder_inline_bold($h, Native::text($text), $e));
     }
 
     /** An italic inline run. */
     public function inlineItalic(string $text): self
     {
         return $this->op('inlineItalic', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_inline_italic($h, $text, $e));
+            => $ffi->pdf_page_builder_inline_italic($h, Native::text($text), $e));
     }
 
     /** A coloured inline run (0..1 components). */
     public function inlineColor(float $red, float $green, float $blue, string $text): self
     {
         return $this->op('inlineColor', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_inline_color($h, $red, $green, $blue, $text, $e));
+            => $ffi->pdf_page_builder_inline_color($h, $red, $green, $blue, Native::text($text), $e));
     }
 
     /** End the inline line. */
@@ -130,70 +130,70 @@ final class PageBuilder
     public function footnote(string $refMark, string $note): self
     {
         return $this->op('footnote', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_footnote($h, $refMark, $note, $e));
+            => $ffi->pdf_page_builder_footnote($h, Native::text($refMark), Native::text($note), $e));
     }
 
     /** Link the previous text to a URL. */
     public function linkUrl(string $url): self
     {
         return $this->op('linkUrl', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_link_url($h, $url, $e));
+            => $ffi->pdf_page_builder_link_url($h, Native::text($url), $e));
     }
 
     /** Link the previous text to a named destination ({@see DocumentBuilder::namedDestination()}). */
     public function linkNamed(string $destination): self
     {
         return $this->op('linkNamed', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_link_named($h, $destination, $e));
+            => $ffi->pdf_page_builder_link_named($h, Native::text($destination), $e));
     }
 
     /** Link the previous text to a JavaScript action. */
     public function linkJavascript(string $script): self
     {
         return $this->op('linkJavascript', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_link_javascript($h, $script, $e));
+            => $ffi->pdf_page_builder_link_javascript($h, Native::text($script), $e));
     }
 
     /** JavaScript run when the page opens. */
     public function onOpen(string $script): self
     {
         return $this->op('onOpen', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_on_open($h, $script, $e));
+            => $ffi->pdf_page_builder_on_open($h, Native::text($script), $e));
     }
 
     /** JavaScript run when the page closes. */
     public function onClose(string $script): self
     {
         return $this->op('onClose', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_on_close($h, $script, $e));
+            => $ffi->pdf_page_builder_on_close($h, Native::text($script), $e));
     }
 
     /** Keystroke JavaScript of the previous field. */
     public function fieldKeystroke(string $script): self
     {
         return $this->op('fieldKeystroke', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_field_keystroke($h, $script, $e));
+            => $ffi->pdf_page_builder_field_keystroke($h, Native::text($script), $e));
     }
 
     /** Format JavaScript of the previous field. */
     public function fieldFormat(string $script): self
     {
         return $this->op('fieldFormat', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_field_format($h, $script, $e));
+            => $ffi->pdf_page_builder_field_format($h, Native::text($script), $e));
     }
 
     /** Validation JavaScript of the previous field. */
     public function fieldValidate(string $script): self
     {
         return $this->op('fieldValidate', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_field_validate($h, $script, $e));
+            => $ffi->pdf_page_builder_field_validate($h, Native::text($script), $e));
     }
 
     /** Calculation JavaScript of the previous field. */
     public function fieldCalculate(string $script): self
     {
         return $this->op('fieldCalculate', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_field_calculate($h, $script, $e));
+            => $ffi->pdf_page_builder_field_calculate($h, Native::text($script), $e));
     }
 
     /** Highlight the previous text. */
@@ -228,21 +228,21 @@ final class PageBuilder
     public function stickyNote(string $text): self
     {
         return $this->op('stickyNote', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_sticky_note($h, $text, $e));
+            => $ffi->pdf_page_builder_sticky_note($h, Native::text($text), $e));
     }
 
     /** A note at `($x, $y)`. */
     public function stickyNoteAt(float $x, float $y, string $text): self
     {
         return $this->op('stickyNoteAt', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_sticky_note_at($h, $x, $y, $text, $e));
+            => $ffi->pdf_page_builder_sticky_note_at($h, $x, $y, Native::text($text), $e));
     }
 
     /** A diagonal watermark. */
     public function watermark(string $text): self
     {
         return $this->op('watermark', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_watermark($h, $text, $e));
+            => $ffi->pdf_page_builder_watermark($h, Native::text($text), $e));
     }
 
     /** The CONFIDENTIAL watermark. */
@@ -263,49 +263,49 @@ final class PageBuilder
     public function stamp(string $typeName): self
     {
         return $this->op('stamp', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_stamp($h, $typeName, $e));
+            => $ffi->pdf_page_builder_stamp($h, Native::text($typeName), $e));
     }
 
     /** A free-text annotation. */
     public function freetext(float $x, float $y, float $width, float $height, string $text): self
     {
         return $this->op('freetext', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_freetext($h, $x, $y, $width, $height, $text, $e));
+            => $ffi->pdf_page_builder_freetext($h, $x, $y, $width, $height, Native::text($text), $e));
     }
 
     /** A text field. */
     public function textField(string $name, float $x, float $y, float $width, float $height, ?string $defaultValue = null): self
     {
         return $this->op('textField', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_text_field($h, $name, $x, $y, $width, $height, $defaultValue, $e));
+            => $ffi->pdf_page_builder_text_field($h, Native::text($name), $x, $y, $width, $height, Native::text($defaultValue), $e));
     }
 
     /** A check box. */
     public function checkbox(string $name, float $x, float $y, float $width, float $height, bool $checked = false): self
     {
         return $this->op('checkbox', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_checkbox($h, $name, $x, $y, $width, $height, $checked ? 1 : 0, $e));
+            => $ffi->pdf_page_builder_checkbox($h, Native::text($name), $x, $y, $width, $height, $checked ? 1 : 0, $e));
     }
 
     /** A push button. */
     public function pushButton(string $name, float $x, float $y, float $width, float $height, string $caption): self
     {
         return $this->op('pushButton', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_push_button($h, $name, $x, $y, $width, $height, $caption, $e));
+            => $ffi->pdf_page_builder_push_button($h, Native::text($name), $x, $y, $width, $height, Native::text($caption), $e));
     }
 
     /** An empty signature field. */
     public function signatureField(string $name, float $x, float $y, float $width, float $height): self
     {
         return $this->op('signatureField', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_signature_field($h, $name, $x, $y, $width, $height, $e));
+            => $ffi->pdf_page_builder_signature_field($h, Native::text($name), $x, $y, $width, $height, $e));
     }
 
     /** A QR code. */
     public function barcodeQr(string $data, float $x, float $y, float $size): self
     {
         return $this->op('barcodeQr', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_barcode_qr($h, $data, $x, $y, $size, $e));
+            => $ffi->pdf_page_builder_barcode_qr($h, Native::text($data), $x, $y, $size, $e));
     }
 
     /** A rectangle outline. */
@@ -357,7 +357,7 @@ final class PageBuilder
             throw new ValidationException('heading level must be 1..6');
         }
         return $this->op('heading', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_heading($h, $level, $text, $e));
+            => $ffi->pdf_page_builder_heading($h, $level, Native::text($text), $e));
     }
 
     /** Text laid out in `$count` balanced columns `$gap` points apart. */
@@ -368,7 +368,7 @@ final class PageBuilder
         }
         Native::count32($count, 'columns', 'column count');
         return $this->op('columns', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_columns($h, $count, $gap, $text, $e));
+            => $ffi->pdf_page_builder_columns($h, $count, $gap, Native::text($text), $e));
     }
 
     /** Text in a box, aligned `left`, `center` or `right`. */
@@ -376,7 +376,7 @@ final class PageBuilder
     {
         $code = self::code(self::ALIGN, $align, 'align');
         return $this->op('textInRect', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_text_in_rect($h, $x, $y, $width, $height, $text, $code, $e));
+            => $ffi->pdf_page_builder_text_in_rect($h, $x, $y, $width, $height, Native::text($text), $code, $e));
     }
 
     /** Link the previous text to a 0-based page. */
@@ -406,7 +406,7 @@ final class PageBuilder
         [$arr, $keep] = Native::stringArray($options);
         $n = count($options);
         $this->op('comboBox', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_combo_box($h, $name, $x, $y, $width, $height, $arr, $n, $selected, $e));
+            => $ffi->pdf_page_builder_combo_box($h, Native::text($name), $x, $y, $width, $height, $arr, $n, Native::text($selected), $e));
         unset($keep);
         return $this;
     }
@@ -437,7 +437,7 @@ final class PageBuilder
         $hs = Native::floatArray(array_column($buttons, 4));
         $n = count($buttons);
         $this->op('radioGroup', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_radio_group($h, $name, $values, $xs, $ys, $ws, $hs, $n, $selected, $e));
+            => $ffi->pdf_page_builder_radio_group($h, Native::text($name), $values, $xs, $ys, $ws, $hs, $n, Native::text($selected), $e));
         unset($keep);
         return $this;
     }
@@ -447,7 +447,7 @@ final class PageBuilder
     {
         $code = self::code(self::BARCODE, $type, 'barcode type');
         return $this->op('barcode1d', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_barcode_1d($h, $code, $data, $x, $y, $width, $height, $e));
+            => $ffi->pdf_page_builder_barcode_1d($h, $code, Native::text($data), $x, $y, $width, $height, $e));
     }
 
     /**
@@ -463,7 +463,7 @@ final class PageBuilder
                 => $ffi->pdf_page_builder_image($h, $buf, $len, $x, $y, $width, $height, $e));
         }
         return $this->op('image', fn(FFI $ffi, CData $h, CData $e): int
-            => $ffi->pdf_page_builder_image_with_alt($h, $buf, $len, $x, $y, $width, $height, $alt, $e));
+            => $ffi->pdf_page_builder_image_with_alt($h, $buf, $len, $x, $y, $width, $height, Native::text($alt), $e));
     }
 
     /** An image marked as an artifact (decoration, not content). */
@@ -688,6 +688,9 @@ final class PageBuilder
             $this->handle = null;
         }
     }
+
+    /** Not copyable: a copy would free the same native handle again. */
+    private function __clone() {}
 
     public function __destruct()
     {

@@ -299,6 +299,8 @@ pub struct PathExtractor {
     /// (e.g., chart/plot pages where 9 top-level Form XObjects each contain
     /// 25-42 nested `Do` operators pointing to the same shared XObjects).
     processed_xobjects: std::collections::HashSet<(crate::object::ObjectRef, [i32; 6])>,
+    /// The work the page's repeated forms may add up to.
+    pub(crate) form_budget: crate::limits::FormBudget,
     /// Maximum XObject nesting depth (prevent stack overflow)
     max_xobject_depth: usize,
     /// Cached XObject name → ObjectRef mapping, built on first lookup.
@@ -376,6 +378,7 @@ impl PathExtractor {
             indirect_categories: std::collections::HashMap::new(),
             xobject_processing_stack: Vec::new(),
             processed_xobjects: std::collections::HashSet::new(),
+            form_budget: crate::limits::FormBudget::default(),
             max_xobject_depth: 100,
             cached_xobject_dict: None,
             oc_layer_stack: Vec::new(),
@@ -1142,7 +1145,7 @@ impl PathExtractor {
         // the path was emitted inside a `BDC /OC … EMC` region.
         path.layer = self.current_layer();
 
-        if !(collapsed && !path.is_table_primitive()) {
+        if !(collapsed && !path.is_table_primitive()) && self.form_budget.charge(1) {
             self.paths.push(path);
         }
 

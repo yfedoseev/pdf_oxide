@@ -51,6 +51,7 @@ pub mod text;
 pub mod watermark;
 
 use pdf_oxide::PdfDocument;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// Open a PDF, optionally authenticating with a password.
@@ -134,12 +135,31 @@ pub(super) fn output_dir_beside(input: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+/// `text` as it is printed to stdout. Text taken from a document may hold
+/// control characters, which a terminal acts on: it can be retitled, or shown
+/// other text than the document has. When stdout is a terminal they are
+/// dropped, newline and tab excepted; a file or a pipe gets `text` as it is.
+pub fn for_stdout(text: &str) -> Cow<'_, str> {
+    shown(text, is_terminal::is_terminal(std::io::stdout()))
+}
+
+fn shown(text: &str, terminal: bool) -> Cow<'_, str> {
+    // `char::is_control` is C0, DEL and C1.
+    let acted_on = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+    if terminal && text.contains(acted_on) {
+        Cow::Owned(text.chars().filter(|&c| !acted_on(c)).collect())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 /// Write output to file or stdout.
 pub fn write_output(content: &str, output: Option<&Path>) -> pdf_oxide::Result<()> {
     use std::io::Write;
     match output {
         Some(path) => Ok(std::fs::write(path, content)?),
         None => {
+            let content = for_stdout(content);
             let stdout = std::io::stdout();
             let mut handle = stdout.lock();
             handle.write_all(content.as_bytes())?;
@@ -155,6 +175,16 @@ pub fn write_output(content: &str, output: Option<&Path>) -> pdf_oxide::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Page text can carry an escape sequence. A terminal is given the text
+    /// without its control characters, anything else every byte of it.
+    #[test]
+    fn test_control_characters_reach_a_pipe_and_not_a_terminal() {
+        let text = "a\u{1b}]0;title\u{7}\u{1b}[31mb\r\u{8}\u{7f}\u{9b}2J\tc\u{e9}\u{65e5}\n\0";
+        assert_eq!(shown(text, true), "a]0;title[31mb2J\tc\u{e9}\u{65e5}\n");
+        assert_eq!(shown(text, false), text);
+        assert!(matches!(shown("plain\ttext\n", true), Cow::Borrowed(_)));
+    }
 
     #[test]
     fn output_beside_subdir() {
@@ -303,7 +333,8 @@ mod tests {
         let file = encrypted_pdf(&dir);
         let bytes = super::decrypt::run(&file, "user", Some(&plain));
         assert!(bytes.is_ok(), "fixture: {bytes:?}");
-        let result = split::run(&plain, Some("5"), Some(&dir), None, false, None, 1, false, false);
+        let result =
+            split::run(&plain, Some("5"), Some(&dir), None, false, None, 1, false, false, false);
         let _ = std::fs::remove_dir_all(&dir);
         let err = result
             .expect_err("page 5 of a one-page document")

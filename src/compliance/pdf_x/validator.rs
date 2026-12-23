@@ -305,8 +305,12 @@ impl PdfXValidator {
             None => return Ok(()),
         };
 
-        // Check for Metadata entry
+        // Metadata became required with PDF/X-4; the parts based on PDF 1.3
+        // and 1.4 identify a file in its Info dictionary.
         if !catalog.contains_key("Metadata") {
+            if !self.level.is_identified_in_xmp() {
+                return Ok(());
+            }
             result.add_error(
                 XComplianceError::new(
                     XErrorCode::XmpMetadataMissing,
@@ -323,16 +327,9 @@ impl PdfXValidator {
 
                 // From PDF/X-4 the XMP identification is the one that
                 // counts (ISO 15930-7 §6.7.2); earlier levels are identified
-                // in the Info dictionary, and a missing XMP one is a warning.
-                let xmp_identified = matches!(
-                    self.level,
-                    PdfXLevel::X4
-                        | PdfXLevel::X4p
-                        | PdfXLevel::X5g
-                        | PdfXLevel::X5n
-                        | PdfXLevel::X5pg
-                        | PdfXLevel::X6
-                );
+                // in the Info dictionary, and an XMP one that says otherwise
+                // is a warning.
+                let xmp_identified = self.level.is_identified_in_xmp();
                 let report = |result: &mut XValidationResult, message: String| {
                     let clause = "6.7.2";
                     if xmp_identified {
@@ -348,10 +345,13 @@ impl PdfXValidator {
                     }
                 };
                 if pdfx_version.is_none() {
-                    report(
-                        result,
-                        "XMP metadata missing pdfxid:GTS_PDFXVersion identification".to_string(),
-                    );
+                    if xmp_identified {
+                        report(
+                            result,
+                            "XMP metadata missing pdfxid:GTS_PDFXVersion identification"
+                                .to_string(),
+                        );
+                    }
                 } else if let Some(version_str) = pdfx_version {
                     // Validate version matches declared level
                     let expected = self.level.xmp_version();
@@ -405,47 +405,63 @@ impl PdfXValidator {
         let info = match self.get_info_dict(document)? {
             Some(d) => d,
             None => {
-                // Info dict is recommended but we'll add a warning
-                result.add_warning(XComplianceError::warning(
-                    XErrorCode::GtsPdfxVersionMissing,
-                    "Info dictionary not found",
-                ));
+                // Up to PDF/X-3 the Info dictionary identifies the file; from
+                // PDF/X-4 the XMP metadata does.
+                let missing = if self.level.is_identified_in_xmp() {
+                    XComplianceError::warning(
+                        XErrorCode::GtsPdfxVersionMissing,
+                        "Info dictionary not found",
+                    )
+                } else {
+                    XComplianceError::new(
+                        XErrorCode::GtsPdfxVersionMissing,
+                        "Info dictionary not found; it identifies a PDF/X-1a or PDF/X-3 file",
+                    )
+                    .with_clause("6.7.5")
+                };
+                result.add_error(missing);
                 return Ok(());
             },
         };
 
-        // Check GTS_PDFXVersion
-        if !info.contains_key("GTS_PDFXVersion") {
-            result.add_error(
-                XComplianceError::new(
-                    XErrorCode::GtsPdfxVersionMissing,
-                    "GTS_PDFXVersion key is required in Info dictionary",
-                )
-                .with_clause("6.7.5"),
-            );
-        } else {
-            // Try to detect the PDF/X level
-            if let Some(Object::String(version)) = info.get("GTS_PDFXVersion") {
-                let version_str = String::from_utf8_lossy(version);
-                if let Some(detected) = PdfXLevel::from_gts_version(&version_str) {
-                    result.detected_level = Some(detected);
-                }
-            }
+        // The identification: the version, and for PDF/X-1a:2001 alone the
+        // conformance level beside it.
+        let text = |key: &str| match info.get(key).map(|v| document.resolve_object(v)) {
+            Some(Ok(Object::String(value))) => Some(String::from_utf8_lossy(&value).into_owned()),
+            _ => None,
+        };
+        let version = text("GTS_PDFXVersion");
+        let conformance = text("GTS_PDFXConformance");
+        if let Some(detected) = version.as_deref().and_then(PdfXLevel::from_gts_version) {
+            result.detected_level = Some(detected);
         }
-
-        // Check GTS_PDFXConformance for X-1a and X-3
-        if matches!(
-            self.level,
-            PdfXLevel::X1a2001 | PdfXLevel::X1a2003 | PdfXLevel::X32002 | PdfXLevel::X32003
-        ) && !info.contains_key("GTS_PDFXConformance")
-        {
-            result.add_error(
-                XComplianceError::new(
+        if let Some((want_version, want_conformance)) = self.level.info_identification() {
+            let checks = [
+                (
+                    "GTS_PDFXVersion",
+                    XErrorCode::GtsPdfxVersionMissing,
+                    version,
+                    Some(want_version),
+                ),
+                (
+                    "GTS_PDFXConformance",
                     XErrorCode::GtsPdfxConformanceMissing,
-                    "GTS_PDFXConformance key is required for PDF/X-1a and PDF/X-3",
-                )
-                .with_clause("6.7.5"),
-            );
+                    conformance,
+                    want_conformance,
+                ),
+            ];
+            for (key, code, found, wanted) in checks {
+                let Some(wanted) = wanted else { continue };
+                let message = match found {
+                    Some(found) if found.trim() == wanted => continue,
+                    Some(found) => format!(
+                        "Info /{key} is ({found}); it is ({wanted}) in a {} file",
+                        self.level
+                    ),
+                    None => format!("Info /{key} is required, ({wanted}) for {}", self.level),
+                };
+                result.add_error(XComplianceError::new(code, message).with_clause("6.7.5"));
+            }
         }
 
         // ISO 15930 §6.7.5: /Trapped is required, and is /True or /False —
@@ -1220,3 +1236,7 @@ pub fn validate_pdf_x(document: &PdfDocument, level: PdfXLevel) -> Result<XValid
 #[cfg(test)]
 #[path = "_tests/validator__tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "_tests/identification__tests.rs"]
+mod identification_tests;

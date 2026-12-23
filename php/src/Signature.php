@@ -153,6 +153,9 @@ final class Signature
         }
     }
 
+    /** Not copyable: a copy would free the same native handle again. */
+    private function __clone() {}
+
     public function __destruct()
     {
         $this->close();

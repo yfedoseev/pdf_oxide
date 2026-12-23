@@ -63,6 +63,19 @@ pub fn count_signatures(doc: &PdfDocument) -> Result<usize> {
     Ok(enumerate_signatures(doc)?.len())
 }
 
+/// Whether the bytes `byte_range` skips are one hex string, the form
+/// `/Contents` is written in: any more would be content nobody signed.
+fn leaves_out_only_a_hex_string(doc: &PdfDocument, byte_range: &[i64]) -> Result<bool> {
+    let &[_, start, end, _] = byte_range else {
+        return Ok(false);
+    };
+    let (Ok(start), Ok(length)) = (u64::try_from(start), usize::try_from(end - start)) else {
+        return Ok(false);
+    };
+    let gap = doc.read_source_range(start, length)?;
+    Ok(gap.len() == length && super::verifier::is_hex_string(&gap))
+}
+
 fn walk_field(
     doc: &PdfDocument,
     field_ref: &Object,
@@ -114,7 +127,13 @@ fn walk_field(
             if matches!(sig_dict, Object::Null) {
                 return Ok(());
             }
-            out.push(verifier.extract_signature_info_with_file_size(&sig_dict, file_size)?);
+            let mut info = verifier.extract_signature_info_with_file_size(&sig_dict, file_size)?;
+            // The range runs from the first byte to the last; what it leaves
+            // out between them has to be the signature itself (§12.8.1).
+            if info.covers_whole_document {
+                info.covers_whole_document = leaves_out_only_a_hex_string(doc, &info.byte_range)?;
+            }
+            out.push(info);
         }
     }
 

@@ -76,12 +76,34 @@ The server exposes an `extract` tool with the following parameters:
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `file_path` | string | yes | Path to the PDF file |
-| `output_path` | string | yes | Path to write extracted content |
+| `output_path` | string | yes | Path to write extracted content; a file already there is an error unless `overwrite` is true |
+| `overwrite` | boolean | no | Replace files already at `output_path` and at the paths of the extracted images (default: false) |
 | `format` | string | no | `text` (default), `markdown`, or `html` |
 | `pages` | string | no | Page range, e.g. `"1-3,7,10-12"` |
 | `password` | string | no | Password for encrypted PDFs |
 | `images` | boolean | no | Extract images to files alongside output |
 | `embed_images` | boolean | no | Embed images as base64 data URIs (default: true) |
+
+## Limit the Server to One Directory
+
+The assistant names the paths, and what it reads in a PDF may influence it. By
+default the server reads and writes whatever your user account can. Start it
+with `--root DIR` to refuse every input and output outside `DIR`:
+
+```json
+{
+  "mcpServers": {
+    "pdf-oxide": {
+      "command": "pdf-oxide-mcp",
+      "args": ["--root", "/home/me/documents"]
+    }
+  }
+}
+```
+
+`..` and symbolic links are resolved first, so neither leads out of the
+directory. The PDF being read is never overwritten, and a symbolic link at an
+output path is replaced, not written through.
 
 ## How It Works
 

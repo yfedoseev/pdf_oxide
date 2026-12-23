@@ -1,5 +1,5 @@
 # Universal installer for pdf-oxide CLI (Windows)
-# Usage: irm oxide.fyi/install.ps1 | iex
+# Usage: irm https://oxide.fyi/install.ps1 | iex
 $ErrorActionPreference = "Stop"
 
 $Repo = "yfedoseev/pdf_oxide"

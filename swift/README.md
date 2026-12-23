@@ -16,7 +16,7 @@ registry upload is required. Depend on the package by URL + version:
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/yfedoseev/pdf_oxide", from: "0.3.80"),
+    .package(url: "https://github.com/yfedoseev/pdf_oxide", from: "0.3.81"),
 ],
 targets: [
     .target(name: "YourTarget", dependencies: [

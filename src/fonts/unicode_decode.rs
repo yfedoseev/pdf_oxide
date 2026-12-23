@@ -546,7 +546,31 @@ fn resolve_char(font: &FontInfo, code: u32, policy: DecodePolicy) -> std::borrow
     if char::from_u32(code).is_none() && !policy.question_mark_for_invalid {
         return std::borrow::Cow::Borrowed("\u{FFFD}");
     }
-    std::borrow::Cow::Owned(unmapped_code_text(code))
+    std::borrow::Cow::Owned(font.text_of_unmapped_code(code))
+}
+
+/// The character meant by a C1 control (U+0080 to U+009F) in a mapping made
+/// of WinAnsiEncoding's codes; any other character is itself.
+///
+/// No glyph shows a C1 control: it is a code copied into Unicode as if it
+/// were Latin-1, by a `/ToUnicode` that maps each code to itself or by the
+/// reading of a code no method of ISO 32000-1 §9.10.2 maps. What was copied
+/// is a code of WinAnsiEncoding, which has Latin-1's characters everywhere
+/// else and quotation marks, dashes and the like here (Annex D.2). This
+/// departs from the letter of §9.10.2, by which a `/ToUnicode` entry stands.
+/// The codes the encoding leaves unused are its bullet (Annex D.2, note 3).
+///
+/// A font of symbols has no such codes: see `FontInfo::meaning_of_c1`.
+pub(crate) fn win_ansi_for_c1(c: char) -> char {
+    if !('\u{80}'..='\u{9F}').contains(&c) {
+        return c;
+    }
+    u8::try_from(u32::from(c))
+        .ok()
+        .and_then(super::annex_d_names::win_ansi)
+        .and_then(super::character_mapper::glyph_name_to_unicode)
+        .and_then(|s| s.chars().next())
+        .unwrap_or('\u{2022}')
 }
 
 /// The text of a code the font maps to no character.
@@ -559,6 +583,11 @@ fn resolve_char(font: &FontInfo, code: u32, policy: DecodePolicy) -> std::borrow
 pub(crate) fn unmapped_code_text(code: u32) -> String {
     if code < 0x20 && code != 0x09 || code == 0x7F {
         return String::new();
+    }
+    if (0x80..=0x9F).contains(&code) {
+        return char::from_u32(code)
+            .map_or('\u{FFFD}', win_ansi_for_c1)
+            .to_string();
     }
     fallback_char_to_unicode(code)
 }

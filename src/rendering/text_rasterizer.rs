@@ -394,6 +394,9 @@ impl CountedOutline for ttf_parser::Face<'_> {
         builder: &mut dyn ttf_parser::OutlineBuilder,
     ) -> Option<ttf_parser::Rect> {
         crate::work::add(crate::work::Work::GlyphOutlinesBuilt, 1);
+        if !crate::fonts::outline_cost::face_glyph_is_affordable(self, glyph.0) {
+            return None;
+        }
         self.outline_glyph(glyph, builder)
     }
 }
@@ -1584,6 +1587,87 @@ fn names_a_simplified_chinese_face(clean_name: &str) -> bool {
         || clean_name.contains("KaiTi")
 }
 
+/// What is drawn for a shaped glyph of a simple TrueType font.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ByCode {
+    /// The glyph the shaper chose.
+    AsShaped,
+    /// This glyph of the font program, found by the character code.
+    Glyph(u16),
+    /// Nothing: the glyph found by the code was drawn for its first character.
+    AlreadyDrawn,
+}
+
+/// The glyphs of the codes the shaper found no glyph for, or not for all their
+/// characters.
+///
+/// The shaper reads only the program's Unicode subtable. §9.6.6.4 has a code
+/// that subtable does not map looked up in the (1,0) subtable next, and then by
+/// its glyph name in the `post` table; the .notdef glyph is for a code none of
+/// them finds. A code has one glyph, so one read as several characters is drawn
+/// whole or as it was shaped, never in part.
+///
+/// `glyph_spans` holds, for each glyph, the first character of its cluster and
+/// how many the cluster covers. The run is shaped left to right.
+fn glyphs_by_code(
+    info: &[harfrust::GlyphInfo],
+    glyph_spans: &[(usize, usize, bool)],
+    text: &str,
+    char_origins: &[CharOrigin],
+    glyph_of_code: impl Fn(u8) -> Option<u16>,
+) -> Vec<ByCode> {
+    let mut drawn = vec![ByCode::AsShaped; info.len()];
+    if info.iter().all(|glyph| glyph.glyph_id != 0) {
+        return drawn;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    // The glyphs of each code, and whether one of them is missing. The glyphs
+    // of a cluster of several codes (a letter and its accent) are placed by
+    // the shaper relative to each other: its codes keep what it chose.
+    let mut codes: std::collections::BTreeMap<usize, (u32, Vec<usize>, bool)> =
+        std::collections::BTreeMap::new();
+    let mut undecided = std::collections::HashSet::new();
+    let mut start = 0;
+    while start < info.len() {
+        let (first, count, _) = glyph_spans[start];
+        let glyphs = info[start..]
+            .iter()
+            .take_while(|glyph| glyph.cluster == info[start].cluster)
+            .count();
+        let Some(origins) = char_origins.get(first..first + count) else {
+            return vec![ByCode::AsShaped; info.len()];
+        };
+        if origins.iter().any(|o| o.index != origins[0].index) {
+            undecided.extend(origins.iter().map(|o| o.index));
+        } else {
+            let entry =
+                codes
+                    .entry(origins[0].index)
+                    .or_insert((origins[0].code, Vec::new(), false));
+            entry.1.extend(start..start + glyphs);
+            entry.2 |= !chars.get(first).is_some_and(|c| c.is_whitespace())
+                && info[start..start + glyphs].iter().any(|g| g.glyph_id == 0);
+        }
+        start += glyphs;
+    }
+    for (index, (code, glyphs, missing)) in codes {
+        if !missing || undecided.contains(&index) {
+            continue;
+        }
+        let Some(gid) = u8::try_from(code).ok().and_then(&glyph_of_code) else {
+            continue;
+        };
+        for (n, glyph) in glyphs.into_iter().enumerate() {
+            drawn[glyph] = if n == 0 {
+                ByCode::Glyph(gid)
+            } else {
+                ByCode::AlreadyDrawn
+            };
+        }
+    }
+    drawn
+}
+
 impl TextRasterizer {
     /// Create a new text rasterizer using the cached system font database.
     pub fn new() -> Self {
@@ -2769,6 +2853,17 @@ impl TextRasterizer {
                 .sum()
         };
 
+        // The font, when its own embedded TrueType program is what is drawn.
+        let own_truetype = font_info.filter(|f| {
+            font_id.is_none() && f.subtype == "TrueType" && f.embedded_font_data.is_some()
+        });
+        let by_code = match own_truetype {
+            Some(f) => glyphs_by_code(info, &glyph_spans, text, char_origins, |code| {
+                f.simple_truetype_gid(ttf_face_ref, code)
+            }),
+            None => vec![ByCode::AsShaped; info.len()],
+        };
+
         // 5. Iterate through shaped glyphs
         for i in 0..info.len() {
             let glyph_id = info[i].glyph_id;
@@ -2890,6 +2985,19 @@ impl TextRasterizer {
                 }
             } else {
                 (0.0, 0.0, 0.0)
+            };
+
+            let glyph_id = match by_code[i] {
+                ByCode::AsShaped => glyph_id,
+                ByCode::Glyph(gid) => u32::from(gid),
+                ByCode::AlreadyDrawn => {
+                    if wmode == 0 {
+                        x_cursor += x_advance + spacing;
+                    } else {
+                        y_cursor += y_step + spacing;
+                    }
+                    continue;
+                },
             };
 
             // Try to get glyph from primary font

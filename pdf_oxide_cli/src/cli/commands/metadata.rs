@@ -38,28 +38,28 @@ pub fn run(
         } else {
             println!("File:          {}", file.display());
             if let Some(t) = &info.title {
-                println!("Title:         {t}");
+                println!("Title:         {}", super::for_stdout(t));
             }
             if let Some(a) = &info.author {
-                println!("Author:        {a}");
+                println!("Author:        {}", super::for_stdout(a));
             }
             if let Some(s) = &info.subject {
-                println!("Subject:       {s}");
+                println!("Subject:       {}", super::for_stdout(s));
             }
             if let Some(k) = &info.keywords {
-                println!("Keywords:      {k}");
+                println!("Keywords:      {}", super::for_stdout(k));
             }
             if let Some(c) = &info.creator {
-                println!("Creator:       {c}");
+                println!("Creator:       {}", super::for_stdout(c));
             }
             if let Some(p) = &info.producer {
-                println!("Producer:      {p}");
+                println!("Producer:      {}", super::for_stdout(p));
             }
             if let Some(d) = &info.creation_date {
-                println!("Created:       {d}");
+                println!("Created:       {}", super::for_stdout(d));
             }
             if let Some(d) = &info.mod_date {
-                println!("Modified:      {d}");
+                println!("Modified:      {}", super::for_stdout(d));
             }
         }
         return Ok(());

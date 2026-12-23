@@ -230,6 +230,10 @@ fn test_unmapped_control_code_is_no_text() {
     }
     assert_eq!(unmapped_code_text(0x09), "\t");
     assert_eq!(unmapped_code_text(0x41), "A");
+    // The C1 codes are WinAnsiEncoding's (Annex D.2), whose unused codes are
+    // bullets (note 3).
+    assert_eq!(unmapped_code_text(0x93), "\u{201C}");
+    assert_eq!(unmapped_code_text(0x81), "\u{2022}");
     assert_eq!(unmapped_code_text(0x20AC), "\u{20AC}");
 }
 

@@ -8,6 +8,7 @@ pub mod cost;
 pub mod news_page;
 pub mod oracles;
 pub mod press_profiles;
+pub mod raw_pdf;
 pub mod run_page;
 pub mod scan;
 pub mod scripts;

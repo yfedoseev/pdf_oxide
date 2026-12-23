@@ -1222,6 +1222,13 @@ pub fn classify_from_signals(
         if clean && s.image_area_ratio < 0.05 {
             return (PageKind::TextLayer, 0.60, ReasonCode::NativeTextHighConfidence);
         }
+        // The same few clean glyphs beside a picture smaller than the page (a
+        // cover's title and logo, a letterhead): the text is the page's own,
+        // and the picture a region of it. Text shown invisibly is a scan's
+        // OCR layer instead.
+        if clean && s.image_area_ratio < scan_cover_min && s.invisible_text_ratio < 0.50 {
+            return (PageKind::ImageText, 0.60, ReasonCode::TextLayerBelowThreshold);
+        }
         return (PageKind::Scanned, 0.80, ReasonCode::GlyphMappingMissing);
     }
 
@@ -1511,7 +1518,7 @@ impl AutoExtractor {
     }
 
     /// HTTP GET → file, verified against `sha256` (lowercase hex) before
-    /// it is cached (atomic via a `.part` temp). A cached file that
+    /// it is cached (atomic via a temporary). A cached file that
     /// matches is kept; one that does not is fetched again. The body is
     /// read up to [`MAX_MODEL_BYTES`]. `#[cfg(feature = "ocr")]` (download
     /// needs the `ureq` dep the `ocr` feature pulls in).
@@ -1552,10 +1559,9 @@ impl AutoExtractor {
                 "prefetch {url}: SHA-256 {got} does not match the pinned {sha256}"
             )));
         }
-        let tmp = dest.with_extension("part");
-        std::fs::write(&tmp, &buf).map_err(crate::error::Error::Io)?;
-        std::fs::rename(&tmp, dest).map_err(crate::error::Error::Io)?;
-        Ok(())
+        crate::temporary_file::write_through_temporary(dest, |writer| {
+            Ok(std::io::Write::write_all(writer, &buf)?)
+        })
     }
 
     /// Air-gapped model manifest — real JSON

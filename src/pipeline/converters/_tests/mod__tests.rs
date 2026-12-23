@@ -400,6 +400,19 @@ fn test_a_value_line_that_opens_with_a_run_kept_apart_is_not_joined() {
     assert_eq!(joined, "Grand Total $750.00\n");
 }
 
+/// Markdown's backslashes are no part of what a line shows: they make no value
+/// line too long to be one, and a run known to stand apart is found by its
+/// own text.
+#[test]
+fn test_markdown_escapes_do_not_change_which_lines_are_label_and_value() {
+    let two_values = "(3.4) p -1 \\<b(s0)\\<c1 and x2+y\n\n2\n";
+    assert_eq!(two_values.lines().next().unwrap().chars().count(), 31);
+    assert_eq!(merge_key_value_pairs_except(two_values, |_| false), two_values);
+
+    let stands_apart = "Next page\n\n5($'\\<\n";
+    assert_eq!(merge_key_value_pairs_except(stands_apart, |line| line == "5($'<"), stands_apart);
+}
+
 #[test]
 fn test_key_value_pair_merging_no_false_positive_on_sentences() {
     // Lines ending with period should not be treated as labels.
@@ -1411,7 +1424,7 @@ fn test_page_rhythm_of_absurd_positions_is_empty_and_does_not_panic() {
         let b = spans[1].span.clone();
         assert!(!rhythm.indent_opens(&a, &b) || rhythm.pitch.is_some());
         let _ = rhythm.short_title_before_number(&a, &b);
-        let _ = rhythm.gap_limit(10.0, 1.5);
+        let _ = rhythm.gap_limit(&spans[0].span, 10.0, 1.5);
     }
 }
 
@@ -1447,7 +1460,7 @@ fn test_page_rhythm_pitch_ignores_rows_of_separate_runs() {
     }
     let rhythm = PageRhythm::of(&spans);
     assert_eq!(rhythm.pitch, None, "the tick rows set no pitch");
-    assert_eq!(rhythm.gap_limit(10.0, 1.5), 15.0);
+    assert_eq!(rhythm.gap_limit(&spans[0].span, 10.0, 1.5), 15.0);
 
     // The same rows set as running text are a paragraph's lines, and
     // their 20 pt is the page's pitch.
@@ -1457,6 +1470,141 @@ fn test_page_rhythm_pitch_ignores_rows_of_separate_runs() {
     }
     let rhythm = PageRhythm::of(&spans);
     assert_eq!(rhythm.pitch, Some(20.0));
+}
+
+/// A body set double from x 100, one row of it broken by wide gaps, over
+/// footnotes that start at x 72: the footnotes are on no column of the body,
+/// and a mark set in after a short line that ends a sentence opens the next.
+#[test]
+fn test_a_footnote_past_the_bodys_edge_has_the_pages_rhythm() {
+    let mut spans = Vec::new();
+    for k in 0..20 {
+        spans.extend(line_of_runs(700.0 - 18.0 * k as f32, &[(100.0, 520.0)]));
+    }
+    // Rows with gaps: they name the body a column beside two slivers.
+    spans.extend(line_of_runs(340.0, &[(100.0, 300.0), (325.0, 520.0)]));
+    spans.extend(line_of_runs(322.0, &[(100.0, 360.0), (385.0, 520.0)]));
+    spans.extend(line_of_runs(304.0, &[(20.0, 30.0), (545.0, 555.0)]));
+    let mut note = line_of_runs(130.0, &[(72.0, 187.0), (187.0, 190.0)]);
+    note[1].span.text = ".".to_string();
+    spans.extend(note.clone());
+    let next = line_of_runs(118.0, &[(86.0, 540.0)]);
+    spans.extend(next.clone());
+    let rhythm = PageRhythm::of(&spans);
+    assert_eq!(rhythm.beside.len(), 1, "the body reads as a column");
+    assert!(rhythm.indent_opens(&next[0].span, &note[1].span));
+}
+
+/// The wrap of a numbered item stands under the item's text: it opens no
+/// paragraph, though the line before stops a little short after an
+/// abbreviation: its first word had no room there. A line set in under text
+/// that stands at the margin does, and so does one whose first word had room.
+#[test]
+fn test_the_wrap_of_a_hanging_item_opens_no_paragraph() {
+    for (marker, word, opens) in [
+        (true, "Incorporated", false),
+        (false, "Incorporated", true),
+        (true, "It is so and will be so as long as it may be", true),
+    ] {
+        let mut spans = Vec::new();
+        for k in 0..12 {
+            let y = 700.0 - 13.0 * k as f32;
+            let end = if k % 4 == 0 { 480.0 } else { 520.0 };
+            let first = if marker {
+                [(95.0, 105.0), (117.0, end)]
+            } else {
+                [(95.0, 115.0), (117.0, end)]
+            };
+            if k % 4 == 0 {
+                spans.extend(line_of_runs(y, &first));
+            } else {
+                spans.extend(line_of_runs(y, &[(117.0, end)]));
+            }
+        }
+        spans[1].span.text = "of Example, Inc.".to_string();
+        spans[2].span.text = word.to_string();
+        let rhythm = PageRhythm::of(&spans);
+        let found = rhythm.indent_opens(&spans[2].span, &spans[1].span);
+        assert_eq!(found, opens, "{marker} {word}");
+    }
+}
+
+/// Two short columns of labels, a line's height of space between them: no
+/// columns of running text, so a label is not joined to the one over it.
+#[test]
+fn test_labels_in_two_columns_are_no_columns_of_running_text() {
+    let mut spans = Vec::new();
+    for (k, width) in [146.0, 140.0, 142.0, 148.0, 144.0, 147.0]
+        .iter()
+        .enumerate()
+    {
+        let y = 700.0 - 25.0 * k as f32;
+        let mut row = vec![(20.0, 20.0 + width)];
+        if k >= 3 {
+            row.push((210.0, 210.0 + width));
+        }
+        spans.extend(line_of_runs(y, &row));
+    }
+    let rhythm = PageRhythm::of(&spans);
+    assert_eq!(rhythm.beside.len(), 0);
+    let (first, second) = (&spans[0].span, &spans[1].span);
+    assert!(
+        25.0 > rhythm.gap_limit(first, 9.0, 1.5) || rhythm.indent_opens(second, first),
+        "each label is a line of its own"
+    );
+}
+
+/// Two columns, the left one set double and the right one close: each keeps
+/// its own leading, so an indented line in the right one opens a paragraph.
+#[test]
+fn test_a_close_set_column_beside_a_double_set_one_keeps_its_rhythm() {
+    // The left column runs on alone below the right one: those lines give the
+    // page a pitch, the double-set one.
+    let mut spans = Vec::new();
+    for k in 0..24 {
+        spans.extend(line_of_runs(700.0 - 24.0 * k as f32, &[(60.0, 280.0)]));
+    }
+    let mut right = Vec::new();
+    for k in 0..24 {
+        let left = if k == 10 { 332.0 } else { 320.0 };
+        right.extend(line_of_runs(700.0 - 12.0 * k as f32, &[(left, 540.0)]));
+    }
+    right[9].span.text = "word.".to_string();
+    spans.extend(right.clone());
+    let rhythm = PageRhythm::of(&spans);
+    assert_eq!(rhythm.pitch, Some(24.0));
+    assert_eq!(rhythm.gap_limit(&right[9].span, 10.0, 1.5), 15.0);
+    assert!(rhythm.indent_opens(&right[10].span, &right[9].span));
+    assert!(!rhythm.indent_opens(&right[12].span, &right[11].span));
+}
+
+/// Two columns on one set of baselines, the gutter under two sizes wide: a row
+/// of the two is not one line over both, and an indent in the right column
+/// opens a paragraph.
+#[test]
+fn test_a_row_over_a_narrow_gutter_is_the_lines_of_two_columns() {
+    // Where the short lines of the left column are says how much of it the
+    // rows with a wide gap show.
+    for short in [3, 4] {
+        let mut spans = Vec::new();
+        let mut right = Vec::new();
+        for k in 0..30 {
+            let y = 700.0 - 16.0 * k as f32;
+            let end = if k % 7 == short { 200.0 } else { 302.0 };
+            spans.extend(line_of_runs(y, &[(60.0, end)]));
+            let (x0, x1) = match k {
+                9 => (320.0, 450.0),
+                10 => (332.0, 540.0),
+                _ => (320.0, 540.0),
+            };
+            right.extend(line_of_runs(y, &[(x0, x1)]));
+        }
+        right[9].span.text = "word.".to_string();
+        spans.extend(right.clone());
+        let rhythm = PageRhythm::of(&spans);
+        assert!(rhythm.indent_opens(&right[10].span, &right[9].span), "{short}");
+        assert!(!rhythm.indent_opens(&right[12].span, &right[11].span), "{short}");
+    }
 }
 
 fn in_container(

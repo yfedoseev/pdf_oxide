@@ -252,13 +252,13 @@ export class DocumentEditor {
 
   // ----- redactions -------------------------------------------------
 
-  /** Burn in redaction annotations on a single page (zero-based). */
+  /** Applies the redactions of a single page (zero-based) when the document is saved: what they cover is removed from the file. */
   applyPageRedactions(pageIndex: number): void {
     this._throwIfClosed();
     native.editorApplyPageRedactions(this._handle, pageIndex);
   }
 
-  /** Burn in all pending redaction annotations across the document. */
+  /** Applies the redactions of every page when the document is saved: what they cover is removed from the file. */
   applyAllRedactions(): void {
     this._throwIfClosed();
     native.editorApplyAllRedactions(this._handle);

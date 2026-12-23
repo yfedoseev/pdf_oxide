@@ -797,6 +797,11 @@ Drafts are exempt from all three. The two intake gates additionally exempt
 - Dependabot opens weekly update pull requests for every ecosystem it
   supports (`.github/dependabot.yml`). The `outdated` job of `.github/workflows/quality.yml` runs a
   monthly report for the rest: cargo-outdated, sbt and Julia.
+- A Dependabot pull request builds nothing until the owner approves it, and
+  its `CI success`, `Bindings success` and `Quality success` checks fail until
+  then. An approving review starts every check
+  (`.github/workflows/approve-dependabot.yml`); a later push by Dependabot
+  needs a new approval.
 - Security fixes do not wait for that schedule: every pull request runs the
   OSV-Scanner gate over every committed lockfile and a dependency review of
   the dependencies it changes.

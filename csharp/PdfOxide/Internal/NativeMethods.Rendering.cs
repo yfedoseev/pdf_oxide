@@ -73,9 +73,9 @@ namespace PdfOxide.Internal
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial IntPtr pdf_get_rendered_image_data_borrowed(IntPtr img, out nuint dataLen, out int errorCode);
 
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        public static partial int pdf_save_rendered_image(IntPtr img, [MarshalAs(UnmanagedType.LPUTF8Str)] string filePath, out int errorCode);
+        public static partial int pdf_save_rendered_image(IntPtr img, string filePath, out int errorCode);
 
         [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

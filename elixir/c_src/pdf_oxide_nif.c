@@ -252,10 +252,14 @@ static ERL_NIF_TERM err_tuple(ErlNifEnv *env, int32_t code) {
     return enif_make_tuple2(env, enif_make_atom(env, "error"), enif_make_int(env, code));
 }
 
-/* Read an iolist/binary argument into a NUL-terminated C string (caller frees). */
+/* Read an iolist/binary argument into a NUL-terminated C string (caller frees).
+ * NULL for another term, and for a string with a NUL inside: the core would
+ * read it only up to there. Callers answer NULL with badarg; an optional string
+ * may also be an atom (nil), which is no value. */
 static char *term_to_cstr(ErlNifEnv *env, ERL_NIF_TERM term) {
     ErlNifBinary bin;
     if (!enif_inspect_iolist_as_binary(env, term, &bin)) return NULL;
+    if (bin.size && memchr(bin.data, 0, bin.size)) return NULL;
     char *s = enif_alloc(bin.size + 1);
     if (!s) return NULL;
     memcpy(s, bin.data, bin.size);
@@ -1930,6 +1934,7 @@ static ERL_NIF_TERM font_from_bytes(ErlNifEnv *env, int argc, const ERL_NIF_TERM
     if (!enif_inspect_binary(env, a[0], &bin)) return enif_make_badarg(env);
     /* a[1] is the optional name binary; an empty binary means "use PS name". */
     char *name = term_to_cstr(env, a[1]);
+    if (!name && !enif_is_atom(env, a[1])) return enif_make_badarg(env);
     int32_t code = 0;
     const char *name_arg = (name && name[0]) ? name : NULL;
     EmbeddedFont *h = pdf_embedded_font_from_bytes(bin.data, bin.size, name_arg, &code);
@@ -2345,6 +2350,7 @@ static ERL_NIF_TERM pbld_text_field(ErlNifEnv *env, int argc, const ERL_NIF_TERM
         enif_free(name); return enif_make_badarg(env);
     }
     char *def = term_to_cstr(env, a[6]);
+    if (!def && !enif_is_atom(env, a[6])) { enif_free(name); return enif_make_badarg(env); }
     const char *def_arg = (def && def[0]) ? def : NULL;
     int32_t code = 0;
     int rc = pdf_page_builder_text_field(r->h, name, (float)x, (float)y, (float)w, (float)h, def_arg, &code);
@@ -2384,6 +2390,10 @@ static ERL_NIF_TERM pbld_combo_box(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     unsigned n_options = 0;
     if (!list_to_cstr_array(env, a[6], &options, &n_options)) { enif_free(name); return enif_make_badarg(env); }
     char *selected = term_to_cstr(env, a[7]);
+    if (!selected && !enif_is_atom(env, a[7])) {
+        enif_free(name); free_cstr_array(options, n_options);
+        return enif_make_badarg(env);
+    }
     const char *sel_arg = (selected && selected[0]) ? selected : NULL;
     int32_t code = 0;
     int rc = pdf_page_builder_combo_box(r->h, name, (float)x, (float)y, (float)w, (float)h,
@@ -2412,6 +2422,11 @@ static ERL_NIF_TERM pbld_radio_group(ErlNifEnv *env, int argc, const ERL_NIF_TER
         return enif_make_badarg(env);
     }
     selected = term_to_cstr(env, a[7]);
+    if (!selected && !enif_is_atom(env, a[7])) {
+        enif_free(name); free_cstr_array(values, n_values);
+        enif_free(xs); enif_free(ys); enif_free(ws); enif_free(hs);
+        return enif_make_badarg(env);
+    }
     const char *sel_arg = (selected && selected[0]) ? selected : NULL;
     int32_t code = 0;
     int rc = pdf_page_builder_radio_group(r->h, name, (const char *const *)values,

@@ -60,6 +60,41 @@ static BOOL POXCheckOpen(const void* handle, NSString* op, NSError** error) {
     return NO;
 }
 
+// Whether the core would read `s` only up to a NUL inside it. (`UTF8String`
+// passes the NUL on; a nil string is another guard's concern.)
+static BOOL POXHasNUL(NSString* _Nullable s) {
+    const char* utf8 = s.UTF8String;
+    return utf8 != NULL &&
+           strlen(utf8) != [s lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+}
+
+// Guard for a string argument: NO (and `error` set, with the C ABI's
+// invalid-argument code) when it has a NUL inside, which would cut it there.
+static BOOL POXCheckString(NSString* _Nullable s, NSString* op, NSError** error) {
+    if (!POXHasNUL(s))
+        return YES;
+    if (error)
+        *error = [NSError
+            errorWithDomain:POXErrorDomain
+                       code:1
+                   userInfo:@{
+                       NSLocalizedDescriptionKey : [NSString
+                           stringWithFormat:
+                               @"pdf_oxide: %@ given a string with a NUL inside", op],
+                       POXErrorOperationKey : op ?: @""
+                   }];
+    return NO;
+}
+
+static BOOL POXCheckStrings(NSArray<NSString*>* _Nullable strings, NSString* op,
+                            NSError** error) {
+    for (NSString* s in strings) {
+        if (!POXCheckString(s, op, error))
+            return NO;
+    }
+    return YES;
+}
+
 // Guard for a call with no error channel (a scalar getter): a closed handle
 // raises, so the getter never answers {0, 0}, 0 or NO for a closed wrapper.
 static void POXRequireOpen(const void* handle, NSString* op) {
@@ -669,6 +704,8 @@ static NSString* _Nullable POXJsonString(id value) {
 - (BOOL)saveToPath:(NSString*)path error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"RenderedImage.saveToPath", error))
         return NO;
+    if (!POXCheckString(path, @"RenderedImage.saveToPath", error))
+        return NO;
     int32_t code = 0;
     if (pdf_save_rendered_image(_handle, path.UTF8String, &code) != 0) {
         if (error)
@@ -694,6 +731,8 @@ static NSString* _Nullable POXJsonString(id value) {
 }
 
 + (instancetype)openPath:(NSString*)path error:(NSError**)error {
+    if (!POXCheckString(path, @"open", error))
+        return nil;
     int32_t code = 0;
     PdfDocument* h = pdf_document_open(path.UTF8String, &code);
     if (!h) {
@@ -718,6 +757,9 @@ static NSString* _Nullable POXJsonString(id value) {
 + (instancetype)openWithPassword:(NSString*)path
                         password:(NSString*)password
                            error:(NSError**)error {
+    if (!POXCheckString(path, @"openWithPassword", error) ||
+        !POXCheckString(password, @"openWithPassword", error))
+        return nil;
     int32_t code = 0;
     PdfDocument* h =
         pdf_document_open_with_password(path.UTF8String, password.UTF8String, &code);
@@ -821,6 +863,8 @@ static NSString* _Nullable POXJsonString(id value) {
 }
 - (BOOL)authenticate:(NSString*)password error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"Document.authenticate", error))
+        return NO;
+    if (!POXCheckString(password, @"Document.authenticate", error))
         return NO;
     int32_t code = 0;
     bool ok = pdf_document_authenticate(_handle, password.UTF8String, &code);
@@ -1390,6 +1434,8 @@ static NSArray<POXSearchResult*>* _Nullable POXTakeSearchResults(FfiSearchResult
                                error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"Document.search", error))
         return nil;
+    if (!POXCheckString(term, @"Document.search", error))
+        return nil;
     int32_t code = 0;
     FfiSearchResults* list = pdf_document_search_page(
         _handle, (int32_t)page, term.UTF8String, caseSensitive ? true : false, &code);
@@ -1405,6 +1451,8 @@ static NSArray<POXSearchResult*>* _Nullable POXTakeSearchResults(FfiSearchResult
                           caseSensitive:(BOOL)caseSensitive
                                   error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"Document.searchAll", error))
+        return nil;
+    if (!POXCheckString(term, @"Document.searchAll", error))
         return nil;
     int32_t code = 0;
     FfiSearchResults* list = pdf_document_search_all(
@@ -1448,6 +1496,8 @@ static NSArray<POXSearchResult*>* _Nullable POXTakeSearchResults(FfiSearchResult
           caseSensitive:(BOOL)caseSensitive
                   error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"Document.searchJson", error))
+        return nil;
+    if (!POXCheckString(term, @"Document.searchJson", error))
         return nil;
     int32_t code = 0;
     FfiSearchResults* list = pdf_document_search_page(
@@ -1597,6 +1647,8 @@ static NSArray<POXSearchResult*>* _Nullable POXTakeSearchResults(FfiSearchResult
                               excludedLayers:(NSArray<NSString*>*)excludedLayers
                                        error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"Document.renderPageWithOptionsEx", error))
+        return nil;
+    if (!POXCheckStrings(excludedLayers, @"Document.renderPageWithOptionsEx", error))
         return nil;
     NSUInteger count = excludedLayers.count;
     const char** layers = count ? (const char**)malloc(sizeof(char*) * count) : NULL;
@@ -1816,6 +1868,9 @@ static NSArray<POXSearchResult*>* _Nullable POXTakeSearchResults(FfiSearchResult
       argument:(NSString*)argument
          error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"Document.readJson", error))
+        return nil;
+    if (!POXCheckString(name, @"Document.readJson", error) ||
+        !POXCheckString(argument, @"Document.readJson", error))
         return nil;
     int32_t code = 0;
     NSString* json =
@@ -2277,6 +2332,8 @@ static NSString* _Nullable POXOptionsJson(NSDictionary* options, NSString* op,
                        error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"Document.extractPageAuto", error))
         return nil;
+    if (!POXCheckString(optionsJson, @"Document.extractPageAuto", error))
+        return nil;
     int32_t code = 0;
     return POXTakeString(
         pdf_document_extract_page_auto(
@@ -2535,6 +2592,8 @@ static NSDictionary* _Nullable POXJsonObject(NSString* _Nullable json, NSString*
 - (NSString*)planSplitByBookmarks:(NSString*)optionsJson error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"Document.planSplitByBookmarks", error))
         return nil;
+    if (!POXCheckString(optionsJson, @"Document.planSplitByBookmarks", error))
+        return nil;
     int32_t code = 0;
     return POXTakeString(
         pdf_document_plan_split_by_bookmarks(
@@ -2564,6 +2623,9 @@ static NSDictionary* _Nullable POXJsonObject(NSString* _Nullable json, NSString*
     location:(NSString*)location
        error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"Document.sign", error))
+        return NO;
+    if (!POXCheckString(reason, @"Document.sign", error) ||
+        !POXCheckString(location, @"Document.sign", error))
         return NO;
     int32_t code = 0;
     int32_t rc = pdf_document_sign(_handle, [certificate POX_handle],
@@ -2645,6 +2707,8 @@ static NSDictionary* _Nullable POXJsonObject(NSString* _Nullable json, NSString*
 }
 
 + (instancetype)fromMarkdown:(NSString*)markdown error:(NSError**)error {
+    if (!POXCheckString(markdown, @"fromMarkdown", error))
+        return nil;
     int32_t code = 0;
     Pdf* h = pdf_from_markdown(markdown.UTF8String, &code);
     if (!h) {
@@ -2655,6 +2719,8 @@ static NSDictionary* _Nullable POXJsonObject(NSString* _Nullable json, NSString*
     return [[self alloc] initWithHandle:h];
 }
 + (instancetype)fromHtml:(NSString*)html error:(NSError**)error {
+    if (!POXCheckString(html, @"fromHtml", error))
+        return nil;
     int32_t code = 0;
     Pdf* h = pdf_from_html(html.UTF8String, &code);
     if (!h) {
@@ -2665,6 +2731,8 @@ static NSDictionary* _Nullable POXJsonObject(NSString* _Nullable json, NSString*
     return [[self alloc] initWithHandle:h];
 }
 + (instancetype)fromText:(NSString*)text error:(NSError**)error {
+    if (!POXCheckString(text, @"fromText", error))
+        return nil;
     int32_t code = 0;
     Pdf* h = pdf_from_text(text.UTF8String, &code);
     if (!h) {
@@ -2678,6 +2746,8 @@ static NSDictionary* _Nullable POXJsonObject(NSString* _Nullable json, NSString*
 // ── Phase-7: image / HTML+CSS constructors ───────────────────────────────────
 
 + (instancetype)fromImage:(NSString*)path error:(NSError**)error {
+    if (!POXCheckString(path, @"fromImage", error))
+        return nil;
     int32_t code = 0;
     Pdf* h = pdf_from_image(path.UTF8String, &code);
     if (!h) {
@@ -2709,6 +2779,9 @@ static NSDictionary* _Nullable POXJsonObject(NSString* _Nullable json, NSString*
                      css:(NSString*)css
                fontBytes:(NSData*)fontBytes
                    error:(NSError**)error {
+    if (!POXCheckString(html, @"fromHtmlCss", error) ||
+        !POXCheckString(css, @"fromHtmlCss", error))
+        return nil;
     int32_t code = 0;
     Pdf* h = pdf_from_html_css(html.UTF8String, css.UTF8String,
                                fontBytes ? fontBytes.bytes : NULL,
@@ -2726,6 +2799,10 @@ static NSDictionary* _Nullable POXJsonObject(NSString* _Nullable json, NSString*
                 families:(NSArray<NSString*>*)families
                    fonts:(NSArray<NSData*>*)fonts
                    error:(NSError**)error {
+    if (!POXCheckStrings(families, @"fromHtmlCssWithFonts", error) ||
+        !POXCheckString(html, @"fromHtmlCssWithFonts", error) ||
+        !POXCheckString(css, @"fromHtmlCssWithFonts", error))
+        return nil;
     NSUInteger count = families.count;
     const char** fams = count ? (const char**)malloc(sizeof(char*) * count) : NULL;
     const uint8_t** ptrs =
@@ -2768,6 +2845,8 @@ static NSDictionary* _Nullable POXJsonObject(NSString* _Nullable json, NSString*
 
 - (BOOL)saveToPath:(NSString*)path error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"Pdf.saveToPath", error))
+        return NO;
+    if (!POXCheckString(path, @"Pdf.saveToPath", error))
         return NO;
     int32_t code = 0;
     if (pdf_save(_handle, path.UTF8String, &code) != 0) {
@@ -2862,6 +2941,8 @@ static NSData* _Nullable POXTakeBytes(uint8_t* p, NSUInteger len, int32_t code,
 }
 
 + (instancetype)openEditor:(NSString*)path error:(NSError**)error {
+    if (!POXCheckString(path, @"openEditor", error))
+        return nil;
     int32_t code = 0;
     DocumentEditor* h = document_editor_open(path.UTF8String, &code);
     if (!h) {
@@ -2946,6 +3027,8 @@ static NSData* _Nullable POXTakeBytes(uint8_t* p, NSUInteger len, int32_t code,
 - (BOOL)setProducer:(NSString*)value error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"DocumentEditor.setProducer", error))
         return NO;
+    if (!POXCheckString(value, @"DocumentEditor.setProducer", error))
+        return NO;
     int32_t code = 0;
     if (document_editor_set_producer(_handle, value.UTF8String, &code) != 0 ||
         code != 0) {
@@ -2966,6 +3049,8 @@ static NSData* _Nullable POXTakeBytes(uint8_t* p, NSUInteger len, int32_t code,
 
 - (BOOL)setCreationDate:(NSString*)date error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"DocumentEditor.setCreationDate", error))
+        return NO;
+    if (!POXCheckString(date, @"DocumentEditor.setCreationDate", error))
         return NO;
     int32_t code = 0;
     if (document_editor_set_creation_date(_handle, date.UTF8String, &code) != 0 ||
@@ -3335,6 +3420,9 @@ static NSData* _Nullable POXTakeBytes(uint8_t* p, NSUInteger len, int32_t code,
 - (BOOL)setFormField:(NSString*)name value:(NSString*)value error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"DocumentEditor.setFormField", error))
         return NO;
+    if (!POXCheckString(name, @"DocumentEditor.setFormField", error) ||
+        !POXCheckString(value, @"DocumentEditor.setFormField", error))
+        return NO;
     int32_t code = 0;
     if (document_editor_set_form_field_value(_handle, name.UTF8String, value.UTF8String,
                                              &code) != 0 ||
@@ -3348,6 +3436,8 @@ static NSData* _Nullable POXTakeBytes(uint8_t* p, NSUInteger len, int32_t code,
 
 - (BOOL)mergeFrom:(NSString*)sourcePath error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"DocumentEditor.mergeFrom", error))
+        return NO;
+    if (!POXCheckString(sourcePath, @"DocumentEditor.mergeFrom", error))
         return NO;
     int32_t code = 0;
     if (document_editor_merge_from(_handle, sourcePath.UTF8String, &code) != 0 ||
@@ -3389,6 +3479,8 @@ static NSData* _Nullable POXTakeBytes(uint8_t* p, NSUInteger len, int32_t code,
 - (BOOL)embedFile:(NSString*)name data:(NSData*)data error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"DocumentEditor.embedFile", error))
         return NO;
+    if (!POXCheckString(name, @"DocumentEditor.embedFile", error))
+        return NO;
     int32_t code = 0;
     if (document_editor_embed_file(_handle, name.UTF8String, data.bytes, data.length,
                                    &code) != 0 ||
@@ -3418,6 +3510,8 @@ static NSData* _Nullable POXTakeBytes(uint8_t* p, NSUInteger len, int32_t code,
 
 - (BOOL)saveToPath:(NSString*)path error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"DocumentEditor.saveToPath", error))
+        return NO;
+    if (!POXCheckString(path, @"DocumentEditor.saveToPath", error))
         return NO;
     int32_t code = 0;
     if (document_editor_save(_handle, path.UTF8String, &code) != 0 || code != 0) {
@@ -3457,6 +3551,10 @@ static NSData* _Nullable POXTakeBytes(uint8_t* p, NSUInteger len, int32_t code,
                       error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"DocumentEditor.saveEncryptedToPath", error))
         return NO;
+    if (!POXCheckString(path, @"DocumentEditor.saveEncryptedToPath", error) ||
+        !POXCheckString(userPassword, @"DocumentEditor.saveEncryptedToPath", error) ||
+        !POXCheckString(ownerPassword, @"DocumentEditor.saveEncryptedToPath", error))
+        return NO;
     int32_t code = 0;
     if (document_editor_save_encrypted(_handle, path.UTF8String,
                                        userPassword.UTF8String,
@@ -3474,6 +3572,12 @@ static NSData* _Nullable POXTakeBytes(uint8_t* p, NSUInteger len, int32_t code,
                                           error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"DocumentEditor.saveEncryptedToBytesWithUserPassword",
                       error))
+        return nil;
+    if (!POXCheckString(userPassword,
+                        @"DocumentEditor.saveEncryptedToBytesWithUserPassword",
+                        error) ||
+        !POXCheckString(ownerPassword,
+                        @"DocumentEditor.saveEncryptedToBytesWithUserPassword", error))
         return nil;
     uintptr_t len = 0;
     int32_t code = 0;
@@ -3615,6 +3719,8 @@ static NSData* _Nullable POXTakeBytes(uint8_t* p, NSUInteger len, int32_t code,
 }
 
 + (instancetype)fromPath:(NSString*)path error:(NSError**)error {
+    if (!POXCheckString(path, @"embeddedFontFromFile", error))
+        return nil;
     int32_t code = 0;
     EmbeddedFont* h = pdf_embedded_font_from_file(path.UTF8String, &code);
     if (!h) {
@@ -3626,6 +3732,8 @@ static NSData* _Nullable POXTakeBytes(uint8_t* p, NSUInteger len, int32_t code,
 }
 
 + (instancetype)fromBytes:(NSData*)data name:(NSString*)name error:(NSError**)error {
+    if (!POXCheckString(name, @"embeddedFontFromBytes", error))
+        return nil;
     int32_t code = 0;
     EmbeddedFont* h = pdf_embedded_font_from_bytes(
         data.bytes, data.length, name ? name.UTF8String : NULL, &code);
@@ -3701,6 +3809,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)font:(NSString*)name size:(float)size error:(NSError**)error {
     POX_PAGE_GUARD(@"pageFont");
+    if (!POXCheckString(name, @"pageFont", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_font(_handle, name.UTF8String, size, &code),
                          code, @"pageFont", error);
@@ -3715,6 +3825,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)text:(NSString*)text error:(NSError**)error {
     POX_PAGE_GUARD(@"pageText");
+    if (!POXCheckString(text, @"pageText", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_text(_handle, text.UTF8String, &code), code,
                          @"pageText", error);
@@ -3722,6 +3834,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)heading:(uint8_t)level text:(NSString*)text error:(NSError**)error {
     POX_PAGE_GUARD(@"pageHeading");
+    if (!POXCheckString(text, @"pageHeading", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_page_builder_heading(_handle, level, text.UTF8String, &code), code,
@@ -3730,6 +3844,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)paragraph:(NSString*)text error:(NSError**)error {
     POX_PAGE_GUARD(@"pageParagraph");
+    if (!POXCheckString(text, @"pageParagraph", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_paragraph(_handle, text.UTF8String, &code),
                          code, @"pageParagraph", error);
@@ -3751,6 +3867,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)linkUrl:(NSString*)url error:(NSError**)error {
     POX_PAGE_GUARD(@"pageLinkUrl");
+    if (!POXCheckString(url, @"pageLinkUrl", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_link_url(_handle, url.UTF8String, &code),
                          code, @"pageLinkUrl", error);
@@ -3765,6 +3883,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)linkNamed:(NSString*)destination error:(NSError**)error {
     POX_PAGE_GUARD(@"pageLinkNamed");
+    if (!POXCheckString(destination, @"pageLinkNamed", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_page_builder_link_named(_handle, destination.UTF8String, &code), code,
@@ -3773,6 +3893,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)linkJavascript:(NSString*)script error:(NSError**)error {
     POX_PAGE_GUARD(@"pageLinkJavascript");
+    if (!POXCheckString(script, @"pageLinkJavascript", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_page_builder_link_javascript(_handle, script.UTF8String, &code), code,
@@ -3781,6 +3903,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)onOpen:(NSString*)script error:(NSError**)error {
     POX_PAGE_GUARD(@"pageOnOpen");
+    if (!POXCheckString(script, @"pageOnOpen", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_on_open(_handle, script.UTF8String, &code),
                          code, @"pageOnOpen", error);
@@ -3788,6 +3912,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)onClose:(NSString*)script error:(NSError**)error {
     POX_PAGE_GUARD(@"pageOnClose");
+    if (!POXCheckString(script, @"pageOnClose", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_on_close(_handle, script.UTF8String, &code),
                          code, @"pageOnClose", error);
@@ -3795,6 +3921,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)fieldKeystroke:(NSString*)script error:(NSError**)error {
     POX_PAGE_GUARD(@"pageFieldKeystroke");
+    if (!POXCheckString(script, @"pageFieldKeystroke", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_page_builder_field_keystroke(_handle, script.UTF8String, &code), code,
@@ -3803,6 +3931,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)fieldFormat:(NSString*)script error:(NSError**)error {
     POX_PAGE_GUARD(@"pageFieldFormat");
+    if (!POXCheckString(script, @"pageFieldFormat", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_page_builder_field_format(_handle, script.UTF8String, &code), code,
@@ -3811,6 +3941,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)fieldValidate:(NSString*)script error:(NSError**)error {
     POX_PAGE_GUARD(@"pageFieldValidate");
+    if (!POXCheckString(script, @"pageFieldValidate", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_page_builder_field_validate(_handle, script.UTF8String, &code), code,
@@ -3819,6 +3951,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)fieldCalculate:(NSString*)script error:(NSError**)error {
     POX_PAGE_GUARD(@"pageFieldCalculate");
+    if (!POXCheckString(script, @"pageFieldCalculate", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_page_builder_field_calculate(_handle, script.UTF8String, &code), code,
@@ -3855,6 +3989,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)stickyNote:(NSString*)text error:(NSError**)error {
     POX_PAGE_GUARD(@"pageStickyNote");
+    if (!POXCheckString(text, @"pageStickyNote", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_sticky_note(_handle, text.UTF8String, &code),
                          code, @"pageStickyNote", error);
@@ -3862,6 +3998,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)stickyNoteAt:(float)x y:(float)y text:(NSString*)text error:(NSError**)error {
     POX_PAGE_GUARD(@"pageStickyNoteAt");
+    if (!POXCheckString(text, @"pageStickyNoteAt", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_page_builder_sticky_note_at(_handle, x, y, text.UTF8String, &code), code,
@@ -3870,6 +4008,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)watermark:(NSString*)text error:(NSError**)error {
     POX_PAGE_GUARD(@"pageWatermark");
+    if (!POXCheckString(text, @"pageWatermark", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_watermark(_handle, text.UTF8String, &code),
                          code, @"pageWatermark", error);
@@ -3891,6 +4031,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)stamp:(NSString*)typeName error:(NSError**)error {
     POX_PAGE_GUARD(@"pageStamp");
+    if (!POXCheckString(typeName, @"pageStamp", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_stamp(_handle, typeName.UTF8String, &code),
                          code, @"pageStamp", error);
@@ -3903,6 +4045,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
                text:(NSString*)text
               error:(NSError**)error {
     POX_PAGE_GUARD(@"pageFreetext");
+    if (!POXCheckString(text, @"pageFreetext", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_page_builder_freetext(_handle, x, y, w, h, text.UTF8String, &code), code,
@@ -3917,6 +4061,9 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
          defaultValue:(NSString*)defaultValue
                 error:(NSError**)error {
     POX_PAGE_GUARD(@"pageTextField");
+    if (!POXCheckString(name, @"pageTextField", error) ||
+        !POXCheckString(defaultValue, @"pageTextField", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_text_field(
                              _handle, name.UTF8String, x, y, w, h,
@@ -3932,6 +4079,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
              checked:(BOOL)checked
                error:(NSError**)error {
     POX_PAGE_GUARD(@"pageCheckbox");
+    if (!POXCheckString(name, @"pageCheckbox", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_checkbox(_handle, name.UTF8String, x, y, w, h,
                                                    checked ? 1 : 0, &code),
@@ -3947,6 +4096,10 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
             selected:(NSString*)selected
                error:(NSError**)error {
     POX_PAGE_GUARD(@"pageComboBox");
+    if (!POXCheckStrings(options, @"pageComboBox", error) ||
+        !POXCheckString(name, @"pageComboBox", error) ||
+        !POXCheckString(selected, @"pageComboBox", error))
+        return NO;
     NSUInteger count = options.count;
     const char** opts = count ? (const char**)malloc(sizeof(char*) * count) : NULL;
     for (NSUInteger i = 0; i < count; ++i)
@@ -3969,6 +4122,10 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
               selected:(NSString*)selected
                  error:(NSError**)error {
     POX_PAGE_GUARD(@"pageRadioGroup");
+    if (!POXCheckStrings(values, @"pageRadioGroup", error) ||
+        !POXCheckString(name, @"pageRadioGroup", error) ||
+        !POXCheckString(selected, @"pageRadioGroup", error))
+        return NO;
     NSUInteger count = values.count;
     const char** vals = count ? (const char**)malloc(sizeof(char*) * count) : NULL;
     float* fxs = count ? (float*)malloc(sizeof(float) * count) : NULL;
@@ -4007,6 +4164,9 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
                caption:(NSString*)caption
                  error:(NSError**)error {
     POX_PAGE_GUARD(@"pagePushButton");
+    if (!POXCheckString(name, @"pagePushButton", error) ||
+        !POXCheckString(caption, @"pagePushButton", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_push_button(_handle, name.UTF8String, x, y, w,
                                                       h, caption.UTF8String, &code),
@@ -4020,6 +4180,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
                          h:(float)h
                      error:(NSError**)error {
     POX_PAGE_GUARD(@"pageSignatureField");
+    if (!POXCheckString(name, @"pageSignatureField", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_page_builder_signature_field(_handle, name.UTF8String, x, y, w, h, &code),
@@ -4030,6 +4192,9 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
                noteText:(NSString*)noteText
                   error:(NSError**)error {
     POX_PAGE_GUARD(@"pageFootnote");
+    if (!POXCheckString(refMark, @"pageFootnote", error) ||
+        !POXCheckString(noteText, @"pageFootnote", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_footnote(_handle, refMark.UTF8String,
                                                    noteText.UTF8String, &code),
@@ -4041,6 +4206,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
                 text:(NSString*)text
                error:(NSError**)error {
     POX_PAGE_GUARD(@"pageColumns");
+    if (!POXCheckString(text, @"pageColumns", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_page_builder_columns(_handle, columnCount, gapPt, text.UTF8String, &code),
@@ -4049,6 +4216,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)inlineText:(NSString*)text error:(NSError**)error {
     POX_PAGE_GUARD(@"pageInline");
+    if (!POXCheckString(text, @"pageInline", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_inline(_handle, text.UTF8String, &code), code,
                          @"pageInline", error);
@@ -4056,6 +4225,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)inlineBold:(NSString*)text error:(NSError**)error {
     POX_PAGE_GUARD(@"pageInlineBold");
+    if (!POXCheckString(text, @"pageInlineBold", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_inline_bold(_handle, text.UTF8String, &code),
                          code, @"pageInlineBold", error);
@@ -4063,6 +4234,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
 
 - (BOOL)inlineItalic:(NSString*)text error:(NSError**)error {
     POX_PAGE_GUARD(@"pageInlineItalic");
+    if (!POXCheckString(text, @"pageInlineItalic", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_page_builder_inline_italic(_handle, text.UTF8String, &code), code,
@@ -4075,6 +4248,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
                 text:(NSString*)text
                error:(NSError**)error {
     POX_PAGE_GUARD(@"pageInlineColor");
+    if (!POXCheckString(text, @"pageInlineColor", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_page_builder_inline_color(_handle, r, g, b, text.UTF8String, &code), code,
@@ -4096,6 +4271,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
                 h:(float)h
             error:(NSError**)error {
     POX_PAGE_GUARD(@"pageBarcode1d");
+    if (!POXCheckString(data, @"pageBarcode1d", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_barcode_1d(
                              _handle, barcodeType, data.UTF8String, x, y, w, h, &code),
@@ -4108,6 +4285,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
                  size:(float)size
                 error:(NSError**)error {
     POX_PAGE_GUARD(@"pageBarcodeQr");
+    if (!POXCheckString(data, @"pageBarcodeQr", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_page_builder_barcode_qr(_handle, data.UTF8String, x, y, size, &code), code,
@@ -4135,6 +4314,8 @@ static BOOL POXPageStatus(int32_t rc, int32_t code, NSString* op, NSError** erro
              altText:(NSString*)altText
                error:(NSError**)error {
     POX_PAGE_GUARD(@"pageImageWithAlt");
+    if (!POXCheckString(altText, @"pageImageWithAlt", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_image_with_alt(_handle, bytes.bytes,
                                                          bytes.length, x, y, w, h,
@@ -4280,6 +4461,8 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
               align:(int32_t)align
               error:(NSError**)error {
     POX_PAGE_GUARD(@"pageTextInRect");
+    if (!POXCheckString(text, @"pageTextInRect", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_page_builder_text_in_rect(_handle, x, y, w, h,
                                                        text.UTF8String, align, &code),
@@ -4299,6 +4482,10 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
            hasHeader:(BOOL)hasHeader
                error:(NSError**)error {
     POX_PAGE_GUARD(@"pageTable");
+    for (NSArray<NSString*>* row in rows) {
+        if (!POXCheckStrings(row, @"pageTable", error))
+            return NO;
+    }
     NSUInteger nCols = widths.count;
     NSUInteger nRows = rows.count;
     NSUInteger nCells = nCols * nRows;
@@ -4337,6 +4524,8 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
                       repeatHeader:(BOOL)repeatHeader
                              error:(NSError**)error {
     POX_PAGE_GUARD(@"pageStreamingTableBegin");
+    if (!POXCheckStrings(headers, @"pageStreamingTableBegin", error))
+        return NO;
     NSUInteger n = headers.count;
     const char** hdrs = n ? (const char**)malloc(sizeof(char*) * n) : NULL;
     float* fwidths = n ? (float*)malloc(sizeof(float) * n) : NULL;
@@ -4369,6 +4558,8 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
                           maxRowspan:(NSInteger)maxRowspan
                                error:(NSError**)error {
     POX_PAGE_GUARD(@"pageStreamingTableBeginV2");
+    if (!POXCheckStrings(headers, @"pageStreamingTableBeginV2", error))
+        return NO;
     NSUInteger n = headers.count;
     const char** hdrs = n ? (const char**)malloc(sizeof(char*) * n) : NULL;
     float* fwidths = n ? (float*)malloc(sizeof(float) * n) : NULL;
@@ -4419,6 +4610,8 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
 
 - (BOOL)streamingTablePushRow:(NSArray<NSString*>*)cells error:(NSError**)error {
     POX_PAGE_GUARD(@"pageStreamingTablePushRow");
+    if (!POXCheckStrings(cells, @"pageStreamingTablePushRow", error))
+        return NO;
     NSUInteger n = cells.count;
     const char** c = n ? (const char**)malloc(sizeof(char*) * n) : NULL;
     for (NSUInteger i = 0; i < n; ++i)
@@ -4435,6 +4628,8 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
                        rowspans:(NSArray<NSNumber*>*)rowspans
                           error:(NSError**)error {
     POX_PAGE_GUARD(@"pageStreamingTablePushRowV2");
+    if (!POXCheckStrings(cells, @"pageStreamingTablePushRowV2", error))
+        return NO;
     NSUInteger n = cells.count;
     const char** c = n ? (const char**)malloc(sizeof(char*) * n) : NULL;
     for (NSUInteger i = 0; i < n; ++i)
@@ -4519,6 +4714,8 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
 
 - (BOOL)setTitle:(NSString*)title error:(NSError**)error {
     POX_DOC_GUARD(@"setTitle");
+    if (!POXCheckString(title, @"setTitle", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_document_builder_set_title(_handle, title.UTF8String, &code), code,
@@ -4527,6 +4724,8 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
 
 - (BOOL)setAuthor:(NSString*)author error:(NSError**)error {
     POX_DOC_GUARD(@"setAuthor");
+    if (!POXCheckString(author, @"setAuthor", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_document_builder_set_author(_handle, author.UTF8String, &code), code,
@@ -4535,6 +4734,8 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
 
 - (BOOL)setSubject:(NSString*)subject error:(NSError**)error {
     POX_DOC_GUARD(@"setSubject");
+    if (!POXCheckString(subject, @"setSubject", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_document_builder_set_subject(_handle, subject.UTF8String, &code), code,
@@ -4543,6 +4744,8 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
 
 - (BOOL)setKeywords:(NSString*)keywords error:(NSError**)error {
     POX_DOC_GUARD(@"setKeywords");
+    if (!POXCheckString(keywords, @"setKeywords", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_document_builder_set_keywords(_handle, keywords.UTF8String, &code), code,
@@ -4551,6 +4754,8 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
 
 - (BOOL)setCreator:(NSString*)creator error:(NSError**)error {
     POX_DOC_GUARD(@"setCreator");
+    if (!POXCheckString(creator, @"setCreator", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_document_builder_set_creator(_handle, creator.UTF8String, &code), code,
@@ -4559,6 +4764,8 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
 
 - (BOOL)onOpen:(NSString*)script error:(NSError**)error {
     POX_DOC_GUARD(@"documentOnOpen");
+    if (!POXCheckString(script, @"documentOnOpen", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(
         pdf_document_builder_on_open(_handle, script.UTF8String, &code), code,
@@ -4574,6 +4781,8 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
 
 - (BOOL)language:(NSString*)lang error:(NSError**)error {
     POX_DOC_GUARD(@"language");
+    if (!POXCheckString(lang, @"language", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_document_builder_language(_handle, lang.UTF8String, &code),
                          code, @"language", error);
@@ -4581,6 +4790,8 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
 
 - (BOOL)namedDestination:(NSString*)name page:(NSInteger)page error:(NSError**)error {
     POX_DOC_GUARD(@"namedDestination");
+    if (!POXCheckString(name, @"namedDestination", error))
+        return NO;
     if (page < 0) {
         if (error)
             *error = POXMakeError(1, @"namedDestination");
@@ -4596,6 +4807,9 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
              standard:(NSString*)standard
                 error:(NSError**)error {
     POX_DOC_GUARD(@"roleMap");
+    if (!POXCheckString(custom, @"roleMap", error) ||
+        !POXCheckString(standard, @"roleMap", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_document_builder_role_map(_handle, custom.UTF8String,
                                                        standard.UTF8String, &code),
@@ -4606,6 +4820,8 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
                         font:(POXEmbeddedFont*)font
                        error:(NSError**)error {
     POX_DOC_GUARD(@"registerEmbeddedFont");
+    if (!POXCheckString(name, @"registerEmbeddedFont", error))
+        return NO;
     int32_t code = 0;
     // Pass the native handle WITHOUT consuming it first — on error it must
     // remain valid (and owned by the POXEmbeddedFont wrapper).
@@ -4678,6 +4894,8 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
 
 - (BOOL)saveToPath:(NSString*)path error:(NSError**)error {
     POX_DOC_GUARD(@"builderSave");
+    if (!POXCheckString(path, @"builderSave", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_document_builder_save(_handle, path.UTF8String, &code),
                          code, @"builderSave", error);
@@ -4688,6 +4906,10 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
               ownerPassword:(NSString*)ownerPassword
                       error:(NSError**)error {
     POX_DOC_GUARD(@"builderSaveEncrypted");
+    if (!POXCheckString(path, @"builderSaveEncrypted", error) ||
+        !POXCheckString(userPassword, @"builderSaveEncrypted", error) ||
+        !POXCheckString(ownerPassword, @"builderSaveEncrypted", error))
+        return NO;
     int32_t code = 0;
     return POXPageStatus(pdf_document_builder_save_encrypted(
                              _handle, path.UTF8String, userPassword.UTF8String,
@@ -4699,6 +4921,9 @@ static float* POXFloatArray(NSArray<NSNumber*>* nums, NSUInteger* outCount) {
                               ownerPassword:(NSString*)ownerPassword
                                       error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"builderToBytesEncrypted", error))
+        return nil;
+    if (!POXCheckString(userPassword, @"builderToBytesEncrypted", error) ||
+        !POXCheckString(ownerPassword, @"builderToBytesEncrypted", error))
         return nil;
     uintptr_t len = 0;
     int32_t code = 0;
@@ -4738,6 +4963,8 @@ static NSData* _Nullable POXCopyConstBytes(const uint8_t* p, NSUInteger len,
 + (instancetype)loadFromBytes:(NSData*)data
                      password:(NSString*)password
                         error:(NSError**)error {
+    if (!POXCheckString(password, @"certificateLoadFromBytes", error))
+        return nil;
     int32_t code = 0;
     // The C interface takes a 32-bit length: a longer input is refused.
     void* h = NULL;
@@ -4758,6 +4985,9 @@ static NSData* _Nullable POXCopyConstBytes(const uint8_t* p, NSUInteger len,
 + (instancetype)loadFromPemCert:(NSString*)certPem
                          keyPem:(NSString*)keyPem
                           error:(NSError**)error {
+    if (!POXCheckString(certPem, @"certificateLoadFromPem", error) ||
+        !POXCheckString(keyPem, @"certificateLoadFromPem", error))
+        return nil;
     int32_t code = 0;
     void* h =
         pdf_certificate_load_from_pem(certPem.UTF8String, keyPem.UTF8String, &code);
@@ -5098,6 +5328,10 @@ static NSData* _Nullable POXCopyConstBytes(const uint8_t* p, NSUInteger len,
                      useNonce:(BOOL)useNonce
                       certReq:(BOOL)certReq
                         error:(NSError**)error {
+    if (!POXCheckString(url, @"tsaClientCreate", error) ||
+        !POXCheckString(username, @"tsaClientCreate", error) ||
+        !POXCheckString(password, @"tsaClientCreate", error))
+        return nil;
     int32_t code = 0;
     void* h =
         pdf_tsa_client_create(url.UTF8String, username ? username.UTF8String : NULL,
@@ -5462,6 +5696,9 @@ static void POXBuildByteArrays(NSArray<NSData*>* blobs, const uint8_t*** ptrs,
               reason:(NSString*)reason
             location:(NSString*)location
                error:(NSError**)error {
+    if (!POXCheckString(reason, @"signBytes", error) ||
+        !POXCheckString(location, @"signBytes", error))
+        return nil;
     uintptr_t len = 0;
     int32_t code = 0;
     uint8_t* p =
@@ -5477,6 +5714,10 @@ static void POXBuildByteArrays(NSArray<NSData*>* blobs, const uint8_t*** ptrs,
                        reason:(NSString*)reason
                      location:(NSString*)location
                         error:(NSError**)error {
+    if (!POXCheckString(fieldName, @"signBytesIntoField", error) ||
+        !POXCheckString(reason, @"signBytesIntoField", error) ||
+        !POXCheckString(location, @"signBytesIntoField", error))
+        return nil;
     uintptr_t len = 0;
     int32_t code = 0;
     uint8_t* p = pdf_sign_bytes_into_field(
@@ -5496,6 +5737,10 @@ static void POXBuildByteArrays(NSArray<NSData*>* blobs, const uint8_t*** ptrs,
                      crls:(NSArray<NSData*>*)crls
                     ocsps:(NSArray<NSData*>*)ocsps
                     error:(NSError**)error {
+    if (!POXCheckString(tsaUrl, @"signBytesPades", error) ||
+        !POXCheckString(reason, @"signBytesPades", error) ||
+        !POXCheckString(location, @"signBytesPades", error))
+        return nil;
     const uint8_t** certPtrs = NULL;
     uintptr_t* certLens = NULL;
     uintptr_t nCerts = 0;
@@ -5529,6 +5774,10 @@ static void POXBuildByteArrays(NSArray<NSData*>* blobs, const uint8_t*** ptrs,
 + (NSData*)signBytesPadesOpts:(NSData*)pdf
                       options:(POXPadesSignOptions*)options
                         error:(NSError**)error {
+    if (!POXCheckString(options.tsaUrl, @"signBytesPadesOpts", error) ||
+        !POXCheckString(options.reason, @"signBytesPadesOpts", error) ||
+        !POXCheckString(options.location, @"signBytesPadesOpts", error))
+        return nil;
     const uint8_t** certPtrs = NULL;
     uintptr_t* certLens = NULL;
     uintptr_t nCerts = 0;
@@ -5592,6 +5841,8 @@ static void POXBuildByteArrays(NSArray<NSData*>* blobs, const uint8_t*** ptrs,
                errorCorrection:(int32_t)errorCorrection
                         sizePx:(int32_t)sizePx
                          error:(NSError**)error {
+    if (!POXCheckString(data, @"generateQrCode", error))
+        return nil;
     int32_t code = 0;
     FfiBarcodeImage* h =
         pdf_generate_qr_code(data.UTF8String, errorCorrection, sizePx, &code);
@@ -5607,6 +5858,8 @@ static void POXBuildByteArrays(NSArray<NSData*>* blobs, const uint8_t*** ptrs,
                          format:(int32_t)format
                          sizePx:(int32_t)sizePx
                           error:(NSError**)error {
+    if (!POXCheckString(data, @"generateBarcode", error))
+        return nil;
     int32_t code = 0;
     FfiBarcodeImage* h = pdf_generate_barcode(data.UTF8String, format, sizePx, &code);
     if (!h) {
@@ -5694,6 +5947,10 @@ static void POXBuildByteArrays(NSArray<NSData*>* blobs, const uint8_t*** ptrs,
                           recModelPath:(NSString*)recModelPath
                               dictPath:(NSString*)dictPath
                                  error:(NSError**)error {
+    if (!POXCheckString(detModelPath, @"ocrEngineCreate", error) ||
+        !POXCheckString(recModelPath, @"ocrEngineCreate", error) ||
+        !POXCheckString(dictPath, @"ocrEngineCreate", error))
+        return nil;
     int32_t code = 0;
     void* h = pdf_ocr_engine_create(detModelPath.UTF8String, recModelPath.UTF8String,
                                     dictPath.UTF8String, &code);
@@ -5825,6 +6082,8 @@ static void POXBuildByteArrays(NSArray<NSData*>* blobs, const uint8_t*** ptrs,
 @implementation POXTools
 
 + (NSData*)merge:(NSArray<NSString*>*)paths error:(NSError**)error {
+    if (!POXCheckStrings(paths, @"merge", error))
+        return nil;
     NSUInteger count = paths.count;
     const char** cpaths = count ? (const char**)malloc(sizeof(char*) * count) : NULL;
     for (NSUInteger i = 0; i < count; ++i)
@@ -5841,6 +6100,8 @@ static void POXBuildByteArrays(NSArray<NSData*>* blobs, const uint8_t*** ptrs,
                sigIndex:(int32_t)sigIndex
                  tsaUrl:(NSString*)tsaUrl
                   error:(NSError**)error {
+    if (!POXCheckString(tsaUrl, @"addTimestamp", error))
+        return nil;
     uint8_t* out = NULL;
     uintptr_t outLen = 0;
     int32_t code = 0;
@@ -5885,6 +6146,8 @@ static void POXBuildByteArrays(NSArray<NSData*>* blobs, const uint8_t*** ptrs,
     return pdf_oxide_crypto_use_fips();
 }
 + (int32_t)setPolicy:(NSString*)spec {
+    if (POXHasNUL(spec))
+        return 1; // the core's invalid-argument status
     return pdf_oxide_crypto_set_policy(spec.UTF8String);
 }
 
@@ -5900,6 +6163,8 @@ static void POXBuildByteArrays(NSArray<NSData*>* blobs, const uint8_t*** ptrs,
     return pdf_oxide_prefetch_available();
 }
 + (NSString*)prefetchModels:(NSString*)languagesCsv error:(NSError**)error {
+    if (!POXCheckString(languagesCsv, @"prefetchModels", error))
+        return nil;
     int32_t code = 0;
     return POXTakeString(pdf_oxide_prefetch_models(languagesCsv.UTF8String, &code),
                          code, @"prefetchModels", error);

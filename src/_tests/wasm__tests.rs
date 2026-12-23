@@ -1952,3 +1952,51 @@ fn test_erase_header_reaches_save_to_bytes() {
     let erased = doc.save_to_bytes().unwrap();
     assert_ne!(erased, unchanged, "the header erasure never reached the saved file");
 }
+
+/// A checkbox whose appearances are named `/1` and `/Off`: setting it writes
+/// the names it has, not `/Yes` (ISO 32000-1:2008 §12.7.4.2.3).
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen_test::wasm_bindgen_test]
+fn test_a_checkbox_is_set_to_its_own_on_state() {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (box) /V /Off /AS /Off \
+         /Rect [20 20 32 32] /P 3 0 R /AP << /N << /1 5 0 R /Off 5 0 R >> >> >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 12 12] /Length 0 >>\nstream\n\nendstream",
+    ];
+    let mut pdf = "%PDF-1.4\n".to_string();
+    let mut offsets = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+    }
+    let xref = pdf.len();
+    pdf += "xref\n0 6\n0000000000 65535 f \n";
+    for offset in offsets {
+        pdf += &format!("{offset:010} 00000 n \n");
+    }
+    pdf += &format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+
+    let state = |value: JsValue| {
+        let mut doc = WasmPdfDocument::new(pdf.clone().into_bytes(), None).unwrap();
+        doc.set_form_field_value("box", value).unwrap();
+        let saved = crate::PdfDocument::from_bytes(doc.save_to_bytes().unwrap().to_vec()).unwrap();
+        let widget = saved
+            .load_object(crate::object::ObjectRef::new(4, 0))
+            .unwrap();
+        let widget = widget.as_dict().unwrap();
+        ["V", "AS"].map(|key| {
+            widget
+                .get(key)
+                .and_then(|v| v.as_name())
+                .map(str::to_string)
+        })
+    };
+    let on = Some("1".to_string());
+    let off = Some("Off".to_string());
+    assert_eq!(state(JsValue::TRUE), [on.clone(), on.clone()]);
+    assert_eq!(state(JsValue::from_str("1")), [on.clone(), on]);
+    assert_eq!(state(JsValue::FALSE), [off.clone(), off]);
+}

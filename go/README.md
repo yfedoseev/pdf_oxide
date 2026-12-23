@@ -21,12 +21,12 @@ go get github.com/yfedoseev/pdf_oxide/go
 # One-time per machine: download the native FFI staticlib.
 # Use @latest for the newest release; or pin to a specific version:
 go run github.com/yfedoseev/pdf_oxide/go/cmd/install@latest
-# go run github.com/yfedoseev/pdf_oxide/go/cmd/install@v0.3.80
+# go run github.com/yfedoseev/pdf_oxide/go/cmd/install@v0.3.81
 
 # The installer prints the exact CGO_* lines for the version it fetched;
 # copy those. For this release on Linux they are:
-export CGO_CFLAGS="-I$HOME/.cache/pdf_oxide/v0.3.80/include"
-export CGO_LDFLAGS="$HOME/.cache/pdf_oxide/v0.3.80/lib/linux_amd64/libpdf_oxide.a \
+export CGO_CFLAGS="-I$HOME/.cache/pdf_oxide/v0.3.81/include"
+export CGO_LDFLAGS="$HOME/.cache/pdf_oxide/v0.3.81/lib/linux_amd64/libpdf_oxide.a \
   -lm -lpthread -ldl -lrt -lgcc_s -lutil -lc -Wl,-z,noexecstack"
 ```
 
@@ -48,7 +48,7 @@ go run github.com/yfedoseev/pdf_oxide/go/cmd/install@latest -shared
 
 # The installer prints the exact lines; for this release on Linux:
 export CGO_ENABLED=0
-export PDF_OXIDE_LIB_PATH=$HOME/.cache/pdf_oxide/v0.3.80/lib/linux_amd64/libpdf_oxide.so
+export PDF_OXIDE_LIB_PATH=$HOME/.cache/pdf_oxide/v0.3.81/lib/linux_amd64/libpdf_oxide.so
 ```
 
 The purego backend loads `PDF_OXIDE_LIB_PATH` (the file) when set, else the library in `PDF_OXIDE_LIB_DIR`, else the installer's cache, else the system search path; see [`docs/ENVIRONMENT_VARIABLES.md`](../docs/ENVIRONMENT_VARIABLES.md).

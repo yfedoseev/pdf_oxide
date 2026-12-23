@@ -171,6 +171,8 @@ NOT_RUN = {
         "Get version from Cargo.toml": "this script reads the version itself",
         "Validate tag matches version": TAG,
         "Verify release is from main branch": TAG,
+        "Check every test of main has passed for this commit": "asks GitHub about main",
+        "Check Packagist can take this version": "asks the registry",
     },
     "build-binaries": {
         "Install musl tools (Linux musl)": TOOLS,
@@ -218,20 +220,28 @@ NOT_RUN = {
     "publish-maven": {
         "Decide whether the classifier jars go to Central": "reads the release's inputs",
         "Check the Central size budget": "ci.yml's release-java-profile holds the same budget",
+        "See whether this version is published already": "asks the registry",
         "mvn deploy to Central Portal (published automatically)": PUBLISHES
         + "; ci.yml's release-java-profile verifies the release profile",
         "Notice — published to Maven Central": SAYS,
     },
     "tag-go-module": {"Push go/v<version> tag": PUBLISHES},
     "create-release": {
+        "No file of a release that is out is replaced": "asks for the release",
         "Generate SBOM": "ci.yml's release-sbom runs the same command",
-        "Upload SBOM to release": PUBLISHES,
+        "Say why GitHub refused the tag": SAYS,
     },
     "publish-crates": {
         "Verify crates.io readiness": "ci.yml's package-crate packages and builds every crate",
         "Publish to crates.io": PUBLISHES,
     },
     "publish-pypi": {"List wheels": SAYS},
+    "ready-to-publish": {"Say what happens now": SAYS},
+    "publish-fips-npm": {
+        "Check the npm publish credential": "asks the registry",
+        "Publish to npm": PUBLISHES + "; fips-packages.yml packs and installs the same file",
+    },
+    "publish-fips-nuget": {"Publish to NuGet": PUBLISHES},
     "publish-npm": {
         "List package contents": SAYS,
         "Check the npm publish credential": PUBLISHES,
@@ -254,35 +264,39 @@ NOT_RUN = {
     },
     "publish-kotlin": {
         "Build & install Java binding to local Maven repo": JAVA,
+        "See whether this version is published already": "asks the registry",
         "Publish to Maven Central Portal (released automatically)": PUBLISHES
         + "; bindings.yml's linux-jvm publishes to a local repository",
         "Notice — published to Maven Central": SAYS,
     },
     "publish-scala": {
         "Build & install Java binding to local Maven repo": JAVA,
+        "See whether this version is published already": "asks the registry",
         "Publish to Maven Central (sbt ci-release)": PUBLISHES
         + "; bindings.yml's linux-jvm publishes to a local repository",
     },
     "publish-clojure": {
         "Check the Clojars group is registered": "asks the registry about the account",
         "Build & install Java binding to local Maven repo": JAVA,
+        "See whether this version is published already": "asks the registry",
         "Deploy to Clojars": PUBLISHES + "; bindings.yml's linux-jvm builds the jar",
     },
     "publish-php-split": {"Push the split and the release tag": PUBLISHES},
+    "verify-packagist": {"Check Packagist holds this release": "asks the registry"},
     "publish-elixir": {
         "Build cdylib (shipped binding feature set)": "bindings.yml's native-lib builds the same",
+        "See whether this version is published already": "asks the registry",
         "Publish package to Hex.pm": PUBLISHES + "; bindings.yml builds and compiles the package",
     },
     "publish-dart": {
-        "pub get": "bindings.yml's linux-native runs the same command",
         "Check pub.dev has the package and not this version": "asks the registry",
         "Publish to pub.dev": PUBLISHES + "; bindings.yml's linux-native does the dry run",
     },
     "package-cocoapods": {
         "Build static libs for both macOS arches": "bindings.yml's mac-native builds them",
-        "Validate podspec (structural lint; no Trunk account needed)": "downloads the release; "
+        "Validate podspec (structural lint; no Trunk account needed)": "installs a tool; "
         "release-packages reads the podspec and links the framework instead",
-        "Upload xcframework zip + podspec to the release": PUBLISHES,
+        "The pod carries both license texts": "test_check_artifact_licenses.py covers the script",
         "Notice — how to consume (no Trunk)": SAYS,
     },
 }

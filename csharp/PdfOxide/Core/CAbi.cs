@@ -192,7 +192,7 @@ namespace PdfOxide.Core
             try
             {
                 for (int i = 0; i < headers.Length; i++)
-                    headerPtrs[i] = Marshal.StringToCoTaskMemUTF8(headers[i] ?? string.Empty);
+                    headerPtrs[i] = StringMarshaler.ToCoTaskMem(headers[i]);
 
                 fixed (IntPtr* hp = headerPtrs)
                 fixed (float* wp = widths)
@@ -243,7 +243,7 @@ namespace PdfOxide.Core
             try
             {
                 for (int i = 0; i < layers.Length; i++)
-                    layerPtrs[i] = Marshal.StringToCoTaskMemUTF8(layers[i] ?? string.Empty);
+                    layerPtrs[i] = StringMarshaler.ToCoTaskMem(layers[i]);
 
                 fixed (IntPtr* lp = layerPtrs)
                 {

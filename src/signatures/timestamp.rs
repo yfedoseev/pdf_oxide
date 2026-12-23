@@ -148,7 +148,9 @@ impl Timestamp {
     /// Returns `Ok(true)` when the TSA's signer crypto and the
     /// `messageDigest` attribute both pass. Returns `Ok(false)` when a
     /// crypto check fails (tampered token or wrong key). Returns `Err` when
-    /// the token is not CMS-wrapped or uses an unsupported algorithm.
+    /// the token is not CMS-wrapped, uses an unsupported algorithm, or is
+    /// signed with a certificate that is not a time-stamping one: such a
+    /// token is no time stamp, whoever signed it.
     pub fn verify(&self) -> Result<bool> {
         use cms::content_info::ContentInfo;
         use cms::signed_data::SignedData;
@@ -181,7 +183,10 @@ impl Timestamp {
         let tst_bytes = econtent.value().to_vec();
 
         match super::cms_verify::verify_signer_detached(&self.token_bytes, &tst_bytes) {
-            Ok(super::cms_verify::SignerVerify::Valid) => Ok(true),
+            Ok(super::cms_verify::SignerVerify::Valid) if signed_by_a_tsa(&sd) => Ok(true),
+            Ok(super::cms_verify::SignerVerify::Valid) => Err(Error::InvalidPdf(
+                "timestamp token is signed with a certificate that is not for time stamping".into(),
+            )),
             Ok(super::cms_verify::SignerVerify::Invalid) => Ok(false),
             Ok(super::cms_verify::SignerVerify::Unknown) => Err(Error::InvalidPdf(
                 "timestamp TSA uses an algorithm not yet supported by the verifier".into(),
@@ -189,6 +194,26 @@ impl Timestamp {
             Err(e) => Err(e),
         }
     }
+}
+
+/// Whether the token's signer may issue time stamps: its certificate has one
+/// extended key usage, `id-kp-timeStamping`, and marks it critical (RFC 3161
+/// §2.3).
+fn signed_by_a_tsa(sd: &SignedData) -> bool {
+    use cms::cert::x509::ext::pkix::ExtendedKeyUsage;
+    let Some(signer) = sd.signer_infos.0.iter().next() else {
+        return false;
+    };
+    super::cms_verify::find_signer_certificate(sd, signer)
+        .and_then(|cert| {
+            cert.tbs_certificate()
+                .get_extension::<ExtendedKeyUsage>()
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|(critical, usage)| {
+            critical && usage.0 == [der::oid::db::rfc5280::ID_KP_TIME_STAMPING]
+        })
 }
 
 /// Try to decode `bytes` as a full CMS-wrapped TimeStampToken. Returns
@@ -213,7 +238,7 @@ fn hex_upper(bytes: &[u8]) -> String {
 /// A throwaway TSA for the tests below (shared with the integration tests).
 #[cfg(test)]
 #[path = "../../tests/common/time_stamp_token.rs"]
-mod token_builder;
+pub(crate) mod token_builder;
 
 #[cfg(test)]
 #[path = "_tests/timestamp__tests.rs"]

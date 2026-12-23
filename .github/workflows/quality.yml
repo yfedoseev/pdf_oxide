@@ -404,8 +404,7 @@ jobs:
           node-version: '22'
       - name: Install dependencies
         working-directory: js
-        # No package-lock.json is kept, so npm ci has nothing to install from.
-        run: npm install --ignore-scripts
+        run: npm ci --ignore-scripts
       - name: Unused files, exports and dependencies
         working-directory: js
         continue-on-error: true
@@ -790,6 +789,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Wait for the owner's approval of a Dependabot update
+        # A person who starts only this job again has started no check either.
+        if: ${{ github.triggering_actor == 'dependabot[bot]' || needs.changes.result == 'skipped' }}
+        run: |
+          echo "::error::nothing was built: approve the pull request to start the checks"
+          exit 1
       - name: Fail when any job failed or was cancelled
         env:
           NEEDS: ${{ toJSON(needs) }}

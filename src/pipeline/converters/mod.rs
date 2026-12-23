@@ -3972,6 +3972,11 @@ pub(crate) fn hyphenated_words_drawn_mid_line<'a>(
             continue;
         }
         let token_count = span.text.split_whitespace().count();
+        // Only a word inside the run asks for the gap before it, and a run of
+        // two words has none inside.
+        if token_count < 3 && !span.text.contains('-') {
+            continue;
+        }
         let gaps = word_gap_widths(span);
         for (k, token) in span.text.split_whitespace().enumerate() {
             let t = token.trim_matches(|c: char| !c.is_alphanumeric());
@@ -5024,6 +5029,19 @@ pub(crate) struct PageRhythm {
     /// leftmost start and the farthest end among the lines that start within
     /// four sizes of it.
     columns: Vec<(f32, f32)>,
+    /// For each line that opens with a short piece set off from the rest, as a
+    /// marker is (`4.`, `(a)`), where the rest begins.
+    hangs: Vec<Option<f32>>,
+    /// The rhythm of each column of text set apart from the ones beside it,
+    /// with its left and right edge, where the page has none of its own (on
+    /// columns set row by row every row holds a gutter) or a wide one.
+    beside: Vec<(f32, f32, PageRhythm)>,
+    /// The stretches of text (baseline, left, right) that run over an edge
+    /// of a column in `beside`: a footnote under the columns, a page number.
+    across: Vec<(f32, f32, f32)>,
+    /// Whether this is such a column, two in three of its lines starting at
+    /// their margin.
+    flush: bool,
 }
 
 impl PageRhythm {
@@ -5045,10 +5063,16 @@ impl PageRhythm {
             })
             .collect();
         runs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        Self::of_runs(&runs, true)
+    }
+
+    /// The rhythm of `runs` (baseline, left, right, size), highest first, and
+    /// where they have none, of the columns they stand in (`split`).
+    fn of_runs(runs: &[(f32, f32, f32, f32)], split: bool) -> Self {
         let mut lines: Vec<(f32, f32, f32)> = Vec::new();
         let mut size_of_line: Vec<f32> = Vec::new();
         let mut pieces_of_line: Vec<Vec<(f32, f32)>> = Vec::new();
-        for (y, x0, x1, size) in runs {
+        for &(y, x0, x1, size) in runs {
             match lines.last_mut() {
                 Some(l) if (l.0 - y).abs() <= 0.5 * size => {
                     l.1 = l.1.min(x0);
@@ -5137,16 +5161,187 @@ impl PageRhythm {
             let left = near.iter().map(|l| l.0).fold(f32::INFINITY, f32::min);
             of_bucket.insert(b, (left, right_edge));
         }
+        // Where the text after a marker begins: a first piece of three sizes or
+        // less, and a gap wider than a word space after it.
+        let hangs = pieces_of_line
+            .iter()
+            .zip(&size_of_line)
+            .map(|(pieces, size)| match pieces.as_slice() {
+                [(x0, x1), (text, _), ..] if x1 - x0 <= 3.0 * size && text - x1 >= 0.5 * size => {
+                    Some(*text)
+                },
+                _ => None,
+            })
+            .collect();
         let columns = lines
             .iter()
             .map(|l| of_bucket.get(&bucket(l.1)).copied().unwrap_or((l.1, l.2)))
             .collect();
+        // Nor does a page spaced wide speak for every column: one set double
+        // would join the paragraphs of the close-set column beside it.
+        let wide = pitch.is_some_and(|p| p > 1.5 * body);
+        let beside = if split && (drops.len() < 4 || wide) {
+            Self::columns_beside(runs, &pieces_of_line, &size_of_line)
+        } else {
+            Vec::new()
+        };
+        let across = if beside.is_empty() {
+            Vec::new()
+        } else {
+            lines
+                .iter()
+                .zip(pieces_of_line.iter().zip(&size_of_line))
+                .flat_map(|(line, (pieces, size))| {
+                    let over = |&(x0, x1): &(f32, f32)| {
+                        beside.iter().any(|&(left, right, _)| {
+                            x0 < right
+                                && x1 > left
+                                && Self::runs_over_an_edge(pieces, (x0, x1), (left, right), *size)
+                        })
+                    };
+                    let mut row = Self::stretches_of(pieces, *size);
+                    row.retain(over);
+                    row.into_iter().map(|(x0, x1)| (line.0, x0, x1))
+                })
+                .collect()
+        };
         Self {
             pitch,
             body,
             lines,
             columns,
+            hangs,
+            beside,
+            across,
+            flush: false,
         }
+    }
+
+    /// The stretches of text a row's `pieces` (sorted from the left) make:
+    /// those no more than two sizes apart are one.
+    fn stretches_of(pieces: &[(f32, f32)], size: f32) -> Vec<(f32, f32)> {
+        let mut row: Vec<(f32, f32)> = Vec::new();
+        for &(x0, x1) in pieces {
+            match row.last_mut() {
+                Some(last) if x0 - last.1 <= 2.0 * size => last.1 = last.1.max(x1),
+                _ => row.push((x0, x1)),
+            }
+        }
+        row
+    }
+
+    /// Whether the text of `stretch` runs over an edge of `column`: a piece of
+    /// it reaches past the edge, or to within a word space of it from outside.
+    /// The line of the next column stands farther off, over the gutter, though
+    /// a narrow gutter makes one stretch of the two.
+    fn runs_over_an_edge(
+        pieces: &[(f32, f32)],
+        stretch: (f32, f32),
+        column: (f32, f32),
+        size: f32,
+    ) -> bool {
+        let space = 0.8 * size;
+        // The stretch's own pieces, which stand together in the row.
+        let first = pieces.partition_point(|p| p.0 < stretch.0);
+        pieces[first..]
+            .iter()
+            .take_while(|p| p.0 <= stretch.1)
+            .any(|&(x0, x1)| {
+                (x0 < column.0 - 1.0 && x1 > column.0 - space)
+                    || (x1 > column.1 + 1.0 && x0 < column.1 + space)
+            })
+    }
+
+    /// The columns of running text the rows `pieces_of_line` (sorted from the
+    /// left) are cut into by gaps of more than two sizes, each with the rhythm
+    /// of its own lines. A column is kept where its lines are a paragraph's:
+    /// twelve sizes wide or more, two in three of them running to the column's
+    /// right edge and two in three of the drops between them alike, and eight
+    /// or more of them: a few labels under one another end alike by chance.
+    /// Cells and tick labels are narrower, or end where their words do.
+    fn columns_beside(
+        runs: &[(f32, f32, f32, f32)],
+        pieces_of_line: &[Vec<(f32, f32)>],
+        size_of_line: &[f32],
+    ) -> Vec<(f32, f32, PageRhythm)> {
+        // The stretches of the rows a gutter divides; a heading over all the
+        // columns is one stretch and names none.
+        let mut stretches: Vec<(f32, f32)> = Vec::new();
+        for (pieces, size) in pieces_of_line.iter().zip(size_of_line) {
+            let row = Self::stretches_of(pieces, *size);
+            if row.len() >= 2 {
+                stretches.extend(row);
+            }
+        }
+        stretches.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut columns: Vec<(f32, f32)> = Vec::new();
+        for (x0, x1) in stretches {
+            match columns.last_mut() {
+                Some(last) if x0 <= last.1 => last.1 = last.1.max(x1),
+                _ => columns.push((x0, x1)),
+            }
+        }
+        if columns.len() < 2 {
+            return Vec::new();
+        }
+        columns
+            .into_iter()
+            .filter_map(|(left, right)| {
+                let own: Vec<(f32, f32, f32, f32)> = runs
+                    .iter()
+                    .copied()
+                    .filter(|r| r.1 >= left - 1.0 && r.2 <= right + 1.0)
+                    .collect();
+                let mut rhythm = Self::of_runs(&own, false);
+                let (pitch, em) = (rhythm.pitch?, rhythm.body.max(1.0));
+                let drops: Vec<f32> = rhythm.lines.windows(2).map(|w| w[0].0 - w[1].0).collect();
+                let alike = drops
+                    .iter()
+                    .filter(|&&d| (d - pitch).abs() <= 0.1 * pitch)
+                    .count();
+                let full = rhythm
+                    .lines
+                    .iter()
+                    .filter(|l| l.2 >= right - 6.0 * em)
+                    .count();
+                let flush = rhythm
+                    .lines
+                    .iter()
+                    .zip(&rhythm.columns)
+                    .filter(|(l, column)| l.1 - column.0 <= 0.5 * em)
+                    .count();
+                rhythm.flush = flush * 3 >= rhythm.lines.len() * 2;
+                (rhythm.lines.len() >= 8
+                    && right - left >= 12.0 * em
+                    && alike * 3 >= drops.len() * 2
+                    && full * 3 >= rhythm.lines.len() * 2)
+                    .then_some((left, right, rhythm))
+            })
+            .collect()
+    }
+
+    /// The rhythm of the column `span` stands in, the page's own where it
+    /// stands in none, or in a line that runs over the column's edge.
+    fn around(&self, span: &TextSpan) -> &Self {
+        if self.beside.is_empty() {
+            return self;
+        }
+        let b = span.page_bbox();
+        let (left, right) = (b.x, b.x + b.width);
+        let near = 0.5 * span.font_size.max(1.0);
+        // Highest first, as the lines are.
+        let first = self.across.partition_point(|a| a.0 > b.y + near);
+        if self.across[first..]
+            .iter()
+            .take_while(|a| a.0 >= b.y - near)
+            .any(|&(_, x0, x1)| x0 <= left + 1.0 && right <= x1 + 1.0)
+        {
+            return self;
+        }
+        self.beside
+            .iter()
+            .find(|(left, right, _)| b.x >= left - 1.0 && b.x + b.width <= right + 1.0)
+            .map_or(self, |(_, _, rhythm)| rhythm)
     }
 
     /// Whether `size` is the page's body size: the pitch of the page's lines
@@ -5168,20 +5363,22 @@ impl PageRhythm {
     /// The gap, in points, past which two lines are two paragraphs: the font
     /// size's limit, or a margin over the page's own pitch when the lines
     /// themselves are set wider apart than that limit.
-    pub(crate) fn gap_limit(&self, line_height: f32, ratio: f32) -> f32 {
+    pub(crate) fn gap_limit(&self, line: &TextSpan, line_height: f32, ratio: f32) -> f32 {
         let limit = line_height * ratio;
-        match self.pitch {
-            Some(p) if p > limit && self.is_body_size(line_height) => p * 1.4,
+        let own = self.around(line);
+        match own.pitch {
+            Some(p) if p > limit && own.is_body_size(line_height) => p * 1.4,
             _ => limit,
         }
     }
 
     /// How far below the line before a wrapped line may stand: two sizes, or
     /// one and a half of the page's own pitch when that is more.
-    pub(crate) fn wrap_drop_limit(&self, font_size: f32) -> f32 {
+    pub(crate) fn wrap_drop_limit(&self, line: &TextSpan, font_size: f32) -> f32 {
         let limit = 2.0 * font_size;
-        match self.pitch {
-            Some(p) if self.is_body_size(font_size) => limit.max(1.5 * p),
+        let own = self.around(line);
+        match own.pitch {
+            Some(p) if own.is_body_size(font_size) => limit.max(1.5 * p),
             _ => limit,
         }
     }
@@ -5195,7 +5392,8 @@ impl PageRhythm {
         current: &TextSpan,
         previous: &TextSpan,
     ) -> bool {
-        let Some(pitch) = self.pitch else {
+        let own = self.around(previous);
+        let Some(pitch) = own.pitch else {
             return false;
         };
         // The number opens a line of its own, below the short line.
@@ -5222,12 +5420,12 @@ impl PageRhythm {
         {
             return false;
         }
-        let Some((at, _)) = self.line_at(prev.y, 0.5 * em) else {
+        let Some((at, _)) = own.line_at(prev.y, 0.5 * em) else {
             return false;
         };
         at > 0
-            && self.lines[at - 1].0 - self.lines[at].0 >= 1.5 * pitch
-            && self.lines[at].2 <= self.columns[at].1 - 4.0 * em
+            && own.lines[at - 1].0 - own.lines[at].0 >= 1.5 * pitch
+            && own.lines[at].2 <= own.columns[at].1 - 4.0 * em
     }
 
     /// Whether `current`, the first run of a line, opens a paragraph by its
@@ -5237,17 +5435,18 @@ impl PageRhythm {
     pub(crate) fn indent_opens(&self, current: &TextSpan, previous: &TextSpan) -> bool {
         let em = current.font_size.max(previous.font_size).max(1.0);
         let (cur, prev) = (current.page_bbox(), previous.page_bbox());
-        let Some((at, line)) = self.line_at(prev.y, 0.5 * em) else {
+        let own = self.around(previous);
+        let Some((at, line)) = own.line_at(prev.y, 0.5 * em) else {
             return false;
         };
         // The margin and the right edge of the column the line before is in.
-        let (left, right) = self.columns[at];
+        let (left, right) = own.columns[at];
         let indent = cur.x - left;
         // On a page whose lines are set wider apart than the paragraph limit,
         // each line used to be a paragraph of its own: a line that ends a
         // sentence short of the right edge still ends its paragraph, indent or
         // no. Elsewhere a paragraph that is not set apart is marked by indent.
-        let wide = self.pitch.is_some_and(|p| p > 1.5 * em) && self.is_body_size(em);
+        let wide = own.pitch.is_some_and(|p| p > 1.5 * em) && own.is_body_size(em);
         let (least, most) = if wide {
             (-0.5 * em, 12.0 * em)
         } else {
@@ -5273,11 +5472,43 @@ impl PageRhythm {
             .is_some_and(crate::text::sentence::ends_sentence);
         let short = line.2 <= right - 2.0 * em;
         let far_short = line.2 <= right - 6.0 * em;
+        // A line set under the text of the item over it, not under the
+        // item's marker, goes on with the item, whatever the line before
+        // ends with (`Inc.`), where its first word had no room left on that
+        // line. A word that had room was not wrapped: it opens a paragraph.
+        let hangs = own.hangs[at].is_some_and(|text| (cur.x - text).abs() <= 0.3 * em);
+        if hangs
+            && line.2
+                + 0.25 * em
+                + crate::structure::spatial_table_detector::first_word_width(current)
+                > right
+        {
+            return false;
+        }
         if wide {
             far_short || (short && ends_sentence)
         } else {
-            short && ends_sentence
+            // A full line ends a paragraph too: in a column of running text
+            // the indent alone marks the next one.
+            ends_sentence && (short || own.sets_first_lines_in(at, left, cur.y, em))
         }
+    }
+
+    /// Whether the line at `y`, set in from the margin `left` under the line
+    /// numbered `at`, is a paragraph's first line and not the wrap of a hanging
+    /// indent: in a column of flush lines, the line over `at` and the two
+    /// under the one set in stand at the margin. An entry's wrap has the next
+    /// entry's under it, a line further down.
+    fn sets_first_lines_in(&self, at: usize, left: f32, y: f32, em: f32) -> bool {
+        let at_margin = |l: &(f32, f32, f32)| (l.1 - left).abs() <= 0.5 * em;
+        let under = self.lines.partition_point(|l| l.0 >= y - 0.5 * em);
+        self.flush
+            && at > 0
+            && at_margin(&self.lines[at - 1])
+            && self
+                .lines
+                .get(under..under + 2)
+                .is_some_and(|two| two.iter().all(at_margin))
     }
 }
 
@@ -5829,10 +6060,11 @@ pub(crate) fn is_multi_level_number(label: &str) -> bool {
 }
 
 pub(crate) fn merge_key_value_pairs(text: &str) -> String {
-    merge_key_value_pairs_except(text, |_| false)
+    merge_label_and_value_lines(text, |line| line.into(), |_| false)
 }
 
-/// [`merge_key_value_pairs`], leaving apart a value line the converter knows
+/// [`merge_key_value_pairs`] of Markdown, whose lines are judged by what they
+/// show, without the escapes, leaving apart a value line the converter knows
 /// to stand apart (`keep_apart`): one it set below the line before by more
 /// than the text's line pitch, which is no value split from its label by
 /// reading order.
@@ -5840,10 +6072,41 @@ pub(crate) fn merge_key_value_pairs_except(
     text: &str,
     keep_apart: impl Fn(&str) -> bool,
 ) -> String {
+    merge_label_and_value_lines(text, without_markdown_escapes, keep_apart)
+}
+
+/// `line` without the backslashes that escape what follows them (CommonMark
+/// §2.4: an ASCII punctuation character).
+fn without_markdown_escapes(line: &str) -> std::borrow::Cow<'_, str> {
+    if !line.contains('\\') {
+        return line.into();
+    }
+    let mut shown = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match chars.peek() {
+            Some(&next) if c == '\\' && next.is_ascii_punctuation() => {
+                shown.push(next);
+                chars.next();
+            },
+            _ => shown.push(c),
+        }
+    }
+    shown.into()
+}
+
+/// Joins each value line to the label line above it, telling both by what
+/// `shown` gives for a line.
+fn merge_label_and_value_lines(
+    text: &str,
+    shown: impl Fn(&str) -> std::borrow::Cow<'_, str>,
+    keep_apart: impl Fn(&str) -> bool,
+) -> String {
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() < 2 {
         return text.to_string();
     }
+    let shown: Vec<_> = lines.iter().map(|line| shown(line)).collect();
 
     // Determine which lines are "value-only" lines that should merge upward.
     // A value line is short and starts with a digit, $, (, -, or similar
@@ -5917,7 +6180,7 @@ pub(crate) fn merge_key_value_pairs_except(
     let mut i = 0;
     while i < lines.len() {
         // Pattern 1: label immediately followed by value (no blank line)
-        if i + 1 < lines.len() && is_label_line(lines[i]) && is_value_line(lines[i + 1]) {
+        if i + 1 < lines.len() && is_label_line(&shown[i]) && is_value_line(&shown[i + 1]) {
             result.push_str(lines[i].trim_end());
             result.push(' ');
             result.push_str(lines[i + 1].trim_start());
@@ -5926,10 +6189,10 @@ pub(crate) fn merge_key_value_pairs_except(
         }
         // Pattern 2: label, blank line, value (paragraph break between them)
         else if i + 2 < lines.len()
-            && is_label_line(lines[i])
+            && is_label_line(&shown[i])
             && lines[i + 1].trim().is_empty()
-            && is_value_line(lines[i + 2])
-            && !keep_apart(lines[i + 2].trim())
+            && is_value_line(&shown[i + 2])
+            && !keep_apart(shown[i + 2].trim())
         {
             result.push_str(lines[i].trim_end());
             result.push(' ');

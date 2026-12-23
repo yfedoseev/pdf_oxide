@@ -37,7 +37,7 @@ pdf-oxide split report.pdf -o ./pages/         # Split into pages
 | `info` | Show PDF metadata, page count, and version |
 | `metadata` | Read and write PDF metadata fields |
 | `merge` | Combine multiple PDFs into one |
-| `split` | Split PDF into individual pages |
+| `split` | Split PDF into individual pages, or at its bookmarks with `--by-bookmarks` (a file already there is replaced only with `--force`) |
 | `compress` | Reduce PDF file size |
 | `encrypt` | Password-protect a PDF |
 | `decrypt` | Remove password from a PDF |

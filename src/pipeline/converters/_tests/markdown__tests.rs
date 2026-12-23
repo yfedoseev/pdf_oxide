@@ -696,7 +696,7 @@ fn test_tagged_notes_of_one_label_stay_two_footnotes_with_safe_names() {
         run("[1]\"", None, false, true),
     ];
     let refs: Vec<&OrderedTextSpan> = spans.iter().collect();
-    let plan = tagged_footnotes(&refs);
+    let plan = tagged_footnotes(&refs, write_note_run_markdown);
     // `[1]"` keeps only its identifier characters, `1`, which the first
     // note has: the second gets a name of its own.
     assert_eq!(plan.definitions, vec!["[^1]: First note.", "[^1_]: Second note."]);
@@ -723,7 +723,7 @@ fn test_a_tagged_note_no_reference_cites_stays_in_the_flow() {
         1,
     );
     note.layout.note = Some(3);
-    let plan = tagged_footnotes(&[&body, &note]);
+    let plan = tagged_footnotes(&[&body, &note], write_note_run_markdown);
     assert!(plan.definitions.is_empty() && plan.definition_spans.is_empty());
 }
 
@@ -743,7 +743,10 @@ fn test_a_label_printed_at_the_head_of_a_tagged_note_is_not_repeated() {
     };
     let spans = [run("1", None, true), run("1 The source.", Some(4), false)];
     let refs: Vec<&OrderedTextSpan> = spans.iter().collect();
-    assert_eq!(tagged_footnotes(&refs).definitions, vec!["[^1]: The source."]);
+    assert_eq!(
+        tagged_footnotes(&refs, write_note_run_markdown).definitions,
+        vec!["[^1]: The source."]
+    );
 }
 
 #[test]
@@ -779,7 +782,7 @@ fn test_a_link_in_a_tagged_note_stays_a_link() {
     link.link_uri = Some(std::sync::Arc::from("https://example.org/register"));
     let refs = [&cite, &lead, &link];
     assert_eq!(
-        tagged_footnotes(&refs).definitions,
+        tagged_footnotes(&refs, write_note_run_markdown).definitions,
         vec!["[^1]: See [the register](https://example.org/register)"]
     );
 }
@@ -808,7 +811,7 @@ fn cited_note(runs: &[(&str, f32, f32, f32, f32)]) -> Vec<String> {
         spans.push(s);
     }
     let refs: Vec<&OrderedTextSpan> = spans.iter().collect();
-    tagged_footnotes(&refs).definitions
+    tagged_footnotes(&refs, write_note_run_markdown).definitions
 }
 
 #[test]
@@ -895,7 +898,10 @@ fn test_vertical_note_runs_down_one_column_take_no_space() {
         spans.push(s);
     }
     let refs: Vec<&OrderedTextSpan> = spans.iter().collect();
-    assert_eq!(tagged_footnotes(&refs).definitions, vec!["[^1]: 縦書き"]);
+    assert_eq!(
+        tagged_footnotes(&refs, write_note_run_markdown).definitions,
+        vec!["[^1]: 縦書き"]
+    );
 }
 
 #[test]

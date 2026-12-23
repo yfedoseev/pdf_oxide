@@ -496,3 +496,76 @@ fn test_an_object_moved_into_an_object_stream_is_not_a_change() {
         }
     }
 }
+
+/// A signature added after the certification is allowed, and so is one that
+/// shows itself on the page; but one drawn over what the page says could
+/// change it, and nothing here can tell, so the file is not called intact.
+#[test]
+fn test_a_signature_drawn_over_the_certified_text_is_not_called_intact() {
+    let certified = {
+        let content = "BT /F1 12 Tf 20 100 Td (Pay 100) Tj ET 20 150 m 120 150 l S";
+        let page_text = format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len());
+        certify(&update(&form(""), &[(4, &page_text)]), FormFill)
+    };
+    let appearance = "<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Length 16 >>\nstream\n\
+                      1 g 0 0 1 1 re f\nendstream";
+    let signed_with = |rect: &str, ap: &str| {
+        let field = empty_signature_field(ap).replace("[0 0 0 0]", rect);
+        assert!(field.contains(rect), "{field}");
+        let grown = update(&certified, &[(61, appearance)]);
+        let grown = with_new_field(&grown, &field);
+        verdict(&sign_pdf_bytes(&grown, &credentials(), SignOptions::default()).expect("sign"))
+    };
+    let ap = "/AP << /N 61 0 R >>";
+    assert_eq!(signed_with("[0 0 0 0]", ""), Verdict::Intact);
+    assert_eq!(signed_with("[20 145 120 180]", ap), Verdict::Intact, "on the signature line");
+    assert_eq!(signed_with("[10 90 190 120]", ap), Verdict::Unknown, "over the text");
+}
+
+/// An annotation is on one page only (§12.5.2): a signature the certified file
+/// has on one page is not put on another, over what that one says.
+#[test]
+fn test_a_signature_field_put_on_a_second_page_breaks_the_certification() {
+    let ap = "/AP << /N 61 0 R >>";
+    let appearance = "<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Length 16 >>\nstream\n\
+                      1 g 0 0 1 1 re f\nendstream";
+    let field = empty_signature_field(ap).replace("[0 0 0 0]", "[20 145 120 180]");
+    let second = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>";
+    let two_pages = "<< /Type /Pages /Kids [3 0 R 60 0 R] /Count 2 >>";
+    let file = update(&form(""), &[(2, two_pages), (60, second), (61, appearance)]);
+    let certified = certify(&with_new_field(&file, &field), FormFill);
+    let sign = |file: &[u8]| {
+        verdict(&sign_pdf_bytes(file, &credentials(), SignOptions::default()).expect("sign"))
+    };
+    assert_eq!(sign(&certified), Verdict::Intact, "signed again as it is");
+    let page = second.replace(">>", "/Annots [100 0 R] >>");
+    let moved = update(&certified, &[(60, &page)]);
+    assert_eq!(sign(&moved), Verdict::CertificationBroken);
+}
+
+/// What a signature covers need not be text: the bars of a code, a field's
+/// value a reader draws itself, or the text of a page turned upside down.
+#[test]
+fn test_a_signature_over_bars_a_value_or_a_turned_page_is_not_called_intact() {
+    let appearance = "<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Length 16 >>\nstream\n\
+                      1 g 0 0 1 1 re f\nendstream";
+    let verdict_of = |content: &str, page: &str, rect: &str| {
+        let shown = format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len());
+        let turned = latest(&form(""), 3).replace("/MediaBox", &format!("{page} /MediaBox"));
+        let certified = certify(&update(&form(""), &[(3, &turned), (4, &shown)]), FormFill);
+        let field = empty_signature_field("/AP << /N 61 0 R >>").replace("[0 0 0 0]", rect);
+        let grown = with_new_field(&update(&certified, &[(61, appearance)]), &field);
+        verdict(&sign_pdf_bytes(&grown, &credentials(), SignOptions::default()).expect("sign"))
+    };
+    let bars = "0 g 40 100 2 30 re f 46 100 4 30 re f";
+    assert_eq!(verdict_of(bars, "", "[30 95 60 135]"), Verdict::Unknown, "over bars");
+    let ground = "0.9 g 20 90 150 50 re f 0 g 25 100 100 1 re f";
+    assert_eq!(verdict_of(ground, "", "[25 95 160 135]"), Verdict::Intact, "on its own box");
+    assert_eq!(verdict_of("", "", "[5 5 60 35]"), Verdict::Unknown, "over a field's value");
+    let upright = "BT /F1 12 Tf -1 0 0 -1 180 60 Tm (Pay 100) Tj ET";
+    assert_eq!(
+        verdict_of(upright, "/Rotate 180", "[100 40 190 75]"),
+        Verdict::Unknown,
+        "over text the turn makes upright"
+    );
+}

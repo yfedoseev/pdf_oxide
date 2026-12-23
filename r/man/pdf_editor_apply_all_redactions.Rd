@@ -2,7 +2,8 @@
 % Please edit documentation in R/pdf_oxide.R
 \name{pdf_editor_apply_all_redactions}
 \alias{pdf_editor_apply_all_redactions}
-\title{Apply all pending redactions across the whole document (burn them in).}
+\title{Mark every page's redactions to be applied on save: what they cover is removed
+from the file.}
 \usage{
 pdf_editor_apply_all_redactions(editor)
 }
@@ -10,5 +11,6 @@ pdf_editor_apply_all_redactions(editor)
 \item{editor}{A `pdfoxide_editor`.}
 }
 \description{
-Apply all pending redactions across the whole document (burn them in).
+Mark every page's redactions to be applied on save: what they cover is removed
+from the file.
 }

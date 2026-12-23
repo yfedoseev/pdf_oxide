@@ -44,7 +44,7 @@ pub fn run(
             std::fs::write(path, body.as_bytes())?;
             status!("Wrote {}", path.display());
         },
-        None => println!("{body}"),
+        None => println!("{}", super::for_stdout(&body)),
     }
     Ok(())
 }

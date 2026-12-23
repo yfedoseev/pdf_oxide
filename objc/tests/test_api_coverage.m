@@ -110,6 +110,40 @@ int main(void) {
             [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
         }
 
+        // ── strings with a NUL inside ────────────────────────────────────────
+        // The core reads a string up to its first NUL: one with a NUL inside is
+        // refused with the invalid-argument code, not cut there.
+        g_phase = "strings with a NUL inside";
+        {
+            NSString* cut = [NSString stringWithFormat:@"cut%Chere", (unichar)0];
+            err = nil;
+            CHECK([POXPdf fromText:cut error:&err] == nil && err.code == 1);
+            NSData* bytes = [[POXPdf fromText:@"text" error:nil] toBytesWithError:nil];
+            POXDocumentEditor* editor = [POXDocumentEditor openFromBytes:bytes
+                                                                   error:nil];
+            err = nil;
+            CHECK([editor saveEncryptedToBytesWithUserPassword:cut
+                                                 ownerPassword:@"owner"
+                                                         error:&err] == nil &&
+                  err.code == 1);
+            err = nil;
+            CHECK([editor saveEncryptedToBytesWithUserPassword:@"user"
+                                                 ownerPassword:cut
+                                                         error:&err] == nil &&
+                  err.code == 1);
+            NSString* path = [NSTemporaryDirectory()
+                stringByAppendingPathComponent:@"pdfoxide_objc_nul.pdf"];
+            NSString* longer =
+                [NSString stringWithFormat:@"%@%C.txt", path, (unichar)0];
+            err = nil;
+            CHECK(![[POXPdf fromText:@"text" error:nil] saveToPath:longer error:&err] &&
+                  err.code == 1);
+            CHECK(![[NSFileManager defaultManager] fileExistsAtPath:path]);
+            NSMutableData* withNul = [bytes mutableCopy];
+            [withNul appendBytes:"\n%\0\n" length:4];
+            CHECK([POXDocument openFromBytes:withNul error:&err] != nil);
+        }
+
         // ── Document open paths ──────────────────────────────────────────────
         g_phase = "Document open paths";
         POXDocument* doc = [POXDocument openFromBytes:samplePdf()

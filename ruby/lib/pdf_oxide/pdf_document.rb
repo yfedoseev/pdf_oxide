@@ -856,7 +856,7 @@ module PdfOxide
       # Build a NULL-terminated-string array (char *const *).
       names_ptr = ::FFI::Pointer::NULL
       unless names.empty?
-        str_ptrs = names.map { |n| ::FFI::MemoryPointer.from_string(n) }
+        str_ptrs = names.map { |n| StringMarshaller.to_c_string(n) }
         names_ptr = ::FFI::MemoryPointer.new(:pointer, str_ptrs.length)
         names_ptr.write_array_of_pointer(str_ptrs)
       end

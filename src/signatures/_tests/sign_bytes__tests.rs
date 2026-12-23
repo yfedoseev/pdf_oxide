@@ -46,7 +46,7 @@ fn test_sign_pdf_bytes_roundtrip() {
     let pdf = minimal_pdf();
     let creds = load_test_creds();
     let opts = SignOptions {
-        estimated_size: 4096,
+        estimated_size: 16384,
         ..Default::default()
     };
 
@@ -166,11 +166,20 @@ fn test_sign_pdf_bytes_pades_levels() {
     let pdf = minimal_pdf();
     let creds = load_test_creds();
     let mk_opts = || SignOptions {
-        estimated_size: 4096,
+        estimated_size: 16384,
         ..Default::default()
     };
-    let ts: &dyn Fn(&[u8]) -> Result<Vec<u8>> =
-        &|_sig| Ok(vec![0x30, 0x07, 0x02, 0x01, 0x01, 0x04, 0x02, b't', b's']);
+    let ts: &dyn Fn(&[u8]) -> Result<Vec<u8>> = &|sig| {
+        Ok(super::super::timestamp::token_builder::signed_token(
+            &creds.certificate,
+            &creds.private_key,
+            super::super::timestamp::token_builder::OID_CT_TSTINFO,
+            &super::super::timestamp::token_builder::tst_info(
+                super::super::timestamp::token_builder::ImprintHash::Sha256,
+                sig,
+            ),
+        ))
+    };
 
     // B-B: signs, verifies, and carries the ESS attribute.
     let bb = sign_pdf_bytes_pades(

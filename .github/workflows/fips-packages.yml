@@ -2,7 +2,7 @@ name: FIPS packages
 
 # Builds and tests every package of the FIPS variant and publishes none: the
 # Python wheels, the npm, NuGet and Go libraries, and the packed npm, NuGet and
-# Go packages. ci.yml calls it for pull requests and main, release-fips.yml for
+# Go packages. ci.yml calls it for pull requests and main, release.yml for
 # a release, so what is checked before the tag is what the tag builds.
 
 on:
@@ -18,6 +18,10 @@ on:
         type: boolean
         required: false
         default: true
+    outputs:
+      complete:
+        description: '"true" when every job here has passed; a job that got no machine is no failure to the caller'
+        value: ${{ jobs.complete.outputs.complete }}
 
 permissions:
   contents: read
@@ -186,7 +190,8 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: '11.0'
         run: |
-          uv tool install maturin
+          # The version uv.lock names.
+          uv tool install maturin==1.16.0
           # delocate/delvewheel bundle the aws-lc-fips shared library into the
           # wheel so it is self-contained (aws-lc-fips-sys builds a .dylib on
           # macOS and a .dll on Windows rather than a static archive).
@@ -220,6 +225,10 @@ jobs:
           uv venv
           uv pip install dist/*.whl
           uv run --no-sync python -c "import pdf_oxide; pre=pdf_oxide.crypto_active_provider(); assert pre=='rust-crypto (default, lazy)',pre; providers=pdf_oxide.crypto_available_providers(); assert 'aws-lc-rs' in providers,providers; pdf_oxide.crypto_use_fips(); assert pdf_oxide.crypto_active_provider()=='aws-lc-rs'; print('FIPS smoke test passed:',providers)"
+
+      - name: The wheel carries both license texts
+        shell: bash
+        run: python scripts/check_artifact_licenses.py dist
 
       - name: Upload artifact
         uses: ./.github/actions/upload-artifact-retry
@@ -353,6 +362,7 @@ jobs:
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 150
     strategy:
+      fail-fast: false
       matrix:
         include:
           # Both macOS targets on one machine: an account gets five at a time.
@@ -368,8 +378,8 @@ jobs:
   build-fips-npm-pack:
     name: Pack pdf-oxide-fips tarball
     needs: [build-fips-libs, build-fips-macos]
-    # Skipped, the macOS libraries are the calling run's.
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    # Without `macos`, those libraries are the calling run's.
+    if: ${{ !cancelled() && needs.build-fips-libs.result == 'success' && (needs.build-fips-macos.result == 'success' || !inputs.macos) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -420,7 +430,7 @@ jobs:
       - name: Build TypeScript
         working-directory: js
         run: |
-          npm install --ignore-scripts
+          npm ci --ignore-scripts
           npm run build:ts
 
       - name: Smoke-test on this runner
@@ -444,6 +454,7 @@ jobs:
           mkdir -p ../dist-npm
           npm pack --pack-destination ../dist-npm
           python3 ../scripts/check_glibc_floor.py ../dist-npm
+          python3 ../scripts/check_artifact_licenses.py ../dist-npm
 
       - name: Upload artifact
         uses: ./.github/actions/upload-artifact-retry
@@ -455,8 +466,8 @@ jobs:
   build-fips-nuget-pack:
     name: Pack PdfOxide.Fips NuGet package
     needs: [build-fips-libs, build-fips-macos]
-    # Skipped, the macOS libraries are the calling run's.
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    # Without `macos`, those libraries are the calling run's.
+    if: ${{ !cancelled() && needs.build-fips-libs.result == 'success' && (needs.build-fips-macos.result == 'success' || !inputs.macos) }}
     timeout-minutes: 90
     runs-on: ubuntu-latest
     steps:
@@ -511,6 +522,7 @@ jobs:
           python3 ../../scripts/check_nupkg_runtimes.py ../../dist-nuget \
             linux-x64 linux-arm64 osx-x64 osx-arm64 win-x64
           python3 ../../scripts/check_glibc_floor.py ../../dist-nuget
+          python3 ../../scripts/check_artifact_licenses.py ../../dist-nuget
 
       - name: Upload artifact
         uses: ./.github/actions/upload-artifact-retry
@@ -522,8 +534,8 @@ jobs:
   bundle-fips-go:
     name: Bundle go-fips submodule
     needs: [build-fips-libs, build-fips-macos]
-    # Skipped, the macOS libraries are the calling run's.
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    # Without `macos`, those libraries are the calling run's.
+    if: ${{ !cancelled() && needs.build-fips-libs.result == 'success' && (needs.build-fips-macos.result == 'success' || !inputs.macos) }}
     timeout-minutes: 90
     runs-on: ubuntu-latest
     steps:
@@ -617,3 +629,31 @@ jobs:
           name: pdf_oxide_fips-go-bundle
           path: pdf_oxide_fips-go-bundle.tar.gz
           retention-days: 30
+
+  # GitHub does not say what a call amounts to when one of its jobs got no
+  # machine, so a release asks for this answer besides the call's own.
+  complete:
+    name: Every FIPS package is packed
+    needs: [build-fips-python, build-fips-libs, build-fips-macos, build-fips-npm-pack, build-fips-nuget-pack, bundle-fips-go]
+    if: ${{ !cancelled() }}
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      complete: ${{ steps.complete.outputs.complete }}
+    steps:
+      - name: Ask every job for its success
+        id: complete
+        env:
+          MACOS: ${{ inputs.macos }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          missing=$(jq -r --arg macos "$MACOS" 'to_entries[]
+            | select(.value.result != "success")
+            | select(.key != "build-fips-macos" or $macos != "false" or .value.result != "skipped")
+            | "\(.key): \(.value.result)"' <<<"$NEEDS")
+          if [ -n "$missing" ]; then
+            echo "::error::not every FIPS package is packed: ${missing//$'\n'/, }"
+            exit 1
+          fi
+          echo "complete=true" >> "$GITHUB_OUTPUT"

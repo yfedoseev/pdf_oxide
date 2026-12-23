@@ -536,9 +536,9 @@ impl Table {
                 col_widths[col]
             };
             if colspan <= 1 && is_right_aligned[col] {
-                format!("{:>width$}", text, width = width)
+                pad_to(text, width, true)
             } else {
-                format!("{:<width$}", text, width = width)
+                pad_to(text, width, false)
             }
         };
         for (row, written) in placed.iter().zip(&by_lines) {
@@ -548,7 +548,7 @@ impl Table {
                     let mut next = 0;
                     for (k, &(col, cell)) in row.iter().enumerate() {
                         while next < col && next < effective_cols {
-                            cells_text.push(" ".repeat(col_widths[next]));
+                            cells_text.push(" ".repeat(col_widths[next].min(MAX_PADDED_WIDTH)));
                             next += 1;
                         }
                         let on_line = by_slot[k][slot].as_str();
@@ -572,7 +572,7 @@ impl Table {
             for &(col, cell) in row {
                 // Columns a cell from a row above covers are blank here.
                 while next < col && next < effective_cols {
-                    cells_text.push(" ".repeat(col_widths[next]));
+                    cells_text.push(" ".repeat(col_widths[next].min(MAX_PADDED_WIDTH)));
                     next += 1;
                 }
                 let text = cell.text.trim();
@@ -587,9 +587,9 @@ impl Table {
                         col_widths[col]
                     };
                     let formatted = if cell.colspan <= 1 && is_right_aligned[col] {
-                        format!("{:>width$}", text, width = width)
+                        pad_to(text, width, true)
                     } else {
-                        format!("{:<width$}", text, width = width)
+                        pad_to(text, width, false)
                     };
                     cells_text.push(formatted);
                 } else {
@@ -1311,6 +1311,7 @@ pub fn extract_table_on_page(
             cell.rowspan = cell.rowspan.min((rows - r) as u32).max(1);
         }
     }
+    bound_spans(&mut table.rows);
     drop_spans_that_unmake_the_grid(&mut table);
 
     Ok(table)
@@ -1681,6 +1682,61 @@ fn extract_cell(
     }
 
     Ok(cell)
+}
+
+/// The widest a column of a table is padded to in plain text. Wider cells are
+/// written whole; the cells above and below them line up no further. Every row
+/// padded to the widest cell of its column wrote one long cell's width once per
+/// row, and the formatting machinery refuses a width over 65,535.
+const MAX_PADDED_WIDTH: usize = 2_000;
+
+/// `text` padded with spaces to `width` characters, on its left if `right`.
+fn pad_to(text: &str, width: usize, right: bool) -> String {
+    let fill = " ".repeat(
+        width
+            .min(MAX_PADDED_WIDTH)
+            .saturating_sub(text.chars().count()),
+    );
+    if right {
+        fill + text
+    } else {
+        text.to_string() + &fill
+    }
+}
+
+/// The most columns the `/ColSpan`s and `/RowSpan`s of a table may make.
+const MAX_SPANNED_COLUMNS: usize = 1_000;
+
+/// Hold the spans of `rows` to a table of [`MAX_SPANNED_COLUMNS`]. Each is
+/// bounded where it is read, but not what they add up to — side by side in a
+/// row, or row under row where cells from above push the next aside — and
+/// every row is filled out to the widest. A cell always keeps its own column.
+fn bound_spans(rows: &mut [TableRow]) {
+    let mut covered: Vec<u32> = Vec::new();
+    for row in rows {
+        let mut col = 0;
+        for cell in &mut row.cells {
+            while covered.get(col).is_some_and(|&n| n > 0) {
+                col += 1;
+            }
+            let room = MAX_SPANNED_COLUMNS.saturating_sub(col);
+            if cell.colspan as usize > room.max(1) {
+                cell.colspan = u32::try_from(room.max(1)).unwrap_or(1);
+            }
+            if room == 0 {
+                cell.rowspan = cell.rowspan.min(1);
+            }
+            let end = col + cell.colspan.max(1) as usize;
+            if covered.len() < end {
+                covered.resize(end, 0);
+            }
+            covered[col..end].fill(cell.rowspan.max(1));
+            col = end;
+        }
+        for c in &mut covered {
+            *c = c.saturating_sub(1);
+        }
+    }
 }
 
 /// Recursively collect this element's marked-content references as

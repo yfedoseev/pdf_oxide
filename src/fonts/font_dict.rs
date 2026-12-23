@@ -987,6 +987,11 @@ pub(crate) fn wmode_from_predefined_cmap_name(name: &str) -> u8 {
 /// font dictionary without `/Widths`. `None` when `base_font` is not one of
 /// the fourteen, or the face has no metric for the code.
 pub(crate) fn standard14_width(base_font: &str, code: u8) -> Option<f32> {
+    // The Windows core faces borrow these metrics when they give no widths;
+    // they are not standard fonts the reader supplies.
+    if core_truetype_family(super::unicode_decode::strip_subset_tag(base_font)).is_some() {
+        return None;
+    }
     let font = FontInfo {
         base_font: base_font.to_string(),
         subtype: "Type1".to_string(),
@@ -1144,6 +1149,50 @@ impl<'a> PostNames<'a> {
     }
 }
 
+/// The `cfirst clast` ranges of one `/W` or `/W2` array (ISO 32000-1:2008
+/// §9.7.4.3), held to a number of CIDs in all: a font has 65,536, and an array
+/// repeating the whole range assigned them once per repeat.
+struct CidRanges {
+    left: usize,
+}
+
+impl Default for CidRanges {
+    fn default() -> Self {
+        // Every CID sixteen times over.
+        Self { left: 16 << 16 }
+    }
+}
+
+impl CidRanges {
+    /// The CIDs of `first..=last` that a font can have; `None` once the array
+    /// has assigned its share, and the rest of it is not read.
+    fn take(
+        &mut self,
+        first: i64,
+        last: i64,
+        base_font: &str,
+    ) -> Option<std::ops::RangeInclusive<u16>> {
+        let first = first.max(0);
+        let last = last.min(i64::from(u16::MAX));
+        let (Ok(start), Ok(end)) = (u16::try_from(first), u16::try_from(last)) else {
+            #[allow(clippy::reversed_empty_ranges)]
+            return Some(1..=0);
+        };
+        let count = usize::from(end)
+            .saturating_add(1)
+            .saturating_sub(start.into());
+        if count > self.left {
+            log::warn!(
+                "Font '{base_font}': its width ranges cover the font's CIDs many times over; \
+                 the rest of the array is not read"
+            );
+            return None;
+        }
+        self.left -= count;
+        Some(start..=end)
+    }
+}
+
 impl FontInfo {
     /// Get the TrueType cmap, lazily extracting it on first access.
     /// Returns `None` if the font is not TrueType or has no embedded data.
@@ -1293,12 +1342,18 @@ impl FontInfo {
             if gid >= face.number_of_glyphs() {
                 return None;
             }
+            if !super::outline_cost::face_glyph_is_affordable(&face, gid) {
+                return None;
+            }
             let _ = face.outline_glyph(ttf_parser::GlyphId(gid), &mut drawn);
             return Some(!drawn.0);
         }
         // A bare CFF program (`/FontFile3` of `/Type1C` or `/CIDFontType0C`)
         // is no sfnt; its charstring says whether the glyph marks anything.
         let table = ttf_parser::cff::Table::parse(data)?;
+        if !super::outline_cost::cff_glyph_is_affordable(data, gid) {
+            return None;
+        }
         match table.outline(ttf_parser::GlyphId(gid), &mut drawn) {
             Ok(_) | Err(ttf_parser::CFFError::ZeroBBox) => Some(!drawn.0),
             Err(_) => None,
@@ -1488,6 +1543,9 @@ impl FontInfo {
                 }
             }
             let mut out = extent([0.0, 1.0 / upem, 0.0]);
+            if !super::outline_cost::face_glyph_is_affordable(&face, gid) {
+                return None;
+            }
             face.outline_glyph(ttf_parser::GlyphId(gid), &mut out)?;
             out
         } else {
@@ -1509,6 +1567,9 @@ impl FontInfo {
             }
             let m = table.matrix();
             let mut out = extent([m.ky, m.sy, m.ty]);
+            if !super::outline_cost::cff_glyph_is_affordable(data, gid) {
+                return None;
+            }
             table.outline(ttf_parser::GlyphId(gid), &mut out).ok()?;
             out
         };
@@ -4137,11 +4198,12 @@ impl FontInfo {
         }
 
         let mut metrics: HashMap<u16, VerticalMetrics> = HashMap::new();
+        let mut ranges = CidRanges::default();
         let mut i = 0;
 
         while i < w2_array.len() {
             let cid_start = match &w2_array[i] {
-                Object::Integer(c) => *c as u16,
+                Object::Integer(c) => *c,
                 _ => {
                     log::warn!(
                         "Font '{}': /W2 array element {} is not an integer, skipping",
@@ -4186,9 +4248,9 @@ impl FontInfo {
                         // Compute CID with overflow detection BEFORE writing.
                         // saturating_add(emitted) would collapse every
                         // overflowing slot onto u16::MAX; instead we stop.
-                        let Some(cid) = (cid_start as u32).checked_add(emitted) else {
+                        let Some(cid) = cid_start.checked_add(i64::from(emitted)) else {
                             log::warn!(
-                                "Font '{}': /W2 Form A starting at CID {} overflowed u32 \
+                                "Font '{}': /W2 Form A starting at CID {} overflowed \
                                  at emitted offset {}; stopping",
                                 base_font,
                                 cid_start,
@@ -4196,7 +4258,7 @@ impl FontInfo {
                             );
                             break;
                         };
-                        if cid > u16::MAX as u32 {
+                        if cid > i64::from(u16::MAX) {
                             log::warn!(
                                 "Font '{}': /W2 Form A starting at CID {} would assign \
                                  beyond u16::MAX at emitted offset {}; stopping",
@@ -4208,7 +4270,10 @@ impl FontInfo {
                         }
                         match triple {
                             (Some(w1y), Some(v_x), Some(v_y)) => {
-                                metrics.insert(cid as u16, VerticalMetrics { w1y, v_x, v_y });
+                                // A CID below 0 is no glyph's.
+                                if let Ok(cid) = u16::try_from(cid) {
+                                    metrics.insert(cid, VerticalMetrics { w1y, v_x, v_y });
+                                }
                             },
                             _ => {
                                 log::warn!(
@@ -4227,7 +4292,7 @@ impl FontInfo {
                 },
                 Object::Integer(cid_end_int) => {
                     // Form B: c_first c_last w1y v_x v_y
-                    let cid_end = *cid_end_int as u16;
+                    let cid_end = *cid_end_int;
                     i += 1;
                     if i + 2 >= w2_array.len() {
                         log::warn!(
@@ -4258,7 +4323,10 @@ impl FontInfo {
                     };
                     i += 3;
                     let metric = VerticalMetrics { w1y, v_x, v_y };
-                    for cid in cid_start..=cid_end {
+                    let Some(cids) = ranges.take(cid_start, cid_end, base_font) else {
+                        break;
+                    };
+                    for cid in cids {
                         metrics.insert(cid, metric);
                     }
                 },
@@ -4318,12 +4386,13 @@ impl FontInfo {
 
         let mut widths: HashMap<u16, f32> =
             HashMap::with_capacity(Self::declared_cid_widths(w_array));
+        let mut ranges = CidRanges::default();
         let mut i = 0;
 
         while i < w_array.len() {
             // First element must be a CID (integer)
             let cid_start = match &w_array[i] {
-                Object::Integer(c) => *c as u16,
+                Object::Integer(c) => *c,
                 _ => {
                     log::warn!(
                         "Font '{}': /W array element {} is not an integer, skipping",
@@ -4352,14 +4421,17 @@ impl FontInfo {
                             Object::Real(w) => *w as f32,
                             _ => continue,
                         };
-                        let cid = cid_start.saturating_add(j as u16);
-                        widths.insert(cid, width);
+                        let cid = cid_start.saturating_add(i64::try_from(j).unwrap_or(i64::MAX));
+                        // Past the last CID a font has, no glyph takes it.
+                        if let Ok(cid) = u16::try_from(cid) {
+                            widths.insert(cid, width);
+                        }
                     }
                     i += 1;
                 },
                 Object::Integer(cid_end) => {
                     // Format: cfirst clast w
-                    let cid_end = *cid_end as u16;
+                    let cid_end = *cid_end;
                     i += 1;
 
                     if i >= w_array.len() {
@@ -4389,7 +4461,10 @@ impl FontInfo {
                     i += 1;
 
                     // Apply width to all CIDs in range
-                    for cid in cid_start..=cid_end {
+                    let Some(cids) = ranges.take(cid_start, cid_end, base_font) else {
+                        break;
+                    };
+                    for cid in cids {
                         widths.insert(cid, width);
                     }
                 },
@@ -5290,8 +5365,9 @@ impl FontInfo {
     /// Classify `base_font` against the Standard-14 set (ISO 32000-1 Annex D).
     /// `None` when the font is not one of the width-bearing standard families.
     fn classify_std14(&self) -> Option<Std14Flags> {
-        // A Type 3 font's name says nothing of its glyphs or metrics.
-        if self.subtype == "Type3" {
+        // A Type 3 font's name says nothing of its glyphs or metrics, and a
+        // composite font's widths are /W and /DW whatever its name (§9.7.4.3).
+        if matches!(self.subtype.as_str(), "Type3" | "Type0") {
             return None;
         }
         // F13 fix: use exact match against the canonical 14 standard PDF font names
@@ -5330,11 +5406,16 @@ impl FontInfo {
             "Symbol",
             "ZapfDingbats",
         ];
-        if !STANDARD_14.contains(&name) {
+        // The Windows core faces are drawn to the metrics of the standard
+        // ones, so one of them without `/Widths` is measured as its
+        // counterpart, as other readers do. The whole name must be one of
+        // theirs: `ArialNarrow` has other widths.
+        let core_family = core_truetype_family(name);
+        if core_family.is_none() && !STANDARD_14.contains(&name) {
             return None;
         }
         let is_times = name.starts_with("Times");
-        let is_helvetica = name.starts_with("Helvetica");
+        let is_helvetica = name.starts_with("Helvetica") || core_family == Some("Arial");
         let is_courier = name.starts_with("Courier");
 
         if !is_times && !is_helvetica && !is_courier {
@@ -6022,7 +6103,17 @@ impl FontInfo {
                     .and_then(|i| usize::try_from(i).ok())
                     .is_some_and(|i| i < w.len())
             });
-        if !covered && self.get_standard_font_width(0x20).is_none() {
+        // Nor is there one in a core TrueType font that gives widths and none
+        // for its space: such a subset has no space glyph either, and only a
+        // font without `/Widths` is measured as its standard counterpart.
+        if !covered
+            && (self.get_standard_font_width(0x20).is_none()
+                || (self.widths.is_some()
+                    && core_truetype_family(crate::fonts::unicode_decode::strip_subset_tag(
+                        &self.base_font,
+                    ))
+                    .is_some()))
+        {
             return 250.0;
         }
         let w = self.get_glyph_width(0x20);
@@ -6345,9 +6436,96 @@ impl FontInfo {
         let outer = DECODE_FLAGS.with(|g| g.replace(0));
         let result = self
             .char_to_unicode_uncached(char_code)
-            .map(|s| normalize_cjk_radical_forms(&s));
+            .map(|s| normalize_cjk_radical_forms(&s))
+            .map(|s| self.text_without_c1_controls(char_code, s));
         let flags = DECODE_FLAGS.with(|g| g.replace(outer));
         (result, flags)
+    }
+
+    /// `text` with no C1 control (U+0080 to U+009F) in it. One that means
+    /// nothing in this font ([`Self::meaning_of_c1`]) is U+FFFD.
+    fn text_without_c1_controls(&self, code: u32, text: String) -> String {
+        let is_c1 = |c: char| ('\u{80}'..='\u{9F}').contains(&c);
+        if !text.contains(is_c1) {
+            return text;
+        }
+        let mut unmapped = false;
+        let text = text
+            .chars()
+            .map(|c| {
+                if !is_c1(c) {
+                    return c;
+                }
+                self.meaning_of_c1(code, c).unwrap_or_else(|| {
+                    unmapped = true;
+                    '\u{FFFD}'
+                })
+            })
+            .collect();
+        if unmapped {
+            self.note_unmapped_code();
+        }
+        text
+    }
+
+    /// The character a C1 control in this font's mapping stands for: that of
+    /// WinAnsiEncoding's code ([`super::unicode_decode::win_ansi_for_c1`]).
+    /// The codes of a font of symbols are of its own encoding (§9.6.6.1), and
+    /// say nothing where that is not known. The Wingdings fonts and Webdings
+    /// show characters of their own here
+    /// ([`super::symbol_font_codes::wingdings_character`]).
+    ///
+    /// A font of symbols is known by a whole part of its name, so a subset
+    /// renamed `FF10_0_Symbol_00` is one and `Geosymbol` is not.
+    ///
+    /// Nor does a code `/Differences` names a picture at: the name replaces the
+    /// encoding's character there (§9.6.6.1, Table 114), and is none itself. A
+    /// name with a figure in it (`g146`) is a number given to the glyph, and
+    /// leaves the code as good a guess as any. A `/ToUnicode` entry for the
+    /// code comes before its name (§9.10.2).
+    ///
+    /// A code WinAnsiEncoding leaves unused shows a bullet (Annex D.2, note 3)
+    /// only where it is unused: not where `/Differences` puts a glyph on it.
+    fn meaning_of_c1(&self, code: u32, c: char) -> Option<char> {
+        let unread_name = u8::try_from(code)
+            .ok()
+            .and_then(|code| self.diff_glyph_names.get(&code))
+            .filter(|name| *name != ".notdef" && glyph_name_to_unicode_string(name).is_none());
+        let has_entry = || {
+            let cmap = self.to_unicode.as_ref().and_then(|c| c.get());
+            cmap.is_some_and(|cmap| cmap.get(&code).is_some())
+        };
+        let is_a_picture =
+            unread_name.is_some_and(|name| !name.bytes().any(|b| b.is_ascii_digit()));
+        if is_a_picture && !has_entry() {
+            return None;
+        }
+        let name = super::unicode_decode::strip_subset_tag(&self.base_font);
+        let named = |known: &[&str]| {
+            name.split([',', '-', ' ', '_'])
+                .any(|part| known.iter().any(|k| part.eq_ignore_ascii_case(k)))
+        };
+        if let Some(shown) = super::symbol_font_codes::wingdings_character(name, c) {
+            return Some(shown);
+        }
+        let unused = u8::try_from(u32::from(c))
+            .is_ok_and(|code| super::annex_d_names::win_ansi(code).is_none());
+        let of_symbols =
+            named(&["Symbol", "SymbolMT"]) || Self::base_font_name_is_zapf_dingbats(name);
+        (!of_symbols && !(unused && unread_name.is_some()))
+            .then(|| super::unicode_decode::win_ansi_for_c1(c))
+    }
+
+    /// The text of a code this font maps to no character
+    /// ([`super::unicode_decode::unmapped_code_text`]).
+    pub(crate) fn text_of_unmapped_code(&self, code: u32) -> String {
+        match char::from_u32(code).filter(|c| ('\u{80}'..='\u{9F}').contains(c)) {
+            Some(c) => self
+                .meaning_of_c1(code, c)
+                .unwrap_or('\u{FFFD}')
+                .to_string(),
+            None => super::unicode_decode::unmapped_code_text(code),
+        }
     }
 
     /// Mark the decode in progress as a CID read as a Unicode code point:
@@ -6939,7 +7117,7 @@ impl FontInfo {
                                 && glyph_name_to_unicode_string(name).is_none()
                         })
                     {
-                        self.note_simple_code(DECODE_COUNT_GUESSED);
+                        self.note_simple_code(DECODE_COUNT_GUESSED | DECODE_NAME_UNKNOWN);
                     }
                     log::debug!(
                         "Custom encoding: code 0x{:02X} → '{}' (U+{:04X})",
@@ -8632,6 +8810,10 @@ const DECODE_UNMAPPED: u8 = 2;
 /// read as a code point, or a code no method maps is shown as the code point
 /// it is): counted for the page's mapping, not reported.
 const DECODE_COUNT_GUESSED: u8 = 4;
+/// Of those, a code whose `/Differences` glyph name has no Unicode value: the
+/// base encoding's character may be another than the glyph shown, and that is
+/// reported.
+const DECODE_NAME_UNKNOWN: u8 = 8;
 
 /// What one extraction's decodes found out about a font's codes, for its
 /// report (see [`CidGuessScope`]).
@@ -8643,6 +8825,9 @@ pub(crate) struct CodeReport {
     pub glyph_ids: bool,
     /// Some code had no Unicode value from any method and gave U+FFFD.
     pub unmapped: bool,
+    /// Some code shown is a glyph `/Differences` names by a name with no
+    /// Unicode value, and gave the base encoding's character.
+    pub name_unknown: bool,
     /// How many codes shown had no Unicode value from any method.
     pub unmapped_codes: u32,
     /// How many codes shown were read as Unicode code points by guess.
@@ -8671,6 +8856,7 @@ fn record_decode_report(font: &FontInfo, flags: u8) {
             seen.guessed |= guessed;
             seen.glyph_ids |= glyph_ids;
             seen.unmapped |= flags & DECODE_UNMAPPED != 0;
+            seen.name_unknown |= flags & DECODE_NAME_UNKNOWN != 0;
             if flags & DECODE_UNMAPPED != 0 {
                 seen.unmapped_codes = seen.unmapped_codes.saturating_add(1);
             }
@@ -8900,16 +9086,23 @@ pub(crate) fn glyph_index_from_name(name: &str) -> Option<u16> {
     digits.parse().ok()
 }
 
-/// Resolve a glyph name to a Unicode string, handling names that stand for
-/// several characters.
-///
-/// Like `glyph_name_to_unicode`, and also, per the Adobe Glyph List
-/// specification section 2: the part of the name before its first period is
-/// split at underscores and each component maps on its own, the results
-/// concatenated (`f_f_i` → "ffi", `T_h.alt` → "Th"); a `uni` component may
-/// carry several groups of four hex digits (`uni00660069` → "fi"). A name
-/// any component of which has no mapping gives `None`: a partial reading
-/// would be a plausible but wrong text.
+/// The Windows core TrueType family a font name (without a subset tag) is one
+/// of the four faces of, in the spellings producers write: `Arial`,
+/// `ArialMT`, `Arial,Bold`, `Arial-BoldItalicMT`, `TimesNewRomanPS-BoldMT`.
+/// `None` for any other style word, which may name a face of other widths.
+fn core_truetype_family(name: &str) -> Option<&'static str> {
+    let (family, style) = name.split_once([',', '-']).unwrap_or((name, ""));
+    let style = style.strip_suffix("MT").unwrap_or(style);
+    if !matches!(style, "" | "Regular" | "Bold" | "Italic" | "BoldItalic") {
+        return None;
+    }
+    let family = family.strip_suffix("MT").unwrap_or(family);
+    let family = family.strip_suffix("PS").unwrap_or(family);
+    ["Arial", "TimesNewRoman", "CourierNew"]
+        .into_iter()
+        .find(|known| *known == family)
+}
+
 /// Whether a /BaseFont names a face of the Windows core TrueType families
 /// Arial, Times New Roman or Courier New, past any subset tag and the style
 /// after a comma or hyphen (`TimesNewRoman,Bold`, `ArialMT`,
@@ -8922,6 +9115,16 @@ fn names_a_core_truetype_face(base_font: &str) -> bool {
     matches!(family, "Arial" | "TimesNewRoman" | "CourierNew")
 }
 
+/// Resolve a glyph name to a Unicode string, handling names that stand for
+/// several characters.
+///
+/// Like `glyph_name_to_unicode`, and also, per the Adobe Glyph List
+/// specification section 2: the part of the name before its first period is
+/// split at underscores and each component maps on its own, the results
+/// concatenated (`f_f_i` → "ffi", `T_h.alt` → "Th"); a `uni` component may
+/// carry several groups of four hex digits (`uni00660069` → "fi"). A name
+/// any component of which has no mapping gives `None`: a partial reading
+/// would be a plausible but wrong text.
 pub(crate) fn glyph_name_to_unicode_string(glyph_name: &str) -> Option<String> {
     // Try single char lookup first
     if let Some(ch) = glyph_name_to_unicode(glyph_name) {

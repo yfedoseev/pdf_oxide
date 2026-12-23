@@ -78,7 +78,12 @@ module PdfOxide
     # Wrap every public instance method `klass` defines itself. Those named in
     # `shared` (all of them, when `shared` is `:all_but`, except those named in
     # `exclusive`) take the object's lock shared; the rest take it alone.
+    #
+    # `dup` and `clone` are undefined: a copy would be a second owner of the
+    # handle, and Ruby copies the finalizer that frees it too. Raising from
+    # `initialize_copy` would be too late, as the finalizer is copied first.
     def self.wrap(klass, shared: [], exclusive: [])
+      klass.undef_method(:dup, :clone)
       methods = klass.public_instance_methods(false) - %i[lock_for_handle with_handle with_shared_handle]
       shared_methods = shared == :all_but ? methods - exclusive : shared
       guard = ::Module.new do

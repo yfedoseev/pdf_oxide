@@ -67,7 +67,7 @@ runs:
 
     - name: Run Python tests
       shell: bash
-      run: uv run pytest tests/test_python.py -v
+      run: uv run pytest tests/test_python*.py -v
 
     - name: Smoke-test Python bindings
       if: ${{ inputs.suite == 'full' }}

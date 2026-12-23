@@ -1941,7 +1941,7 @@ pub extern "C" fn document_editor_convert_to_pdf_a(
             },
         };
         let editor = handle_mut(handle);
-        match convert_to_pdf_a(editor.source_mut(), pdf_level) {
+        match editor.convert_edited(|doc| convert_to_pdf_a(doc, pdf_level)) {
             Ok(_) => {
                 set_error(error_code, ERR_SUCCESS);
                 0
@@ -2076,7 +2076,8 @@ pub extern "C" fn document_editor_embed_file(
     })
 }
 
-/// Apply redactions on a single page (burn them in).
+/// Mark a page's redactions to be applied on save: what they cover is removed
+/// from the file.
 #[no_mangle]
 pub extern "C" fn document_editor_apply_page_redactions(
     handle: *mut DocumentEditor,
@@ -2102,7 +2103,7 @@ pub extern "C" fn document_editor_apply_page_redactions(
     })
 }
 
-/// Apply all pending redactions across the entire document.
+/// Mark every page's redactions to be applied on save.
 #[no_mangle]
 pub extern "C" fn document_editor_apply_all_redactions(
     handle: *mut DocumentEditor,

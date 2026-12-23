@@ -139,3 +139,112 @@ fn test_nonsymbolic_font_with_3_1_maps_the_code_by_its_unicode_value() {
     );
     assert_painted_wide(page(&f, NONSYMBOLIC, "/Encoding /WinAnsiEncoding", &[0x92]));
 }
+
+/// A (3,1) subtable that maps some other character, so the code shown is one
+/// it does not cover.
+fn unicode_subtable_without_the_code() -> Subtable {
+    Subtable {
+        platform: 3,
+        encoding: 1,
+        map: vec![(0x005A, 1)],
+    }
+}
+
+#[test]
+fn test_nonsymbolic_code_missing_from_3_1_is_looked_up_in_1_0() {
+    let f = font(
+        &GLYPHS,
+        &[
+            Subtable {
+                platform: 1,
+                encoding: 0,
+                map: vec![(0x41, 2)],
+            },
+            unicode_subtable_without_the_code(),
+        ],
+    );
+    assert_painted_wide(page(&f, NONSYMBOLIC, "/Encoding /WinAnsiEncoding", b"A"));
+}
+
+/// `.notdef`, a narrow box named `Z`, and a wide one named by the test. The
+/// boxes of `.notdef` drawn once for each character of a code do not add up
+/// to the wide one.
+fn glyphs_with_a_wide(name: &'static str) -> [Glyph; 3] {
+    [
+        Glyph {
+            name: ".notdef",
+            ink: 100,
+        },
+        Glyph {
+            name: "Z",
+            ink: 150,
+        },
+        Glyph { name, ink: 600 },
+    ]
+}
+
+#[test]
+fn test_nonsymbolic_code_no_subtable_maps_is_looked_up_by_glyph_name() {
+    // §9.6.6.4: a glyph name the subtables lead to no glyph for is looked up
+    // in the program's `post` table. WinAnsi 0x80 is Euro.
+    let f = font(&glyphs_with_a_wide("Euro"), &[unicode_subtable_without_the_code()]);
+    assert_painted_wide(page(&f, NONSYMBOLIC, "/Encoding /WinAnsiEncoding", &[0x80]));
+}
+
+#[test]
+fn test_a_code_read_as_several_characters_is_drawn_once_by_its_glyph_name() {
+    let f = font(&glyphs_with_a_wide("ffi"), &[unicode_subtable_without_the_code()]);
+    let encoding = "/Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /ffi] >>";
+    assert_painted_wide(page(&f, NONSYMBOLIC, encoding, b"A"));
+}
+
+#[test]
+fn test_a_code_the_program_has_no_glyph_for_draws_its_notdef() {
+    let f = font(&glyphs_with_a_wide("Euro"), &[unicode_subtable_without_the_code()]);
+    let got = ink(page(&f, NONSYMBOLIC, "/Encoding /WinAnsiEncoding", b"A"));
+    let want = box_ink(100);
+    assert!(got.abs_diff(want) <= want / 10, "expected .notdef (~{want} px), got {got} px");
+}
+
+#[test]
+fn test_a_code_some_of_whose_characters_are_mapped_is_drawn_whole_and_once() {
+    // The code is read as `ffi`; the Unicode subtable maps one of the letters
+    // to the narrow glyph, which is not drawn beside the code's own.
+    for letter in [0x0066, 0x0069] {
+        let f = font(
+            &glyphs_with_a_wide("ffi"),
+            &[Subtable {
+                platform: 3,
+                encoding: 1,
+                map: vec![(letter, 1)],
+            }],
+        );
+        let encoding = "/Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /ffi] >>";
+        assert_painted_wide(page(&f, NONSYMBOLIC, encoding, b"A"));
+    }
+}
+
+#[test]
+fn test_an_accent_without_a_glyph_does_not_draw_its_letter_again() {
+    // Two codes, a letter and a combining accent; the program has the letter
+    // alone. What is added for the accent is at most its .notdef.
+    let f = font(
+        &glyphs_with_a_wide("e"),
+        &[
+            Subtable {
+                platform: 1,
+                encoding: 0,
+                map: vec![(0x65, 2)],
+            },
+            Subtable {
+                platform: 3,
+                encoding: 1,
+                map: vec![(0x65, 2)],
+            },
+        ],
+    );
+    let encoding = "/Encoding << /BaseEncoding /WinAnsiEncoding /Differences [66 /acutecomb] >>";
+    let got = ink(page(&f, NONSYMBOLIC, encoding, b"eB"));
+    let most = box_ink(600) + box_ink(100);
+    assert!(got <= most + most / 20, "expected at most {most} px, got {got} px");
+}

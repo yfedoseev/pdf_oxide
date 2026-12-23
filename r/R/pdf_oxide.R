@@ -698,14 +698,15 @@ pdf_editor_set_page_media_box <- function(editor, page, x, y, w, h) {
                   as.double(x), as.double(y), as.double(w), as.double(h)))
 }
 
-#' Apply all pending redactions across the whole document (burn them in).
+#' Mark every page's redactions to be applied on save: what they cover is removed
+#' from the file.
 #' @param editor A `pdfoxide_editor`.
 #' @export
 pdf_editor_apply_all_redactions <- function(editor) {
   invisible(.Call(C_r_editor_apply_all_redactions, editor))
 }
 
-#' Apply pending redactions on a single (0-based) page.
+#' Mark a (0-based) page's redactions to be applied on save.
 #' @param editor A `pdfoxide_editor`.
 #' @param page 0-based page index.
 #' @export

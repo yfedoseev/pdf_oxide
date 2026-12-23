@@ -10470,3 +10470,344 @@ fn test_merge_offset_semantic_space_suppression() {
     let text = &extractor.spans[0].text;
     assert!(!text.contains("  "), "Should not have double space, got: '{}'", text);
 }
+
+/// A subscript hangs under the base it is set at the end of (§9.4.4): where
+/// a fraction's numerator is put on the line, its subscript goes onto that
+/// line with it, and does not stay over it on the line above.
+#[test]
+fn test_a_subscript_goes_where_its_base_is_moved_to() {
+    let mut extractor = TextExtractor::new();
+    extractor.spans = vec![
+        snap_span("+", 236.6, 107.7, 7.8, 10.0, 0),
+        snap_span("\u{221a}", 247.8, 108.9, 6.5, 7.0, 1),
+        snap_span("n", 249.1, 112.3, 4.1, 7.0, 2),
+        snap_span("8", 253.2, 111.1, 3.4, 5.0, 3),
+        snap_span("6", 254.3, 103.1, 4.0, 7.0, 4),
+    ];
+    extractor.snap_superscript_baselines(&[]);
+    let (n, eight) = (&extractor.spans[2], &extractor.spans[3]);
+    assert_eq!(n.bbox.y, 107.7, "the numerator is on the line");
+    assert_eq!(eight.bbox.y, 107.7, "and its subscript with it");
+    assert!((eight.bbox.y + eight.snap_shift - 111.1).abs() < 0.01, "where it was drawn");
+}
+
+/// The limits of a sum set as an exponent, one over the other, stay where they
+/// were drawn when the sum is moved onto the line.
+#[test]
+fn test_a_stacked_pair_does_not_go_with_a_moved_base() {
+    let mut extractor = TextExtractor::new();
+    extractor.spans = vec![
+        snap_span("2", 100.0, 200.0, 6.0, 12.0, 0),
+        snap_span("S", 115.0, 206.0, 8.0, 8.0, 1),
+        snap_span("T", 124.0, 210.0, 4.0, 5.5, 2),
+        snap_span("t", 124.0, 204.0, 3.0, 5.5, 3),
+        snap_span("=1", 127.0, 204.0, 8.0, 5.5, 4),
+    ];
+    extractor.snap_superscript_baselines(&[]);
+    assert_eq!(extractor.spans[1].bbox.y, 200.0, "the sum is on the line");
+    assert_eq!([3, 4].map(|k| extractor.spans[k].bbox.y), [204.0; 2], "`t=1` is whole");
+}
+
+/// A numerator moved onto its line and joined with its index is still known
+/// to have been drawn over it.
+#[test]
+fn test_a_moved_letter_joined_with_its_index_keeps_where_it_was_drawn() {
+    let mut extractor = TextExtractor::new();
+    let mut letter = snap_span("f", 100.0, 200.0, 6.0, 7.0, 0);
+    let mut index = snap_span("i", 106.0, 200.0, 3.0, 5.0, 1);
+    (letter.snap_shift, index.snap_shift) = (4.0, 3.4);
+    extractor.spans = vec![letter, index];
+    extractor.merge_adjacent_spans();
+    let joined: Vec<_> = extractor
+        .spans
+        .iter()
+        .map(|s| (s.text.as_str(), s.snap_shift))
+        .collect();
+    assert_eq!(joined, [("fi", 4.0)]);
+}
+
+/// Words beside a figure that was itself set on another line are no script of
+/// the figure, and do not go with it; one piece of an exponent's numerator
+/// does not leave the others.
+#[test]
+fn test_words_beside_a_moved_figure_stay_where_they_were_set() {
+    let mut extractor = TextExtractor::new();
+    extractor.spans = vec![
+        snap_span("-----", 50.0, 200.0, 204.0, 24.0, 0),
+        snap_span("0", 259.0, 208.6, 10.4, 12.5, 1),
+        snap_span("Form fee paid", 272.0, 208.6, 65.0, 9.1, 2),
+    ];
+    extractor.snap_superscript_baselines(&[]);
+    assert_eq!(extractor.spans[2].bbox.y, 208.6, "the words");
+
+    let mut extractor = TextExtractor::new();
+    extractor.spans = vec![
+        snap_span("k", 100.0, 200.0, 5.8, 10.0, 0),
+        snap_span("-", 105.8, 204.1, 6.2, 7.0, 1),
+        snap_span("m", 113.2, 207.2, 4.4, 5.0, 2),
+        snap_span("+", 117.6, 207.2, 5.4, 5.0, 3),
+        snap_span("3", 123.0, 207.2, 3.4, 5.0, 4),
+        snap_span("8", 118.2, 201.7, 3.4, 5.0, 5),
+    ];
+    extractor.snap_superscript_baselines(&[]);
+    let y = |k: usize| extractor.spans[k].bbox.y;
+    assert_eq!([y(2), y(4)], [y(3); 2], "`m+3` is on one line");
+}
+
+/// A footnote's mark on a table's dot is a script of the dot: the dot stays
+/// on its row, and the mark is set on it.
+#[test]
+fn test_a_mark_on_a_large_bullet_leaves_the_bullet_on_its_row() {
+    // Raised to the dot's own height, and over it.
+    for raised in [206.0, 208.0] {
+        let mut extractor = TextExtractor::new();
+        extractor.spans = vec![
+            snap_span("Row label", 50.0, 200.0, 40.0, 9.0, 0),
+            snap_span("\u{25cf}", 150.0, 200.0, 10.0, 16.0, 1),
+            snap_span("1", 160.2, raised, 3.0, 6.0, 2),
+        ];
+        extractor.snap_superscript_baselines(&[]);
+        for s in &extractor.spans {
+            assert_eq!(s.bbox.y, 200.0, "{:?} is on the row, raised to {raised}", s.text);
+        }
+    }
+}
+
+/// Small print of another column that happens to stand at the mark's height
+/// does not make a line of the mark.
+#[test]
+fn test_small_print_across_the_page_makes_no_line_of_a_bullets_mark() {
+    for x in [20.0, 400.0] {
+        let mut extractor = TextExtractor::new();
+        extractor.spans = vec![
+            snap_span("Row label", 90.0, 200.0, 40.0, 9.0, 0),
+            snap_span("\u{25cf}", 150.0, 200.0, 10.0, 16.0, 1),
+            snap_span("1", 160.2, 206.0, 3.0, 6.0, 2),
+            snap_span("small print", x, 206.0, 30.0, 6.0, 3),
+        ];
+        extractor.snap_superscript_baselines(&[]);
+        let ys: Vec<f32> = extractor.spans.iter().map(|s| s.bbox.y).collect();
+        assert_eq!(ys, [200.0, 200.0, 200.0, 206.0], "small print at {x}");
+    }
+}
+
+/// A short item set tight against a large bullet is on the line of its row's
+/// label, not a script of the bullet: the bullet goes to the row.
+#[test]
+fn test_a_short_item_close_to_a_large_bullet_stays_on_its_row() {
+    let mut extractor = TextExtractor::new();
+    extractor.spans = vec![
+        snap_span("Row label", 10.0, 206.0, 40.0, 9.0, 0),
+        snap_span("\u{2022}", 57.0, 200.0, 8.0, 22.0, 1),
+        snap_span("Yes", 66.0, 206.0, 14.0, 9.0, 2),
+    ];
+    extractor.snap_superscript_baselines(&[]);
+    for s in &extractor.spans {
+        assert_eq!(s.bbox.y, 206.0, "{:?} is on the row", s.text);
+    }
+}
+
+/// A large bullet on the baseline of its own line stays there, though the
+/// line above is within its em too.
+#[test]
+fn test_a_large_bullet_on_its_lines_baseline_stays_on_it() {
+    for mark in ["\u{2022}", "\u{25a0}"] {
+        let mut extractor = TextExtractor::new();
+        extractor.spans = vec![
+            snap_span("the end of the item above", 70.0, 210.6, 100.0, 9.0, 0),
+            snap_span(mark, 57.0, 200.0, 8.0, 22.0, 1),
+            snap_span("the item of the bullet", 70.0, 200.0, 90.0, 9.0, 2),
+        ];
+        extractor.snap_superscript_baselines(&[]);
+        let ys: Vec<f32> = extractor.spans.iter().map(|s| s.bbox.y).collect();
+        assert_eq!(ys, [210.6, 200.0, 200.0], "{mark}");
+    }
+}
+
+/// The search for the base a run hangs under looks at bases within reach of
+/// their own size, not of the largest type on the page.
+#[test]
+fn test_one_huge_glyph_does_not_widen_every_search_for_a_base() {
+    let sizes = |k: usize| {
+        if k == 0 {
+            (0.0, 2000.0)
+        } else {
+            (k as f32 * 10.0, 8.0)
+        }
+    };
+    let order: Vec<usize> = (0..1000).collect();
+    let groups = SizeGroups::new(&order, sizes);
+    let mut out = Vec::new();
+    for k in 1..1000 {
+        groups.window_over(5.0, sizes(k).0 - 1.0, 0.5, f32::INFINITY, &mut out);
+        assert_eq!(out, [k]);
+    }
+}
+
+/// The limit under a sum in an exponent is one script though its letter and
+/// the rest of it are drawn apart: the rest goes where the letter goes.
+#[test]
+fn test_the_rest_of_a_limit_goes_with_its_first_letter() {
+    let mut extractor = TextExtractor::new();
+    extractor.spans = vec![
+        snap_span("q", 100.0, 200.0, 5.0, 11.0, 0),
+        snap_span("P", 105.0, 203.0, 9.0, 8.0, 1),
+        snap_span("m", 114.0, 208.0, 7.3, 6.0, 2),
+        snap_span("k", 114.0, 202.4, 2.7, 6.0, 3),
+        snap_span("=2", 116.7, 202.4, 9.2, 6.0, 4),
+        snap_span("the text beside it goes on", 140.0, 200.0, 120.0, 11.0, 5),
+    ];
+    extractor.snap_superscript_baselines(&[]);
+    let y = |k: usize| extractor.spans[k].bbox.y;
+    assert_eq!([y(1), y(3), y(4)], [200.0; 3], "the sum, its `k` and the `=2`");
+}
+
+/// An index with a script of its own: the script goes onto the line the
+/// index is set on, not onto the one the index left.
+#[test]
+fn test_the_script_of_a_script_goes_where_the_script_goes() {
+    let mut extractor = TextExtractor::new();
+    extractor.spans = vec![
+        snap_span("{", 100.0, 200.0, 5.0, 11.0, 0),
+        snap_span("B", 105.0, 200.8, 6.0, 8.0, 1),
+        snap_span("c", 111.4, 203.5, 3.0, 6.0, 2),
+        snap_span("}", 116.0, 200.0, 5.0, 11.0, 3),
+    ];
+    extractor.snap_superscript_baselines(&[]);
+    let y = |k: usize| extractor.spans[k].bbox.y;
+    assert_eq!(y(1), 200.0, "the `B`");
+    assert!((y(2) - 202.7).abs() < 0.01, "its `c` came down with it: {}", y(2));
+}
+
+/// The rest of a sum's lower limit joins its first letter, which is set with
+/// the sum on the line the sum is an exponent of.
+#[test]
+fn test_the_limit_of_a_sum_in_an_exponent_is_whole() {
+    let mut extractor = TextExtractor::new();
+    extractor.spans = vec![
+        snap_span("-", 100.0, 200.0, 9.3, 12.0, 0),
+        snap_span("P", 110.4, 205.0, 8.9, 8.0, 1),
+        snap_span("K", 119.4, 209.7, 5.8, 6.0, 2),
+        snap_span("k", 119.4, 203.7, 4.6, 6.0, 3),
+        snap_span("=2", 124.0, 203.7, 9.3, 6.0, 4),
+    ];
+    extractor.snap_superscript_baselines(&[]);
+    let y = |k: usize| extractor.spans[k].bbox.y;
+    assert_eq!(y(1), 200.0, "the sum");
+    assert_eq!(y(3), y(4), "`k=2`");
+}
+
+/// A base with one figure over it and the same figure under it (a squared
+/// quantity with an index of `2`) keeps both: they are put on its line at one
+/// place, and are not one figure painted twice.
+#[test]
+fn test_a_base_keeps_the_same_figure_over_and_under_it() {
+    let mut extractor = TextExtractor::new();
+    extractor.spans = vec![
+        snap_span("+", 481.0, 249.6, 7.2, 9.0, 0),
+        snap_span("d", 491.5, 255.4, 4.8, 9.0, 1),
+        snap_span("2", 496.2, 259.2, 3.7, 6.0, 2),
+        snap_span("2", 496.2, 253.8, 3.7, 6.0, 3),
+        snap_span("(t)", 500.4, 255.4, 10.0, 9.0, 4),
+    ];
+    extractor.snap_superscript_baselines(&[]);
+    extractor.sort_spans_by_reading_order();
+    extractor.deduplicate_overlapping_spans();
+    let twos = extractor.spans.iter().filter(|s| s.text == "2").count();
+    assert_eq!(twos, 2, "{:?}", extractor.spans);
+}
+
+/// Nor do two figures, or a letter over a sum that starts with it.
+#[test]
+fn test_scripts_over_and_under_a_base_are_no_overprint() {
+    for (over, under) in [("10", "10"), ("n", "n+1")] {
+        let mut extractor = TextExtractor::new();
+        extractor.spans = vec![
+            snap_span("d", 491.5, 255.4, 4.8, 9.0, 0),
+            snap_span(over, 496.2, 259.2, 7.4, 6.0, 1),
+            snap_span(under, 496.2, 254.9, 7.4, 6.0, 2),
+            snap_span("(t)", 505.4, 255.4, 10.0, 9.0, 3),
+        ];
+        extractor.snap_superscript_baselines(&[]);
+        extractor.sort_spans_by_reading_order();
+        extractor.deduplicate_overlapping_spans();
+        assert_eq!(extractor.spans.len(), 4, "{over} {under}: {:?}", extractor.spans);
+    }
+}
+
+/// `(T)` to the power `4δ₁−1`: the exponent goes on past its own subscript.
+#[test]
+fn test_an_exponent_goes_on_past_a_subscript_of_its_own() {
+    let mut extractor = TextExtractor::new();
+    extractor.spans = vec![
+        snap_span("T)", 262.0, 656.9, 13.3, 10.0, 0),
+        snap_span("4", 275.3, 661.0, 4.0, 7.0, 1),
+        snap_span("d", 279.3, 661.0, 3.6, 7.0, 2),
+        snap_span("1", 282.9, 660.0, 3.4, 5.0, 3),
+        snap_span("-", 286.8, 661.0, 6.2, 7.0, 4),
+        snap_span("1", 293.0, 661.0, 4.0, 7.0, 5),
+        snap_span("t", 297.5, 656.9, 4.4, 10.0, 6),
+    ];
+    extractor.snap_superscript_baselines(&[]);
+    for s in &extractor.spans {
+        assert!((s.bbox.y - 656.9).abs() < 1.5, "{:?} was left at {}", s.text, s.bbox.y);
+    }
+}
+
+/// A bullet in type three times its list's is read with the line its dot
+/// stands beside, not with a line of the item above that its em reaches too.
+#[test]
+fn test_a_large_bullet_is_read_with_the_line_its_dot_stands_beside() {
+    let mut extractor = TextExtractor::new();
+    extractor.spans = vec![
+        snap_span("Low volume", 68.0, 283.1, 60.0, 9.8, 0),
+        snap_span("goods", 68.0, 271.3, 40.0, 9.8, 1),
+        snap_span("Custom", 68.0, 256.6, 40.0, 9.8, 2),
+        snap_span("parts", 68.0, 244.9, 30.0, 9.8, 3),
+        snap_span("\u{2022}", 53.0, 249.6, 11.0, 29.3, 4),
+    ];
+    extractor.snap_superscript_baselines(&[]);
+    let drawn: Vec<f32> = extractor.spans.iter().map(|s| s.bbox.y).collect();
+    assert_eq!(drawn, [283.1, 271.3, 256.6, 244.9, 256.6]);
+    let (line, bullet) = (&extractor.spans[2], &extractor.spans[4]);
+    assert_eq!(bullet.bbox.height, line.bbox.height, "it is as tall as its line");
+
+    // An item of one short line, with no other line in the bullet's reach.
+    extractor.spans = vec![
+        snap_span("Motor", 68.0, 256.6, 28.0, 9.8, 0),
+        snap_span("\u{2022}", 53.0, 249.6, 11.0, 29.3, 1),
+    ];
+    extractor.snap_superscript_baselines(&[]);
+    let drawn: Vec<f32> = extractor.spans.iter().map(|s| s.bbox.y).collect();
+    assert_eq!(drawn, [256.6, 256.6]);
+
+    // An item whose line was drawn in kerned pieces.
+    extractor.spans = vec![
+        snap_span("T", 68.0, 256.6, 5.5, 9.8, 0),
+        snap_span("ailored", 73.0, 256.6, 13.0, 9.8, 1),
+        snap_span("motor", 88.0, 256.6, 28.0, 9.8, 2),
+        snap_span("\u{2022}", 53.0, 249.6, 11.0, 29.3, 3),
+    ];
+    extractor.snap_superscript_baselines(&[]);
+    let drawn: Vec<f32> = extractor.spans.iter().map(|s| s.bbox.y).collect();
+    assert_eq!(drawn, [256.6; 4]);
+}
+
+/// A script moved onto its base's line takes its own index with it: left where
+/// it was drawn, the index stood over the script, on a line of its own.
+#[test]
+fn test_the_index_of_a_moved_script_goes_with_it() {
+    let mut extractor = TextExtractor::new();
+    extractor.spans = vec![
+        snap_span("(", 393.9, 222.1, 3.0, 9.0, 0),
+        snap_span("M", 398.1, 226.0, 5.6, 6.1, 1),
+        snap_span(" ", 403.7, 226.0, 3.4, 6.4, 2),
+        snap_span("BH", 403.7, 224.9, 7.0, 5.0, 3),
+        snap_span("in", 420.0, 222.1, 8.0, 9.0, 4),
+    ];
+    extractor.snap_superscript_baselines(&[]);
+    let at: Vec<f32> = extractor.spans.iter().map(|s| s.bbox.y).collect();
+    assert_eq!(at, [222.1; 5]);
+    let drawn = extractor.spans[3].bbox.y + extractor.spans[3].snap_shift;
+    assert!((drawn - 224.9).abs() < 0.01);
+}

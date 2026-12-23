@@ -2,7 +2,7 @@
 % Please edit documentation in R/pdf_oxide.R
 \name{pdf_editor_apply_page_redactions}
 \alias{pdf_editor_apply_page_redactions}
-\title{Apply pending redactions on a single (0-based) page.}
+\title{Mark a (0-based) page's redactions to be applied on save.}
 \usage{
 pdf_editor_apply_page_redactions(editor, page)
 }
@@ -12,5 +12,5 @@ pdf_editor_apply_page_redactions(editor, page)
 \item{page}{0-based page index.}
 }
 \description{
-Apply pending redactions on a single (0-based) page.
+Mark a (0-based) page's redactions to be applied on save.
 }

@@ -178,3 +178,19 @@ fn bookmark_segment_json_wire_shape_is_frozen() {
         serde_json::from_str(&serde_json::to_string(&titled).unwrap()).unwrap();
     assert_eq!(back, titled);
 }
+
+/// A split that fails part of the way can be run again: the files it wrote
+/// are not there to be refused as another's.
+#[test]
+fn test_a_failed_split_leaves_none_of_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("a.pdf");
+    let parts = [
+        (first.clone(), b"one".to_vec()),
+        (dir.path().join("missing").join("b.pdf"), b"two".to_vec()),
+    ];
+    assert!(create_files(&parts).is_err());
+    assert!(!first.exists());
+    create_files(&parts[..1]).unwrap();
+    assert_eq!(std::fs::read(&first).unwrap(), b"one");
+}

@@ -1,6 +1,6 @@
 {
   "name": "pdf-oxide-wasm",
-  "version": "0.3.80",
+  "version": "0.3.81",
   "description": "The fastest WebAssembly PDF library — median 0.8 ms per document and 5× faster than the industry leaders on 3,830 conformance and regression PDFs, all of which pass. Zero-dependency for Node.js, browsers, and edge runtimes: text extraction, Markdown/HTML conversion, search, form filling, creation, and editing.",
   "license": "MIT OR Apache-2.0",
   "repository": {

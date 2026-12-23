@@ -150,6 +150,13 @@ fn eval_pdf_function_at_depth(
         return None;
     }
     if let Object::Array(arr) = func {
+        // Only where a function is asked for may an array of them stand
+        // (Table 78 and the like); its elements, and the `/Functions` of a
+        // stitching function (Table 41), are functions. Arrays of arrays
+        // multiplied the evaluations at every level.
+        if depth > 0 {
+            return None;
+        }
         // An array of n single-output functions, one per colour component.
         let entries = match prepared {
             PreparedFunction::Array(entries) if entries.len() == arr.len() => &entries[..],

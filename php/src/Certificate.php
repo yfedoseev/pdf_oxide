@@ -35,7 +35,7 @@ final class Certificate
         $ffi = Native::ffi();
         $err = Native::err();
         $buf = Native::bytes($data);
-        $handle = $ffi->pdf_certificate_load_from_bytes($buf, strlen($data), $password, FFI::addr($err));
+        $handle = $ffi->pdf_certificate_load_from_bytes($buf, strlen($data), Native::text($password), FFI::addr($err));
         Native::check($err, 'Certificate::load', Native::isNull($handle));
         return new self($handle);
     }
@@ -45,7 +45,7 @@ final class Certificate
     {
         $ffi = Native::ffi();
         $err = Native::err();
-        $handle = $ffi->pdf_certificate_load_from_pem($certPem, $keyPem, FFI::addr($err));
+        $handle = $ffi->pdf_certificate_load_from_pem(Native::text($certPem), Native::text($keyPem), FFI::addr($err));
         Native::check($err, 'Certificate::loadFromPem', Native::isNull($handle));
         return new self($handle);
     }
@@ -130,8 +130,8 @@ final class Certificate
             $buf,
             strlen($pdf),
             $this->getHandle(),
-            $reason,
-            $location,
+            Native::text($reason),
+            Native::text($location),
             FFI::addr($len),
             FFI::addr($err),
         );
@@ -152,6 +152,9 @@ final class Certificate
             $this->handle = null;
         }
     }
+
+    /** Not copyable: a copy would free the same native handle again. */
+    private function __clone() {}
 
     public function __destruct()
     {

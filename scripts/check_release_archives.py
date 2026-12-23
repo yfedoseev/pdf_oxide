@@ -32,7 +32,7 @@ LICENSE_FILES = ("LICENSE-MIT", "LICENSE-APACHE")
 # Step name -> why its archive need not carry the texts.
 EXEMPT = {
     "Zip pod source + xcframework as the release asset": (
-        "uploaded straight to the release, not collected into the artifacts the license job scans"
+        "objc/LICENSE holds both texts; the job checks the zip"
     ),
 }
 

@@ -214,6 +214,8 @@ lcov.info
 
 # Lock files for package managers
 package-lock.json
+# ... except the one the published npm package is built from
+!js/package-lock.json
 yarn.lock
 pnpm-lock.yaml
 

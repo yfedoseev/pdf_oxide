@@ -456,6 +456,34 @@ struct Judge<'a> {
     field_appearances: HashSet<u32>,
     /// The same for annotations that are not form fields.
     annotation_appearances: HashSet<u32>,
+    /// [`Self::pages_of_widgets`], found when it is first asked for.
+    widget_pages: std::cell::OnceCell<Option<HashMap<u32, Vec<usize>>>>,
+    /// [`Self::drawn_on`] of the pages asked about.
+    drawn_on_pages: std::cell::RefCell<HashMap<usize, Option<Vec<(Option<u32>, Drawn)>>>>,
+}
+
+/// Where something a page shows is.
+enum Drawn {
+    At(crate::geometry::Rect),
+    /// A filled rectangle: under all of a box, it is the ground the box is on.
+    Ground(crate::geometry::Rect),
+    Anywhere,
+}
+
+impl Drawn {
+    fn is_over(&self, rect: &crate::geometry::Rect) -> bool {
+        match self {
+            Self::At(there) => there.intersects(rect),
+            Self::Ground(there) => {
+                there.intersects(rect)
+                    && !(there.x <= rect.x
+                        && there.y <= rect.y
+                        && there.right() >= rect.right()
+                        && there.y + there.height >= rect.y + rect.height)
+            },
+            Self::Anywhere => true,
+        }
+    }
 }
 
 impl Judge<'_> {
@@ -521,12 +549,198 @@ impl Judge<'_> {
             .unwrap_or(false)
     }
 
+    /// What a new signature field's own drawing does to the page. Signing is
+    /// allowed and the field may be visible, but its appearance is painted
+    /// over the page: over text, an image or a drawing that was there, it can
+    /// change what the certified page says, which nothing here can judge.
+    /// Rules and boxes, which a signature line is made of, do not count.
+    ///
+    /// So a signature added on a scanned page, which is one image, is never
+    /// called permitted: only one put in a field the certified file has is.
+    fn new_signature_appearance(&self, id: u32) -> Changes {
+        let Some(rect) = self
+            .doc
+            .load_object(ObjectRef::new(id, 0))
+            .ok()
+            .and_then(|f| f.as_dict().map(|d| self.visible_rect(d)))
+        else {
+            return Changes::Unchecked;
+        };
+        let rect = match rect {
+            Ok(Some(rect)) => rect,
+            Ok(None) => return Changes::Permitted,
+            Err(()) => return Changes::Unchecked,
+        };
+        let Some(listed) = self.widget_pages.get_or_init(|| self.pages_of_widgets()) else {
+            return Changes::Unchecked;
+        };
+        let covers = |&index: &usize| {
+            let mut pages = self.drawn_on_pages.borrow_mut();
+            let drawn = pages.entry(index).or_insert_with(|| self.drawn_on(index));
+            drawn.as_ref().is_none_or(|drawn| {
+                drawn
+                    .iter()
+                    .any(|(owner, there)| *owner != Some(id) && there.is_over(&rect))
+            })
+        };
+        if listed.get(&id).into_iter().flatten().any(covers) {
+            Changes::Unchecked
+        } else {
+            Changes::Permitted
+        }
+    }
+
+    /// The pages whose `/Annots` list each annotation that is an object;
+    /// `None` when there are too many or one cannot be read.
+    fn pages_of_widgets(&self) -> Option<HashMap<u32, Vec<usize>>> {
+        const MAX_PAGES_SEARCHED: usize = 10_000;
+        let pages = self
+            .doc
+            .page_count()
+            .ok()
+            .filter(|&n| n <= MAX_PAGES_SEARCHED)?;
+        let mut listed: HashMap<u32, Vec<usize>> = HashMap::new();
+        for index in 0..pages {
+            for annot in self.annotations_on(index)? {
+                if let Some(r) = annot.as_reference() {
+                    listed.entry(r.id).or_default().push(index);
+                }
+            }
+        }
+        Some(listed)
+    }
+
+    /// The entries of page `index`'s `/Annots`; `None` for a page that
+    /// cannot be read.
+    fn annotations_on(&self, index: usize) -> Option<Vec<Object>> {
+        let page = self.doc.get_page(index).ok()?;
+        Some(
+            self.list_of(page.as_dict()?.get("Annots"))
+                .unwrap_or_default(),
+        )
+    }
+
+    /// A widget's `/Rect` when it shows anything: `None` for one of no area
+    /// or no appearance, an error for one that cannot be read.
+    fn visible_rect(
+        &self,
+        widget: &HashMap<String, Object>,
+    ) -> std::result::Result<Option<crate::geometry::Rect>, ()> {
+        // A field's value is shown without an appearance too: a reader makes
+        // one (`/NeedAppearances`, Table 218).
+        let value = widget.get("V").cloned().or_else(|| {
+            let field = self.doc.resolve_object(widget.get("Parent")?).ok()?;
+            field.as_dict()?.get("V").cloned()
+        });
+        let shows_value = value.is_some_and(|v| match self.doc.resolve_object(&v) {
+            Ok(Object::Null) => false,
+            // A signature without an appearance is an invisible one.
+            Ok(Object::Dictionary(_)) => false,
+            _ => true,
+        });
+        if !widget.contains_key("AP") && !shows_value {
+            return Ok(None);
+        }
+        let Some(rect) = widget.get("Rect") else {
+            return Ok(None);
+        };
+        let rect = self.doc.resolve_object(rect).map_err(|_| ())?;
+        let n = |o: &Object| o.as_integer().map(|v| v as f64).or_else(|| o.as_real());
+        let corners: Vec<f32> = rect
+            .as_array()
+            .ok_or(())?
+            .iter()
+            .filter_map(n)
+            .map(|v| v as f32)
+            .collect();
+        let [a, b, c, d] = corners[..] else {
+            return Err(());
+        };
+        Ok((a != c && b != d).then(|| crate::geometry::Rect::from_points(a, b, c, d)))
+    }
+
+    /// What page `index` shows: its text, images, drawings and annotations,
+    /// each of the last with its object number. `None` for a page that cannot
+    /// be read.
+    fn drawn_on(&self, index: usize) -> Option<Vec<(Option<u32>, Drawn)>> {
+        use crate::elements::PathOperation;
+        let chars = self.doc.extract_chars(index).ok()?;
+        let images = self.doc.page_image_handles(index).ok()?;
+        let paths = self.doc.extract_paths(index).ok()?;
+        let straight = |p: &crate::elements::PathContent| {
+            let mut at: Option<(f32, f32)> = None;
+            p.operations.iter().all(|op| match *op {
+                PathOperation::MoveTo(x, y) => {
+                    at = Some((x, y));
+                    true
+                },
+                PathOperation::LineTo(x, y) => {
+                    let level = at.is_some_and(|(px, py)| px == x || py == y);
+                    at = Some((x, y));
+                    level
+                },
+                PathOperation::Rectangle(..) | PathOperation::ClosePath => true,
+                _ => false,
+            })
+        };
+        // On a page turned upside down the characters are given where the
+        // reader sees them, or where the page has them: both are taken.
+        let turned = self
+            .doc
+            .get_page_rotation(index)
+            .unwrap_or(0)
+            .rem_euclid(360)
+            == 180;
+        let media = self.doc.get_page_media_box(index).ok();
+        let mirrored = |b: &crate::geometry::Rect| {
+            let (x0, y0, x1, y1) = media.filter(|_| turned)?;
+            Some(crate::geometry::Rect::new(
+                x0 + x1 - b.x - b.width,
+                y0 + y1 - b.y - b.height,
+                b.width,
+                b.height,
+            ))
+        };
+        let mut drawn = Vec::new();
+        for c in chars.iter().filter(|c| !c.char.is_whitespace()) {
+            drawn.push((None, Drawn::At(c.bbox)));
+            drawn.extend(mirrored(&c.bbox).map(|b| (None, Drawn::At(b))));
+        }
+        drawn.extend(images.iter().map(|i| (None, Drawn::At(i.bbox))));
+        for p in &paths {
+            // A rule, filled as a thin bar or stroked, and a frame.
+            let rule = p.fill_color.is_none() || p.bbox.height.abs() <= 2.0;
+            drawn.push((
+                None,
+                match straight(p) {
+                    true if rule => continue,
+                    // A bar of a chart or of a code, or the ground of a box.
+                    true => Drawn::Ground(p.bbox),
+                    false => Drawn::At(p.bbox),
+                },
+            ));
+        }
+        for annot in self.annotations_on(index)? {
+            let dict = self.doc.resolve_object(&annot).ok();
+            let Some(d) = dict.as_ref().and_then(|a| a.as_dict()) else {
+                continue;
+            };
+            let shown = match self.visible_rect(d) {
+                Ok(Some(rect)) => Drawn::At(rect),
+                Ok(None) => continue,
+                Err(()) => Drawn::Anywhere,
+            };
+            drawn.push((annot.as_reference().map(|r| r.id), shown));
+        }
+        Some(drawn)
+    }
+
     /// Whether the new field `id` may join the form.
     fn new_field_permitted(&self, id: u32) -> Changes {
-        if self.is_timestamp_field(id)
-            || (self.signing_allowed() && self.is_plain_signature_field(id))
-        {
+        if self.is_timestamp_field(id) {
             Changes::Permitted
+        } else if self.signing_allowed() && self.is_plain_signature_field(id) {
+            self.new_signature_appearance(id)
         } else {
             Changes::NotPermitted
         }
@@ -561,11 +775,14 @@ impl Judge<'_> {
         for (id, _) in new_ids.iter().filter(|e| !old_ids.contains(e)) {
             let added = if fields {
                 self.new_field_permitted(*id)
-            } else if self.is_timestamp_field(*id)
-                || (self.signing_allowed() && self.is_plain_signature_field(*id))
-                || self.annotating_allowed()
-            {
+            } else if self.is_timestamp_field(*id) || self.annotating_allowed() {
                 Changes::Permitted
+            } else if self.before.annotations.contains(id) {
+                // An annotation is on one page only (§12.5.2): one the
+                // certified file shows elsewhere is not shown here as well.
+                Changes::NotPermitted
+            } else if self.signing_allowed() && self.is_plain_signature_field(*id) {
+                self.new_signature_appearance(*id)
             } else {
                 Changes::NotPermitted
             };
@@ -984,6 +1201,8 @@ fn judge(
         existed,
         field_appearances,
         annotation_appearances,
+        widget_pages: Default::default(),
+        drawn_on_pages: Default::default(),
     };
 
     let mut verdict = Changes::Permitted;
@@ -996,7 +1215,8 @@ fn judge(
         match (old, new) {
             (Some(old), Some(new)) => {
                 let result = judge.existing_change(id, &old, &new);
-                if result == Changes::Permitted {
+                // What cannot be judged is not forbidden, nor is what it needs.
+                if result != Changes::NotPermitted {
                     if judge.before.dss_containers.contains(&id) {
                         dss_roots.push(new.clone());
                     } else {
@@ -1053,8 +1273,12 @@ fn judge(
             None
         };
         match role {
-            Some(Changes::Permitted) => permitted_roots.push(new),
-            Some(other) => verdict = verdict.worst(other),
+            Some(result) => {
+                if result != Changes::NotPermitted {
+                    permitted_roots.push(new);
+                }
+                verdict = verdict.worst(result);
+            },
             None => leftover.push((id, new)),
         }
     }

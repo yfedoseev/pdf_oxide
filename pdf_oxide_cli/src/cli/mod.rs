@@ -97,6 +97,7 @@ fn dispatch(
             bookmark_level,
             ignore_case,
             no_front_matter,
+            force,
         } => commands::split::run(
             file,
             pages,
@@ -107,6 +108,7 @@ fn dispatch(
             bookmark_level,
             ignore_case,
             no_front_matter,
+            force,
         ),
         Command::Create { ref file, ref from } => commands::create::run(file, from, output),
         Command::Compress { ref file } => commands::compress::run(file, output, password),

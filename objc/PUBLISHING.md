@@ -12,7 +12,7 @@ NOT build Rust, so the release CI job assembles the xcframework first.
 >
 > ```ruby
 > pod 'PdfOxide', :podspec =>
->   'https://github.com/yfedoseev/pdf_oxide/releases/download/v0.3.80/PdfOxide.podspec'
+>   'https://github.com/yfedoseev/pdf_oxide/releases/download/v0.3.81/PdfOxide.podspec'
 > ```
 >
 > CocoaPods downloads the podspec, reads its `:http` `source` (the zip), and
@@ -88,7 +88,7 @@ xcodebuild -create-xcframework \
 ```bash
 # Zip the objc/ tree (sources + Frameworks/PdfOxide.xcframework) so the entries
 # match the podspec's source_files / vendored_frameworks globs.
-zip -r "PdfOxide-objc-0.3.80.zip" objc \
+zip -r "PdfOxide-objc-0.3.81.zip" objc \
   -x 'objc/*.o' 'objc/test_api_coverage' 'objc/basic_extraction'
 
 # Structural lint (skips a full compile of the vendored binary framework).
@@ -96,7 +96,7 @@ pod spec lint objc/PdfOxide.podspec --allow-warnings || true
 
 # Upload BOTH the zip (the podspec's :http source) and the podspec itself
 # as release assets — no Trunk push.
-gh release upload "v0.3.80" "PdfOxide-objc-0.3.80.zip" objc/PdfOxide.podspec --clobber
+gh release upload "v0.3.81" "PdfOxide-objc-0.3.81.zip" objc/PdfOxide.podspec --clobber
 ```
 
 Notes:

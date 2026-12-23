@@ -13,8 +13,10 @@ pub mod column_thresholds;
 pub(crate) mod compact_spans;
 pub mod document_analyzer;
 pub mod font_stats;
+pub(crate) mod overdrawn;
 pub mod reading_order;
 pub mod region_classifier;
+pub(crate) mod side_by_side;
 pub mod text_block;
 pub(crate) mod whitespace_cover;
 

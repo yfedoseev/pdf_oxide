@@ -133,9 +133,9 @@ namespace PdfOxide.Core
             get
             {
                 ThrowIfDisposed();
-                bool valid = NativeMethods.pdf_certificate_is_valid(_handle, out int err);
+                int valid = NativeMethods.pdf_certificate_is_valid(_handle, out int err);
                 ExceptionMapper.ThrowIfError(err);
-                return valid;
+                return valid != 0;
             }
         }
 

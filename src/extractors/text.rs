@@ -14,7 +14,7 @@ use crate::content::operators::{Operator, TextElement};
 use crate::content::parse_and_execute_text_only;
 use crate::error::Result;
 use crate::extract_log_debug;
-use crate::fonts::unicode_decode::{unmapped_code_text, DecodePolicy, TextCharIter};
+use crate::fonts::unicode_decode::{DecodePolicy, TextCharIter};
 use crate::fonts::FontInfo;
 use crate::geometry::Rect;
 use crate::layout::text_block::{DEFAULT_ASCENT_EM, DEFAULT_DESCENT_EM};
@@ -3125,7 +3125,7 @@ impl TjBuffer {
                                 }
                             }
                         } else {
-                            let fb = unmapped_code_text(byte as u32);
+                            let fb = font.text_of_unmapped_code(byte as u32);
                             if fb != "\u{FFFD}" || preserve_unmapped_glyphs() {
                                 for ch in fb.chars() {
                                     if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
@@ -6346,8 +6346,10 @@ impl<'doc> TextExtractor<'doc> {
                 // Reference width: advance_width if known, else bbox.width,
                 // else the legacy cap (keeps behaviour for pathological
                 // inputs without advance metrics).
-                let ref_width = if ch.advance_width > 0.0 {
-                    ch.advance_width
+                // Its share along the page's x axis, which `x` is compared on.
+                let across = ch.advance_width * ch.rotation_degrees.to_radians().cos().abs();
+                let ref_width = if across > 1e-3 {
+                    across
                 } else if ch.bbox.width > 0.0 {
                     ch.bbox.width
                 } else {
@@ -6412,6 +6414,9 @@ impl<'doc> TextExtractor<'doc> {
         // How many ems of its own type a raised run beside a large glyph runs
         // when it is a line of text set beside it rather than its script.
         const LINE_BESIDE_INITIAL_EMS: f32 = 8.0;
+        // How far over its baseline the centre of a bullet's dot stands, in
+        // its em.
+        const BULLET_CENTRE_EM: f32 = 0.38;
         let n = self.spans.len();
         if n < 2 {
             return;
@@ -6489,6 +6494,9 @@ impl<'doc> TextExtractor<'doc> {
 
         // Each raised run's chosen base: (run, base, base baseline).
         let mut claims: Vec<(usize, usize, f32)> = Vec::new();
+        // Runs that hang under a base another run's claim would part them from.
+        let mut subscripts: Vec<(usize, usize)> = Vec::new();
+        let mut under_a_script: Vec<Option<usize>> = vec![None; n];
         for i in 0..n {
             let (sx, sy, _sw, sfs, srise, srot, _) = snapshot[i];
             if sfs <= 0.0 {
@@ -6498,6 +6506,9 @@ impl<'doc> TextExtractor<'doc> {
             // is what the base search below is keyed on: a superscript and its
             // base share a default baseline, and the rise is exactly the gap.
             let sy_default = sy - srise;
+            // The advances compared below run along the page's x only for
+            // upright text.
+            let upright = srot.abs() <= 0.5;
             // Find the closest base candidate (in Y) that satisfies
             // the super/subscript geometry. Pick the smallest |y_offset|
             // tie-breaker so a candidate sandwiched between two body
@@ -6574,7 +6585,7 @@ impl<'doc> TextExtractor<'doc> {
                 // where its base's advance ends (§9.4.4), so a glyph before
                 // that base (the `−` of `(−1)`) is not its base.
                 let abs_off = y_offset.abs();
-                let same_height = (abs_off - best_abs_offset).abs() <= 0.05 * sfs;
+                let same_height = upright && (abs_off - best_abs_offset).abs() <= 0.05 * sfs;
                 if (abs_off < best_abs_offset && !same_height)
                     || (same_height && dx.abs() < best_dx.abs())
                 {
@@ -6583,8 +6594,65 @@ impl<'doc> TextExtractor<'doc> {
                     best_base = Some((j, by));
                 }
             }
-            if let Some((j, by)) = best_base {
-                claims.push((i, j, by));
+            // A run that starts where a base ends and is lowered from that
+            // base's baseline by less than it stands over the claimed one's is
+            // a subscript of it: the index set of `I` beside a fraction's
+            // denominator is no exponent of the denominator. The base is
+            // of the other's size: a smaller one is a script itself, and
+            // goes where its own base does with all that hangs on it. A run
+            // with nothing under it to claim hangs on such a base of any size:
+            // the index of a script goes with the script.
+            // Each size of base is searched over its own reach, as above, so
+            // one glyph of huge type widens no small run's search; a run that
+            // claims a base looks no farther up than it stands over that one.
+            let (reach_em, at_most) = match best_base {
+                Some(_) => (f32::INFINITY, best_abs_offset - 0.1 * sfs),
+                None => (0.5, f32::INFINITY),
+            };
+            if upright {
+                let over = sy_default + 0.05 * sfs;
+                bases.window_over(sfs * 1.15, over, reach_em, at_most, &mut window);
+            } else {
+                window.clear();
+            }
+            let away = |k: usize| (sx - (snapshot[k].0 + snapshot[k].2)).abs();
+            // A run beside a script nearer than the base it claims is under
+            // that script (the limit of a sum in an exponent): the base's line
+            // is where both go, and what carries the run on goes with it.
+            under_a_script[i] = window.iter().copied().find(|&k| {
+                let (_, _, _, bfs, _, brot, _) = snapshot[k];
+                best_base.is_some()
+                    && k != i
+                    && (brot - srot).abs() <= 0.5
+                    && bfs > sfs * 1.15
+                    && away(k) <= 0.1 * sfs
+                    && away(k) < best_dx.abs()
+                    && !self.spans[k].text.trim().is_empty()
+            });
+            let lowered = window
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    let (bx, by, bw, bfs, _, brot, _) = snapshot[k];
+                    let dx = sx - (bx + bw);
+                    let nearer = match best_base {
+                        Some((j, _)) => {
+                            bfs >= 0.9 * snapshot[j].3 && dx.abs() + 0.1 * sfs < best_dx.abs()
+                        },
+                        None => by - sy_default <= 0.5 * bfs && dx <= bfs * 0.25,
+                    };
+                    k != i
+                        && (brot - srot).abs() <= 0.5
+                        && bfs > sfs * 1.15
+                        && dx >= -bfs * 0.25
+                        && nearer
+                        && !self.spans[k].text.trim().is_empty()
+                })
+                .min_by(|&a, &b| crate::utils::safe_float_cmp(away(a), away(b)));
+            match (lowered, best_base) {
+                (Some(k), _) => subscripts.push((i, k)),
+                (None, Some((j, by))) => claims.push((i, j, by)),
+                (None, None) => {},
             }
         }
         // A base claimed by runs stacked a line apart or more, from one left
@@ -6594,7 +6662,44 @@ impl<'doc> TextExtractor<'doc> {
         // scripts on one base stand within a line of each other. Those
         // lines keep their baselines.
         claims.sort_by_key(|c| c.1);
-        let mut rest_of_scripts: Vec<(usize, f32)> = Vec::new();
+        // Where the runs set beside no larger glyph stand, from the left, by
+        // the baseline, size and angle of their lines.
+        let line_key = |i: usize| {
+            let (_, y, _, fs, _, rot, _) = snapshot[i];
+            ((y * 4.0).round() as i64, (fs * 4.0).round() as i64, rot.round() as i64)
+        };
+        let mut claiming = vec![false; n];
+        for &(i, _, _) in &claims {
+            claiming[i] = true;
+        }
+        let mut lines_of_text: std::collections::HashMap<(i64, i64, i64), Vec<(f32, f32)>> =
+            std::collections::HashMap::new();
+        // From the left, so that each line's runs are too.
+        let mut from_left: Vec<usize> = (0..n).collect();
+        from_left.sort_by(|&a, &b| crate::utils::safe_float_cmp(snapshot[a].0, snapshot[b].0));
+        for i in from_left {
+            let (x, _, w, _, _, _, _) = snapshot[i];
+            if !claiming[i] && !self.spans[i].text.trim().is_empty() {
+                lines_of_text
+                    .entry(line_key(i))
+                    .or_default()
+                    .push((x, x + w));
+            }
+        }
+        // Whether such a run stands no farther than `reach` from `x0..x1`, on
+        // either side. Only the neighbours are looked at.
+        let text_beside = |key: &(i64, i64, i64), x0: f32, x1: f32, reach: f32| {
+            lines_of_text.get(key).is_some_and(|on_line| {
+                let next = on_line.partition_point(|r| r.0 < x0);
+                on_line.get(next).is_some_and(|r| r.0 - x1 <= reach)
+                    || next > 0 && x0 - on_line[next - 1].1 <= reach
+            })
+        };
+        let mut rest_of_scripts: Vec<(usize, usize, f32)> = Vec::new();
+        // The base each run was moved to the line of.
+        let mut moved_with: Vec<Option<usize>> = vec![None; n];
+        // The initials and marks set on the line beside them.
+        let mut initials: Vec<usize> = Vec::new();
         for group in claims.chunk_by(|a, b| a.1 == b.1) {
             let base_y = snapshot[group[0].1].1;
             // Only the raised claimants: a run on the base's own baseline
@@ -6645,9 +6750,32 @@ impl<'doc> TextExtractor<'doc> {
                         && fs < 0.5 * base_fs
                         && (w >= LINE_BESIDE_INITIAL_EMS * fs || set_off)
                 });
-            let lines_beside = (raised.len() >= 2 && highest - lowest >= smallest) || wide_line;
+            // Nor has a list's bullet a script: small type beside a large one,
+            // however short, is the line the bullet marks.
+            // A few glyphs set where the bullet's advance ends are its script
+            // all the same (a footnote's mark on a table's dot): a line stands
+            // a space off its bullet, or goes on within two of the bullet's
+            // ems on its baseline in the same type (a row's label before the
+            // bullet). Small type farther off is another cell's or column's.
+            let bullet_text = self.spans[group[0].1].text.trim();
+            let bullet = matches!(bullet_text, "·" | "∙")
+                || crate::pipeline::converters::is_bullet_span(bullet_text);
+            let its_script = |i: usize| {
+                let (x, _, w, fs, _, _, _) = snapshot[i];
+                let (y, size, rot) = line_key(i);
+                let (from, to) = (x.min(base_x), (x + w).max(base_x + base_w));
+                x - (base_x + base_w) < 0.25 * fs
+                    && !(y.saturating_sub(1)..=y.saturating_add(1))
+                        .any(|y| text_beside(&(y, size, rot), from, to, 2.0 * base_fs))
+                    && raised_line_extent(&snapshot, &by_order, &ys_sorted, i) < 3.0 * fs
+            };
+            let marks_a_line =
+                bullet && largest < 0.5 * base_fs && raised.iter().any(|&i| !its_script(i));
+            let lines_beside =
+                (raised.len() >= 2 && highest - lowest >= smallest) || wide_line || marks_a_line;
             // From one left edge in one size they are a drop cap's lines.
-            let one_edge = group.iter().all(|c| snapshot[c.0].0 - left <= smallest);
+            // Beside a bullet they can be the pieces its line was drawn in.
+            let one_edge = marks_a_line || group.iter().all(|c| snapshot[c.0].0 - left <= smallest);
             // And they begin where the initial ends, within an em of their
             // own type: a title set large beside a column the width of a
             // gutter away is no initial of that column, and is read as a line
@@ -6671,10 +6799,20 @@ impl<'doc> TextExtractor<'doc> {
                 let (_, by, _, bfs, _, _, _) = snapshot[group[0].1];
                 // Only the runs within the initial's height, from the same
                 // y-sorted index the base search uses: no rescan of the page.
-                let lo = ys_sorted.partition_point(|&y| y <= by);
+                // A bullet can stand on its own line's baseline already.
+                let own = if marks_a_line { 0.05 * bfs.abs() } else { 0.0 };
+                let lo = if marks_a_line {
+                    ys_sorted.partition_point(|&y| y < by - own)
+                } else {
+                    ys_sorted.partition_point(|&y| y <= by)
+                };
                 // A negative or non-finite size (a crafted `Tf`) leaves the
                 // window empty, never inverted.
                 let hi = ys_sorted.partition_point(|&y| y <= by + bfs * 0.75).max(lo);
+                // A bullet set in large type is the mark of the line its dot
+                // stands beside, about two fifths of its em over its baseline,
+                // not of the topmost line that em reaches.
+                let dot = by + BULLET_CENTRE_EM * bfs;
                 let first_line = by_order[lo..hi]
                     .iter()
                     .copied()
@@ -6682,13 +6820,22 @@ impl<'doc> TextExtractor<'doc> {
                     .filter(|&k| {
                         let (kx, ky, _, kfs, _, _, _) = snapshot[k];
                         (kx - left).abs() <= smallest
-                            && ky > by
+                            && (ky > by || marks_a_line && ky >= by - own)
                             && ky <= by + bfs * 0.75
                             && kfs <= largest * 1.15
+                            && (!marks_a_line || (ky - 0.25 * kfs..=ky + kfs).contains(&dot))
                     })
-                    .fold(None::<usize>, |top, k| match top {
-                        Some(t) if snapshot[t].1 >= snapshot[k].1 => Some(t),
-                        _ => Some(k),
+                    .fold(None::<usize>, |best, k| {
+                        // The line whose own middle is nearest the dot, for a
+                        // bullet; the topmost for an initial.
+                        let off = |k: usize| {
+                            (snapshot[k].1 + BULLET_CENTRE_EM * snapshot[k].3 - dot).abs()
+                        };
+                        match best {
+                            Some(t) if marks_a_line && off(t) <= off(k) => Some(t),
+                            Some(t) if !marks_a_line && snapshot[t].1 >= snapshot[k].1 => Some(t),
+                            _ => Some(k),
+                        }
                     });
                 // An initial letter is part of that line: it takes the
                 // line's size and line box as well as its baseline, and its
@@ -6710,6 +6857,7 @@ impl<'doc> TextExtractor<'doc> {
                     }
                     initial.snap_shift += initial.bbox.y - y;
                     initial.bbox.y = y;
+                    initials.push(group[0].1);
                     let letter = initial
                         .text
                         .chars()
@@ -6723,6 +6871,13 @@ impl<'doc> TextExtractor<'doc> {
                     // with still parts it from the line's first word.
                     let one_glyph =
                         initial.text.chars().filter(|c| c.is_alphanumeric()).count() == 1;
+                    // A bullet's em is mostly blank over and under its dot:
+                    // on its line it stands as tall as the line, not into
+                    // the lines above and the ones beside them in the next
+                    // column.
+                    if marks_a_line {
+                        initial.bbox.height = height;
+                    }
                     if letter && one_glyph {
                         initial.font_size = size;
                         initial.bbox.height = height;
@@ -6771,21 +6926,135 @@ impl<'doc> TextExtractor<'doc> {
                 let moved = &mut self.spans[i];
                 moved.snap_shift += moved.bbox.y - by;
                 moved.bbox.y = by;
-                rest_of_scripts.extend(self.rest_of_script(
-                    &snapshot,
-                    i,
-                    base,
-                    (&by_order, &ys_sorted),
-                ));
+                moved_with[i] = Some(base);
+                rest_of_scripts.extend(
+                    self.rest_of_script(&snapshot, i, base, (&by_order, &ys_sorted))
+                        .into_iter()
+                        .map(|(k, y)| (k, base, y)),
+                );
             }
         }
         // After every claim: a piece's own script claimed that piece's old place.
         // Claims go by base in drawing order, so the outermost script is first, and
         // it decides for a run that is also the rest of a script of its own.
-        for &(k, y) in rest_of_scripts.iter().rev() {
+        for &(k, base, y) in rest_of_scripts.iter().rev() {
             let moved = &mut self.spans[k];
             moved.snap_shift += moved.bbox.y - y;
             moved.bbox.y = y;
+            moved_with[k] = Some(base);
+        }
+        // What hangs on a base goes where the base went. A subscript goes onto
+        // the line its base was moved to (a numerator set on the line of its
+        // fraction), and the runs that carry it on with it (the `=1` of a
+        // limit drawn after its `i`): left where they were drawn they stood
+        // over the base, on the line above. A superscript was set on its
+        // base's old line and follows it on (the `c` over a `B` that is an
+        // index itself). A base is larger than its script, so in order of size
+        // every base stands where it stays before its scripts are asked. What
+        // stands under an initial or a bullet set on its first line is that
+        // paragraph's next line, and stays.
+        let mut under: Vec<Option<usize>> = vec![None; n];
+        for &(i, base) in &subscripts {
+            under[i] = Some(base);
+        }
+        let mut is_initial = vec![false; n];
+        for &k in &initials {
+            is_initial[k] = true;
+        }
+        let mut hanging: Vec<usize> = (0..n)
+            .filter(|&k| moved_with[k].or(under[k]).is_some())
+            .collect();
+        hanging.sort_by(|&a, &b| crate::utils::safe_float_cmp(snapshot[b].3, snapshot[a].3));
+        let stands_alone = |i: usize| {
+            let (x, y, w, fs, _, rot, _) = snapshot[i];
+            let touches = |k: Option<usize>| {
+                k.and_then(|k| snapshot.get(k))
+                    .is_some_and(|&(kx, ky, kw, kfs, _, krot, _)| {
+                        krot == rot
+                            && (kfs - fs).abs() <= 0.05 * fs
+                            && (ky - y).abs() <= 0.05 * fs
+                            && kx.max(x) - (kx + kw).min(x + w) <= 0.5 * fs
+                    })
+            };
+            w <= 4.0 * fs && !touches(i.checked_sub(1)) && !touches(Some(i + 1))
+        };
+        let is_stacked = |i: usize| {
+            let (x, y, w, fs, _, rot, _) = snapshot[i];
+            let fs = fs.max(0.0);
+            let band = |to: f32| ys_sorted.partition_point(|&at| at < to);
+            by_order[band(y - 1.5 * fs)..band(y + 1.5 * fs)]
+                .iter()
+                .any(|&k| {
+                    let (kx, ky, kw, kfs, _, krot, _) = snapshot[k];
+                    k != i
+                        && krot == rot
+                        && (kfs - fs).abs() <= 0.05 * fs
+                        && (ky - y).abs() >= 0.5 * fs
+                        && (kx + kw).min(x + w) - kx.max(x) >= 0.5 * kw.min(w)
+                        && kw.max(w) <= 4.0 * fs
+                })
+        };
+        for i in hanging {
+            let Some(base) = moved_with[i].or(under[i]) else {
+                continue;
+            };
+            let shift = self.spans[base].bbox.y - snapshot[base].1;
+            let claimed = moved_with[i].is_some();
+            // Under a script of the same base, and moved with it.
+            let of_a_script = claimed
+                && under_a_script[i].is_some_and(|k| {
+                    moved_with[k] == moved_with[i] && self.spans[k].bbox.y != snapshot[k].1
+                });
+            if is_initial[base] || shift == 0.0 && !of_a_script {
+                continue;
+            }
+            // A script of a script is a glyph or a few, alone on its baseline:
+            // words beside a figure, or one piece of a numerator, stay.
+            if claimed && !of_a_script && !stands_alone(i) {
+                continue;
+            }
+            // `1` over `6` in an exponent, the two limits of a sum: a glyph
+            // over or under another of its size is on neither's line.
+            let stacked = is_stacked(i);
+            if stacked && !claimed {
+                continue;
+            }
+            let set = |spans: &mut [TextSpan], k: usize, y: f32| {
+                spans[k].snap_shift += spans[k].bbox.y - y;
+                spans[k].bbox.y = y;
+            };
+            // One already set on the line stays there, and its rest joins it.
+            let y = if stacked {
+                self.spans[i].bbox.y
+            } else if claimed {
+                self.spans[i].bbox.y + shift
+            } else {
+                self.spans[base].bbox.y
+            };
+            if !claimed && self.spans[i].bbox.y != snapshot[i].1 {
+                continue;
+            }
+            set(&mut self.spans, i, y);
+            if claimed && !of_a_script {
+                continue;
+            }
+            let (x, sy, w, fs, _, rot, _) = snapshot[i];
+            let mut right = x + w;
+            for k in i + 1..n {
+                let (kx, ky, kw, kfs, _, krot, _) = snapshot[k];
+                let goes_on = krot == rot
+                    && (kfs - fs).abs() <= 0.05 * fs
+                    && (ky - sy).abs() <= 0.05 * fs
+                    && kx - right >= -0.25 * fs
+                    && kx - right <= 0.5 * fs
+                    && self.spans[k].bbox.y == ky
+                    && moved_with[k].is_none();
+                if !goes_on {
+                    break;
+                }
+                set(&mut self.spans, k, y);
+                right = kx + kw;
+            }
         }
     }
 
@@ -6985,7 +7254,10 @@ impl<'doc> TextExtractor<'doc> {
         while let Some(&(kx, ky, kw, kfs, _, krot, _)) = snapshot.get(next) {
             let adjacent = krot == prot && kx - right >= -0.25 * pfs && kx - right <= pfs;
             let piece = (kfs - pfs).abs() <= 0.05 * pfs && (ky - py).abs() <= 0.05 * pfs;
-            let its_script = kfs < 0.87 * pfs && ky > py && ky - py <= 0.5 * pfs;
+            // Raised over the pieces, or lowered from them by less than the
+            // lower one of a stack is (the `₁` of `4δ₁−1`).
+            let its_script = kfs < 0.87 * pfs
+                && (ky > py && ky - py <= 0.5 * pfs || ky < py && py - ky <= 0.35 * pfs);
             if !adjacent || !(piece || its_script || blank(next)) {
                 break;
             }
@@ -7425,7 +7697,10 @@ impl<'doc> TextExtractor<'doc> {
                 continue;
             }
             let em = a.font_size.max(b.font_size).max(1.0);
-            let same_baseline = (a.bbox.y - b.bbox.y).abs() <= em * 0.1;
+            // The baselines they were drawn on: `n` over and `n+1` under a
+            // base may since have been moved onto one line.
+            let drawn_y = |s: &TextSpan| s.bbox.y + s.snap_shift;
+            let same_baseline = (drawn_y(a) - drawn_y(b)).abs() <= em * 0.1;
             let width = if a.bbox.width > 0.0 { a.bbox.width } else { em };
             let same_origin = (a.bbox.x - b.bbox.x).abs() <= width * ORIGIN_TOLERANCE_RATIO;
             if same_baseline && same_origin {
@@ -7508,6 +7783,9 @@ impl<'doc> TextExtractor<'doc> {
         let mut geometric_skips = 0;
         let mut content_skips = 0;
         let mut prev_y_exact: Option<f32> = None;
+        // The baseline a run was painted on: of a base with the same figure
+        // over and under it, both are put on its line, at one place.
+        let drawn_y = |s: &TextSpan| s.bbox.y + s.snap_shift;
 
         for (index, span) in spans.iter().enumerate() {
             let y_rounded = span.bbox.y.round() as i32;
@@ -7531,7 +7809,7 @@ impl<'doc> TextExtractor<'doc> {
                 let threshold =
                     (per_glyph_width * Self::DEDUP_OVERLAP_RATIO).min(Self::DEDUP_OVERLAP_CAP_PT);
                 y_rounded == prev_y
-                    && prev_y_exact.is_some_and(|py: f32| (span.bbox.y - py).abs() < line_reach)
+                    && prev_y_exact.is_some_and(|py: f32| (drawn_y(span) - py).abs() < line_reach)
                     && (x - prev_x_val).abs() < threshold
                     && span.text == *prev_txt
                     && same_direction(span.rotation_degrees, prev_rotation)
@@ -7566,7 +7844,7 @@ impl<'doc> TextExtractor<'doc> {
                 };
                 seen_content.get(span.text.as_str()).is_some_and(|seen| {
                     seen.iter().any(|(prev_x_val, prev_y_val, prev_rot)| {
-                        (span.bbox.y - prev_y_val).abs() < line_reach
+                        (drawn_y(span) - prev_y_val).abs() < line_reach
                             && (span.bbox.x - prev_x_val).abs() < x_bar
                             && same_direction(span.rotation_degrees, *prev_rot)
                     })
@@ -7579,7 +7857,7 @@ impl<'doc> TextExtractor<'doc> {
                 content_skips += 1;
             } else {
                 prev_y_rounded = Some(y_rounded);
-                prev_y_exact = Some(span.bbox.y);
+                prev_y_exact = Some(drawn_y(span));
                 prev_x = Some(x);
                 prev_text = Some(index);
                 prev_rotation = span.rotation_degrees;
@@ -7590,7 +7868,7 @@ impl<'doc> TextExtractor<'doc> {
                 // the recent ones.
                 let at = seen_content.entry(span.text.as_str()).or_default();
                 if at.len() < MAX_TRACKED_POSITIONS {
-                    at.push((span.bbox.x, span.bbox.y, span.rotation_degrees));
+                    at.push((span.bbox.x, drawn_y(span), span.rotation_degrees));
                 }
                 keep[index] = true;
             }
@@ -7877,8 +8155,14 @@ impl<'doc> TextExtractor<'doc> {
             // §9.4.4 turns a run's advance and height with its text matrix, so
             // a quarter-turned run is tall and one line wide, and two
             // neighbouring rotated rows laid along x would overlap as one
-            // label drawn twice.
-            let b = span.page_bbox();
+            // label drawn twice. And where they were drawn: a figure over a
+            // base and the same under it may since stand on one line.
+            let drawn = |s: &TextSpan| {
+                let mut b = s.page_bbox();
+                b.y += s.snap_shift;
+                b
+            };
+            let b = drawn(&span);
             let cx = ((b.x + b.width * 0.5) / CELL).floor() as i32;
             let cy = ((b.y + b.height * 0.5) / CELL).floor() as i32;
             let mut is_dup = false;
@@ -7897,7 +8181,7 @@ impl<'doc> TextExtractor<'doc> {
                         {
                             continue;
                         }
-                        let other = &earlier.page_bbox();
+                        let other = &drawn(earlier);
                         // IoU — intersection over union. >= 0.7 means the
                         // two bboxes are almost the same rectangle, which is
                         // what stroke+fill produces.
@@ -8220,6 +8504,41 @@ impl<'doc> TextExtractor<'doc> {
             && !ink_in_gap()
     }
 
+    /// The runs `spans` were painted in, where one covers another.
+    pub(crate) fn painted_layers<S: std::borrow::Borrow<TextSpan>>(
+        spans: &[S],
+    ) -> Option<crate::layout::overdrawn::Layers> {
+        let pieces: Vec<crate::layout::overdrawn::Piece> = spans
+            .iter()
+            .map(std::borrow::Borrow::borrow)
+            .map(|s| {
+                // Where it was painted: a reading pass puts a superscript and
+                // the subscript under it on one row, and there they would
+                // stand over each other.
+                let mut bbox = match s.drawn_parts.as_slice() {
+                    [] => s.drawn_part_of_self().rect,
+                    _ => s.bbox,
+                };
+                if s.rotation_degrees != 0.0 || s.wmode != 0 {
+                    bbox.width = 0.0;
+                }
+                // Spaces paint nothing: a run set over to its place by them
+                // stands over nothing on the way there.
+                let (before, after) = s.advance_of_outer_spaces();
+                bbox.x += before;
+                bbox.width = (bbox.width - before - after).max(0.0);
+                crate::layout::overdrawn::Piece {
+                    bbox,
+                    sequence: s.sequence,
+                    size: s.font_size,
+                    text: &s.text,
+                    parts: &s.drawn_parts,
+                }
+            })
+            .collect();
+        crate::layout::overdrawn::of_page(&pieces)
+    }
+
     /// This matches the behavior of industry-standard PDF tools.
     fn merge_adjacent_spans(&mut self) {
         // The page's direction: a right-to-left line holding a word of
@@ -8233,7 +8552,18 @@ impl<'doc> TextExtractor<'doc> {
 
         // Take ownership of spans to avoid cloning during iteration
         let old_len = self.spans.len();
-        let spans = std::mem::take(&mut self.spans);
+        let mut spans = std::mem::take(&mut self.spans);
+        // Text painted over text of its line is read whole, after the text
+        // it covers, and is no part of the words it stands among.
+        let mut parted = Vec::new();
+        if let Some(layers) = Self::painted_layers(&spans) {
+            let order = layers.order();
+            parted = std::iter::once(false)
+                .chain(order.windows(2).map(|w| layers.part(w[0], w[1])))
+                .collect();
+            let mut given: Vec<Option<TextSpan>> = spans.into_iter().map(Some).collect();
+            spans = order.iter().filter_map(|&k| given[k].take()).collect();
+        }
         // Geometry of every drawn (non-whitespace) glyph run, captured
         // before the fold consumes the list. The decimal-merge branch below
         // needs it: a separator glyph between two digit runs — the comma of
@@ -8360,7 +8690,10 @@ impl<'doc> TextExtractor<'doc> {
             let rotation_compatible =
                 current.rotation_degrees == 0.0 && span.rotation_degrees == 0.0;
             let y_diff = (span.bbox.y - current.bbox.y).abs();
-            let same_line = y_diff < 1.0 && wmode_compatible && rotation_compatible;
+            let same_line = y_diff < 1.0
+                && wmode_compatible
+                && rotation_compatible
+                && !parted.get(span_idx).copied().unwrap_or(false);
 
             // Gap between end of current span and start of next span
             let current_end_x = current.bbox.x + current.bbox.width;
@@ -8970,9 +9303,15 @@ impl<'doc> TextExtractor<'doc> {
                 // A run moved by the superscript snap merged with one it did
                 // not move (a script glued to its base) was drawn on two
                 // baselines; the merged run keeps a shift only where both
-                // parts share it.
+                // parts share it, or where the part joined is a script of the
+                // run: `φi` stands where its `φ` was drawn.
                 if (current.snap_shift - span.snap_shift).abs() > 0.01 {
-                    current.snap_shift = 0.0;
+                    let script = |a: &TextSpan, b: &TextSpan| a.font_size < 0.87 * b.font_size;
+                    current.snap_shift = if script(&span, &current) {
+                        current.snap_shift
+                    } else {
+                        0.0
+                    };
                 }
                 // Extend bounding box to include both spans
                 let new_width = (span.bbox.x + span.bbox.width) - current.bbox.x;
@@ -11585,10 +11924,18 @@ impl<'doc> TextExtractor<'doc> {
                                 let fill_color_rgb = state.fill_color_rgb;
                                 let stroke_color_rgb = state.stroke_color_rgb;
                                 let render_mode = state.render_mode;
+                                let text_wmode = state.text_wmode;
 
                                 // Calculate effective font size (accounting for CTM and text matrix scaling)
                                 let combined = text_matrix.multiply(&ctm);
                                 let effective_font_size = font_size * combined.across_axis_scale();
+                                // The gap on the page, along the writing direction.
+                                let gap_advance = tx.abs()
+                                    * if text_wmode == 0 {
+                                        combined.a.hypot(combined.b)
+                                    } else {
+                                        combined.c.hypot(combined.d)
+                                    };
 
                                 // Get font for determining weight
                                 let font = font_name.as_ref().and_then(|name| self.fonts.get(name));
@@ -11652,8 +11999,8 @@ impl<'doc> TextExtractor<'doc> {
                                     origin_x: pos.x,
                                     origin_y: pos.y,
                                     rotation_degrees,
-                                    advance_width: tx.abs(),
-                                    rendered_advance: tx.abs(),
+                                    advance_width: gap_advance,
+                                    rendered_advance: gap_advance,
                                     ascent: font.map(|f| f.ascent).unwrap_or(DEFAULT_ASCENT_EM)
                                         * effective_font_size,
                                     font_ascent: font.and_then(|f| f.declared_ascent),
@@ -12365,6 +12712,30 @@ impl<'doc> TextExtractor<'doc> {
                     message: format!(
                         "font /{font} has codes that neither its ToUnicode nor any other \
                          method maps to Unicode; they were extracted as U+FFFD"
+                    ),
+                    spec_section: Some("9.10.2"),
+                };
+                match self.document {
+                    Some(doc) => doc.push_structured_warning(warning),
+                    None => crate::extractors::warnings::push_global_warning(warning),
+                }
+            }
+        }
+        for (font, report) in &reports {
+            if report.name_unknown
+                && self
+                    .unresolved_fonts_reported
+                    .insert(format!("name-unknown:{font}"))
+            {
+                // §9.10.2: a glyph name gives a character when it is a
+                // standard one. Another name says only that the code shows
+                // some glyph of the font's own.
+                let warning = crate::extractors::warnings::Warning {
+                    category: crate::extractors::warnings::WarningCategory::ToUnicodeMissing,
+                    page: None,
+                    message: format!(
+                        "font /{font} shows codes its /Differences gives glyph names with no \
+                         known character; they were read by the base encoding, which is a guess"
                     ),
                     spec_section: Some("9.10.2"),
                 };
@@ -14632,7 +15003,7 @@ impl<'doc> TextExtractor<'doc> {
                                 }
                             }
                         } else {
-                            let fb = unmapped_code_text(byte as u32);
+                            let fb = font.text_of_unmapped_code(byte as u32);
                             if fb != "\u{FFFD}" || preserve_unmapped_glyphs() {
                                 for ch in fb.chars() {
                                     if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
@@ -14907,7 +15278,7 @@ impl<'doc> TextExtractor<'doc> {
                             }
                         }
                     } else {
-                        let fb = unmapped_code_text(byte as u32);
+                        let fb = font.text_of_unmapped_code(byte as u32);
                         if fb != "\u{FFFD}" || preserve_unmapped_glyphs() {
                             for ch in fb.chars() {
                                 if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
@@ -15751,8 +16122,9 @@ impl<'doc> TextExtractor<'doc> {
 
             // Get Unicode string using font mapping
             let unicode_string: std::borrow::Cow<'_, str> = if let Some(font) = font {
-                font.char_to_unicode_str(char_code)
-                    .unwrap_or_else(|| std::borrow::Cow::Owned(unmapped_code_text(char_code)))
+                font.char_to_unicode_str(char_code).unwrap_or_else(|| {
+                    std::borrow::Cow::Owned(font.text_of_unmapped_code(char_code))
+                })
             } else if char_code < 256 && (char_code as u8).is_ascii() {
                 std::borrow::Cow::Owned((char_code as u8 as char).to_string())
             } else {
@@ -15819,7 +16191,17 @@ impl<'doc> TextExtractor<'doc> {
 
             // For TextChar, we use the device-space width
             let glyph_width_device_space = glyph_width_user_space * combined_char.a.abs();
-            let tx_device_space = tx * combined_char.a.abs();
+            // The advance runs along the writing direction, whichever way the
+            // matrix turns it on the page: the text-space x axis, or the y
+            // axis in vertical writing (§9.4.4).
+            let along_axis_scale = if wmode == 0 {
+                combined_char.a.hypot(combined_char.b)
+            } else {
+                combined_char.c.hypot(combined_char.d)
+            };
+            // `w1` points down the page, so its displacement is negative; the
+            // advance is a distance.
+            let tx_device_space = if wmode == 0 { tx } else { tx.abs() } * along_axis_scale;
             let height_device_space = effective_font_size;
             // Quiet unused-mut warning when wmode != 0 and tx is read-only after this point.
             let _ = &mut tx;
@@ -15860,6 +16242,13 @@ impl<'doc> TextExtractor<'doc> {
             } else {
                 glyph_width_device_space
             };
+            // Down the page in vertical writing, the glyph's own displacement
+            // is `w1` (§9.7.4.3).
+            let glyph_advance = match (wmode, font) {
+                (0, _) | (_, None) => glyph_width_user_space,
+                (_, Some(f)) => (f.vertical_metrics_for_code(char_code).w1y * fs_factor).abs(),
+            };
+            let advance_width = glyph_advance * along_axis_scale / char_count.max(1) as f32;
             let char_width_user = if char_count > 0 {
                 glyph_width_user_space / char_count as f32
             } else {
@@ -15974,7 +16363,7 @@ impl<'doc> TextExtractor<'doc> {
                         origin_x: char_origin_x,
                         origin_y: char_origin_y,
                         rotation_degrees,
-                        advance_width: char_width_device,
+                        advance_width,
                         rendered_advance: rendered_advance_per_char,
                         ascent: font.map(|f| f.ascent).unwrap_or(DEFAULT_ASCENT_EM)
                             * effective_font_size,
@@ -17197,6 +17586,28 @@ impl SizeGroups {
         }
         hits.sort_unstable();
         out.clear();
+        out.extend(hits.into_iter().map(|(_, k)| k));
+    }
+
+    /// As [`Self::window`], over `y`: the spans of a size larger than `above`
+    /// whose baseline lies over `y`, within `reach_em` of their own group's
+    /// largest em and no further than `at_most`.
+    fn window_over(&self, above: f32, y: f32, reach_em: f32, at_most: f32, out: &mut Vec<usize>) {
+        out.clear();
+        if above.is_nan() {
+            return;
+        }
+        let mut hits: Vec<(usize, usize)> = Vec::new();
+        for (_, (largest, ys, members)) in self.groups.range(Self::key(above).saturating_sub(1)..) {
+            if *largest > above {
+                let lo = ys.partition_point(|&b| b <= y);
+                let hi = ys
+                    .partition_point(|&b| b <= y + (largest * reach_em).min(at_most))
+                    .max(lo);
+                hits.extend_from_slice(&members[lo..hi]);
+            }
+        }
+        hits.sort_unstable();
         out.extend(hits.into_iter().map(|(_, k)| k));
     }
 }

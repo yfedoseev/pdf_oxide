@@ -25,6 +25,15 @@ class PdfOxideError implements Exception {
   String toString() => 'PdfOxideError: $op failed (error code $code)';
 }
 
+/// The core reads a string up to its first NUL: one with a NUL inside is
+/// refused, not cut there. Every function that passes strings calls it first,
+/// before it allocates.
+void _refuseNul(List<String?> strings) {
+  if (strings.any((s) => s != null && s.contains('\x00'))) {
+    throw ArgumentError('a string argument must not contain a NUL character');
+  }
+}
+
 // ── native signatures ────────────────────────────────────────────────────────
 typedef _OpenC = Pointer<Void> Function(Pointer<Utf8>, Pointer<Int32>);
 typedef _OpenBytesC =
@@ -3396,8 +3405,11 @@ _Native? _cached;
 ///    does not exist);
 /// 2. `PDF_OXIDE_LIB_DIR`;
 /// 3. the library `dart run pdf_oxide:install` installed for this version;
-/// 4. `../target/release` and `target/release` (a source checkout);
+/// 4. `target/release` at the root of the source checkout this package is in;
 /// 5. the system loader's search path.
+///
+/// No path is looked up relative to the current directory: a program started in
+/// a folder someone else filled would load the library they put there.
 ///
 /// When none of them yields a library this throws a [StateError] naming the
 /// paths searched and the install command, instead of the loader's bare
@@ -3419,8 +3431,7 @@ DynamicLibrary _load() {
     if (env['PDF_OXIDE_LIB_DIR'] case final dir? when dir.isNotEmpty)
       '$dir/$name',
     ?install.installedLibraryPath(),
-    '../target/release/$name',
-    'target/release/$name',
+    ?install.checkoutLibraryPath(),
   ]) {
     searched.add(candidate);
     if (File(candidate).existsSync()) return _opened(candidate);
@@ -4327,6 +4338,7 @@ class RenderedImage implements Finalizable {
   /// Write the encoded image to [path] using the native saver.
   void save(String path) {
     _check();
+    _refuseNul([path]);
     final c = path.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -4363,6 +4375,7 @@ class PdfDocument implements Finalizable {
 
   /// Open a PDF from a filesystem path.
   static PdfDocument open(String path) {
+    _refuseNul([path]);
     final cPath = path.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -4392,6 +4405,7 @@ class PdfDocument implements Finalizable {
 
   /// Open a password-protected PDF.
   static PdfDocument openWithPassword(String path, String password) {
+    _refuseNul([path, password]);
     final cPath = path.toNativeUtf8();
     final cPw = password.toNativeUtf8();
     final code = calloc<Int32>();
@@ -5102,6 +5116,7 @@ class PdfDocument implements Finalizable {
   /// Search a single 0-based [page] for [term].
   List<SearchResult> search(int page, String term, bool caseSensitive) {
     _check();
+    _refuseNul([term]);
     final cTerm = term.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -5117,6 +5132,7 @@ class PdfDocument implements Finalizable {
   /// Search the whole document for [term].
   List<SearchResult> searchAll(String term, bool caseSensitive) {
     _check();
+    _refuseNul([term]);
     final cTerm = term.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -5158,6 +5174,7 @@ class PdfDocument implements Finalizable {
   /// Search a single 0-based [page] for [term] and serialize the hits to JSON.
   String searchResultsToJson(int page, String term, bool caseSensitive) {
     _check();
+    _refuseNul([term]);
     final cTerm = term.toNativeUtf8();
     final code = calloc<Int32>();
     Pointer<Void> list = nullptr;
@@ -5181,6 +5198,7 @@ class PdfDocument implements Finalizable {
   /// as base64 text).
   dynamic _readJson(String name, int pageIndex, String? arg) {
     _check();
+    _refuseNul([name, arg]);
     final code = calloc<Int32>();
     final n = name.toNativeUtf8();
     final a = arg == null ? nullptr : arg.toNativeUtf8();
@@ -5408,6 +5426,7 @@ class PdfDocument implements Finalizable {
   /// only on an actual error.
   bool authenticate(String password) {
     _check();
+    _refuseNul([password]);
     final cPw = password.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -5524,6 +5543,7 @@ class PdfDocument implements Finalizable {
     List<String> excludedLayers = const [],
   }) {
     _check();
+    _refuseNul([...excludedLayers]);
     final code = calloc<Int32>();
     final n = excludedLayers.length;
     final arr = n == 0 ? nullptr : calloc<Pointer<Utf8>>(n);
@@ -6077,6 +6097,7 @@ class PdfDocument implements Finalizable {
   /// Auto-extract a single 0-based [page] with optional [optionsJson].
   String extractPageAuto(int page, [String optionsJson = '']) {
     _check();
+    _refuseNul([optionsJson]);
     final c = optionsJson.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -6334,6 +6355,7 @@ class PdfDocument implements Finalizable {
   /// configures bookmark level / naming.
   String planSplitByBookmarks([String optionsJson = '']) {
     _check();
+    _refuseNul([optionsJson]);
     final c = optionsJson.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -6358,6 +6380,7 @@ class PdfDocument implements Finalizable {
     String location = '',
   }) {
     _check();
+    _refuseNul([reason, location]);
     final cReason = reason.toNativeUtf8();
     final cLoc = location.toNativeUtf8();
     final code = calloc<Int32>();
@@ -6482,6 +6505,7 @@ class Pdf implements Finalizable {
   Pointer<Void> _handle;
 
   static Pdf _from(_OpenD fn, String input, String op) {
+    _refuseNul([input]);
     final c = input.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -6522,6 +6546,7 @@ class Pdf implements Finalizable {
   /// Build a PDF from [html] + [css] with an optional single embedded
   /// [fontBytes] (TTF/OTF).
   static Pdf fromHtmlCss(String html, String css, [Uint8List? fontBytes]) {
+    _refuseNul([html, css]);
     final cHtml = html.toNativeUtf8();
     final cCss = css.toNativeUtf8();
     final font = fontBytes ?? Uint8List(0);
@@ -6548,6 +6573,7 @@ class Pdf implements Finalizable {
     List<String> families,
     List<Uint8List> fonts,
   ) {
+    _refuseNul([html, css, ...families]);
     if (families.length != fonts.length) {
       throw ArgumentError('families and fonts must have equal length');
     }
@@ -6606,6 +6632,7 @@ class Pdf implements Finalizable {
 
   void save(String path) {
     _check();
+    _refuseNul([path]);
     final c = path.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -6665,6 +6692,7 @@ class DocumentEditor implements Finalizable {
 
   /// Open a PDF for editing from a filesystem path.
   static DocumentEditor open(String path) {
+    _refuseNul([path]);
     final cPath = path.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -6723,6 +6751,7 @@ class DocumentEditor implements Finalizable {
   /// Set an owned UTF-8 string-valued field (status return).
   void _setStr(_DeSetStrD fn, String value, String op) {
     _check();
+    _refuseNul([value]);
     final c = value.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -7069,6 +7098,7 @@ class DocumentEditor implements Finalizable {
 
   void setFormFieldValue(String name, String value) {
     _check();
+    _refuseNul([name, value]);
     final cName = name.toNativeUtf8();
     final cValue = value.toNativeUtf8();
     final code = calloc<Int32>();
@@ -7089,6 +7119,7 @@ class DocumentEditor implements Finalizable {
   /// Merge pages from a PDF on disk into this document.
   void mergeFrom(String sourcePath) {
     _check();
+    _refuseNul([sourcePath]);
     final c = sourcePath.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -7135,6 +7166,7 @@ class DocumentEditor implements Finalizable {
   /// Embed a file attachment named [name] with the given [data].
   void embedFile(String name, Uint8List data) {
     _check();
+    _refuseNul([name]);
     final cName = name.toNativeUtf8();
     final buf = calloc<Uint8>(data.isEmpty ? 1 : data.length);
     if (data.isNotEmpty) buf.asTypedList(data.length).setAll(0, data);
@@ -7174,6 +7206,7 @@ class DocumentEditor implements Finalizable {
   /// Save the edited document to a filesystem [path].
   void save(String path) {
     _check();
+    _refuseNul([path]);
     final c = path.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -7218,6 +7251,7 @@ class DocumentEditor implements Finalizable {
   /// Save with AES-256 encryption to a filesystem [path].
   void saveEncrypted(String path, String userPassword, String ownerPassword) {
     _check();
+    _refuseNul([path, userPassword, ownerPassword]);
     final cPath = path.toNativeUtf8();
     final cUser = userPassword.toNativeUtf8();
     final cOwner = ownerPassword.toNativeUtf8();
@@ -7238,6 +7272,7 @@ class DocumentEditor implements Finalizable {
   /// Save with AES-256 encryption to an in-memory byte buffer.
   Uint8List saveEncryptedToBytes(String userPassword, String ownerPassword) {
     _check();
+    _refuseNul([userPassword, ownerPassword]);
     final cUser = userPassword.toNativeUtf8();
     final cOwner = ownerPassword.toNativeUtf8();
     try {
@@ -7418,6 +7453,7 @@ class EmbeddedFont implements Finalizable {
 
   /// Load a TTF/OTF font from a filesystem [path].
   static EmbeddedFont fromFile(String path) {
+    _refuseNul([path]);
     final cPath = path.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -7433,6 +7469,7 @@ class EmbeddedFont implements Finalizable {
   /// Load a font from in-memory [data]. [name] may be null to use the
   /// PostScript name from the font face.
   static EmbeddedFont fromBytes(Uint8List data, [String? name]) {
+    _refuseNul([name]);
     final buf = calloc<Uint8>(data.isEmpty ? 1 : data.length);
     if (data.isNotEmpty) buf.asTypedList(data.length).setAll(0, data);
     final cName = name == null ? nullptr : name.toNativeUtf8();
@@ -7512,6 +7549,7 @@ class PageBuilder implements Finalizable {
 
   PageBuilder _str(_PbStrD fn, String value, String op) {
     _check();
+    _refuseNul([value]);
     final c = value.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -7542,6 +7580,7 @@ class PageBuilder implements Finalizable {
 
   PageBuilder font(String name, double size) {
     _check();
+    _refuseNul([name]);
     final c = name.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -7572,6 +7611,7 @@ class PageBuilder implements Finalizable {
 
   PageBuilder heading(int level, String value) {
     _check();
+    _refuseNul([value]);
     final c = value.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -7606,6 +7646,7 @@ class PageBuilder implements Finalizable {
 
   PageBuilder columns(int columnCount, double gapPt, String value) {
     _check();
+    _refuseNul([value]);
     final c = value.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -7628,6 +7669,7 @@ class PageBuilder implements Finalizable {
 
   PageBuilder inlineColor(double r, double g, double b, String value) {
     _check();
+    _refuseNul([value]);
     final c = value.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -7645,6 +7687,7 @@ class PageBuilder implements Finalizable {
 
   PageBuilder footnote(String refMark, String noteText) {
     _check();
+    _refuseNul([refMark, noteText]);
     final cRef = refMark.toNativeUtf8();
     final cNote = noteText.toNativeUtf8();
     final code = calloc<Int32>();
@@ -7669,6 +7712,7 @@ class PageBuilder implements Finalizable {
     int align,
   ) {
     _check();
+    _refuseNul([value]);
     final c = value.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -7740,6 +7784,7 @@ class PageBuilder implements Finalizable {
 
   PageBuilder stickyNoteAt(double x, double y, String value) {
     _check();
+    _refuseNul([value]);
     final c = value.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -7763,6 +7808,7 @@ class PageBuilder implements Finalizable {
 
   PageBuilder freetext(double x, double y, double w, double h, String value) {
     _check();
+    _refuseNul([value]);
     final c = value.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -7823,6 +7869,7 @@ class PageBuilder implements Finalizable {
     String altText,
   ) {
     _check();
+    _refuseNul([altText]);
     final buf = calloc<Uint8>(bytes.isEmpty ? 1 : bytes.length);
     if (bytes.isNotEmpty) buf.asTypedList(bytes.length).setAll(0, bytes);
     final cAlt = altText.toNativeUtf8();
@@ -7860,6 +7907,7 @@ class PageBuilder implements Finalizable {
     double h,
   ) {
     _check();
+    _refuseNul([data]);
     final c = data.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -7876,6 +7924,7 @@ class PageBuilder implements Finalizable {
 
   PageBuilder barcodeQr(String data, double x, double y, double size) {
     _check();
+    _refuseNul([data]);
     final c = data.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -8097,6 +8146,7 @@ class PageBuilder implements Finalizable {
     String? defaultValue,
   ]) {
     _check();
+    _refuseNul([name, defaultValue]);
     final cName = name.toNativeUtf8();
     final cDef = defaultValue == null ? nullptr : defaultValue.toNativeUtf8();
     final code = calloc<Int32>();
@@ -8122,6 +8172,7 @@ class PageBuilder implements Finalizable {
     bool checked,
   ) {
     _check();
+    _refuseNul([name]);
     final cName = name.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -8148,6 +8199,7 @@ class PageBuilder implements Finalizable {
     String? selected,
   ]) {
     _check();
+    _refuseNul([name, selected, ...options]);
     final cName = name.toNativeUtf8();
     final cSel = selected == null ? nullptr : selected.toNativeUtf8();
     final opts = calloc<Pointer<Utf8>>(count);
@@ -8198,6 +8250,7 @@ class PageBuilder implements Finalizable {
     String? selected,
   ]) {
     _check();
+    _refuseNul([name, selected, ...values]);
     final cName = name.toNativeUtf8();
     final cSel = selected == null ? nullptr : selected.toNativeUtf8();
     final vals = calloc<Pointer<Utf8>>(count);
@@ -8258,6 +8311,7 @@ class PageBuilder implements Finalizable {
     String caption,
   ) {
     _check();
+    _refuseNul([name, caption]);
     final cName = name.toNativeUtf8();
     final cCap = caption.toNativeUtf8();
     final code = calloc<Int32>();
@@ -8282,6 +8336,7 @@ class PageBuilder implements Finalizable {
     double h,
   ) {
     _check();
+    _refuseNul([name]);
     final cName = name.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -8310,6 +8365,7 @@ class PageBuilder implements Finalizable {
     bool hasHeader,
   ) {
     _check();
+    _refuseNul([...cellStrings]);
     final pw = calloc<Float>(nCols);
     final pa = calloc<Int32>(nCols);
     final cells = calloc<Pointer<Utf8>>(nCols * nRows);
@@ -8363,6 +8419,7 @@ class PageBuilder implements Finalizable {
     bool repeatHeader,
   ) {
     _check();
+    _refuseNul([...headers]);
     final n = headers.length;
     final hdrs = calloc<Pointer<Utf8>>(n == 0 ? 1 : n);
     final pw = calloc<Float>(n == 0 ? 1 : n);
@@ -8409,6 +8466,7 @@ class PageBuilder implements Finalizable {
     int maxRowspan = 1,
   }) {
     _check();
+    _refuseNul([...headers]);
     final n = headers.length;
     final hdrs = calloc<Pointer<Utf8>>(n == 0 ? 1 : n);
     final pw = calloc<Float>(n == 0 ? 1 : n);
@@ -8456,6 +8514,7 @@ class PageBuilder implements Finalizable {
   /// Push one row of [cells] into the open streaming table.
   PageBuilder streamingTablePushRow(List<String> cells) {
     _check();
+    _refuseNul([...cells]);
     final n = cells.length;
     final arr = calloc<Pointer<Utf8>>(n == 0 ? 1 : n);
     final cStrings = <Pointer<Utf8>>[];
@@ -8482,6 +8541,7 @@ class PageBuilder implements Finalizable {
   /// Push one row of [cells] with per-cell [rowspans] into the streaming table.
   PageBuilder streamingTablePushRowV2(List<String> cells, List<int> rowspans) {
     _check();
+    _refuseNul([...cells]);
     final n = cells.length;
     final arr = calloc<Pointer<Utf8>>(n == 0 ? 1 : n);
     final spans = calloc<IntPtr>(n == 0 ? 1 : n);
@@ -8615,6 +8675,7 @@ class DocumentBuilder implements Finalizable {
 
   DocumentBuilder _setStr(_DbSetStrD fn, String value, String op) {
     _check();
+    _refuseNul([value]);
     final c = value.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -8662,6 +8723,7 @@ class DocumentBuilder implements Finalizable {
   /// destination, or [build] fails rather than write a dead link.
   DocumentBuilder namedDestination(String name, int pageIndex) {
     _check();
+    _refuseNul([name]);
     if (pageIndex < 0) {
       throw ArgumentError.value(pageIndex, 'pageIndex', 'must not be negative');
     }
@@ -8682,6 +8744,7 @@ class DocumentBuilder implements Finalizable {
   /// Add a role-map entry: [custom] structure type → [standard] PDF type.
   DocumentBuilder roleMap(String custom, String standard) {
     _check();
+    _refuseNul([custom, standard]);
     final cCustom = custom.toNativeUtf8();
     final cStd = standard.toNativeUtf8();
     final code = calloc<Int32>();
@@ -8702,6 +8765,7 @@ class DocumentBuilder implements Finalizable {
   /// must not be used or freed afterwards). On error the font remains valid.
   DocumentBuilder registerEmbeddedFont(String name, EmbeddedFont font) {
     _check();
+    _refuseNul([name]);
     font._check();
     final cName = name.toNativeUtf8();
     final code = calloc<Int32>();
@@ -8773,6 +8837,7 @@ class DocumentBuilder implements Finalizable {
   /// Build and save the PDF to [path].
   void save(String path) {
     _check();
+    _refuseNul([path]);
     final c = path.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -8788,6 +8853,7 @@ class DocumentBuilder implements Finalizable {
   /// Build and save with AES-256 encryption to [path].
   void saveEncrypted(String path, String userPassword, String ownerPassword) {
     _check();
+    _refuseNul([path, userPassword, ownerPassword]);
     final cPath = path.toNativeUtf8();
     final cUser = userPassword.toNativeUtf8();
     final cOwner = ownerPassword.toNativeUtf8();
@@ -8808,6 +8874,7 @@ class DocumentBuilder implements Finalizable {
   /// Build encrypted bytes (AES-256).
   Uint8List toBytesEncrypted(String userPassword, String ownerPassword) {
     _check();
+    _refuseNul([userPassword, ownerPassword]);
     final cUser = userPassword.toNativeUtf8();
     final cOwner = ownerPassword.toNativeUtf8();
     final len = calloc<IntPtr>();
@@ -8918,6 +8985,7 @@ class Certificate implements Finalizable {
 
   /// Load credentials from a PKCS#12 (.p12/.pfx) byte buffer with [password].
   static Certificate loadFromBytes(Uint8List bytes, String password) {
+    _refuseNul([password]);
     final buf = calloc<Uint8>(bytes.isEmpty ? 1 : bytes.length);
     if (bytes.isNotEmpty) buf.asTypedList(bytes.length).setAll(0, bytes);
     final cPw = password.toNativeUtf8();
@@ -8937,6 +9005,7 @@ class Certificate implements Finalizable {
 
   /// Load credentials from PEM-encoded certificate + private-key strings.
   static Certificate loadFromPem(String certPem, String keyPem) {
+    _refuseNul([certPem, keyPem]);
     final cCert = certPem.toNativeUtf8();
     final cKey = keyPem.toNativeUtf8();
     final code = calloc<Int32>();
@@ -9170,6 +9239,7 @@ class TsaClient implements Finalizable {
     bool useNonce = true,
     bool certReq = true,
   }) {
+    _refuseNul([url, username, password]);
     final cUrl = url.toNativeUtf8();
     final cUser = username.toNativeUtf8();
     final cPw = password.toNativeUtf8();
@@ -9839,6 +9909,7 @@ Uint8List signBytes(
   String reason = '',
   String location = '',
 }) {
+  _refuseNul([reason, location]);
   cert._check();
   final buf = calloc<Uint8>(pdf.isEmpty ? 1 : pdf.length);
   if (pdf.isNotEmpty) buf.asTypedList(pdf.length).setAll(0, pdf);
@@ -9879,6 +9950,7 @@ Uint8List signBytesIntoField(
   String? reason,
   String? location,
 }) {
+  _refuseNul([fieldName, reason, location]);
   cert._check();
   final buf = calloc<Uint8>(pdf.isEmpty ? 1 : pdf.length);
   if (pdf.isNotEmpty) buf.asTypedList(pdf.length).setAll(0, pdf);
@@ -9923,6 +9995,7 @@ Uint8List signBytesPades(
   List<Uint8List> crls = const [],
   List<Uint8List> ocsps = const [],
 }) {
+  _refuseNul([tsaUrl, reason, location]);
   cert._check();
   final buf = calloc<Uint8>(pdf.isEmpty ? 1 : pdf.length);
   if (pdf.isNotEmpty) buf.asTypedList(pdf.length).setAll(0, pdf);
@@ -9982,6 +10055,7 @@ Uint8List signBytesPadesOpts(
   List<Uint8List> crls = const [],
   List<Uint8List> ocsps = const [],
 }) {
+  _refuseNul([tsaUrl, reason, location]);
   cert._check();
   final buf = calloc<Uint8>(pdf.isEmpty ? 1 : pdf.length);
   if (pdf.isNotEmpty) buf.asTypedList(pdf.length).setAll(0, pdf);
@@ -10069,6 +10143,7 @@ class BarcodeImage implements Finalizable {
     int errorCorrection = 0,
     int sizePx = 256,
   }) {
+    _refuseNul([data]);
     final c = data.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -10084,6 +10159,7 @@ class BarcodeImage implements Finalizable {
   /// Generate a 1-D barcode encoding [data] in the given [format] code.
   /// [sizePx] is the target pixel size.
   static BarcodeImage barcode(String data, int format, {int sizePx = 256}) {
+    _refuseNul([data]);
     final c = data.toNativeUtf8();
     final code = calloc<Int32>();
     try {
@@ -10203,6 +10279,7 @@ class OcrEngine implements Finalizable {
     String recModelPath,
     String dictPath,
   ) {
+    _refuseNul([detModelPath, recModelPath, dictPath]);
     final cDet = detModelPath.toNativeUtf8();
     final cRec = recModelPath.toNativeUtf8();
     final cDict = dictPath.toNativeUtf8();
@@ -10705,6 +10782,7 @@ typedef _StUsizeD = int Function(Pointer<Void>);
 
 /// Merge the PDFs at [paths] (in order) into a single PDF; returns its bytes.
 Uint8List pdfMerge(List<String> paths) {
+  _refuseNul([...paths]);
   final n = paths.length;
   final arr = n == 0 ? nullptr : calloc<Pointer<Utf8>>(n);
   for (var i = 0; i < n; i++) {
@@ -10728,6 +10806,7 @@ Uint8List pdfMerge(List<String> paths) {
 /// Apply an RFC 3161 timestamp to the signature at [sigIndex] of the PDF [pdf]
 /// bytes, contacting the TSA at [tsaUrl]; returns the timestamped PDF bytes.
 Uint8List addTimestamp(Uint8List pdf, int sigIndex, String tsaUrl) {
+  _refuseNul([tsaUrl]);
   final buf = calloc<Uint8>(pdf.isEmpty ? 1 : pdf.length);
   if (pdf.isNotEmpty) buf.asTypedList(pdf.length).setAll(0, pdf);
   final cUrl = tsaUrl.toNativeUtf8();
@@ -10792,6 +10871,7 @@ int cryptoUseFips() => _n.cryptoUseFips();
 
 /// Set the cryptographic policy from a [spec] string; returns the status.
 int cryptoSetPolicy(String spec) {
+  _refuseNul([spec]);
   final c = spec.toNativeUtf8();
   try {
     return _n.cryptoSetPolicy(c);
@@ -10809,6 +10889,7 @@ int prefetchAvailable() => _n.prefetchAvailable();
 /// Prefetch OCR/layout models for the comma-separated [languagesCsv]; returns a
 /// JSON report.
 String prefetchModels(String languagesCsv) {
+  _refuseNul([languagesCsv]);
   final c = languagesCsv.toNativeUtf8();
   final code = calloc<Int32>();
   try {

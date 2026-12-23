@@ -836,7 +836,9 @@ fn test_pages_ordered_with_one_rail_search_per_node_are_ordered_as_before() {
 fn test_ordering_a_page_snaps_its_runs_to_rows_once() {
     let spans: Vec<TextSpan> = (0..12)
         .map(|k| {
-            let y = 700.0 - 14.0 * k as f32;
+            // Set solid, a line's box into the one above: such rows are
+            // searched for.
+            let y = 700.0 - 9.9 * k as f32;
             make_span_text(72.0, y, 400.0, 10.0, "a line of the body text", 10.0)
         })
         .collect();

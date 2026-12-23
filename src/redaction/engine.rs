@@ -66,6 +66,10 @@ pub struct PaintResources {
     /// `/ExtGState` names and whether each sets (`true`) or clears
     /// (`false`) the soft mask; names that leave it are absent.
     pub soft_masks: HashMap<String, bool>,
+    /// `/ExtGState` names that select a font (`/Font`, Table 58).
+    pub font_states: std::collections::HashSet<String>,
+    /// `/Font` names of Type 3 fonts and where their glyphs draw.
+    pub(crate) type3_boxes: HashMap<String, Type3Boxes>,
 }
 
 impl PaintResources {
@@ -113,8 +117,20 @@ impl PaintResources {
                 out.smooth_patterns.insert(name);
             }
         }
+        for (name, font) in entries("Font") {
+            let Some(d) = dict_of(&font) else { continue };
+            if d.get("Subtype").and_then(|s| s.as_name()) == Some("Type3") {
+                out.type3_boxes.insert(name, Type3Boxes::read(&d, &resolve));
+            }
+        }
         for (name, gs) in entries("ExtGState") {
             let Some(d) = dict_of(&gs) else { continue };
+            if d.get("Font")
+                .and_then(&resolve)
+                .is_some_and(|f| !matches!(f, Object::Null))
+            {
+                out.font_states.insert(name.clone());
+            }
             match d.get("SMask") {
                 Some(Object::Name(n)) if n == "None" => {
                     out.soft_masks.insert(name, false);
@@ -126,6 +142,151 @@ impl PaintResources {
             }
         }
         out
+    }
+}
+
+/// Where the glyphs of a Type 3 font draw, as boxes in text space
+/// (§9.6.5): each one's own, from the `d1` its description opens with
+/// (Table 113), and the font's `/FontBBox` for the others.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Type3Boxes {
+    by_code: HashMap<u32, [f32; 4]>,
+    font: Option<[f32; 4]>,
+    /// A glyph has no box of its own and the font states none.
+    unbounded: bool,
+}
+
+impl Type3Boxes {
+    fn read(font: &HashMap<String, Object>, resolve: &dyn Fn(&Object) -> Option<Object>) -> Self {
+        let unknown = Type3Boxes {
+            unbounded: true,
+            ..Default::default()
+        };
+        let number = |n: &Object| match resolve(n)? {
+            Object::Integer(i) => Some(i as f32),
+            Object::Real(r) => Some(r as f32),
+            _ => None,
+        };
+        let numbers = |key: &str| -> Option<Vec<f32>> {
+            let array = font.get(key).and_then(resolve)?;
+            array.as_array()?.iter().map(number).collect()
+        };
+        let Some(matrix) = numbers("FontMatrix").and_then(|m| <[f32; 6]>::try_from(m).ok()) else {
+            return unknown;
+        };
+        let to_text = |b: &[f32]| -> Option<[f32; 4]> {
+            let &[x0, y0, x1, y1] = b else { return None };
+            if x0 == x1 || y0 == y1 {
+                return None; // an empty box states nothing
+            }
+            let m = Matrix {
+                a: matrix[0],
+                b: matrix[1],
+                c: matrix[2],
+                d: matrix[3],
+                e: matrix[4],
+                f: matrix[5],
+            };
+            let mut out = [
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            ];
+            for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+                let p = m.transform_point(x, y);
+                out = [
+                    out[0].min(p.x),
+                    out[1].min(p.y),
+                    out[2].max(p.x),
+                    out[3].max(p.y),
+                ];
+            }
+            out.iter().all(|v| v.is_finite()).then_some(out)
+        };
+        let mut out = Type3Boxes {
+            font: numbers("FontBBox").and_then(|b| to_text(&b)),
+            ..Default::default()
+        };
+        let Some(Object::Dictionary(procs)) = font.get("CharProcs").and_then(resolve) else {
+            return unknown;
+        };
+        let differences = font
+            .get("Encoding")
+            .and_then(resolve)
+            .and_then(|e| e.as_dict()?.get("Differences").and_then(resolve));
+        // A code can also be named by the encoding the differences are from
+        // (Table 114), whose glyphs are not looked for here.
+        let named_elsewhere = match font.get("Encoding").and_then(resolve) {
+            Some(Object::Name(_)) => true,
+            Some(Object::Dictionary(d)) => d.contains_key("BaseEncoding"),
+            _ => false,
+        };
+        out.unbounded |= named_elsewhere && out.font.is_none();
+        let mut names: std::collections::BTreeMap<u32, String> = Default::default();
+        let mut code = 0u32;
+        for item in differences
+            .as_ref()
+            .and_then(|d| d.as_array())
+            .into_iter()
+            .flatten()
+        {
+            match resolve(item) {
+                Some(Object::Integer(n)) => code = u32::try_from(n).unwrap_or(u32::MAX),
+                Some(Object::Name(name)) => {
+                    if code < 256 {
+                        names.insert(code, name);
+                    }
+                    code = code.saturating_add(1);
+                },
+                _ => {},
+            }
+        }
+        for (code, name) in names {
+            let Some(description) = procs.get(&name) else {
+                continue; // no such glyph: nothing is drawn
+            };
+            let data = resolve(description).and_then(|o| o.decode_stream_data().ok());
+            match data.as_deref().map(described_box) {
+                Some(Described::Box(b)) => match to_text(&b) {
+                    Some(b) => {
+                        out.by_code.insert(code, b);
+                    },
+                    None => out.unbounded |= out.font.is_none(),
+                },
+                Some(Described::Nothing) => {
+                    out.by_code.insert(code, [0.0; 4]);
+                },
+                Some(Described::Unstated) | None => out.unbounded |= out.font.is_none(),
+            }
+        }
+        out
+    }
+}
+
+/// What a glyph description says of the area it draws in.
+enum Described {
+    /// `wx wy llx lly urx ury d1`.
+    Box([f32; 4]),
+    /// `wx wy d0`, or no operator, with nothing after it.
+    Nothing,
+    Unstated,
+}
+
+fn described_box(description: &[u8]) -> Described {
+    let start = description
+        .iter()
+        .position(|&b| !crate::lexer::is_pdf_whitespace(b))
+        .unwrap_or(description.len());
+    let description = &description[start..];
+    let opening = String::from_utf8_lossy(&description[..description.len().min(512)]);
+    let words: Vec<&str> = opening.split_ascii_whitespace().collect();
+    let operands: Vec<f32> = words.iter().map_while(|w| w.parse().ok()).collect();
+    match (words.get(operands.len()).copied(), operands.as_slice()) {
+        (Some("d1"), &[_, _, x0, y0, x1, y1]) => Described::Box([x0, y0, x1, y1]),
+        (Some("d0"), _) if words.len() == operands.len() + 1 => Described::Nothing,
+        (None, _) if description.len() <= 512 => Described::Nothing,
+        _ => Described::Unstated,
     }
 }
 
@@ -251,6 +412,10 @@ impl FontMetrics for FontInfoMetrics {
         self.paints.smooth_patterns.contains(name)
     }
 
+    fn ext_gstate_sets_font(&self, name: &str) -> bool {
+        self.paints.font_states.contains(name)
+    }
+
     fn ext_gstate_soft_mask(&self, name: &str) -> Option<bool> {
         self.paints.soft_masks.get(name).copied()
     }
@@ -306,6 +471,11 @@ impl FontMetrics for FontInfoMetrics {
         (ascent, descent)
     }
 
+    fn drawn_box(&self, font: &str, code: u32) -> Option<[f32; 4]> {
+        let boxes = self.paints.type3_boxes.get(font)?;
+        boxes.by_code.get(&code).copied().or(boxes.font)
+    }
+
     fn ink_extent(&self, font: &str, code: u32) -> Option<(f32, f32)> {
         let fi = self.fonts.get(font)?;
         let key = (font.to_string(), code);
@@ -328,6 +498,13 @@ impl FontMetrics for FontInfoMetrics {
         // Only single-byte simple fonts have a reliable byte→code→width
         // path here. Type0/CID and unknown ⇒ refuse (fail closed).
         match self.fonts.get(font) {
+            // A Type 3 font that does not say how far its glyphs reach could
+            // draw one inside a region from a line outside it.
+            Some(fi) if fi.subtype == "Type3" => !self
+                .paints
+                .type3_boxes
+                .get(font)
+                .is_some_and(|b| b.unbounded),
             Some(fi) => fi.subtype != "Type0",
             None => false,
         }

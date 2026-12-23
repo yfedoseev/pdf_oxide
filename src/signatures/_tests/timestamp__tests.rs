@@ -1,4 +1,6 @@
-use super::token_builder::{signed_token, tst_info, ImprintHash, OID_CT_TSTINFO, OID_DATA};
+use super::token_builder::{
+    signed_token, signed_token_by, tst_info, ImprintHash, OID_CT_TSTINFO, OID_DATA,
+};
 use super::*;
 use hex_literal::hex;
 
@@ -46,6 +48,24 @@ fn test_a_token_whose_tstinfo_was_altered_fails_the_tsa_signature() {
     bytes[at] ^= 0xFF;
     let ts = Timestamp::from_der(&bytes).expect("still parses");
     assert!(!ts.verify().expect("checkable"));
+}
+
+/// Anyone with a signing certificate can sign a TSTInfo; only a time-stamping
+/// authority's certificate makes it a time stamp (RFC 3161 §2.3).
+#[test]
+fn test_a_token_signed_with_an_ordinary_certificate_is_no_time_stamp() {
+    let p12 = std::fs::read("tests/fixtures/test_signing.p12").expect("test certificate");
+    let creds =
+        crate::signatures::SigningCredentials::from_pkcs12(&p12, "testpass").expect("credentials");
+    let bytes = signed_token_by(
+        &creds.certificate,
+        &creds.private_key,
+        OID_CT_TSTINFO,
+        &tst_info(ImprintHash::Sha256, b"abc"),
+    );
+    let ts = Timestamp::from_der(&bytes).expect("parses");
+    let err = ts.verify().unwrap_err();
+    assert!(err.to_string().contains("not for time stamping"), "{err}");
 }
 
 /// The reference TimeStampResp from the x509-tsp crate's own
