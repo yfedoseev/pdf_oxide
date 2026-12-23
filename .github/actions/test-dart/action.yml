@@ -45,6 +45,9 @@ runs:
     - name: Test (api-coverage)
       working-directory: dart
       shell: bash
+      env:
+        # No model is downloaded: a folder that cannot be made is an error at once.
+        PDF_OXIDE_MODEL_DIR: /dev/null/models
       run: dart test
 
     # Warnings do not stop `dart pub publish --force`, which the release runs.

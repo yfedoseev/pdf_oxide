@@ -903,10 +903,19 @@ defmodule PdfOxideTest do
     test "models / config" do
       assert {:ok, <<"{", _::binary>>} = PdfOxide.model_manifest()
       assert is_integer(PdfOxide.prefetch_available())
-      assert {:ok, path} = PdfOxide.prefetch_models("")
-      assert is_binary(path)
       assert is_integer(PdfOxide.set_max_ops_per_stream(1_000_000))
       assert is_integer(PdfOxide.set_preserve_unmapped_glyphs(0))
+    end
+
+    # With a model directory that cannot be made (CI sets one) the call fails at
+    # once. Without, it downloads the models, for as long as the network takes.
+    @tag timeout: :infinity
+    test "prefetch_models gives the model directory or the error" do
+      case {System.get_env("PDF_OXIDE_MODEL_DIR"), PdfOxide.prefetch_models("")} do
+        {"/dev/null/" <> _, result} -> assert {:error, _} = result
+        {_, {:ok, path}} -> assert is_binary(path)
+        {_, result} -> assert {:error, _} = result
+      end
     end
 
     test "convert_to_pdf_a returns or errors", %{doc: doc} do

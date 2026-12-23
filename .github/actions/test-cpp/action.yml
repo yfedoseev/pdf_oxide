@@ -41,6 +41,9 @@ runs:
 
     - name: Run tests (ctest — includes api-coverage)
       shell: bash
+      env:
+        # No model is downloaded: a folder that cannot be made is an error at once.
+        PDF_OXIDE_MODEL_DIR: /dev/null/models
       run: ctest --test-dir cpp/build --output-on-failure
 
     - name: Run example (01_basic_extraction, with assertion)
@@ -90,6 +93,9 @@ runs:
     - name: ASan + UBSan (api-coverage test)
       if: runner.os == 'Linux'
       shell: bash
+      env:
+        # No model is downloaded: a folder that cannot be made is an error at once.
+        PDF_OXIDE_MODEL_DIR: /dev/null/models
       run: |
         set -uo pipefail
         c++ -std=c++17 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \

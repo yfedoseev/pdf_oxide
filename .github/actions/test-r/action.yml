@@ -47,6 +47,9 @@ runs:
 
     - name: R CMD check (no manual/vignettes)
       shell: bash
+      env:
+        # No model is downloaded: a folder that cannot be made is an error at once.
+        PDF_OXIDE_MODEL_DIR: /dev/null/models
       run: |
         export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
         export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
@@ -58,6 +61,9 @@ runs:
 
     - name: Run tests (tinytest api-coverage)
       shell: bash
+      env:
+        # No model is downloaded: a folder that cannot be made is an error at once.
+        PDF_OXIDE_MODEL_DIR: /dev/null/models
       run: |
         export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"
         export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"

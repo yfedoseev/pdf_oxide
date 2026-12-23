@@ -33,6 +33,8 @@ runs:
       working-directory: julia
       shell: bash
       env:
+        # No model is downloaded: a folder that cannot be made is an error at once.
+        PDF_OXIDE_MODEL_DIR: /dev/null/models
         PDF_OXIDE_SKIP_DOWNLOAD: '1'
       run: |
         export LD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${LD_LIBRARY_PATH:-}"

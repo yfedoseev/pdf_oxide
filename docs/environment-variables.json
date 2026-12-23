@@ -47,6 +47,7 @@
    "purpose": "Directory holding the OCR and layout model files.",
    "default": "`<cache>/pdf_oxide/models`, where `<cache>` is `XDG_CACHE_HOME`, else `~/.cache` (`%LOCALAPPDATA%` on Windows)",
    "read_by": [
+    "elixir/test/pdf_oxide_test.exs",
     "src/extractors/auto.rs",
     "src/ocr/backend.rs",
     "tests/test_ocr.rs"

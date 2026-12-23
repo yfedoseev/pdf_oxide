@@ -40,6 +40,9 @@ runs:
       run: |
         set -euo pipefail
         export PDF_OXIDE_RSRC="$RUNNER_TEMP/cran/pdf_oxide-rsrc.tar.xz"
+        # No model is downloaded: a folder that cannot be made is an error at
+        # once. Windows has no such path.
+        [ "$RUNNER_OS" = Windows ] || export PDF_OXIDE_MODEL_DIR=/dev/null/models
         cd "$RUNNER_TEMP/cran"
         # On a failed install, the reason is in 00install.out, which the
         # check only points at: print it, so the log says what failed.

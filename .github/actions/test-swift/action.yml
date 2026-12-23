@@ -21,6 +21,9 @@ runs:
 
     - name: Test (api-coverage)
       shell: bash
+      env:
+        # No model is downloaded: a folder that cannot be made is an error at once.
+        PDF_OXIDE_MODEL_DIR: /dev/null/models
       run: |
         export DYLD_LIBRARY_PATH="${PDF_OXIDE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
         swift test
