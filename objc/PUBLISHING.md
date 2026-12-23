@@ -31,7 +31,7 @@ gem install cocoapods   # provides `pod` (for `pod spec lint` only — no Trunk 
 The native feature set is the same as the binding's CI build:
 
 ```bash
-FEATURES=ocr,rendering,signatures,barcodes,tsa-client,system-fonts
+FEATURES=ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
 ```
 
 ## 1. Build the Rust static lib for each macOS arch

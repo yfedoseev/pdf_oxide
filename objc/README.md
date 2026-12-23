@@ -159,7 +159,7 @@ The binding links the **default-feature cdylib** (not the Python wheel):
 
 ```bash
 # 1. build the native library (shipped binding feature set)
-cargo build --release --lib --features ocr,rendering,signatures,barcodes,tsa-client,system-fonts
+cargo build --release --lib --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
 
 # 2. build + run (clang, ARC)
 cd objc

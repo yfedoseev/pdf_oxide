@@ -242,7 +242,11 @@ class Coverage(unittest.TestCase):
         bindings = workflow_jobs(WORKFLOWS / "bindings.yml")
         library = features(release["build-native-libs"], "Build cdylib + staticlib")
         self.assertEqual(len(library), 1)
-        self.assertEqual(features(release["build-ruby-gems"]), library)
+        # The gems pack those libraries, one for each platform.
+        self.assertEqual(features(release["build-ruby-gems"]), set())
+        packed = set(artifacts(release["build-ruby-gems"], "download"))
+        self.assertEqual(len(packed), len(matrix_entries(release["build-ruby-gems"])))
+        self.assertLessEqual(packed, set(artifacts(release["build-native-libs"], "upload")))
         for job in ("native-lib", "native-lib-more", "mac-native", "mac-elixir-zig"):
             self.assertEqual(features(bindings[job]), library, job)
         wheels = features(release["build-python-wheels"])

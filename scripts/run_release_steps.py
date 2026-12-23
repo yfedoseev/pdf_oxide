@@ -118,6 +118,7 @@ def run(job, matrix, wanted, workflow=WORKFLOW):
     systems = {"Darwin": "macOS", "Windows": "Windows"}
     known["runner.os"] = systems.get(platform.system(), "Linux")
     known["needs.validate.outputs.version"] = version()
+    known["github.workspace"] = str(Path.cwd())
     # On a runner the variable is already set, and wins.
     environment = {"GITHUB_WORKSPACE": str(Path.cwd()), **os.environ}
     environment.update({k: fill(v, known, job) for k, v in (definition.get("env") or {}).items()})
@@ -174,7 +175,6 @@ NOT_RUN = {
     "build-binaries": {
         "Install musl tools (Linux musl)": TOOLS,
         "Install cross-compilation tools (Linux ARM64)": TOOLS,
-        "Build .deb package (Linux x86_64 glibc)": "ci.yml's release-deb packages it",
         "Create archive (Unix)": PACKED,
         "Create archive (Windows)": PACKED,
     },
@@ -205,13 +205,13 @@ NOT_RUN = {
         "Build sdist": "bindings.yml's python-build-sdist builds it",
     },
     "build-ruby-gems": {
-        "Build cdylib (release, target ${{ matrix.cargo_target }})": "bindings.yml's native-lib, "
-        "native-lib-more and mac-native build it",
-        "Stage cdylib into ext/pdf_oxide/ (POSIX)": GEMS,
         "Stage cdylib into ext/pdf_oxide/ (Windows)": GEMS,
-        "Build platform-tagged gem": GEMS,
     },
     "build-ruby-source-gem": {"Build source gem": "bindings.yml's ruby-source-gem builds it"},
+    "license-texts": {
+        "Every Linux library loads on the oldest glibc supported": "ci.yml's release-targets and "
+        "rust-examples and bindings.yml's native-lib and native-jni check what they link"
+    },
     "release-guard": {
         "Report every job's result and fail on a silent skip": "reads the results of the release's jobs"
     },

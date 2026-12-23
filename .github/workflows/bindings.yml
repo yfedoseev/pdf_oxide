@@ -6,16 +6,14 @@ name: Bindings CI
 # has. They are jobs of this one workflow now: the `changes` job lists the
 # files a push or pull request touches and the jobs of a binding run only when
 # a path that binding listed changed, as each workflow's own `paths` filter
-# did. A release event runs the Python jobs and publishes nothing: release.yml
-# alone publishes the wheels, behind its license and build gates.
+# did. A release starts none of them: its commit was tested on main, and its own
+# macOS jobs need the machines.
 
 on:
   push:
     branches: [ main, develop ]
   pull_request:
     branches: [ main, develop ]
-  release:
-    types: [published]
 
 # A newer push to a pull request cancels the run it supersedes; pushes to main
 # and releases are keyed by their commit and never cancelled.
@@ -68,7 +66,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           BEFORE: ${{ github.event.before }}
           SHA: ${{ github.sha }}
-          RULES: '{"clojure":{"pull_request":{"paths":["clojure/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]},"push":{"paths":["clojure/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]},"release":false},"cpp":{"pull_request":{"paths":["cpp/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["cpp/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"release":false},"dart":{"pull_request":{"paths":["dart/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock",".github/workflows/release.yml","scripts/run_release_steps.py"]},"push":{"paths":["dart/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock",".github/workflows/release.yml","scripts/run_release_steps.py"]},"release":false},"elixir":{"pull_request":{"paths":["elixir/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["elixir/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"release":false},"julia":{"pull_request":{"paths":["julia/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["julia/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"release":false},"kotlin":{"pull_request":{"paths":["kotlin/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]},"push":{"paths":["kotlin/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]},"release":false},"objc":{"pull_request":{"paths":["objc/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["objc/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"release":false},"php":{"pull_request":{"paths":["php/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["php/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"release":false},"python":{"pull_request":{"paths":["python/**","src/**","Cargo.toml","Cargo.lock","pyproject.toml","uv.lock","tests/test_python.py","tests/smoke_docker.py","tests/fixtures/**","**/*.py","build.rs",".cargo/**","scripts/check_stub_parity.py",".github/workflows/release.yml","examples/python/**","scripts/check_example_output.sh","scripts/check_coverage_report.py"]},"push":{"ignore":["CHANGELOG.md","**/*.md","docs/**","LICENSE*",".gitignore"]},"release":true},"r":{"pull_request":{"paths":["r/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["r/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"release":false},"ruby":{"pull_request":{"paths":["ruby/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock","osv-scanner.toml",".github/workflows/release.yml","scripts/run_release_steps.py"]},"push":{"paths":["ruby/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock","osv-scanner.toml",".github/workflows/release.yml","scripts/run_release_steps.py"]},"release":false},"scala":{"pull_request":{"paths":["scala/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]},"push":{"paths":["scala/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]},"release":false},"swift":{"pull_request":{"paths":["swift/**","Package.swift","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["swift/**","Package.swift","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"release":false},"zig":{"pull_request":{"paths":["zig/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["zig/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"release":false},"release":{"pull_request":{"paths":["src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock","build.rs",".cargo/**","go/**","js/**","objc/**","scripts/run_release_steps.py","scripts/shrink-staticlib.sh",".github/workflows/release.yml","csharp/**","scripts/check_artifact_licenses.py",".github/actions/**"]},"push":{"paths":["src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock","build.rs",".cargo/**","go/**","js/**","objc/**","scripts/run_release_steps.py","scripts/shrink-staticlib.sh",".github/workflows/release.yml","csharp/**","scripts/check_artifact_licenses.py",".github/actions/**"]},"release":false},"java":{"pull_request":{"paths":["java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","build.rs",".cargo/**","examples/java/**","tests/fixtures/**","scripts/stage_jvm_natives.py","scripts/check_example_output.sh","scripts/check_coverage_report.py",".github/workflows/release.yml"]},"push":{"ignore":["CHANGELOG.md","**/*.md","docs/**","LICENSE*",".gitignore"]},"release":false},"bench":{"pull_request":{"paths":["bench/**","src/**","include/**","Cargo.toml","Cargo.lock","build.rs",".cargo/**","go/**","js/**","java/**","pdf_oxide_jni/**","python/**","pyproject.toml"]},"push":{"ignore":["CHANGELOG.md","**/*.md","docs/**","LICENSE*",".gitignore"]},"release":false}}'
+          RULES: '{"clojure":{"pull_request":{"paths":["clojure/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]},"push":{"paths":["clojure/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]}},"cpp":{"pull_request":{"paths":["cpp/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["cpp/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]}},"dart":{"pull_request":{"paths":["dart/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock",".github/workflows/release.yml","scripts/run_release_steps.py"]},"push":{"paths":["dart/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock",".github/workflows/release.yml","scripts/run_release_steps.py"]}},"elixir":{"pull_request":{"paths":["elixir/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["elixir/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]}},"julia":{"pull_request":{"paths":["julia/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["julia/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]}},"kotlin":{"pull_request":{"paths":["kotlin/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]},"push":{"paths":["kotlin/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]}},"objc":{"pull_request":{"paths":["objc/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["objc/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]}},"php":{"pull_request":{"paths":["php/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["php/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]}},"python":{"pull_request":{"ignore":["CHANGELOG.md","**/*.md","docs/**","LICENSE*",".gitignore"]},"push":{"ignore":["CHANGELOG.md","**/*.md","docs/**","LICENSE*",".gitignore"]}},"r":{"pull_request":{"paths":["r/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["r/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]}},"ruby":{"pull_request":{"paths":["ruby/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock","osv-scanner.toml",".github/workflows/release.yml","scripts/run_release_steps.py"]},"push":{"paths":["ruby/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock","osv-scanner.toml",".github/workflows/release.yml","scripts/run_release_steps.py"]}},"scala":{"pull_request":{"paths":["scala/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]},"push":{"paths":["scala/**","java/**","pdf_oxide_jni/**","src/**","Cargo.toml","Cargo.lock","scripts/stage_jvm_natives.py",".github/workflows/release.yml","scripts/run_release_steps.py"]}},"swift":{"pull_request":{"paths":["swift/**","Package.swift","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["swift/**","Package.swift","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]}},"zig":{"pull_request":{"paths":["zig/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]},"push":{"paths":["zig/**","src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock"]}},"release":{"pull_request":{"paths":["src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock","build.rs",".cargo/**","go/**","js/**","objc/**","scripts/run_release_steps.py","scripts/shrink-staticlib.sh",".github/workflows/release.yml","csharp/**","scripts/check_artifact_licenses.py",".github/actions/**"]},"push":{"paths":["src/**","include/pdf_oxide_c/**","Cargo.toml","Cargo.lock","build.rs",".cargo/**","go/**","js/**","objc/**","scripts/run_release_steps.py","scripts/shrink-staticlib.sh",".github/workflows/release.yml","csharp/**","scripts/check_artifact_licenses.py",".github/actions/**"]}},"java":{"pull_request":{"ignore":["CHANGELOG.md","**/*.md","docs/**","LICENSE*",".gitignore"]},"push":{"ignore":["CHANGELOG.md","**/*.md","docs/**","LICENSE*",".gitignore"]}},"bench":{"pull_request":{"ignore":["CHANGELOG.md","**/*.md","docs/**","LICENSE*",".gitignore"]},"push":{"ignore":["CHANGELOG.md","**/*.md","docs/**","LICENSE*",".gitignore"]}}}'
         run: |
           python3 - <<'PY'
           import fnmatch, json, os, re, subprocess, sys
@@ -126,9 +124,7 @@ jobs:
               names = files()
           out = {}
           for name, rules in RULES.items():
-              if event == "release":
-                  on = rules["release"]
-              elif names is None:
+              if names is None:
                   on = True
               elif ".github/workflows/bindings.yml" in names or any(n.startswith(".github/actions/") for n in names):
                   on = True
@@ -157,7 +153,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        # The machine the release links on (scripts/check_glibc_floor.py).
+        os: [ubuntu-22.04]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -173,12 +170,17 @@ jobs:
         # all of them share one 10 GB allowance.
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: native-cdylib
+          key: native-cdylib-22.04
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build
         run: cargo rustc --release --lib --crate-type cdylib --crate-type staticlib --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
 
+      - name: The library loads on the oldest glibc supported
+        run: |
+          mkdir linked
+          cp target/release/libpdf_oxide.so linked/
+          python3 scripts/check_glibc_floor.py linked
 
       - name: Upload the native library
         uses: ./.github/actions/upload-artifact-retry
@@ -204,7 +206,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04-arm
+          - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -224,12 +226,18 @@ jobs:
         # all of them share one 10 GB allowance.
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: native-cdylib-${{ matrix.target }}
+          key: native-cdylib-${{ matrix.target }}-${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build
         run: cargo rustc --release --target ${{ matrix.target }} --lib --crate-type cdylib --crate-type staticlib --features ocr-ort,rendering,signatures,barcodes,tsa-client,system-fonts
 
+      - name: The library loads on the oldest glibc supported
+        if: runner.os == 'Linux'
+        run: |
+          mkdir linked
+          cp target/${{ matrix.target }}/release/libpdf_oxide.so linked/
+          python3 scripts/check_glibc_floor.py linked
       - name: Upload the native library
         uses: ./.github/actions/upload-artifact-retry
         with:
@@ -257,7 +265,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-22.04, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -273,13 +281,20 @@ jobs:
         # all of them share one 10 GB allowance.
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: native-jni
+          key: native-jni-${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The feature list release.yml builds the JVM natives with, so a feature
       # the shim does not expose fails here and not at the tag.
       - name: Build
         run: cargo build --release -p pdf_oxide_jni --features ocr-ort,rendering,signatures,barcodes,tsa-client
+
+      - name: The library loads on the oldest glibc supported
+        if: runner.os == 'Linux'
+        run: |
+          mkdir linked
+          cp target/release/libpdf_oxide_jni.so linked/
+          python3 scripts/check_glibc_floor.py linked
 
       # `full`, for who builds the shim from source, leaves out ONNX Runtime.
       - name: Check the `full` feature set
@@ -1940,6 +1955,20 @@ jobs:
         working-directory: ruby
         run: bundle exec rake native:source
 
+      # The release packs the macOS gems on Linux: here from placeholders, as
+      # the libraries and what the gems do on macOS are tested there.
+      - name: Pack the macOS gems as the release does
+        run: |
+          for row in x86_64-apple-darwin/x86_64-darwin aarch64-apple-darwin/arm64-darwin; do
+            target=${row%/*} gem=${row#*/}
+            mkdir -p "target/$target/release"
+            echo placeholder > "target/$target/release/libpdf_oxide.dylib"
+            python3 scripts/run_release_steps.py build-ruby-gems --matrix "gem_platform=$gem" \
+              "Stage cdylib into ext/pdf_oxide/ (POSIX)" "Build platform-tagged gem"
+            tar xOf ruby/pdf_oxide-*-"$gem".gem data.tar.gz | tar tz | grep -x 'ext/pdf_oxide/libpdf_oxide.dylib'
+            rm ruby/pdf_oxide-*-"$gem".gem ruby/ext/pdf_oxide/libpdf_oxide.dylib
+          done
+
       - name: Upload source gem artifact
         uses: ./.github/actions/upload-artifact-retry
         with:
@@ -2012,6 +2041,9 @@ jobs:
 
       - name: Every package carries both license texts
         run: python3 scripts/check_artifact_licenses.py packages
+
+      - name: Every Linux package loads on the oldest glibc supported
+        run: python3 scripts/check_glibc_floor.py packages
 
       # What the release checks of its wheels: the stubs are inside, and Linux
       # has one for each glibc it supports.
@@ -2107,6 +2139,7 @@ jobs:
           mkdir "$RUNNER_TEMP/packed" "$RUNNER_TEMP/consumer"
           (cd js && npm pack --pack-destination "$RUNNER_TEMP/packed")
           python3 scripts/check_artifact_licenses.py "$RUNNER_TEMP/packed"
+          python3 scripts/check_glibc_floor.py "$RUNNER_TEMP/packed"
           cd "$RUNNER_TEMP/consumer"
           npm init -y > /dev/null
           npm install "$RUNNER_TEMP"/packed/pdf-oxide-*.tgz

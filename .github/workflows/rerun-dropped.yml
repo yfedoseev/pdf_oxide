@@ -1,0 +1,43 @@
+# A release whose jobs GitHub found no machine for asks for them again.
+#
+# GitHub cancels a job that waits too long for a macOS machine, and the release
+# stops there although nothing in it is wrong. ci.yml and bindings.yml ask
+# again within the run; a release has too many macOS jobs for that, and a run
+# cannot restart its own jobs, so this is a workflow of its own. It runs none
+# of the release's code and holds no secret: it reads why each job ended and
+# runs again only those that a machine is all that was missing for.
+name: Rerun dropped release jobs
+
+on:
+  workflow_run:
+    workflows: ["Release", "Release (FIPS variant)"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rerun-dropped-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    if: ${{ github.event.workflow_run.event != 'pull_request' && github.event.workflow_run.conclusion != 'success' }}
+    name: Ask again for jobs that got no machine
+    # It waits for the attempts it starts.
+    timeout-minutes: 350
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write   # re-run the failed jobs
+      checks: read     # why GitHub cancelled a job
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Re-run the jobs that got no machine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: python3 scripts/rerun_dropped_jobs.py "$RUN_ID"
