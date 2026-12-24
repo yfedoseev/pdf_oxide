@@ -194,6 +194,22 @@ class RenderedPixmap(NamedTuple):
     height: int
 
 
+class RenderPageInfo(NamedTuple):
+    """The size a page's image comes out at, from :meth:`PdfDocument.render_page_info`.
+
+    Attributes:
+        width (int): Image width in pixels.
+        height (int): Image height in pixels.
+        scale (float): Pixels per unit of the page's user space, ``/UserUnit``
+            included. Less than was asked for where ``max_output_pixels`` made
+            the image smaller.
+    """
+
+    width: int
+    height: int
+    scale: float
+
+
 class SeparationPlate(NamedTuple):
     """A single ink separation plate rendered as grayscale.
 
@@ -337,6 +353,7 @@ __all__ = [
     # `PdfDocument.structured_warnings()` entries.
     "PdfWarning",
     "WarningCategory",
+    "RenderPageInfo",
     "RenderedPixmap",
     "SeparationPlate",
     "PdfDocument",

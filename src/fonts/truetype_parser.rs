@@ -90,7 +90,8 @@ impl<'a> TrueTypeFont<'a> {
             return Err(TrueTypeError::EmptyFont);
         }
 
-        let face = Face::parse(data, 0).map_err(|e| TrueTypeError::ParseError(e.to_string()))?;
+        let face = super::cmap_cost::parse_face(data, 0)
+            .map_err(|e| TrueTypeError::ParseError(e.to_string()))?;
 
         let mut font = Self {
             face,

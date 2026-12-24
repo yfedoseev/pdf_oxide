@@ -76,6 +76,7 @@
 //! ```
 
 mod pdf_builder;
+mod text_fonts;
 
 pub use pdf_builder::{Pdf, PdfBuilder, PdfConfig};
 

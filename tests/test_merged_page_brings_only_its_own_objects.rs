@@ -119,3 +119,65 @@ fn test_merged_widget_joins_the_form() {
     assert!(names.contains(&"group.a".to_string()), "{names:?}");
     assert!(!names.contains(&"group.b".to_string()), "{names:?}");
 }
+
+/// A page tree that an entry of the page leads to is not merged with it.
+#[test]
+fn test_a_page_tree_the_page_names_is_merged_as_null() {
+    let source = build(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+         /PieceInfo << /App << /Private [2 0 R (kept)] >> >> >>"
+            .into(),
+    ]);
+    let mut editor = DocumentEditor::from_bytes(destination()).unwrap();
+    let mut source = PdfDocument::from_bytes(source).unwrap();
+    editor.merge_pages_from_document(&mut source, &[0]).unwrap();
+    let merged = PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
+    let kept = Object::String(b"kept".to_vec());
+    assert_eq!(private_of_the_second_page(&merged), Object::Array(vec![Object::Null, kept]));
+}
+
+/// The `/Private` data a program keeps in the second page (§14.5).
+fn private_of_the_second_page(merged: &PdfDocument) -> Object {
+    let page = merged.get_page_for_debug(1).unwrap();
+    let entry = |object: &Object, key: &str| object.as_dict().unwrap()[key].clone();
+    entry(&entry(&entry(&page, "PieceInfo"), "App"), "Private")
+}
+
+/// §7.3.10: a reference to an object that is not in the file is null. Where the
+/// table still lists it, at offset 0, the page is merged without it, and told so.
+#[test]
+fn test_a_listed_object_that_is_not_there_is_merged_as_null_and_reported() {
+    use pdf_oxide::extractors::warnings::drain_global_warnings;
+    let mut source = build(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+         /PieceInfo << /App << /Private [4 0 R] >> >> >>"
+            .into(),
+        "(gone)".into(),
+    ]);
+    blank_out(&mut source, "4 0 obj\n(gone)\nendobj");
+    let last_entry = source.windows(7).position(|w| w == b"trailer").unwrap() - 20;
+    source[last_entry..last_entry + 10].fill(b'0');
+
+    let mut editor = DocumentEditor::from_bytes(destination()).unwrap();
+    let mut source = PdfDocument::from_bytes(source).unwrap();
+    let _ = drain_global_warnings();
+    editor.merge_pages_from_document(&mut source, &[0]).unwrap();
+    let mut warnings = drain_global_warnings();
+    warnings.extend(source.structured_warnings());
+    let messages: Vec<&str> = warnings.iter().map(|w| w.message.as_str()).collect();
+    let told = "merge: 4 0 R is not in the source file; what names it is merged without it";
+    assert_eq!(messages, [told]);
+
+    let merged = PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
+    assert_eq!(private_of_the_second_page(&merged), Object::Array(vec![Object::Null]));
+}
+
+fn blank_out(pdf: &mut [u8], text: &str) {
+    let at = pdf.windows(text.len()).position(|w| w == text.as_bytes());
+    let at = at.unwrap();
+    pdf[at..at + text.len()].fill(b' ');
+}

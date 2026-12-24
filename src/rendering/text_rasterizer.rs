@@ -374,7 +374,7 @@ fn parse_render_face(
     index: u32,
 ) -> std::result::Result<ttf_parser::Face<'_>, ttf_parser::FaceParsingError> {
     crate::work::add(crate::work::Work::RenderFaceParses, 1);
-    ttf_parser::Face::parse(data, index)
+    crate::fonts::cmap_cost::parse_face(data, index)
 }
 
 /// [`ttf_parser::Face::outline_glyph`], counted: one outline built for one
@@ -466,6 +466,7 @@ fn paint_glyph_outline_direct(
             dash,
         }
     });
+    note_inked_rows(path, stroke.as_ref(), transform);
     if matches!(gs.render_mode, 0 | 2 | 4 | 6) {
         // §11.7.4.4: modes 2 and 6 fill and stroke the glyph as one object;
         // under transparency the stroke knocks out the fill beneath it.
@@ -503,6 +504,38 @@ fn paint_glyph_outline_direct(
             false,
         );
     }
+}
+
+thread_local! {
+    /// The rows [`rows_inked_by`] has seen glyphs drawn in, first and last.
+    static INKED_ROWS: std::cell::Cell<(f32, f32)> =
+        const { std::cell::Cell::new((f32::INFINITY, f32::NEG_INFINITY)) };
+}
+
+/// The device rows the glyphs that `draw` paints on this thread can touch,
+/// first and last: never too few. The first is over the last when it paints
+/// none.
+pub(crate) fn rows_inked_by(draw: impl FnOnce()) -> (f32, f32) {
+    let outer = INKED_ROWS.replace((f32::INFINITY, f32::NEG_INFINITY));
+    draw();
+    INKED_ROWS.replace(outer)
+}
+
+fn note_inked_rows(
+    path: &tiny_skia::Path,
+    stroke: Option<&tiny_skia::Stroke>,
+    transform: Transform,
+) {
+    let reach = stroke.map_or(0.0, |stroke| {
+        stroke.width.abs()
+            * crate::rendering::device_stretch(transform)
+            * stroke.miter_limit.max(1.0)
+    });
+    // Two pixels more for anti-aliasing and the thinnest line.
+    let (_, top, _, bottom) = crate::rendering::device_box(path.bounds(), transform, 2.0 + reach)
+        .unwrap_or((0.0, f32::NEG_INFINITY, 0.0, f32::INFINITY));
+    let (first, last) = INKED_ROWS.get();
+    INKED_ROWS.set((first.min(top), last.max(bottom)));
 }
 
 /// The page-sized stroke coverage and fill mask a fill-and-stroke glyph

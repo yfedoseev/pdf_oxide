@@ -148,3 +148,62 @@ fn streaming_table_rowspan_produces_valid_pdf() {
     unsafe { free_bytes(bytes_ptr) };
     unsafe { pdf_document_builder_free(builder) };
 }
+
+/// Open a two-column table that allows rows to span `max_rowspan` rows, push
+/// one row of `cells`, and return what committing the page returns.
+fn commit_table_with_row(cells: &[(&str, usize)], max_rowspan: usize) -> (i32, i32) {
+    let mut ec: i32 = -1;
+    let builder = unsafe { pdf_document_builder_create(&mut ec) };
+    let page = unsafe { pdf_document_builder_letter_page(builder, &mut ec) };
+    let headers = [cstring("Name"), cstring("Count")];
+    let begun = unsafe {
+        pdf_page_builder_streaming_table_begin_v2(
+            page,
+            2,
+            headers.each_ref().map(|h| h.as_ptr()).as_ptr(),
+            [100.0f32; 2].as_ptr(),
+            [0i32; 2].as_ptr(),
+            1,
+            0,
+            0,
+            0.0,
+            0.0,
+            max_rowspan,
+            &mut ec,
+        )
+    };
+    assert_eq!((begun, ec), (0, 0));
+    let texts: Vec<CString> = cells.iter().map(|(text, _)| cstring(text)).collect();
+    let texts: Vec<_> = texts.iter().map(|text| text.as_ptr()).collect();
+    let spans: Vec<usize> = cells.iter().map(|&(_, span)| span).collect();
+    let pushed = unsafe {
+        pdf_page_builder_streaming_table_push_row_v2(
+            page,
+            cells.len(),
+            texts.as_ptr(),
+            spans.as_ptr(),
+            &mut ec,
+        )
+    };
+    assert_eq!((pushed, ec), (0, 0), "a row is read when the page is committed");
+    assert_eq!(unsafe { pdf_page_builder_streaming_table_finish(page, &mut ec) }, 0);
+    let done = unsafe { pdf_page_builder_done(page, &mut ec) };
+    if done != 0 {
+        unsafe { pdf_page_builder_free(page) };
+    }
+    unsafe { pdf_document_builder_free(builder) };
+    (done, ec)
+}
+
+#[test]
+fn test_a_row_the_table_cannot_take_fails_the_page() {
+    assert_eq!(commit_table_with_row(&[("alpha", 1), ("11", 1)], 1), (0, 0));
+    assert_eq!(commit_table_with_row(&[("alpha", 2), ("11", 1)], 2), (0, 0));
+
+    let too_few = commit_table_with_row(&[("alpha", 1)], 1);
+    assert_eq!(too_few, (-1, 1), "one cell in a table of two columns");
+    let too_many = commit_table_with_row(&[("a", 1), ("b", 1), ("c", 1)], 1);
+    assert_eq!(too_many, (-1, 1), "three cells in a table of two columns");
+    let spans_too_far = commit_table_with_row(&[("alpha", 3), ("11", 1)], 2);
+    assert_eq!(spans_too_far, (-1, 1), "a cell over three rows where two are allowed");
+}

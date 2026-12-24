@@ -4296,7 +4296,11 @@ void pdf_oxide_path_list_free(FfiPathList *handle);
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
- * Get page labels as JSON: [{"start":0,"prefix":"","style":"Decimal","first":1}, ...]
+ * The label of every page as JSON, in page order: `[{"page":0,"label":"i"}, ...]`
+ * (ISO 32000-1:2008 §12.4.2).
+ *
+ * Returns a `malloc`'d string (free with `free_string`), or `NULL` with
+ * `*error_code` set when the labels or the page count cannot be read.
  */
 char *pdf_document_get_page_labels(PdfDocument *handle, int32_t *error_code);
 #endif

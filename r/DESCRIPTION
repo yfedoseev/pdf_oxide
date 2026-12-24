@@ -1,7 +1,7 @@
 Package: pdfoxide
 Type: Package
 Title: Extract Text, Markdown and HTML from PDF Documents
-Version: 0.3.81
+Version: 0.3.82
 Authors@R: c(
     person("Yury", "Fedoseev", email = "yfedoseev@gmail.com",
            role = c("aut", "cre", "cph")),

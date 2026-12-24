@@ -6,6 +6,8 @@
 //! to 8^10 of them from about a kilobyte. The walk here takes the same steps,
 //! draws nothing, and stops at [`MAX_OUTLINE_STEPS`].
 
+use std::collections::BTreeSet;
+
 /// The most operators, operands and points one glyph's outline may take. A
 /// dense ideograph or a traced picture takes thousands.
 const MAX_OUTLINE_STEPS: usize = 1_000_000;
@@ -276,8 +278,19 @@ struct Cff<'a> {
     regions: Option<Vec<usize>>,
 }
 
-impl<'a> Cff<'a> {
-    fn parse(data: &'a [u8], gid: u16) -> Option<Self> {
+/// What a CFF program has for all its glyphs.
+struct CffFont<'a> {
+    data: &'a [u8],
+    top: &'a [u8],
+    charset: Option<&'a [u8]>,
+    global: Index<'a>,
+    charstrings: Index<'a>,
+    /// A CID-keyed font's Font DICTs, and its FDSelect.
+    fonts: Option<(Index<'a>, &'a [u8])>,
+}
+
+impl<'a> CffFont<'a> {
+    fn parse(data: &'a [u8]) -> Option<Self> {
         let mut at = usize::from(*data.get(2)?);
         let (_, length) = Index::parse(data.get(at..)?)?;
         at += length;
@@ -287,37 +300,66 @@ impl<'a> Cff<'a> {
         at += length;
         let (global, _) = Index::parse(data.get(at..)?)?;
         let top = top_dicts.get(0)?;
-        let index_at = |offset: i64| -> Option<Index<'a>> {
-            Index::parse(data.get(usize::try_from(offset).ok()?..)?).map(|(index, _)| index)
+        let from = |operator: u16| -> Option<&'a [u8]> {
+            let offset = *dict_operands(top, operator)?.last()?;
+            data.get(usize::try_from(offset).ok()?..)
         };
-        let charstrings = index_at(*dict_operands(top, 17)?.last()?)?;
-        // A CID-keyed font's subroutines are its glyph's Font DICT's.
-        let holder = match dict_operands(top, 1236) {
-            Some(fonts) => fd_index(data, &dict_operands(top, 1237)?, gid)
-                .and_then(|fd| index_at(*fonts.last()?)?.get(fd)),
-            None => Some(top),
-        };
-        let local = holder.and_then(|dict| {
-            let private = dict_operands(dict, 18)?;
-            let [length, start] = private[..] else {
-                return None;
-            };
-            let start = usize::try_from(start).ok()?;
-            let end = start.checked_add(usize::try_from(length).ok()?)?;
-            let subroutines = *dict_operands(data.get(start..end)?, 19)?.last()?;
-            index_at(i64::try_from(start).ok()?.checked_add(subroutines)?)
+        // One without its Font DICTs or its FDSelect has no subroutines.
+        let fonts = dict_operands(top, 1236).map(|_| {
+            from(1236)
+                .and_then(Index::parse)
+                .map(|(fonts, _)| fonts)
+                .zip(from(1237))
+                .unwrap_or_default()
         });
         let charset = dict_operands(top, 15)
             .and_then(|operands| usize::try_from(*operands.last()?).ok())
             .filter(|&offset| offset > 2)
             .and_then(|offset| data.get(offset..));
         Some(Self {
+            data,
+            top,
             charset,
             global,
-            local,
-            charstrings,
-            regions: None,
+            charstrings: Index::parse(from(17)?)?.0,
+            fonts,
         })
+    }
+
+    /// The local subroutines that `holder`, a Top or Font DICT, leads to.
+    fn subroutines_of(&self, holder: &[u8]) -> Option<Index<'a>> {
+        let private = dict_operands(holder, 18)?;
+        let [length, start] = private[..] else {
+            return None;
+        };
+        let start = usize::try_from(start).ok()?;
+        let end = start.checked_add(usize::try_from(length).ok()?)?;
+        let subroutines = *dict_operands(self.data.get(start..end)?, 19)?.last()?;
+        let at = start.checked_add(usize::try_from(subroutines).ok()?)?;
+        Index::parse(self.data.get(at..)?).map(|(index, _)| index)
+    }
+
+    /// A glyph's program with the local subroutines `local`.
+    fn with(&self, local: Option<Index<'a>>) -> Cff<'a> {
+        Cff {
+            charset: self.charset,
+            global: self.global,
+            local,
+            charstrings: self.charstrings,
+            regions: None,
+        }
+    }
+}
+
+impl<'a> Cff<'a> {
+    fn parse(data: &'a [u8], gid: u16) -> Option<Self> {
+        let font = CffFont::parse(data)?;
+        // A CID-keyed font's subroutines are its glyph's Font DICT's.
+        let holder = match font.fonts {
+            Some((fonts, select)) => fd_index(select, gid).and_then(|fd| fonts.get(fd)),
+            None => Some(font.top),
+        };
+        Some(font.with(holder.and_then(|holder| font.subroutines_of(holder))))
     }
 
     /// A `CFF2` table (OpenType).
@@ -394,18 +436,44 @@ impl<'a> Cff<'a> {
     }
 }
 
-/// The Font DICT of glyph `gid` (TN #5176 §19).
-fn fd_index(data: &[u8], select: &[i64], gid: u16) -> Option<usize> {
-    let select = data.get(usize::try_from(*select.last()?).ok()?..)?;
+/// The Font DICT that `select`, an FDSelect, gives glyph `gid` (TN #5176 §19).
+fn fd_index(select: &[u8], gid: u16) -> Option<usize> {
     match *select.first()? {
         0 => select.get(1 + usize::from(gid)).map(|&fd| fd.into()),
-        3 => (0..usize::from(be16(select, 1)?))
-            .map(|n| 3 + n * 3)
-            .take_while(|&at| be16(select, at).is_some_and(|first| first <= gid))
+        3 => fd_ranges(select)
+            .take_while(|&(first, _)| first <= gid)
             .last()
-            .and_then(|at| select.get(at + 2).map(|&fd| fd.into())),
+            .map(|(_, fd)| fd),
         _ => None,
     }
+}
+
+/// The first glyph and the Font DICT of each range of an FDSelect of format 3.
+fn fd_ranges(select: &[u8]) -> impl Iterator<Item = (u16, usize)> + '_ {
+    let count = be16(select, 1).unwrap_or(0);
+    (0..usize::from(count)).map_while(|n| {
+        let at = 3 + n * 3;
+        Some((be16(select, at)?, usize::from(*select.get(at + 2)?)))
+    })
+}
+
+/// [`fd_index`] of each of `count` glyphs.
+fn fd_indices(select: &[u8], count: u16) -> Vec<Option<usize>> {
+    if select.first() != Some(&3) {
+        return (0..count).map(|gid| fd_index(select, gid)).collect();
+    }
+    let mut found = Vec::with_capacity(count.into());
+    let mut current = None;
+    for (first, fd) in fd_ranges(select) {
+        // A range that starts before the one ahead of it follows it all the same.
+        let first = usize::from(first.min(count));
+        if first > found.len() {
+            found.resize(first, current);
+        }
+        current = Some(fd);
+    }
+    found.resize(count.into(), current);
+    found
 }
 
 /// `true` for a program or glyph that cannot be read: the reader refuses it.
@@ -428,6 +496,7 @@ fn glyph_is_affordable(cff: &Cff<'_>, gid: u16) -> bool {
         stack: Vec::with_capacity(48),
         stems: 0,
         left: MAX_OUTLINE_STEPS,
+        dot_sections: BTreeSet::new(),
     };
     !matches!(walk.run(charstring, 0), End::Spent)
 }
@@ -450,6 +519,8 @@ struct Charstring<'a, 'c> {
     stack: Vec<f32>,
     stems: usize,
     left: usize,
+    /// The addresses of the `dotsection` operators met.
+    dot_sections: BTreeSet<usize>,
 }
 
 impl Charstring<'_, '_> {
@@ -523,6 +594,9 @@ impl Charstring<'_, '_> {
                 14 if self.stack.len() >= 4 => return self.run_accented(depth),
                 14 => return End::Stopped,
                 12 => {
+                    if code.get(at) == Some(&0) && self.stack.is_empty() {
+                        self.dot_sections.insert(code.as_ptr() as usize + at - 1);
+                    }
                     at += 1;
                     self.stack.clear();
                     continue;
@@ -588,6 +662,80 @@ impl Charstring<'_, '_> {
         }
         End::Stopped
     }
+}
+
+/// `program`, a bare CFF or an OpenType font of one, with every `dotsection`
+/// operator of its glyphs made two empty `hstem`s; `None` when it has none.
+///
+/// Adobe TN #5177 (appendix A) keeps `dotsection` for fonts converted from
+/// Type 1 and says to treat it as no operation. The outline reader refuses it,
+/// and with it the glyph: the dotted letters of such a font were not drawn. An
+/// `hstem` with no operands does nothing either, and takes the same bytes.
+pub(crate) fn without_dot_sections(program: &[u8]) -> Option<Vec<u8>> {
+    const DOT_SECTION: [u8; 2] = [12, 0];
+    const EMPTY_STEMS: [u8; 2] = [1, 1];
+    /// Steps for all glyphs together; past them the rest stay as they are.
+    const MAX_STEPS: usize = 10 * MAX_OUTLINE_STEPS;
+
+    let cff_data = if program.starts_with(b"OTTO") {
+        ttf_parser::RawFace::parse(program, 0)
+            .ok()?
+            .table(ttf_parser::Tag::from_bytes(b"CFF "))?
+    } else {
+        program
+    };
+    if cff_data.first() != Some(&1) {
+        return None;
+    }
+    memchr::memmem::find(cff_data, &DOT_SECTION)?;
+    let font = CffFont::parse(cff_data)?;
+    let count = u16::try_from(font.charstrings.count).unwrap_or(u16::MAX);
+    // The subroutines of each Font DICT, or the font's own.
+    let (font_dicts, locals): (Vec<_>, Vec<_>) = match font.fonts {
+        Some((fonts, select)) => (
+            fd_indices(select, count),
+            (0..=usize::from(u8::MAX))
+                .map(|fd| fonts.get(fd).and_then(|dict| font.subroutines_of(dict)))
+                .collect(),
+        ),
+        None => (vec![Some(0); count.into()], vec![font.subroutines_of(font.top)]),
+    };
+    let mut left = MAX_STEPS;
+    let mut found = BTreeSet::new();
+    for (gid, fd) in (0..count).zip(font_dicts) {
+        let cff = font.with(fd.and_then(|fd| *locals.get(fd)?));
+        let Some(code) = cff.charstrings.get(gid.into()) else {
+            continue;
+        };
+        let mut walk = Charstring {
+            cff: &cff,
+            regions: None,
+            stack: Vec::with_capacity(48),
+            stems: 0,
+            left: left.min(MAX_OUTLINE_STEPS),
+            dot_sections: BTreeSet::new(),
+        };
+        let given = walk.left;
+        walk.run(code, 0);
+        left -= given - walk.left;
+        found.append(&mut walk.dot_sections);
+        if left == 0 {
+            log::warn!(
+                "a font's glyphs take too many steps to look for `dotsection`; those from \
+                 {gid} on that have it are not drawn"
+            );
+            break;
+        }
+    }
+    if found.is_empty() {
+        return None;
+    }
+    let mut patched = program.to_vec();
+    for address in &found {
+        let at = address - program.as_ptr() as usize;
+        patched[at..at + 2].copy_from_slice(&EMPTY_STEMS);
+    }
+    Some(patched)
 }
 
 /// The string number of `code` in the standard encoding (TN #5176 appendix B).

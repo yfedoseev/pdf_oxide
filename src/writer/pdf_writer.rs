@@ -3397,17 +3397,10 @@ fn producer_name() -> String {
 }
 
 fn build_pdfua_xmp(title: &str, creator: &str, lang: &str) -> Vec<u8> {
-    // Escape the three free-text fields for XML attribute/element contexts.
-    fn xml_escape(s: &str) -> String {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-    }
-    let title_e = xml_escape(title);
-    let creator_e = xml_escape(creator);
-    let lang_e = xml_escape(lang);
-    let producer = xml_escape(&producer_name());
+    let title_e = crate::utils::escape_xml(title);
+    let creator_e = crate::utils::escape_xml(creator);
+    let lang_e = crate::utils::escape_xml(lang);
+    let producer = crate::utils::escape_xml(&producer_name());
 
     let xmp = format!(
         r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>

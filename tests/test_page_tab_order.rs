@@ -55,3 +55,19 @@ fn test_a_pages_tab_order_is_read() {
         ]
     );
 }
+
+#[test]
+fn test_the_tab_order_given_to_the_builder_is_the_pages() {
+    use pdf_oxide::writer::{DocumentBuilder, PageSize, TabOrder as Order};
+    let mut builder = DocumentBuilder::new();
+    for order in [Order::Row, Order::Column, Order::Structure] {
+        builder.page(PageSize::A4).tab_order(order).done();
+    }
+    builder.page(PageSize::A4).done();
+    let document = PdfDocument::from_bytes(builder.build().unwrap()).unwrap();
+    let read = |page| document.page_tab_order(page).unwrap();
+    assert_eq!(read(0), Some(TabOrder::Row));
+    assert_eq!(read(1), Some(TabOrder::Column));
+    assert_eq!(read(2), Some(TabOrder::Structure));
+    assert_eq!(read(3), None);
+}

@@ -2169,14 +2169,14 @@ fn last_cells_follow_their_line(table: &Table) -> bool {
 }
 
 /// Whether a clear gutter stands between each two neighbouring columns of
-/// `table`: a vertical line that the text of no more than a quarter of its
-/// rows crosses — the text of one column ending left of it, the next
-/// column's beginning right of it. A table's columns stand so, a wrapped
-/// header label reaching over its neighbour at most; centred lines of a title
-/// page, a word of one line across another line's gap, have no such line.
-/// With three rows or fewer no row may cross. Every pair of neighbouring
-/// columns needs such a gutter, save one in a table whose other columns —
-/// three pairs or more — stand apart. Cells
+/// `table`: a vertical line that the text of fewer than a quarter of its rows
+/// crosses, or of a quarter with the first row among them — the text of one
+/// column ending left of it, the next column's beginning right of it. A
+/// table's columns stand so, a wrapped header label reaching over its
+/// neighbour at most; centred lines of a title page, a word of one line across
+/// another line's gap, have no such line. With three rows or fewer no row may
+/// cross. Every pair of neighbouring columns needs such a gutter, save one in
+/// a table whose other columns — three pairs or more — stand apart. Cells
 /// spanning columns are not measured.
 fn columns_stand_apart(table: &Table) -> bool {
     let (placed, width) = table.placements();
@@ -2218,13 +2218,15 @@ fn columns_stand_apart(table: &Table) -> bool {
         .collect();
     let pairs = filled.len().saturating_sub(1);
     // Per neighbouring pair, the rows holding text in either column: where
-    // the left column's text ends and the right column's begins.
-    let pair_rows: Vec<Vec<(Option<f32>, Option<f32>)>> = filled
+    // the left column's text ends and the right column's begins, and whether
+    // the row is the table's first.
+    let pair_rows: Vec<Vec<(Option<f32>, Option<f32>, bool)>> = filled
         .windows(2)
         .map(|w| {
             rows.iter()
-                .filter(|r| r[w[0]].is_some() || r[w[1]].is_some())
-                .map(|r| (r[w[0]].map(|e| e.1), r[w[1]].map(|e| e.0)))
+                .enumerate()
+                .filter(|(_, r)| r[w[0]].is_some() || r[w[1]].is_some())
+                .map(|(i, r)| (r[w[0]].map(|e| e.1), r[w[1]].map(|e| e.0), i == 0))
                 .collect()
         })
         .collect();
@@ -2237,18 +2239,19 @@ fn columns_stand_apart(table: &Table) -> bool {
     let stands: Vec<bool> = pair_rows
         .iter()
         .map(|used| {
-            let allowed = used.len() / 4;
             // The line crossed by the fewest rows lies at one of the edges.
             used.iter()
-                .flat_map(|&(end, start)| end.into_iter().chain(start))
+                .flat_map(|&(end, start, _)| end.into_iter().chain(start))
                 .any(|x| {
-                    let crossed = used
-                        .iter()
-                        .filter(|&&(end, start)| {
-                            end.is_some_and(|e| e > x + 0.5) || start.is_some_and(|b| b < x - 0.5)
-                        })
-                        .count();
-                    crossed <= allowed
+                    let crosses = |&(end, start, _): &(Option<f32>, Option<f32>, bool)| {
+                        end.is_some_and(|e| e > x + 0.5) || start.is_some_and(|b| b < x - 0.5)
+                    };
+                    let crossed = used.iter().filter(|row| crosses(row)).count();
+                    // A full quarter only with the header among them: one of
+                    // four lines that runs over the gap below another line is
+                    // no wrapped label.
+                    4 * crossed < used.len()
+                        || (4 * crossed == used.len() && used[0].2 && crosses(&used[0]))
                 })
         })
         .collect();
@@ -4423,12 +4426,26 @@ fn cell_span_separator(prev: &TextSpan, current: &TextSpan) -> &'static str {
     " "
 }
 
+/// Whether `row` is one cell with text as wide as `table`: the band a table's
+/// title is set in, above its columns.
+fn is_title_band(row: &TableRow, table: &crate::geometry::Rect) -> bool {
+    let [cell] = row.cells.as_slice() else {
+        return false;
+    };
+    !crate::utils::is_blank(&cell.text)
+        && cell
+            .bbox
+            .is_some_and(|b| (b.x - table.x).abs() <= 1.0 && (b.width - table.width).abs() <= 1.0)
+}
+
 /// Give a table that is its header alone the text rows set under it.
 ///
 /// The header is up to `max_header_rows` rows of drawn cells: one for a
 /// grid of closed boxes, whose second row would be a body row of its own, and
 /// up to three for a header open at its sides, where group labels stand over
-/// the columns they span. Its columns are the cells along its foot.
+/// the columns they span. A title band, one cell across the whole table above
+/// the others, names the table and is not counted; two rows must follow then.
+/// The header's columns are the cells along its foot.
 ///
 /// A register block draws its field header as a row of filled cells and
 /// leaves its field rows unboxed (white on white), so the cells found from the
@@ -4454,15 +4471,21 @@ pub(crate) fn extend_header_only_tables(
     };
     for table in tables.iter_mut() {
         let Some(bbox) = table.bbox else { continue };
-        if table.rows.is_empty() || table.rows.len() > max_header_rows || table.tagged.is_some() {
+        let title_bands = table
+            .rows
+            .iter()
+            .take(1)
+            .filter(|row| is_title_band(row, &bbox))
+            .count();
+        let header = &table.rows[title_bands..];
+        if header.is_empty() || header.len() > max_header_rows || table.tagged.is_some() {
             continue;
         }
         // The header's columns: the boxes of the cells along its foot, left
         // to right — the last row's, and those of the cells above that span
         // down to it. They must tile the foot without overlapping.
         let foot = bbox.y;
-        let mut cols: Vec<(f32, f32)> = table
-            .rows
+        let mut cols: Vec<(f32, f32)> = header
             .iter()
             .flat_map(|r| r.cells.iter())
             .filter_map(|c| c.bbox)
@@ -4470,16 +4493,14 @@ pub(crate) fn extend_header_only_tables(
             .map(|b| (b.x, b.x + b.width))
             .collect();
         cols.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let foot_height = table
-            .rows
+        let foot_height = header
             .iter()
             .flat_map(|r| r.cells.iter())
             .filter_map(|c| c.bbox)
             .filter(|b| (b.y - foot).abs() <= 1.0)
             .map(|b| b.height)
             .fold(f32::INFINITY, f32::min);
-        let header_runs: Vec<&TextSpan> = table
-            .rows
+        let header_runs: Vec<&TextSpan> = header
             .iter()
             .flat_map(|r| r.cells.iter())
             .flat_map(|c| c.spans.iter())
@@ -4489,7 +4510,7 @@ pub(crate) fn extend_header_only_tables(
         if cols.len() < 2 || !tiled || header_runs.len() < 2 {
             continue;
         }
-        if table.rows.len() == 1 && cols.len() != table.rows[0].cells.len() {
+        if header.len() == 1 && cols.len() != header[0].cells.len() {
             continue;
         }
         let mut sizes: Vec<f32> = header_runs.iter().map(|s| s.font_size).collect();
@@ -4585,7 +4606,10 @@ pub(crate) fn extend_header_only_tables(
             });
             bottom = row_bottom;
         }
-        if rows.is_empty() {
+        // A form's box as wide as the form stands over smaller ones as a title
+        // stands over its labels, and one line of text may follow it by
+        // chance.
+        if rows.len() <= title_bands {
             continue;
         }
         table.col_count = table.col_count.max(cols.len());

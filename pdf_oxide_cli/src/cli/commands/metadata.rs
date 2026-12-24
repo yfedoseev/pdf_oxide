@@ -1,4 +1,5 @@
-use pdf_oxide::editor::{DocumentInfo, SaveOptions};
+use pdf_oxide::editor::SaveOptions;
+use pdf_oxide::redaction::{OcgPolicy, RedactionOptions};
 use std::path::Path;
 
 #[allow(clippy::too_many_arguments)]
@@ -67,8 +68,14 @@ pub fn run(
 
     // Write mode
     if strip {
-        editor.set_info(DocumentInfo::new())?;
-        status!("Stripped all metadata");
+        // An empty /Info alone would leave the title and author in the XMP
+        // packet, and what pages and images say of themselves.
+        let mut only_metadata = RedactionOptions::default();
+        only_metadata.remove_javascript = false;
+        only_metadata.remove_embedded_files = false;
+        only_metadata.optional_content = OcgPolicy::Keep;
+        editor.sanitize_document(only_metadata)?;
+        status!("Stripped the document's metadata; what is inside an image's own data stays");
     } else {
         if let Some(t) = title {
             editor.set_title(t);

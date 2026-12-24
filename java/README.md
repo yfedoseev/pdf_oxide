@@ -12,7 +12,7 @@ Part of [pdf_oxide](https://github.com/yfedoseev/pdf_oxide#readme), a PDF toolki
 <dependency>
   <groupId>fyi.oxide</groupId>
   <artifactId>pdf-oxide</artifactId>
-  <version>0.3.81</version>
+  <version>0.3.82</version>
 </dependency>
 ```
 
@@ -20,12 +20,12 @@ Part of [pdf_oxide](https://github.com/yfedoseev/pdf_oxide#readme), a PDF toolki
 
 ```kotlin
 // Kotlin DSL
-implementation("fyi.oxide:pdf-oxide:0.3.81")
+implementation("fyi.oxide:pdf-oxide:0.3.82")
 ```
 
 ```groovy
 // Groovy
-implementation 'fyi.oxide:pdf-oxide:0.3.81'
+implementation 'fyi.oxide:pdf-oxide:0.3.82'
 ```
 
 The JAR carries no native library. On first use, `NativeLoader` downloads the one for **linux x86_64**, **linux aarch64**, **macOS x86_64**, **macOS aarch64** or **windows x86_64** from the GitHub Release of its own version, checks it against the SHA-256 built into the JAR, caches it, and loads a UUID-named copy (multi-classloader safe). For offline installs, add the platform's classifier jar; see [How the native library is found](#how-the-native-library-is-found).
@@ -174,7 +174,7 @@ The `fyi.oxide:pdf-oxide` jar holds the Java classes and a table of SHA-256 dige
    <dependency>
      <groupId>fyi.oxide</groupId>
      <artifactId>pdf-oxide</artifactId>
-     <version>0.3.81</version>
+     <version>0.3.82</version>
      <classifier>linux-x86_64</classifier>
    </dependency>
    ```

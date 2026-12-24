@@ -429,6 +429,56 @@ fn test_table_content_rendering() {
     assert!(builder.pending_images().is_empty());
 }
 
+/// Rows that give no height share the table's.
+#[test]
+fn test_rows_without_a_height_share_the_height_of_their_table() {
+    use crate::elements::{TableCellContent, TableContent, TableContentStyle, TableRowContent};
+    let mut table = TableContent::new(Rect::new(72.0, 600.0, 200.0, 100.0));
+    table.column_widths = vec![200.0];
+    table.style = TableContentStyle::bordered();
+    for text in ["One", "Two", "Three", "Four"] {
+        table.add_row(TableRowContent::new(vec![TableCellContent::new(text)]));
+    }
+    let mut builder = ContentStreamBuilder::new();
+    builder.add_element(&ContentElement::Table(table));
+    let content = String::from_utf8(builder.build().unwrap()).unwrap();
+    let heights_of = |operator: &str| -> Vec<f32> {
+        let lines = content.lines().filter(|line| line.ends_with(operator));
+        lines
+            .map(|line| {
+                let numbers: Vec<&str> = line.split_whitespace().collect();
+                numbers[numbers.len() - 2].parse().unwrap()
+            })
+            .collect()
+    };
+    let borders: Vec<f32> = heights_of(" l")
+        .into_iter()
+        .filter(|y| *y != 600.0)
+        .collect();
+    assert_eq!(borders, [675.0, 650.0, 625.0], "{content}");
+    let texts: Vec<f32> = [" Td", " Tm"].into_iter().flat_map(heights_of).collect();
+    assert_eq!(texts.len(), 4, "{content}");
+}
+
+/// Without widths for its columns, the cells of a row share its width.
+#[test]
+fn test_cells_without_widths_share_the_width_of_their_table() {
+    use crate::elements::{TableCellContent, TableContent, TableRowContent};
+    let mut table = TableContent::new(Rect::new(72.0, 600.0, 200.0, 100.0));
+    table.style.cell_padding = 5.0;
+    let cells = ["One", "Two", "Three", "Four"].map(TableCellContent::new);
+    table.add_row(TableRowContent::new(cells.to_vec()));
+    let mut builder = ContentStreamBuilder::new();
+    builder.add_element(&ContentElement::Table(table));
+    let content = String::from_utf8(builder.build().unwrap()).unwrap();
+    let starts: Vec<f32> = content
+        .lines()
+        .filter(|line| line.ends_with(" Tm"))
+        .map(|line| line.split_whitespace().nth(4).unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(starts, [77.0, 127.0, 177.0, 227.0], "{content}");
+}
+
 #[test]
 fn test_image_content_rendering() {
     use crate::elements::{ColorSpace, ImageContent, ImageFormat};

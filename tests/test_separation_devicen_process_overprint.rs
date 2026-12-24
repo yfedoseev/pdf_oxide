@@ -127,9 +127,7 @@ pub const HONEST_GAP_DEVICEN_PROCESS_MISMATCHED_NAMES: &str =
      whole /Process attribution as inert: `extract_process_paint_cmyk` \
      returns None (with a `log::warn!`) and `extract_paint_spot_inks` \
      surfaces every /Names entry as a spot colorant (no /Components \
-     filtering). The dispatcher routes through SeparationOrDeviceN: \
-     process lanes preserve backdrop, named spot lanes receive the \
-     tint via the spot mirror. The defensible alternate readings — \
+     filtering). Each tint is laid on the plate of its name. The defensible alternate readings — \
      silent zero substitution for missing names, or §10.3.5 \
      RGB-inverse fallback — are declined as either masking the \
      defect or destroying the K channel.";
@@ -700,44 +698,14 @@ fn a4_devicen_process_initial_colour_cmyk_byte_exact() {
 // `extract_paint_spot_inks` skip the /Process entry, and a
 // `log::warn!` is emitted at extraction.
 //
-// Effect on this fixture:
-//   /Names = [/Cyan /Magenta /Yellow /Black]
-//   /Process /Components = [/Cyan /Magenta /Yellow /Iridescent]
-//   /Iridescent NOT in /Names → malformed.
-//   `extract_paint_spot_inks` returns ALL four /Names entries as spot
-//   inks (no /Components filtering): [(C, 0.5), (M, 0.2), (Y, 0.7),
-//   (K, 0.1)].
-//   `extract_process_paint_cmyk` returns None (logs warning).
-//   `source_for_overprint`: color_cmyk=None, spot_inks non-empty →
-//   SeparationOrDeviceN class. Process lanes preserve backdrop.
-//
-// The spot mirror writes 0.5 to the "Cyan" spot plane, 0.2 to
-// "Magenta", etc — but those are SPOT planes (distinct from process
-// plates). The Cyan PROCESS plate (which `render_separations`
-// returns under the "Cyan" name when the sidecar exposes a process
-// channel) reads the CMYK sidecar's C channel, which preserved
-// backdrop = 0.4 → u8 102.
-//
-// Expected plate bytes (SeparationOrDeviceN preserve-backdrop on
-// process lanes, §11.3.3 composite c_r = α·c_b + (1−α)·c_b = c_b):
-//   C plate = backdrop C = 0.4 → u8 round(102) = 102.
-//   M plate = backdrop M = 0   → u8 0.
-//   Y plate = backdrop Y = 0   → u8 0.
-//   K plate = backdrop K = 0   → u8 0.
-//
-// (Alternate readings rejected by round 5:
-//   (a) Silent zero substitution for missing names → C=115 (the
-//       round-4 broad-read result with the malformed source treated
-//       as valid). Rejected: masks the defect.
-//   (b) §10.3.5 RGB-inverse fallback → C=121, M=36, Y=93, K=0.
-//       Rejected: requires spot_inks=[] which discards the valid
-//       spot-tail intent embedded in the source.
-// See HONEST_GAP_DEVICEN_PROCESS_MISMATCHED_NAMES for the chosen
-// reading's rationale.)
+// The colorants are those of /Names whatever /Process says (§8.6.6.5), and
+// Cyan, Magenta, Yellow and Black are the process colorants of the device
+// (§8.6.6.4). So each tint is laid on the plate of its name, as on an opaque
+// page, and here at an alpha of 0.5 over a cyan of 0.4.
 // ===========================================================================
 
 #[test]
-fn a5_devicen_process_mismatched_names_treats_process_as_inert_byte_exact() {
+fn test_devicen_process_mismatched_names_lays_each_tint_on_the_plate_of_its_name() {
     let icc = build_constant_cmyk_icc(135);
     // 4-input tint transform feeding the /DeviceCMYK alternate.
     let psfunc = "<< /FunctionType 2 /Domain [0 1 0 1 0 1 0 1] \
@@ -745,60 +713,24 @@ fn a5_devicen_process_mismatched_names_treats_process_as_inert_byte_exact() {
                   /C0 [0 0 0 0] /C1 [1 1 1 1] /N 1 >>";
     let content = "0.4 0 0 0 k\n0 0 100 100 re\nf\n\
                    /CS_N cs\n/Ov gs\n0.5 0.2 0.7 0.1 scn\n0 0 100 100 re\nf\n";
-    // Mismatched /Components: /Iridescent is NOT in /Names.
-    let resources = format!(
-        "/ExtGState << /Ov << /Type /ExtGState /OP true /ca 0.5 >> >> \
-         /ColorSpace << /CS_N [/DeviceN [/Cyan /Magenta /Yellow /Black] \
-            /DeviceCMYK {} \
-            << /Process << /ColorSpace /DeviceCMYK \
-                          /Components [/Cyan /Magenta /Yellow /Iridescent] >> >> \
-         ] >>",
-        psfunc
-    );
-    let pdf = build_pdf_with_output_intent(content, &resources, &icc, &[]);
-    let doc = PdfDocument::from_bytes(pdf).expect("parse");
-    let plates = render_separations(&doc, 0, 72).expect("render");
-
-    let c = centre(plate(&plates, "Cyan"));
-    let m = centre(plate(&plates, "Magenta"));
-    let y = centre(plate(&plates, "Yellow"));
-    let k = centre(plate(&plates, "Black"));
-
-    // Byte-exact references: malformed /Process is INERT. The
-    // SeparationOrDeviceN class preserves backdrop on process lanes;
-    // the C plate carries the backdrop's 0.4 tint, M/Y/K stay at 0.
-    assert_eq!(
-        c, 102,
-        "ISO 32000-1 §8.6.6.5 malformed /Components: round 5 treats \
-         /Process as inert. spot_inks include all four /Names entries \
-         (no /Components filtering), source_for_overprint routes \
-         through SeparationOrDeviceN (preserve backdrop on process \
-         lanes). Process C plate = backdrop C = 0.4 → u8 102. Got \
-         u8 {}. A regression to 115 indicates silent zero \
-         substitution fired (the alternate reading that masks the \
-         defect). A regression to 121 indicates the §10.3.5 \
-         RGB-inverse fallback fired (which would discard the valid \
-         spot-tail intent).",
-        c
-    );
-    assert_eq!(
-        m, 0,
-        "Malformed /Components: M process plate = backdrop M = 0. \
-         Got u8 {}.",
-        m
-    );
-    assert_eq!(
-        y, 0,
-        "Malformed /Components: Y process plate = backdrop Y = 0. \
-         Got u8 {}.",
-        y
-    );
-    assert_eq!(
-        k, 0,
-        "Malformed /Components: K process plate = backdrop K = 0. \
-         Got u8 {}.",
-        k
-    );
+    let levels = |alpha: &str| {
+        // Mismatched /Components: /Iridescent is NOT in /Names.
+        let resources = format!(
+            "/ExtGState << /Ov << /Type /ExtGState /OP true /ca {alpha} >> >> \
+             /ColorSpace << /CS_N [/DeviceN [/Cyan /Magenta /Yellow /Black] \
+                /DeviceCMYK {psfunc} \
+                << /Process << /ColorSpace /DeviceCMYK \
+                              /Components [/Cyan /Magenta /Yellow /Iridescent] >> >> \
+             ] >>"
+        );
+        let pdf = build_pdf_with_output_intent(content, &resources, &icc, &[]);
+        let doc = PdfDocument::from_bytes(pdf).expect("parse");
+        let plates = render_separations(&doc, 0, 72).expect("render");
+        ["Cyan", "Magenta", "Yellow", "Black"].map(|ink| centre(plate(&plates, ink)))
+    };
+    assert_eq!(levels("1"), [128, 51, 179, 26], "each tint on an opaque page");
+    // Half of it, and half of what was there.
+    assert_eq!(levels("0.5"), [115, 26, 89, 13], "each tint at an alpha of 0.5");
 
     // Pin the HONEST_GAP constant declaration so a textual grep finds
     // the open question.

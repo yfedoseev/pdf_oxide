@@ -783,11 +783,10 @@ fn qa_a9_spot_lane_normal_substitution_survives_overprint_fix() {
 // ===========================================================================
 // QA-A10: Cross-path byte-identity for a pure-overprint DeviceCMYK page.
 //
-// The detection gate uses `page_declares_transparency` (narrow) to
-// keep pure-overprint pages on the per-plate walker. After the round-4
+// Pages that only overprint stay on the per-plate walker. After the round-4
 // fix, the composite path's per-channel rule is spec-correct; we pin
 // that the per-plate walker and the composite path agree on a
-// pure-overprint DeviceCMYK page so any future widening of the gate
+// pure-overprint DeviceCMYK page so any change of which pages are composited
 // will not change observed plate output.
 //
 // Setup:

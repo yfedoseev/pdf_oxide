@@ -819,6 +819,31 @@ fn test_split_at_wide_gaps() {
     assert!((parts[1].user_pos_x - start).abs() < 1e-3, "starts where the pen lands");
     assert_eq!(parts[0].folded_offsets, vec![(0, -5.0)]);
 
+    // A move before a piece's first glyph places the piece; one inside it
+    // is part of its advance, and counts from the piece's own first glyph.
+    let mut moved = make("ABCD", &[0, 2], &extractor);
+    moved.moves = vec![(1, 1.0), (2, 3.0), (3, 0.5)];
+    let parts = moved.split_at_wide_gaps().expect("a cut");
+    assert_eq!(parts.len(), 2);
+    assert_eq!((&parts[0].moves, &parts[1].moves), (&vec![(1, 1.0)], &vec![(1, 0.5)]));
+    assert!((parts[0].accumulated_width - 13.0).abs() < 1e-4);
+    assert!(
+        (parts[1].accumulated_width - 17.5).abs() < 1e-4,
+        "the last glyph keeps its spacing"
+    );
+    let start = parts[0].user_pos_x + 21.0 * parts[0].user_h_scale;
+    assert!((parts[1].user_pos_x - start).abs() < 1e-3, "17 of advance, 1 and 3 moved");
+    // Each piece starts where the ones before it end.
+    let parts = make("ABCDE", &[0, 2], &extractor)
+        .split_at_wide_gaps()
+        .expect("two cuts");
+    let starts: Vec<f32> = parts
+        .iter()
+        .map(|p| (p.user_pos_x - parts[0].user_pos_x) / parts[0].user_h_scale)
+        .collect();
+    assert_eq!(starts.len(), 3, "{starts:?}");
+    assert!((starts[2] - 34.0).abs() < 1e-3, "{starts:?}");
+
     // A `TJ` offset widening a pair is judged where the offset is read;
     // folded in, it cannot make a gap when the spacing is zero.
     extractor.state_stack.current_mut().char_space = 0.0;

@@ -125,6 +125,19 @@ fn min_in_calc() {
 }
 
 #[test]
+fn test_max_and_clamp_within_calc() {
+    for (css, expected) in [
+        ("p { width: calc(max(10px, 30px) + 5px); }", 35.0),
+        ("p { width: calc(clamp(10px, 50px, 20px) * 2); }", 40.0),
+    ] {
+        let body = func_body(css, "calc");
+        assert_eq!(evaluate_function("calc", &body, &ctx()), Ok(expected), "{css}");
+    }
+    let body = func_body("p { width: calc(clamp(1px, 2px)); }", "calc");
+    assert_eq!(evaluate_function("calc", &body, &ctx()), Err(EvalError::ClampArity(2)));
+}
+
+#[test]
 fn unary_minus() {
     let body = func_body("p { width: calc(-10px + 50px); }", "calc");
     let v = evaluate_function("calc", &body, &ctx()).unwrap();
@@ -150,4 +163,25 @@ fn unsupported_math_function() {
     let body = func_body("p { width: calc(sin(1deg)); }", "calc");
     let res = evaluate_function("calc", &body, &ctx());
     assert!(matches!(res, Err(EvalError::UnsupportedFunction(_))));
+}
+
+#[test]
+fn test_clamp_with_a_low_bound_over_the_high_one_gives_the_low_bound() {
+    let body = func_body("a { width: clamp(300px, 10px, 100px); }", "clamp");
+    assert_eq!(evaluate_function("clamp", &body, &ctx()), Ok(300.0));
+}
+
+#[test]
+fn test_an_expression_of_very_many_signs_or_operands_does_not_exhaust_the_stack() {
+    let signs = format!("a {{ width: calc({}1px); }}", "- ".repeat(100_001));
+    let sum = format!("a {{ width: calc(1px{}); }}", " + 1px".repeat(100_000));
+    let results = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            [signs, sum].map(|css| evaluate_function("calc", &func_body(&css, "calc"), &ctx()))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(results, [Ok(-1.0), Err(EvalError::Malformed)]);
 }

@@ -367,10 +367,9 @@ fn nchannel_process_subtype_routes_to_process_class() {
 // ===========================================================================
 // SCRUTINY (b) — cross-path byte-identity.
 //
-// `page_declares_transparency` excludes /OP, /op. A pure-OP page stays
-// on the per-plate walker. Forcing the same shape onto the composite
-// path (by adding an unused /ca <1.0 ExtGState in resources to flip
-// detection) should produce byte-identical plate output.
+// A page that only overprints stays on the per-plate walker. The same
+// shape on the composite path (its content sets a /ca < 1.0 that nothing
+// is painted with) should produce byte-identical plate output.
 // ===========================================================================
 
 /// Pure-OP DeviceCMYK rendered through the per-plate walker baseline.
@@ -386,13 +385,11 @@ fn render_pure_op_devicecmyk_walker() -> Vec<pdf_oxide::rendering::SeparationPla
 }
 
 /// Same fixture as `render_pure_op_devicecmyk_walker` but with an
-/// additional `/Trig` ExtGState carrying `/ca 0.999` that is never
-/// applied via `gs`. The resource-presence triggers
-/// `page_declares_transparency`, forcing the composite-then-decompose
-/// path.
+/// additional `/Trig` ExtGState carrying `/ca 0.999`, set and given up
+/// before anything is painted: the page is composited all the same.
 fn render_pure_op_devicecmyk_composite() -> Vec<pdf_oxide::rendering::SeparationPlate> {
     let icc = build_constant_cmyk_icc(135);
-    let content = "0.4 0 0 0 k\n0 0 100 100 re\nf\n\
+    let content = "q /Trig gs Q\n0.4 0 0 0 k\n0 0 100 100 re\nf\n\
                    /Ov gs\n0 0.5 0 0 k\n0 0 100 100 re\nf\n";
     let resources = "/ExtGState << \
                        /Ov << /Type /ExtGState /OP true /OPM 1 >> \
@@ -407,7 +404,7 @@ fn render_pure_op_devicecmyk_composite() -> Vec<pdf_oxide::rendering::Separation
 ///
 /// QA-A10 byte-pins the walker output (C=102, M=128, Y=K=0). This probe
 /// asserts the composite path produces the SAME byte values when the
-/// detection gate is flipped by an unused `/ca 0.999` ExtGState.
+/// page also sets a `/ca 0.999` that nothing is painted with.
 ///
 /// If the two paths diverge that is a P0 — the composite path's OPM=1
 /// implementation does not match the per-plate walker on the same paint.
@@ -425,7 +422,7 @@ fn cross_path_byte_identity_opm1_devicecmyk_pure_op() {
              ink {}: walker u8 {} vs composite u8 {}. If these differ, \
              the composite path's §11.7.4.3 OPM=1 dispatch does not \
              agree with the per-plate walker on the same paint — a \
-             future widening of the detection gate would change \
+             change of which pages are composited would change \
              observed plate output. P0.",
             ink, w, c
         );
@@ -455,7 +452,8 @@ fn cross_path_byte_identity_opm0_separation_pure_op() {
     let doc_w = PdfDocument::from_bytes(pdf_w).expect("parse walker");
     let walker = render_separations(&doc_w, 0, 72).expect("render walker");
 
-    // Composite fixture (unused /ca trigger).
+    // The same on a page that is composited.
+    let content_composite = format!("q /Trig gs Q\n{content_walker}");
     let resources_composite = format!(
         "/ExtGState << \
             /Ov << /Type /ExtGState /OP true >> \
@@ -464,7 +462,7 @@ fn cross_path_byte_identity_opm0_separation_pure_op() {
          /ColorSpace << /CS_A [/Separation /InkA /DeviceCMYK {} ] >>",
         psfunc
     );
-    let pdf_c = build_pdf_with_output_intent(content_walker, &resources_composite, &icc, &[]);
+    let pdf_c = build_pdf_with_output_intent(&content_composite, &resources_composite, &icc, &[]);
     let doc_c = PdfDocument::from_bytes(pdf_c).expect("parse composite");
     let composite = render_separations(&doc_c, 0, 72).expect("render composite");
 
@@ -499,25 +497,22 @@ fn cross_path_byte_identity_opm0_separation_pure_op() {
 
 /// DeviceRGB source + OPM=1 + /OP true + /ca 0.5 over CMYK backdrop.
 ///
-/// Source RGB (0, 0.5, 0) → §10.3.5 inverse CMYK (1, 0.5, 1, 0).
+/// Source RGB (0, 1, 0.5) → §10.3.4 CMYK (1, 0, 0.5, 0): its smallest
+/// complement is 0, so black generation makes no black.
 /// Under Table 149 row 4 (Any process CS), B = c_s on every process
 /// channel REGARDLESS of OPM. So OPM=1 does NOT collapse the zero-K
 /// component to preserve-backdrop.
 ///
-/// Backdrop CMYK (0.4, 0, 0, 0.3); fg RGB (0, 0.5, 0) → CMYK (1, 0.5, 1, 0).
-/// Expected per channel with α = 0.5:
-///   C: 0.5·1 + 0.5·0.4 = 0.7 → u8 round(178.5) = 179.
-///   M: 0.5·0.5 + 0.5·0 = 0.25 → u8 64.
-///   Y: 0.5·1 + 0.5·0 = 0.5 → u8 128.
-///   K: c_s=0 → under OtherProcess + OPM=1, B = c_s (NOT preserve):
-///      0.5·0 + 0.5·0.3 = 0.15 → u8 38. (If the agent's impl
-///      incorrectly applied DeviceCmykDirect's OPM=1 preserve rule, K
-///      would be 0.5·0.3 + 0.5·0.3 = 0.3 → u8 77.)
+/// Backdrop CMYK (0.4, 0, 0, 0.3); expected K with α = 0.5: c_s=0 → under
+/// OtherProcess + OPM=1, B = c_s (NOT preserve):
+/// 0.5·0 + 0.5·0.3 = 0.15 → u8 38. (If the renderer incorrectly
+/// applied DeviceCmykDirect's OPM=1 preserve rule, K would be
+/// 0.5·0.3 + 0.5·0.3 = 0.3 → u8 77.)
 #[test]
 fn devicergb_opm1_no_zero_preserve_byte_exact() {
     let icc = build_constant_cmyk_icc(135);
     let content = "0.4 0 0 0.3 k\n0 0 100 100 re\nf\n\
-                   /Ov gs\n0 0.5 0 rg\n0 0 100 100 re\nf\n";
+                   /Ov gs\n0 1 0.5 rg\n0 0 100 100 re\nf\n";
     let resources = "/ExtGState << /Ov << /Type /ExtGState /OP true /OPM 1 /ca 0.5 >> >>";
     let pdf = build_pdf_with_output_intent(content, resources, &icc, &[]);
     let doc = PdfDocument::from_bytes(pdf).expect("parse");
@@ -707,11 +702,8 @@ fn fill_color_cmyk_refilled_by_second_k_after_g() {
 /// K=1-g, C=M=Y=0 conversion absent BG/UCR plumbing.
 ///
 /// Backdrop CMYK (0, 0, 0, 0.2). Then gray 0.5 → CMYK (0,0,0,0.5) with
-/// α=1.0 (opaque). Detection trigger is the `/Ov` ExtGState's `/ca 0.5`
-/// declared in resources (but not activated until /Ov is applied);
-/// actually we use /OP true /ca 1.0 here, but composite path is
-/// triggered by carrying a separate "/Trig" ExtGState with /ca 0.5
-/// declared in resources.
+/// α=1.0 (opaque). The page is composited because its content also sets a
+/// `/ca` below 1, which nothing is painted with.
 ///
 /// Composed (OtherProcess, B=c_s, α=1.0):
 ///   C: 1·0 + 0·c_b = 0 → u8 0.
@@ -723,7 +715,7 @@ fn fill_color_cmyk_refilled_by_second_k_after_g() {
 #[test]
 fn regression_baseline_pre_bg_ucr_gray_to_k_only() {
     let icc = build_constant_cmyk_icc(135);
-    let content = "0 0 0 0.2 k\n0 0 100 100 re\nf\n\
+    let content = "q /Trig gs Q\n0 0 0 0.2 k\n0 0 100 100 re\nf\n\
                    /Ov gs\n0.5 g\n0 0 100 100 re\nf\n";
     let resources = "/ExtGState << \
                        /Ov << /Type /ExtGState /OP true >> \

@@ -8,9 +8,9 @@
 //! a `255 - x` inversion to its `Decoder::decode()` output. PDF renderers
 //! (poppler / Ghostscript) do NOT invert - they treat the raw DCT samples
 //! as straight CMYK ink - so pdf_oxide undoes jpeg-decoder's inversion with
-//! a second `255 - x` whenever an Adobe marker is present. This test pins
+//! a second `255 - x`, with an Adobe marker or without one. This test pins
 //! the direction of jpeg-decoder's inversion that pdf_oxide relies on -
-//! see `decode_cmyk_jpeg_to_raw_cmyk` and
+//! see `straight_cmyk_jpeg_samples` and
 //! `decode_cmyk_jpeg_to_rgb_with_profile` in `src/extractors/images.rs`.
 //!
 //! If a future jpeg-decoder release changes this contract (stops

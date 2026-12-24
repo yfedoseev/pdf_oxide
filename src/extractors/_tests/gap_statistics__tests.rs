@@ -278,3 +278,30 @@ fn test_analyze_document_gaps_insufficient_samples() {
     assert_eq!(result.threshold_pt, 0.1);
     assert!(result.stats.is_none());
 }
+
+/// The gaps between the glyphs' runs are of two kinds, and the threshold is
+/// their upper quarter: where that is between 2 and 10 points.
+#[test]
+fn test_the_word_gap_is_the_upper_quarter_of_the_gaps() {
+    use crate::geometry::Rect;
+    let threshold = |narrow: f32, wide: f32| {
+        let mut x = 0.0;
+        let mut spans = Vec::new();
+        for i in 0..21 {
+            spans.push(TextSpan {
+                text: "a".to_string(),
+                bbox: Rect::new(x, 0.0, 5.0, 10.0),
+                ..TextSpan::default()
+            });
+            x += 5.0 + if i % 2 == 0 { wide } else { narrow };
+        }
+        detect_word_boundary_threshold(&spans)
+    };
+    let found = threshold(0.5, 4.0).expect("two kinds of gaps");
+    assert!((found - 4.0).abs() < 1e-3, "{found}");
+    assert_eq!(threshold(0.1, 1.0), None);
+    assert_eq!(threshold(1.0, 30.0), None);
+    // Runs that overlap have no gap between them.
+    let found = threshold(-1.0, 4.0).expect("ten gaps are left");
+    assert!((found - 4.0).abs() < 1e-3, "{found}");
+}

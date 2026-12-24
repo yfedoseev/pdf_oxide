@@ -355,10 +355,10 @@ fn test_an_image_soft_mask_is_reported_where_transparency_is_not_allowed() {
     assert_eq!(count(xobject(IMAGE, ""), PdfXLevel::X1a2003, code), 0);
     assert_eq!(count(masked.clone(), PdfXLevel::X1a2003, code), 1);
     assert_eq!(count(masked, PdfXLevel::X4, code), 0);
-    assert_eq!(
-        count(xobject(&format!("{IMAGE} /SMaskInData 1"), ""), PdfXLevel::X32003, code),
-        1
-    );
+    // Table 89: the entry means nothing where the data is not JPEG 2000.
+    let in_data = |filter: &str| xobject(&format!("{IMAGE} {filter} /SMaskInData 1"), "");
+    assert_eq!(count(in_data("/Filter /JPXDecode"), PdfXLevel::X32003, code), 1);
+    assert_eq!(count(in_data(""), PdfXLevel::X32003, code), 0);
 }
 
 #[test]
@@ -447,4 +447,18 @@ fn test_a_trailer_size_far_past_the_objects_is_not_walked() {
     assert!(
         common::cost::thread_cpu().saturating_sub(started) < std::time::Duration::from_secs(10)
     );
+}
+
+/// A colour space may be an object of its own, reached through another.
+#[test]
+fn test_a_device_colour_space_behind_references_is_reported() {
+    let code = XErrorCode::DeviceColorWithoutIntent;
+    let named = |target: &str| {
+        let resources = "/ColorSpace << /CS0 5 0 R >>";
+        pdf("", "", resources, "", &[b"6 0 R".to_vec(), target.as_bytes().to_vec()])
+    };
+    assert_eq!(count(named("/DeviceRGB"), PdfXLevel::X4, code), 1);
+    assert_eq!(count(named("[/DeviceCMYK]"), PdfXLevel::X4, code), 1);
+    let calibrated = "[/CalGray << /WhitePoint [0.95 1 1.09] >>]";
+    assert_eq!(count(named(calibrated), PdfXLevel::X4, code), 0);
 }

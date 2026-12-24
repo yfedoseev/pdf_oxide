@@ -23,6 +23,11 @@ pub(crate) const MAX_SAMPLE_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 /// header is two 16-bit sizes, so a few hundred bytes can declare 17 GB.
 pub(crate) const MAX_JPEG_FRAME_BYTES: usize = 1024 * 1024 * 1024;
 
+/// The most scans a JPEG may have. Each is a pass over the whole frame, however few
+/// bytes it takes; an encoder writes about ten, and the decoder of the other JPEG paths
+/// stops at the same number.
+pub(crate) const MAX_JPEG_SCANS: usize = 100;
+
 /// Above [`MAX_SAMPLE_BUFFER_BYTES`] a JPEG frame is accepted only if its stream is at
 /// least one byte per this many declared samples. A block costs a few bits at the very
 /// least (about 128 samples a byte for a blank page); 512 leaves four times that.

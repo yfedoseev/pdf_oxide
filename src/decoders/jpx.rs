@@ -236,7 +236,9 @@ fn decode_jpx_with(
     // decoder's own interleave.
     if comps.iter().all(|c| c.samples().len() == npix) {
         return Ok(JpxImage {
-            samples: decoded.data_u8(),
+            samples: decoded.data_u8().map_err(|e| {
+                Error::UnsupportedFilter(format!("JPXDecode: JPEG 2000 decode failed: {e:?}"))
+            })?,
             num_components: num_components as u8,
             colour_channels,
             width,

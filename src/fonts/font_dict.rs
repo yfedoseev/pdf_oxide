@@ -3090,7 +3090,12 @@ impl FontInfo {
             descent,
             declared_ascent,
             declared_descent,
-            embedded_font_data,
+            embedded_font_data: embedded_font_data.map(|program| {
+                match super::outline_cost::without_dot_sections(&program) {
+                    Some(drawable) => Arc::new(drawable),
+                    None => program,
+                }
+            }),
             truetype_cmap: truetype_cmap_lock,
             embedded_glyph_names: std::sync::OnceLock::new(),
             cid_unicode_guessed: std::sync::OnceLock::new(),
@@ -10439,7 +10444,7 @@ fn counted_face_parse(
     index: u32,
 ) -> std::result::Result<ttf_parser::Face<'_>, ttf_parser::FaceParsingError> {
     crate::work::add(crate::work::Work::FontProgramParses, 1);
-    ttf_parser::Face::parse(data, index)
+    super::cmap_cost::parse_face(data, index)
 }
 
 #[cfg(test)]

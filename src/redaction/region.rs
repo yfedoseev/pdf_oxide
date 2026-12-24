@@ -44,11 +44,13 @@ impl RedactionRegion {
     /// Build a region from an axis-aligned rectangle.
     ///
     /// Corners may be given in any order; the stored `bbox` is normalized so
-    /// `x0 <= x1` and `y0 <= y1`. Non-finite components are tolerated without
-    /// panicking (`f32::min`/`f32::max` propagate the finite operand).
+    /// `x0 <= x1` and `y0 <= y1`. A component that is no number stays one, so
+    /// that the region is refused where it is applied, not made empty here.
     pub fn from_rect(x0: f32, y0: f32, x1: f32, y1: f32, fill: Option<[f32; 3]>) -> Self {
+        let in_order = |a: f32, b: f32| if b < a { (b, a) } else { (a, b) };
+        let ((x0, x1), (y0, y1)) = (in_order(x0, x1), in_order(y0, y1));
         Self {
-            bbox: [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)],
+            bbox: [x0, y0, x1, y1],
             quad: None,
             fill,
         }
@@ -106,6 +108,16 @@ impl RedactionRegion {
     pub fn padded_rect(&self, min_padding: f32) -> Rect {
         let e = self.effective_padding(min_padding);
         Rect::from_points(self.bbox[0] - e, self.bbox[1] - e, self.bbox[2] + e, self.bbox[3] + e)
+    }
+
+    /// Whether every number of the region, padded, is finite. One that is not
+    /// compares as outside of everything: the region would remove nothing.
+    pub(crate) fn is_finite(&self, min_padding: f32) -> bool {
+        let padded = self.padded_rect(min_padding);
+        [padded.x, padded.y, padded.width, padded.height]
+            .iter()
+            .chain(self.quad.iter().flatten())
+            .all(|n| n.is_finite())
     }
 
     /// Whether a mark's bounding box (same user space) intersects this region

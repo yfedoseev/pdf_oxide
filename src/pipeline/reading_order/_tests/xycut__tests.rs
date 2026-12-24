@@ -4793,3 +4793,43 @@ fn test_figure_labels_over_two_columns_leave_the_left_column_whole() {
         texts_in(&order)
     );
 }
+
+/// Two charts with their captions side by side stand over a paragraph across
+/// the measure. The widest gap runs through the charts, their few marks above
+/// it; the cut goes between the captions and the paragraph instead.
+#[test]
+fn test_a_figures_open_middle_does_not_keep_it_with_the_text_below() {
+    let mut spans = vec![make_span_text(100.0, 700.0, 20.0, 7.0, "100", 7.0)];
+    for line in 0..8 {
+        let y = 500.0 - 9.0 * line as f32;
+        spans.push(make_span_text(72.0, y, 180.0, 7.0, "caption of the chart on the left", 7.0));
+        spans.push(make_span_text(
+            320.0,
+            y - 4.0,
+            180.0,
+            7.0,
+            "caption of the chart on the right",
+            7.0,
+        ));
+    }
+    let figure = spans.len();
+    for line in 0..6 {
+        let y = 390.0 - 12.0 * line as f32;
+        let text = "paragraph lines running across the measure underneath both neighbouring charts";
+        spans.push(make_span_text(72.0, y, 428.0, 10.0, text, 10.0));
+    }
+    let indices: Vec<usize> = (0..spans.len()).collect();
+    let strategy = XYCutStrategy::new();
+    let (above, below) = strategy
+        .row_cut_past_a_lopsided_gap(&spans, &indices)
+        .expect("the figure is cut from the paragraph");
+    assert_eq!(above, indices[..figure]);
+    assert_eq!(below, indices[figure..]);
+    // Text of one size throughout is no figure over its paragraph.
+    for span in &mut spans {
+        span.font_size = 10.0;
+    }
+    assert!(strategy
+        .row_cut_past_a_lopsided_gap(&spans, &indices)
+        .is_none());
+}

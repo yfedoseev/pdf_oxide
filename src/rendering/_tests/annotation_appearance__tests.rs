@@ -624,6 +624,40 @@ fn widget(entries: &[(&str, Object)]) -> HashMap<String, Object> {
     d
 }
 
+/// The `Tf` size of a text field of 60 x `height` points with the size 0.
+fn auto_size(height: f32, extra: &[(&str, Object)], value: &str) -> f32 {
+    let mut entries = vec![
+        ("FT", Object::Name("Tx".into())),
+        ("Rect", reals(&[100.0, 700.0, 160.0, 700.0 + height])),
+        ("DA", pdf_string("/Helv 0 Tf 0 g")),
+        ("V", pdf_string(value)),
+    ];
+    entries.extend(extra.iter().cloned());
+    let content = widget_content(&widget(&entries), &|_| None).expect("an appearance");
+    let head = content.split(" Tf").next().unwrap();
+    head.split_whitespace().last().unwrap().parse().unwrap()
+}
+
+/// A size of 0 is the reader's to choose (§12.7.3.3). Ours fills the box: the
+/// widest cell of a comb field less 2 points, the box less 4 points for a line,
+/// and 0.66 of the height where that is less.
+#[test]
+fn test_an_auto_size_fills_the_cell_or_the_line() {
+    // Helvetica: `W` is 0.944 em wide.
+    let comb = [
+        ("Ff", Object::Integer(1 << 24)),
+        ("MaxLen", Object::Integer(6)),
+    ];
+    for (height, extra, value, expected) in [
+        (50.0, &comb[..], "WIW", (10.0 - 2.0) / 0.944),
+        (50.0, &[], "WWW", (60.0 - 4.0) / (3.0 * 0.944)),
+        (20.0, &[], "W", 20.0 * 0.66),
+    ] {
+        let size = auto_size(height, extra, value);
+        assert!((size - expected).abs() < 0.05, "{value}: {size}, not {expected}");
+    }
+}
+
 fn widget_content(d: &HashMap<String, Object>, form: FormEntry<'_>) -> Option<String> {
     synthesise_in_form(d, &direct, &|_| None, form).map(|ap| String::from_utf8(ap.content).unwrap())
 }

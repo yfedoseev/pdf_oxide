@@ -29,6 +29,20 @@ updates:
       # patch updates still come through.
       - dependency-name: "ttf-parser"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # Held below 3.6, see Cargo.toml.
+      - dependency-name: "ureq"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  # The Rust version (rust-toolchain.toml)
+  - package-ecosystem: "rust-toolchain"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "chore(deps)"
+    labels:
+      - "dependencies"
+      - "rust"
 
   # GitHub Actions
   - package-ecosystem: "github-actions"
@@ -145,6 +159,11 @@ updates:
       prefix: "chore(deps)"
     labels:
       - "dependencies"
+    ignore:
+      # The binding supports Java 11 and its tests run there; JUnit 6 needs
+      # Java 17.
+      - dependency-name: "org.junit.jupiter:junit-jupiter"
+        update-types: ["version-update:semver-major"]
 
   # Kotlin binding
   - package-ecosystem: "gradle"

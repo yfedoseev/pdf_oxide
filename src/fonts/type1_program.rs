@@ -108,7 +108,7 @@ fn unwrap_pfb(data: &[u8]) -> Vec<u8> {
         let len = u32::from_le_bytes([data[pos + 2], data[pos + 3], data[pos + 4], data[pos + 5]])
             as usize;
         let start = pos + 6;
-        let end = (start + len).min(data.len());
+        let end = start.saturating_add(len).min(data.len());
         out.extend_from_slice(&data[start..end]);
         pos = end;
     }
@@ -341,6 +341,12 @@ impl Type1Program {
         let mut interp = Interp::new(self);
         interp.run(cs, 0);
         interp.finish();
+        if interp.ops > MAX_CHARSTRING_STEPS {
+            crate::extractors::warnings::report_content_skipped(format!(
+                "the outline of glyph {name:?} of an embedded Type 1 font takes more than \
+                 {MAX_CHARSTRING_STEPS} steps to draw; it is cut short"
+            ));
+        }
         Some(Type1Glyph {
             path: interp.path,
             advance: interp.width,
@@ -515,6 +521,10 @@ fn parse_charstrings(private: &[u8], len_iv: Option<usize>) -> Option<HashMap<St
     Some(map)
 }
 
+/// The most operators and operands one glyph may take. A dense glyph takes a
+/// few thousand.
+const MAX_CHARSTRING_STEPS: u32 = 100_000;
+
 /// The charstring interpreter state (Type 1 spec chapter 6).
 struct Interp<'a> {
     font: &'a Type1Program,
@@ -529,7 +539,11 @@ struct Interp<'a> {
     open: bool,
     flex_points: Vec<(f32, f32)>,
     in_flex: bool,
+    /// Steps taken, those of the glyphs an accented character is made of
+    /// included.
     ops: u32,
+    /// Whether this is the base or the accent of an accented character.
+    is_part_of_accented: bool,
 }
 
 impl<'a> Interp<'a> {
@@ -548,6 +562,7 @@ impl<'a> Interp<'a> {
             flex_points: Vec::new(),
             in_flex: false,
             ops: 0,
+            is_part_of_accented: false,
         }
     }
 
@@ -596,7 +611,7 @@ impl<'a> Interp<'a> {
         let mut i = 0;
         while i < cs.len() {
             self.ops += 1;
-            if self.ops > 100_000 {
+            if self.ops > MAX_CHARSTRING_STEPS {
                 return false;
             }
             let v = cs[i];
@@ -752,9 +767,9 @@ impl<'a> Interp<'a> {
                     // still work when executed literally, because the
                     // `callothersubr` arm below implements the protocol.
                     if idx >= 0 {
-                        if let Some(sub) = self.font.subrs.get(idx as usize) {
-                            let sub = sub.clone();
-                            if !self.run(&sub, depth + 1) {
+                        let font = self.font;
+                        if let Some(sub) = font.subrs.get(idx as usize) {
+                            if !self.run(sub, depth + 1) {
                                 return false;
                             }
                         }
@@ -895,29 +910,19 @@ impl<'a> Interp<'a> {
     /// Standard encoding accented character: draw the base glyph, then the
     /// accent displaced by (adx - asb + sbx_base, ady).
     fn seac(&mut self, asb: f32, adx: f32, ady: f32, bchar: i32, achar: i32, depth: u32) {
-        let width = self.width;
-        let sbx = self.sbx;
-        let base_name = standard_encoding_name(bchar);
-        let accent_name = standard_encoding_name(achar);
-        if let Some(cs) = base_name
-            .and_then(|n| self.font.charstrings.get(n))
-            .map(|c| &c.bytes)
-        {
-            let mut sub = Interp::new(self.font);
-            sub.run(cs, depth + 1);
-            sub.finish();
-            self.path.extend(sub.path);
+        // The two parts are plain glyphs: one made of parts itself could name
+        // itself, and each level would double the work of the one below it.
+        if self.is_part_of_accented {
+            log::debug!("Type 1: an accented character inside another one is not drawn");
+            return;
         }
-        if let Some(cs) = accent_name
-            .and_then(|n| self.font.charstrings.get(n))
-            .map(|c| &c.bytes)
-        {
-            let mut sub = Interp::new(self.font);
-            sub.run(cs, depth + 1);
-            sub.finish();
-            let dx = sbx - asb + adx;
+        if let Some(path) = self.part(bchar, depth) {
+            self.path.extend(path);
+        }
+        if let Some(path) = self.part(achar, depth) {
+            let dx = self.sbx - asb + adx;
             let dy = ady;
-            for op in sub.path {
+            for op in path {
                 self.path.push(match op {
                     PathOp::MoveTo(x, y) => PathOp::MoveTo(x + dx, y + dy),
                     PathOp::LineTo(x, y) => PathOp::LineTo(x + dx, y + dy),
@@ -928,7 +933,20 @@ impl<'a> Interp<'a> {
                 });
             }
         }
-        self.width = width;
+    }
+
+    /// The outline of the glyph `code` names in Adobe StandardEncoding, as the
+    /// base or the accent of this one. Its steps count as this glyph's own.
+    fn part(&mut self, code: i32, depth: u32) -> Option<Vec<PathOp>> {
+        let name = standard_encoding_name(code)?;
+        let charstring = &self.font.charstrings.get(name)?.bytes;
+        let mut part = Interp::new(self.font);
+        part.is_part_of_accented = true;
+        part.ops = self.ops;
+        part.run(charstring, depth + 1);
+        part.finish();
+        self.ops = part.ops;
+        Some(part.path)
     }
 }
 

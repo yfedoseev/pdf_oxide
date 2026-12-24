@@ -214,9 +214,10 @@ fn expand_indexed_rejects_overflow_dimensions() {
     let result = expand_indexed_to_rgb(&raw, &palette, PixelFormat::RGB, huge, huge, 8);
     assert!(result.is_err(), "overflow dimensions must be rejected");
     let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("overflow") || err.contains("exceeds"),
-        "expected overflow/limit error, got: {err}"
+    assert_eq!(
+        err,
+        "Image error: Indexed image: a 2147483647x2147483647 image of 3-byte samples is over the \
+         268435456-byte decode limit"
     );
 }
 
@@ -234,19 +235,63 @@ fn expand_indexed_rejects_truncated_stream() {
 
 #[test]
 fn expand_indexed_rejects_output_over_cap() {
-    // 12 000 × 12 000 × 3 = 432 MB > 256 MB guard. The MAX_INDEXED_OUTPUT_BYTES
-    // check fires before we inspect `raw.len()`, so the test doesn't need to
-    // allocate a 144 MB stream — an empty buffer is enough to prove the cap
-    // rejects the request.
-    let palette = vec![0, 0, 0];
+    // 12 000 × 12 000 × 3 = 432 MB is over the 256 MB limit, and an empty
+    // stream does not back it. The limit is asked before `raw.len()` is.
+    let palette = vec![255, 0, 0];
     let raw: Vec<u8> = Vec::new();
     let result = expand_indexed_to_rgb(&raw, &palette, PixelFormat::RGB, 12_000, 12_000, 8);
     assert!(result.is_err(), "oversized output must be rejected");
     let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("guard limit") || err.contains("exceeds"),
-        "expected output-size guard error, got: {err}"
+    assert_eq!(
+        err,
+        "Image error: Indexed image: a 12000x12000 image of 3-byte samples is over the \
+         268435456-byte decode limit"
     );
+}
+
+/// What a large image is expanded to: grays stay one sample a pixel, so a
+/// black-and-white scan has the limit of a DeviceGray image; colours over the
+/// limit need a stream in proportion to them.
+#[test]
+fn test_an_indexed_image_over_the_limit_is_gray_or_backed_by_its_stream() {
+    let gray = IndexedPalette::new(&[0, 255], PixelFormat::Grayscale, None);
+    let gray_in_rgb = IndexedPalette::new(&[9, 9, 9, 200, 200, 200], PixelFormat::RGB, None);
+    let colour = IndexedPalette::new(&[0, 0, 255, 255, 255, 255], PixelFormat::RGB, None);
+    // An A1 sheet at 400 dpi, and the largest square RGB leaves under the limit.
+    let (a1, small) = ((13_248, 9_344), (9_459, 9_459));
+    let format = |palette, size, coded| indexed_output(palette, size, coded).map(|(f, _)| f);
+
+    for palette in [&gray, &gray_in_rgb] {
+        assert_eq!(format(palette, small, 0).unwrap(), PixelFormat::RGB);
+        assert_eq!(format(palette, a1, 0).unwrap(), PixelFormat::Grayscale);
+        assert!(format(palette, (20_000, 20_000), 0).is_err());
+    }
+    let in_proportion = 13_248 * 9_344 * 3 / crate::limits::JPEG_MAX_SAMPLES_PER_BYTE;
+    assert!(format(&colour, a1, in_proportion - 1).is_err());
+    assert_eq!(format(&colour, a1, in_proportion).unwrap(), PixelFormat::RGB);
+    assert!(format(&colour, (60_000, 60_000), usize::MAX).is_err());
+}
+
+/// An index past the table takes its last entry (ISO 32000-1:2008 §8.6.6.3),
+/// and every depth reads its rows from the first bit of a byte.
+#[test]
+fn test_indices_of_every_depth_are_looked_up_in_the_table() {
+    let table = [1, 1, 1, 2, 2, 2, 3, 3, 3];
+    for (bpc, raw) in [
+        (1, vec![0b0100_0000, 0b1000_0000]),
+        (2, vec![0b0001_1100, 0b0100_0000]),
+        (4, vec![0x01, 0x20, 0x10, 0x00]),
+        (8, vec![0, 1, 9, 1, 0, 0]),
+    ] {
+        let out = expand_indexed_to_rgb(&raw, &table, PixelFormat::RGB, 3, 2, bpc).unwrap();
+        let first: Vec<u8> = out.iter().step_by(3).copied().collect();
+        let expected = if bpc == 1 {
+            [1, 2, 1, 2, 1, 1]
+        } else {
+            [1, 2, 3, 2, 1, 1]
+        };
+        assert_eq!(first, expected, "{bpc} bits");
+    }
 }
 
 // ---- an earlier report: bpc validation per ISO 32000-2 §8.9.5.1 ----

@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.82 - 2026-12-25
+- Built on the pdf_oxide 0.3.82 core; see the main CHANGELOG.
+
 ## 0.3.81 - 2026-12-24
 - Built on the pdf_oxide 0.3.81 core; see the main CHANGELOG.
 

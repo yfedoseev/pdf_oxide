@@ -21,6 +21,7 @@ pub mod character_mapper;
 /// CID to Unicode mappings for predefined Adobe CJK character collections.
 pub mod cid_mappings;
 pub mod cmap;
+pub(crate) mod cmap_cost;
 pub mod cmap_injector;
 pub mod encoding;
 pub mod encoding_normalizer;

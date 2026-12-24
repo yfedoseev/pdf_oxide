@@ -609,6 +609,16 @@ pub(crate) enum Resolved<'a> {
     Shared(std::sync::Arc<Object>),
 }
 
+impl Resolved<'_> {
+    /// The object to keep: the cached one, or a copy of one written in place.
+    fn into_shared(self) -> std::sync::Arc<Object> {
+        match self {
+            Resolved::Borrowed(object) => std::sync::Arc::new(object.clone()),
+            Resolved::Shared(object) => object,
+        }
+    }
+}
+
 impl std::ops::Deref for Resolved<'_> {
     type Target = Object;
 
@@ -2185,6 +2195,9 @@ pub struct PdfDocument {
     /// The byte budget the per-page caches share; see
     /// [`DOCUMENT_CACHE_MAX_BYTES`].
     cache_budget: std::sync::Arc<crate::cache::SharedByteBudget>,
+    /// Bytes read past the values of objects so far; see
+    /// [`PdfDocument::charge_bytes_past_value`].
+    bytes_past_values: Mutex<BytesPastValues>,
     /// The reading order of the page read last, with whether it keeps the
     /// artifacts and the span list it was computed from: a page's text,
     /// words and lines (table detection among them) each ordered the same
@@ -2996,7 +3009,7 @@ fn contains_objstm_marker(window: &[u8]) -> bool {
 fn extract_inks_from_color_space_dict(
     cs_dict: &std::collections::HashMap<String, Object>,
     doc: Option<&PdfDocument>,
-    out: &mut Vec<String>,
+    out: &mut impl Extend<String>,
 ) {
     let mut visited: std::collections::HashSet<ObjectRef> = std::collections::HashSet::new();
     #[expect(
@@ -3022,19 +3035,18 @@ fn extract_inks_from_color_space_dict(
 fn collect_inks_from_color_space(
     cs_def: &Object,
     doc: Option<&PdfDocument>,
-    out: &mut Vec<String>,
+    out: &mut impl Extend<String>,
     visited: &mut std::collections::HashSet<ObjectRef>,
     depth: u32,
 ) {
     if depth >= MAX_RECURSION_DEPTH {
         return;
     }
-    let deref = |obj: &Object| -> Object {
-        match (obj.as_reference(), doc) {
-            (Some(r), Some(d)) => d.load_object(r).unwrap_or_else(|_| obj.clone()),
-            _ => obj.clone(),
-        }
-    };
+    // Shared and not copied: a file may name one large array over and over.
+    fn deref<'a>(doc: Option<&PdfDocument>, obj: &'a Object) -> Resolved<'a> {
+        doc.and_then(|doc| doc.resolve_shared(obj).ok())
+            .unwrap_or(Resolved::Borrowed(obj))
+    }
 
     let arr = match cs_def.as_array() {
         Some(a) => a,
@@ -3065,16 +3077,23 @@ fn collect_inks_from_color_space(
                     return;
                 }
             }
-            let underlying = deref(&arr[1]);
+            let underlying = deref(doc, &arr[1]);
             collect_inks_from_color_space(&underlying, doc, out, visited, depth + 1);
+        },
+        // §8.6.6.3: the entries of a palette are colours of its base.
+        "Indexed" | "I" => {
+            if arr[1].as_reference().is_some_and(|r| !visited.insert(r)) {
+                return;
+            }
+            collect_inks_from_color_space(&deref(doc, &arr[1]), doc, out, visited, depth + 1);
         },
         "Separation" => {
             // §8.6.6.2: [/Separation /InkName /AlternateCS /TintTransform].
             // The name slot is usually inline but resolve indirects for safety.
-            let name_obj = deref(&arr[1]);
+            let name_obj = deref(doc, &arr[1]);
             if let Some(ink) = name_obj.as_name() {
                 if ink != "All" && ink != "None" {
-                    out.push(ink.to_string());
+                    out.extend([ink.to_string()]);
                 }
             }
         },
@@ -3084,7 +3103,7 @@ fn collect_inks_from_color_space(
             // when the same colorant set is shared across multiple DeviceN
             // spaces; resolve before unpacking the names.
             let names_obj = match arr.get(1) {
-                Some(o) => deref(o),
+                Some(o) => deref(doc, o),
                 None => return,
             };
             // ISO 32000-1 §8.6.6.5 / Table 73: the optional 5th array
@@ -3096,37 +3115,105 @@ fn collect_inks_from_color_space(
             // `/NChannel` (PDF 1.7 stricter subtype) — §8.6.6.5 names the
             // /Process key on both subtypes. Build the process-name set
             // here so the colorants loop can filter against it.
-            let process_names: std::collections::HashSet<String> = arr
-                .get(4)
-                .map(deref)
-                .as_ref()
-                .and_then(Object::as_dict)
-                .and_then(|attrs| attrs.get("Process"))
-                .map(deref)
-                .as_ref()
-                .and_then(Object::as_dict)
-                .and_then(|proc_dict| proc_dict.get("Components"))
-                .map(deref)
-                .as_ref()
+            let process = arr.get(4).map(|attributes| deref(doc, attributes));
+            let process = process
+                .as_deref()
+                .and_then(|attributes| attributes.as_dict()?.get("Process"))
+                .map(|process| deref(doc, process));
+            let components = process
+                .as_deref()
+                .and_then(|process| process.as_dict()?.get("Components"))
+                .map(|components| deref(doc, components));
+            let process_names: std::collections::HashSet<&str> = components
+                .as_deref()
                 .and_then(Object::as_array)
-                .map(|comps| {
-                    comps
-                        .iter()
-                        .filter_map(|o| o.as_name().map(str::to_string))
-                        .collect()
-                })
+                .map(|names| names.iter().filter_map(Object::as_name).collect())
                 .unwrap_or_default();
             if let Some(inks) = names_obj.as_array() {
                 for ink_obj in inks {
                     if let Some(ink) = ink_obj.as_name() {
                         if ink != "All" && ink != "None" && !process_names.contains(ink) {
-                            out.push(ink.to_string());
+                            out.extend([ink.to_string()]);
                         }
                     }
                 }
             }
         },
         _ => {},
+    }
+}
+
+/// The entries of `object` and of the arrays and dictionaries written in it.
+fn entries_in(object: &Object) -> usize {
+    let within: usize = match object {
+        Object::Array(items) => items.iter().map(entries_in).sum(),
+        Object::Dictionary(dict) | Object::Stream { dict, .. } => {
+            dict.values().map(entries_in).sum()
+        },
+        _ => 0,
+    };
+    1 + within
+}
+
+/// What a walk over the inks of a page has found.
+#[derive(Default)]
+pub(crate) struct InksFound {
+    /// The inks, as [`PdfDocument::get_page_inks_deep`] lists them.
+    pub(crate) names: std::collections::BTreeSet<String>,
+    /// Whether a Type 3 font is among the resources: its glyphs may set
+    /// colours that no operator of the page names.
+    pub(crate) has_drawn_fonts: bool,
+    /// The XObjects and fonts seen.
+    visited: std::collections::HashSet<ObjectRef>,
+    resources_seen: std::collections::HashSet<ObjectRef>,
+    /// The resources whose fonts are still to be looked at.
+    unsearched: std::collections::VecDeque<Object>,
+    entries_read: usize,
+    glyphs_read: usize,
+    glyph_bytes_read: usize,
+}
+
+/// The most entries of dictionaries and arrays gone through to follow the
+/// Type 3 fonts, shadings and patterns of a page to their inks. A page of a
+/// book whose pages share all their resources has a few thousand.
+const MAX_ENTRIES_READ_FOR_INKS: usize = 1 << 19;
+/// The most glyph descriptions read to list the inks of a page. Real fonts whose
+/// glyphs draw images or forms have a few hundred.
+const MAX_GLYPHS_READ_FOR_INKS: usize = 10_000;
+/// The most content of glyph descriptions read for it: a real one is a few
+/// hundred bytes.
+const MAX_GLYPH_BYTES_READ_FOR_INKS: usize = 16 << 20;
+
+impl InksFound {
+    /// Whether `stored` is not a reference that was seen before.
+    fn is_new(&mut self, stored: &Object) -> bool {
+        stored.as_reference().is_none_or(|r| self.visited.insert(r))
+    }
+
+    /// As `is_new`, for resources: a damaged form may name itself as its own.
+    fn are_new_resources(&mut self, stored: &Object) -> bool {
+        let reference = stored.as_reference();
+        reference.is_none_or(|r| self.resources_seen.insert(r))
+    }
+
+    /// Whether the entries of `object` and `more` may be gone through, which are
+    /// counted. What many fonts or glyphs share is gone through for each of them.
+    fn may_read(&mut self, object: &Object, more: usize) -> bool {
+        if self.is_spent() {
+            return false;
+        }
+        self.entries_read += entries_in(object) + more;
+        if self.is_spent() {
+            log::warn!(
+                "the resources of the page lead to more than {MAX_ENTRIES_READ_FOR_INKS} entries; \
+                 the inks of the fonts, shadings and patterns past them are not listed"
+            );
+        }
+        !self.is_spent()
+    }
+
+    fn is_spent(&self) -> bool {
+        self.entries_read > MAX_ENTRIES_READ_FOR_INKS
     }
 }
 
@@ -4335,6 +4422,7 @@ impl PdfDocument {
                 .sharing(&cache_budget),
             ),
             forms_without_images: Mutex::new(HashSet::new()),
+            bytes_past_values: Mutex::default(),
             image_placements_cache: Mutex::new(
                 BoundedEntryCache::with_byte_budget(
                     PAGE_RESULT_CACHE_MAX_PAGES,
@@ -4746,24 +4834,31 @@ impl PdfDocument {
         Ok(())
     }
 
-    /// Decode stream data with encryption support.
+    /// The decoded data of a stream: decrypted, when the document is
+    /// encrypted, and then run through its filters (ISO 32000-1:2008 §7.6.2).
     ///
-    /// This is a helper method that decodes stream data using the PDF's encryption handler
-    /// if the document is encrypted. It automatically handles object-specific key derivation.
+    /// [`load_object`](Self::load_object) returns a stream as it is stored, and
+    /// [`Object::decode_stream_data`] knows nothing of the document's
+    /// encryption, so this is the way to read a stream found by walking the
+    /// object graph. `obj_ref` must be the reference `stream_obj` was loaded
+    /// by: the key is derived from it.
     ///
-    /// # Arguments
+    /// # Errors
     ///
-    /// * `stream_obj` - The stream object to decode
-    /// * `obj_ref` - The object reference (for encryption key derivation)
+    /// [`Error::EncryptedPdf`] while the document still needs its password,
+    /// or the error of the decryption or of the filter that failed.
     ///
-    /// # Returns
-    ///
-    /// The decoded (and decrypted if needed) stream data.
-    ///
-    /// # PDF Spec Reference
-    ///
-    /// ISO 32000-1:2008, Section 7.6.2 - Streams must be decrypted BEFORE applying filters.
-    pub(crate) fn decode_stream_with_encryption(
+    /// ```no_run
+    /// # use pdf_oxide::{object::ObjectRef, PdfDocument};
+    /// # fn main() -> pdf_oxide::Result<()> {
+    /// let document = PdfDocument::open("encrypted.pdf")?;
+    /// let stream_ref = ObjectRef::new(4, 0);
+    /// let stream = document.load_object(stream_ref)?;
+    /// let data = document.decode_stream_with_encryption(&stream, stream_ref)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn decode_stream_with_encryption(
         &self,
         stream_obj: &Object,
         obj_ref: ObjectRef,
@@ -4968,27 +5063,20 @@ impl PdfDocument {
         Ok(Some(external.decode_stream_data()?))
     }
 
-    /// Decrypt a stream object's raw bytes for re-serialization elsewhere,
-    /// **without** decompressing it — unlike [`Self::decode_stream_with_encryption`],
-    /// which both decrypts and applies `/Filter` (needed by extraction, which
-    /// wants the final bytes). A writer that re-emits the object verbatim
-    /// (same `/Filter`, e.g. FlateDecode) wants the opposite: decrypt only,
-    /// leave the filter's compressed bytes alone, so the `/Filter` entry it
-    /// copies stays valid.
+    /// A stream decrypted but still in its filters: the stored form of a JPEG,
+    /// or a stream to write into another file, whose `/Filter` stays valid.
+    /// [`decode_stream_with_encryption`](Self::decode_stream_with_encryption)
+    /// gives the decoded data instead.
     ///
-    /// A no-op when the document isn't encrypted or the object isn't a
-    /// stream, so callers can apply it unconditionally to every object they
-    /// copy out of `self` — e.g. every write path that copies objects from
-    /// an already-open, possibly-encrypted source document into a new
-    /// output file with no `/Encrypt` dictionary of its own (
-    /// those paths were re-serializing the source's raw ciphertext
-    /// verbatim, producing a structurally valid but unreadable PDF with no
-    /// error or warning).
-    pub(crate) fn decrypt_stream_for_copy(
-        &self,
-        obj: Object,
-        obj_ref: ObjectRef,
-    ) -> Result<Object> {
+    /// An object that is not a stream, and any object of a document that is
+    /// not encrypted, is returned as it is. `obj_ref` must be the reference
+    /// `obj` was loaded by.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::EncryptedPdf`] while the document still needs its password,
+    /// or the error of the decryption.
+    pub fn decrypt_stream_for_copy(&self, obj: Object, obj_ref: ObjectRef) -> Result<Object> {
         let Object::Stream { mut dict, data } = obj else {
             return Ok(obj);
         };
@@ -8470,6 +8558,8 @@ impl PdfDocument {
         offset: u64,
         already_corrected: bool,
     ) -> Result<std::sync::Arc<Object>> {
+        self.ensure_objects_end(obj_ref)?;
+
         // --- Phase 1: read the object header under a single lock guard ---
         // Holding one guard for seek+read prevents the split-lock race (Race A)
         // where a concurrent thread can re-seek the shared reader between our
@@ -8748,8 +8838,12 @@ impl PdfDocument {
         // Corrupted objects degrade to Null so extraction can continue on
         // partial PDFs rather than aborting.
         let mut obj = match parse_object(&data) {
-            Ok((_, parsed_obj)) => parsed_obj,
+            Ok((rest, parsed_obj)) => {
+                self.charge_bytes_past_value(obj_ref, rest.len());
+                parsed_obj
+            },
             Err(e) => {
+                self.charge_bytes_past_value(obj_ref, data.len());
                 let error_kind = match &e {
                     nom::Err::Incomplete(_) => "Incomplete data",
                     nom::Err::Error(err) | nom::Err::Failure(err) => match err.code {
@@ -8876,8 +8970,40 @@ impl PdfDocument {
         })
     }
 
+    /// Count `bytes` read for `obj_ref` that are no part of its value.
+    ///
+    /// An object ends at its `endobj` (§7.3.10), so they are few; in a file
+    /// that leaves the keyword out, each object may be read to the end of the
+    /// file, which costs the square of its size. Each object is counted once,
+    /// however often it is read.
+    fn charge_bytes_past_value(&self, obj_ref: ObjectRef, bytes: usize) {
+        // The rest of a line, and an `endstream`: any file has those.
+        const ORDINARY: usize = 1024;
+        if bytes > ORDINARY {
+            let mut read = self.bytes_past_values.lock_or_recover();
+            if read.objects.insert(obj_ref.id) {
+                read.bytes = read.bytes.saturating_add(bytes as u64);
+            }
+        }
+    }
+
+    /// Fails once reading past the ends of objects has cost sixteen times the
+    /// file's size and 256 MiB: the file is made to be read without end.
+    fn ensure_objects_end(&self, obj_ref: ObjectRef) -> Result<()> {
+        const FREE: u64 = 256 * 1024 * 1024;
+        const TIMES_THE_FILE: u64 = 16;
+        let most = self.source.len().saturating_mul(TIMES_THE_FILE);
+        if self.bytes_past_values.lock_or_recover().bytes > most.saturating_add(FREE) {
+            return Err(Error::InvalidPdf(format!(
+                "object {obj_ref} is not read: too many objects of the file do not end"
+            )));
+        }
+        Ok(())
+    }
+
     /// Read the lines of an uncompressed object's body from `from` onto
-    /// `data`, up to its `endobj`.
+    /// `data`, up to its `endobj`, or to the header of the next object when
+    /// `data` is whole without that keyword.
     ///
     /// With `stop_at_stream`, reading also stops after a line that ends in
     /// the `stream` keyword, and the position of the line after it — where
@@ -8902,6 +9028,11 @@ impl PdfDocument {
         // One line buffer for the whole body, emptied before each line.
         let mut chunk = Vec::new();
         crate::work::add(crate::work::Work::ObjectLineBuffers, 1);
+        // Past a stream's data the value is whole at `endstream`; before, once
+        // it parses. A string may hold a header's words, so a value that does
+        // not is read on, and tried again when it is twice as long.
+        let mut whole = false;
+        let mut next_try = 0;
         loop {
             chunk.clear();
             let bytes_read = read_eol_line(&mut *reader, &mut chunk)?;
@@ -8939,6 +9070,18 @@ impl PdfDocument {
                 data.extend_from_slice(&chunk[..endobj_pos]);
                 return Ok(None);
             }
+
+            if starts_with_object_header(&chunk) {
+                if stop_at_stream && data.len() >= next_try {
+                    whole = parse_object(data).is_ok();
+                    next_try = data.len() * 2;
+                }
+                if whole {
+                    log::warn!("Object {} {} has no endobj", obj_ref.id, obj_ref.gen);
+                    return Ok(None);
+                }
+            }
+            whole |= !stop_at_stream && find_substring(&chunk, b"endstream").is_some();
 
             data.extend_from_slice(&chunk);
             if stop_at_stream && ends_with_stream_keyword(&chunk) {
@@ -34610,7 +34753,7 @@ impl PdfDocument {
         const LABEL_MAX_EM: f32 = 10.0;
         /// The fewest lines a strip holds: one short run beside a line is a
         /// run-in label or a word set apart on its own line, and stays where
-        /// the order puts it.
+        /// the order puts it, unless it is the key of a list's entry.
         const MIN_STRIP_LINES: usize = 2;
         /// The widest gap between a strip and the lines it labels, in ems of
         /// the strip's type: a strip stands a gutter's width or so before its
@@ -34627,6 +34770,9 @@ impl PdfDocument {
         /// Lines of one width, to a fifth of an em: labels set to one
         /// pattern.
         const SAME_WIDTH_EM: f32 = 0.2;
+        /// The most runs one key is drawn in: a bracket or a stop on each
+        /// side and a few figures.
+        const MAX_KEY_RUNS: usize = 6;
         struct Shape {
             x0: f32,
             x1: f32,
@@ -34716,13 +34862,71 @@ impl PdfDocument {
             let steady = l.em / 6.0;
             gaps.iter().all(|&g| g > 0.0) && spread(&gaps) <= steady && spread(&starts) > steady
         };
+        // The key of a list's entry (`7.`, `[AB09]`) alone in its block: the
+        // entry's lines are a paragraph, so its key is drawn some lines from
+        // the next one's and is no strip with it.
+        let is_lone_key = |i: usize| -> bool {
+            // Its figures and its stop may be runs of their own.
+            let mut inked: Vec<&TextSpan> = blocks[i]
+                .iter()
+                .map(|&k| &spans[k])
+                .filter(|s| !crate::utils::is_blank(&s.text))
+                .collect();
+            let level = |s: &&TextSpan| (s.bbox.y - inked[0].bbox.y).abs() <= 0.5;
+            if inked.is_empty() || inked.len() > MAX_KEY_RUNS || !inked.iter().all(level) {
+                return false;
+            }
+            inked.sort_by(|a, b| safe_float_cmp(a.bbox.x, b.bbox.x));
+            let key: String = inked.iter().map(|s| s.text.trim()).collect();
+            crate::pipeline::converters::is_bracketed_key(&key)
+                || (!key.contains(char::is_whitespace)
+                    && key.ends_with(['.', ')'])
+                    // A marker is told by the space after it, which a key
+                    // drawn alone leaves to the gap.
+                    && crate::pipeline::converters::is_ordered_list_marker(&format!("{key} "))
+                        .is_some())
+        };
+        // Keys that recur down the page on one edge, left or right, are a
+        // list's: together they are the strip the entries stand beside.
+        let recurring_key: Vec<bool> = {
+            let keys: Vec<usize> = (0..blocks.len()).filter(|&i| is_lone_key(i)).collect();
+            let edges = |edge: &dyn Fn(&Shape) -> f32| -> Vec<f32> {
+                let mut xs: Vec<f32> = keys.iter().map(|&i| edge(&shapes[i])).collect();
+                xs.sort_by(|p, q| safe_float_cmp(*p, *q));
+                xs
+            };
+            let (lefts, rights) = (edges(&|s| s.x0), edges(&|s| s.x1));
+            let recurs = |xs: &[f32], x: f32, em: f32| {
+                let tol = SAME_WIDTH_EM * em;
+                let from = xs.partition_point(|&v| v < x - tol);
+                xs.partition_point(|&v| v <= x + tol) >= from + MIN_STRIP_LINES
+            };
+            let mut recurring = vec![false; blocks.len()];
+            for &i in &keys {
+                let s = &shapes[i];
+                recurring[i] = recurs(&lefts, s.x0, s.em) || recurs(&rights, s.x1, s.em);
+            }
+            recurring
+        };
         let strip_of = |li: usize, ri: usize| -> bool {
             let (l, r) = (&shapes[li], &shapes[ri]);
-            let gap = r.x0 - l.x1;
+            // Where the labelled lines start. A list's wider keys (`10.` under
+            // `9.`) may stand in the block of their entries, which then starts
+            // at the keys' own edge; the line beside a key tells its gap.
+            let start = if recurring_key[li] && r.x0 >= l.x0 - SAME_WIDTH_EM * l.em {
+                let (y, em) = (l.lines[0].0, l.em);
+                r.lines
+                    .iter()
+                    .find(|line| (line.0 - y).abs() <= 0.3 * em)
+                    .map_or(r.x0, |line| line.1)
+            } else {
+                r.x0
+            };
+            let gap = start - l.x1;
             if !(gap >= 0.0
                 && gap <= STRIP_GAP_MAX_EM * l.em
                 && ((l.x1 - l.x0) * 2.0 <= r.x1 - r.x0 || paired_at_one_gap(l, r))
-                && l.lines.len() >= MIN_STRIP_LINES
+                && (l.lines.len() >= MIN_STRIP_LINES || recurring_key[li])
                 && l.lines
                     .iter()
                     .all(|&(_, a, b, em)| b - a <= LABEL_MAX_EM * em))
@@ -34760,11 +34964,11 @@ impl PdfDocument {
             }
             // Never across a gutter of the page, and nothing set between
             // the strip and its lines down the strip's height.
-            if gutters.iter().any(|&g| g > l.x1 && g < r.x0) {
+            if gutters.iter().any(|&g| g > l.x1 && g < start) {
                 return false;
             }
             let between = shapes.iter().enumerate().any(|(k, o)| {
-                k != li && k != ri && o.x1 > l.x1 && o.x0 < r.x0 && o.y1 > l.y0 && o.y0 < l.y1
+                k != li && k != ri && o.x1 > l.x1 && o.x0 < start && o.y1 > l.y0 && o.y0 < l.y1
             });
             !between && on_its_lines(l, r)
         };
@@ -36122,7 +36326,8 @@ impl PdfDocument {
                     // both sides (captions alone under the columns make a
                     // band of their own that no region is formed of), and
                     // never a block under one side alone (a footer under
-                    // one column).
+                    // one column), nor the heading of what stands below the
+                    // separator's end, set nearer to that than to the band.
                     let lower_band = pieces[k + 1..].iter().any(|&(lo2, hi2)| {
                         hi2 > g.y0
                             && lo2 < g.y1
@@ -36150,6 +36355,19 @@ impl PdfDocument {
                                 .fold(f32::INFINITY, f32::min)
                         };
                         let (lowest_left, lowest_right) = (lowest(true), lowest(false));
+                        // A heading is a line or two, a paragraph's gap over
+                        // its text at most, as one over a column is.
+                        let heads_what_follows = |b: &Block| {
+                            block_lines(b) <= 2
+                                && blocks.iter().any(|c| {
+                                    let gap = b.y_lo - c.y_hi;
+                                    c.x1.min(b.x1) - c.x0.max(b.x0) > med_h
+                                        && gap >= -tol
+                                        && gap < band_lo - b.y_hi
+                                        && gap <= PARAGRAPH_GAP_MAX_LINES * med_h
+                                        && !alongside(g.y0, g.y1, c)
+                                })
+                        };
                         let under = |left_side: bool| -> Vec<usize> {
                             let other_lowest = if left_side { lowest_right } else { lowest_left };
                             (0..blocks.len())
@@ -36160,6 +36378,7 @@ impl PdfDocument {
                                         && b.y_hi <= band_lo + tol
                                         && alongside(g.y0, g.y1, b)
                                         && other_lowest <= b.y_hi
+                                        && !heads_what_follows(b)
                                 })
                                 .collect()
                         };
@@ -40667,38 +40886,35 @@ impl PdfDocument {
     /// Walks the page's content stream looking for `Do` operators that invoke
     /// Form XObjects (§8.10), recurses into each form's `/Resources/ColorSpace`
     /// dictionary, and accumulates `/Separation` and `/DeviceN` ink names from
-    /// every visited resource tree.
+    /// every visited resource tree, and from the `/ColorSpace` of each image
+    /// and each shading drawn, by `sh` or as a pattern. The glyph descriptions
+    /// of each Type 3 font (§9.6.5) among the resources are walked as forms are.
     ///
     /// **Cycle handling:** indirect XObject references are deduplicated by
     /// `ObjectRef`; recursion depth is bounded at `MAX_RECURSION_DEPTH` (100).
     /// A cycle below the depth bound is silently terminated; a tree deeper
     /// than the bound returns [`Error::RecursionLimitExceeded`].
     ///
-    /// **Out of scope:** tiling / shading patterns (§8.7) and annotation
-    /// appearance streams (§12.5.5) — both can declare their own colour
-    /// spaces but the separation renderer does not paint into them, so
-    /// surfacing their inks here would create plates that stay empty.
+    /// **Out of scope:** tiling patterns (§8.7.3) and annotation appearance
+    /// streams (§12.5.5) — both can declare their own colour spaces but the
+    /// separation renderer does not tell their inks apart, so surfacing them
+    /// here would create plates that stay empty.
     pub fn get_page_inks_deep(&self, page_index: usize) -> Result<Vec<String>> {
+        Ok(self.find_page_inks(page_index)?.names.into_iter().collect())
+    }
+
+    /// What [`Self::get_page_inks_deep`] lists, and how it was reached.
+    pub(crate) fn find_page_inks(&self, page_index: usize) -> Result<InksFound> {
         let resources = self.page_resources_for_inks(page_index)?;
         let content_data = self.cached_page_content(page_index)?;
         let operators = crate::content::parser::parse_content_stream(&content_data)?;
 
-        let mut ink_names: Vec<String> = Vec::new();
-        let mut visited: std::collections::HashSet<crate::object::ObjectRef> =
-            std::collections::HashSet::new();
+        let mut found = InksFound::default();
+        self.collect_inks_from_resources(&resources, &mut found)?;
+        self.walk_form_xobject_tree_for_inks(&operators, &resources, &mut found, 0)?;
+        self.collect_inks_of_drawn_fonts(&mut found);
 
-        self.collect_inks_from_resources(&resources, &mut ink_names)?;
-        self.walk_form_xobject_tree_for_inks(
-            &operators,
-            &resources,
-            &mut ink_names,
-            &mut visited,
-            0,
-        )?;
-
-        ink_names.sort();
-        ink_names.dedup();
-        Ok(ink_names)
+        Ok(found)
     }
 
     /// Resolve the page's `/Resources` entry, following an indirect
@@ -40734,14 +40950,17 @@ impl PdfDocument {
     /// Append inks declared in `resources./ColorSpace` (resolving indirect
     /// references) to `out`. Internal helper for both
     /// [`Self::get_page_inks_deep`] and the recursive form walker.
-    fn collect_inks_from_resources(&self, resources: &Object, out: &mut Vec<String>) -> Result<()> {
+    fn collect_inks_from_resources(&self, resources: &Object, found: &mut InksFound) -> Result<()> {
+        if found.may_read(resources, 0) {
+            found.unsearched.push_back(resources.clone());
+        }
         let res_dict = match resources.as_dict() {
             Some(d) => d,
             None => return Ok(()),
         };
         let cs_obj = match res_dict.get("ColorSpace") {
-            Some(obj) => self.deref_object_for_inks(obj)?,
-            None => return Ok(()),
+            Some(obj) if found.are_new_resources(obj) => self.deref_object_for_inks(obj)?,
+            _ => return Ok(()),
         };
         let cs_dict_raw = match cs_obj.as_dict() {
             Some(d) => d,
@@ -40764,31 +40983,279 @@ impl PdfDocument {
             };
             resolved.insert(name.clone(), v);
         }
-        extract_inks_from_color_space_dict(&resolved, Some(self), out);
+        extract_inks_from_color_space_dict(&resolved, Some(self), &mut found.names);
         Ok(())
+    }
+
+    /// Append the inks of the glyph descriptions of the Type 3 fonts in the
+    /// resources `found` holds. A font need not be shown to be listed there,
+    /// so one that cannot be read adds nothing and fails nothing.
+    fn collect_inks_of_drawn_fonts(&self, found: &mut InksFound) {
+        // Fonts without resources of their own have those they are shown with.
+        // Each is followed where it is first found, and in the other places
+        // once every font has been, so that a repeat displaces none.
+        let mut borrowing = HashSet::new();
+        let mut elsewhere = Vec::new();
+        // A loop and not a recursion: the resources of a font may name fonts,
+        // itself among them.
+        while let Some(resources) = found.unsearched.pop_front() {
+            let resources = std::rc::Rc::new(resources);
+            let leads = self.can_lead_to_inks(&resources);
+            let mut here = HashSet::new();
+            for stored in self.fonts_in_reach(&resources, found) {
+                if found.is_spent() {
+                    return;
+                }
+                let reference = stored.as_reference();
+                if reference.is_some_and(|font| !here.insert(font)) {
+                    continue;
+                }
+                if !found.is_new(&stored) {
+                    if leads && reference.is_some_and(|font| borrowing.contains(&font)) {
+                        elsewhere.push((stored, std::rc::Rc::clone(&resources)));
+                    }
+                    continue;
+                }
+                let subtype = self.shared_entry(&stored, "Subtype");
+                if subtype.as_deref().and_then(Object::as_name) != Some("Type3") {
+                    continue;
+                }
+                found.has_drawn_fonts = true;
+                let font = self.resolve_shared(&stored).ok();
+                let named = font
+                    .as_ref()
+                    .and_then(|font| font.as_dict()?.get("Resources"));
+                let own = named.and_then(|named| self.resolve_shared(named).ok());
+                if let (Some(named), Some(own)) = (named, &own) {
+                    if found.are_new_resources(named) {
+                        if let Err(e) = self.collect_inks_from_resources(own, found) {
+                            log::debug!("the inks of a Type 3 font are not all known: {e}");
+                        }
+                    }
+                } else {
+                    borrowing.extend(reference);
+                }
+                self.collect_inks_of_glyphs(&stored, own.as_deref().unwrap_or(&resources), found);
+            }
+        }
+        for (font, resources) in elsewhere {
+            if found.is_spent() {
+                return;
+            }
+            self.collect_inks_of_glyphs(&font, &resources, found);
+        }
+    }
+
+    /// Whether a glyph with these resources can show more than the colour
+    /// spaces and fonts among them, which are followed by themselves.
+    fn can_lead_to_inks(&self, resources: &Object) -> bool {
+        let has = |key| {
+            let stored = resources.as_dict().and_then(|all| all.get(key));
+            stored.is_some_and(|stored| self.resolve_shared(stored).is_ok())
+        };
+        ["XObject", "Shading", "Pattern"].into_iter().any(has)
+    }
+
+    /// The fonts in `resources`, as they are stored: those named there, and
+    /// those a graphics state sets (Table 58).
+    fn fonts_in_reach(&self, resources: &Object, found: &mut InksFound) -> Vec<Object> {
+        // Sorted, so that a file is walked in one order.
+        let mut category = |key: &str| -> Vec<Object> {
+            let stored = resources.as_dict().and_then(|all| all.get(key));
+            let Some(Ok(all)) = stored.map(|stored| self.resolve_shared(stored)) else {
+                return Vec::new();
+            };
+            if !found.may_read(&all, 0) {
+                return Vec::new();
+            }
+            let mut all: Vec<_> = all.as_dict().into_iter().flatten().collect();
+            all.sort_by_key(|(name, _)| *name);
+            all.into_iter().map(|(_, stored)| stored.clone()).collect()
+        };
+        let mut fonts = category("Font");
+        for state in category("ExtGState") {
+            let font = self.shared_entry(&state, "Font");
+            fonts.extend(font.and_then(|font| font.as_array()?.first().cloned()));
+        }
+        fonts
+    }
+
+    /// Append the inks that the glyph descriptions of the Type 3 font `font`
+    /// name by an XObject, a shading or a pattern of `resources`. Their colour
+    /// spaces are collected already, and without any of these a glyph, such as
+    /// one of a bitmap font, has no other.
+    fn collect_inks_of_glyphs(&self, font: &Object, resources: &Object, found: &mut InksFound) {
+        if !self.can_lead_to_inks(resources) {
+            return;
+        }
+        let font = self.resolve_shared(font).ok();
+        let stored = font
+            .as_ref()
+            .and_then(|font| font.as_dict()?.get("CharProcs"));
+        let Some(Ok(glyphs)) = stored.map(|stored| self.resolve_shared(stored)) else {
+            return;
+        };
+        if !found.may_read(&glyphs, 0) {
+            return;
+        }
+        let mut glyphs: Vec<_> = glyphs.as_dict().into_iter().flatten().collect();
+        glyphs.sort_by_key(|(name, _)| *name);
+        let mut seen = std::collections::HashSet::new();
+        for reference in glyphs
+            .into_iter()
+            .filter_map(|(_, stored)| stored.as_reference())
+        {
+            if !seen.insert(reference) {
+                continue;
+            }
+            if found.glyphs_read == MAX_GLYPHS_READ_FOR_INKS
+                || found.glyph_bytes_read > MAX_GLYPH_BYTES_READ_FOR_INKS
+            {
+                log::warn!(
+                    "the inks of the Type 3 glyphs past the first {} are not listed",
+                    found.glyphs_read
+                );
+                return;
+            }
+            found.glyphs_read += 1;
+            let walked = self
+                .load_object(reference)
+                .and_then(|glyph| self.decode_stream_with_encryption(&glyph, reference))
+                .and_then(|content| {
+                    found.glyph_bytes_read += content.len();
+                    crate::content::parser::parse_content_stream(&content)
+                })
+                .and_then(|operators| {
+                    self.walk_form_xobject_tree_for_inks(&operators, resources, found, 0)
+                });
+            if let Err(e) = walked {
+                log::debug!("the inks of a Type 3 glyph are not all known: {e}");
+            }
+        }
+    }
+
+    /// Append the inks of the shadings that `operators` paint, by `sh` or as a
+    /// pattern (§8.7.4): each gives its colour space itself.
+    fn collect_inks_of_shadings(
+        &self,
+        operators: &[crate::content::operators::Operator],
+        resources: &Object,
+        found: &mut InksFound,
+    ) {
+        use crate::content::operators::Operator;
+        use std::collections::BTreeSet;
+        // Each once, however often it is painted.
+        let (mut shadings, mut patterns) = (BTreeSet::new(), BTreeSet::new());
+        for operator in operators {
+            match operator {
+                Operator::PaintShading { name } => {
+                    shadings.insert(name.as_str());
+                },
+                Operator::SetFillColorN {
+                    name: Some(name), ..
+                }
+                | Operator::SetStrokeColorN {
+                    name: Some(name), ..
+                } => {
+                    patterns.insert(name.as_str());
+                },
+                _ => {},
+            }
+        }
+        for (category, names) in [("Shading", shadings), ("Pattern", patterns)] {
+            if names.is_empty() {
+                continue;
+            }
+            let stored = resources.as_dict().and_then(|all| all.get(category));
+            let Some(Ok(all)) = stored.map(|stored| self.resolve_shared(stored)) else {
+                continue;
+            };
+            for name in names {
+                if found.is_spent() {
+                    return;
+                }
+                let Some(stored) = all.as_dict().and_then(|all| all.get(name)) else {
+                    continue;
+                };
+                if !found.is_new(stored) {
+                    continue;
+                }
+                let shading = match category {
+                    "Pattern" => self.shared_entry(stored, "Shading"),
+                    _ => self.resolve_shared(stored).ok().map(Resolved::into_shared),
+                };
+                let Some(shading) = shading else {
+                    continue;
+                };
+                let Some(space) = self.shared_entry(&shading, "ColorSpace") else {
+                    continue;
+                };
+                if !found.may_read(&shading, self.entries_of_space(&space)) {
+                    return;
+                }
+                let (mut inks, mut seen) = (Vec::new(), HashSet::new());
+                collect_inks_from_color_space(&space, Some(self), &mut inks, &mut seen, 0);
+                found.names.extend(inks);
+            }
+        }
+    }
+
+    /// The entry `key` of the dictionary `of`, not copied where it is an object
+    /// of its own.
+    fn shared_entry(&self, of: &Object, key: &str) -> Option<std::sync::Arc<Object>> {
+        let of = self.resolve_shared(of).ok()?;
+        let entry = self.resolve_shared(of.as_dict()?.get(key)?).ok()?;
+        Some(entry.into_shared())
+    }
+
+    /// The entries gone through to read the inks of a colour space: its own,
+    /// those of the names or of the space it is made on (§8.6.6), and the process
+    /// colorants of a `DeviceN`.
+    fn entries_of_space(&self, space: &std::sync::Arc<Object>) -> usize {
+        let at = |of: &Object, i: usize| {
+            let entry = self.resolve_shared(of.as_array()?.get(i)?).ok()?;
+            Some(entry.into_shared())
+        };
+        let mut entries = 0;
+        let mut next = Some(std::sync::Arc::clone(space));
+        // A pattern on a palette on a `DeviceN`, with its names, is four deep.
+        for _ in 0..8 {
+            let Some(space) = next else {
+                break;
+            };
+            let process = at(&space, 4).and_then(|of| self.shared_entry(&of, "Process"));
+            let components = process.and_then(|of| self.shared_entry(&of, "Components"));
+            entries += entries_in(&space) + components.map_or(0, |names| entries_in(&names));
+            next = at(&space, 1);
+        }
+        entries
     }
 
     /// Recursive walker: for every `Operator::Do { name }` in `operators` that
     /// resolves to a Form XObject, scan that form's `/Resources/ColorSpace`
     /// and recurse into the form's own content stream.
     ///
-    /// `visited` is keyed on the XObject's `ObjectRef` (indirect references
+    /// `found` keeps the XObjects seen by their `ObjectRef` (indirect references
     /// only). Inline-stream forms cannot self-reference (no name to invoke);
     /// the depth limit is the backstop for any other malformed shape.
     fn walk_form_xobject_tree_for_inks(
         &self,
         operators: &[crate::content::operators::Operator],
         parent_resources: &Object,
-        out: &mut Vec<String>,
-        visited: &mut std::collections::HashSet<crate::object::ObjectRef>,
+        found: &mut InksFound,
         depth: u32,
     ) -> Result<()> {
         if depth >= MAX_RECURSION_DEPTH {
             return Err(Error::RecursionLimitExceeded(MAX_RECURSION_DEPTH));
         }
+        self.collect_inks_of_shadings(operators, parent_resources, found);
+        let draws = |op| matches!(op, &crate::content::operators::Operator::Do { .. });
+        if !operators.iter().any(draws) {
+            return Ok(());
+        }
         let xobjects = match parent_resources.as_dict() {
             Some(rd) => match rd.get("XObject") {
-                Some(o) => self.deref_object_for_inks(o)?,
+                Some(o) => self.resolve_shared(o)?,
                 None => return Ok(()),
             },
             None => return Ok(()),
@@ -40808,11 +41275,10 @@ impl PdfDocument {
                 None => continue,
             };
             let xobj_ref = xobj_entry.as_reference();
-            if let Some(r) = xobj_ref {
-                // Cycle through indirect refs: silent skip below depth bound.
-                if !visited.insert(r) {
-                    continue;
-                }
+            // Cycle through indirect refs: silent skip below depth bound. One
+            // that is no reference is no XObject: those are streams (§7.3.8.1).
+            if xobj_ref.is_none() || !found.is_new(xobj_entry) {
+                continue;
             }
             let xobj = match self.deref_object_for_inks(xobj_entry) {
                 Ok(o) => o,
@@ -40820,7 +41286,26 @@ impl PdfDocument {
             };
             let (form_dict, form_stream) = match xobj {
                 Object::Stream { ref dict, .. } => {
-                    if dict.get("Subtype").and_then(Object::as_name) != Some("Form") {
+                    let subtype = dict.get("Subtype").and_then(Object::as_name);
+                    if subtype == Some("Image") {
+                        // §8.9.5: an image gives its colour space itself; a
+                        // name there is one of the resources, scanned already.
+                        if let Some(space) = dict.get("ColorSpace") {
+                            // One that cannot be read leaves its image off
+                            // the plates, which says so; the others stay.
+                            if let Ok(space) = self.deref_object_for_inks(space) {
+                                let mut seen = std::collections::HashSet::new();
+                                collect_inks_from_color_space(
+                                    &space,
+                                    Some(self),
+                                    &mut found.names,
+                                    &mut seen,
+                                    0,
+                                );
+                            }
+                        }
+                    }
+                    if subtype != Some("Form") {
                         continue;
                     }
                     let data = match xobj_ref {
@@ -40833,11 +41318,12 @@ impl PdfDocument {
             };
 
             // §8.10.1: form may override resources or inherit the parent's.
-            let form_resources = match form_dict.get("Resources") {
-                Some(res) => self.deref_object_for_inks(res)?,
-                None => parent_resources.clone(),
-            };
-            self.collect_inks_from_resources(&form_resources, out)?;
+            let own = form_dict.get("Resources");
+            let own_resources = own.map(|own| self.resolve_shared(own)).transpose()?;
+            let form_resources = own_resources.as_deref().unwrap_or(parent_resources);
+            if own.is_some_and(|own| found.are_new_resources(own)) {
+                self.collect_inks_from_resources(form_resources, found)?;
+            }
 
             // Recurse into the form's own content stream looking for nested
             // `Do`. Malformed streams are tolerated — we want graceful
@@ -40846,13 +41332,7 @@ impl PdfDocument {
                 Ok(ops) => ops,
                 Err(_) => continue,
             };
-            self.walk_form_xobject_tree_for_inks(
-                &form_ops,
-                &form_resources,
-                out,
-                visited,
-                depth + 1,
-            )?;
+            self.walk_form_xobject_tree_for_inks(&form_ops, form_resources, found, depth + 1)?;
         }
         Ok(())
     }
@@ -54024,6 +54504,29 @@ enum ObjectHeaderScan {
     Unreadable,
 }
 
+/// What reading objects past the end of their values has cost.
+#[derive(Default)]
+struct BytesPastValues {
+    bytes: u64,
+    /// The numbers of the objects counted.
+    objects: HashSet<u32>,
+}
+
+/// Whether `line` begins with an indirect object's header, `N G obj`.
+fn starts_with_object_header(line: &[u8]) -> bool {
+    line.first().is_some_and(u8::is_ascii_digit)
+        && matches!(
+            // As long as the header with the largest numbers.
+            scan_object_header(&line[..line.len().min(24)]),
+            ObjectHeaderScan::Found {
+                before: 2,
+                id: Some(_),
+                gen: Some(_),
+                ..
+            }
+        )
+}
+
 /// Read an indirect object's header from `bytes` as PDF tokens: object
 /// number, generation number, then the keyword `obj` (ISO 32000-1:2008
 /// §7.3.10). White space, end-of-line markers and comments separate the
@@ -61313,6 +61816,52 @@ mod tests {
             spans[k].bbox.width = 60.0;
         }
         assert_eq!(PdfDocument::label_strip_targets(&spans, &blocks, &[], 11.0), vec![None, None]);
+    }
+
+    /// The numbers of a list's entries, each a block of its own some lines
+    /// from the next, are read with the entries they stand before; a number
+    /// that has no other on its edge, and short words, are not.
+    #[test]
+    fn test_the_lone_keys_of_a_list_are_labels_of_its_entries() {
+        let page = |labels: [&str; 2], second_x: f32| {
+            let mut spans = vec![
+                make_test_span(labels[0], 42.0, 700.0, 6.7, 8.0),
+                make_test_span(labels[1], second_x, 652.0, 6.7, 8.0),
+            ];
+            for line in 0..8 {
+                let y = 700.0 - 12.0 * line as f32;
+                spans.push(make_test_span("a line of an entry of the list", 58.0, y, 140.0, 8.0));
+            }
+            let blocks: [&[usize]; 3] = [&[0], &[1], &[2, 3, 4, 5, 6, 7, 8, 9]];
+            PdfDocument::label_strip_targets(&spans, &blocks, &[], 8.0)
+        };
+        assert_eq!(page(["1.", "2."], 42.0), [Some(2), Some(2), None]);
+        assert_eq!(page(["[a1]", "[b2]"], 42.0), [Some(2), Some(2), None]);
+        // The stop of the second number is a run of its own.
+        let mut spans = vec![
+            make_test_span("1.", 42.0, 700.0, 6.7, 8.0),
+            make_test_span(".", 46.5, 652.0, 2.2, 8.0),
+            make_test_span("2", 42.0, 652.0, 4.5, 8.0),
+        ];
+        for line in 0..8 {
+            let y = 700.0 - 12.0 * line as f32;
+            spans.push(make_test_span("a line of an entry of the list", 58.0, y, 140.0, 8.0));
+        }
+        let entries: Vec<usize> = (3..11).collect();
+        assert_eq!(
+            PdfDocument::label_strip_targets(&spans, &[&[0], &[1, 2], &entries], &[], 8.0),
+            [Some(2), Some(2), None]
+        );
+        // A wider key further down stands in the block of the entries.
+        spans.push(make_test_span("10. an entry whose key is wide", 42.0, 600.0, 156.0, 8.0));
+        let entries: Vec<usize> = (3..12).collect();
+        assert_eq!(
+            PdfDocument::label_strip_targets(&spans, &[&[0], &[1, 2], &entries], &[], 8.0),
+            [Some(2), Some(2), None]
+        );
+        assert_eq!(page(["1.", "2."], 30.0), [None, None, None]);
+        assert_eq!(page(["so", "as"], 42.0), [None, None, None]);
+        assert_eq!(page(["1", "2"], 42.0), [None, None, None]);
     }
 
     /// A strip more than four ems before the lines it would label is no

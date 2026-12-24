@@ -18,7 +18,7 @@
 
 use crate::document::PdfDocument;
 use crate::error::Result;
-use crate::object::{Object, ObjectRef};
+use crate::object::Object;
 use std::collections::{HashMap, HashSet};
 
 type Dictionary = HashMap<String, Object>;
@@ -40,8 +40,8 @@ pub(crate) enum TransparencyUse {
     },
     /// An ExtGState sets a separable or non-separable blend mode.
     BlendMode { gstate: String, mode: String },
-    /// An image XObject, by resource name, carries a soft mask.
-    ImageSoftMask(String),
+    /// An image XObject, by resource name, carries a soft mask in entry `key`.
+    ImageSoftMask { image: String, key: &'static str },
 }
 
 impl TransparencyUse {
@@ -57,7 +57,9 @@ impl TransparencyUse {
             Self::BlendMode { gstate, mode } => {
                 format!("ExtGState '{gstate}' sets blend mode /{mode}")
             },
-            Self::ImageSoftMask(n) => format!("image XObject '{n}' carries a soft mask (/SMask)"),
+            Self::ImageSoftMask { image, key } => {
+                format!("image XObject '{image}' carries a soft mask (/{key})")
+            },
         }
     }
 }
@@ -75,17 +77,104 @@ pub(crate) fn page_transparency(
     if is_transparency_group(document, page.get("Group"))? {
         found.push(TransparencyUse::PageGroup);
     }
-    let mut seen_forms = HashSet::new();
     if let Some(resources) = resolve_dict(document, page.get("Resources"))? {
-        scan_resources(document, &resources, &mut seen_forms, &mut found)?;
+        scan_resources(document, &resources, &mut found)?;
     }
     Ok(found)
 }
 
+/// Scan `resources` and those of every form below them.
+///
+/// The forms still open wait on a stack here, not on the thread's: they may
+/// be nested as deep as the file has objects.
 fn scan_resources(
     document: &PdfDocument,
     resources: &Dictionary,
-    seen_forms: &mut HashSet<ObjectRef>,
+    found: &mut Vec<TransparencyUse>,
+) -> Result<()> {
+    let mut seen_forms = HashSet::new();
+    scan_graphics_states(document, resources, found)?;
+    let mut open = vec![xobjects(document, resources)?];
+    while let Some(entries) = open.last_mut() {
+        let Some((name, value)) = entries.next() else {
+            open.pop();
+            continue;
+        };
+        if let Some(r) = value.as_reference() {
+            // A form is scanned once; an image is reported under each name.
+            if seen_forms.contains(&r) {
+                continue;
+            }
+        }
+        let Some(Object::Stream { dict, .. }) = resolve(document, Some(&value))? else {
+            continue;
+        };
+        match dict.get("Subtype").and_then(Object::as_name) {
+            Some("Image") => {
+                let key = soft_mask_entry(document, &dict)?;
+                found.extend(key.map(|key| TransparencyUse::ImageSoftMask { image: name, key }));
+            },
+            Some("Form") => {
+                seen_forms.extend(value.as_reference());
+                if is_transparency_group(document, dict.get("Group"))? {
+                    found.push(TransparencyUse::FormGroup(name));
+                }
+                if let Some(inner) = resolve_dict(document, dict.get("Resources"))? {
+                    scan_graphics_states(document, &inner, found)?;
+                    open.push(xobjects(document, &inner)?);
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok(())
+}
+
+/// The external objects of `resources`, in name order.
+fn xobjects(
+    document: &PdfDocument,
+    resources: &Dictionary,
+) -> Result<std::vec::IntoIter<(String, Object)>> {
+    let dict = resolve_dict(document, resources.get("XObject"))?;
+    let mut entries: Vec<_> = dict.unwrap_or_default().into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries.into_iter())
+}
+
+/// The entry that gives an image its soft mask: an image (`/SMask`), or its own
+/// JPEG 2000 data (`/SMaskInData` 1 or 2, which means nothing without the
+/// `JPXDecode` filter; §8.9.5.1 Table 89).
+fn soft_mask_entry(document: &PdfDocument, image: &Dictionary) -> Result<Option<&'static str>> {
+    let in_data = resolve(document, image.get("SMaskInData"))?;
+    let is_asked_for = in_data.is_some_and(|v| v.as_integer().is_some_and(|v| v != 0));
+    if is_asked_for && has_jpx_data(document, image)? {
+        return Ok(Some("SMaskInData"));
+    }
+    let mask = image.get("SMask");
+    Ok(mask
+        .filter(|mask| !matches!(mask, Object::Null))
+        .map(|_| "SMask"))
+}
+
+fn has_jpx_data(document: &PdfDocument, image: &Dictionary) -> Result<bool> {
+    let Some(filter) = resolve(document, image.get("Filter"))? else {
+        return Ok(false);
+    };
+    let filters = filter
+        .as_array()
+        .map_or(std::slice::from_ref(&filter), Vec::as_slice);
+    for filter in filters {
+        let filter = resolve(document, Some(filter))?;
+        if filter.is_some_and(|filter| filter.as_name() == Some("JPXDecode")) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn scan_graphics_states(
+    document: &PdfDocument,
+    resources: &Dictionary,
     found: &mut Vec<TransparencyUse>,
 ) -> Result<()> {
     if let Some(gstates) = resolve_dict(document, resources.get("ExtGState"))? {
@@ -114,52 +203,6 @@ fn scan_resources(
                     gstate: name.clone(),
                     mode,
                 });
-            }
-        }
-    }
-    if let Some(xobjects) = resolve_dict(document, resources.get("XObject"))? {
-        for (name, value) in sorted(&xobjects) {
-            let reference = match value {
-                Object::Reference(r) => Some(*r),
-                _ => None,
-            };
-            let object = match reference {
-                Some(r) => document.load_object(r)?,
-                None => value.clone(),
-            };
-            let Object::Stream { dict, .. } = object else {
-                continue;
-            };
-            match dict.get("Subtype") {
-                Some(Object::Name(s)) if s == "Image" => {
-                    // A soft mask as an image (/SMask), or one in the JPEG
-                    // 2000 data (/SMaskInData 1 or 2, §8.9.5.1 Table 89).
-                    let in_data = dict
-                        .get("SMaskInData")
-                        .and_then(Object::as_integer)
-                        .is_some_and(|v| v != 0);
-                    if in_data
-                        || dict
-                            .get("SMask")
-                            .is_some_and(|m| !matches!(m, Object::Null))
-                    {
-                        found.push(TransparencyUse::ImageSoftMask(name.clone()));
-                    }
-                },
-                Some(Object::Name(s)) if s == "Form" => {
-                    if let Some(r) = reference {
-                        if !seen_forms.insert(r) {
-                            continue;
-                        }
-                    }
-                    if is_transparency_group(document, dict.get("Group"))? {
-                        found.push(TransparencyUse::FormGroup(name.clone()));
-                    }
-                    if let Some(inner) = resolve_dict(document, dict.get("Resources"))? {
-                        scan_resources(document, &inner, seen_forms, found)?;
-                    }
-                },
-                _ => {},
             }
         }
     }

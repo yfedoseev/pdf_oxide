@@ -616,6 +616,20 @@ def test_streaming_table_push_row_wrong_arity_raises():
     st.finish().done().build()
 
 
+@pytest.mark.parametrize(
+    ("options", "span"),
+    [({"max_rowspan": 2}, 3), ({"mode": "auto_all"}, 1)],
+    ids=["span past the maximum", "mode that takes no streamed rows"],
+)
+def test_streaming_table_row_the_table_cannot_take_fails_the_page(options, span):
+    """A row the table refuses is an error, not a row missing from the PDF."""
+    page = pdf_oxide.DocumentBuilder().letter_page().font("Helvetica", 10.0).at(72.0, 720.0)
+    st = page.streaming_table(columns=[pdf_oxide.Column("A", width=50.0)], **options)
+    st.push_row_span([("alpha", span)])
+    with pytest.raises(RuntimeError, match="streaming_table"):
+        st.finish().done()
+
+
 def test_align_enum_int_and_string_interchangeable():
     """Column constructor should accept ``Align.CENTER``, ``"center"``,
     and omitting the arg (defaults to LEFT) interchangeably."""

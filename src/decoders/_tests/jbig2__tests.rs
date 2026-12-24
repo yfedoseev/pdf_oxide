@@ -108,6 +108,16 @@ fn test_the_regions_before_one_that_does_not_fit_are_kept() {
     assert_eq!(decodable_part(&stream).unwrap(), &stream[..kept]);
 }
 
+/// An intermediate region (type 36) draws nothing yet, so there is nothing to
+/// keep when the next one is refused.
+#[test]
+fn test_a_region_that_is_not_drawn_is_nothing_to_keep() {
+    let mut stream = segment(0, 0x30, &page_information(8, 8));
+    stream.extend(segment(1, 36, &region(8, 8, &[0; 8])));
+    stream.extend(segment(2, 0x26, &region(2_056, 33_410, &[0x82; 8])));
+    assert!(decodable_part(&stream).is_err());
+}
+
 /// An immediate generic region of unknown length (§7.2.7): MMR data, the end
 /// marker, then the number of rows it really holds.
 fn region_of_unknown_length(width: u32, declared: u32, rows: u32) -> Vec<u8> {
@@ -140,4 +150,58 @@ fn test_what_follows_a_region_of_unknown_length_is_read() {
     let kept = stream.len();
     stream.extend(segment(2, 0x26, &region(2_056, 33_410, &[0x82; 8])));
     assert_eq!(decodable_part(&stream).unwrap(), &stream[..kept]);
+}
+
+/// A halftone region's data (§7.4.5.1): the flags, then the grid's size and
+/// its place and vector.
+fn halftone_grid(width: u32, height: u32) -> Vec<u8> {
+    let mut data = vec![0];
+    data.extend(width.to_be_bytes());
+    data.extend(height.to_be_bytes());
+    data.extend([0; 12]);
+    data
+}
+
+#[test]
+fn test_a_halftone_grid_far_larger_than_its_page_is_refused() {
+    let page = segment(0, 0x30, &page_information(8, 7));
+    for (width, height, accepted) in [(4, 4, true), (60_000, 60_000, false)] {
+        for kind in [20, 22, 23] {
+            let halftone = region(8, 7, &halftone_grid(width, height));
+            let stream = [page.clone(), segment(1, kind, &halftone)].concat();
+            assert_eq!(decodable_part(&stream).is_ok(), accepted, "{width}x{height}, {kind}");
+        }
+    }
+}
+
+#[test]
+fn test_a_pattern_dictionary_of_far_more_patterns_than_a_page_holds_is_refused() {
+    let page = segment(0, 0x30, &page_information(8, 7));
+    for (last, accepted) in [(16_u32, true), (0x00FF_FFFF, false), (u32::MAX, false)] {
+        let mut body = vec![0, 8, 8];
+        body.extend(last.to_be_bytes());
+        let stream = [
+            page.clone(),
+            segment(1, 16, &body),
+            segment(2, 0x26, &region(8, 7, &[0; 8])),
+        ];
+        assert_eq!(decodable_part(&stream.concat()).is_ok(), accepted, "{last}");
+    }
+}
+
+/// Each region fits its page, and hundreds of them do not.
+#[test]
+fn test_regions_of_far_more_pixels_together_than_any_image_are_refused() {
+    let side = 10_000;
+    let page = segment(0, 0x30, &page_information(side, side));
+    let stream = |regions: u32| {
+        let regions = (1..=regions).map(|i| segment(i, 0x24, &region(side, side, &[0; 8])));
+        [page.clone(), regions.collect::<Vec<_>>().concat()].concat()
+    };
+    assert_eq!(decodable_part(&stream(8)).unwrap(), stream(8));
+    let refused = decodable_part(&stream(100)).unwrap_err().to_string();
+    assert_eq!(
+        refused,
+        "Stream decoding error: JBIG2 regions of 2200000000 pixels in all are too many"
+    );
 }

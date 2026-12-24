@@ -23,6 +23,7 @@
 //! they parse cleanly via the existing component-value tree but
 //! evaluate to a `Err(EvalError::UnsupportedFunction)`.
 
+use std::cell::Cell;
 use thiserror::Error;
 
 use super::parser::ComponentValue;
@@ -216,10 +217,10 @@ pub fn evaluate_function(
 ) -> Result<f32, EvalError> {
     let expr = match name.to_ascii_lowercase().as_str() {
         "calc" => parse_expr(body)?,
-        "min" => Expr::Min(parse_arg_list(body)?),
-        "max" => Expr::Max(parse_arg_list(body)?),
+        "min" => Expr::Min(parse_arg_list(body, &Cell::new(MAX_OPERANDS))?),
+        "max" => Expr::Max(parse_arg_list(body, &Cell::new(MAX_OPERANDS))?),
         "clamp" => {
-            let mut args = parse_arg_list(body)?;
+            let mut args = parse_arg_list(body, &Cell::new(MAX_OPERANDS))?;
             if args.len() != 3 {
                 return Err(EvalError::ClampArity(args.len()));
             }
@@ -272,7 +273,9 @@ pub fn evaluate(expr: &Expr, ctx: &Context) -> Result<f32, EvalError> {
             let l = evaluate(low, ctx)?;
             let v = evaluate(val, ctx)?;
             let h = evaluate(high, ctx)?;
-            Ok(v.clamp(l, h))
+            // The low bound wins over a lower high one (CSS Values 4, 10.3);
+            // `f32::clamp` panics on such bounds.
+            Ok(l.max(v.min(h)))
         },
         Expr::Calc(inner) => evaluate(inner, ctx),
     }
@@ -284,20 +287,37 @@ pub fn evaluate(expr: &Expr, ctx: &Context) -> Result<f32, EvalError> {
 
 /// Parse the body of a `calc(...)` into an expression tree.
 pub fn parse_expr(body: &[ComponentValue<'_>]) -> Result<Expr, EvalError> {
-    let mut p = ExprParser::new(body);
+    parse_within(body, &Cell::new(MAX_OPERANDS))
+}
+
+/// How many operands an expression may have, those of the expressions within
+/// it included. The tree is walked recursively and may be as deep as it has
+/// operands.
+const MAX_OPERANDS: usize = 4096;
+
+/// [`parse_expr`], with `operands` left of [`MAX_OPERANDS`].
+fn parse_within(body: &[ComponentValue<'_>], operands: &Cell<usize>) -> Result<Expr, EvalError> {
+    let mut p = ExprParser {
+        cvs: body,
+        pos: 0,
+        operands,
+    };
     let expr = p.parse_add_sub()?;
     p.expect_end()?;
     Ok(expr)
 }
 
 /// Parse a comma-separated list of expressions (for `min`/`max`/`clamp`).
-fn parse_arg_list(body: &[ComponentValue<'_>]) -> Result<Vec<Expr>, EvalError> {
+fn parse_arg_list(
+    body: &[ComponentValue<'_>],
+    operands: &Cell<usize>,
+) -> Result<Vec<Expr>, EvalError> {
     if body.is_empty() {
         return Err(EvalError::Empty);
     }
     let mut args = Vec::new();
     for chunk in split_top_level_commas(body) {
-        args.push(parse_expr(chunk)?);
+        args.push(parse_within(chunk, operands)?);
     }
     Ok(args)
 }
@@ -305,18 +325,15 @@ fn parse_arg_list(body: &[ComponentValue<'_>]) -> Result<Vec<Expr>, EvalError> {
 struct ExprParser<'a, 'i> {
     cvs: &'a [ComponentValue<'i>],
     pos: usize,
+    operands: &'a Cell<usize>,
 }
 
 impl<'a, 'i> ExprParser<'a, 'i> {
-    fn new(cvs: &'a [ComponentValue<'i>]) -> Self {
-        Self { cvs, pos: 0 }
-    }
-
     fn peek(&self) -> Option<&ComponentValue<'i>> {
         self.cvs.get(self.pos)
     }
 
-    fn bump(&mut self) -> Option<&ComponentValue<'i>> {
+    fn bump(&mut self) -> Option<&'a ComponentValue<'i>> {
         let r = self.cvs.get(self.pos);
         self.pos += 1;
         r
@@ -400,8 +417,25 @@ impl<'a, 'i> ExprParser<'a, 'i> {
     /// Atom: number, dimension, percentage, parens, or nested
     /// calc/min/max/clamp.
     fn parse_atom(&mut self) -> Result<Expr, EvalError> {
+        let left = self.operands.get().checked_sub(1);
+        self.operands.set(left.ok_or(EvalError::Malformed)?);
         self.skip_ws();
-        let cv = self.bump().ok_or(EvalError::Empty)?;
+        let mut cv = self.bump().ok_or(EvalError::Empty)?;
+        let mut negative = false;
+        while let ComponentValue::Token(Token::Delim(sign @ ('+' | '-'))) = cv {
+            negative ^= *sign == '-';
+            self.skip_ws();
+            cv = self.bump().ok_or(EvalError::Empty)?;
+        }
+        let atom = self.parse_unsigned(cv)?;
+        Ok(if negative {
+            Expr::Sub(Box::new(Expr::Number(0.0, Unit::None)), Box::new(atom))
+        } else {
+            atom
+        })
+    }
+
+    fn parse_unsigned(&self, cv: &ComponentValue<'i>) -> Result<Expr, EvalError> {
         match cv {
             ComponentValue::Token(Token::Number(n)) => Ok(Expr::Number(n.value as f32, Unit::None)),
             ComponentValue::Token(Token::Dimension { value, unit }) => {
@@ -412,18 +446,18 @@ impl<'a, 'i> ExprParser<'a, 'i> {
             ComponentValue::Token(Token::Percentage(n)) => {
                 Ok(Expr::Number(n.value as f32, Unit::Percent))
             },
-            ComponentValue::Parens(body) => parse_expr(body),
+            ComponentValue::Parens(body) => parse_within(body, self.operands),
             ComponentValue::Function { name, body } => {
                 let lower = name.to_ascii_lowercase();
                 match lower.as_str() {
                     "calc" => {
-                        let inner = parse_expr(body)?;
+                        let inner = parse_within(body, self.operands)?;
                         Ok(Expr::Calc(Box::new(inner)))
                     },
-                    "min" => Ok(Expr::Min(parse_arg_list(body)?)),
-                    "max" => Ok(Expr::Max(parse_arg_list(body)?)),
+                    "min" => Ok(Expr::Min(parse_arg_list(body, self.operands)?)),
+                    "max" => Ok(Expr::Max(parse_arg_list(body, self.operands)?)),
                     "clamp" => {
-                        let mut args = parse_arg_list(body)?;
+                        let mut args = parse_arg_list(body, self.operands)?;
                         if args.len() != 3 {
                             return Err(EvalError::ClampArity(args.len()));
                         }
@@ -434,12 +468,6 @@ impl<'a, 'i> ExprParser<'a, 'i> {
                     },
                     _ => Err(EvalError::UnsupportedFunction(lower)),
                 }
-            },
-            // Unary +/- on the next atom.
-            ComponentValue::Token(Token::Delim('+')) => self.parse_atom(),
-            ComponentValue::Token(Token::Delim('-')) => {
-                let inner = self.parse_atom()?;
-                Ok(Expr::Sub(Box::new(Expr::Number(0.0, Unit::None)), Box::new(inner)))
             },
             _ => Err(EvalError::UnexpectedToken),
         }

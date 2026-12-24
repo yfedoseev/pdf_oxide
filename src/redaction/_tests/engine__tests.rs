@@ -144,9 +144,10 @@ fn pruned_body_wrapped_in_own_q_before_overlay() {
     );
 }
 
+/// Whether the redaction is done. It is refused only for what the page shows in
+/// the region, never because the made-up content is damaged.
 fn redacts(doc: &[u8]) -> bool {
-    let regions = one_region(100.0, 100.0, 150.0, 150.0);
-    redact_content_stream(doc, &regions, &RedactionOptions::default(), &Stub).is_ok()
+    redacts_with(doc, &Stub)
 }
 
 /// A rectangle filled with a colour covers a region with nothing of it;
@@ -181,7 +182,9 @@ fn test_a_clipping_path_that_is_also_filled_is_checked() {
 }
 
 /// Resources where `Smooth` is a smooth shading, `SP` a smooth shading
-/// pattern, `GSm` sets a soft mask and `GSoff` clears it.
+/// pattern, `GSm` sets a soft mask, `GSoff` clears it, `Wide` sets a line
+/// width of 100, `Solid` ends the dashes, `Beveled` the mitered joins, and
+/// `Blunt` sets a miter limit of 1.
 struct Painted;
 impl FontMetrics for Painted {
     fn width(&self, _f: &str, _c: u32) -> f32 {
@@ -200,10 +203,19 @@ impl FontMetrics for Painted {
             _ => None,
         }
     }
+    fn ext_gstate_pen(&self, name: &str) -> PenChange {
+        PenChange {
+            width: (name == "Wide").then_some(100.0),
+            is_dashed: (name == "Solid").then_some(false),
+            is_mitered: (name == "Beveled").then_some(false),
+            miter_limit: (name == "Blunt").then_some(1.0),
+        }
+    }
 }
 
 fn redacts_with(doc: &[u8], resources: &dyn FontMetrics) -> bool {
     let regions = one_region(100.0, 100.0, 150.0, 150.0);
+    refuse_unreadable(doc).unwrap();
     redact_content_stream(doc, &regions, &RedactionOptions::default(), resources).is_ok()
 }
 
@@ -226,6 +238,363 @@ fn test_a_cover_under_a_soft_mask_is_not_a_plain_cover() {
     assert!(redacts_with(b"/GSm gs /GSoff gs 0 g 0 0 300 300 re f\n", &Painted));
     assert!(redacts_with(b"q /GSm gs Q 0 g 0 0 300 300 re f\n", &Painted));
     assert!(redacts_with(b"/Other gs 0 g 0 0 300 300 re f\n", &Painted));
+}
+
+/// An outline over the region, of the kind letters have.
+const OUTLINE: &str = "100 100 m 140 140 l 100 140 l h";
+
+/// What is painted through a clip shows the clip's outline: neither a filled
+/// box nor a smooth blend is a plain cover there.
+#[test]
+fn test_a_cover_through_a_clip_with_a_shape_is_not_a_plain_cover() {
+    let paints = ["0 0 300 300 re f", "/Smooth sh"];
+    for paint in paints {
+        for clip in [
+            OUTLINE,
+            "100 100 m 100 140 140 140 140 100 c h",
+            "100 100 9 9 re 120 120 9 9 re",
+        ] {
+            for operator in ["W", "W*"] {
+                let doc = format!("0 g {clip} {operator} n {paint}\n");
+                assert!(!redacts_with(doc.as_bytes(), &Painted), "{doc}");
+            }
+        }
+        // A box that shows as a bar in the region, or covers a part of it.
+        for clip in [
+            "110 110 5 30 re W n",
+            "0 0 300 300 re W n 110 110 5 30 re W n",
+            "0 0 125 300 re W n",
+        ] {
+            let doc = format!("0 g {clip} {paint}\n");
+            assert!(!redacts_with(doc.as_bytes(), &Painted), "{doc}");
+        }
+        // The clip is a box, is away from the region, has no path, or ends
+        // with Q.
+        for kept in [
+            format!("0 g 0 0 300 300 re W n {paint}\n"),
+            format!("0 g 0 0 m 300 0 l 300 300 l 0 300 l h W n {paint}\n"),
+            format!("0 g 400 400 m 440 440 l 400 440 l h W n {paint}\n"),
+            format!("0 g 200 200 5 30 re W n {paint}\n"),
+            format!("0 g W n {paint}\n"),
+            format!("0 g q {OUTLINE} W n Q {paint}\n"),
+        ] {
+            assert!(redacts_with(kept.as_bytes(), &Painted), "{kept}");
+        }
+    }
+}
+
+/// A clip matters where the cover paints: one region may be covered whole
+/// while the clip's edge crosses another the cover never reaches.
+#[test]
+fn test_a_cover_is_checked_only_where_it_paints() {
+    let mut regions = one_region(100.0, 100.0, 150.0, 150.0);
+    regions.push(RedactionRegion::from_rect(200.0, 100.0, 250.0, 150.0, None));
+    let applies = |doc: &[u8]| {
+        redact_content_stream(doc, &regions, &RedactionOptions::default(), &Painted).is_ok()
+    };
+    assert!(applies(b"0 g 0 0 225 300 re W n 90 90 80 80 re f\n"));
+    assert!(applies(b"0 g 300 300 9 9 re W n 0 0 90 300 re f\n"));
+    assert!(!applies(b"0 g 0 0 225 300 re W n 0 0 300 300 re f\n"));
+    // The stroke of `B` paints beside the box.
+    assert!(!applies(b"0 g 40 w 205 110 5 30 re W n 90 90 100 80 re B\n"));
+    // A clip without a width still shows a line of one pixel.
+    assert!(!applies(b"0 g 120 110 0 30 re W n 0 0 300 300 re f\n"));
+    assert!(!applies(b"0 g 100 120 m 140 120 l h W n 0 0 300 300 re f\n"));
+}
+
+/// A stroke paints half its width to each side of its path, whatever sets the
+/// width.
+#[test]
+fn test_a_stroke_is_checked_as_wide_as_it_paints() {
+    assert!(redacts(b"0 90 m 300 90 l S\n"));
+    assert!(!redacts(b"100 w 0 90 m 300 90 l S\n"));
+    assert!(!redacts(b"1 0 0 100 0 0 cm 0 0.9 m 300 0.9 l S\n"), "the matrix widens it");
+    assert!(redacts(b"q 100 w Q 0 90 m 300 90 l S\n"), "the width ends with Q");
+    assert!(!redacts_with(b"/Wide gs 0 90 m 300 90 l S\n", &Painted));
+    // The tip of a mitered join reaches farther than the sides.
+    let corner = "40 100 m 85 105 l 40 110 l S";
+    assert!(redacts(format!("8 w 1 j {corner}\n").as_bytes()));
+    assert!(!redacts(format!("8 w 0 j {corner}\n").as_bytes()));
+    assert!(!redacts(format!("8 w 257 j {corner}\n").as_bytes()), "257 is not round");
+    assert!(redacts(b"6 w 0 0 90 90 re S\n"), "a box has no such tip");
+    assert!(redacts(format!("8 w 0 j 1 M {corner}\n").as_bytes()), "beveled over the limit");
+    // Lines that do not touch have none either.
+    assert!(redacts(b"2 w 0 80 m 300 80 l 0 91 m 300 91 l S\n"));
+    // A matrix that is not square makes a tip of a corner that looks right.
+    let skewed = "40 w 1 0 0.9 0.1 0 0 cm -810 1100 m -740 1100 l -1010 1400 l -1080 1400 l S\n";
+    assert!(!redacts(skewed.as_bytes()));
+    assert!(!redacts(b"-10000000000 120 m 130 120 l S\n"), "it ends in the region");
+    let far_too_wide = format!("1{} w 0 90 m 300 90 l S\n", "0".repeat(38));
+    assert!(!redacts(far_too_wide.as_bytes()));
+}
+
+/// What a clip keeps away from the region does not count, however wide the pen
+/// is; what it lets into the region does.
+#[test]
+fn test_a_stroke_counts_only_where_the_clip_lets_it_show() {
+    let stroke = "40 w 85 0 m 85 300 l S";
+    assert!(redacts(format!("0 0 90 300 re W n {stroke}\n").as_bytes()));
+    assert!(!redacts(format!("0 0 110 300 re W n {stroke}\n").as_bytes()));
+    assert!(!redacts(b"0 0 110 300 re W n 0 g 0 0 300 300 re f\n"), "half a cover");
+    // The path of `W f` is painted, and clips what comes after it.
+    assert!(redacts(format!("0 g 0 0 90 300 re W f {stroke}\n").as_bytes()));
+    assert!(!redacts(format!("0 g 0 0 90 300 re f {stroke}\n").as_bytes()));
+}
+
+/// A clip with a shape leaves an edge in the cover painted through it, also
+/// where its box is the whole page, and also through a box after it.
+#[test]
+fn test_a_cover_through_a_clip_with_a_shape_is_no_cover() {
+    let triangle = "0 0 m 300 0 l 0 300 l h W n";
+    let cover = "0 g 0 0 300 300 re f";
+    for clip in [
+        triangle.to_string(),
+        format!("{triangle} 0 0 300 300 re W n"),
+        format!("0 0 300 300 re W n {triangle}"),
+    ] {
+        assert!(!redacts(format!("{clip} {cover}\n").as_bytes()), "{clip}");
+    }
+    assert!(redacts(format!("0 0 300 300 re W n {cover}\n").as_bytes()));
+}
+
+/// A clip whose outline has a point too far for a number still cuts its shape
+/// out of the cover painted through it.
+#[test]
+fn test_a_clip_without_a_known_box_is_not_forgotten() {
+    let far = format!("3{}", "0".repeat(38));
+    let doc =
+        format!("2 0 0 2 0 0 cm 50 50 m 70 70 l 50 70 l h {far} 0 m W n 0 g 0 0 300 300 re f\n");
+    assert!(!redacts(doc.as_bytes()));
+}
+
+/// The stroke of `B` lies on top of the fill: inside a region it shows, unless
+/// it only frames the cover.
+#[test]
+fn test_the_stroke_of_a_cover_is_looked_at() {
+    assert!(redacts(b"0 g 100 100 50 50 re B\n"), "a frame as thin as the padding");
+    assert!(redacts(b"0 g 40 w 79 79 92 92 re B\n"), "it ends at the region");
+    for shown in [
+        "0 g 40 w 95 95 60 60 re B",
+        "/Pattern CS /P0 SCN 0 g 300 w 0 0 300 300 re B",
+        "[4 2 1 3] 0 d 0 g 300 w 0 0 300 300 re B",
+        "/Pattern CS /P0 SCN 0 g 100 100 50 50 re B",
+        "[4 2] 0 d 0 g 100 100 50 50 re b",
+        "0 w [4 2] 0 d 0 g 100 100 50 50 re B",
+    ] {
+        assert!(!redacts(format!("{shown}\n").as_bytes()), "{shown}");
+    }
+    for plain in [
+        "/Pattern CS /P0 SCN 0 G",
+        "[4 2] 0 d [] 0 d",
+        "[1 0] 0 d",
+        "q [4 2] 0 d Q",
+        "[4 2] 0 d /Solid gs",
+    ] {
+        let doc = format!("{plain} 0 g 100 100 50 50 re B\n");
+        assert!(redacts_with(doc.as_bytes(), &Painted), "{doc}");
+    }
+}
+
+/// Stroked text inks past its outlines by half the line width, on each side.
+#[test]
+fn test_stroked_text_is_as_wide_as_its_stroke() {
+    let regions = one_region(100.0, 100.0, 150.0, 150.0);
+    let removed_at = |state: &str, y: u32| {
+        let doc = format!("{state} BT /F1 10 Tf 1 0 0 1 100 {y} Tm (X) Tj ET\n");
+        redact_content_stream(doc.as_bytes(), &regions, &RedactionOptions::default(), &Painted)
+            .unwrap()
+            .1
+            .glyphs_removed
+    };
+    let removed = |state: &str| removed_at(state, 80);
+    assert_eq!(removed_at("40 w 1 Tr", 175), 1, "it stands above the region");
+    assert_eq!(removed_at("40 w", 175), 0);
+    assert_eq!(removed("40 w 1 Tr"), 1);
+    assert_eq!(removed("/Wide gs 2 Tr"), 1);
+    assert_eq!(removed("40 w"), 0, "filled text has no stroke");
+    assert_eq!(removed("q 40 w Q 1 Tr"), 0, "the width ends with Q");
+}
+
+/// What sets the graphics state stays in the content of a redacted page.
+#[test]
+fn test_the_operators_of_the_state_are_kept() {
+    let regions = one_region(100.0, 100.0, 150.0, 150.0);
+    let doc = b"/Wide gs 7 w 1 J 0 j 3 M [4 2] 1 d BT /F1 10 Tf 1 Tr 1 0 0 1 9 9 Tm (X) Tj ET\n";
+    let (out, _) =
+        redact_content_stream(doc, &regions, &RedactionOptions::default(), &Painted).unwrap();
+    let kept = String::from_utf8(out).unwrap();
+    let state: Vec<&str> = kept
+        .lines()
+        .filter(|line| {
+            let operator = line.rsplit(' ').next().unwrap();
+            ["gs", "w", "J", "j", "M", "d", "Tr"].contains(&operator)
+        })
+        .collect();
+    let expected = [
+        "/Wide gs",
+        "7.000000 w",
+        "1 J",
+        "0 j",
+        "3.000000 M",
+        "[4.000000 2.000000] 1.000000 d",
+        "1 Tr",
+    ];
+    assert_eq!(state, expected, "{kept}");
+}
+
+/// A shading pattern covers what is under it only where its shading is a
+/// smooth one: an axial one is, one by a function of the place is not (Table 78).
+#[test]
+fn test_a_shading_pattern_is_as_smooth_as_its_shading() {
+    let dict = |pairs: Vec<(&str, Object)>| -> Object {
+        Object::Dictionary(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    };
+    let shading = |kind: i64| {
+        let blend = dict(vec![("FunctionType", Object::Integer(2))]);
+        dict(vec![("ShadingType", Object::Integer(kind)), ("Function", blend)])
+    };
+    let pattern = |kind: i64, shading: Object| {
+        dict(vec![("PatternType", Object::Integer(kind)), ("Shading", shading)])
+    };
+    let patterns = dict(vec![
+        ("Axial", pattern(2, shading(2))),
+        ("ByPlace", pattern(2, shading(1))),
+        ("Tiling", pattern(1, shading(2))),
+    ]);
+    let resources = dict(vec![("Pattern", patterns)]);
+    let read = PaintResources::from_resources(&resources, &|o| Some(o.clone()));
+    assert_eq!(read.smooth_patterns, std::collections::HashSet::from(["Axial".to_string()]));
+}
+
+/// The pen of a graphics state dictionary (Table 58), its values given as
+/// objects of their own or not.
+#[test]
+fn test_the_pen_of_a_graphics_state_dictionary_is_read() {
+    let dict = |pairs: Vec<(&str, Object)>| -> Object {
+        Object::Dictionary(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    };
+    let load = |o: &Object| match o.as_reference()?.id {
+        7 => Some(Object::Integer(40)),
+        _ => None,
+    };
+    let forty = Object::Reference(crate::object::ObjectRef { id: 7, gen: 0 });
+    let dashes = Object::Array(vec![
+        Object::Array(vec![Object::Integer(4), Object::Integer(2)]),
+        Object::Integer(0),
+    ]);
+    let states = dict(vec![
+        (
+            "Pen",
+            dict(vec![
+                ("LW", forty),
+                ("LJ", Object::Integer(1)),
+                ("ML", Object::Real(3.0)),
+                ("D", dashes),
+            ]),
+        ),
+        ("Other", dict(vec![("CA", Object::Real(0.5))])),
+    ]);
+    let read = PaintResources::from_resources(&dict(vec![("ExtGState", states)]), &load);
+    let pen = PenChange {
+        width: Some(40.0),
+        is_mitered: Some(false),
+        miter_limit: Some(3.0),
+        is_dashed: Some(true),
+    };
+    assert_eq!(read.pens, HashMap::from([("Pen".to_string(), pen)]));
+}
+
+/// Outlines in the path of a box are holes in it, or shapes beside it: the
+/// fill is a uniform block only when the path is the box alone, and upright.
+#[test]
+fn test_only_a_path_that_is_one_upright_box_is_a_plain_cover() {
+    let shaped = [
+        format!("0 0 300 300 re {OUTLINE}"),
+        format!("{OUTLINE} 0 0 300 300 re"),
+        "0 0 300 300 re 110 110 m 110 140 140 140 140 110 c h".to_string(),
+        "0 0 300 300 re 110 110 m 140 140 140 110 v h".to_string(),
+        "0 0 300 300 re 110 110 m 140 140 140 110 y h".to_string(),
+        "0 0 300 300 re 110 110 20 20 re".to_string(),
+        "1 1 -1 1 125 -100 cm 0 0 200 200 re".to_string(),
+    ];
+    for path in shaped {
+        for paint in ["f", "f*"] {
+            let doc = format!("0 g {path} {paint}\n");
+            assert!(!redacts(doc.as_bytes()), "{doc}");
+        }
+    }
+    for path in [
+        "0 0 300 300 re",
+        "0 1 -1 0 300 0 cm 0 0 300 300 re",
+        "0 0 m 300 0 l 300 300 l 0 300 l h",
+    ] {
+        let doc = format!("0 g {path} f\n");
+        assert!(redacts(doc.as_bytes()), "{doc}");
+    }
+}
+
+/// A curve whose control points are the corners of a box fills less than it.
+/// Once it is painted, or ended, the path after it is looked at alone.
+#[test]
+fn test_a_curve_through_the_corners_of_a_box_is_no_plain_cover() {
+    for curve in [
+        "0 0 m 0 300 300 300 300 0 c",
+        "0 0 m 0 300 l 300 300 300 0 v",
+        "0 0 m 0 300 l 300 300 300 0 y",
+    ] {
+        assert!(!redacts(format!("0 g {curve} f\n").as_bytes()), "{curve}");
+        assert!(redacts(format!("0 g {curve} n\n").as_bytes()), "{curve}");
+        let after = format!("0 g q 1 0 0 1 900 900 cm {curve} f Q 0 0 300 300 re f\n");
+        assert!(redacts(after.as_bytes()), "{after}");
+    }
+}
+
+/// A curve is looked for as far as its control points reach.
+#[test]
+fn test_a_curve_that_reaches_the_region_is_found() {
+    for (curve, reaches) in [
+        ("0 0 m 120 120 0 90 0 90 c", true),
+        ("0 0 m 0 90 120 120 0 90 c", true),
+        ("0 0 m 0 90 0 90 120 120 c", true),
+        ("0 0 m 120 120 0 90 v", true),
+        ("0 0 m 0 90 120 120 v", true),
+        ("0 0 m 120 120 0 90 y", true),
+        ("0 0 m 0 90 120 120 y", true),
+        ("0 0 m 90 0 90 90 0 90 c", false),
+        ("0 0 m 90 0 90 90 v", false),
+        ("0 0 m 90 0 90 90 y", false),
+    ] {
+        assert_eq!(redacts(format!("{curve} f\n").as_bytes()), !reaches, "{curve}");
+    }
+}
+
+/// `h` joins the last line of a path to its first: an open corner has no tip,
+/// and closed by `h`, `s` or `b` it has one that reaches into the region.
+#[test]
+fn test_closing_a_path_adds_the_tip_at_its_start() {
+    let corner = "90 90 m 40 95 l 40 85 l";
+    assert!(redacts(format!("6 w {corner} S\n").as_bytes()));
+    for closed in ["h S", "s", "b", "b*"] {
+        assert!(!redacts(format!("6 w {corner} {closed}\n").as_bytes()), "{closed}");
+    }
+}
+
+/// The join and the miter limit of a graphics state are used, and what one
+/// leaves out stays.
+#[test]
+fn test_a_graphics_state_changes_only_what_it_gives() {
+    let corner = |state: &str| format!("8 w 0 j {state} 40 100 m 85 105 l 40 110 l S\n");
+    for (state, reaches) in [
+        ("", true),
+        ("/Other gs", true),
+        ("/Beveled gs", false),
+        ("/Beveled gs /Other gs", false),
+        ("/Blunt gs", false),
+        ("/Blunt gs /Other gs", false),
+        ("/Blunt gs 10 M", true),
+    ] {
+        assert_eq!(redacts_with(corner(state).as_bytes(), &Painted), !reaches, "{state}");
+    }
 }
 
 /// Exponential functions, alone or stitched a few at a time, make a

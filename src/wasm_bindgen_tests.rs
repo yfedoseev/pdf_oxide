@@ -1144,3 +1144,30 @@ fn test_split_by_bookmarks_returns_uint8_arrays() {
         assert!(pair.get(1).is_instance_of::<js_sys::Uint8Array>());
     }
 }
+
+// ============================================================================
+// streamingTable — a refused row
+// ============================================================================
+
+/// A row the table refuses, here a cell over more rows than `maxRowspan`, is an
+/// error of `done()`, not a row missing from the PDF.
+#[wasm_bindgen_test]
+fn test_a_streamed_row_the_table_cannot_take_fails_the_page() {
+    let commit = |span: usize| {
+        let mut builder = WasmDocumentBuilder::new();
+        let mut page = builder.letter_page().unwrap();
+        page.font("Helvetica".to_string(), 10.0).unwrap();
+        page.at(72.0, 720.0).unwrap();
+        let spec = r#"{"columns": [{"header": "A", "width": 50}], "maxRowspan": 2}"#;
+        let mut table = page
+            .streaming_table(js_sys::JSON::parse(spec).unwrap())
+            .unwrap();
+        let row = js_sys::JSON::parse(&format!(r#"[["alpha", {span}]]"#)).unwrap();
+        table.push_row_span(row).unwrap();
+        table.finish().unwrap();
+        page.done(&mut builder)
+    };
+    assert!(commit(2).is_ok());
+    let error = commit(3).unwrap_err();
+    assert!(error.is_instance_of::<js_sys::Error>());
+}

@@ -258,6 +258,24 @@ fn test_auto_sized_value_fits_the_width_of_its_box() {
     );
 }
 
+/// A size of 0 fills the box: the widest cell of a comb field (`/Ff` bit 25),
+/// the box less its padding for a line, and the height where that is less.
+#[test]
+fn test_an_auto_size_fills_the_cell_or_the_line() {
+    // Helvetica: `W` is 0.944 em wide.
+    for (entries, value, expected) in [
+        ("/Rect [100 700 160 750] /Ff 16777216 /MaxLen 6", "WIW", (10.0 - 2.0) / 0.944),
+        ("/Rect [100 700 160 750]", "WWW", (60.0 - 4.0) / (3.0 * 0.944)),
+        ("/Rect [100 700 160 720]", "W", 20.0 * 0.66),
+    ] {
+        let entries = format!("{entries} /DA (/Helv 0 Tf 0 g)");
+        let (_, content) = fill(&entries, value).ap.expect("an appearance");
+        let head = content.split(" Tf").next().unwrap();
+        let size: f64 = head.split_whitespace().last().unwrap().parse().unwrap();
+        assert!((size - expected).abs() < 0.05, "{entries}: {size}, not {expected}");
+    }
+}
+
 #[test]
 fn test_rotated_widget_gets_a_rotated_appearance() {
     let (dict, _) = fill("/Rect [100 600 120 700] /DA (/Helv 12 Tf 0 g) /MK << /R 90 >>", "Up")

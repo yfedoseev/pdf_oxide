@@ -19,7 +19,8 @@ fn test_a_pdf_date_is_parsed() {
     assert_eq!((short.month, short.day, short.hour), (1, 1, 0));
     assert_eq!(short.offset_minutes, None);
 
-    assert_eq!(PdfDate::parse("D:20240115Z").unwrap().to_string(), "D:20240115000000Z");
+    assert_eq!(PdfDate::parse("D:2024011500Z").unwrap().to_string(), "D:20240115000000Z");
+    assert!(PdfDate::parse("D:20240115Z").is_none(), "a zone without an hour");
     assert!(PdfDate::parse("yesterday").is_none());
     assert!(PdfDate::parse("D:20241315").is_none(), "month 13");
 }

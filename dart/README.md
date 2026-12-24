@@ -18,7 +18,7 @@ dart pub add pdf_oxide
 ```yaml
 # or in pubspec.yaml
 dependencies:
-  pdf_oxide: ^0.3.81
+  pdf_oxide: ^0.3.82
 ```
 
 The package is pure Dart; the native `libpdf_oxide.{so,dylib,dll}` is not

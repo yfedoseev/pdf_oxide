@@ -61,15 +61,9 @@ runs:
         # The Rust staticlib references its symbols but does not bundle them.
         # Use lib.exe to merge so node-gyp/MSBuild can resolve them.
         $target = "$env:INPUT_TARGET"
-        $fipsLib = Get-ChildItem -Recurse `
-            -Path "target\$target\release\build" `
-            -Filter "aws_lc_fips_*_crypto.lib" `
-            -ErrorAction SilentlyContinue |
-          Select-Object -First 1 -ExpandProperty FullName
-        if (-not $fipsLib) {
-          Write-Host "aws_lc_fips_*_crypto.lib not found under target\$target\release\build; skipping merge"
-          exit 0
-        }
+        $fipsLib = python scripts/check_fips_library.py "target\$target\release\build" lib
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $fipsLib = (Resolve-Path $fipsLib).Path
         Write-Host "Merging FIPS lib: $fipsLib"
         $libExe = Get-ChildItem -Recurse `
             -Path "C:\Program Files\Microsoft Visual Studio" `

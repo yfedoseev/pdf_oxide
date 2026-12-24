@@ -2,10 +2,10 @@ use super::*;
 
 #[test]
 fn test_xml_escape() {
-    assert_eq!(xml_escape("Hello"), "Hello");
-    assert_eq!(xml_escape("<script>"), "&lt;script&gt;");
-    assert_eq!(xml_escape("a&b"), "a&amp;b");
-    assert_eq!(xml_escape("\"quoted\""), "&quot;quoted&quot;");
+    assert_eq!(crate::utils::escape_xml("Hello"), "Hello");
+    assert_eq!(crate::utils::escape_xml("<script>"), "&lt;script&gt;");
+    assert_eq!(crate::utils::escape_xml("a&b"), "a&amp;b");
+    assert_eq!(crate::utils::escape_xml("\"quoted\""), "&quot;quoted&quot;");
 }
 
 #[test]
@@ -74,4 +74,45 @@ fn test_xfdf_hierarchical_field() {
     assert!(xml.contains("<value>123 Main St</value>"));
     assert!(xml.contains("<field name=\"city\">"));
     assert!(xml.contains("<value>Anytown</value>"));
+}
+
+#[test]
+fn test_a_control_character_in_a_value_leaves_the_xfdf_well_formed() {
+    let mut writer = XfdfWriter::new();
+    writer.add_fdf_field(FdfField::new("a", FdfValue::Text("x\u{1}y".into())));
+    let expected = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xfdf xmlns="http://ns.adobe.com/xfdf/" xml:space="preserve">
+  <fields>
+    <field name="a">
+      <value>x�y</value>
+    </field>
+  </fields>
+</xfdf>
+"#;
+    assert_eq!(writer.to_xml(), expected);
+}
+
+/// A name or a choice may hold a character that is markup in XML. Each choice
+/// of a list is a value of its own.
+#[test]
+fn test_names_and_choices_are_escaped() {
+    let mut writer = XfdfWriter::new();
+    writer.add_fdf_field(FdfField::new("a", FdfValue::Name("R&D".into())));
+    let choices = ["<5, a", "", "\u{1}"].map(String::from).to_vec();
+    writer.add_fdf_field(FdfField::new("b", FdfValue::Array(choices)));
+    let expected = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xfdf xmlns="http://ns.adobe.com/xfdf/" xml:space="preserve">
+  <fields>
+    <field name="a">
+      <value>R&amp;D</value>
+    </field>
+    <field name="b">
+      <value>&lt;5, a</value>
+      <value></value>
+      <value>�</value>
+    </field>
+  </fields>
+</xfdf>
+"#;
+    assert_eq!(writer.to_xml(), expected);
 }

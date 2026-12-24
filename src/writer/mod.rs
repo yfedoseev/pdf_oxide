@@ -46,6 +46,7 @@
 
 mod acroform;
 mod annotation_builder;
+mod annotation_edit;
 mod appearance_stream;
 pub mod barcode;
 mod content_stream;
@@ -74,6 +75,7 @@ mod page_template;
 mod pattern;
 mod pdf_writer;
 mod richmedia;
+mod running_text;
 mod screen;
 mod shading;
 mod shape_annotations;
@@ -107,7 +109,7 @@ pub use content_stream::{
 // registration keys off the exact name the content-stream writer emits.
 pub(crate) use content_stream::map_base14_font_name;
 pub use document_builder::{
-    DocumentBuilder, DocumentMetadata, FluentPageBuilder, LineStyle, ListStyle, PageSize,
+    DocumentBuilder, DocumentMetadata, FluentPageBuilder, LineStyle, ListStyle, PageSize, TabOrder,
     TextAlign, TextConfig, TextRun, TextRunStyle,
 };
 pub use embedded_files::{AFRelationship, EmbeddedFile, EmbeddedFilesBuilder};

@@ -16,6 +16,7 @@
 //! default namespace with no prefix (`<title xmlns="…dc…">`) is not matched;
 //! such a property is added again in a description of its own.
 
+use crate::utils::escape_xml;
 use std::collections::HashSet;
 
 /// The `/Info` values a save carries into the XMP packet, each `None` when
@@ -28,15 +29,6 @@ pub(crate) struct XmpUpdate<'a> {
     pub creator: Option<&'a str>,
     pub producer: Option<&'a str>,
     pub date: &'a str,
-}
-
-/// XML-escape a property value.
-fn escape(v: &str) -> String {
-    v.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
 }
 
 const DC: &str = "http://purl.org/dc/elements/1.1/";
@@ -261,7 +253,7 @@ pub(crate) fn try_sync_xmp(xml: &str, update: &XmpUpdate) -> Option<String> {
             uri,
             usual,
             local,
-            value: escape(v),
+            value: escape_xml(v),
             container,
         })
     };

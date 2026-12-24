@@ -31,7 +31,7 @@ pub fn handle_message(line: &str, root: Option<&Path>) -> Option<String> {
         "initialize" => handle_initialize(),
         "ping" => Ok(json!({})),
         "tools/list" => handle_tools_list(),
-        "tools/call" => handle_tools_call(&msg, root),
+        "tools/call" => reporting_panics(|| handle_tools_call(&msg, root)),
         _ => Err((-32601, format!("Method not found: {method}"))),
     };
 
@@ -43,6 +43,17 @@ pub fn handle_message(line: &str, root: Option<&Path>) -> Option<String> {
     };
 
     Some(resp.to_string())
+}
+
+/// `call`, with a panic turned into an internal error (JSON-RPC 2.0 §5.1): one
+/// file that cannot be read must not end the server for every other request.
+/// The panic's message has gone to standard error.
+fn reporting_panics(
+    call: impl FnOnce() -> Result<Value, (i32, String)>,
+) -> Result<Value, (i32, String)> {
+    // Each call opens its own document, so nothing half-changed is seen again.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
+        .unwrap_or_else(|_| Err((-32603, "Internal error: the call failed unexpectedly".into())))
 }
 
 fn handle_initialize() -> Result<Value, (i32, String)> {
@@ -329,5 +340,17 @@ mod tests {
         let resp = parse_response(r#"{"jsonrpc":"2.0","id":99,"method":"ping"}"#);
         assert_eq!(resp["jsonrpc"], "2.0");
         assert_eq!(resp["id"], 99);
+    }
+
+    /// A tool that panics answers with an error (JSON-RPC 2.0 §5.1) instead of
+    /// ending the server; a call that returns is passed on as it is.
+    #[test]
+    fn test_a_panic_in_a_tool_is_an_internal_error() {
+        // The client is told that the tool failed, and not what the panic said.
+        let failed = Err((-32603, "Internal error: the call failed unexpectedly".to_string()));
+        assert_eq!(reporting_panics(|| panic!("secret detail")), failed);
+        assert_eq!(reporting_panics(|| Ok(json!(7))), Ok(json!(7)));
+        let refused = || Err((-32602, "refused".to_string()));
+        assert_eq!(reporting_panics(refused), refused());
     }
 }

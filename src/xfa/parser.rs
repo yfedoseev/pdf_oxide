@@ -19,6 +19,7 @@
 //! - Does NOT support complex layouts (tables, grids)
 
 use crate::error::{Error, Result};
+use crate::fdf::reader::NameBudget;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::collections::HashMap;
@@ -27,6 +28,21 @@ use std::collections::HashMap;
 const LETTER_WIDTH: f32 = 612.0;
 /// US Letter page height in points (11 inches × 72 points/inch).
 const LETTER_HEIGHT: f32 = 792.0;
+
+/// How deep the elements of a packet may nest before it is refused.
+const MAX_ELEMENT_DEPTH: usize = 256;
+
+/// The bytes of binding paths any form may have, whatever its size. A cell of
+/// a table is a few bytes of XML, `<a>1</a>`, under a path of a hundred, so an
+/// ordinary form of a few thousand rows is past a multiple of its size.
+const BINDING_BYTES_FLOOR: usize = 64 * 1024 * 1024;
+
+fn check_depth(open_elements: usize) -> Result<()> {
+    if open_elements > MAX_ELEMENT_DEPTH {
+        return Err(Error::InvalidPdf("XFA elements nest too deeply".into()));
+    }
+    Ok(())
+}
 
 /// XFA field type extracted from template.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,6 +335,7 @@ impl XfaParser {
         let mut current_group: Option<XfaField> = None;
         let mut current_option_text = String::new();
         let mut current_option_value = String::new();
+        let mut budget = NameBudget::with_floor(xml.len(), BINDING_BYTES_FLOOR);
 
         loop {
             let event = reader.read_event();
@@ -382,6 +399,8 @@ impl XfaParser {
                             }
                             binding.push_str(&format!("{}[0]", name));
 
+                            budget.take(&binding, 0)?;
+
                             let mut field = XfaField::new(&name, binding);
 
                             // Get dimensions from attributes
@@ -410,6 +429,7 @@ impl XfaParser {
                                 binding.push('.');
                             }
                             binding.push_str(&format!("{name}[0]"));
+                            budget.take(&binding, 0)?;
                             let mut group = XfaField::new(&name, binding);
                             group.field_type = XfaFieldType::RadioGroup;
                             let (ox, oy) = offsets.last().copied().unwrap_or((0.0, 0.0));
@@ -457,6 +477,7 @@ impl XfaParser {
                     // An empty element has no end tag to pop it.
                     if !is_empty {
                         self.context_stack.push(local_name);
+                        check_depth(self.context_stack.len())?;
                     }
                 },
                 Ok(Event::Text(e)) => {
@@ -589,6 +610,7 @@ impl XfaParser {
         // repeating section keeps each row; one count map per open element.
         let mut sibling_counts: Vec<HashMap<String, usize>> = vec![HashMap::new()];
         let is_wrapper = |n: &str| n == "xfa" || n == "datasets" || n == "data";
+        let mut budget = NameBudget::with_floor(xml.len(), BINDING_BYTES_FLOOR);
 
         loop {
             match reader.read_event() {
@@ -602,6 +624,7 @@ impl XfaParser {
                         path_stack.push(format!("{local_name}[{index}]"));
                         *index += 1;
                         sibling_counts.push(HashMap::new());
+                        check_depth(path_stack.len())?;
                     }
                 },
                 Ok(Event::Empty(ref e)) => {
@@ -624,6 +647,7 @@ impl XfaParser {
                         // Store value if we have text
                         if !current_text.is_empty() && !path_stack.is_empty() {
                             let binding = path_stack.join(".");
+                            budget.take(&binding, current_text.len())?;
                             self.form
                                 .dataset_values
                                 .insert(binding, current_text.clone());
@@ -646,28 +670,16 @@ impl XfaParser {
 
     /// Apply dataset values to fields.
     fn apply_dataset_values(&mut self) {
-        for field in &mut self.form.fields {
-            // Try exact binding match
-            if let Some(value) = self.form.dataset_values.get(&field.binding) {
+        let values = &self.form.dataset_values;
+        let by_name = values_by_name(values);
+        let pages = self.form.pages.iter_mut().flat_map(|page| &mut page.fields);
+        for field in self.form.fields.iter_mut().chain(pages) {
+            let value = values.get(&field.binding).or_else(|| {
+                let (_, value) = by_name.get(format!("{}[0]", field.name).as_str())?;
+                Some(*value)
+            });
+            if let Some(value) = value {
                 field.value = Some(value.clone());
-            } else if let Some(value) =
-                partial_binding_match(&self.form.dataset_values, &field.name)
-            {
-                // Partial match (XFA bindings can be complex)
-                field.value = Some(value.clone());
-            }
-        }
-
-        // Also update page field values
-        for page in &mut self.form.pages {
-            for field in &mut page.fields {
-                if let Some(value) = self.form.dataset_values.get(&field.binding) {
-                    field.value = Some(value.clone());
-                } else if let Some(value) =
-                    partial_binding_match(&self.form.dataset_values, &field.name)
-                {
-                    field.value = Some(value.clone());
-                }
             }
         }
     }
@@ -713,7 +725,7 @@ fn element_span(xml: &str, local: &str) -> Option<std::ops::Range<usize>> {
     while let Some(rel) = xml[from..].find('<') {
         let start = from + rel;
         let name_end = xml[start + 1..]
-            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '/'))
             .map(|n| start + 1 + n)?;
         let qname = &xml[start + 1..name_end];
         let local_of = qname.rsplit(':').next().unwrap_or(qname);
@@ -733,21 +745,29 @@ pub fn is_xfa_data(data: &[u8]) -> bool {
     s.contains("<template") || s.contains("<xfa:") || s.contains("<xdp:xdp")
 }
 
-/// The dataset value for a field whose binding has no exact entry: one whose
-/// binding ends in `.<name>[0]`. When several do, the smallest binding path
-/// wins, a fixed choice. The first one met in the map's hash order was a
-/// different one on each run, so two parses of one form could fill the field
-/// differently.
-fn partial_binding_match<'a>(
-    values: &'a HashMap<String, String>,
-    field_name: &str,
-) -> Option<&'a String> {
-    let suffix = format!(".{field_name}[0]");
-    values
-        .iter()
-        .filter(|(binding, _)| binding.ends_with(&suffix))
-        .min_by(|a, b| a.0.cmp(b.0))
-        .map(|(_, value)| value)
+/// The dataset values by the last part of their binding, `name[index]`, for a
+/// field whose binding has no exact entry. Each stands with its binding: when
+/// several end alike, the smallest binding path wins, a fixed choice. The
+/// first one met in the map's hash order was a different one on each run, so
+/// two parses of one form could fill the field differently.
+fn values_by_name(values: &HashMap<String, String>) -> HashMap<&str, (&str, &String)> {
+    let mut by_name: HashMap<&str, (&str, &String)> = HashMap::new();
+    #[expect(
+        clippy::iter_over_hash_type,
+        reason = "the smallest binding is kept, in whatever order they come"
+    )]
+    for (binding, value) in values {
+        // A name may hold dots of its own: `a.b[0]` ends in the parts `b[0]`
+        // and, after the element before it, `a.b[0]`.
+        let whole = binding.rsplit_once("].");
+        for (_, name) in whole.into_iter().chain(binding.rsplit_once('.')) {
+            let entry = by_name.entry(name).or_insert((binding, value));
+            if binding.as_str() < entry.0 {
+                *entry = (binding, value);
+            }
+        }
+    }
+    by_name
 }
 
 #[cfg(test)]

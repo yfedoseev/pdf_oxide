@@ -11999,7 +11999,11 @@ pub extern "C" fn pdf_oxide_path_list_free(handle: *mut FfiPathList) {
 
 use crate::extractors::PageLabelExtractor;
 
-/// Get page labels as JSON: [{"start":0,"prefix":"","style":"Decimal","first":1}, ...]
+/// The label of every page as JSON, in page order: `[{"page":0,"label":"i"}, ...]`
+/// (ISO 32000-1:2008 §12.4.2).
+///
+/// Returns a `malloc`'d string (free with `free_string`), or `NULL` with
+/// `*error_code` set when the labels or the page count cannot be read.
 #[no_mangle]
 pub extern "C" fn pdf_document_get_page_labels(
     handle: *mut PdfDocument,
@@ -12011,17 +12015,16 @@ pub extern "C" fn pdf_document_get_page_labels(
             return ptr::null_mut();
         }
         let doc = handle_ref(handle);
-        match PageLabelExtractor::extract(doc) {
-            Ok(ranges) => {
-                let page_count = doc.page_count().unwrap_or(0);
-                let labels = PageLabelExtractor::get_all_labels(&ranges, page_count);
-                let json: Vec<serde_json::Value> = labels
+        let labels = PageLabelExtractor::extract(doc)
+            .and_then(|ranges| Ok(PageLabelExtractor::get_all_labels(&ranges, doc.page_count()?)));
+        match labels {
+            Ok(labels) => {
+                let pages = labels
                     .iter()
                     .enumerate()
-                    .map(|(i, l)| serde_json::json!({ "page": i, "label": l }))
-                    .collect();
+                    .map(|(page, label)| serde_json::json!({ "page": page, "label": label }));
                 set_error(error_code, ERR_SUCCESS);
-                to_c_string(&serde_json::Value::from(json).to_string())
+                to_c_string(&serde_json::Value::from_iter(pages).to_string())
             },
             Err(e) => {
                 set_error(error_code, classify_error(&e));
@@ -16188,7 +16191,7 @@ fn commit_page(page: &mut FfiPageBuilder, error_code: *mut i32) -> i32 {
             },
             FfiPageOp::StreamingTableRow(cells) => {
                 if let Some(st) = streaming_opt.as_mut() {
-                    let _ = st.push_row(|r| {
+                    let pushed = st.push_row(|r| {
                         for (text, span) in cells {
                             if span > 1 {
                                 r.span_cell(text, span);
@@ -16197,6 +16200,10 @@ fn commit_page(page: &mut FfiPageBuilder, error_code: *mut i32) -> i32 {
                             }
                         }
                     });
+                    if let Err(e) = pushed {
+                        set_error(error_code, classify_error(&e));
+                        return -1;
+                    }
                 } else {
                     set_error(error_code, ERR_INVALID_ARG);
                     return -1;

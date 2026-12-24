@@ -866,3 +866,25 @@ fn test_a_unicode_cmap_keeps_its_private_use_codepoints() {
         "a (3,1) cmap's U+F02B is a deliberate PUA assignment, not an offset"
     );
 }
+
+/// The subtable chosen is read where its record says, not where the records
+/// end: the Unicode one may stand after another.
+#[test]
+fn test_the_chosen_subtable_is_read_at_its_offset() {
+    let (symbol, unicode) = (fmt4_subtable(&[(0xF041, 7)]), fmt4_subtable(&[(0x42, 9)]));
+    let first = 4 + 2 * 8;
+    let mut cmap = Vec::new();
+    cmap.write_u16::<BigEndian>(0).unwrap(); // version
+    cmap.write_u16::<BigEndian>(2).unwrap(); // numTables
+    for (encoding, offset) in [(0u16, first), (1, first + symbol.len())] {
+        cmap.write_u16::<BigEndian>(3).unwrap();
+        cmap.write_u16::<BigEndian>(encoding).unwrap();
+        cmap.write_u32::<BigEndian>(offset as u32).unwrap();
+    }
+    cmap.extend(symbol);
+    cmap.extend(unicode);
+    let font = assemble(vec![(u32::from_be_bytes(*b"cmap"), cmap)]);
+    let map = TrueTypeCMap::from_font_data(&font).unwrap();
+    assert_eq!(map.get_unicode(9), Some('B'));
+    assert_eq!(map.get_unicode(7), None);
+}

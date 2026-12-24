@@ -161,26 +161,31 @@ const NAME_BYTES_FLOOR: usize = 64 * 1024;
 /// What visiting one field costs before its name and value.
 const VISIT_COST: usize = 32;
 
-struct NameBudget(usize);
+pub(crate) struct NameBudget(usize);
 
 impl NameBudget {
-    fn for_input(len: usize) -> Self {
+    pub(crate) fn for_input(len: usize) -> Self {
+        Self::with_floor(len, NAME_BYTES_FLOOR)
+    }
+
+    /// The budget for `len` bytes of input, with a `floor` of its own.
+    pub(crate) fn with_floor(len: usize, floor: usize) -> Self {
         Self(
             len.saturating_mul(NAME_BYTES_PER_INPUT_BYTE)
-                .saturating_add(NAME_BYTES_FLOOR),
+                .saturating_add(floor),
         )
     }
 
     /// Charge a visited field: its name, a fixed cost so that empty names are
     /// not free, and the size of the value it carries. The same object reached
     /// through many references is charged each time it is read.
-    fn take(&mut self, name: &str, value_bytes: usize) -> Result<()> {
+    pub(crate) fn take(&mut self, name: &str, value_bytes: usize) -> Result<()> {
         let cost = name
             .len()
             .saturating_add(value_bytes)
             .saturating_add(VISIT_COST);
         self.0 = self.0.checked_sub(cost).ok_or_else(|| {
-            Error::InvalidPdf("the form-data file's fields are larger than the file allows".into())
+            Error::InvalidPdf("the form data's fields are larger than its size allows".into())
         })?;
         Ok(())
     }

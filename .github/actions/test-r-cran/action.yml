@@ -7,7 +7,7 @@ runs:
   using: composite
   steps:
     - name: Set up R
-      uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+      uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
       with:
         r-version: 'release'
         use-public-rspm: true
@@ -15,7 +15,7 @@ runs:
     # CRAN's check machines have pandoc; without it the check notes that
     # README.md and NEWS.md went unchecked, and any note fails this job.
     - name: Set up pandoc
-      uses: r-lib/actions/setup-pandoc@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+      uses: r-lib/actions/setup-pandoc@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
 
     - name: Install R deps
       shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}

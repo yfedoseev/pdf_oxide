@@ -499,3 +499,21 @@ fn test_editor_changing_a_free_texts_contents_removes_its_rich_text() {
     assert!(!raw.contains_key("AP"), "{raw:?}");
     assert_eq!(annot.contents.as_deref(), Some("changed"));
 }
+
+/// So does the rich text of one that is new.
+#[test]
+fn test_changing_the_contents_of_a_new_free_text_drops_its_rich_text() {
+    use pdf_oxide::geometry::Rect;
+    use pdf_oxide::writer::FreeTextAnnotation;
+    let mut editor = DocumentEditor::from_bytes(page_with_annotations("", &[])).unwrap();
+    let mut page = editor.get_page(0).unwrap();
+    let note = FreeTextAnnotation::new(Rect::new(10.0, 10.0, 80.0, 20.0), "one")
+        .with_rich_text("<body><p>one</p></body>");
+    page.add_annotation(note);
+    page.annotation_mut(0).unwrap().set_contents("changed");
+    editor.save_page(page).unwrap();
+    let doc = PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
+    let annot = &doc.get_annotations(0).unwrap()[0];
+    assert_eq!(annot.contents.as_deref(), Some("changed"));
+    assert!(!annot.raw_dict.as_ref().unwrap().contains_key("RC"));
+}

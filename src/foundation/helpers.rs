@@ -615,3 +615,28 @@ pub const SCRIPT_MIN_SIZE_RATIO: f32 = 0.5;
 pub(crate) fn is_blank(text: &str) -> bool {
     text.chars().all(char::is_whitespace)
 }
+
+/// Escape special XML characters, and replace the characters XML 1.0 cannot
+/// carry at all.
+///
+/// The `Char` production of XML 1.0 (§2.2) excludes the C0 controls other
+/// than tab, line feed and carriage return, and U+FFFE/U+FFFF; not even a
+/// character reference may name them, so a value holding one makes the whole
+/// document malformed. They are written as U+FFFD, which keeps it parseable
+/// and leaves the substitution visible.
+pub(crate) fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(c),
+            c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => out.push('\u{FFFD}'),
+            c => out.push(c),
+        }
+    }
+    out
+}

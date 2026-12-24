@@ -154,3 +154,140 @@ fn test_get_page_inks_handles_self_referential_pattern_cs() {
     let inks = doc.get_page_inks(0).expect("page-inks walk must not panic");
     assert!(inks.is_empty(), "self-cycle yields no plates");
 }
+
+/// A one-page file whose resources are `/Font 4 0 R /Shading << >>`, with
+/// `objects` from object 4 on.
+fn page_with_fonts(objects: &[String]) -> PdfDocument {
+    let mut all = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] \
+         /Resources << /Font 4 0 R /Shading << >> >> >>"
+            .to_string(),
+    ];
+    all.extend_from_slice(objects);
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut entries = "0000000000 65535 f \n".to_string();
+    for (i, object) in all.iter().enumerate() {
+        entries.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.extend(format!("{} 0 obj\n{object}\nendobj\n", i + 1).into_bytes());
+    }
+    let (at, size) = (pdf.len(), all.len() + 1);
+    let end = format!(
+        "xref\n0 {size}\n{entries}trailer\n<< /Size {size} /Root 1 0 R >>\n\
+         startxref\n{at}\n%%EOF\n"
+    );
+    pdf.extend(end.into_bytes());
+    PdfDocument::from_bytes(pdf).unwrap()
+}
+
+fn walked(objects: &[String]) -> InksFound {
+    page_with_fonts(objects).find_page_inks(0).unwrap()
+}
+
+fn glyph(content: &str) -> String {
+    format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len())
+}
+
+/// `count` entries with names of their own, each for what `value` gives.
+fn entries(count: usize, value: impl Fn(usize) -> String) -> String {
+    (0..count).map(|i| format!("/N{i} {} ", value(i))).collect()
+}
+
+fn drawn_font(rest: &str, glyphs: &str) -> String {
+    format!("<< /Subtype /Type3 {rest} /CharProcs << {glyphs}>> >>")
+}
+
+/// Each glyph is read once however many names it has, and no more of them than
+/// a real page can hold.
+#[test]
+fn test_the_glyphs_read_for_the_inks_of_a_page_are_bounded() {
+    let shared = |_| "6 0 R".to_string();
+    let each = |i| format!("{} 0 R", 6 + i);
+    let one_glyph = [
+        format!("<< {}>>", entries(300, |_| "5 0 R".to_string())),
+        drawn_font("", &entries(300, shared)),
+        glyph("q Q"),
+    ];
+    assert_eq!(walked(&one_glyph).glyphs_read, 1);
+
+    let count = MAX_GLYPHS_READ_FOR_INKS + 1;
+    let mut many = vec![
+        "<< /F 5 0 R >>".to_string(),
+        drawn_font("", &entries(count, each)),
+    ];
+    many.extend((0..count).map(|_| glyph("")));
+    assert_eq!(walked(&many).glyphs_read, MAX_GLYPHS_READ_FOR_INKS);
+
+    let mebibyte = 1 << 20;
+    let mut large = vec![
+        "<< /F 5 0 R >>".to_string(),
+        drawn_font("", &entries(20, each)),
+    ];
+    large.extend((0..20).map(|_| glyph(&" ".repeat(mebibyte + 1))));
+    assert_eq!(walked(&large).glyphs_read, MAX_GLYPH_BYTES_READ_FOR_INKS / mebibyte);
+}
+
+/// What is shared by many fonts or glyphs is gone through for each of them, and
+/// counted each time, so that the sizes of a file do not multiply.
+#[test]
+fn test_the_entries_read_for_the_inks_of_a_page_are_bounded() {
+    let own = drawn_font("/Resources << /Font 4 0 R >>", "");
+    let fonts = |count| format!("<< {}>>", entries(count, |_| "<< /Subtype /Type3 >>".to_string()));
+    let many_names = entries(3_000, |_| "0".to_string());
+    let charprocs = "<< /Subtype /Type3 /CharProcs 5 0 R >>".to_string();
+    let inks: String = (0..3_000).map(|i| format!("/Ink{i} ")).collect();
+    let shading = format!("<< /ColorSpace [/DeviceN [{inks}] /DeviceGray null] >>");
+    let shadings = format!("/Resources << /Shading << /S {shading} >> >>");
+    let past = MAX_ENTRIES_READ_FOR_INKS + 1;
+    for (what, objects) in [
+        ("two fonts that lead to themselves", vec![format!("<< /A {own} /B {own} >>")]),
+        (
+            "one large dictionary of glyphs",
+            vec![
+                format!("<< {}>>", entries(3_000, |_| charprocs.clone())),
+                format!("<< {many_names}>>"),
+            ],
+        ),
+        (
+            "one shading of many patterns",
+            [
+                vec!["<< /F 5 0 R >>".to_string()],
+                vec![drawn_font(
+                    &format!(
+                        "/Resources << /Pattern << {}>> >>",
+                        entries(3_000, |_| "<< /Shading 6 0 R >>".to_string())
+                    ),
+                    "/a 7 0 R ",
+                )],
+                vec![format!(
+                    "<< /ColorSpace [/DeviceN 8 0 R /DeviceGray null] {many_names}>>"
+                )],
+                vec![glyph(
+                    &(0..3_000)
+                        .map(|i| format!("/N{i} scn "))
+                        .collect::<String>(),
+                )],
+                vec![format!("[{inks}]")],
+            ]
+            .concat(),
+        ),
+        (
+            "one large shading",
+            [
+                vec!["<< /F 5 0 R >>".to_string()],
+                vec![drawn_font(
+                    &shadings,
+                    &entries(3_000, |i| format!("{} 0 R", 6 + i)),
+                )],
+                (0..3_000).map(|_| glyph("/S sh")).collect(),
+            ]
+            .concat(),
+        ),
+    ] {
+        let read = walked(&objects).entries_read;
+        assert!((past..past * 2).contains(&read), "{what}: {read}");
+    }
+    let read = walked(&[fonts(300)]).entries_read;
+    assert!(read < 2_000, "300 ordinary fonts: {read}");
+}

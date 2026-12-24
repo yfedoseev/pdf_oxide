@@ -29,7 +29,7 @@
 //! ```
 
 mod fdf_writer;
-mod reader;
+pub(crate) mod reader;
 mod xfdf_writer;
 
 pub use fdf_writer::{FdfField, FdfValue, FdfWriter};

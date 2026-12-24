@@ -84,8 +84,11 @@ fn page_tree(objects: &BTreeMap<u32, Object>, root: u32) -> Vec<u32> {
         let Some(dict) = objects.get(&id).and_then(dict_of) else {
             continue;
         };
-        let is_node = dict.get("Type").and_then(|t| t.as_name()) == Some("Pages")
-            || (dict.get("Type").is_none() && dict.contains_key("Kids"));
+        let is_node = match dict.get("Type").and_then(|t| t.as_name()) {
+            Some("Pages") => true,
+            Some("Page") => false,
+            _ => dict.contains_key("Kids"),
+        };
         if is_node {
             if let Some(Object::Array(kids)) = dict.get("Kids") {
                 // Depth first, in order: push the kids reversed.
@@ -175,7 +178,8 @@ fn closure(
 }
 
 /// The objects reachable from `start` through the page's `/Contents` and
-/// `/Resources` only: those a page needs to draw its content stream.
+/// `/Resources` only: those a page needs to draw its content stream. `stop`
+/// does not keep out the page itself.
 fn content_closure(
     objects: &BTreeMap<u32, Object>,
     page: u32,
@@ -192,7 +196,7 @@ fn content_closure(
     let mut seen = HashSet::new();
     let mut queue: VecDeque<u32> = seeds.into();
     while let Some(id) = queue.pop_front() {
-        if stop.contains(&id) || !is_object(objects, id) || !seen.insert(id) {
+        if (id != page && stop.contains(&id)) || !is_object(objects, id) || !seen.insert(id) {
             continue;
         }
         let mut next = Vec::new();
@@ -505,6 +509,13 @@ pub(crate) fn write_linearized(
                 .into(),
         ));
     }
+    if pages_root == root || pages.contains(&root) {
+        return Err(Error::InvalidPdf(
+            "the catalog is part of its own page tree (Table 28): the parts of a linearized file \
+             cannot be told apart"
+                .into(),
+        ));
+    }
     push_down_inherited(&mut objects, &pages);
 
     // Who uses each object, as the de facto convention of existing
@@ -527,12 +538,10 @@ pub(crate) fn write_linearized(
         })
         .map(|(id, _)| *id)
         .collect();
-    let closure_of = |page: u32| {
-        let mut stop = stop.clone();
-        stop.remove(&page);
-        closure(&objects, page, &stop, true)
-    };
-    let page_closures: Vec<Vec<u32>> = pages.iter().map(|&p| closure_of(p)).collect();
+    let page_closures: Vec<Vec<u32>> = pages
+        .iter()
+        .map(|&page| closure(&objects, page, &stop, true))
+        .collect();
     let mut users: HashMap<u32, Users> = HashMap::new();
     for (index, reached) in page_closures.iter().enumerate() {
         for &id in reached {
@@ -588,9 +597,10 @@ pub(crate) fn write_linearized(
         add_users(&Object::Reference(info), UserKind::Other, &mut users);
     }
     let place_of = |id: u32| -> Place {
-        let u = users.get(&id).cloned().unwrap_or_default();
+        let unused = Users::default();
+        let u = users.get(&id).unwrap_or(&unused);
         let first = u.pages.contains(&0);
-        let later = u.pages.iter().filter(|&&p| p != 0).count();
+        let later = u.pages.len() - usize::from(first);
         if id == root {
             Place::Opening
         } else if u.outline {
@@ -919,11 +929,7 @@ pub(crate) fn write_linearized(
         content_length: length0,
     });
     for ((section, &page), reach) in part7_numbers.iter().zip(&pages[1..]).zip(&closures) {
-        let drawn = {
-            let mut stop = stop.clone();
-            stop.remove(&page);
-            content_closure(&objects, page, &stop)
-        };
+        let drawn = content_closure(&objects, page, &stop);
         let mut shared: Vec<(u64, u64)> = reach
             .iter()
             .filter_map(|id| {

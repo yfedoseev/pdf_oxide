@@ -639,7 +639,13 @@ impl EncryptDict {
     }
 
     /// Get the effective key length in bytes.
+    ///
+    /// `/Length` counts for versions 2 and later only (Table 20): the key of
+    /// version 1 has 40 bits, and some files give another length beside it.
     pub fn key_length_bytes(&self) -> usize {
+        if self.version == 1 {
+            return 5;
+        }
         if let Some(length) = self.length {
             (length / 8) as usize
         } else {

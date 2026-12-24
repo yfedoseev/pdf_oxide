@@ -49,7 +49,7 @@ pub struct WatermarkAnnotation {
     /// The watermark text
     text: String,
     /// Bounding rectangle
-    rect: Rect,
+    pub(super) rect: Rect,
     /// Opacity (0.0 = transparent, 1.0 = opaque)
     opacity: f32,
     /// Rotation angle in degrees (counter-clockwise)
@@ -59,13 +59,13 @@ pub struct WatermarkAnnotation {
     /// Font size in points
     font_size: f32,
     /// Text color (RGB, 0.0-1.0)
-    color: (f32, f32, f32),
+    pub(super) color: (f32, f32, f32),
     /// FixedPrint dictionary settings
     fixed_print: Option<FixedPrintSettings>,
     /// Annotation flags
     flags: AnnotationFlags,
     /// Contents/comment
-    contents: Option<String>,
+    pub(super) contents: Option<String>,
 }
 
 /// Settings for FixedPrint behavior.

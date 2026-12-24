@@ -8,7 +8,7 @@
                                namespace verification under oxide.fyi)
   artifactId:  pdf-oxide      (the Maven artifact; matches the
                                package fyi.oxide.pdf)
-  version:     0.3.81         (lockstep with Cargo workspace /
+  version:     0.3.82         (lockstep with Cargo workspace /
                                js/package.json / .csproj /
                                pyproject.toml — release-preflight
                                from v0.3.51 enforces parity)
@@ -33,7 +33,7 @@
 
     <groupId>fyi.oxide</groupId>
     <artifactId>pdf-oxide</artifactId>
-    <version>0.3.81</version>
+    <version>0.3.82</version>
     <packaging>jar</packaging>
 
     <name>pdf_oxide — Java binding</name>
@@ -72,7 +72,7 @@
         <connection>scm:git:https://github.com/yfedoseev/pdf_oxide.git</connection>
         <developerConnection>scm:git:git@github.com:yfedoseev/pdf_oxide.git</developerConnection>
         <url>https://github.com/yfedoseev/pdf_oxide</url>
-        <tag>v0.3.81</tag>
+        <tag>v0.3.82</tag>
     </scm>
 
     <issueManagement>
@@ -105,12 +105,12 @@
         <!-- Plugin versions, pinned for reproducible builds. -->
         <maven.compiler.plugin.version>3.16.0</maven.compiler.plugin.version>
         <maven.jar.plugin.version>3.5.1</maven.jar.plugin.version>
-        <maven.source.plugin.version>3.4.0</maven.source.plugin.version>
+        <maven.source.plugin.version>3.5.0</maven.source.plugin.version>
         <maven.javadoc.plugin.version>3.12.0</maven.javadoc.plugin.version>
-        <maven.surefire.plugin.version>3.6.1</maven.surefire.plugin.version>
+        <maven.surefire.plugin.version>3.7.0</maven.surefire.plugin.version>
         <maven.gpg.plugin.version>3.2.8</maven.gpg.plugin.version>
         <central.publishing.plugin.version>0.12.0</central.publishing.plugin.version>
-        <build.helper.plugin.version>3.8.0</build.helper.plugin.version>
+        <build.helper.plugin.version>3.9.0</build.helper.plugin.version>
 
         <!-- Code-quality gates (parity with the other bindings:
              rustfmt+clippy / gofmt+golangci / biome / dotnet-format /
@@ -157,7 +157,7 @@
         <dependency>
             <groupId>org.json</groupId>
             <artifactId>json</artifactId>
-            <version>20260814</version>
+            <version>20261213</version>
         </dependency>
 
         <!-- Test dependencies. -->
