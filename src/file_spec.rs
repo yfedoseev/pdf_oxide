@@ -3,9 +3,9 @@
 //! A file specification is either a string (§7.11.2) or a dictionary
 //! (§7.11.3, Table 44). The string form is a sequence of components
 //! separated by SOLIDUS, where a REVERSE SOLIDUS escapes the byte after it;
-//! [`FileSpecString`](crate::file_spec::FileSpecString) parses it, resolves `..` and relative specifications,
+//! [`FileSpecString`] parses it, resolves `..` and relative specifications,
 //! and converts it to DOS, Mac OS and UNIX file names (§7.11.2.3).
-//! [`FileSpecification`](crate::file_spec::FileSpecification) reads the dictionary form, honouring `/FS /URL`
+//! [`FileSpecification`] reads the dictionary form, honouring `/FS /URL`
 //! (§7.11.5) and preferring `/UF` over `/F` and the obsolescent platform
 //! entries.
 

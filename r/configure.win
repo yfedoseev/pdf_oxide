@@ -6,5 +6,37 @@ case "${R_ARCH:-/x64}" in
   *) PDF_OXIDE_CARGO_TARGET=x86_64-pc-windows-gnu ;;
 esac
 export PDF_OXIDE_CARGO_TARGET
+
+# From 1.101 on, Rust keeps thread-local variables where GNU ld before 2.44
+# does not link them right: the package would install and end R at its first
+# call. (version_before A B: A is older than B, by major and minor number.)
+version_before() {
+  printf '%s %s\n' "$1" "$2" | tr . ' ' |
+    awk '{ exit !($1 < $3 || ($1 == $3 && $2 < $4)) }'
+}
+major_minor() {
+  sed -n 's/([^)]*)//g; s/^[^0-9]*[^0-9.]\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1
+}
+if [ -z "${PDF_OXIDE_LIB_DIR:-}" ] && command -v rustc >/dev/null 2>&1 &&
+  [ "$PDF_OXIDE_CARGO_TARGET" = x86_64-pc-windows-gnu ]; then
+  rust=$(rustc --version | major_minor)
+  cc=$("${R_HOME}/bin${R_ARCH_BIN:-}/R.exe" CMD config CC 2>/dev/null | cut -d' ' -f1)
+  linker=$("$("${cc:-gcc}" -print-prog-name=ld)" --version | major_minor)
+  if ! version_before "$rust" 1.101 && version_before "${linker:-0.0}" 2.44; then
+    cat >&2 <<MSG
+------------------------------------------------------------------------
+pdfoxide cannot be built with Rust $rust and GNU ld ${linker:-(unknown)} together: the
+library would crash. Install Rust 1.100 and choose it for this build:
+  rustup toolchain install 1.100.1 --target x86_64-pc-windows-gnu
+and then, in the Command Prompt,
+  set RUSTUP_TOOLCHAIN=1.100.1
+or, in R,
+  Sys.setenv(RUSTUP_TOOLCHAIN = "1.100.1")
+------------------------------------------------------------------------
+MSG
+    exit 1
+  fi
+fi
+
 sh ./configure || exit 1
 mv src/Makevars src/Makevars.win

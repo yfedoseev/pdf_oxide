@@ -2446,14 +2446,12 @@ fn run_is_mirrored(combined: &Matrix) -> bool {
 /// mirrors them; `None` for a degenerate matrix.
 fn run_axes(combined: &Matrix) -> Option<[f32; 4]> {
     let (lu, lv) = (combined.a.hypot(combined.b), combined.c.hypot(combined.d));
-    (lu > 0.0 && lv > 0.0 && lu.is_finite() && lv.is_finite()).then(|| {
-        [
-            combined.a / lu,
-            combined.b / lu,
-            combined.c / lv,
-            combined.d / lv,
-        ]
-    })
+    (lu > 0.0 && lv > 0.0 && lu.is_finite() && lv.is_finite()).then_some([
+        combined.a / lu,
+        combined.b / lu,
+        combined.c / lv,
+        combined.d / lv,
+    ])
 }
 
 /// The page-space box of the marks a run of glyphs lays down, for the clip

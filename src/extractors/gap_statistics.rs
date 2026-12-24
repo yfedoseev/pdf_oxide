@@ -552,9 +552,10 @@ pub fn determine_adaptive_threshold(
 /// - Avoids detecting layout breaks (which are far beyond word-spacing)
 fn detect_word_boundary_threshold(spans: &[TextSpan]) -> Option<f32> {
     // Extract gaps
-    let mut gaps: Vec<f32> = spans.windows(2)
+    let mut gaps: Vec<f32> = spans
+        .windows(2)
         .map(|w| w[1].bbox.left() - w[0].bbox.right())
-        .filter(|g| *g > 0.0)  // Only positive gaps
+        .filter(|g| *g > 0.0) // Only positive gaps
         .collect();
 
     if gaps.len() < 10 {

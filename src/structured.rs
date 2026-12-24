@@ -6,7 +6,7 @@
 //! best-effort `column_index` for multi-column bodies.
 //!
 //! This is an **additive aggregation layer** over signals the extractor already
-//! attaches to every [`TextSpan`](crate::layout::TextSpan):
+//! attaches to every [`TextSpan`]:
 //!
 //! * `artifact_type` ([`crate::extractors::text::ArtifactType`]) →
 //!   header / footer / page-number / artifact roles, per ISO 32000-1:2008

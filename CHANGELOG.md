@@ -49,6 +49,7 @@ All notable changes to PDFOxide are documented here.
 
 ### Changed
 
+- **R on Windows: a combination of Rust and linker that crashes is refused at installation.** Rust 1.101 and later need GNU ld 2.44 or later there; the message says how to install with an earlier Rust. The MinGW library for Go is built with Rust 1.100.1 for the same reason.
 - **A bookmark split replaces no file.** The command line needs `--force` to replace one, and a split that fails leaves none of its files.
 - **MCP server:** `extract` replaces a file only with `overwrite`, and `--root DIR` keeps every path inside a directory.
 - **All bindings refuse a string argument with a NUL character inside**; it was cut there.

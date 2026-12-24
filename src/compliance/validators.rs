@@ -236,7 +236,7 @@ fn check_font_unicode(
         Some("Type0") => {
             let ordering = font
                 .get("DescendantFonts")
-                .and_then(&resolve)
+                .and_then(resolve)
                 .and_then(|d| d.as_array().and_then(|a| a.first().cloned()))
                 .and_then(|d| resolve(&d))
                 .and_then(|d| d.as_dict().and_then(|d| d.get("CIDSystemInfo").cloned()))
@@ -266,7 +266,7 @@ fn check_font_unicode(
         {
             true
         },
-        _ => match font.get("Encoding").and_then(&resolve) {
+        _ => match font.get("Encoding").and_then(resolve) {
             Some(Object::Name(n)) => matches!(
                 n.as_str(),
                 "WinAnsiEncoding" | "MacRomanEncoding" | "MacExpertEncoding" | "StandardEncoding"

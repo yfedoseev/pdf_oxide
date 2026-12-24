@@ -9246,7 +9246,7 @@ impl PageRenderer {
                 .get(key)
                 .and_then(|o| doc.resolve_object(o).ok())
                 .as_ref()
-                .and_then(&num)
+                .and_then(num)
                 .filter(|v| v.is_finite() && *v != 0.0)
         };
         let (Some(x_step), Some(y_step)) = (step("XStep"), step("YStep")) else {
@@ -12966,7 +12966,7 @@ impl PageRenderer {
             .and_then(|o| {
                 o.as_array().map(|a| {
                     a.iter()
-                        .filter_map(|v| doc.resolve_object(v).ok().as_ref().and_then(&num))
+                        .filter_map(|v| doc.resolve_object(v).ok().as_ref().and_then(num))
                         .collect()
                 })
             })
@@ -12978,7 +12978,7 @@ impl PageRenderer {
             4 => cmyk_to_rgb(comps[0], comps[1], comps[2], comps[3]),
             _ => return,
         };
-        let alpha = dict.get("CA").and_then(&num).unwrap_or(1.0).clamp(0.0, 1.0);
+        let alpha = dict.get("CA").and_then(num).unwrap_or(1.0).clamp(0.0, 1.0);
 
         let mut pb = PathBuilder::new();
         for q in pts.as_chunks::<8>().0 {

@@ -186,6 +186,7 @@ NOT_RUN = {
         "Install matching wasm-bindgen-cli": TOOLS,
     },
     "build-native-libs": {
+        "The MinGW library works with the linkers people have": TARGETS,
         "Install cross-compilation tools (Linux ARM64)": TOOLS,
         "Install cross-compilation tools (Windows GNU)": TOOLS,
         "Build cdylib + staticlib": TARGETS + "; bindings.yml's native-lib, "

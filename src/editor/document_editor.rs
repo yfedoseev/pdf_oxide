@@ -3778,10 +3778,10 @@ impl DocumentEditor {
                 None
             } else if let Some(cells) = comb.filter(|&c| c > 0) {
                 let widest = shown.chars().map(advance).fold(0.0f32, f32::max) / 1000.0;
-                (widest > 0.0).then(|| (lw / cells as f32 - PADDING) / widest)
+                (widest > 0.0).then_some((lw / cells as f32 - PADDING) / widest)
             } else {
                 let line = em(&shown);
-                (line > 0.0).then(|| (lw - 2.0 * PADDING) / line)
+                (line > 0.0).then_some((lw - 2.0 * PADDING) / line)
             };
             by_width.map_or(by_height, |s| by_height.min(s)).max(0.1)
         };
@@ -14176,7 +14176,8 @@ impl DocumentEditor {
             // in it, and no field lists it by number.
             .filter(|d| {
                 applied(d)
-                    || annotation_rect(&self.source, d).is_some_and(|rect| regions.any_intersects(&rect, padding))
+                    || annotation_rect(&self.source, d)
+                        .is_some_and(|rect| regions.any_intersects(&rect, padding))
             })
             .collect();
         let mut inline_candidates: Vec<u32> = Vec::new();
