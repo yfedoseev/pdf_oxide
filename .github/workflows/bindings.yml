@@ -40,6 +40,8 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      # The attempt that started all jobs; "Re-run failed jobs" keeps it.
+      run_attempt: ${{ steps.attempt.outputs.run_attempt }}
       bench: ${{ steps.paths.outputs.bench }}
       clojure: ${{ steps.paths.outputs.clojure }}
       cpp: ${{ steps.paths.outputs.cpp }}
@@ -58,6 +60,8 @@ jobs:
       swift: ${{ steps.paths.outputs.swift }}
       zig: ${{ steps.paths.outputs.zig }}
     steps:
+      - id: attempt
+        run: echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - id: paths
         env:
           GH_TOKEN: ${{ github.token }}
@@ -319,7 +323,8 @@ jobs:
   # jobs run, and none waits for a library from another macOS job. Each step runs
   # whatever the one before gave. check_workflow_triggers.py counts the jobs.
   mac-native:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') }}
+    # A run started again asks `mac-native-attempt-1-passed` first.
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && github.run_attempt == 1 }}
     needs: [changes]
     name: macOS, the bindings of the C library
     timeout-minutes: 240
@@ -330,8 +335,8 @@ jobs:
     outputs:
       started: ${{ steps.started.outputs.started }}
     steps: &mac-native
-      # Tells a job that ran from one GitHub found no machine for.
       - name: Note that the job has a machine
+        # Tells a job that ran from one GitHub found no machine for.
         id: started
         run: echo "started=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -521,10 +526,36 @@ jobs:
           node_cross: darwin-x64
           host_as: native-macos-aarch64
 
+  # "Re-run failed jobs" starts a job again that GitHub had no machine for, though
+  # a later attempt of it passed. No machine is asked for then.
+  mac-native-attempt-1-passed:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && github.run_attempt > 1 }}
+    needs: [changes, mac-native]
+    name: macOS, the bindings of the C library (did it pass earlier?)
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read   # the jobs of the run's earlier attempts
+    env:
+      JOB: macOS, the bindings of the C library
+    outputs:
+      passed: ${{ steps.passed.outputs.passed }}
+    steps: &passed-earlier
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look at the earlier attempts of this run
+        id: passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SINCE: ${{ needs.changes.outputs.run_attempt }}
+        run: python3 scripts/passed_earlier.py "$JOB"
+
   # GitHub cancels a job it finds no machine for; such a job is asked for again.
   mac-native-attempt-2:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' }}
-    needs: [changes, mac-native]
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' && needs.mac-native-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-native, mac-native-attempt-1-passed]
     name: macOS, the bindings of the C library (second attempt)
     timeout-minutes: 240
     runs-on: macos-latest
@@ -534,8 +565,8 @@ jobs:
     steps: *mac-native
 
   mac-native-attempt-3:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' && needs.mac-native-attempt-2.outputs.started != 'true' }}
-    needs: [changes, mac-native, mac-native-attempt-2]
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' && needs.mac-native-attempt-2.outputs.started != 'true' && needs.mac-native-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-native, mac-native-attempt-1-passed, mac-native-attempt-2]
     name: macOS, the bindings of the C library (third attempt)
     timeout-minutes: 240
     runs-on: macos-latest
@@ -545,8 +576,8 @@ jobs:
     steps: *mac-native
 
   mac-native-attempt-4:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' && needs.mac-native-attempt-2.outputs.started != 'true' && needs.mac-native-attempt-3.outputs.started != 'true' }}
-    needs: [changes, mac-native, mac-native-attempt-2, mac-native-attempt-3]
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' && needs.mac-native-attempt-2.outputs.started != 'true' && needs.mac-native-attempt-3.outputs.started != 'true' && needs.mac-native-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-native, mac-native-attempt-1-passed, mac-native-attempt-2, mac-native-attempt-3]
     name: macOS, the bindings of the C library (fourth attempt)
     timeout-minutes: 240
     runs-on: macos-latest
@@ -556,8 +587,8 @@ jobs:
     steps: *mac-native
 
   mac-native-attempt-5:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' && needs.mac-native-attempt-2.outputs.started != 'true' && needs.mac-native-attempt-3.outputs.started != 'true' && needs.mac-native-attempt-4.outputs.started != 'true' }}
-    needs: [changes, mac-native, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4]
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' && needs.mac-native-attempt-2.outputs.started != 'true' && needs.mac-native-attempt-3.outputs.started != 'true' && needs.mac-native-attempt-4.outputs.started != 'true' && needs.mac-native-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-native, mac-native-attempt-1-passed, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4]
     name: macOS, the bindings of the C library (fifth attempt)
     timeout-minutes: 240
     runs-on: macos-latest
@@ -566,15 +597,68 @@ jobs:
       started: ${{ steps.started.outputs.started }}
     steps: *mac-native
 
-  # macos-15, not macos-latest: erlef/setup-beam could not map the macos26
-  # image, and Zig 0.15.1's build runner failed to link against its SDK. Kept
-  # until a run of both on macos-latest passes.
+  mac-native-attempt-6:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' && needs.mac-native-attempt-2.outputs.started != 'true' && needs.mac-native-attempt-3.outputs.started != 'true' && needs.mac-native-attempt-4.outputs.started != 'true' && needs.mac-native-attempt-5.outputs.started != 'true' && needs.mac-native-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-native, mac-native-attempt-1-passed, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4, mac-native-attempt-5]
+    name: macOS, the bindings of the C library (sixth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-native-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-native
+
+  mac-native-attempt-7:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' && needs.mac-native-attempt-2.outputs.started != 'true' && needs.mac-native-attempt-3.outputs.started != 'true' && needs.mac-native-attempt-4.outputs.started != 'true' && needs.mac-native-attempt-5.outputs.started != 'true' && needs.mac-native-attempt-6.outputs.started != 'true' && needs.mac-native-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-native, mac-native-attempt-1-passed, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4, mac-native-attempt-5, mac-native-attempt-6]
+    name: macOS, the bindings of the C library (seventh attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-native-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-native
+
+  mac-native-attempt-8:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' && needs.mac-native-attempt-2.outputs.started != 'true' && needs.mac-native-attempt-3.outputs.started != 'true' && needs.mac-native-attempt-4.outputs.started != 'true' && needs.mac-native-attempt-5.outputs.started != 'true' && needs.mac-native-attempt-6.outputs.started != 'true' && needs.mac-native-attempt-7.outputs.started != 'true' && needs.mac-native-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-native, mac-native-attempt-1-passed, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4, mac-native-attempt-5, mac-native-attempt-6, mac-native-attempt-7]
+    name: macOS, the bindings of the C library (eighth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-native-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-native
+
+  mac-native-attempt-9:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' && needs.mac-native-attempt-2.outputs.started != 'true' && needs.mac-native-attempt-3.outputs.started != 'true' && needs.mac-native-attempt-4.outputs.started != 'true' && needs.mac-native-attempt-5.outputs.started != 'true' && needs.mac-native-attempt-6.outputs.started != 'true' && needs.mac-native-attempt-7.outputs.started != 'true' && needs.mac-native-attempt-8.outputs.started != 'true' && needs.mac-native-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-native, mac-native-attempt-1-passed, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4, mac-native-attempt-5, mac-native-attempt-6, mac-native-attempt-7, mac-native-attempt-8]
+    name: macOS, the bindings of the C library (ninth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-native-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-native
+
+  mac-native-attempt-10:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.release == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.dart == 'true' || needs.changes.outputs.julia == 'true' || needs.changes.outputs.objc == 'true' || needs.changes.outputs.php == 'true' || needs.changes.outputs.r == 'true' || needs.changes.outputs.ruby == 'true' || needs.changes.outputs.swift == 'true') && needs.mac-native.outputs.started != 'true' && needs.mac-native-attempt-2.outputs.started != 'true' && needs.mac-native-attempt-3.outputs.started != 'true' && needs.mac-native-attempt-4.outputs.started != 'true' && needs.mac-native-attempt-5.outputs.started != 'true' && needs.mac-native-attempt-6.outputs.started != 'true' && needs.mac-native-attempt-7.outputs.started != 'true' && needs.mac-native-attempt-8.outputs.started != 'true' && needs.mac-native-attempt-9.outputs.started != 'true' && needs.mac-native-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-native, mac-native-attempt-1-passed, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4, mac-native-attempt-5, mac-native-attempt-6, mac-native-attempt-7, mac-native-attempt-8, mac-native-attempt-9]
+    name: macOS, the bindings of the C library (tenth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-native-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-native
+
   mac-elixir-zig:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') }}
+    # A run started again asks `mac-elixir-zig-attempt-1-passed` first.
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && github.run_attempt == 1 }}
     needs: [changes]
-    name: macOS 15, Elixir and Zig
+    name: macOS, Elixir and Zig
     timeout-minutes: 120
-    runs-on: macos-15
+    runs-on: macos-latest
     env: &mac-elixir-zig-env
       CARGO_TERM_COLOR: always
       PDF_OXIDE_INCLUDE_DIR: ${{ github.workspace }}/include
@@ -582,8 +666,8 @@ jobs:
     outputs:
       started: ${{ steps.started.outputs.started }}
     steps: &mac-elixir-zig
-      # Tells a job that ran from one GitHub found no machine for.
       - name: Note that the job has a machine
+        # Tells a job that ran from one GitHub found no machine for.
         id: started
         run: echo "started=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -598,7 +682,8 @@ jobs:
         # all of them share one 10 GB allowance.
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: mac-elixir-zig
+          # The name keeps out what macOS 15 built: its SDK is another one.
+          key: mac-latest-elixir-zig
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the library
         id: library
@@ -619,55 +704,127 @@ jobs:
           otp: '29'
       - name: Zig
         if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.zig == 'true' }}
+        timeout-minutes: 30
         uses: ./.github/actions/test-zig
+
+  mac-elixir-zig-attempt-1-passed:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && github.run_attempt > 1 }}
+    needs: [changes, mac-elixir-zig]
+    name: macOS, Elixir and Zig (did it pass earlier?)
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read   # the jobs of the run's earlier attempts
+    env:
+      JOB: macOS, Elixir and Zig
+    outputs:
+      passed: ${{ steps.passed.outputs.passed }}
+    steps: *passed-earlier
 
   # GitHub cancels a job it finds no machine for; such a job is asked for again.
   mac-elixir-zig-attempt-2:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' }}
-    needs: [changes, mac-elixir-zig]
-    name: macOS 15, Elixir and Zig (second attempt)
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' && needs.mac-elixir-zig-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-elixir-zig, mac-elixir-zig-attempt-1-passed]
+    name: macOS, Elixir and Zig (second attempt)
     timeout-minutes: 120
-    runs-on: macos-15
+    runs-on: macos-latest
     env: *mac-elixir-zig-env
     outputs:
       started: ${{ steps.started.outputs.started }}
     steps: *mac-elixir-zig
 
   mac-elixir-zig-attempt-3:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' && needs.mac-elixir-zig-attempt-2.outputs.started != 'true' }}
-    needs: [changes, mac-elixir-zig, mac-elixir-zig-attempt-2]
-    name: macOS 15, Elixir and Zig (third attempt)
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' && needs.mac-elixir-zig-attempt-2.outputs.started != 'true' && needs.mac-elixir-zig-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-elixir-zig, mac-elixir-zig-attempt-1-passed, mac-elixir-zig-attempt-2]
+    name: macOS, Elixir and Zig (third attempt)
     timeout-minutes: 120
-    runs-on: macos-15
+    runs-on: macos-latest
     env: *mac-elixir-zig-env
     outputs:
       started: ${{ steps.started.outputs.started }}
     steps: *mac-elixir-zig
 
   mac-elixir-zig-attempt-4:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' && needs.mac-elixir-zig-attempt-2.outputs.started != 'true' && needs.mac-elixir-zig-attempt-3.outputs.started != 'true' }}
-    needs: [changes, mac-elixir-zig, mac-elixir-zig-attempt-2, mac-elixir-zig-attempt-3]
-    name: macOS 15, Elixir and Zig (fourth attempt)
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' && needs.mac-elixir-zig-attempt-2.outputs.started != 'true' && needs.mac-elixir-zig-attempt-3.outputs.started != 'true' && needs.mac-elixir-zig-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-elixir-zig, mac-elixir-zig-attempt-1-passed, mac-elixir-zig-attempt-2, mac-elixir-zig-attempt-3]
+    name: macOS, Elixir and Zig (fourth attempt)
     timeout-minutes: 120
-    runs-on: macos-15
+    runs-on: macos-latest
     env: *mac-elixir-zig-env
     outputs:
       started: ${{ steps.started.outputs.started }}
     steps: *mac-elixir-zig
 
   mac-elixir-zig-attempt-5:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' && needs.mac-elixir-zig-attempt-2.outputs.started != 'true' && needs.mac-elixir-zig-attempt-3.outputs.started != 'true' && needs.mac-elixir-zig-attempt-4.outputs.started != 'true' }}
-    needs: [changes, mac-elixir-zig, mac-elixir-zig-attempt-2, mac-elixir-zig-attempt-3, mac-elixir-zig-attempt-4]
-    name: macOS 15, Elixir and Zig (fifth attempt)
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' && needs.mac-elixir-zig-attempt-2.outputs.started != 'true' && needs.mac-elixir-zig-attempt-3.outputs.started != 'true' && needs.mac-elixir-zig-attempt-4.outputs.started != 'true' && needs.mac-elixir-zig-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-elixir-zig, mac-elixir-zig-attempt-1-passed, mac-elixir-zig-attempt-2, mac-elixir-zig-attempt-3, mac-elixir-zig-attempt-4]
+    name: macOS, Elixir and Zig (fifth attempt)
     timeout-minutes: 120
-    runs-on: macos-15
+    runs-on: macos-latest
+    env: *mac-elixir-zig-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-elixir-zig
+
+  mac-elixir-zig-attempt-6:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' && needs.mac-elixir-zig-attempt-2.outputs.started != 'true' && needs.mac-elixir-zig-attempt-3.outputs.started != 'true' && needs.mac-elixir-zig-attempt-4.outputs.started != 'true' && needs.mac-elixir-zig-attempt-5.outputs.started != 'true' && needs.mac-elixir-zig-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-elixir-zig, mac-elixir-zig-attempt-1-passed, mac-elixir-zig-attempt-2, mac-elixir-zig-attempt-3, mac-elixir-zig-attempt-4, mac-elixir-zig-attempt-5]
+    name: macOS, Elixir and Zig (sixth attempt)
+    timeout-minutes: 120
+    runs-on: macos-latest
+    env: *mac-elixir-zig-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-elixir-zig
+
+  mac-elixir-zig-attempt-7:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' && needs.mac-elixir-zig-attempt-2.outputs.started != 'true' && needs.mac-elixir-zig-attempt-3.outputs.started != 'true' && needs.mac-elixir-zig-attempt-4.outputs.started != 'true' && needs.mac-elixir-zig-attempt-5.outputs.started != 'true' && needs.mac-elixir-zig-attempt-6.outputs.started != 'true' && needs.mac-elixir-zig-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-elixir-zig, mac-elixir-zig-attempt-1-passed, mac-elixir-zig-attempt-2, mac-elixir-zig-attempt-3, mac-elixir-zig-attempt-4, mac-elixir-zig-attempt-5, mac-elixir-zig-attempt-6]
+    name: macOS, Elixir and Zig (seventh attempt)
+    timeout-minutes: 120
+    runs-on: macos-latest
+    env: *mac-elixir-zig-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-elixir-zig
+
+  mac-elixir-zig-attempt-8:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' && needs.mac-elixir-zig-attempt-2.outputs.started != 'true' && needs.mac-elixir-zig-attempt-3.outputs.started != 'true' && needs.mac-elixir-zig-attempt-4.outputs.started != 'true' && needs.mac-elixir-zig-attempt-5.outputs.started != 'true' && needs.mac-elixir-zig-attempt-6.outputs.started != 'true' && needs.mac-elixir-zig-attempt-7.outputs.started != 'true' && needs.mac-elixir-zig-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-elixir-zig, mac-elixir-zig-attempt-1-passed, mac-elixir-zig-attempt-2, mac-elixir-zig-attempt-3, mac-elixir-zig-attempt-4, mac-elixir-zig-attempt-5, mac-elixir-zig-attempt-6, mac-elixir-zig-attempt-7]
+    name: macOS, Elixir and Zig (eighth attempt)
+    timeout-minutes: 120
+    runs-on: macos-latest
+    env: *mac-elixir-zig-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-elixir-zig
+
+  mac-elixir-zig-attempt-9:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' && needs.mac-elixir-zig-attempt-2.outputs.started != 'true' && needs.mac-elixir-zig-attempt-3.outputs.started != 'true' && needs.mac-elixir-zig-attempt-4.outputs.started != 'true' && needs.mac-elixir-zig-attempt-5.outputs.started != 'true' && needs.mac-elixir-zig-attempt-6.outputs.started != 'true' && needs.mac-elixir-zig-attempt-7.outputs.started != 'true' && needs.mac-elixir-zig-attempt-8.outputs.started != 'true' && needs.mac-elixir-zig-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-elixir-zig, mac-elixir-zig-attempt-1-passed, mac-elixir-zig-attempt-2, mac-elixir-zig-attempt-3, mac-elixir-zig-attempt-4, mac-elixir-zig-attempt-5, mac-elixir-zig-attempt-6, mac-elixir-zig-attempt-7, mac-elixir-zig-attempt-8]
+    name: macOS, Elixir and Zig (ninth attempt)
+    timeout-minutes: 120
+    runs-on: macos-latest
+    env: *mac-elixir-zig-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-elixir-zig
+
+  mac-elixir-zig-attempt-10:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.elixir == 'true' || needs.changes.outputs.zig == 'true') && needs.mac-elixir-zig.outputs.started != 'true' && needs.mac-elixir-zig-attempt-2.outputs.started != 'true' && needs.mac-elixir-zig-attempt-3.outputs.started != 'true' && needs.mac-elixir-zig-attempt-4.outputs.started != 'true' && needs.mac-elixir-zig-attempt-5.outputs.started != 'true' && needs.mac-elixir-zig-attempt-6.outputs.started != 'true' && needs.mac-elixir-zig-attempt-7.outputs.started != 'true' && needs.mac-elixir-zig-attempt-8.outputs.started != 'true' && needs.mac-elixir-zig-attempt-9.outputs.started != 'true' && needs.mac-elixir-zig-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-elixir-zig, mac-elixir-zig-attempt-1-passed, mac-elixir-zig-attempt-2, mac-elixir-zig-attempt-3, mac-elixir-zig-attempt-4, mac-elixir-zig-attempt-5, mac-elixir-zig-attempt-6, mac-elixir-zig-attempt-7, mac-elixir-zig-attempt-8, mac-elixir-zig-attempt-9]
+    name: macOS, Elixir and Zig (tenth attempt)
+    timeout-minutes: 120
+    runs-on: macos-latest
     env: *mac-elixir-zig-env
     outputs:
       started: ${{ steps.started.outputs.started }}
     steps: *mac-elixir-zig
 
   mac-python-jvm:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') }}
+    # A run started again asks `mac-python-jvm-attempt-1-passed` first.
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && github.run_attempt == 1 }}
     needs: [changes, python-stubs]
     name: macOS, Python wheels, the JVM bindings and the CRAN check
     timeout-minutes: 240
@@ -678,8 +835,8 @@ jobs:
     outputs:
       started: ${{ steps.started.outputs.started }}
     steps: &mac-python-jvm
-      # Tells a job that ran from one GitHub found no machine for.
       - name: Note that the job has a machine
+        # Tells a job that ran from one GitHub found no machine for.
         id: started
         run: echo "started=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -791,10 +948,25 @@ jobs:
         if: ${{ !cancelled() && needs.changes.outputs.r == 'true' }}
         uses: ./.github/actions/test-r-cran
 
+  mac-python-jvm-attempt-1-passed:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && github.run_attempt > 1 }}
+    needs: [changes, python-stubs, mac-python-jvm]
+    name: macOS, Python wheels, the JVM bindings and the CRAN check (did it pass earlier?)
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read   # the jobs of the run's earlier attempts
+    env:
+      JOB: macOS, Python wheels, the JVM bindings and the CRAN check
+    outputs:
+      passed: ${{ steps.passed.outputs.passed }}
+    steps: *passed-earlier
+
   # GitHub cancels a job it finds no machine for; such a job is asked for again.
   mac-python-jvm-attempt-2:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' }}
-    needs: [changes, python-stubs, mac-python-jvm]
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' && needs.mac-python-jvm-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, python-stubs, mac-python-jvm, mac-python-jvm-attempt-1-passed]
     name: macOS, Python wheels, the JVM bindings and the CRAN check (second attempt)
     timeout-minutes: 240
     runs-on: macos-latest
@@ -804,8 +976,8 @@ jobs:
     steps: *mac-python-jvm
 
   mac-python-jvm-attempt-3:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' && needs.mac-python-jvm-attempt-2.outputs.started != 'true' }}
-    needs: [changes, python-stubs, mac-python-jvm, mac-python-jvm-attempt-2]
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' && needs.mac-python-jvm-attempt-2.outputs.started != 'true' && needs.mac-python-jvm-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, python-stubs, mac-python-jvm, mac-python-jvm-attempt-1-passed, mac-python-jvm-attempt-2]
     name: macOS, Python wheels, the JVM bindings and the CRAN check (third attempt)
     timeout-minutes: 240
     runs-on: macos-latest
@@ -815,8 +987,8 @@ jobs:
     steps: *mac-python-jvm
 
   mac-python-jvm-attempt-4:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' && needs.mac-python-jvm-attempt-2.outputs.started != 'true' && needs.mac-python-jvm-attempt-3.outputs.started != 'true' }}
-    needs: [changes, python-stubs, mac-python-jvm, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3]
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' && needs.mac-python-jvm-attempt-2.outputs.started != 'true' && needs.mac-python-jvm-attempt-3.outputs.started != 'true' && needs.mac-python-jvm-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, python-stubs, mac-python-jvm, mac-python-jvm-attempt-1-passed, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3]
     name: macOS, Python wheels, the JVM bindings and the CRAN check (fourth attempt)
     timeout-minutes: 240
     runs-on: macos-latest
@@ -826,9 +998,64 @@ jobs:
     steps: *mac-python-jvm
 
   mac-python-jvm-attempt-5:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' && needs.mac-python-jvm-attempt-2.outputs.started != 'true' && needs.mac-python-jvm-attempt-3.outputs.started != 'true' && needs.mac-python-jvm-attempt-4.outputs.started != 'true' }}
-    needs: [changes, python-stubs, mac-python-jvm, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3, mac-python-jvm-attempt-4]
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' && needs.mac-python-jvm-attempt-2.outputs.started != 'true' && needs.mac-python-jvm-attempt-3.outputs.started != 'true' && needs.mac-python-jvm-attempt-4.outputs.started != 'true' && needs.mac-python-jvm-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, python-stubs, mac-python-jvm, mac-python-jvm-attempt-1-passed, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3, mac-python-jvm-attempt-4]
     name: macOS, Python wheels, the JVM bindings and the CRAN check (fifth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-python-jvm-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-python-jvm
+
+  mac-python-jvm-attempt-6:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' && needs.mac-python-jvm-attempt-2.outputs.started != 'true' && needs.mac-python-jvm-attempt-3.outputs.started != 'true' && needs.mac-python-jvm-attempt-4.outputs.started != 'true' && needs.mac-python-jvm-attempt-5.outputs.started != 'true' && needs.mac-python-jvm-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, python-stubs, mac-python-jvm, mac-python-jvm-attempt-1-passed, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3, mac-python-jvm-attempt-4, mac-python-jvm-attempt-5]
+    name: macOS, Python wheels, the JVM bindings and the CRAN check (sixth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-python-jvm-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-python-jvm
+
+  mac-python-jvm-attempt-7:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' && needs.mac-python-jvm-attempt-2.outputs.started != 'true' && needs.mac-python-jvm-attempt-3.outputs.started != 'true' && needs.mac-python-jvm-attempt-4.outputs.started != 'true' && needs.mac-python-jvm-attempt-5.outputs.started != 'true' && needs.mac-python-jvm-attempt-6.outputs.started != 'true' && needs.mac-python-jvm-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, python-stubs, mac-python-jvm, mac-python-jvm-attempt-1-passed, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3, mac-python-jvm-attempt-4, mac-python-jvm-attempt-5, mac-python-jvm-attempt-6]
+    name: macOS, Python wheels, the JVM bindings and the CRAN check (seventh attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-python-jvm-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-python-jvm
+
+  mac-python-jvm-attempt-8:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' && needs.mac-python-jvm-attempt-2.outputs.started != 'true' && needs.mac-python-jvm-attempt-3.outputs.started != 'true' && needs.mac-python-jvm-attempt-4.outputs.started != 'true' && needs.mac-python-jvm-attempt-5.outputs.started != 'true' && needs.mac-python-jvm-attempt-6.outputs.started != 'true' && needs.mac-python-jvm-attempt-7.outputs.started != 'true' && needs.mac-python-jvm-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, python-stubs, mac-python-jvm, mac-python-jvm-attempt-1-passed, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3, mac-python-jvm-attempt-4, mac-python-jvm-attempt-5, mac-python-jvm-attempt-6, mac-python-jvm-attempt-7]
+    name: macOS, Python wheels, the JVM bindings and the CRAN check (eighth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-python-jvm-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-python-jvm
+
+  mac-python-jvm-attempt-9:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' && needs.mac-python-jvm-attempt-2.outputs.started != 'true' && needs.mac-python-jvm-attempt-3.outputs.started != 'true' && needs.mac-python-jvm-attempt-4.outputs.started != 'true' && needs.mac-python-jvm-attempt-5.outputs.started != 'true' && needs.mac-python-jvm-attempt-6.outputs.started != 'true' && needs.mac-python-jvm-attempt-7.outputs.started != 'true' && needs.mac-python-jvm-attempt-8.outputs.started != 'true' && needs.mac-python-jvm-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, python-stubs, mac-python-jvm, mac-python-jvm-attempt-1-passed, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3, mac-python-jvm-attempt-4, mac-python-jvm-attempt-5, mac-python-jvm-attempt-6, mac-python-jvm-attempt-7, mac-python-jvm-attempt-8]
+    name: macOS, Python wheels, the JVM bindings and the CRAN check (ninth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    env: *mac-python-jvm-env
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-python-jvm
+
+  mac-python-jvm-attempt-10:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.java == 'true' || needs.changes.outputs.clojure == 'true' || needs.changes.outputs.kotlin == 'true' || needs.changes.outputs.scala == 'true' || needs.changes.outputs.r == 'true') && needs.mac-python-jvm.outputs.started != 'true' && needs.mac-python-jvm-attempt-2.outputs.started != 'true' && needs.mac-python-jvm-attempt-3.outputs.started != 'true' && needs.mac-python-jvm-attempt-4.outputs.started != 'true' && needs.mac-python-jvm-attempt-5.outputs.started != 'true' && needs.mac-python-jvm-attempt-6.outputs.started != 'true' && needs.mac-python-jvm-attempt-7.outputs.started != 'true' && needs.mac-python-jvm-attempt-8.outputs.started != 'true' && needs.mac-python-jvm-attempt-9.outputs.started != 'true' && needs.mac-python-jvm-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, python-stubs, mac-python-jvm, mac-python-jvm-attempt-1-passed, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3, mac-python-jvm-attempt-4, mac-python-jvm-attempt-5, mac-python-jvm-attempt-6, mac-python-jvm-attempt-7, mac-python-jvm-attempt-8, mac-python-jvm-attempt-9]
+    name: macOS, Python wheels, the JVM bindings and the CRAN check (tenth attempt)
     timeout-minutes: 240
     runs-on: macos-latest
     env: *mac-python-jvm-env
@@ -948,6 +1175,7 @@ jobs:
         uses: ./.github/actions/test-r
       - name: Zig
         if: ${{ !cancelled() && steps.library.outcome == 'success' && needs.changes.outputs.zig == 'true' }}
+        timeout-minutes: 30
         uses: ./.github/actions/test-zig
       - name: Point PHP at the library
         if: ${{ !cancelled() && steps.library.outcome == 'success' }}
@@ -2018,7 +2246,7 @@ jobs:
   # jobs above built.
   package-licenses:
     name: Wheels, sdist and gems carry the license texts
-    needs: [changes, mac-native, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4, mac-native-attempt-5, mac-python-jvm, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3, mac-python-jvm-attempt-4, mac-python-jvm-attempt-5, linux-native, windows, python-build-wheels-linux, python-build-wheels-windows, python-build-sdist, ruby-test, ruby-source-gem]
+    needs: [changes, mac-native, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4, mac-native-attempt-5, mac-native-attempt-6, mac-native-attempt-7, mac-native-attempt-8, mac-native-attempt-9, mac-native-attempt-10, mac-python-jvm, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3, mac-python-jvm-attempt-4, mac-python-jvm-attempt-5, mac-python-jvm-attempt-6, mac-python-jvm-attempt-7, mac-python-jvm-attempt-8, mac-python-jvm-attempt-9, mac-python-jvm-attempt-10, linux-native, windows, python-build-wheels-linux, python-build-wheels-windows, python-build-sdist, ruby-test, ruby-source-gem]
     if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.ruby == 'true') }}
     timeout-minutes: 20
     runs-on: ubuntu-latest
@@ -2108,7 +2336,7 @@ jobs:
 
   npm-package:
     name: npm package installs and works
-    needs: [changes, mac-native, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4, mac-native-attempt-5, release-packages]
+    needs: [changes, mac-native, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4, mac-native-attempt-5, mac-native-attempt-6, mac-native-attempt-7, mac-native-attempt-8, mac-native-attempt-9, mac-native-attempt-10, release-packages]
     if: ${{ !cancelled() && needs.changes.outputs.release == 'true' && github.triggering_actor != 'dependabot[bot]' }}
     timeout-minutes: 20
     runs-on: ubuntu-latest
@@ -2130,19 +2358,19 @@ jobs:
       - name: Pack, install and use the package
         run: |
           set -euo pipefail
-          python3 scripts/run_release_steps.py publish-npm-native \
+          python3 scripts/run_release_steps.py pack-npm-native \
             "Collect prebuilds" "Install devDependencies (TypeScript etc.)"
           for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
             test -s "js/prebuilds/$platform/pdf_oxide.node" ||
               { echo "::error::no addon was built for $platform"; exit 1; }
           done
-          mkdir "$RUNNER_TEMP/packed" "$RUNNER_TEMP/consumer"
-          (cd js && npm pack --pack-destination "$RUNNER_TEMP/packed")
-          python3 scripts/check_artifact_licenses.py "$RUNNER_TEMP/packed"
-          python3 scripts/check_glibc_floor.py "$RUNNER_TEMP/packed"
+          python3 scripts/run_release_steps.py pack-npm-native "Pack the package"
+          python3 scripts/check_artifact_licenses.py npm-package
+          python3 scripts/check_glibc_floor.py npm-package
+          mkdir "$RUNNER_TEMP/consumer"
           cd "$RUNNER_TEMP/consumer"
           npm init -y > /dev/null
-          npm install "$RUNNER_TEMP"/packed/pdf-oxide-*.tgz
+          npm install "$GITHUB_WORKSPACE"/npm-package/pdf-oxide-*.tgz
           cat > check.mjs <<'EOT'
           import { PdfDocument } from "pdf-oxide";
           const doc = PdfDocument.open(process.argv[2]);
@@ -2205,8 +2433,8 @@ jobs:
       # The actions are pinned by commit, Go modules by go.sum, Maven
       # plugins and dependencies by the versions pom.xml names (cached in
       # ~/.m2), and the Python package is the wheel python-build-wheels-linux built.
-      # The JS packages install from package.json's ranges, as in every
-      # other JS job: the repository keeps no package-lock.json.
+      # The JS packages install what js/package-lock.json names, as in every
+      # other JS job.
       - name: Cache Maven local repository
         continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2242,7 +2470,7 @@ jobs:
         run: |
           (cd go && go build -tags pdf_oxide_dev -o ../target/go_bench ./cmd/bench)
           mkdir -p lib && cp target/release/libpdf_oxide.a lib/
-          (cd js && npm install --ignore-scripts && npx node-gyp rebuild)
+          (cd js && npm ci --ignore-scripts && npx node-gyp rebuild)
           (cd java && mvn -B -q -P!dev compile dependency:build-classpath \
             -Dmdep.includeScope=runtime -Dmdep.outputFile="$PWD/../java_cp.txt")
           python3 -m pip install dist/*.whl
@@ -2285,23 +2513,38 @@ jobs:
   bindings-success:
     name: Bindings success
     if: ${{ !cancelled() || github.event_name != 'pull_request' }}
-    needs: [changes, native-lib, native-lib-more, native-jni, mac-native, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4, mac-native-attempt-5, mac-elixir-zig, mac-elixir-zig-attempt-2, mac-elixir-zig-attempt-3, mac-elixir-zig-attempt-4, mac-elixir-zig-attempt-5, mac-python-jvm, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3, mac-python-jvm-attempt-4, mac-python-jvm-attempt-5, linux-native, linux-jvm, windows, elixir-package-compiles-standalone, php-lint, php-audit, python-test, python-lint, python-stubs, python-build-wheels-linux, python-build-wheels-windows, python-build-sdist, python-docker-smoke-test, python-docs, r-cran, ruby-lint, ruby-security, ruby-test, ruby-source-gem, swift-consumer-linux, package-licenses, release-packages, npm-package, bench-marshal]
+    needs: [changes, native-lib, native-lib-more, native-jni, mac-native, mac-native-attempt-1-passed, mac-native-attempt-2, mac-native-attempt-3, mac-native-attempt-4, mac-native-attempt-5, mac-native-attempt-6, mac-native-attempt-7, mac-native-attempt-8, mac-native-attempt-9, mac-native-attempt-10, mac-elixir-zig, mac-elixir-zig-attempt-1-passed, mac-elixir-zig-attempt-2, mac-elixir-zig-attempt-3, mac-elixir-zig-attempt-4, mac-elixir-zig-attempt-5, mac-elixir-zig-attempt-6, mac-elixir-zig-attempt-7, mac-elixir-zig-attempt-8, mac-elixir-zig-attempt-9, mac-elixir-zig-attempt-10, mac-python-jvm, mac-python-jvm-attempt-1-passed, mac-python-jvm-attempt-2, mac-python-jvm-attempt-3, mac-python-jvm-attempt-4, mac-python-jvm-attempt-5, mac-python-jvm-attempt-6, mac-python-jvm-attempt-7, mac-python-jvm-attempt-8, mac-python-jvm-attempt-9, mac-python-jvm-attempt-10, linux-native, linux-jvm, windows, elixir-package-compiles-standalone, php-lint, php-audit, python-test, python-lint, python-stubs, python-build-wheels-linux, python-build-wheels-windows, python-build-sdist, python-docker-smoke-test, python-docs, r-cran, ruby-lint, ruby-security, ruby-test, ruby-source-gem, swift-consumer-linux, package-licenses, release-packages, npm-package, bench-marshal]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Wait for the owner's approval of a Dependabot update
+        # A person who starts only this job again has started no check either.
+        if: ${{ github.triggering_actor == 'dependabot[bot]' || needs.changes.result == 'skipped' }}
+        run: |
+          echo "::error::nothing was built: approve the pull request to start the checks"
+          exit 1
       - name: Fail when any job failed or was cancelled
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           python3 - <<'PY'
-          import json, os
+          import json, os, re
           needs = json.loads(os.environ["NEEDS"])
           # A job GitHub found no machine for counts as its last attempt.
-          last = {}
-          for k, v in sorted(needs.items()):
+          # The job that asks whether an attempt passed earlier decides nothing.
+          last, asked = {}, {}
+          # In their order: the tenth attempt comes after the second.
+          number = lambda k: int(re.sub(r"^.*-attempt-(\d+).*$", r"\1", k) if "-attempt-" in k else 1)
+          for k, v in sorted(needs.items(), key=lambda kv: number(kv[0])):
               job = k.partition("-attempt-")[0]
-              if v["result"] != "skipped" or job not in last:
+              if k.endswith("-attempt-1-passed"):
+                  asked[job] = v
+              elif v["result"] != "skipped" or job not in last:
                   last[job] = v["result"]
+          for job, v in asked.items():
+              passed = (v.get("outputs") or {}).get("passed") == "true"
+              if last.get(job) == "skipped" and v["result"] != "skipped" and not passed:
+                  last[job] = "never passed"
           bad = {k: r for k, r in last.items() if r not in ("success", "skipped")}
           for k, v in sorted(needs.items()):
               print(f"{v['result']:>10}  {k}")

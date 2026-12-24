@@ -108,20 +108,16 @@ fn test_page_text_allocations_grow_with_the_page() {
     // cuts, n log n a level over log n levels, not a term in the square of
     // the page. The bounds hold that shape and the per-glyph budget.
     //
-    // The budget was 16 a glyph. The column detector now goes on past a
-    // second corridor to ask whether the strip beside it is a column (so a
-    // table in one column of a two-column page is no third column), and on
-    // this page of six word columns aligned down 400 lines it classifies
-    // those strips once per question: 19.1 a glyph at 400 lines, 15.5 with
-    // the old early exit restored, the 50-to-400 ratio unchanged. The budget
-    // is 20 until those classifications are shared, which brings it back.
+    // The column detector asks the class of the strips between the gutters more
+    // than once, and on this page of six word columns there are several: each
+    // strip is classified once, which keeps the page inside its budget.
     assert!(
         large <= 11 * small,
         "50 lines made {small} allocations, 400 lines made {large}: faster than the reading \
          order's cuts grow"
     );
     assert!(
-        large <= 20 * large_glyphs,
-        "{large} allocations for {large_glyphs} glyphs: more than 20 a glyph"
+        large <= 16 * large_glyphs,
+        "{large} allocations for {large_glyphs} glyphs: more than 16 a glyph"
     );
 }

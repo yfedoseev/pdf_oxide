@@ -2,6 +2,67 @@
 
 All notable changes to PDFOxide are documented here.
 
+## [0.3.81] - 2026-12-24
+
+> Reading order, tables, merging and redaction: the regressions found since 0.3.78, and the reports on 0.3.80
+
+### Fixed
+
+- **A page whose `/Annots` names a missing object renders.** Such a reference is null (ISO 32000-1 §7.3.10), so the page is read as having no annotations, with a warning, instead of failing `render_page` and `get_annotations` with a parse error. Reported by @metheglin (#3470).
+- **Arial, Times New Roman and Courier New without `/Widths` have their own widths.** Such a font without `/Widths` is measured with the metrics of Helvetica, Times or Courier, bold and italic included; every character had one width. Reported by @ankursri494 (#3474).
+- **`page_crop_box` answers with an inherited box.** A `/CropBox` set on a page-tree node was used by extraction but reported as absent, and each call read every page reference of the document. Reported by @ankursri494 (#3475).
+- **A character's advance holds at every text angle.** `advance_width` and `rendered_advance` are the distance along the writing direction; they were zero for text turned 90° and too short for slanted text. Vertical text gives a positive distance, and the advance of the word gap an offset makes is measured on the page, not in unscaled text space. Reported by @ankursri494 (#3476).
+- **Merging keeps shared resources shared.** Pages merged in one call name one copy of the fonts, images and other streams they share, where each page had its own copy and the file grew with every page. Reported by @xusheng-tw (#3408).
+- **A merged or duplicated page keeps what it inherits.** Its page size, crop box, rotation and resources were lost when they stood on a page-tree node that is not brought along, and a copy lost its content when the page it copies was removed. A reference to an object the source does not hold no longer fails the merge.
+- **A redaction leaves nothing on copied or merged pages.** A page duplicated or merged in the same session kept the content, annotations and scripts a redaction or `sanitize_document` removed from the original, without an error. Redacting now fails and says which page to remove, or to save and reopen first, and `sanitize_document` cleans those pages too.
+- **A redacted form field's value is not saved.** When the value stood on the widget's parent field, or in an object of its own, it was still in the saved file.
+- **A title page with a logo is not taken for a scan.** A page of a few clean characters beside a picture smaller than the page classifies as text with an image region. Reported by @rcbevans (#3394).
+- **`page_image_handles` reports what it leaves out.** A drawn XObject that the resources do not name, that is missing or not a stream, or that is an image without usable dimensions gives a warning; the list was silently shorter. Reported by @rcbevans (#3395).
+- **Columns on part of a page are read one after the other.** A few lines set in two or more columns under a figure or a table, between full-width sections or in a corner of a wide page were read across, a line of each column in turn, in text, Markdown and HTML; 0.3.78 read them right (#3463, #3464, #3465, #3467).
+- **A small word stays in its line.** In scanned text, where each word has a size of its own, a small first word was taken for a margin note and moved to the end of the line (#3468).
+- **A value typed over a dot leader or a rule of underscores stays whole.** Text drawn over other text was woven into it glyph by glyph in words, lines and text; what is painted later is now read as a piece of its own, after the leader it covers. Reported by @karup (#3387).
+- **Words and lines report the baseline their glyphs were drawn on.** Where a line's runs stand at slightly different heights, `extract_words` and `extract_text_lines` gave some characters the height of their neighbours; they now agree with `extract_chars`. Reported by @karup (#3386).
+- **Curly quotes and dashes are no control codes.** In a font that maps the WinAnsi codes 0x80–0x9F to themselves, or maps them to nothing, those codes are read through WinAnsiEncoding (ISO 32000-1 Annex D.2) by every method; characters dropped them, and lines and text returned C1 controls. A code WinAnsi leaves unused is its bullet (Annex D.2, note 3). The codes of Symbol and ZapfDingbats, which are not WinAnsi's, give no such characters, and those of the Wingdings fonts and Webdings are read as the arrows, numbers and signs they show. Reported by @karup (#3381).
+- **A header row of boxes over a table is part of it.** A lone row of boxed header cells above the table's rows, with a title band between them or with other columns, was a one-row table of its own (#3433).
+- **Group names over the columns of a table are kept.** The upper row of a two-level header was left out where the corner over the row labels is blank (#3434).
+- **Captions under a row of pictures are text.** The captions of a figure's panels, with rules over or under them, were read as a table of one or two rows, split between words (#3435).
+- **A label turned up the margin no longer breaks the columns beside it.** Where the page number stands over such a label, the page was read across its columns (#3466).
+- **A subscript beside a denominator stays with its own base.** In a display equation, the index of a term next to a fraction was read as a superscript of the denominator and moved after it (#3436).
+- **A glyph name with no known character is reported.** Where `/Differences` names a glyph by a name with no Unicode value, the text holds the base encoding's character, which may not be the one shown; a structured warning now says so (ISO 32000-1 §9.10.2). Reported by @karup (#3379).
+- **Double-spaced text beside another column is a paragraph.** Each line of such a column was a paragraph of its own; a column of eight lines or more is now read whole (#3439).
+
+- **An exponent, an index or a limit drawn in pieces stays with its base.** The rest of a sum's limit or of an index was left on a line of its own when its first letter was set on the line, and an exponent beside its own subscript was read with the next line.
+- **A denominator wider than its numerator is read after it.** `∂xj` under `∂φ` came before it.
+- **An index beside a tall brace stays with its letter.** The end piece of a brace over several lines was taken for a line of text, and an index level with it was read there.
+- **A glyph a TrueType font's Unicode table leaves out is drawn.** Where an embedded font's (3,1) `cmap` subtable does not cover a code, its glyph is found through the (1,0) subtable or by its name in the `post` table (ISO 32000-1 §9.6.6.4); an empty box, or nothing, was drawn.
+- **Large bullets stay on the rows of their items.** A bullet in much larger type than its text was read as a line of its own, and two columns of such items were read across.
+- **A value written on a rule stays on it.** A value on a rule of underscores before a printed number, and a stamp over a contents line's dots, were read as part of what they stand on.
+- **Annotations added to a page in separate steps are all kept.** A page read again from a `DocumentEditor` had the annotations of the file, without those added or removed since, so saving it a second time lost the earlier change.
+- **Converting an edited document to PDF/A keeps the edits.** `document_editor_convert_to_pdf_a`, which the bindings call, converted the document as it was opened, under edits made for the original. The edits are now written first, and a conversion that fails, or has nothing to change, leaves the editor as it was.
+- **C#: a document stays open while a call on it runs.** In optimised code the garbage collector could free a document that nothing referred to after the call began, as in `PdfDocument.Open(path).ExtractAllText()`, and the process crashed.
+- **A redaction covers text however it was set, and works beside other edits.** Text state set in one place and used in another, copies of the content held elsewhere in the file, redactions a file brings itself, and edits made in the same session are all taken into account.
+- **A signature check reports what the signature does not cover.** Changes saved after signing are held to the signature's permission in every update, each page a signature stands on is looked at, and a time stamp needs a time-stamping certificate.
+- **A page's own markup is text in Markdown.** Tags and image marks printed on a page are escaped, not written as markup. A footnote is written in the syntax of its output: HTML no longer shows a linked footnote as `[text](address)`.
+- **PDF/X-1a and PDF/X-3 files are identified by the keys their standards name.** The validator asked PDF/X-1a:2003 and PDF/X-3 files for `/GTS_PDFXConformance`, which PDF/X-1a:2001 alone has, asked all of them for XMP metadata, and did not notice a file that names another level.
+- **Saving keeps the permissions of the file it replaces**, and turning a `Pdf` into bytes writes no temporary file.
+- **PHP and Ruby: an object that owns a native handle cannot be copied.** `clone` and `dup` raise an error; both copies freed the same handle.
+
+### Changed
+
+- **A bookmark split replaces no file.** The command line needs `--force` to replace one, and a split that fails leaves none of its files.
+- **MCP server:** `extract` replaces a file only with `overwrite`, and `--root DIR` keeps every path inside a directory.
+- **All bindings refuse a string argument with a NUL character inside**; it was cut there.
+- **Dart and Julia look for a development build beside the package**, no longer relative to the current directory.
+- **A lattice mesh shading with a row longer than its data is skipped.** The page is rendered without it.
+- **Content repeated many thousands of times on a page is read up to a limit**, with a warning on the document that says what was left out.
+- **The command line prints no control characters to a terminal.**
+
+### Performance
+
+- **Column detection looks at each strip of a page once.** Pages with aligned columns made about a quarter more allocations for each glyph than in 0.3.78 (#3438).
+- **A page with a ruled table is read with less repeated work.** Such a page took about a third more instructions than in 0.3.78 for the same text; it now takes about 7 % more (#3151).
+- **A PDF made from text, Markdown or HTML is laid out without building the font tables for each word.** 166 KB of Markdown took about 50 seconds; it takes a twentieth of one.
+
 ## [0.3.80] - 2026-12-22
 
 > The 0.3.79 content, released with the license texts in every archive

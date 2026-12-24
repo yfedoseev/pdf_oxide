@@ -445,7 +445,7 @@ defmodule PdfOxide do
 
   @doc """
   The version of the native library the binding is linked against, as
-  `{:ok, "0.3.80"}`: compare it with the package's own version to notice a
+  `{:ok, "0.3.81"}`: compare it with the package's own version to notice a
   package paired with the wrong library.
   """
   def library_version, do: Native.library_version()
@@ -959,11 +959,11 @@ defmodule PdfOxide do
   def set_page_media_box(%DocumentEditor{ref: ref}, page, x, y, w, h),
     do: Native.editor_set_media_box(ref, page, x * 1.0, y * 1.0, w * 1.0, h * 1.0)
 
-  @doc "Apply (burn in) redactions on a single (0-based) page."
+  @doc "Mark a (0-based) page's redactions to be applied on save: what they cover is removed from the file."
   def apply_page_redactions(%DocumentEditor{ref: ref}, page),
     do: Native.editor_apply_page_redactions(ref, page)
 
-  @doc "Apply all pending redactions across the document."
+  @doc "Mark every page's redactions to be applied on save."
   def apply_all_redactions(%DocumentEditor{ref: ref}), do: Native.editor_apply_all_redactions(ref)
 
   @doc "Whether a (0-based) page is marked for redaction."

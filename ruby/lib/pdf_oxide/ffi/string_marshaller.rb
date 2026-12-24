@@ -19,6 +19,20 @@ module PdfOxide
         ruby_string.to_s.encode('UTF-8', invalid: :replace, undef: :replace)
       end
 
+      # Native memory holding a Ruby string, NUL-terminated. The library reads
+      # up to the first NUL, so a string with one inside is refused, as the
+      # ffi gem refuses it for a `:string` argument.
+      # @param ruby_string [String]
+      # @return [FFI::MemoryPointer]
+      # @raise [PdfOxide::ArgumentError] the string contains a NUL.
+      def self.to_c_string(ruby_string)
+        if ruby_string.b.include?("\0".b)
+          raise ::PdfOxide::ArgumentError, 'a string argument must not contain a NUL byte'
+        end
+
+        ::FFI::MemoryPointer.from_string(ruby_string)
+      end
+
       # Read a C string pointer and free the underlying buffer.
       # @param ptr [FFI::Pointer]
       # @param free_after [Boolean] free with `free_string` after reading.

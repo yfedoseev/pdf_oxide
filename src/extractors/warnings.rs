@@ -240,7 +240,6 @@ pub(crate) fn document_warnings_go_to_thread_sink() -> bool {
 /// operation: each operation that drains the sink starts over), for a defect met on a per-pixel or per-glyph path. The message
 /// is built, formatted and logged only the first time, so a repeat costs one
 /// hash-set lookup.
-#[cfg_attr(not(feature = "rendering"), allow(dead_code))]
 pub(crate) fn push_global_warning_once(key: u64, build: impl FnOnce() -> Warning) {
     if !REPORTED_ONCE.with(|seen| seen.borrow_mut().insert(key)) {
         return;

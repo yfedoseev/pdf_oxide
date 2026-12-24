@@ -13,7 +13,7 @@ namespace PdfOxide.Internal
         /// <param name="path">UTF-8 null-terminated file path.</param>
         /// <param name="errorCode">Output parameter for error code.</param>
         /// <returns>Opaque handle to the PDF document, or null on error.</returns>
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial NativeHandle PdfDocumentOpen(
             string path,
@@ -146,7 +146,7 @@ namespace PdfOxide.Internal
             int pageIndex,
             out int errorCode);
 
-        [LibraryImport(LibName, EntryPoint = "pdf_document_extract_page_auto", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "pdf_document_extract_page_auto", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial IntPtr PdfDocumentExtractPageAuto(
             NativeHandle handle,
@@ -265,7 +265,7 @@ namespace PdfOxide.Internal
         /// FreeString). <paramref name="languagesCsv"/> is comma-joined
         /// language codes; NULL/empty → English.
         /// </summary>
-        [LibraryImport(LibName, EntryPoint = "pdf_oxide_prefetch_models", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "pdf_oxide_prefetch_models", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial nint PdfOxidePrefetchModels(
             string languagesCsv,
@@ -319,7 +319,7 @@ namespace PdfOxide.Internal
         /// grammar string. 0 = ok, 1 = invalid arg, 2 = parse error
         /// (not installed), 3 = already set.
         /// </summary>
-        [LibraryImport(LibName, EntryPoint = "pdf_oxide_crypto_set_policy", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "pdf_oxide_crypto_set_policy", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial int PdfOxideCryptoSetPolicy(string spec);
 
@@ -369,14 +369,6 @@ namespace PdfOxide.Internal
 
         [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        public static partial int pdf_document_search_all(NativeHandle handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string query, [MarshalAs(UnmanagedType.I1)] bool caseSensitive, out int errorCode);
-
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        public static partial int pdf_document_search_page(NativeHandle handle, int pageIndex, [MarshalAs(UnmanagedType.LPUTF8Str)] string query, [MarshalAs(UnmanagedType.I1)] bool caseSensitive, out int errorCode);
-
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial IntPtr pdf_document_export_form_data_to_bytes(IntPtr documentHandle, int formatType, out UIntPtr outLen, out int errorCode);
 
         [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
@@ -396,10 +388,10 @@ namespace PdfOxide.Internal
         [return: MarshalAs(UnmanagedType.I1)]
         public static partial bool pdf_document_is_encrypted(IntPtr handle);
 
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         [return: MarshalAs(UnmanagedType.I1)]
-        public static partial bool pdf_document_authenticate(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string password, out int errorCode);
+        public static partial bool pdf_document_authenticate(IntPtr handle, string password, out int errorCode);
 
         [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -434,13 +426,13 @@ namespace PdfOxide.Internal
         public static partial int pdf_document_remove_artifacts(IntPtr handle, float threshold, out int errorCode);
 
         // Search
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        public static partial IntPtr pdf_document_search_all(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string searchTerm, [MarshalAs(UnmanagedType.I1)] bool caseSensitive, out int errorCode);
+        public static partial IntPtr pdf_document_search_all(IntPtr handle, string searchTerm, [MarshalAs(UnmanagedType.I1)] bool caseSensitive, out int errorCode);
 
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        public static partial IntPtr pdf_document_search_page(IntPtr handle, int pageIndex, [MarshalAs(UnmanagedType.LPUTF8Str)] string searchTerm, [MarshalAs(UnmanagedType.I1)] bool caseSensitive, out int errorCode);
+        public static partial IntPtr pdf_document_search_page(IntPtr handle, int pageIndex, string searchTerm, [MarshalAs(UnmanagedType.I1)] bool caseSensitive, out int errorCode);
 
         [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -500,7 +492,7 @@ namespace PdfOxide.Internal
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial IntPtr pdf_document_get_outline(IntPtr handle, out int errorCode);
 
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial IntPtr pdf_document_plan_split_by_bookmarks(
             IntPtr handle, string optionsJson, out int errorCode);
@@ -527,7 +519,7 @@ namespace PdfOxide.Internal
         /// <summary>
         /// Opens a PDF document with a password.
         /// </summary>
-        [LibraryImport(LibName, EntryPoint = "pdf_document_open_with_password", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "pdf_document_open_with_password", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial NativeHandle pdf_document_open_with_password(
             string path,
@@ -634,7 +626,7 @@ namespace PdfOxide.Internal
         // They are additive raw declarations so every documented C symbol has a
         // direct P/Invoke; the high-level lifetime/SafeHandle logic is unchanged.
 
-        [LibraryImport(LibName, EntryPoint = "pdf_document_open", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "pdf_document_open", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial IntPtr pdf_document_open(string path, out int errorCode);
 

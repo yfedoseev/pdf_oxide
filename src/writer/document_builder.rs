@@ -3080,7 +3080,7 @@ impl DocumentBuilder {
     pub(crate) fn text_width(&self, name: &str, size: f32, text: &str) -> f32 {
         match self.embedded_fonts.iter().rev().find(|(n, _)| n == name) {
             Some((_, font)) => font.text_width(text, size),
-            None => super::font_manager::FontManager::new().text_width(text, name, size),
+            None => super::font_manager::FontManager::base14().text_width(text, name, size),
         }
     }
 

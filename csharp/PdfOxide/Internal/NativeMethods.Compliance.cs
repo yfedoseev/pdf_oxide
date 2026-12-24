@@ -17,7 +17,7 @@ namespace PdfOxide.Internal
         /// Creates an OCR engine from ONNX model file paths.
         /// Returns ERR_UNSUPPORTED when the native library was built without OCR support.
         /// </summary>
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial IntPtr pdf_ocr_engine_create(
             string detModelPath,

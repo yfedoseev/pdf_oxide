@@ -18,7 +18,7 @@ dart pub add pdf_oxide
 ```yaml
 # or in pubspec.yaml
 dependencies:
-  pdf_oxide: ^0.3.80
+  pdf_oxide: ^0.3.81
 ```
 
 The package is pure Dart; the native `libpdf_oxide.{so,dylib,dll}` is not
@@ -61,8 +61,9 @@ PDF_OXIDE_LIB_DIR="$PWD/../target/release" dart run example/basic_extraction.dar
 
 Native library resolution order: `PDF_OXIDE_LIB_PATH` (full path; an error if
 it does not exist) → `PDF_OXIDE_LIB_DIR` → the library `dart run
-pdf_oxide:install` installed → `../target/release` → `target/release` → system
-loader.
+pdf_oxide:install` installed → `target/release` of the source checkout the
+package is in → system loader. Nothing is looked up relative to the current
+directory.
 For Flutter, ship the platform library and set `PDF_OXIDE_LIB_PATH`.
 
 ## Quick start

@@ -95,7 +95,7 @@ fn as_owned_dict(
 /// Remove document-level sensitive constructs from a catalog dictionary
 /// per the enabled [`RedactionOptions`] toggles (feature-231 §4.6):
 ///
-/// * `scrub_metadata`      → `/Metadata` (catalog XMP)
+/// * `scrub_metadata`      → `/Metadata` (catalog XMP), `/PieceInfo` (§14.5)
 /// * `remove_javascript`   → `/OpenAction`, `/AA`, `/Names/JavaScript`
 /// * `remove_embedded_files` → `/AF`, `/Names/EmbeddedFiles`,
 ///   `/Names/Renditions` and `/Names/AlternatePresentations`
@@ -115,9 +115,11 @@ pub fn sanitize_catalog(
     let mut counts = SanitizeCounts::default();
 
     if opts.scrub_metadata {
-        if let Some(o) = out.remove("Metadata") {
-            collect_ref_ids(&o, &mut roots);
-            counts.metadata_streams += 1;
+        for key in ["Metadata", "PieceInfo"] {
+            if let Some(o) = out.remove(key) {
+                collect_ref_ids(&o, &mut roots);
+                counts.metadata_streams += 1;
+            }
         }
     }
 
@@ -325,6 +327,123 @@ pub fn sanitize_page(
         counts,
         changed,
     }
+}
+
+/// Apply the scrubs to an object that is neither the catalog nor a page:
+///
+/// * `scrub_metadata` → `/Metadata` of any stream or dictionary (§14.3.2: any
+///   component of a document may have one) and a stream's `/PieceInfo` (§14.5)
+/// * `remove_embedded_files` → `/AF` (§14.13, PDF 2.0) and a file
+///   specification's embedded bytes, `/EF` and `/RF` (Table 44), whatever
+///   refers to it
+///
+/// Dictionaries written inside the object are reached too. Returns whether
+/// anything was removed, with what the removals referred to in `roots`.
+pub(crate) fn sanitize_object(
+    obj: &mut Object,
+    opts: &RedactionOptions,
+    resolve: &dyn Fn(u32) -> Option<Object>,
+    roots: &mut Vec<u32>,
+    counts: &mut SanitizeCounts,
+) -> bool {
+    let (dict, stream) = match obj {
+        Object::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= sanitize_object(item, opts, resolve, roots, counts);
+            }
+            return changed;
+        },
+        Object::Dictionary(d) => (d, false),
+        Object::Stream { dict, .. } => (dict, true),
+        _ => return false,
+    };
+    let resolved = |o: &Object| match o {
+        Object::Reference(r) => resolve(r.id),
+        other => Some(other.clone()),
+    };
+    // A resource may be named like one of these keys (`/Font << /AF 5 0 R >>`):
+    // the value has to be what the key stands for.
+    let is_metadata = |o: &Object| {
+        matches!(resolved(o), Some(Object::Stream { dict, .. })
+            if dict.get("Type").and_then(|t| t.as_name()) == Some("Metadata"))
+    };
+    let is_file = |o: &Object| {
+        resolved(o).is_some_and(|o| {
+            o.as_dict().is_some_and(|d| {
+                d.contains_key("EF")
+                    || matches!(d.get("Type").and_then(|t| t.as_name()), Some("Filespec" | "F"))
+            })
+        })
+    };
+    let mut gone: Vec<&str> = Vec::new();
+    if opts.scrub_metadata {
+        if dict
+            .get("Metadata")
+            .is_some_and(|m| stream || is_metadata(m))
+        {
+            gone.push("Metadata");
+        }
+        if stream && dict.contains_key("PieceInfo") {
+            gone.push("PieceInfo");
+        }
+    }
+    if opts.remove_embedded_files {
+        let files = |o: &Object| match resolved(o) {
+            Some(Object::Array(a)) => a.iter().any(is_file),
+            Some(other) => is_file(&other),
+            None => false,
+        };
+        if dict.get("AF").is_some_and(|f| stream || files(f)) {
+            gone.push("AF");
+        }
+        let specification = ["F", "UF", "DOS", "Mac", "Unix"]
+            .iter()
+            .any(|k| dict.contains_key(*k))
+            || matches!(dict.get("Type").and_then(|t| t.as_name()), Some("Filespec" | "F"));
+        if specification {
+            gone.extend(["EF", "RF"].iter().filter(|k| dict.contains_key(**k)));
+        }
+    }
+    let changed = !gone.is_empty();
+    for key in gone {
+        if let Some(o) = dict.remove(key) {
+            collect_ref_ids(&o, roots);
+            match key {
+                "Metadata" | "PieceInfo" => counts.metadata_streams += 1,
+                _ => counts.embedded_files += 1,
+            }
+        }
+    }
+    dict.values_mut().fold(changed, |changed, value| {
+        sanitize_object(value, opts, resolve, roots, counts) || changed
+    })
+}
+
+/// Whether an XFA form (§12.7.8), the value of `/AcroForm /XFA`, carries a
+/// script: any of its packets has a `script` element, or cannot be read.
+pub(crate) fn xfa_has_script(xfa: &Object, load: &dyn Fn(&Object) -> Option<Object>) -> bool {
+    let packets = match load(xfa) {
+        // Named and content alternate; one that is not there is unread.
+        Some(Object::Array(a)) => match a.iter().map(load).collect::<Option<Vec<_>>>() {
+            Some(packets) => packets,
+            None => return true,
+        },
+        Some(one) => vec![one],
+        None => return true,
+    };
+    // One packet may be cut anywhere, a tag's name included.
+    let mut text = Vec::new();
+    for packet in packets {
+        if let Object::Stream { .. } = packet {
+            match packet.decode_stream_data() {
+                Ok(data) => text.extend(data.into_iter().filter(|&b| b != 0)),
+                Err(_) => return true,
+            }
+        }
+    }
+    text.windows(7)
+        .any(|w| matches!(w[0], b'<' | b':') && &w[1..] == b"script")
 }
 
 /// Annotation subtypes whose payload is embedded file or media data:

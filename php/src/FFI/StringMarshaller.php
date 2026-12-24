@@ -19,9 +19,11 @@ class StringMarshaller
      *
      * @param string $str The PHP string to convert
      * @return CData FFI CData representation of the C string
+     * @throws \PdfOxide\Exceptions\ValidationException when it contains a NUL
      */
     public static function toCString(string $str): CData
     {
+        Native::text($str);
         $ffi = NativeLibrary::getInstance();
         $bytes = strlen($str) + 1;
 

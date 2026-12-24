@@ -119,10 +119,15 @@ impl TextBlock {
 
         let avg_font_size = chars.iter().map(|c| c.font_size).sum::<f32>() / chars.len() as f32;
 
-        // Find dominant font (most common)
+        // Find dominant font (most common). Most blocks are set in one font,
+        // which needs no counting.
         let mut font_counts = HashMap::new();
-        for c in &chars {
-            *font_counts.entry(c.font_name.as_str()).or_insert(0) += 1;
+        if chars.iter().all(|c| c.font_name == chars[0].font_name) {
+            font_counts.insert(chars[0].font_name.as_str(), chars.len());
+        } else {
+            for c in &chars {
+                *font_counts.entry(c.font_name.as_str()).or_insert(0) += 1;
+            }
         }
         // Explicit tie-break, not `max_by_key`: it returns the LAST maximal
         // element, and over a `HashMap` that is the per-process-randomized
@@ -210,6 +215,23 @@ impl TextBlock {
         }
         self.text.push_str(&other.text);
         self.chars.extend(other.chars);
+    }
+
+    /// Move the glyphs that were read on a row other than the baseline they
+    /// were drawn on ([`TextSpan::mark_drawn_baselines`]) to that baseline,
+    /// and the block's box with them.
+    pub(crate) fn stand_on_drawn_baselines(&mut self) {
+        let mut moved = false;
+        for c in &mut self.chars {
+            if c.origin_y != c.bbox.y {
+                c.bbox.y = c.origin_y;
+                moved = true;
+            }
+        }
+        if let (true, Some(first)) = (moved, self.chars.first()) {
+            let first = first.bbox;
+            self.bbox = self.chars.iter().fold(first, |b, c| b.union(&c.bbox));
+        }
     }
 
     /// Get the center point of the text block.

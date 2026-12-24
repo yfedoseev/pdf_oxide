@@ -153,6 +153,20 @@ fn type5_lattice_tessellates_rows() {
     assert_eq!(tris.len(), 4);
 }
 
+/// A row longer than the stream ends the mesh; the data, not
+/// `/VerticesPerRow`, sizes what is read.
+#[test]
+fn test_a_lattice_row_longer_than_its_data_draws_nothing() {
+    let params = MeshParams {
+        bits_per_flag: 8,
+        bits_per_coord: 8,
+        bits_per_comp: 8,
+        vertices_per_row: usize::MAX,
+        decode: vec![(0.0, 1.0), (0.0, 1.0), (0.0, 1.0)],
+    };
+    assert!(decode_type5_stream(&[0, 0, 0, 255, 0, 0], &params, 100).is_empty());
+}
+
 /// Barycentric colour interpolation: a triangle with red/green/blue
 /// corners yields the exact vertex colour at each corner and a mixed
 /// colour near the centroid.

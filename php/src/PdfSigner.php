@@ -15,6 +15,7 @@ use PdfOxide\Exceptions\IoException;
 use PdfOxide\Exceptions\SignatureException;
 use PdfOxide\Exceptions\ValidationException;
 use PdfOxide\FFI\FunctionBindings;
+use PdfOxide\FFI\Native;
 use PdfOxide\FFI\NativeLibrary;
 
 /**
@@ -293,6 +294,7 @@ final class PdfSigner
         if ($s === null) {
             return null;
         }
+        Native::text($s);
         $len = strlen($s);
         $ffi = NativeLibrary::getInstance();
         // +1 for NUL terminator. `false` = unowned — we rely on PHP's
@@ -348,6 +350,9 @@ final class PdfSigner
             $this->credentials = null;
         }
     }
+
+    /** Not copyable: a copy would free the same native handle again. */
+    private function __clone() {}
 
     public function __destruct()
     {

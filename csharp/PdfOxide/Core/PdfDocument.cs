@@ -1939,44 +1939,74 @@ namespace PdfOxide.Core
         // Every member that touches the native handle holds the lock for the whole call and
         // checks for disposal under it: readers share the lock, mutating calls and Dispose
         // take it exclusively. The lock is reentrant, so members may call each other.
+        // The scope also leases the handle: the lock does not hold back a finalizer, which
+        // could otherwise free the document during a call that is the last use of it.
         private ReadScope EnterRead()
         {
             _lock.EnterReadLock();
-            if (_disposed)
+            try
+            {
+                ThrowIfDisposed();
+                return new ReadScope(_lock, _handle.LeasePointer());
+            }
+            catch
             {
                 _lock.ExitReadLock();
-                ThrowIfDisposed();
+                throw;
             }
-            return new ReadScope(_lock);
         }
 
         private WriteScope EnterWrite()
         {
             _lock.EnterWriteLock();
-            if (_disposed)
+            try
+            {
+                ThrowIfDisposed();
+                return new WriteScope(_lock, _handle.LeasePointer());
+            }
+            catch
             {
                 _lock.ExitWriteLock();
-                ThrowIfDisposed();
+                throw;
             }
-            return new WriteScope(_lock);
         }
 
+        // The lease ends before the lock does, so a Dispose waiting for the lock is the one
+        // that frees the document.
         private readonly struct ReadScope : IDisposable
         {
             private readonly ReaderWriterLockSlim _owner;
+            private readonly NativeHandle.Lease _lease;
 
-            internal ReadScope(ReaderWriterLockSlim owner) => _owner = owner;
+            internal ReadScope(ReaderWriterLockSlim owner, NativeHandle.Lease lease)
+            {
+                _owner = owner;
+                _lease = lease;
+            }
 
-            public void Dispose() => _owner.ExitReadLock();
+            public void Dispose()
+            {
+                _lease.Dispose();
+                _owner.ExitReadLock();
+            }
         }
 
         private readonly struct WriteScope : IDisposable
         {
             private readonly ReaderWriterLockSlim _owner;
+            private readonly NativeHandle.Lease _lease;
 
-            internal WriteScope(ReaderWriterLockSlim owner) => _owner = owner;
+            internal WriteScope(ReaderWriterLockSlim owner, NativeHandle.Lease lease)
+            {
+                _owner = owner;
+                _lease = lease;
+            }
 
-            public void Dispose() => _owner.ExitWriteLock();
+            public void Dispose()
+            {
+                _lease.Dispose();
+                _owner.ExitWriteLock();
+            }
         }
 
         /// <summary>

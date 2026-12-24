@@ -171,14 +171,21 @@ fn test_sign_pades_t_embeds_timestamp_and_classifies_bt() {
     let content = b"PAdES-B-T content under signature";
     let signer = PdfSigner::new(creds, SignOptions::default());
 
-    // Offline stub TSA: returns a minimal well-formed DER SEQUENCE
-    // standing in for an RFC 3161 TimeStampToken (no network in unit
-    // tests). It must receive the signature
-    // value to timestamp.
+    // A throwaway TSA with the test key (no network in unit tests). It must
+    // receive the signature value to timestamp.
+    let tsa = SigningCredentials::from_pem(&cert_pem, &key_pem).unwrap();
     let seen = std::cell::RefCell::new(Vec::new());
     let token: &dyn Fn(&[u8]) -> Result<Vec<u8>> = &|sig: &[u8]| {
         *seen.borrow_mut() = sig.to_vec();
-        Ok(vec![0x30, 0x07, 0x02, 0x01, 0x01, 0x04, 0x02, b't', b's'])
+        Ok(super::super::timestamp::token_builder::signed_token(
+            &tsa.certificate,
+            &tsa.private_key,
+            super::super::timestamp::token_builder::OID_CT_TSTINFO,
+            &super::super::timestamp::token_builder::tst_info(
+                super::super::timestamp::token_builder::ImprintHash::Sha256,
+                sig,
+            ),
+        ))
     };
 
     let b_b = signer.sign_pades(content).unwrap();

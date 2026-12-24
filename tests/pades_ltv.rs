@@ -17,6 +17,11 @@
 //! manual release gate — not automatable here.
 #![cfg(feature = "signatures")]
 
+#[path = "common/time_stamp_token.rs"]
+mod time_stamp_token;
+
+use time_stamp_token::{signed_token, tst_info, ImprintHash, OID_CT_TSTINFO};
+
 use pdf_oxide::signatures::{
     classify_pades_level, read_dss, sign_pdf_bytes, sign_pdf_bytes_pades, verify_signer_detached,
     ByteRangeCalculator, PadesLevel, RevocationMaterial, SignOptions, SignatureInfo, SignerVerify,
@@ -43,7 +48,7 @@ fn minimal_pdf() -> Vec<u8> {
 
 fn opts() -> SignOptions {
     SignOptions {
-        estimated_size: 4096,
+        estimated_size: 16384,
         ..Default::default()
     }
 }
@@ -58,12 +63,18 @@ fn material_with(cert_der: Vec<u8>) -> RevocationMaterial {
     m
 }
 
-/// A mock RFC 3161 token source — a structurally well-formed DER
-/// SEQUENCE (the core only requires `token_der[0] == 0x30`; full token
-/// cryptographic validity is the EU-DSS-gated concern, not provable
-/// offline). Returns the same token for any signature value.
+/// A throwaway TSA: a token over the bytes it is given, signed with the test
+/// key.
 fn mock_tsa() -> impl Fn(&[u8]) -> pdf_oxide::error::Result<Vec<u8>> {
-    |_sig: &[u8]| Ok(vec![0x30, 0x07, 0x02, 0x01, 0x01, 0x04, 0x02, b't', b's'])
+    let c = creds();
+    move |sig: &[u8]| {
+        Ok(signed_token(
+            &c.certificate,
+            &c.private_key,
+            OID_CT_TSTINFO,
+            &tst_info(ImprintHash::Sha256, sig),
+        ))
+    }
 }
 
 /// Hex-decode (uppercase or lowercase).
@@ -168,6 +179,30 @@ fn b_t_roundtrip() {
     assert_eq!(verify(pdf.len(), &signed), SignerVerify::Valid, "I1");
     let (_, _, contents) = parse_sig(pdf.len(), &signed);
     assert_eq!(classify_pades_level(&info_with(contents), None), PadesLevel::BT);
+}
+
+/// The attribute is unsigned, so anyone can add one: a token that is not a
+/// time stamp, or stamps other bytes, makes no B-T signature of it, and no
+/// B-LT one with a DSS.
+#[test]
+fn test_a_token_that_does_not_stamp_the_signature_is_not_b_t() {
+    let honest = mock_tsa();
+    let junk = |_: &[u8]| Ok(vec![0x30, 0x07, 0x02, 0x01, 0x01, 0x04, 0x02, b't', b's']);
+    let other = |_: &[u8]| honest(b"other bytes");
+    let tokens: [&dyn Fn(&[u8]) -> pdf_oxide::error::Result<Vec<u8>>; 2] = [&junk, &other];
+    for token in tokens {
+        let pdf = minimal_pdf();
+        let c = creds();
+        let material = material_with(c.certificate.clone());
+        let signed =
+            sign_pdf_bytes_pades(&pdf, &c, opts(), PadesLevel::BLt, Some(token), &material)
+                .expect("signs");
+        assert_eq!(verify(pdf.len(), &signed), SignerVerify::Valid);
+        let doc = pdf_oxide::document::PdfDocument::from_bytes(signed.clone()).unwrap();
+        let dss = read_dss(&doc).unwrap().expect("a DSS");
+        let (_, _, contents) = parse_sig(pdf.len(), &signed);
+        assert_eq!(classify_pades_level(&info_with(contents), Some(&dss)), PadesLevel::BB);
+    }
 }
 
 /// B-T without a timestamper fails closed (no silent down-level to B-B).

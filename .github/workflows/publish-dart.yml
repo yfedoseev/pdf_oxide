@@ -1,0 +1,40 @@
+name: Publish Dart
+
+# The upload to pub.dev, which takes one only from a run started at the version's
+# tag. release.yml starts this there once the release is made; it can also be
+# started by hand with the tag chosen as the branch.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish Dart to pub.dev
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # pub.dev reads the run's own token; no secret is stored
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Dart
+        uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+
+      - name: pub get
+        working-directory: dart
+        run: dart pub get
+
+      - name: Publish to pub.dev
+        working-directory: dart
+        run: dart pub publish --force

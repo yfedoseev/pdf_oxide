@@ -151,6 +151,10 @@ pub enum Command {
         /// Do not emit the pages before the first bookmark as a front-matter file
         #[arg(long = "no-front-matter")]
         no_front_matter: bool,
+        /// Replace files already named as a bookmark's segment (never the input);
+        /// without it the split fails and writes nothing
+        #[arg(long, requires = "by_bookmarks")]
+        force: bool,
     },
 
     /// Create a PDF from Markdown, HTML, or plain text

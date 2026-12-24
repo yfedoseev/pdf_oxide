@@ -13,7 +13,7 @@ namespace PdfOxide.Internal
         /// <param name="path">UTF-8 null-terminated file path.</param>
         /// <param name="errorCode">Output parameter for error code.</param>
         /// <returns>Opaque handle to DocumentEditor, or null on error.</returns>
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial NativeHandle DocumentEditorOpen(
             string path,
@@ -92,7 +92,7 @@ namespace PdfOxide.Internal
         /// <param name="handle">The editor handle.</param>
         /// <param name="title">UTF-8 null-terminated title string.</param>
         /// <param name="errorCode">Output parameter for error code.</param>
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial void DocumentEditorSetTitle(
             NativeHandle handle,
@@ -117,7 +117,7 @@ namespace PdfOxide.Internal
         /// <param name="handle">The editor handle.</param>
         /// <param name="author">UTF-8 null-terminated author string.</param>
         /// <param name="errorCode">Output parameter for error code.</param>
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial void DocumentEditorSetAuthor(
             NativeHandle handle,
@@ -142,7 +142,7 @@ namespace PdfOxide.Internal
         /// <param name="handle">The editor handle.</param>
         /// <param name="subject">UTF-8 null-terminated subject string.</param>
         /// <param name="errorCode">Output parameter for error code.</param>
-        [LibraryImport(LibName, EntryPoint = "document_editor_set_subject", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "document_editor_set_subject", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial void DocumentEditorSetSubject(
             NativeHandle handle,
@@ -156,7 +156,7 @@ namespace PdfOxide.Internal
         /// <param name="path">UTF-8 null-terminated output file path.</param>
         /// <param name="errorCode">Output parameter for error code.</param>
         /// <returns>0 on success, non-zero on error.</returns>
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial int DocumentEditorSave(
             NativeHandle handle,
@@ -185,7 +185,7 @@ namespace PdfOxide.Internal
         /// <summary>
         /// Sets the producer metadata on a DocumentEditor.
         /// </summary>
-        [LibraryImport(LibName, EntryPoint = "document_editor_set_producer", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "document_editor_set_producer", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial int document_editor_set_producer(
             NativeHandle handle,
@@ -204,7 +204,7 @@ namespace PdfOxide.Internal
         /// <summary>
         /// Sets the creation date on a DocumentEditor.
         /// </summary>
-        [LibraryImport(LibName, EntryPoint = "document_editor_set_creation_date", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "document_editor_set_creation_date", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial int document_editor_set_creation_date(
             NativeHandle handle,
@@ -302,7 +302,7 @@ namespace PdfOxide.Internal
         /// <summary>
         /// Merges pages from another PDF file into the current document.
         /// </summary>
-        [LibraryImport(LibName, EntryPoint = "document_editor_merge_from", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "document_editor_merge_from", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial int document_editor_merge_from(
             NativeHandle handle,
@@ -312,7 +312,7 @@ namespace PdfOxide.Internal
         /// <summary>
         /// Saves the document with encryption (user and owner passwords).
         /// </summary>
-        [LibraryImport(LibName, EntryPoint = "document_editor_save_encrypted", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "document_editor_save_encrypted", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial int document_editor_save_encrypted(
             NativeHandle handle,
@@ -324,7 +324,7 @@ namespace PdfOxide.Internal
         /// <summary>
         /// Sets a form field value by name.
         /// </summary>
-        [LibraryImport(LibName, EntryPoint = "document_editor_set_form_field_value", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "document_editor_set_form_field_value", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial int document_editor_set_form_field_value(
             NativeHandle handle,
@@ -397,12 +397,12 @@ namespace PdfOxide.Internal
             NativeHandle handle, int level, out int errorCode);
 
         /// <summary>Saves the document with AES-256 encryption and returns the bytes.</summary>
-        [LibraryImport(LibName, EntryPoint = "document_editor_save_encrypted_to_bytes")]
+        [LibraryImport(LibName, EntryPoint = "document_editor_save_encrypted_to_bytes", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial IntPtr document_editor_save_encrypted_to_bytes(
             NativeHandle handle,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string userPassword,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string ownerPassword,
+            string userPassword,
+            string ownerPassword,
             out nuint outLen, out int errorCode);
 
         /// <summary>Saves the editor to bytes with compress / garbage-collect / linearize options.</summary>
@@ -424,7 +424,7 @@ namespace PdfOxide.Internal
             out int errorCode);
 
         /// <summary>Sets the keywords metadata on a DocumentEditor.</summary>
-        [LibraryImport(LibName, EntryPoint = "document_editor_set_keywords", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "document_editor_set_keywords", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial int document_editor_set_keywords(
             NativeHandle handle,
@@ -441,7 +441,7 @@ namespace PdfOxide.Internal
             out int errorCode);
 
         /// <summary>Embeds a file attachment into the document.</summary>
-        [LibraryImport(LibName, EntryPoint = "document_editor_embed_file", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "document_editor_embed_file", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial int document_editor_embed_file(
             NativeHandle handle,
@@ -450,7 +450,7 @@ namespace PdfOxide.Internal
             nuint length,
             out int errorCode);
 
-        /// <summary>Burns in redaction annotations on a single page.</summary>
+        /// <summary>Applies the redactions of a single page when the document is saved: what they cover is removed from the file.</summary>
         [LibraryImport(LibName, EntryPoint = "document_editor_apply_page_redactions")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial int document_editor_apply_page_redactions(
@@ -458,7 +458,7 @@ namespace PdfOxide.Internal
             nuint page,
             out int errorCode);
 
-        /// <summary>Burns in all pending redaction annotations.</summary>
+        /// <summary>Applies the redactions of every page when the document is saved: what they cover is removed from the file.</summary>
         [LibraryImport(LibName, EntryPoint = "document_editor_apply_all_redactions")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial int document_editor_apply_all_redactions(
@@ -569,7 +569,7 @@ namespace PdfOxide.Internal
             nuint page,
             out int errorCode);
 
-        [LibraryImport(LibName, EntryPoint = "document_editor_open", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "document_editor_open", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial IntPtr document_editor_open(string path, out int errorCode);
 
@@ -577,7 +577,7 @@ namespace PdfOxide.Internal
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial void document_editor_free(IntPtr handle);
 
-        [LibraryImport(LibName, EntryPoint = "document_editor_save", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "document_editor_save", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial int document_editor_save(IntPtr handle, string path, out int errorCode);
     }

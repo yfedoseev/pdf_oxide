@@ -106,61 +106,18 @@ impl PageFontStats {
         Self::of(spans)
     }
 
-    /// The same statistics measured over glyphs: each glyph is one character
-    /// of the size mass, the line height is read from the body glyphs'
-    /// baselines and the character width is the body glyphs' mean width.
-    /// Empty input → returns [`PageFontStats::default`].
-    pub(crate) fn of_chars(chars: &[TextChar]) -> Self {
+    /// `dominant_em` measured over glyphs, each one character of the size
+    /// mass. Empty input → that of [`PageFontStats::default`].
+    pub(crate) fn dominant_em_of(chars: &[TextChar]) -> f32 {
         let mut size_mass = SizeMass::default();
-        let mut font_buckets: std::collections::BTreeMap<&str, usize> =
-            std::collections::BTreeMap::new();
-        for c in chars {
-            if !c.font_size.is_finite() || c.font_size <= 0.0 {
-                continue;
-            }
-            size_mass.add(c.font_size, 1);
-            *font_buckets.entry(c.font_name.as_str()).or_insert(0) += 1;
+        // Glyphs of one size follow each other: each run of them is counted
+        // once.
+        for run in chars.chunk_by(|a, b| a.font_size == b.font_size) {
+            size_mass.add(run[0].font_size, run.len());
         }
-        let Some(dominant_em) = size_mass.body_size() else {
-            return Self::default();
-        };
-        let body_font_name = font_buckets
-            .iter()
-            .max_by(|(a_name, a_count), (b_name, b_count)| {
-                a_count.cmp(b_count).then_with(|| b_name.cmp(a_name))
-            })
-            .map(|(name, _)| (*name).to_string())
-            .unwrap_or_default();
-        // The body's glyphs that set ink: a space's box says nothing of the
-        // type's width, and its baseline nothing a letter's does not.
-        let body = |c: &&TextChar| {
-            !c.char.is_whitespace()
-                && c.font_name == body_font_name
-                && (c.font_size - dominant_em).abs() <= 0.25
-        };
-        let ys: Vec<f32> = chars
-            .iter()
-            .filter(body)
-            .filter(|c| c.bbox.y.is_finite())
-            .map(|c| c.bbox.y)
-            .collect();
-        let dominant_line_height = line_height_of(ys, dominant_em).unwrap_or(dominant_em * 1.2);
-        let (width, count) = chars
-            .iter()
-            .filter(body)
-            .filter(|c| c.bbox.width > 0.0)
-            .fold((0.0_f64, 0_usize), |(w, n), c| (w + c.bbox.width as f64, n + 1));
-        let dominant_char_width = if count > 0 {
-            (width / count as f64) as f32
-        } else {
-            dominant_em * 0.5
-        };
-        Self {
-            dominant_em,
-            dominant_line_height,
-            dominant_char_width,
-            body_font_name,
-        }
+        size_mass
+            .body_size()
+            .unwrap_or_else(|| Self::default().dominant_em)
     }
 
     /// [`Self::from_spans`] over owned or borrowed runs: a caller testing a

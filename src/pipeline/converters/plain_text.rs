@@ -51,7 +51,7 @@ impl PlainTextConverter {
         }
         let line_height = current.span.font_size.max(previous.span.font_size);
         let gap = super::line_separation_y(&previous.span, &current.span);
-        gap > rhythm.gap_limit(line_height, self.paragraph_gap_ratio)
+        gap > rhythm.gap_limit(&previous.span, line_height, self.paragraph_gap_ratio)
             || rhythm.indent_opens(&current.span, &previous.span)
             || rhythm.short_title_before_number(&current.span, &previous.span)
     }

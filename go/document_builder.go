@@ -272,6 +272,9 @@ type EmbeddedFont struct {
 // EmbeddedFontFromFile loads a TTF/OTF font from disk.
 func EmbeddedFontFromFile(path string) (*EmbeddedFont, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(path); err != nil {
+		return nil, err
+	}
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
 	var ec C.int
@@ -289,6 +292,9 @@ func EmbeddedFontFromFile(path string) (*EmbeddedFont, error) {
 // name="" to use the PostScript name from the font face.
 func EmbeddedFontFromBytes(data []byte, name string) (*EmbeddedFont, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(name); err != nil {
+		return nil, err
+	}
 	if len(data) == 0 {
 		return nil, fmt.Errorf("pdf_oxide: EmbeddedFontFromBytes: data is empty")
 	}
@@ -395,6 +401,9 @@ func (b *DocumentBuilder) setString(
 	name string, value string,
 ) error {
 	defer lockOSThread()()
+	if err := checkNoNUL(value); err != nil {
+		return err
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.checkUsable(); err != nil {
@@ -462,6 +471,9 @@ func (b *DocumentBuilder) OnOpen(script string) error {
 // or Build fails rather than write a dead link.
 func (b *DocumentBuilder) NamedDestination(name string, pageIndex int) error {
 	defer lockOSThread()()
+	if err := checkNoNUL(name); err != nil {
+		return err
+	}
 	if pageIndex < 0 {
 		return fmt.Errorf("namedDestination: negative page index %d", pageIndex)
 	}
@@ -510,6 +522,9 @@ func (b *DocumentBuilder) Language(lang string) error {
 // Emitted in /RoleMap inside the StructTreeRoot when TaggedPdfUa1 is set.
 // Multiple calls accumulate entries. Bundle F-4.
 func (b *DocumentBuilder) RoleMap(custom, standard string) error {
+	if err := checkNoNUL(custom, standard); err != nil {
+		return err
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.checkUsable(); err != nil {
@@ -530,6 +545,9 @@ func (b *DocumentBuilder) RoleMap(custom, standard string) error {
 // EmbeddedFont on success — do not Close the font after.
 func (b *DocumentBuilder) RegisterEmbeddedFont(name string, font *EmbeddedFont) error {
 	defer lockOSThread()()
+	if err := checkNoNUL(name); err != nil {
+		return err
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.checkUsable(); err != nil {
@@ -638,6 +656,9 @@ func (b *DocumentBuilder) Build() ([]byte, error) {
 // Save writes the PDF to path. CONSUMES the builder.
 func (b *DocumentBuilder) Save(path string) error {
 	defer lockOSThread()()
+	if err := checkNoNUL(path); err != nil {
+		return err
+	}
 	h, err := b.consume()
 	if err != nil {
 		return err
@@ -656,6 +677,9 @@ func (b *DocumentBuilder) Save(path string) error {
 // CONSUMES the builder.
 func (b *DocumentBuilder) SaveEncrypted(path, userPassword, ownerPassword string) error {
 	defer lockOSThread()()
+	if err := checkNoNUL(path, userPassword, ownerPassword); err != nil {
+		return err
+	}
 	h, err := b.consume()
 	if err != nil {
 		return err
@@ -678,6 +702,9 @@ func (b *DocumentBuilder) SaveEncrypted(path, userPassword, ownerPassword string
 // CONSUMES the builder.
 func (b *DocumentBuilder) ToBytesEncrypted(userPassword, ownerPassword string) ([]byte, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(userPassword, ownerPassword); err != nil {
+		return nil, err
+	}
 	h, err := b.consume()
 	if err != nil {
 		return nil, err
@@ -723,6 +750,14 @@ func (p *PageBuilder) checkUsable() bool {
 	return true
 }
 
+// noNUL refuses text the library would cut at a NUL: the first is the chain's error.
+func (p *PageBuilder) noNUL(texts ...string) *PageBuilder {
+	if p.checkUsable() {
+		p.err = checkNoNUL(texts...)
+	}
+	return p
+}
+
 func (p *PageBuilder) callInt(fn func(h unsafe.Pointer, ec *C.int) C.int) *PageBuilder {
 	defer lockOSThread()()
 	if !p.checkUsable() {
@@ -737,7 +772,7 @@ func (p *PageBuilder) callInt(fn func(h unsafe.Pointer, ec *C.int) C.int) *PageB
 
 // Font sets the font + size for subsequent text on this page.
 func (p *PageBuilder) Font(name string, size float32) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(name).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cName := C.CString(name)
 		defer C.free(unsafe.Pointer(cName))
 		return C.pdf_page_builder_font(h, cName, C.float(size), ec)
@@ -753,7 +788,7 @@ func (p *PageBuilder) At(x, y float32) *PageBuilder {
 
 // Text emits a line of text at the current cursor position.
 func (p *PageBuilder) Text(text string) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(text).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(text)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_text(h, cs, ec)
@@ -762,7 +797,7 @@ func (p *PageBuilder) Text(text string) *PageBuilder {
 
 // Heading emits a heading. level is 1-6.
 func (p *PageBuilder) Heading(level uint8, text string) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(text).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(text)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_heading(h, C.uchar(level), cs, ec)
@@ -771,7 +806,7 @@ func (p *PageBuilder) Heading(level uint8, text string) *PageBuilder {
 
 // Paragraph emits a paragraph with automatic line wrapping.
 func (p *PageBuilder) Paragraph(text string) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(text).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(text)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_paragraph(h, cs, ec)
@@ -796,7 +831,7 @@ func (p *PageBuilder) HorizontalRule() *PageBuilder {
 
 // LinkURL attaches a URL link to the previous text element.
 func (p *PageBuilder) LinkURL(url string) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(url).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(url)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_link_url(h, cs, ec)
@@ -812,7 +847,7 @@ func (p *PageBuilder) LinkPage(pageIndex uint) *PageBuilder {
 
 // LinkNamed links the previous text to a named destination.
 func (p *PageBuilder) LinkNamed(destination string) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(destination).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(destination)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_link_named(h, cs, ec)
@@ -821,7 +856,7 @@ func (p *PageBuilder) LinkNamed(destination string) *PageBuilder {
 
 // LinkJavascript links the previous text to a JavaScript action.
 func (p *PageBuilder) LinkJavascript(script string) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(script).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(script)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_link_javascript(h, cs, ec)
@@ -830,7 +865,7 @@ func (p *PageBuilder) LinkJavascript(script string) *PageBuilder {
 
 // OnOpen sets a JavaScript script to run when the page is opened (/AA /O).
 func (p *PageBuilder) OnOpen(script string) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(script).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(script)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_on_open(h, cs, ec)
@@ -839,7 +874,7 @@ func (p *PageBuilder) OnOpen(script string) *PageBuilder {
 
 // OnClose sets a JavaScript script to run when the page is closed (/AA /C).
 func (p *PageBuilder) OnClose(script string) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(script).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(script)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_on_close(h, cs, ec)
@@ -848,7 +883,7 @@ func (p *PageBuilder) OnClose(script string) *PageBuilder {
 
 // FieldKeystroke sets a keystroke JS action (/AA /K) on the last form field.
 func (p *PageBuilder) FieldKeystroke(script string) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(script).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(script)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_field_keystroke(h, cs, ec)
@@ -857,7 +892,7 @@ func (p *PageBuilder) FieldKeystroke(script string) *PageBuilder {
 
 // FieldFormat sets a format JS action (/AA /F) on the last form field.
 func (p *PageBuilder) FieldFormat(script string) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(script).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(script)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_field_format(h, cs, ec)
@@ -866,7 +901,7 @@ func (p *PageBuilder) FieldFormat(script string) *PageBuilder {
 
 // FieldValidate sets a validate JS action (/AA /V) on the last form field.
 func (p *PageBuilder) FieldValidate(script string) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(script).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(script)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_field_validate(h, cs, ec)
@@ -875,7 +910,7 @@ func (p *PageBuilder) FieldValidate(script string) *PageBuilder {
 
 // FieldCalculate sets a calculate JS action (/AA /C) on the last form field.
 func (p *PageBuilder) FieldCalculate(script string) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(script).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(script)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_field_calculate(h, cs, ec)
@@ -912,7 +947,7 @@ func (p *PageBuilder) Squiggly(r, g, b float32) *PageBuilder {
 
 // StickyNote attaches a sticky-note annotation to the previous text.
 func (p *PageBuilder) StickyNote(text string) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(text).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(text)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_sticky_note(h, cs, ec)
@@ -921,7 +956,7 @@ func (p *PageBuilder) StickyNote(text string) *PageBuilder {
 
 // StickyNoteAt places a sticky-note at an absolute position on the page.
 func (p *PageBuilder) StickyNoteAt(x, y float32, text string) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(text).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(text)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_sticky_note_at(h, C.float(x), C.float(y), cs, ec)
@@ -930,7 +965,7 @@ func (p *PageBuilder) StickyNoteAt(x, y float32, text string) *PageBuilder {
 
 // Watermark applies a text watermark to the page.
 func (p *PageBuilder) Watermark(text string) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(text).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(text)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_watermark(h, cs, ec)
@@ -954,7 +989,7 @@ func (p *PageBuilder) WatermarkDraft() *PageBuilder {
 // Stamp attaches a standard stamp annotation at the cursor (150×50 default).
 // typeName matches the PDF spec names — unknown names become custom stamps.
 func (p *PageBuilder) Stamp(typeName string) *PageBuilder {
-	return p.callInt(func(h unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(typeName).callInt(func(h unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(typeName)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_stamp(h, cs, ec)
@@ -963,7 +998,7 @@ func (p *PageBuilder) Stamp(typeName string) *PageBuilder {
 
 // FreeText places a free-flowing text annotation inside (x, y, w, h).
 func (p *PageBuilder) FreeText(x, y, w, h float32, text string) *PageBuilder {
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(text).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(text)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_freetext(hp, C.float(x), C.float(y), C.float(w), C.float(h), cs, ec)
@@ -973,7 +1008,7 @@ func (p *PageBuilder) FreeText(x, y, w, h float32, text string) *PageBuilder {
 // TextField adds a single-line text form field at (x, y, w, h).
 // Pass defaultValue="" for a blank field.
 func (p *PageBuilder) TextField(name string, x, y, w, h float32, defaultValue string) *PageBuilder {
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(name, defaultValue).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		cn := C.CString(name)
 		defer C.free(unsafe.Pointer(cn))
 		var cd *C.char
@@ -987,7 +1022,7 @@ func (p *PageBuilder) TextField(name string, x, y, w, h float32, defaultValue st
 
 // Checkbox adds a checkbox form field at (x, y, w, h).
 func (p *PageBuilder) Checkbox(name string, x, y, w, h float32, checked bool) *PageBuilder {
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(name).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		cn := C.CString(name)
 		defer C.free(unsafe.Pointer(cn))
 		var c C.int
@@ -1001,7 +1036,7 @@ func (p *PageBuilder) Checkbox(name string, x, y, w, h float32, checked bool) *P
 // ComboBox adds a dropdown combo-box form field. Pass selected="" for no
 // initial selection.
 func (p *PageBuilder) ComboBox(name string, x, y, w, h float32, options []string, selected string) *PageBuilder {
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(name, selected).noNUL(options...).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		cn := C.CString(name)
 		defer C.free(unsafe.Pointer(cn))
 		cOpts := make([]*C.char, len(options))
@@ -1036,7 +1071,10 @@ type RadioButton struct {
 // RadioGroup adds a radio-button group. Each entry of buttons is one
 // option with its own rect. Pass selected="" for no initial selection.
 func (p *PageBuilder) RadioGroup(name string, buttons []RadioButton, selected string) *PageBuilder {
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	for _, b := range buttons {
+		p.noNUL(b.Value)
+	}
+	return p.noNUL(name, selected).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		cn := C.CString(name)
 		defer C.free(unsafe.Pointer(cn))
 		n := len(buttons)
@@ -1078,7 +1116,7 @@ func (p *PageBuilder) RadioGroup(name string, buttons []RadioButton, selected st
 
 // PushButton adds a clickable push button with a visible caption.
 func (p *PageBuilder) PushButton(name string, x, y, w, h float32, caption string) *PageBuilder {
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(name, caption).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		cn := C.CString(name)
 		cc := C.CString(caption)
 		defer C.free(unsafe.Pointer(cn))
@@ -1089,7 +1127,7 @@ func (p *PageBuilder) PushButton(name string, x, y, w, h float32, caption string
 
 // SignatureField adds an unsigned signature placeholder field (/FT /Sig) at the given bounds.
 func (p *PageBuilder) SignatureField(name string, x, y, w, h float32) *PageBuilder {
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(name).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		cn := C.CString(name)
 		defer C.free(unsafe.Pointer(cn))
 		return C.pdf_page_builder_signature_field(hp, cn, C.float(x), C.float(y), C.float(w), C.float(h), ec)
@@ -1099,7 +1137,7 @@ func (p *PageBuilder) SignatureField(name string, x, y, w, h float32) *PageBuild
 // Footnote adds an inline refMark at the current cursor and records noteText
 // for page-end placement with a separator artifact line.
 func (p *PageBuilder) Footnote(refMark, noteText string) *PageBuilder {
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(refMark, noteText).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		cm := C.CString(refMark)
 		defer C.free(unsafe.Pointer(cm))
 		cn := C.CString(noteText)
@@ -1111,7 +1149,7 @@ func (p *PageBuilder) Footnote(refMark, noteText string) *PageBuilder {
 // Columns lays out text as balanced multi-column flow.
 // Paragraphs in text are separated by "\n\n".
 func (p *PageBuilder) Columns(columnCount uint, gapPt float32, text string) *PageBuilder {
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(text).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		ct := C.CString(text)
 		defer C.free(unsafe.Pointer(ct))
 		return C.pdf_page_builder_columns(hp, C.uint(columnCount), C.float(gapPt), ct, ec)
@@ -1120,7 +1158,7 @@ func (p *PageBuilder) Columns(columnCount uint, gapPt float32, text string) *Pag
 
 // Inline emits text inline at the cursor (advances cursorX only, not cursorY).
 func (p *PageBuilder) Inline(text string) *PageBuilder {
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(text).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		ct := C.CString(text)
 		defer C.free(unsafe.Pointer(ct))
 		return C.pdf_page_builder_inline(hp, ct, ec)
@@ -1129,7 +1167,7 @@ func (p *PageBuilder) Inline(text string) *PageBuilder {
 
 // InlineBold emits a bold text run inline.
 func (p *PageBuilder) InlineBold(text string) *PageBuilder {
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(text).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		ct := C.CString(text)
 		defer C.free(unsafe.Pointer(ct))
 		return C.pdf_page_builder_inline_bold(hp, ct, ec)
@@ -1138,7 +1176,7 @@ func (p *PageBuilder) InlineBold(text string) *PageBuilder {
 
 // InlineItalic emits an italic text run inline.
 func (p *PageBuilder) InlineItalic(text string) *PageBuilder {
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(text).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		ct := C.CString(text)
 		defer C.free(unsafe.Pointer(ct))
 		return C.pdf_page_builder_inline_italic(hp, ct, ec)
@@ -1147,7 +1185,7 @@ func (p *PageBuilder) InlineItalic(text string) *PageBuilder {
 
 // InlineColor emits a colored text run inline (RGB 0.0–1.0).
 func (p *PageBuilder) InlineColor(r, g, b float32, text string) *PageBuilder {
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(text).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		ct := C.CString(text)
 		defer C.free(unsafe.Pointer(ct))
 		return C.pdf_page_builder_inline_color(hp, C.float(r), C.float(g), C.float(b), ct, ec)
@@ -1164,7 +1202,7 @@ func (p *PageBuilder) Newline() *PageBuilder {
 // Barcode1d places a 1-D barcode image on the page.
 // barcodeType: 0=Code128 1=Code39 2=EAN13 3=EAN8 4=UPCA 5=ITF 6=Code93 7=Codabar.
 func (p *PageBuilder) Barcode1d(barcodeType int, data string, x, y, w, h float32) *PageBuilder {
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(data).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		cd := C.CString(data)
 		defer C.free(unsafe.Pointer(cd))
 		return C.pdf_page_builder_barcode_1d(hp, C.int(barcodeType), cd,
@@ -1174,7 +1212,7 @@ func (p *PageBuilder) Barcode1d(barcodeType int, data string, x, y, w, h float32
 
 // BarcodeQr places a QR-code image on the page (square: size × size pt).
 func (p *PageBuilder) BarcodeQr(data string, x, y, size float32) *PageBuilder {
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(data).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		cd := C.CString(data)
 		defer C.free(unsafe.Pointer(cd))
 		return C.pdf_page_builder_barcode_qr(hp, cd,
@@ -1205,7 +1243,7 @@ func (p *PageBuilder) ImageWithAlt(bytes []byte, x, y, w, h float32, altText str
 		p.err = localError(-1)
 		return p
 	}
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(altText).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		cAlt := C.CString(altText)
 		defer C.free(unsafe.Pointer(cAlt))
 		return C.pdf_page_builder_image_with_alt(hp,
@@ -1305,7 +1343,7 @@ func (p *PageBuilder) StrokeLineDashed(x1, y1, x2, y2, width, r, g, b float32, d
 // horizontal alignment. Unknown Alignment values fall back to AlignLeft
 // on the writer side.
 func (p *PageBuilder) TextInRect(x, y, w, h float32, text string, align Alignment) *PageBuilder {
-	return p.callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
+	return p.noNUL(text).callInt(func(hp unsafe.Pointer, ec *C.int) C.int {
 		cs := C.CString(text)
 		defer C.free(unsafe.Pointer(cs))
 		return C.pdf_page_builder_text_in_rect(hp, C.float(x), C.float(y), C.float(w), C.float(h),
@@ -1376,6 +1414,13 @@ func (p *PageBuilder) Table(spec TableSpec) *PageBuilder {
 				i, len(row), nCols)
 			return p
 		}
+		p.noNUL(row...)
+	}
+	for _, c := range spec.Columns {
+		p.noNUL(c.Header)
+	}
+	if p.err != nil {
+		return p
 	}
 
 	// Build widths + aligns parallel arrays.
@@ -1457,6 +1502,13 @@ func (p *PageBuilder) StreamingTable(cfg StreamingTableConfig) *StreamingTable {
 	nCols := len(cfg.Columns)
 	if nCols == 0 {
 		p.err = errors.New("pdf_oxide: StreamingTable: at least one column required")
+		return &StreamingTable{page: p, nCols: 0, finished: true}
+	}
+
+	for _, col := range cfg.Columns {
+		p.noNUL(col.Header)
+	}
+	if p.err != nil {
 		return &StreamingTable{page: p, nCols: 0, finished: true}
 	}
 
@@ -1606,6 +1658,9 @@ func (t *StreamingTable) PushRow(cells []string) error {
 		return t.page.err
 	}
 
+	if err := checkNoNUL(cells...); err != nil {
+		return err
+	}
 	cStrs := make([]*C.char, len(cells))
 	for i, s := range cells {
 		cStrs[i] = C.CString(s)
@@ -1657,6 +1712,11 @@ func (t *StreamingTable) PushRowSpan(cells []SpanCell) error {
 		return t.page.err
 	}
 
+	for _, c := range cells {
+		if err := checkNoNUL(c.Text); err != nil {
+			return err
+		}
+	}
 	cStrs := make([]*C.char, len(cells))
 	rowspans := make([]C.size_t, len(cells))
 	for i, c := range cells {
@@ -1777,6 +1837,9 @@ func (p *PageBuilder) Close() error {
 // FromMarkdown / FromHtml produce — same Save / SaveToBytes methods.
 func FromHTMLCSS(html, css string, fontBytes []byte) (*PdfCreator, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(html, css); err != nil {
+		return nil, err
+	}
 	if len(fontBytes) == 0 {
 		return nil, fmt.Errorf("pdf_oxide: FromHTMLCSS: fontBytes is empty")
 	}
@@ -1810,8 +1873,16 @@ type FontEntry struct {
 // `font-family` doesn't match any registered family.
 func FromHTMLCSSWithFonts(html, css string, fonts []FontEntry) (*PdfCreator, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(html, css); err != nil {
+		return nil, err
+	}
 	if len(fonts) == 0 {
 		return nil, fmt.Errorf("pdf_oxide: FromHTMLCSSWithFonts: fonts is empty")
+	}
+	for _, f := range fonts {
+		if err := checkNoNUL(f.Family); err != nil {
+			return nil, err
+		}
 	}
 	cHtml := C.CString(html)
 	cCss := C.CString(css)

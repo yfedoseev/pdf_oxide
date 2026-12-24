@@ -561,6 +561,9 @@ func nativeReason() string {
 // Open opens a PDF document from file path
 func Open(path string) (*PdfDocument, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(path); err != nil {
+		return nil, err
+	}
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
 
@@ -1179,6 +1182,9 @@ func (editor *DocumentEditor) acquireWrite() error {
 // OpenEditor opens a PDF document for editing metadata
 func OpenEditor(path string) (*DocumentEditor, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(path); err != nil {
+		return nil, err
+	}
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
 
@@ -1294,6 +1300,9 @@ func (editor *DocumentEditor) Title() (string, error) {
 // SetTitle sets the document title
 func (editor *DocumentEditor) SetTitle(title string) error {
 	defer lockOSThread()()
+	if err := checkNoNUL(title); err != nil {
+		return err
+	}
 	if err := editor.acquireWrite(); err != nil {
 		return err
 	}
@@ -1339,6 +1348,9 @@ func (editor *DocumentEditor) Author() (string, error) {
 // SetAuthor sets the document author
 func (editor *DocumentEditor) SetAuthor(author string) error {
 	defer lockOSThread()()
+	if err := checkNoNUL(author); err != nil {
+		return err
+	}
 	if err := editor.acquireWrite(); err != nil {
 		return err
 	}
@@ -1384,6 +1396,9 @@ func (editor *DocumentEditor) Subject() (string, error) {
 // SetSubject sets the document subject
 func (editor *DocumentEditor) SetSubject(subject string) error {
 	defer lockOSThread()()
+	if err := checkNoNUL(subject); err != nil {
+		return err
+	}
 	if err := editor.acquireWrite(); err != nil {
 		return err
 	}
@@ -1429,6 +1444,9 @@ func (editor *DocumentEditor) Producer() (string, error) {
 // SetProducer sets the document producer
 func (editor *DocumentEditor) SetProducer(producer string) error {
 	defer lockOSThread()()
+	if err := checkNoNUL(producer); err != nil {
+		return err
+	}
 	if err := editor.acquireWrite(); err != nil {
 		return err
 	}
@@ -1474,6 +1492,9 @@ func (editor *DocumentEditor) CreationDate() (string, error) {
 // SetCreationDate sets the document creation date
 func (editor *DocumentEditor) SetCreationDate(dateStr string) error {
 	defer lockOSThread()()
+	if err := checkNoNUL(dateStr); err != nil {
+		return err
+	}
 	if err := editor.acquireWrite(); err != nil {
 		return err
 	}
@@ -1495,6 +1516,9 @@ func (editor *DocumentEditor) SetCreationDate(dateStr string) error {
 // Save saves the edited document to a file
 func (editor *DocumentEditor) Save(path string) error {
 	defer lockOSThread()()
+	if err := checkNoNUL(path); err != nil {
+		return err
+	}
 	if err := editor.acquireWrite(); err != nil {
 		return err
 	}
@@ -1545,6 +1569,9 @@ func newPdfCreator(h unsafe.Pointer) *PdfCreator {
 //	err = pdf.Save("output.pdf")
 func FromMarkdown(markdown string) (*PdfCreator, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(markdown); err != nil {
+		return nil, err
+	}
 	cMarkdown := C.CString(markdown)
 	defer C.free(unsafe.Pointer(cMarkdown))
 
@@ -1577,6 +1604,9 @@ func FromMarkdown(markdown string) (*PdfCreator, error) {
 //	err = pdf.Save("output.pdf")
 func FromHtml(html string) (*PdfCreator, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(html); err != nil {
+		return nil, err
+	}
 	cHtml := C.CString(html)
 	defer C.free(unsafe.Pointer(cHtml))
 
@@ -1609,6 +1639,9 @@ func FromHtml(html string) (*PdfCreator, error) {
 //	err = pdf.Save("output.pdf")
 func FromText(text string) (*PdfCreator, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(text); err != nil {
+		return nil, err
+	}
 	cText := C.CString(text)
 	defer C.free(unsafe.Pointer(cText))
 
@@ -1630,6 +1663,9 @@ func FromText(text string) (*PdfCreator, error) {
 //
 // Returns an error if the file cannot be written or the PDF is invalid.
 func (pdf *PdfCreator) Save(path string) error {
+	if err := checkNoNUL(path); err != nil {
+		return err
+	}
 	// The native calls take the Pdf mutably: one call at a time.
 	pdf.mu.Lock()
 	defer pdf.mu.Unlock()
@@ -1735,6 +1771,9 @@ func (pdf *PdfCreator) Close() {
 // the Go layer makes exactly one FFI call per search.
 func (doc *PdfDocument) SearchPage(pageIndex int, searchTerm string, caseSensitive bool) ([]SearchResult, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(searchTerm); err != nil {
+		return nil, err
+	}
 	if err := doc.acquireRead(); err != nil {
 		return nil, err
 	}
@@ -1759,6 +1798,9 @@ func (doc *PdfDocument) SearchPage(pageIndex int, searchTerm string, caseSensiti
 // SearchAll searches for text across the entire document and returns all matches.
 func (doc *PdfDocument) SearchAll(searchTerm string, caseSensitive bool) ([]SearchResult, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(searchTerm); err != nil {
+		return nil, err
+	}
 	if err := doc.acquireRead(); err != nil {
 		return nil, err
 	}
@@ -2433,6 +2475,9 @@ func OpenFromBytes(data []byte) (*PdfDocument, error) {
 // ErrInvalidPassword, and no document, for a password that does not open it.
 func OpenWithPassword(path, password string) (*PdfDocument, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(path, password); err != nil {
+		return nil, err
+	}
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
 	cPwd := C.CString(password)
@@ -2473,6 +2518,9 @@ func (doc *PdfDocument) IsEncrypted() bool {
 // Authenticate authenticates with a password
 func (doc *PdfDocument) Authenticate(password string) (bool, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(password); err != nil {
+		return false, err
+	}
 	if err := doc.acquireRead(); err != nil {
 		return false, err
 	}
@@ -2819,6 +2867,9 @@ type OcrEngine struct {
 // dictPath:     character dictionary (.txt)
 func NewOcrEngine(detModelPath, recModelPath, dictPath string) (*OcrEngine, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(detModelPath, recModelPath, dictPath); err != nil {
+		return nil, err
+	}
 	cDet := C.CString(detModelPath)
 	cRec := C.CString(recModelPath)
 	cDict := C.CString(dictPath)
@@ -3123,6 +3174,9 @@ func (editor *DocumentEditor) CropMargins(left, right, top, bottom float32) erro
 // MergeFrom merges pages from another PDF. Returns pages added.
 func (editor *DocumentEditor) MergeFrom(sourcePath string) (int, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(sourcePath); err != nil {
+		return 0, err
+	}
 	if err := editor.acquireWrite(); err != nil {
 		return 0, err
 	}
@@ -3140,6 +3194,9 @@ func (editor *DocumentEditor) MergeFrom(sourcePath string) (int, error) {
 // SaveEncrypted saves the document with AES-256 encryption
 func (editor *DocumentEditor) SaveEncrypted(path, userPassword, ownerPassword string) error {
 	defer lockOSThread()()
+	if err := checkNoNUL(path, userPassword, ownerPassword); err != nil {
+		return err
+	}
 	if err := editor.acquireWrite(); err != nil {
 		return err
 	}
@@ -3281,6 +3338,9 @@ func (editor *DocumentEditor) ConvertToPdfA(level int) error {
 // ownerPassword defaults to userPassword if empty.
 func (editor *DocumentEditor) SaveEncryptedToBytes(userPassword, ownerPassword string) ([]byte, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(userPassword, ownerPassword); err != nil {
+		return nil, err
+	}
 	if ownerPassword == "" {
 		ownerPassword = userPassword
 	}
@@ -3332,6 +3392,9 @@ func (editor *DocumentEditor) Keywords() (string, error) {
 // SetKeywords sets the document keywords metadata.
 func (editor *DocumentEditor) SetKeywords(keywords string) error {
 	defer lockOSThread()()
+	if err := checkNoNUL(keywords); err != nil {
+		return err
+	}
 	if err := editor.acquireWrite(); err != nil {
 		return err
 	}
@@ -3372,6 +3435,9 @@ func (editor *DocumentEditor) MergeFromBytes(data []byte) (int, error) {
 // EmbedFile embeds a file attachment into the document.
 func (editor *DocumentEditor) EmbedFile(name string, data []byte) error {
 	defer lockOSThread()()
+	if err := checkNoNUL(name); err != nil {
+		return err
+	}
 	if err := editor.acquireWrite(); err != nil {
 		return err
 	}
@@ -3390,7 +3456,8 @@ func (editor *DocumentEditor) EmbedFile(name string, data []byte) error {
 	return nil
 }
 
-// ApplyPageRedactions burns in redaction annotations on a single page.
+// ApplyPageRedactions applies the redactions of a single page when the document
+// is saved: what they cover is removed from the file.
 func (editor *DocumentEditor) ApplyPageRedactions(page int) error {
 	defer lockOSThread()()
 	if err := editor.acquireWrite(); err != nil {
@@ -3405,7 +3472,8 @@ func (editor *DocumentEditor) ApplyPageRedactions(page int) error {
 	return nil
 }
 
-// ApplyAllRedactions burns in all pending redaction annotations across the document.
+// ApplyAllRedactions applies the redactions of every page when the document is
+// saved: what they cover is removed from the file.
 func (editor *DocumentEditor) ApplyAllRedactions() error {
 	defer lockOSThread()()
 	if err := editor.acquireWrite(); err != nil {
@@ -3829,6 +3897,11 @@ func (doc *PdfDocument) ExtractCharsWithReadingOrder(pageIndex int, order Readin
 // readJSON answers one read of pdf_document_read_json, decoded.
 func (doc *PdfDocument) readJSON(name string, pageIndex int, arg *string) (any, error) {
 	defer lockOSThread()()
+	if arg != nil {
+		if err := checkNoNUL(*arg); err != nil {
+			return nil, err
+		}
+	}
 	if err := doc.acquireRead(); err != nil {
 		return nil, err
 	}
@@ -4129,6 +4202,9 @@ func (doc *PdfDocument) PlanSplitByBookmarks(opts SplitByBookmarksOptions) ([]Sp
 // FromImage creates a PDF from an image file
 func FromImage(path string) (*PdfCreator, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(path); err != nil {
+		return nil, err
+	}
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
 	var errorCode C.int
@@ -4142,6 +4218,9 @@ func FromImage(path string) (*PdfCreator, error) {
 // Merge merges multiple PDF files. Returns the merged PDF bytes.
 func Merge(paths []string) ([]byte, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(paths...); err != nil {
+		return nil, err
+	}
 	if len(paths) == 0 {
 		return nil, ErrEmptyContent
 	}
@@ -4330,6 +4409,9 @@ func (doc *PdfDocument) ExtractImagesInRect(pageIndex int, x, y, w, h float32) (
 // SetFormFieldValue sets a form field value on the editor
 func (editor *DocumentEditor) SetFormFieldValue(name, value string) error {
 	defer lockOSThread()()
+	if err := checkNoNUL(name, value); err != nil {
+		return err
+	}
 	if err := editor.acquireWrite(); err != nil {
 		return err
 	}
@@ -4584,6 +4666,9 @@ func (doc *PdfDocument) RenderPageWithOptions(pageIndex int, opts RenderOptions)
 // RenderPageWithOptions).
 func (doc *PdfDocument) RenderPageWithOptionsEx(pageIndex int, opts RenderOptions, excludedLayers []string) (*RenderedImage, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(excludedLayers...); err != nil {
+		return nil, err
+	}
 	if err := doc.acquireRead(); err != nil {
 		return nil, err
 	}
@@ -4857,6 +4942,9 @@ func (img *RenderedImage) Data() []byte {
 
 // SaveToFile saves the rendered image to a file
 func (img *RenderedImage) SaveToFile(path string) error {
+	if err := checkNoNUL(path); err != nil {
+		return err
+	}
 	defer lockOSThread()()
 	img.mu.RLock()
 	defer img.mu.RUnlock()
@@ -4906,6 +4994,9 @@ func newBarcodeImage(h unsafe.Pointer) *BarcodeImage {
 // GenerateQRCode generates a QR code image. errorCorrection: 0=Low, 1=Medium, 2=Quartile, 3=High
 func GenerateQRCode(data string, errorCorrection int, sizePx int) (*BarcodeImage, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(data); err != nil {
+		return nil, err
+	}
 	cData := C.CString(data)
 	defer C.free(unsafe.Pointer(cData))
 	var errorCode C.int
@@ -4919,6 +5010,9 @@ func GenerateQRCode(data string, errorCorrection int, sizePx int) (*BarcodeImage
 // GenerateBarcode generates a 1D barcode. format: 0=Code128, 1=Code39, 2=EAN13, etc.
 func GenerateBarcode(data string, format int, sizePx int) (*BarcodeImage, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(data); err != nil {
+		return nil, err
+	}
 	cData := C.CString(data)
 	defer C.free(unsafe.Pointer(cData))
 	var errorCode C.int
@@ -5023,6 +5117,9 @@ func newCertificate(h unsafe.Pointer) *Certificate {
 // LoadCertificate loads a PKCS#12 certificate from bytes
 func LoadCertificate(data []byte, password string) (*Certificate, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(password); err != nil {
+		return nil, err
+	}
 	if len(data) == 0 {
 		return nil, fmt.Errorf("pdf_oxide: certificate data is empty: %w", ErrEmptyContent)
 	}
@@ -5044,6 +5141,9 @@ func LoadCertificate(data []byte, password string) (*Certificate, error) {
 // "-----BEGIN PRIVATE KEY-----" (PKCS#8) or "-----BEGIN RSA PRIVATE KEY-----" (PKCS#1).
 func LoadCertificateFromPem(certPem, keyPem string) (*Certificate, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(certPem, keyPem); err != nil {
+		return nil, err
+	}
 	cCert := C.CString(certPem)
 	defer C.free(unsafe.Pointer(cCert))
 	cKey := C.CString(keyPem)
@@ -5073,6 +5173,9 @@ func (cert *Certificate) Close() {
 // reason and location are optional; pass empty strings to omit them.
 func SignPdfBytes(pdfData []byte, cert *Certificate, reason, location string) ([]byte, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(reason, location); err != nil {
+		return nil, err
+	}
 	if cert != nil {
 		cert.mu.RLock()
 		defer cert.mu.RUnlock()
@@ -5129,6 +5232,9 @@ func SignPdfBytes(pdfData []byte, cert *Certificate, reason, location string) ([
 // optional; pass empty strings to omit them.
 func SignPdfBytesIntoField(pdfData []byte, cert *Certificate, fieldName, reason, location string) ([]byte, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(fieldName, reason, location); err != nil {
+		return nil, err
+	}
 	if cert != nil {
 		cert.mu.RLock()
 		defer cert.mu.RUnlock()
@@ -5254,6 +5360,9 @@ func cBlobArray(blobs [][]byte) (**C.uint8_t, *C.size_t, C.size_t, func()) {
 // required.
 func SignPdfBytesPAdES(pdfData []byte, cert *Certificate, opts PAdESOptions) ([]byte, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(opts.TSAURL, opts.Reason, opts.Location); err != nil {
+		return nil, err
+	}
 	if cert != nil {
 		cert.mu.RLock()
 		defer cert.mu.RUnlock()
@@ -5330,6 +5439,9 @@ func SignPdfBytesPAdES(pdfData []byte, cert *Certificate, opts PAdESOptions) ([]
 // SignPdfBytesPAdES.
 func SignPdfBytesPAdESOpts(pdfData []byte, cert *Certificate, opts PAdESOptions) ([]byte, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(opts.TSAURL, opts.Reason, opts.Location); err != nil {
+		return nil, err
+	}
 	if cert != nil {
 		cert.mu.RLock()
 		defer cert.mu.RUnlock()
@@ -5660,6 +5772,9 @@ func newSignature(h unsafe.Pointer) *Signature {
 // Sign signs the document with cert, which must carry a private key. The
 // signed file replaces the document's source bytes: read it with SourceBytes.
 func (doc *PdfDocument) Sign(cert *Certificate, reason, location string) error {
+	if err := checkNoNUL(reason, location); err != nil {
+		return err
+	}
 	if cert != nil {
 		cert.mu.RLock()
 		defer cert.mu.RUnlock()
@@ -6095,6 +6210,9 @@ func newTsaClient(h unsafe.Pointer) *TsaClient {
 // RequestTimestamp / RequestTimestampHash is called.
 func NewTsaClient(opts TsaClientOptions) (*TsaClient, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(opts.URL, opts.Username, opts.Password); err != nil {
+		return nil, err
+	}
 	if opts.URL == "" {
 		return nil, fmt.Errorf("pdf_oxide: TSA url must not be empty")
 	}
@@ -6258,6 +6376,9 @@ func SetPreserveUnmappedGlyphs(preserve int) int {
 // PrefetchAvailable.
 func PrefetchModels(langs ...string) (string, error) {
 	defer lockOSThread()()
+	if err := checkNoNUL(langs...); err != nil {
+		return "", err
+	}
 	cCsv := C.CString(strings.Join(langs, ","))
 	defer C.free(unsafe.Pointer(cCsv))
 	var errorCode C.int
@@ -6347,6 +6468,9 @@ func UseFipsCryptoProvider() error {
 // "fips-strict", or "compat;deny:rc4@write". Set-once; treat any
 // error as fatal (the policy is not installed on failure).
 func SetCryptoPolicy(spec string) error {
+	if err := checkNoNUL(spec); err != nil {
+		return ErrCryptoPolicyInvalidArg
+	}
 	cSpec := C.CString(spec)
 	defer C.free(unsafe.Pointer(cSpec))
 	switch C.pdf_oxide_crypto_set_policy(cSpec) {

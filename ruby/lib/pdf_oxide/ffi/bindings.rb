@@ -57,9 +57,9 @@ module PdfOxide
       # void document_editor_get_version(const DocumentEditor *handle,
       #                                  uint8_t *major, uint8_t *minor)
       attach_function :document_editor_get_version, %i[pointer pointer pointer], :void
-      attach_function :document_editor_set_title, %i[pointer string pointer], :bool
-      attach_function :document_editor_set_author, %i[pointer string pointer], :bool
-      attach_function :document_editor_set_subject, %i[pointer string pointer], :bool
+      attach_function :document_editor_set_title, %i[pointer string pointer], :int32
+      attach_function :document_editor_set_author, %i[pointer string pointer], :int32
+      attach_function :document_editor_set_subject, %i[pointer string pointer], :int32
       attach_function :document_editor_is_modified, [:pointer], :bool
 
       # ============================================================
@@ -118,7 +118,7 @@ module PdfOxide
       # SEARCH OPERATIONS
       # ============================================================
 
-      attach_function :pdf_document_search_page, %i[pointer string int32 bool pointer], :pointer
+      attach_function :pdf_document_search_page, %i[pointer int32 string bool pointer], :pointer
       attach_function :pdf_document_search_all, %i[pointer string bool pointer], :pointer
       attach_function :pdf_document_prepare_search, %i[pointer pointer], :int32
       attach_function :pdf_document_clear_search_index, %i[pointer pointer], :int32
@@ -351,7 +351,7 @@ module PdfOxide
       # The length is int32_t in the C interface (callers refuse a longer input).
       attach_function :pdf_certificate_load_from_bytes, %i[pointer int32 string pointer], :pointer
       attach_function :pdf_certificate_free, [:pointer], :void
-      attach_function :pdf_document_sign, %i[pointer pointer string string pointer], :bool
+      attach_function :pdf_document_sign, %i[pointer pointer string string pointer], :int32
       attach_function :pdf_signature_verify, %i[pointer pointer], :int32
 
       # ============================================================
@@ -409,7 +409,7 @@ module PdfOxide
       # char *pdf_barcode_get_svg(const FfiBarcodeImage *handle, int32_t _size_px, int32_t *error_code)
       attach_function :pdf_barcode_get_svg, %i[pointer int32 pointer], :pointer
       attach_function :pdf_barcode_free, [:pointer], :void
-      attach_function :pdf_add_barcode_to_page, %i[pointer int32 pointer float float float float pointer], :bool
+      attach_function :pdf_add_barcode_to_page, %i[pointer int32 pointer float float float float pointer], :int32
 
       # ============================================================
       # STRATEGY AND EXTRACTION
@@ -472,7 +472,7 @@ module PdfOxide
       attach_function :pdf_page_get_media_box, %i[pointer int32 pointer pointer pointer pointer pointer], :void
       attach_function :pdf_page_get_crop_box, %i[pointer int32 pointer pointer pointer pointer pointer], :void
       attach_function :pdf_page_get_width, %i[pointer int32 pointer], :float
-      attach_function :pdf_render_page, %i[pointer int32 pointer pointer], :pointer
+      attach_function :pdf_render_page, %i[pointer int32 int32 pointer], :pointer
 
       # ELEMENT (9)
 

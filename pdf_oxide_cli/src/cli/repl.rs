@@ -230,7 +230,7 @@ fn cmd_markdown(state: &mut ReplState, args: &str) -> pdf_oxide::Result<()> {
         let options = pdf_oxide::converters::ConversionOptions::default();
         for i in 0..page_count {
             let md = doc.to_markdown(i, &options)?;
-            println!("{md}");
+            println!("{}", super::commands::for_stdout(&md));
         }
         Ok(())
     })
@@ -242,7 +242,7 @@ fn cmd_html(state: &mut ReplState, args: &str) -> pdf_oxide::Result<()> {
         let options = pdf_oxide::converters::ConversionOptions::default();
         for i in 0..page_count {
             let html = doc.to_html(i, &options)?;
-            println!("{html}");
+            println!("{}", super::commands::for_stdout(&html));
         }
         Ok(())
     })
@@ -278,7 +278,7 @@ fn cmd_search(state: &mut ReplState, args: &str) -> pdf_oxide::Result<()> {
     } else {
         eprintln!("Found {} match(es):", results.len());
         for r in &results {
-            println!("  Page {}: \"{}\"", r.page + 1, r.text);
+            println!("  Page {}: \"{}\"", r.page + 1, super::commands::for_stdout(&r.text));
         }
     }
     Ok(())

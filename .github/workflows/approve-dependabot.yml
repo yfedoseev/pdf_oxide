@@ -1,0 +1,52 @@
+# Dependabot's pull requests start no build: the jobs of CI, Bindings CI and
+# Quality checks skip a run that Dependabot started, and the last job of each
+# fails until a person has started it. An approving review from the owner is that
+# start: this runs the three again for the commit approved, and a run started
+# again is no longer Dependabot's. A later push by Dependabot needs a new approval.
+#
+# It checks out nothing of the pull request and runs none of it.
+name: Approve a Dependabot build
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions: {}
+
+jobs:
+  start:
+    if: ${{ github.event.review.state == 'approved' && github.event.review.author_association == 'OWNER' && github.event.pull_request.user.login == 'dependabot[bot]' && github.event.review.commit_id == github.event.pull_request.head.sha }}
+    name: Start the checks Dependabot may not
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: write # run the workflows again
+    steps:
+      - name: Run them again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          for workflow in ci.yml bindings.yml quality.yml; do
+            # The run Dependabot started may still be ending.
+            for try in $(seq 20); do
+              read -r id status by ended < <(gh api \
+                "repos/$REPO/actions/workflows/$workflow/runs?head_sha=$SHA&event=pull_request&per_page=1" \
+                --jq '.workflow_runs[0] | "\(.id) \(.status) \(.triggering_actor.login) \(.conclusion)"')
+              [ "$status" = completed ] && break
+              sleep 15
+            done
+            if [ "$id" = null ] || [ "$status" != completed ]; then
+              echo "::error::$workflow has no finished run for $SHA"
+              exit 1
+            fi
+            # One that failed may have had only its last job started again.
+            if [ "$by" != "dependabot[bot]" ] && [ "$ended" = success ]; then
+              echo "$workflow was started by $by already and passed"
+              continue
+            fi
+            gh api -X POST "repos/$REPO/actions/runs/$id/rerun"
+            echo "$workflow started: https://github.com/$REPO/actions/runs/$id"
+          done

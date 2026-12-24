@@ -3673,6 +3673,7 @@ impl WasmPdfDocument {
     /// Flatten all form fields into page content.
     ///
     /// After flattening, form field values become static text and are no longer editable.
+    /// The pages change when the document is saved: read the result from the saved bytes.
     #[wasm_bindgen(js_name = "flattenForms")]
     pub fn flatten_forms(&mut self) -> Result<(), JsValue> {
         let _op = op_scope("flattenForms");

@@ -38,7 +38,7 @@ final class TsaClient
         }
         $ffi = Native::ffi();
         $err = Native::err();
-        $handle = $ffi->pdf_tsa_client_create($url, $username, $password, $timeout, $alg, $nonce, $certReq, FFI::addr($err));
+        $handle = $ffi->pdf_tsa_client_create(Native::text($url), Native::text($username), Native::text($password), $timeout, $alg, $nonce, $certReq, FFI::addr($err));
         Native::check($err, 'TsaClient::__construct', Native::isNull($handle));
         $this->handle = $handle;
     }
@@ -91,7 +91,7 @@ final class TsaClient
             $buf,
             strlen($pdf),
             $signatureIndex,
-            $tsaUrl,
+            Native::text($tsaUrl),
             FFI::addr($out),
             FFI::addr($len),
             FFI::addr($err),
@@ -114,6 +114,9 @@ final class TsaClient
             $this->handle = null;
         }
     }
+
+    /** Not copyable: a copy would free the same native handle again. */
+    private function __clone() {}
 
     public function __destruct()
     {

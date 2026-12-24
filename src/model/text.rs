@@ -511,6 +511,26 @@ impl TextSpan {
             .sum()
     }
 
+    /// How far the spaces the run starts with, and those it ends with, advance:
+    /// by the widths of its characters, or in equal parts of its box where
+    /// those are not known.
+    pub(crate) fn advance_of_outer_spaces(&self) -> (f32, f32) {
+        let is_space = |c: &char| c.is_whitespace();
+        let before = self.text.chars().take_while(is_space).count();
+        let chars = self.text.chars().count();
+        if before == chars {
+            return (0.0, 0.0);
+        }
+        let after = self.text.chars().rev().take_while(is_space).count();
+        if self.char_widths.len() == chars {
+            let sum = |widths: &[f32]| widths.iter().sum::<f32>();
+            (sum(&self.char_widths[..before]), sum(&self.char_widths[chars - after..]))
+        } else {
+            let each = self.bbox.width / chars as f32;
+            (each * before as f32, each * after as f32)
+        }
+    }
+
     /// Where the run physically sits on the page.
     ///
     /// [`Self::bbox`] carries the run's own extents: `width` is the advance
@@ -708,6 +728,36 @@ impl TextSpan {
         None
     }
 
+    /// Give each of `chars`, this span's own ([`Self::to_chars`]), the baseline
+    /// it was drawn on as its origin, where a reading pass put the span on a
+    /// row other than that one. The boxes stay on the row.
+    pub(crate) fn mark_drawn_baselines(&self, chars: &mut [TextChar]) {
+        // On a quarter-turned page the shift lies along x, and a turned run's
+        // box is not on a page line: neither has a row of this kind.
+        if !self.drawn_elsewhere()
+            || self.rotation_degrees != 0.0
+            || matches!(self.page_rotation_applied, 90 | 270)
+        {
+            return;
+        }
+        let own = [self.drawn_part_of_self()];
+        let parts: &[DrawnPart] = match self.drawn_parts.as_slice() {
+            [] => &own,
+            // A drop cap is read as a letter of the line it opens, at that
+            // line's size: it has no box on its own baseline to go back to.
+            [one] if (one.font_size - self.font_size).abs() > 0.01 * self.font_size.abs() => {
+                return;
+            },
+            parts => parts,
+        };
+        for c in chars {
+            let part = parts
+                .partition_point(|p| p.rect.x <= c.bbox.x + 0.01)
+                .saturating_sub(1);
+            c.origin_y = parts[part].rect.y;
+        }
+    }
+
     /// Decompose the span into individual characters.
     pub fn to_chars(&self) -> Vec<TextChar> {
         let char_count = self.text.chars().count();
@@ -812,7 +862,7 @@ pub(crate) const DEFAULT_DESCENT_EM: f32 = -0.35;
 /// TextChar now includes transformation information for precise text positioning:
 /// - `origin_x`, `origin_y`: Baseline position (where the character sits)
 /// - `rotation_degrees`: Text rotation angle
-/// - `advance_width`: Horizontal distance to next character
+/// - `advance_width`: Distance to the next character along the text's direction
 /// - `matrix`: Full 6-element transformation matrix for advanced use cases
 ///
 /// These properties match industry standards.
@@ -821,7 +871,9 @@ pub(crate) const DEFAULT_DESCENT_EM: f32 = -0.35;
 pub struct TextChar {
     /// The character itself
     pub char: char,
-    /// Bounding box of the character
+    /// Where the character stands: from its origin along the line by its
+    /// advance, and from its baseline up by the font size. It is not the box
+    /// of the glyph's ink, which descends below the baseline or ends lower.
     pub bbox: Rect,
     /// Font name/family
     pub font_name: String,
@@ -898,7 +950,8 @@ pub struct TextChar {
     /// - 270° = vertical text (bottom to top)
     pub rotation_degrees: f32,
 
-    /// Horizontal advance width (distance to next character position).
+    /// Advance width along the writing direction, whichever way the text runs
+    /// on the page.
     ///
     /// Glyph advance width from font metrics (device space).
     ///
@@ -919,12 +972,14 @@ pub struct TextChar {
     /// inserted between the glyphs they affect, so the overall cursor
     /// displacement is correctly represented by walking the full char list.
     ///
-    /// The horizontal displacement a renderer draws the glyph with.
+    /// The displacement a renderer draws the glyph with, along the writing
+    /// direction: the distance between the two origins at any text angle.
     ///
     /// For the last character on a line this falls back to `advance_width`.
     /// Use this field (not `advance_width`) to detect word boundaries:
     /// a gap `next.origin_x − (this.origin_x + this.rendered_advance) > threshold`
-    /// reliably identifies inter-word spacing.
+    /// reliably identifies inter-word spacing in upright text written left to
+    /// right; measure turned or vertical text along its own direction.
     pub rendered_advance: f32,
 
     /// Distance from the baseline to the top of the typographic glyph box (device space).

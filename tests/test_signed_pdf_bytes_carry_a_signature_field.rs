@@ -156,3 +156,30 @@ fn test_signing_keeps_the_existing_form_fields() {
     let annots = resolved(&doc, page.as_dict().unwrap().get("Annots").expect("/Annots"));
     assert_eq!(annots.as_array().expect("array").len(), 2);
 }
+
+/// The range has to skip the signature and nothing more: bytes left out
+/// beside it are content nobody signed.
+#[test]
+fn test_a_range_that_skips_more_than_the_signature_does_not_cover_the_document() {
+    for beside in ["", "/Note (unsigned) "] {
+        let body = |range: &str| {
+            format!(
+                "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>\nendobj\n\
+                 2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+                 3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] >>\nendobj\n\
+                 4 0 obj\n<< /FT /Sig /T (S) /V << /Type /Sig /Filter /Adobe.PPKLite \
+                 /SubFilter /adbe.pkcs7.detached /ByteRange [{range}] /Contents <30030201>{beside} >> >>\nendobj\n\
+                 trailer\n<< /Size 5 /Root 1 0 R >>\n%%EOF\n"
+            )
+        };
+        let sized = body(&" ".repeat(40));
+        let start = sized.find("<30030201>").expect("contents");
+        let end = start + "<30030201>".len() + beside.len();
+        let range = format!("0 {start} {end} {}", sized.len() - end);
+        let pdf = body(&format!("{range:<40}"));
+        let doc = pdf_oxide::PdfDocument::from_bytes(pdf.into_bytes()).expect("opens");
+        let found = pdf_oxide::signatures::enumerate_signatures(&doc).expect("signatures");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].covers_whole_document, beside.is_empty(), "{beside:?}");
+    }
+}

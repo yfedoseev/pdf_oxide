@@ -77,6 +77,26 @@ namespace PdfOxide.Tests
         }
 
         [Fact]
+        public void AHandleReleasedDuringACallFreesTheDocumentAfterIt()
+        {
+            var bytes = SamplePdf();
+            long before = SettledReleases();
+            using var doc = PdfDocument.Open(bytes);
+            var handle = doc.NativeHandle;
+            doc.WithExclusiveHandle(_ =>
+            {
+                // What the handle's finalizer does; it takes no lock of the document's.
+                handle.Dispose();
+                Assert.Equal(before, ReleasesForTests.ReleasedCount);
+                return 0;
+            });
+            Assert.Equal(before + 1, ReleasesForTests.ReleasedCount);
+            // The lock was let go though the handle is gone: a later call throws, not hangs.
+            Assert.Throws<System.ObjectDisposedException>(() => doc.PageCount);
+            Assert.Throws<System.ObjectDisposedException>(() => doc.WithExclusiveHandle(_ => 0));
+        }
+
+        [Fact]
         public void DisposingACertificateFreesItOnce()
         {
             Certificate cert;

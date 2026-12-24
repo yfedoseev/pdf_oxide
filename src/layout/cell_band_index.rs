@@ -76,10 +76,19 @@ impl CellBandIndex {
     /// The cells in bands `lo..=hi`, in the order described in the module
     /// documentation.
     pub(crate) fn near(&self, lo: i64, hi: i64) -> Vec<usize> {
+        let mut found = Vec::new();
+        self.near_into(lo, hi, &mut found);
+        found
+    }
+
+    /// [`Self::near`] into a list of the caller's, which is emptied first: a
+    /// caller asking once per run of a page keeps one list.
+    pub(crate) fn near_into(&self, lo: i64, hi: i64, found: &mut Vec<usize>) {
+        found.clear();
         // An empty range holds no cell, as a walk from `lo` up to a lower
         // `hi` visits none.
         if lo > hi {
-            return Vec::new();
+            return;
         }
         if self.tall.is_empty() {
             // A cell is listed in every band of its extent, and each band
@@ -87,7 +96,6 @@ impl CellBandIndex {
             // time within the range (its first band, or `lo`) sorts by
             // `(b, index)`, so taking each cell only there gives the order
             // ascending and each cell once, with nothing to sort.
-            let mut found: Vec<usize> = Vec::new();
             for (&b, cells) in self.bands.range(lo..=hi) {
                 found.extend(
                     cells
@@ -96,9 +104,8 @@ impl CellBandIndex {
                         .filter(|&ci| self.extent[ci].0.max(lo) == b),
                 );
             }
-            return found;
+            return;
         }
-        let mut found: Vec<usize> = Vec::new();
         // Only the bands that hold cells within the range are visited,
         // however wide the range.
         for cells in self.bands.range(lo..=hi).map(|(_, cells)| cells) {
@@ -112,7 +119,6 @@ impl CellBandIndex {
         );
         found.sort_unstable_by_key(|&ci| (self.extent[ci].0.max(lo), ci));
         found.dedup();
-        found
     }
 
     /// How many (band, cell) entries the index holds: a measure of its size.

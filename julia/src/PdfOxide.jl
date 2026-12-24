@@ -154,9 +154,12 @@ include("install.jl")
 
 # Native library resolution, in order: PDF_OXIDE_LIB_PATH (full path; an error
 # if it is set to a missing file) -> PDF_OXIDE_LIB_DIR -> the library
-# deps/build.jl installed for this version -> common build dirs -> the system
-# loader. When none yields a library, loading the package fails with the
-# command that installs it, instead of the first ccall failing.
+# deps/build.jl installed for this version -> `target/release` of the source
+# checkout this package is in -> the system loader. No path is looked up
+# relative to the current directory: a session started in a folder someone else
+# filled would load the library they put there. When none yields a library,
+# loading the package fails with the command that installs it, instead of the
+# first ccall failing.
 function _libpath()
     p = get(ENV, "PDF_OXIDE_LIB_PATH", "")
     if !isempty(p)
@@ -170,8 +173,7 @@ function _libpath()
         isempty(get(ENV, "PDF_OXIDE_LIB_DIR", "")) ? nothing :
         joinpath(ENV["PDF_OXIDE_LIB_DIR"], name),
         installed,
-        joinpath("..", "target", "release", name),
-        joinpath("target", "release", name),
+        normpath(joinpath(@__DIR__, "..", "..", "target", "release", name)),
     )
         cand === nothing && continue
         push!(searched, cand)
@@ -1924,7 +1926,7 @@ function embed_file(e::DocumentEditor, name::AbstractString, data::AbstractVecto
     return nothing
 end
 
-"""Apply (burn in) redactions on a single (0-based) page."""
+"""Mark a (0-based) page's redactions to be applied on save: what they cover is removed from the file."""
 function apply_page_redactions(e::DocumentEditor, page::Integer)
     code = Ref{Int32}(0)
     rc = ccall(
@@ -1939,7 +1941,7 @@ function apply_page_redactions(e::DocumentEditor, page::Integer)
     return nothing
 end
 
-"""Apply all pending redactions across the document."""
+"""Mark every page's redactions to be applied on save."""
 function apply_all_redactions(e::DocumentEditor)
     code = Ref{Int32}(0)
     rc = ccall(
@@ -4181,14 +4183,13 @@ function sign_bytes_pades_opts(
     cp, cl, cn, _kc = _marshal_byte_arrays(certs)
     rp, rl, rn, _kr = _marshal_byte_arrays(crls)
     op, ol, on, _ko = _marshal_byte_arrays(ocsps)
-    # NUL-terminated C strings kept alive for the ccall duration.
-    tsa_c =
-        tsa_url === nothing ? UInt8[0] : Vector{UInt8}(codeunits(string(tsa_url) * "\0"))
-    reason_c = Vector{UInt8}(codeunits(string(reason) * "\0"))
-    location_c = Vector{UInt8}(codeunits(string(location) * "\0"))
+    # NUL-terminated C strings kept alive for the ccall duration; a string with
+    # a NUL inside is an ArgumentError, as for a Cstring argument of a ccall.
+    strings_c, (tsa_c, reason_c, location_c) =
+        _cstring_array([something(tsa_url, ""), reason, location])
     len = Ref{Csize_t}(0)
     code = Ref{Int32}(0)
-    ptr = GC.@preserve cert _kc _kr _ko cp cl rp rl op ol tsa_c reason_c location_c begin
+    ptr = GC.@preserve cert _kc _kr _ko cp cl rp rl op ol strings_c begin
         # Empty parallel arrays marshal to a NULL pointer (count 0).
         ptr_or_null(a) = isempty(a) ? Ptr{Ptr{UInt8}}(0) : pointer(a)
         lens_or_null(a) = isempty(a) ? Ptr{Csize_t}(0) : pointer(a)
@@ -4205,9 +4206,9 @@ function sign_bytes_pades_opts(
             ptr_or_null(op),
             lens_or_null(ol),
             on,
-            tsa_url === nothing ? Cstring(C_NULL) : Cstring(pointer(tsa_c)),
-            Cstring(pointer(reason_c)),
-            Cstring(pointer(location_c)),
+            tsa_url === nothing ? Cstring(C_NULL) : tsa_c,
+            reason_c,
+            location_c,
             Int32(level),
         )
         ref = Ref(opts)

@@ -16,7 +16,10 @@ a job that waits too long for a machine is cancelled. So no more than that many
 of a commit's macOS jobs may want one at once: those that wait for no other
 macOS job count from the start, and a job may hand its machine to one more.
 GitHub also cancels a job when it has no machine free, so each of a commit's
-macOS jobs is followed by ATTEMPTS that run only then, with the same steps.
+macOS jobs is followed by ATTEMPTS that run only then, with the same steps. A run
+started again first asks whether one of them has passed (passed_earlier.py). The
+answer stays while its job is not run again: where a run was started again, dropped
+an attempt and passed a later one, a third start may take a machine once more.
 Exits non-zero, naming each violation.
 """
 
@@ -62,10 +65,20 @@ SHARED_JOBS = {
 }
 
 MACOS_AT_ONCE = 5
-ATTEMPTS = (2, 3, 4, 5)
+ATTEMPTS = {
+    2: "second",
+    3: "third",
+    4: "fourth",
+    5: "fifth",
+    6: "sixth",
+    7: "seventh",
+    8: "eighth",
+    9: "ninth",
+    10: "tenth",
+}
 
 # What a tag starts. The jobs of release.yml are skipped on pull requests.
-TAG_WORKFLOWS = {"release.yml", "release-fips.yml"}
+TAG_WORKFLOWS = {"release.yml"}
 
 # Jobs of bindings.yml that also run for another output, which uses what they build.
 ALSO_FOR = {"python-stubs": "bench", "python-build-wheels-linux": "bench"}
@@ -106,6 +119,25 @@ def aggregate_problems(name, jobs):
     ]
 
 
+def unnamed_failures(file, jobs):
+    """Jobs that take every end of another but those they name for a success.
+
+    A job GitHub found no machine for ends as neither `failure` nor `cancelled`
+    here, and what packs its files would run without them.
+    """
+    return [
+        f"{file}: `{name}` runs unless a job it needs ended in a way it names; "
+        "ask for `needs.<job>.result == 'success'`"
+        for name, job in jobs.items()
+        # Without a status function a condition also asks for success().
+        if re.search(r"\b(always|cancelled|failure)\(\)", str(job.get("if")))
+        and re.search(
+            r"!\s*contains\(\s*needs\.[\w*-]+\.result|needs\.[\w*-]+\.result\s*!=",
+            str(job.get("if")),
+        )
+    ]
+
+
 def ungated_steps(name, job):
     """Steps that test a binding in a shared job, whether or not it changed."""
     problems = []
@@ -138,14 +170,41 @@ def macos_machines(job):
     )
 
 
+def asks_whether_it_passed(name, job, asks, changes):
+    """Whether `asks` finds out, in a run started again, if `job` has passed."""
+    steps = asks.get("steps") or [{}]
+    given = steps[-1].get("env") or {}
+    started = {"id": "attempt", "run": 'echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"'}
+    return (
+        "github.run_attempt == 1" in str(job.get("if"))
+        and "github.run_attempt > 1" in str(asks.get("if"))
+        and "!cancelled()" in str(asks.get("if"))
+        and (asks.get("permissions") or {}).get("actions") == "read"
+        and given.get("GH_TOKEN") == "${{ github.token }}"
+        and given.get("SINCE") == "${{ needs.changes.outputs.run_attempt }}"
+        and started in (changes.get("steps") or [])
+        and (changes.get("outputs") or {}).get("run_attempt")
+        == "${{ steps.attempt.outputs.run_attempt }}"
+        and {"changes", name} <= set(needs(asks))
+        and "macos" not in str(asks.get("runs-on"))
+        and (asks.get("env") or {}).get("JOB") == job.get("name")
+        and asks.get("outputs") == {"passed": "${{ steps.passed.outputs.passed }}"}
+        and steps[-1].get("id") == "passed"
+        and 'passed_earlier.py "$JOB"' in str(steps[-1].get("run"))
+    )
+
+
 def attempt_problems(file, jobs):
     """macOS jobs that are not asked for again when GitHub has no machine."""
     problems = []
     for name, job in jobs.items():
         if "macos" not in str(job.get("runs-on")) or "-attempt-" in name:
             continue
+        asks = f"{name}-attempt-1-passed"
+        if not asks_whether_it_passed(name, job, jobs.get(asks) or {}, jobs.get("changes") or {}):
+            problems.append(f"{file}: `{asks}` must tell a run started again if `{name}` passed")
         previous, earlier = name, [name]
-        for number in ATTEMPTS:
+        for number, ordinal in ATTEMPTS.items():
             attempt = f"{name}-attempt-{number}"
             same = ("runs-on", "env", "steps", "timeout-minutes", "outputs")
             again = jobs.get(attempt) or {}
@@ -156,7 +215,9 @@ def attempt_problems(file, jobs):
                 )
                 or "started" not in (job.get("outputs") or {})
                 or (job.get("steps") or [{}])[0].get("id") != "started"
-                or not {previous, *needs(job)} <= set(needs(again))
+                or f"needs.{asks}.outputs.passed != 'true'" not in str(again.get("if"))
+                or not {previous, asks, *needs(job)} <= set(needs(again))
+                or again.get("name") != f"{job.get('name')} ({ordinal} attempt)"
                 or any(again.get(key) != job.get(key) for key in same)
             ):
                 problems.append(f"{file}: `{attempt}` must repeat `{name}` when it got no machine")
@@ -259,6 +320,7 @@ def main():
         if name == "bindings.yml":
             problems += ungated_binding_jobs(jobs)
     for wf in sorted(WORKFLOWS.glob("*.yml")):
+        problems += unnamed_failures(wf.name, yaml.safe_load(wf.read_text())["jobs"])
         trigger = pull_request_trigger(wf.read_text())
         if trigger is None or wf.name in REPOSITORY_WIDE:
             continue

@@ -60,6 +60,15 @@ class Error : public std::runtime_error {
 
 namespace detail {
 
+/// A string for a `const char*` parameter. The core reads one up to its first
+/// NUL, so a string with a NUL inside is refused, not cut there.
+inline const char* c_str(const std::string& s) {
+    if (s.find('\0') != std::string::npos) {
+        throw Error(0, "passing a string with a NUL inside");
+    }
+    return s.c_str();
+}
+
 /// Take ownership of a C string return, copy to std::string, free it.
 /// Throws Error(code, op) when `s` is null (the C ABI's failure signal).
 inline std::string take_string(char* s, int32_t code, const char* op) {
@@ -328,7 +337,7 @@ class RenderedImage {
     /// Write the encoded image to `path` via the native handle.
     void save(const std::string& path) const {
         int32_t code = 0;
-        if (pdf_save_rendered_image(ptr(), path.c_str(), &code) != 0) {
+        if (pdf_save_rendered_image(ptr(), detail::c_str(path), &code) != 0) {
             throw Error(code, "RenderedImage::save");
         }
     }
@@ -395,7 +404,7 @@ class Document {
     /// Open a PDF from a filesystem path.
     static Document open(const std::string& path) {
         int32_t code = 0;
-        PdfDocument* h = pdf_document_open(path.c_str(), &code);
+        PdfDocument* h = pdf_document_open(detail::c_str(path), &code);
         if (h == nullptr) {
             throw Error(code, "Document::open");
         }
@@ -416,8 +425,8 @@ class Document {
     static Document open_with_password(const std::string& path,
                                        const std::string& password) {
         int32_t code = 0;
-        PdfDocument* h =
-            pdf_document_open_with_password(path.c_str(), password.c_str(), &code);
+        PdfDocument* h = pdf_document_open_with_password(
+            detail::c_str(path), detail::c_str(password), &code);
         if (h == nullptr) {
             throw Error(code, "Document::open_with_password");
         }
@@ -531,11 +540,11 @@ class Document {
     /// Templates, IDS, URLS, EmbeddedFiles, AlternatePresentations, Renditions). (JSON
     /// text).
     std::string name_tree_json(const std::string& tree) const {
-        return read_json("name_tree", -1, tree.c_str());
+        return read_json("name_tree", -1, detail::c_str(tree));
     }
     /// The structure element with this /ID, or null. (JSON text).
     std::string structure_element_by_id_json(const std::string& id) const {
-        return read_json("structure_element", -1, id.c_str());
+        return read_json("structure_element", -1, detail::c_str(id));
     }
     /// The associated files (/AF) of a page, or of the document when no page is given.
     /// (JSON text; -1 for the document).
@@ -609,43 +618,46 @@ class Document {
     /// `{"include_artifacts": false}`); an unknown key throws.
     std::string to_markdown(int page_index, const std::string& options_json) const {
         int32_t code = 0;
-        return detail::take_string(pdf_document_to_markdown_with_options(
-                                       ptr(), page_index, options_json.c_str(), &code),
-                                   code, "Document::to_markdown");
+        return detail::take_string(
+            pdf_document_to_markdown_with_options(ptr(), page_index,
+                                                  detail::c_str(options_json), &code),
+            code, "Document::to_markdown");
     }
     /// HTML for one page with `options_json`.
     std::string to_html(int page_index, const std::string& options_json) const {
         int32_t code = 0;
-        return detail::take_string(pdf_document_to_html_with_options(
-                                       ptr(), page_index, options_json.c_str(), &code),
-                                   code, "Document::to_html");
+        return detail::take_string(
+            pdf_document_to_html_with_options(ptr(), page_index,
+                                              detail::c_str(options_json), &code),
+            code, "Document::to_html");
     }
     /// Plain text for one page with `options_json`.
     std::string to_plain_text(int page_index, const std::string& options_json) const {
         int32_t code = 0;
-        return detail::take_string(pdf_document_to_plain_text_with_options(
-                                       ptr(), page_index, options_json.c_str(), &code),
-                                   code, "Document::to_plain_text");
+        return detail::take_string(
+            pdf_document_to_plain_text_with_options(ptr(), page_index,
+                                                    detail::c_str(options_json), &code),
+            code, "Document::to_plain_text");
     }
     /// Markdown for the whole document with `options_json`.
     std::string to_markdown_all(const std::string& options_json) const {
         int32_t code = 0;
         return detail::take_string(pdf_document_to_markdown_all_with_options(
-                                       ptr(), options_json.c_str(), &code),
+                                       ptr(), detail::c_str(options_json), &code),
                                    code, "Document::to_markdown_all");
     }
     /// HTML for the whole document with `options_json`.
     std::string to_html_all(const std::string& options_json) const {
         int32_t code = 0;
-        return detail::take_string(
-            pdf_document_to_html_all_with_options(ptr(), options_json.c_str(), &code),
-            code, "Document::to_html_all");
+        return detail::take_string(pdf_document_to_html_all_with_options(
+                                       ptr(), detail::c_str(options_json), &code),
+                                   code, "Document::to_html_all");
     }
     /// Plain text for the whole document with `options_json`.
     std::string to_plain_text_all(const std::string& options_json) const {
         int32_t code = 0;
         return detail::take_string(pdf_document_to_plain_text_all_with_options(
-                                       ptr(), options_json.c_str(), &code),
+                                       ptr(), detail::c_str(options_json), &code),
                                    code, "Document::to_plain_text_all");
     }
 
@@ -691,7 +703,7 @@ class Document {
     /// Error only when the C ABI signals a real failure via the error code.
     bool authenticate(const std::string& password) const {
         int32_t code = 0;
-        bool ok = pdf_document_authenticate(ptr(), password.c_str(), &code);
+        bool ok = pdf_document_authenticate(ptr(), detail::c_str(password), &code);
         if (!ok && code != 0) {
             throw Error(code, "Document::authenticate");
         }
@@ -982,7 +994,7 @@ class Document {
                                      bool case_sensitive) const {
         int32_t code = 0;
         FfiSearchResults* list = pdf_document_search_page(
-            ptr(), page_index, term.c_str(), case_sensitive, &code);
+            ptr(), page_index, detail::c_str(term), case_sensitive, &code);
         if (list == nullptr) {
             throw Error(code, "Document::search");
         }
@@ -994,7 +1006,7 @@ class Document {
                                          bool case_sensitive) const {
         int32_t code = 0;
         FfiSearchResults* list =
-            pdf_document_search_all(ptr(), term.c_str(), case_sensitive, &code);
+            pdf_document_search_all(ptr(), detail::c_str(term), case_sensitive, &code);
         if (list == nullptr) {
             throw Error(code, "Document::search_all");
         }
@@ -1086,7 +1098,7 @@ class Document {
         std::vector<const char*> layers;
         layers.reserve(excluded_layers.size());
         for (const auto& s : excluded_layers) {
-            layers.push_back(s.c_str());
+            layers.push_back(detail::c_str(s));
         }
         int32_t code = 0;
         FfiRenderedImage* h = pdf_render_page_with_options_ex(
@@ -1384,7 +1396,7 @@ class Document {
         return detail::take_string(
             pdf_document_extract_page_auto(
                 ptr(), page_index,
-                options_json.empty() ? nullptr : options_json.c_str(), &code),
+                options_json.empty() ? nullptr : detail::c_str(options_json), &code),
             code, "Document::extract_page_auto");
     }
 
@@ -1599,7 +1611,8 @@ class Document {
         int32_t code = 0;
         return detail::take_string(
             pdf_document_plan_split_by_bookmarks(
-                ptr(), options_json.empty() ? nullptr : options_json.c_str(), &code),
+                ptr(), options_json.empty() ? nullptr : detail::c_str(options_json),
+                &code),
             code, "Document::plan_split_by_bookmarks");
     }
 
@@ -1849,7 +1862,7 @@ class Document {
                                        bool case_sensitive) const {
         int32_t code = 0;
         FfiSearchResults* list = pdf_document_search_page(
-            ptr(), page_index, term.c_str(), case_sensitive, &code);
+            ptr(), page_index, detail::c_str(term), case_sensitive, &code);
         if (list == nullptr) {
             throw Error(code, "Document::search_results_to_json");
         }
@@ -2268,7 +2281,7 @@ class Pdf {
     /// Build a PDF from Markdown.
     static Pdf from_markdown(const std::string& markdown) {
         int32_t code = 0;
-        ::Pdf* h = pdf_from_markdown(markdown.c_str(), &code);
+        ::Pdf* h = pdf_from_markdown(detail::c_str(markdown), &code);
         if (h == nullptr) {
             throw Error(code, "Pdf::from_markdown");
         }
@@ -2278,7 +2291,7 @@ class Pdf {
     /// Build a PDF from HTML.
     static Pdf from_html(const std::string& html) {
         int32_t code = 0;
-        ::Pdf* h = pdf_from_html(html.c_str(), &code);
+        ::Pdf* h = pdf_from_html(detail::c_str(html), &code);
         if (h == nullptr) {
             throw Error(code, "Pdf::from_html");
         }
@@ -2288,7 +2301,7 @@ class Pdf {
     /// Build a PDF from plain text.
     static Pdf from_text(const std::string& text) {
         int32_t code = 0;
-        ::Pdf* h = pdf_from_text(text.c_str(), &code);
+        ::Pdf* h = pdf_from_text(detail::c_str(text), &code);
         if (h == nullptr) {
             throw Error(code, "Pdf::from_text");
         }
@@ -2300,7 +2313,7 @@ class Pdf {
     /// Build a single-page PDF wrapping the image at `path`.
     static Pdf from_image(const std::string& path) {
         int32_t code = 0;
-        ::Pdf* h = pdf_from_image(path.c_str(), &code);
+        ::Pdf* h = pdf_from_image(detail::c_str(path), &code);
         if (h == nullptr) {
             throw Error(code, "Pdf::from_image");
         }
@@ -2327,9 +2340,10 @@ class Pdf {
     static Pdf from_html_css(const std::string& html, const std::string& css,
                              const std::vector<std::uint8_t>& font_bytes = {}) {
         int32_t code = 0;
-        ::Pdf* h = pdf_from_html_css(
-            html.c_str(), css.c_str(), font_bytes.empty() ? nullptr : font_bytes.data(),
-            static_cast<std::uintptr_t>(font_bytes.size()), &code);
+        ::Pdf* h =
+            pdf_from_html_css(detail::c_str(html), detail::c_str(css),
+                              font_bytes.empty() ? nullptr : font_bytes.data(),
+                              static_cast<std::uintptr_t>(font_bytes.size()), &code);
         if (h == nullptr) {
             throw Error(code, "Pdf::from_html_css");
         }
@@ -2349,7 +2363,7 @@ class Pdf {
         font_ptrs.reserve(fonts.size());
         font_lens.reserve(fonts.size());
         for (const auto& f : families) {
-            fam_ptrs.push_back(f.c_str());
+            fam_ptrs.push_back(detail::c_str(f));
         }
         for (const auto& b : fonts) {
             font_ptrs.push_back(b.data());
@@ -2357,7 +2371,8 @@ class Pdf {
         }
         int32_t code = 0;
         ::Pdf* h = pdf_from_html_css_with_fonts(
-            html.c_str(), css.c_str(), fam_ptrs.empty() ? nullptr : fam_ptrs.data(),
+            detail::c_str(html), detail::c_str(css),
+            fam_ptrs.empty() ? nullptr : fam_ptrs.data(),
             font_ptrs.empty() ? nullptr : font_ptrs.data(),
             font_lens.empty() ? nullptr : font_lens.data(),
             static_cast<std::uintptr_t>(fam_ptrs.size()), &code);
@@ -2370,7 +2385,7 @@ class Pdf {
     /// Write the PDF to a path.
     void save(const std::string& path) const {
         int32_t code = 0;
-        if (pdf_save(ptr(), path.c_str(), &code) != 0) {
+        if (pdf_save(ptr(), detail::c_str(path), &code) != 0) {
             throw Error(code, "Pdf::save");
         }
     }
@@ -2435,7 +2450,7 @@ class DocumentEditor {
     /// Open a PDF for editing from a filesystem path.
     static DocumentEditor open(const std::string& path) {
         int32_t code = 0;
-        ::DocumentEditor* h = document_editor_open(path.c_str(), &code);
+        ::DocumentEditor* h = document_editor_open(detail::c_str(path), &code);
         if (h == nullptr) {
             throw Error(code, "DocumentEditor::open");
         }
@@ -2490,7 +2505,7 @@ class DocumentEditor {
     /// Set the producer (`/Info.Producer`).
     void set_producer(const std::string& value) {
         int32_t code = 0;
-        if (document_editor_set_producer(ptr(), value.c_str(), &code) != 0) {
+        if (document_editor_set_producer(ptr(), detail::c_str(value), &code) != 0) {
             throw Error(code, "DocumentEditor::set_producer");
         }
     }
@@ -2507,7 +2522,8 @@ class DocumentEditor {
     /// Set the creation date (raw PDF date string, e.g. `D:20260421120000Z`).
     void set_creation_date(const std::string& date_str) {
         int32_t code = 0;
-        if (document_editor_set_creation_date(ptr(), date_str.c_str(), &code) != 0) {
+        if (document_editor_set_creation_date(ptr(), detail::c_str(date_str), &code) !=
+            0) {
             throw Error(code, "DocumentEditor::set_creation_date");
         }
     }
@@ -2617,7 +2633,8 @@ class DocumentEditor {
         }
     }
 
-    /// Apply (burn in) redactions on a single page (0-based).
+    /// Mark a page's (0-based) redactions to be applied on save: what they
+    /// cover is removed from the file.
     void apply_page_redactions(int page_index) {
         int32_t code = 0;
         if (document_editor_apply_page_redactions(
@@ -2626,7 +2643,7 @@ class DocumentEditor {
         }
     }
 
-    /// Apply all pending redactions across the document.
+    /// Mark every page's redactions to be applied on save.
     void apply_all_redactions() {
         int32_t code = 0;
         if (document_editor_apply_all_redactions(ptr(), &code) != 0) {
@@ -2755,8 +2772,8 @@ class DocumentEditor {
     /// Set a form field value (UTF-8) by field name.
     void set_form_field_value(const std::string& name, const std::string& value) {
         int32_t code = 0;
-        if (document_editor_set_form_field_value(ptr(), name.c_str(), value.c_str(),
-                                                 &code) != 0) {
+        if (document_editor_set_form_field_value(ptr(), detail::c_str(name),
+                                                 detail::c_str(value), &code) != 0) {
             throw Error(code, "DocumentEditor::set_form_field_value");
         }
     }
@@ -2764,7 +2781,7 @@ class DocumentEditor {
     /// Merge pages from a source PDF on disk into this document.
     void merge_from(const std::string& source_path) {
         int32_t code = 0;
-        if (document_editor_merge_from(ptr(), source_path.c_str(), &code) != 0) {
+        if (document_editor_merge_from(ptr(), detail::c_str(source_path), &code) != 0) {
             throw Error(code, "DocumentEditor::merge_from");
         }
     }
@@ -2790,8 +2807,8 @@ class DocumentEditor {
     /// Embed a file attachment into the document.
     void embed_file(const std::string& name, const std::vector<std::uint8_t>& data) {
         int32_t code = 0;
-        if (document_editor_embed_file(ptr(), name.c_str(), data.data(), data.size(),
-                                       &code) != 0) {
+        if (document_editor_embed_file(ptr(), detail::c_str(name), data.data(),
+                                       data.size(), &code) != 0) {
             throw Error(code, "DocumentEditor::embed_file");
         }
     }
@@ -2810,7 +2827,7 @@ class DocumentEditor {
     /// Save the edited document to a path.
     void save(const std::string& path) const {
         int32_t code = 0;
-        if (document_editor_save(ptr(), path.c_str(), &code) != 0) {
+        if (document_editor_save(ptr(), detail::c_str(path), &code) != 0) {
             throw Error(code, "DocumentEditor::save");
         }
     }
@@ -2840,8 +2857,9 @@ class DocumentEditor {
     void save_encrypted(const std::string& path, const std::string& user_password,
                         const std::string& owner_password) const {
         int32_t code = 0;
-        if (document_editor_save_encrypted(ptr(), path.c_str(), user_password.c_str(),
-                                           owner_password.c_str(), &code) != 0) {
+        if (document_editor_save_encrypted(ptr(), detail::c_str(path),
+                                           detail::c_str(user_password),
+                                           detail::c_str(owner_password), &code) != 0) {
             throw Error(code, "DocumentEditor::save_encrypted");
         }
     }
@@ -2853,7 +2871,8 @@ class DocumentEditor {
         int32_t code = 0;
         std::uintptr_t out_len = 0;
         std::uint8_t* p = document_editor_save_encrypted_to_bytes(
-            ptr(), user_password.c_str(), owner_password.c_str(), &out_len, &code);
+            ptr(), detail::c_str(user_password), detail::c_str(owner_password),
+            &out_len, &code);
         return detail::take_bytes(p, static_cast<std::size_t>(out_len), code,
                                   "DocumentEditor::save_encrypted_to_bytes");
     }
@@ -2977,7 +2996,7 @@ class EmbeddedFont {
     /// Load a TTF/OTF font from a filesystem path.
     static EmbeddedFont from_file(const std::string& path) {
         int32_t code = 0;
-        ::EmbeddedFont* h = pdf_embedded_font_from_file(path.c_str(), &code);
+        ::EmbeddedFont* h = pdf_embedded_font_from_file(detail::c_str(path), &code);
         if (h == nullptr) {
             throw Error(code, "EmbeddedFont::from_file");
         }
@@ -2990,7 +3009,8 @@ class EmbeddedFont {
                                    const std::string& name = "") {
         int32_t code = 0;
         ::EmbeddedFont* h = pdf_embedded_font_from_bytes(
-            data.data(), data.size(), name.empty() ? nullptr : name.c_str(), &code);
+            data.data(), data.size(), name.empty() ? nullptr : detail::c_str(name),
+            &code);
         if (h == nullptr) {
             throw Error(code, "EmbeddedFont::from_bytes");
         }
@@ -3028,21 +3048,23 @@ class PageBuilder {
   public:
     // ── text + layout ────────────────────────────────────────────────────
     PageBuilder& font(const std::string& name, float size) {
-        return op1(pdf_page_builder_font(ptr(), name.c_str(), size, &c()), "font");
+        return op1(pdf_page_builder_font(ptr(), detail::c_str(name), size, &c()),
+                   "font");
     }
     PageBuilder& at(float x, float y) {
         return op1(pdf_page_builder_at(ptr(), x, y, &c()), "at");
     }
     PageBuilder& text(const std::string& t) {
-        return op1(pdf_page_builder_text(ptr(), t.c_str(), &c()), "text");
+        return op1(pdf_page_builder_text(ptr(), detail::c_str(t), &c()), "text");
     }
     PageBuilder& heading(int level, const std::string& t) {
         return op1(pdf_page_builder_heading(ptr(), static_cast<std::uint8_t>(level),
-                                            t.c_str(), &c()),
+                                            detail::c_str(t), &c()),
                    "heading");
     }
     PageBuilder& paragraph(const std::string& t) {
-        return op1(pdf_page_builder_paragraph(ptr(), t.c_str(), &c()), "paragraph");
+        return op1(pdf_page_builder_paragraph(ptr(), detail::c_str(t), &c()),
+                   "paragraph");
     }
     PageBuilder& space(float points) {
         return op1(pdf_page_builder_space(ptr(), points, &c()), "space");
@@ -3052,28 +3074,31 @@ class PageBuilder {
     }
     PageBuilder& columns(std::uint32_t column_count, float gap_pt,
                          const std::string& t) {
-        return op1(
-            pdf_page_builder_columns(ptr(), column_count, gap_pt, t.c_str(), &c()),
-            "columns");
+        return op1(pdf_page_builder_columns(ptr(), column_count, gap_pt,
+                                            detail::c_str(t), &c()),
+                   "columns");
     }
     PageBuilder& footnote(const std::string& ref_mark, const std::string& note_text) {
-        return op1(
-            pdf_page_builder_footnote(ptr(), ref_mark.c_str(), note_text.c_str(), &c()),
-            "footnote");
+        return op1(pdf_page_builder_footnote(ptr(), detail::c_str(ref_mark),
+                                             detail::c_str(note_text), &c()),
+                   "footnote");
     }
     PageBuilder& inline_text(const std::string& t) {
-        return op1(pdf_page_builder_inline(ptr(), t.c_str(), &c()), "inline_text");
+        return op1(pdf_page_builder_inline(ptr(), detail::c_str(t), &c()),
+                   "inline_text");
     }
     PageBuilder& inline_bold(const std::string& t) {
-        return op1(pdf_page_builder_inline_bold(ptr(), t.c_str(), &c()), "inline_bold");
+        return op1(pdf_page_builder_inline_bold(ptr(), detail::c_str(t), &c()),
+                   "inline_bold");
     }
     PageBuilder& inline_italic(const std::string& t) {
-        return op1(pdf_page_builder_inline_italic(ptr(), t.c_str(), &c()),
+        return op1(pdf_page_builder_inline_italic(ptr(), detail::c_str(t), &c()),
                    "inline_italic");
     }
     PageBuilder& inline_color(float r, float g, float b, const std::string& t) {
-        return op1(pdf_page_builder_inline_color(ptr(), r, g, b, t.c_str(), &c()),
-                   "inline_color");
+        return op1(
+            pdf_page_builder_inline_color(ptr(), r, g, b, detail::c_str(t), &c()),
+            "inline_color");
     }
     PageBuilder& newline() {
         return op1(pdf_page_builder_newline(ptr(), &c()), "newline");
@@ -3081,7 +3106,8 @@ class PageBuilder {
 
     // ── links ────────────────────────────────────────────────────────────
     PageBuilder& link_url(const std::string& url) {
-        return op1(pdf_page_builder_link_url(ptr(), url.c_str(), &c()), "link_url");
+        return op1(pdf_page_builder_link_url(ptr(), detail::c_str(url), &c()),
+                   "link_url");
     }
     PageBuilder& link_page(int page_index) {
         return op1(pdf_page_builder_link_page(
@@ -3089,35 +3115,37 @@ class PageBuilder {
                    "link_page");
     }
     PageBuilder& link_named(const std::string& destination) {
-        return op1(pdf_page_builder_link_named(ptr(), destination.c_str(), &c()),
+        return op1(pdf_page_builder_link_named(ptr(), detail::c_str(destination), &c()),
                    "link_named");
     }
     PageBuilder& link_javascript(const std::string& script) {
-        return op1(pdf_page_builder_link_javascript(ptr(), script.c_str(), &c()),
+        return op1(pdf_page_builder_link_javascript(ptr(), detail::c_str(script), &c()),
                    "link_javascript");
     }
 
     // ── page + field JS actions ──────────────────────────────────────────
     PageBuilder& on_open(const std::string& script) {
-        return op1(pdf_page_builder_on_open(ptr(), script.c_str(), &c()), "on_open");
+        return op1(pdf_page_builder_on_open(ptr(), detail::c_str(script), &c()),
+                   "on_open");
     }
     PageBuilder& on_close(const std::string& script) {
-        return op1(pdf_page_builder_on_close(ptr(), script.c_str(), &c()), "on_close");
+        return op1(pdf_page_builder_on_close(ptr(), detail::c_str(script), &c()),
+                   "on_close");
     }
     PageBuilder& field_keystroke(const std::string& script) {
-        return op1(pdf_page_builder_field_keystroke(ptr(), script.c_str(), &c()),
+        return op1(pdf_page_builder_field_keystroke(ptr(), detail::c_str(script), &c()),
                    "field_keystroke");
     }
     PageBuilder& field_format(const std::string& script) {
-        return op1(pdf_page_builder_field_format(ptr(), script.c_str(), &c()),
+        return op1(pdf_page_builder_field_format(ptr(), detail::c_str(script), &c()),
                    "field_format");
     }
     PageBuilder& field_validate(const std::string& script) {
-        return op1(pdf_page_builder_field_validate(ptr(), script.c_str(), &c()),
+        return op1(pdf_page_builder_field_validate(ptr(), detail::c_str(script), &c()),
                    "field_validate");
     }
     PageBuilder& field_calculate(const std::string& script) {
-        return op1(pdf_page_builder_field_calculate(ptr(), script.c_str(), &c()),
+        return op1(pdf_page_builder_field_calculate(ptr(), detail::c_str(script), &c()),
                    "field_calculate");
     }
 
@@ -3137,14 +3165,16 @@ class PageBuilder {
 
     // ── note / watermark / stamp annotations ─────────────────────────────
     PageBuilder& sticky_note(const std::string& t) {
-        return op1(pdf_page_builder_sticky_note(ptr(), t.c_str(), &c()), "sticky_note");
+        return op1(pdf_page_builder_sticky_note(ptr(), detail::c_str(t), &c()),
+                   "sticky_note");
     }
     PageBuilder& sticky_note_at(float x, float y, const std::string& t) {
-        return op1(pdf_page_builder_sticky_note_at(ptr(), x, y, t.c_str(), &c()),
+        return op1(pdf_page_builder_sticky_note_at(ptr(), x, y, detail::c_str(t), &c()),
                    "sticky_note_at");
     }
     PageBuilder& watermark(const std::string& t) {
-        return op1(pdf_page_builder_watermark(ptr(), t.c_str(), &c()), "watermark");
+        return op1(pdf_page_builder_watermark(ptr(), detail::c_str(t), &c()),
+                   "watermark");
     }
     PageBuilder& watermark_confidential() {
         return op1(pdf_page_builder_watermark_confidential(ptr(), &c()),
@@ -3154,10 +3184,11 @@ class PageBuilder {
         return op1(pdf_page_builder_watermark_draft(ptr(), &c()), "watermark_draft");
     }
     PageBuilder& stamp(const std::string& type_name) {
-        return op1(pdf_page_builder_stamp(ptr(), type_name.c_str(), &c()), "stamp");
+        return op1(pdf_page_builder_stamp(ptr(), detail::c_str(type_name), &c()),
+                   "stamp");
     }
     PageBuilder& freetext(float x, float y, float w, float h, const std::string& t) {
-        return op1(pdf_page_builder_freetext(ptr(), x, y, w, h, t.c_str(), &c()),
+        return op1(pdf_page_builder_freetext(ptr(), x, y, w, h, detail::c_str(t), &c()),
                    "freetext");
     }
 
@@ -3165,13 +3196,14 @@ class PageBuilder {
     PageBuilder& text_field(const std::string& name, float x, float y, float w, float h,
                             const std::string& default_value = "") {
         return op1(pdf_page_builder_text_field(
-                       ptr(), name.c_str(), x, y, w, h,
-                       default_value.empty() ? nullptr : default_value.c_str(), &c()),
+                       ptr(), detail::c_str(name), x, y, w, h,
+                       default_value.empty() ? nullptr : detail::c_str(default_value),
+                       &c()),
                    "text_field");
     }
     PageBuilder& checkbox(const std::string& name, float x, float y, float w, float h,
                           bool checked) {
-        return op1(pdf_page_builder_checkbox(ptr(), name.c_str(), x, y, w, h,
+        return op1(pdf_page_builder_checkbox(ptr(), detail::c_str(name), x, y, w, h,
                                              checked ? 1 : 0, &c()),
                    "checkbox");
     }
@@ -3181,11 +3213,11 @@ class PageBuilder {
         std::vector<const char*> opts;
         opts.reserve(options.size());
         for (const auto& o : options) {
-            opts.push_back(o.c_str());
+            opts.push_back(detail::c_str(o));
         }
         return op1(pdf_page_builder_combo_box(
-                       ptr(), name.c_str(), x, y, w, h, opts.data(), opts.size(),
-                       selected.empty() ? nullptr : selected.c_str(), &c()),
+                       ptr(), detail::c_str(name), x, y, w, h, opts.data(), opts.size(),
+                       selected.empty() ? nullptr : detail::c_str(selected), &c()),
                    "combo_box");
     }
     PageBuilder& radio_group(const std::string& name,
@@ -3196,37 +3228,38 @@ class PageBuilder {
         std::vector<const char*> vals;
         vals.reserve(values.size());
         for (const auto& v : values) {
-            vals.push_back(v.c_str());
+            vals.push_back(detail::c_str(v));
         }
         return op1(pdf_page_builder_radio_group(
-                       ptr(), name.c_str(), vals.data(), xs.data(), ys.data(),
+                       ptr(), detail::c_str(name), vals.data(), xs.data(), ys.data(),
                        ws.data(), hs.data(), values.size(),
-                       selected.empty() ? nullptr : selected.c_str(), &c()),
+                       selected.empty() ? nullptr : detail::c_str(selected), &c()),
                    "radio_group");
     }
     PageBuilder& push_button(const std::string& name, float x, float y, float w,
                              float h, const std::string& caption) {
-        return op1(pdf_page_builder_push_button(ptr(), name.c_str(), x, y, w, h,
-                                                caption.c_str(), &c()),
+        return op1(pdf_page_builder_push_button(ptr(), detail::c_str(name), x, y, w, h,
+                                                detail::c_str(caption), &c()),
                    "push_button");
     }
     PageBuilder& signature_field(const std::string& name, float x, float y, float w,
                                  float h) {
-        return op1(
-            pdf_page_builder_signature_field(ptr(), name.c_str(), x, y, w, h, &c()),
-            "signature_field");
+        return op1(pdf_page_builder_signature_field(ptr(), detail::c_str(name), x, y, w,
+                                                    h, &c()),
+                   "signature_field");
     }
 
     // ── barcodes ─────────────────────────────────────────────────────────
     PageBuilder& barcode_1d(int barcode_type, const std::string& data, float x, float y,
                             float w, float h) {
-        return op1(pdf_page_builder_barcode_1d(ptr(), barcode_type, data.c_str(), x, y,
-                                               w, h, &c()),
+        return op1(pdf_page_builder_barcode_1d(ptr(), barcode_type, detail::c_str(data),
+                                               x, y, w, h, &c()),
                    "barcode_1d");
     }
     PageBuilder& barcode_qr(const std::string& data, float x, float y, float size) {
-        return op1(pdf_page_builder_barcode_qr(ptr(), data.c_str(), x, y, size, &c()),
-                   "barcode_qr");
+        return op1(
+            pdf_page_builder_barcode_qr(ptr(), detail::c_str(data), x, y, size, &c()),
+            "barcode_qr");
     }
 
     // ── images ───────────────────────────────────────────────────────────
@@ -3240,7 +3273,8 @@ class PageBuilder {
                                 float y, float w, float h,
                                 const std::string& alt_text) {
         return op1(pdf_page_builder_image_with_alt(ptr(), bytes.data(), bytes.size(), x,
-                                                   y, w, h, alt_text.c_str(), &c()),
+                                                   y, w, h, detail::c_str(alt_text),
+                                                   &c()),
                    "image_with_alt");
     }
     PageBuilder& image_artifact(const std::vector<std::uint8_t>& bytes, float x,
@@ -3294,9 +3328,9 @@ class PageBuilder {
     }
     PageBuilder& text_in_rect(float x, float y, float w, float h, const std::string& t,
                               int align) {
-        return op1(
-            pdf_page_builder_text_in_rect(ptr(), x, y, w, h, t.c_str(), align, &c()),
-            "text_in_rect");
+        return op1(pdf_page_builder_text_in_rect(ptr(), x, y, w, h, detail::c_str(t),
+                                                 align, &c()),
+                   "text_in_rect");
     }
     PageBuilder& new_page_same_size() {
         return op1(pdf_page_builder_new_page_same_size(ptr(), &c()),
@@ -3312,7 +3346,7 @@ class PageBuilder {
         std::vector<const char*> cell_ptrs;
         cell_ptrs.reserve(cells.size());
         for (const auto& s : cells) {
-            cell_ptrs.push_back(s.c_str());
+            cell_ptrs.push_back(detail::c_str(s));
         }
         return op1(pdf_page_builder_table(ptr(), n_columns, widths.data(),
                                           aligns.data(), n_rows, cell_ptrs.data(),
@@ -3329,7 +3363,7 @@ class PageBuilder {
         std::vector<const char*> hdrs;
         hdrs.reserve(headers.size());
         for (const auto& s : headers) {
-            hdrs.push_back(s.c_str());
+            hdrs.push_back(detail::c_str(s));
         }
         return op1(pdf_page_builder_streaming_table_begin(ptr(), n_columns, hdrs.data(),
                                                           widths.data(), aligns.data(),
@@ -3344,7 +3378,7 @@ class PageBuilder {
         std::vector<const char*> hdrs;
         hdrs.reserve(headers.size());
         for (const auto& s : headers) {
-            hdrs.push_back(s.c_str());
+            hdrs.push_back(detail::c_str(s));
         }
         return op1(pdf_page_builder_streaming_table_begin_v2(
                        ptr(), n_columns, hdrs.data(), widths.data(), aligns.data(),
@@ -3373,7 +3407,7 @@ class PageBuilder {
         std::vector<const char*> cell_ptrs;
         cell_ptrs.reserve(cells.size());
         for (const auto& s : cells) {
-            cell_ptrs.push_back(s.c_str());
+            cell_ptrs.push_back(detail::c_str(s));
         }
         return op1(pdf_page_builder_streaming_table_push_row(ptr(), cell_ptrs.size(),
                                                              cell_ptrs.data(), &c()),
@@ -3385,7 +3419,7 @@ class PageBuilder {
         std::vector<const char*> cell_ptrs;
         cell_ptrs.reserve(cells.size());
         for (const auto& s : cells) {
-            cell_ptrs.push_back(s.c_str());
+            cell_ptrs.push_back(detail::c_str(s));
         }
         return op1(pdf_page_builder_streaming_table_push_row_v2(
                        ptr(), cell_ptrs.size(), cell_ptrs.data(),
@@ -3460,34 +3494,37 @@ class DocumentBuilder {
 
     // ── metadata ─────────────────────────────────────────────────────────
     DocumentBuilder& set_title(const std::string& title) {
-        return op1(pdf_document_builder_set_title(ptr(), title.c_str(), &c()),
+        return op1(pdf_document_builder_set_title(ptr(), detail::c_str(title), &c()),
                    "set_title");
     }
     DocumentBuilder& set_author(const std::string& author) {
-        return op1(pdf_document_builder_set_author(ptr(), author.c_str(), &c()),
+        return op1(pdf_document_builder_set_author(ptr(), detail::c_str(author), &c()),
                    "set_author");
     }
     DocumentBuilder& set_subject(const std::string& subject) {
-        return op1(pdf_document_builder_set_subject(ptr(), subject.c_str(), &c()),
-                   "set_subject");
+        return op1(
+            pdf_document_builder_set_subject(ptr(), detail::c_str(subject), &c()),
+            "set_subject");
     }
     DocumentBuilder& set_keywords(const std::string& keywords) {
-        return op1(pdf_document_builder_set_keywords(ptr(), keywords.c_str(), &c()),
-                   "set_keywords");
+        return op1(
+            pdf_document_builder_set_keywords(ptr(), detail::c_str(keywords), &c()),
+            "set_keywords");
     }
     DocumentBuilder& set_creator(const std::string& creator) {
-        return op1(pdf_document_builder_set_creator(ptr(), creator.c_str(), &c()),
-                   "set_creator");
+        return op1(
+            pdf_document_builder_set_creator(ptr(), detail::c_str(creator), &c()),
+            "set_creator");
     }
     DocumentBuilder& on_open(const std::string& script) {
-        return op1(pdf_document_builder_on_open(ptr(), script.c_str(), &c()),
+        return op1(pdf_document_builder_on_open(ptr(), detail::c_str(script), &c()),
                    "on_open");
     }
     DocumentBuilder& tagged_pdf_ua1() {
         return op1(pdf_document_builder_tagged_pdf_ua1(ptr(), &c()), "tagged_pdf_ua1");
     }
     DocumentBuilder& language(const std::string& lang) {
-        return op1(pdf_document_builder_language(ptr(), lang.c_str(), &c()),
+        return op1(pdf_document_builder_language(ptr(), detail::c_str(lang), &c()),
                    "language");
     }
     /// Register a named destination: `name` goes to page `page_index`
@@ -3495,13 +3532,13 @@ class DocumentBuilder {
     /// destination, or `build()` fails rather than write a dead link.
     DocumentBuilder& named_destination(const std::string& name,
                                        std::size_t page_index) {
-        return op1(pdf_document_builder_named_destination(ptr(), name.c_str(),
+        return op1(pdf_document_builder_named_destination(ptr(), detail::c_str(name),
                                                           page_index, &c()),
                    "named_destination");
     }
     DocumentBuilder& role_map(const std::string& custom, const std::string& standard) {
-        return op1(pdf_document_builder_role_map(ptr(), custom.c_str(),
-                                                 standard.c_str(), &c()),
+        return op1(pdf_document_builder_role_map(ptr(), detail::c_str(custom),
+                                                 detail::c_str(standard), &c()),
                    "role_map");
     }
 
@@ -3512,7 +3549,7 @@ class DocumentBuilder {
                                             EmbeddedFont& font) {
         int32_t code = 0;
         int32_t status = pdf_document_builder_register_embedded_font(
-            ptr(), name.c_str(), font.ptr(), &code);
+            ptr(), detail::c_str(name), font.ptr(), &code);
         if (status != 0) {
             throw Error(code, "register_embedded_font");
         }
@@ -3563,7 +3600,7 @@ class DocumentBuilder {
     /// Build and save the PDF to `path`.
     void save(const std::string& path) {
         int32_t code = 0;
-        if (pdf_document_builder_save(ptr(), path.c_str(), &code) != 0) {
+        if (pdf_document_builder_save(ptr(), detail::c_str(path), &code) != 0) {
             throw Error(code, "DocumentBuilder::save");
         }
     }
@@ -3571,9 +3608,9 @@ class DocumentBuilder {
     void save_encrypted(const std::string& path, const std::string& user_password,
                         const std::string& owner_password) {
         int32_t code = 0;
-        if (pdf_document_builder_save_encrypted(ptr(), path.c_str(),
-                                                user_password.c_str(),
-                                                owner_password.c_str(), &code) != 0) {
+        if (pdf_document_builder_save_encrypted(
+                ptr(), detail::c_str(path), detail::c_str(user_password),
+                detail::c_str(owner_password), &code) != 0) {
             throw Error(code, "DocumentBuilder::save_encrypted");
         }
     }
@@ -3583,7 +3620,8 @@ class DocumentBuilder {
         int32_t code = 0;
         std::uintptr_t out_len = 0;
         std::uint8_t* p = pdf_document_builder_to_bytes_encrypted(
-            ptr(), user_password.c_str(), owner_password.c_str(), &out_len, &code);
+            ptr(), detail::c_str(user_password), detail::c_str(owner_password),
+            &out_len, &code);
         return detail::take_bytes(p, static_cast<std::size_t>(out_len), code,
                                   "DocumentBuilder::to_bytes_encrypted");
     }
@@ -3675,7 +3713,7 @@ class Certificate {
         int32_t code = 0;
         void* h = pdf_certificate_load_from_bytes(
             data.data(), static_cast<int32_t>(data.size()),
-            password.empty() ? nullptr : password.c_str(), &code);
+            password.empty() ? nullptr : detail::c_str(password), &code);
         if (h == nullptr) {
             throw Error(code, "Certificate::load_from_bytes");
         }
@@ -3686,8 +3724,8 @@ class Certificate {
     static Certificate load_from_pem(const std::string& cert_pem,
                                      const std::string& key_pem) {
         int32_t code = 0;
-        void* h =
-            pdf_certificate_load_from_pem(cert_pem.c_str(), key_pem.c_str(), &code);
+        void* h = pdf_certificate_load_from_pem(detail::c_str(cert_pem),
+                                                detail::c_str(key_pem), &code);
         if (h == nullptr) {
             throw Error(code, "Certificate::load_from_pem");
         }
@@ -4027,10 +4065,10 @@ class TsaClient {
                             int hash_algo = 0, bool use_nonce = true,
                             bool cert_req = true) {
         int32_t code = 0;
-        void* h = pdf_tsa_client_create(url.c_str(),
-                                        username.empty() ? nullptr : username.c_str(),
-                                        password.empty() ? nullptr : password.c_str(),
-                                        timeout, hash_algo, use_nonce, cert_req, &code);
+        void* h = pdf_tsa_client_create(
+            detail::c_str(url), username.empty() ? nullptr : detail::c_str(username),
+            password.empty() ? nullptr : detail::c_str(password), timeout, hash_algo,
+            use_nonce, cert_req, &code);
         if (h == nullptr) {
             throw Error(code, "TsaClient::create");
         }
@@ -4409,9 +4447,9 @@ inline std::optional<Dss> Document::get_dss() const {
 inline int Document::sign(const Certificate& cert, const std::string& reason,
                           const std::string& location) {
     int32_t code = 0;
-    int32_t r = pdf_document_sign(ptr(), cert.handle_get(),
-                                  reason.empty() ? nullptr : reason.c_str(),
-                                  location.empty() ? nullptr : location.c_str(), &code);
+    int32_t r = pdf_document_sign(
+        ptr(), cert.handle_get(), reason.empty() ? nullptr : detail::c_str(reason),
+        location.empty() ? nullptr : detail::c_str(location), &code);
     if (code != 0) {
         throw Error(code, "Document::sign");
     }
@@ -4445,10 +4483,10 @@ inline std::vector<std::uint8_t> sign_bytes(const std::vector<std::uint8_t>& pdf
                                             const std::string& location = "") {
     int32_t code = 0;
     std::uintptr_t out_len = 0;
-    std::uint8_t* p =
-        pdf_sign_bytes(pdf_data.data(), static_cast<std::uintptr_t>(pdf_data.size()),
-                       cert.handle_get(), reason.empty() ? nullptr : reason.c_str(),
-                       location.empty() ? nullptr : location.c_str(), &out_len, &code);
+    std::uint8_t* p = pdf_sign_bytes(
+        pdf_data.data(), static_cast<std::uintptr_t>(pdf_data.size()),
+        cert.handle_get(), reason.empty() ? nullptr : detail::c_str(reason),
+        location.empty() ? nullptr : detail::c_str(location), &out_len, &code);
     return detail::take_bytes(p, static_cast<std::size_t>(out_len), code, "sign_bytes");
 }
 
@@ -4467,9 +4505,9 @@ sign_bytes_into_field(const std::vector<std::uint8_t>& pdf_data,
     std::uintptr_t out_len = 0;
     std::uint8_t* p = pdf_sign_bytes_into_field(
         pdf_data.data(), static_cast<std::uintptr_t>(pdf_data.size()),
-        cert.handle_get(), field_name.c_str(),
-        reason.empty() ? nullptr : reason.c_str(),
-        location.empty() ? nullptr : location.c_str(), &out_len, &code);
+        cert.handle_get(), detail::c_str(field_name),
+        reason.empty() ? nullptr : detail::c_str(reason),
+        location.empty() ? nullptr : detail::c_str(location), &out_len, &code);
     return detail::take_bytes(p, static_cast<std::size_t>(out_len), code,
                               "sign_bytes_into_field");
 }
@@ -4489,11 +4527,11 @@ sign_bytes_pades(const std::vector<std::uint8_t>& pdf_data, const Certificate& c
     std::uint8_t* p = pdf_sign_bytes_pades(
         pdf_data.data(), static_cast<std::uintptr_t>(pdf_data.size()),
         cert.handle_get(), static_cast<int32_t>(level),
-        tsa_url.empty() ? nullptr : tsa_url.c_str(),
-        reason.empty() ? nullptr : reason.c_str(),
-        location.empty() ? nullptr : location.c_str(), certs.data(), certs.lengths(),
-        certs.count(), crls.data(), crls.lengths(), crls.count(), ocsps.data(),
-        ocsps.lengths(), ocsps.count(), &out_len, &code);
+        tsa_url.empty() ? nullptr : detail::c_str(tsa_url),
+        reason.empty() ? nullptr : detail::c_str(reason),
+        location.empty() ? nullptr : detail::c_str(location), certs.data(),
+        certs.lengths(), certs.count(), crls.data(), crls.lengths(), crls.count(),
+        ocsps.data(), ocsps.lengths(), ocsps.count(), &out_len, &code);
     return detail::take_bytes(p, static_cast<std::size_t>(out_len), code,
                               "sign_bytes_pades");
 }
@@ -4518,9 +4556,9 @@ inline std::vector<std::uint8_t> sign_bytes_pades_opts(
     options.ocsps = ocsps.data();
     options.ocsp_lens = ocsps.lengths();
     options.n_ocsps = ocsps.count();
-    options.tsa_url = tsa_url.empty() ? nullptr : tsa_url.c_str();
-    options.reason = reason.empty() ? nullptr : reason.c_str();
-    options.location = location.empty() ? nullptr : location.c_str();
+    options.tsa_url = tsa_url.empty() ? nullptr : detail::c_str(tsa_url);
+    options.reason = reason.empty() ? nullptr : detail::c_str(reason);
+    options.location = location.empty() ? nullptr : detail::c_str(location);
     options.level = static_cast<int32_t>(level);
     int32_t code = 0;
     std::uintptr_t out_len = 0;
@@ -4550,7 +4588,7 @@ class Barcode {
                                     int size_px = 256) {
         int32_t code = 0;
         FfiBarcodeImage* h =
-            pdf_generate_qr_code(data.c_str(), error_correction, size_px, &code);
+            pdf_generate_qr_code(detail::c_str(data), error_correction, size_px, &code);
         if (h == nullptr) {
             throw Error(code, "Barcode::generate_qr_code");
         }
@@ -4562,7 +4600,8 @@ class Barcode {
     static Barcode generate_barcode(const std::string& data, int format,
                                     int size_px = 256) {
         int32_t code = 0;
-        FfiBarcodeImage* h = pdf_generate_barcode(data.c_str(), format, size_px, &code);
+        FfiBarcodeImage* h =
+            pdf_generate_barcode(detail::c_str(data), format, size_px, &code);
         if (h == nullptr) {
             throw Error(code, "Barcode::generate_barcode");
         }
@@ -4644,8 +4683,9 @@ class OcrEngine {
                             const std::string& rec_model_path,
                             const std::string& dict_path) {
         int32_t code = 0;
-        void* h = pdf_ocr_engine_create(det_model_path.c_str(), rec_model_path.c_str(),
-                                        dict_path.c_str(), &code);
+        void* h = pdf_ocr_engine_create(detail::c_str(det_model_path),
+                                        detail::c_str(rec_model_path),
+                                        detail::c_str(dict_path), &code);
         if (h == nullptr) {
             throw Error(code, "OcrEngine::create");
         }
@@ -4736,7 +4776,7 @@ inline std::vector<std::uint8_t> merge(const std::vector<std::string>& paths) {
     std::vector<const char*> path_ptrs;
     path_ptrs.reserve(paths.size());
     for (const auto& p : paths) {
-        path_ptrs.push_back(p.c_str());
+        path_ptrs.push_back(detail::c_str(p));
     }
     int32_t code = 0;
     int32_t data_len = 0;
@@ -4755,9 +4795,9 @@ add_timestamp(const std::vector<std::uint8_t>& pdf_data, int sig_index,
     std::uint8_t* out_data = nullptr;
     std::uintptr_t out_len = 0;
     int32_t code = 0;
-    bool ok =
-        pdf_add_timestamp(pdf_data.data(), static_cast<std::uintptr_t>(pdf_data.size()),
-                          sig_index, tsa_url.c_str(), &out_data, &out_len, &code);
+    bool ok = pdf_add_timestamp(pdf_data.data(),
+                                static_cast<std::uintptr_t>(pdf_data.size()), sig_index,
+                                detail::c_str(tsa_url), &out_data, &out_len, &code);
     if (!ok) {
         throw Error(code, "add_timestamp");
     }
@@ -4788,7 +4828,7 @@ inline std::string crypto_policy() {
 }
 /// Set the crypto policy from `spec`. Returns the C status code.
 inline int crypto_set_policy(const std::string& spec) {
-    return pdf_oxide_crypto_set_policy(spec.c_str());
+    return pdf_oxide_crypto_set_policy(detail::c_str(spec));
 }
 /// Switch to the FIPS crypto provider. Returns the C status code.
 inline int crypto_use_fips() { return pdf_oxide_crypto_use_fips(); }
@@ -4805,8 +4845,9 @@ inline int prefetch_available() { return pdf_oxide_prefetch_available(); }
 /// JSON status. May legitimately error without network/models.
 inline std::string prefetch_models(const std::string& languages_csv) {
     int32_t code = 0;
-    return detail::take_string(pdf_oxide_prefetch_models(languages_csv.c_str(), &code),
-                               code, "prefetch_models");
+    return detail::take_string(
+        pdf_oxide_prefetch_models(detail::c_str(languages_csv), &code), code,
+        "prefetch_models");
 }
 
 // ── PHASE-8 top-level: global config knobs ───────────────────────────────────

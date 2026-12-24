@@ -69,6 +69,9 @@ def rules() -> list[tuple[str, str, bool]]:
         ("python/tests/test_core_parity.py", r'pdf_oxide\.VERSION == "([^"]+)"', False),
         ("tests/core_parity.rs", r'env!\("CARGO_PKG_VERSION"\),\s*"([^"]+)"', False),
         ("js/package.json", r'"version":\s*"([^"]+)"', False),
+        # The lockfile's own header and its entry for the package itself; the
+        # other "version" fields are dependencies'.
+        ("js/package-lock.json", r'"name": "pdf-oxide",\s*"version":\s*"([^"]+)"', True),
         ("wasm-pkg/package.json", r'"version":\s*"([^"]+)"', False),
         ("csharp/PdfOxide/PdfOxide.csproj", r"<Version>([^<]+)</Version>", False),
         ("java/pom.xml", r"<version>([^<]+)</version>", False),  # project version (first)

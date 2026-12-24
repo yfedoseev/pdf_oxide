@@ -341,6 +341,9 @@ namespace PdfOxide.Core
         {
             ArgumentNullException.ThrowIfNull(userPassword);
             ArgumentNullException.ThrowIfNull(ownerPassword);
+            // Before the handle is consumed: a refused string leaves the builder usable.
+            StringMarshaler.ThrowIfContainsNul(userPassword);
+            StringMarshaler.ThrowIfContainsNul(ownerPassword);
             var h = ConsumeHandle();
             var ptr = NativeMethods.PdfDocumentBuilderToBytesEncrypted(
                 h, userPassword, ownerPassword, out var outLen, out var ec);

@@ -343,7 +343,7 @@ impl HtmlOutputConverter {
         }
         let line_height = current.span.font_size.max(previous.span.font_size);
         let gap = super::line_separation_y(&previous.span, &current.span);
-        gap > rhythm.gap_limit(line_height, self.paragraph_gap_ratio)
+        gap > rhythm.gap_limit(&previous.span, line_height, self.paragraph_gap_ratio)
             || rhythm.indent_opens(&current.span, &previous.span)
             || rhythm.short_title_before_number(&current.span, &previous.span)
             || self.opens_with_its_own_marker(current, previous)
@@ -680,14 +680,19 @@ impl HtmlOutputConverter {
                 format!("{lead}<span style=\"text-decoration: overline\">{inner}</span>{trail}");
         }
 
-        self.wrap_link(span, result)
+        Self::wrap_link(span.link_uri.as_deref(), result)
     }
 
-    /// Wrap `html` in an anchor when the span carries a safe hyperlink target.
+    /// The [`super::markdown::NoteRunWriter`] of HTML.
+    fn write_note_run(out: &mut String, text: &str, link: Option<&str>) {
+        out.push_str(&Self::wrap_link(link, Self::escape_html(text)));
+    }
+
+    /// Wrap `html` in an anchor when `uri` is a safe hyperlink target.
     /// Unsafe schemes (javascript:, data:, …) are dropped to prevent XSS;
     /// the anchor text is still emitted. `rel` hardens the external link.
-    fn wrap_link(&self, span: &OrderedTextSpan, html: String) -> String {
-        let Some(uri) = span.link_uri.as_deref() else {
+    fn wrap_link(uri: Option<&str>, html: String) -> String {
+        let Some(uri) = uri else {
             return html;
         };
         // HTML writes the page anchors, so it also follows a link to a
@@ -1522,7 +1527,11 @@ impl HtmlOutputConverter {
         // A footnote marker with its definition at the page foot is a link to
         // it (both halves found, as in markdown); a raised or lowered run is a
         // superscript or a subscript.
-        let footnote_plan = super::markdown::detect_footnotes(&sorted, heading_base.page_size);
+        let footnote_plan = super::markdown::detect_footnotes(
+            &sorted,
+            heading_base.page_size,
+            Self::write_note_run,
+        );
         let scripts = super::script_levels(&sorted);
         // A script attaches to its host with no space, as in the text.
         let attached = super::attached_scripts(&sorted);
@@ -2064,7 +2073,10 @@ impl HtmlOutputConverter {
                     // branch below already gets this right. `flush_heading`
                     // trims the accumulated buffer, so no stray whitespace
                     // reaches the emitted <hN>.
-                    let text = self.wrap_link(span, self.escaped_span_text(span, &span.span.text));
+                    let text = Self::wrap_link(
+                        span.link_uri.as_deref(),
+                        self.escaped_span_text(span, &span.span.text),
+                    );
                     // A new structure element is a new heading, even at the
                     // same level: two tagged <H2>s are two headings.
                     // On one line it is still one heading, as markdown
@@ -2256,7 +2268,10 @@ super::markdown::MarkdownOutputConverter::continues_heading_line(
                     && gap > -0.5
                     && gap <= em * 3.0
                 {
-                    let text = self.wrap_link(span, self.escaped_span_text(span, text_raw));
+                    let text = Self::wrap_link(
+                        span.link_uri.as_deref(),
+                        self.escaped_span_text(span, text_raw),
+                    );
                     // Along one line a space is where the runs stand apart, as
                     // in the heading's own runs: a word drawn in two abutting
                     // runs (`How` + `’s the plan`) is one word.
@@ -2303,7 +2318,10 @@ super::markdown::MarkdownOutputConverter::continues_heading_line(
                     && crate::text::script_class::display_columns(text_raw)
                         <= super::markdown::HEADING_TAIL_MAX_COLUMNS
                 {
-                    let text = self.wrap_link(span, self.escaped_span_text(span, text_raw));
+                    let text = Self::wrap_link(
+                        span.link_uri.as_deref(),
+                        self.escaped_span_text(span, text_raw),
+                    );
                     if !buf.ends_with(' ')
                         && !text.starts_with(' ')
                         && !super::ends_with_word_hyphen(buf)
@@ -2365,7 +2383,10 @@ super::markdown::MarkdownOutputConverter::continues_heading_line(
                 {
                     let need_space = super::has_horizontal_gap(&prev.span, &span.span)
                         || super::font_change_word_gap(&prev.span, &span.span);
-                    let text = self.wrap_link(span, self.escaped_span_text(span, text_raw));
+                    let text = Self::wrap_link(
+                        span.link_uri.as_deref(),
+                        self.escaped_span_text(span, text_raw),
+                    );
                     heading_bold &= self.is_bold(span);
                     if let Some((_, ref mut buf, _)) = current_heading {
                         let already_spaced =
@@ -3362,9 +3383,8 @@ super::markdown::MarkdownOutputConverter::continues_heading_line(
                     String::new()
                 };
                 result.push_str(&format!(
-                    "<p id=\"fn-{name}\"><sup>{}</sup> {}{back}</p>\n",
+                    "<p id=\"fn-{name}\"><sup>{}</sup> {text}{back}</p>\n",
                     Self::escape_html(token),
-                    Self::escape_html(text)
                 ));
             }
             result.push_str("</section>\n");

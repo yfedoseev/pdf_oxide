@@ -669,3 +669,15 @@ func checkInputLen(n int) error {
 	}
 	return nil
 }
+
+// checkNoNUL refuses a string with a NUL inside: the C interface reads a
+// string up to its first NUL, so a password or a path would be cut there
+// without an error.
+func checkNoNUL(args ...string) error {
+	for _, arg := range args {
+		if strings.IndexByte(arg, 0) >= 0 {
+			return fmt.Errorf("pdf_oxide: a string argument contains a NUL byte: %w", ErrInvalidArgument)
+		}
+	}
+	return nil
+}

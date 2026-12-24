@@ -97,6 +97,14 @@ fn countOf(n: i32) Error!usize {
     return @intCast(n);
 }
 
+/// A string for a `const char *` parameter. The core reads one up to its first
+/// NUL, so a slice with a NUL before its sentinel is `ERR_INVALID_ARG`, not a
+/// shorter string.
+fn cStr(s: [:0]const u8) Error![*:0]const u8 {
+    if (std.mem.indexOfScalar(u8, s, 0) != null) return failLocal(1);
+    return s.ptr;
+}
+
 /// A length as the C ABI's `int32_t`, or `ERR_INVALID_ARG` when it does not
 /// fit: an input past 2 GiB is an error, not a panic in a safe build.
 fn cLen(len: usize) Error!i32 {
@@ -365,7 +373,7 @@ pub const Document = struct {
     pub fn open(path: [:0]const u8) Error!Document {
         errdefer failedIn("open");
         var code: i32 = 0;
-        const h = c.pdf_document_open(path.ptr, &code) orelse return fail(code);
+        const h = c.pdf_document_open(try cStr(path), &code) orelse return fail(code);
         return .{ .handle = h };
     }
 
@@ -382,7 +390,7 @@ pub const Document = struct {
     pub fn openWithPassword(path: [:0]const u8, password: [:0]const u8) Error!Document {
         errdefer failedIn("openWithPassword");
         var code: i32 = 0;
-        const h = c.pdf_document_open_with_password(path.ptr, password.ptr, &code) orelse
+        const h = c.pdf_document_open_with_password(try cStr(path), try cStr(password), &code) orelse
             return fail(code);
         return .{ .handle = h };
     }
@@ -455,7 +463,7 @@ pub const Document = struct {
     pub fn authenticate(self: Document, password: [:0]const u8) Error!bool {
         errdefer failedIn("authenticate");
         var code: i32 = 0;
-        const ok = c.pdf_document_authenticate(self.handle, password.ptr, &code);
+        const ok = c.pdf_document_authenticate(self.handle, try cStr(password), &code);
         if (code != 0) return fail(code);
         return ok;
     }
@@ -865,7 +873,7 @@ pub const Document = struct {
     pub fn search(self: Document, alloc: std.mem.Allocator, page_index: i32, term: [:0]const u8, case_sensitive: bool) Error![]SearchResult {
         errdefer failedIn("search");
         var code: i32 = 0;
-        const list = c.pdf_document_search_page(self.handle, page_index, term.ptr, case_sensitive, &code) orelse return fail(code);
+        const list = c.pdf_document_search_page(self.handle, page_index, try cStr(term), case_sensitive, &code) orelse return fail(code);
         return collectSearchResults(alloc, list);
     }
 
@@ -874,7 +882,7 @@ pub const Document = struct {
     pub fn searchAll(self: Document, alloc: std.mem.Allocator, term: [:0]const u8, case_sensitive: bool) Error![]SearchResult {
         errdefer failedIn("searchAll");
         var code: i32 = 0;
-        const list = c.pdf_document_search_all(self.handle, term.ptr, case_sensitive, &code) orelse return fail(code);
+        const list = c.pdf_document_search_all(self.handle, try cStr(term), case_sensitive, &code) orelse return fail(code);
         return collectSearchResults(alloc, list);
     }
 
@@ -1315,7 +1323,7 @@ pub const Document = struct {
     pub fn extractPageAuto(self: Document, alloc: std.mem.Allocator, page_index: i32, options_json: ?[:0]const u8) Error![]u8 {
         errdefer failedIn("extractPageAuto");
         var code: i32 = 0;
-        const opts: ?[*:0]const u8 = if (options_json) |o| o.ptr else null;
+        const opts: ?[*:0]const u8 = if (options_json) |o| try cStr(o) else null;
         return takeString(alloc, c.pdf_document_extract_page_auto(self.handle, page_index, opts, &code), code);
     }
 
@@ -1484,8 +1492,8 @@ pub const Document = struct {
     ) Error![]u8 {
         errdefer failedIn("readJson");
         var code: i32 = 0;
-        const a: [*c]const u8 = if (arg) |s| s.ptr else null;
-        return takeString(alloc, c.pdf_document_read_json(self.handle, name.ptr, page_index, a, &code), code);
+        const a: [*c]const u8 = if (arg) |s| try cStr(s) else null;
+        return takeString(alloc, c.pdf_document_read_json(self.handle, try cStr(name), page_index, a, &code), code);
     }
 
     /// The document information with the XMP metadata's precedence applied. As JSON; caller owns the slice.
@@ -1639,42 +1647,42 @@ pub const Document = struct {
     pub fn toMarkdownWithOptions(self: Document, alloc: std.mem.Allocator, page_index: i32, options_json: [:0]const u8) Error![]u8 {
         errdefer failedIn("toMarkdownWithOptions");
         var code: i32 = 0;
-        return takeString(alloc, c.pdf_document_to_markdown_with_options(self.handle, page_index, options_json.ptr, &code), code);
+        return takeString(alloc, c.pdf_document_to_markdown_with_options(self.handle, page_index, try cStr(options_json), &code), code);
     }
 
     /// HTML of a page with `options_json`; caller owns the slice.
     pub fn toHtmlWithOptions(self: Document, alloc: std.mem.Allocator, page_index: i32, options_json: [:0]const u8) Error![]u8 {
         errdefer failedIn("toHtmlWithOptions");
         var code: i32 = 0;
-        return takeString(alloc, c.pdf_document_to_html_with_options(self.handle, page_index, options_json.ptr, &code), code);
+        return takeString(alloc, c.pdf_document_to_html_with_options(self.handle, page_index, try cStr(options_json), &code), code);
     }
 
     /// Plain text of a page with `options_json`; caller owns the slice.
     pub fn toPlainTextWithOptions(self: Document, alloc: std.mem.Allocator, page_index: i32, options_json: [:0]const u8) Error![]u8 {
         errdefer failedIn("toPlainTextWithOptions");
         var code: i32 = 0;
-        return takeString(alloc, c.pdf_document_to_plain_text_with_options(self.handle, page_index, options_json.ptr, &code), code);
+        return takeString(alloc, c.pdf_document_to_plain_text_with_options(self.handle, page_index, try cStr(options_json), &code), code);
     }
 
     /// Markdown of every page with `options_json`; caller owns the slice.
     pub fn toMarkdownAllWithOptions(self: Document, alloc: std.mem.Allocator, options_json: [:0]const u8) Error![]u8 {
         errdefer failedIn("toMarkdownAllWithOptions");
         var code: i32 = 0;
-        return takeString(alloc, c.pdf_document_to_markdown_all_with_options(self.handle, options_json.ptr, &code), code);
+        return takeString(alloc, c.pdf_document_to_markdown_all_with_options(self.handle, try cStr(options_json), &code), code);
     }
 
     /// HTML of every page with `options_json`; caller owns the slice.
     pub fn toHtmlAllWithOptions(self: Document, alloc: std.mem.Allocator, options_json: [:0]const u8) Error![]u8 {
         errdefer failedIn("toHtmlAllWithOptions");
         var code: i32 = 0;
-        return takeString(alloc, c.pdf_document_to_html_all_with_options(self.handle, options_json.ptr, &code), code);
+        return takeString(alloc, c.pdf_document_to_html_all_with_options(self.handle, try cStr(options_json), &code), code);
     }
 
     /// Plain text of every page with `options_json`; caller owns the slice.
     pub fn toPlainTextAllWithOptions(self: Document, alloc: std.mem.Allocator, options_json: [:0]const u8) Error![]u8 {
         errdefer failedIn("toPlainTextAllWithOptions");
         var code: i32 = 0;
-        return takeString(alloc, c.pdf_document_to_plain_text_all_with_options(self.handle, options_json.ptr, &code), code);
+        return takeString(alloc, c.pdf_document_to_plain_text_all_with_options(self.handle, try cStr(options_json), &code), code);
     }
 
     /// The text spans of a page in `order` as the C ABI's elements JSON
@@ -1763,7 +1771,7 @@ pub const Document = struct {
     pub fn planSplitByBookmarks(self: Document, alloc: std.mem.Allocator, options_json: ?[:0]const u8) Error![]u8 {
         errdefer failedIn("planSplitByBookmarks");
         var code: i32 = 0;
-        const opts: ?[*:0]const u8 = if (options_json) |o| o.ptr else null;
+        const opts: ?[*:0]const u8 = if (options_json) |o| try cStr(o) else null;
         return takeString(alloc, c.pdf_document_plan_split_by_bookmarks(self.handle, opts, &code), code);
     }
 
@@ -1784,7 +1792,7 @@ pub const Document = struct {
         errdefer failedIn("sign");
         const ch = try cert.live();
         var code: i32 = 0;
-        const n = c.pdf_document_sign(@ptrCast(self.handle), ch, reason.ptr, location.ptr, &code);
+        const n = c.pdf_document_sign(@ptrCast(self.handle), ch, try cStr(reason), try cStr(location), &code);
         if (code != 0) return fail(code);
         return n;
     }
@@ -1870,7 +1878,7 @@ pub const Document = struct {
     pub fn searchPageList(self: Document, page_index: i32, term: [:0]const u8, case_sensitive: bool) Error!SearchResultList {
         errdefer failedIn("searchPageList");
         var code: i32 = 0;
-        const h = c.pdf_document_search_page(self.handle, page_index, term.ptr, case_sensitive, &code) orelse return fail(code);
+        const h = c.pdf_document_search_page(self.handle, page_index, try cStr(term), case_sensitive, &code) orelse return fail(code);
         return .{ .handle = h };
     }
 };
@@ -2393,7 +2401,7 @@ pub const RenderedImage = struct {
     pub fn save(self: RenderedImage, file_path: [:0]const u8) Error!void {
         errdefer failedIn("save");
         var code: i32 = 0;
-        if (c.pdf_save_rendered_image(self.handle, file_path.ptr, &code) != 0) return fail(code);
+        if (c.pdf_save_rendered_image(self.handle, try cStr(file_path), &code) != 0) return fail(code);
     }
 
     /// Free the copied bytes and the native handle.
@@ -2436,19 +2444,19 @@ pub const Pdf = struct {
     pub fn fromMarkdown(md: [:0]const u8) Error!Pdf {
         errdefer failedIn("fromMarkdown");
         var code: i32 = 0;
-        const h = c.pdf_from_markdown(md.ptr, &code) orelse return fail(code);
+        const h = c.pdf_from_markdown(try cStr(md), &code) orelse return fail(code);
         return .{ .handle = h };
     }
     pub fn fromHtml(html: [:0]const u8) Error!Pdf {
         errdefer failedIn("fromHtml");
         var code: i32 = 0;
-        const h = c.pdf_from_html(html.ptr, &code) orelse return fail(code);
+        const h = c.pdf_from_html(try cStr(html), &code) orelse return fail(code);
         return .{ .handle = h };
     }
     pub fn fromText(text: [:0]const u8) Error!Pdf {
         errdefer failedIn("fromText");
         var code: i32 = 0;
-        const h = c.pdf_from_text(text.ptr, &code) orelse return fail(code);
+        const h = c.pdf_from_text(try cStr(text), &code) orelse return fail(code);
         return .{ .handle = h };
     }
 
@@ -2458,7 +2466,7 @@ pub const Pdf = struct {
     pub fn fromImage(path: [:0]const u8) Error!Pdf {
         errdefer failedIn("fromImage");
         var code: i32 = 0;
-        const h = c.pdf_from_image(path.ptr, &code) orelse return fail(code);
+        const h = c.pdf_from_image(try cStr(path), &code) orelse return fail(code);
         return .{ .handle = h };
     }
 
@@ -2476,7 +2484,7 @@ pub const Pdf = struct {
         errdefer failedIn("fromHtmlCss");
         var code: i32 = 0;
         const fp: ?[*]const u8 = if (font_bytes.len == 0) null else font_bytes.ptr;
-        const h = c.pdf_from_html_css(html.ptr, css.ptr, fp, font_bytes.len, &code) orelse return fail(code);
+        const h = c.pdf_from_html_css(try cStr(html), try cStr(css), fp, font_bytes.len, &code) orelse return fail(code);
         return .{ .handle = h };
     }
 
@@ -2513,7 +2521,7 @@ pub const Pdf = struct {
         }
 
         var code: i32 = 0;
-        const h = c.pdf_from_html_css_with_fonts(html.ptr, css.ptr, fam_ptr, bytes_ptr, lens_ptr, count, &code) orelse
+        const h = c.pdf_from_html_css_with_fonts(try cStr(html), try cStr(css), fam_ptr, bytes_ptr, lens_ptr, count, &code) orelse
             return fail(code);
         return .{ .handle = h };
     }
@@ -2525,7 +2533,7 @@ pub const Pdf = struct {
     pub fn save(self: Pdf, path: [:0]const u8) Error!void {
         errdefer failedIn("save");
         var code: i32 = 0;
-        if (c.pdf_save(self.handle, path.ptr, &code) != 0) return fail(code);
+        if (c.pdf_save(self.handle, try cStr(path), &code) != 0) return fail(code);
     }
 
     /// Serialize to bytes; caller owns the returned slice.
@@ -2565,7 +2573,7 @@ pub const DocumentEditor = struct {
     pub fn openEditor(path: [:0]const u8) Error!DocumentEditor {
         errdefer failedIn("openEditor");
         var code: i32 = 0;
-        const h = c.document_editor_open(path.ptr, &code) orelse return fail(code);
+        const h = c.document_editor_open(try cStr(path), &code) orelse return fail(code);
         return .{ .handle = h };
     }
 
@@ -2631,7 +2639,7 @@ pub const DocumentEditor = struct {
         errdefer failedIn("setProducer");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.document_editor_set_producer(h, value.ptr, &code) != 0) return fail(code);
+        if (c.document_editor_set_producer(h, try cStr(value), &code) != 0) return fail(code);
     }
 
     pub fn getCreationDate(self: DocumentEditor, alloc: std.mem.Allocator) Error!?[]u8 {
@@ -2645,14 +2653,14 @@ pub const DocumentEditor = struct {
         errdefer failedIn("setCreationDate");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.document_editor_set_creation_date(h, date_str.ptr, &code) != 0) return fail(code);
+        if (c.document_editor_set_creation_date(h, try cStr(date_str), &code) != 0) return fail(code);
     }
 
     pub fn save(self: DocumentEditor, path: [:0]const u8) Error!void {
         errdefer failedIn("save");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.document_editor_save(h, path.ptr, &code) != 0) return fail(code);
+        if (c.document_editor_save(h, try cStr(path), &code) != 0) return fail(code);
     }
 
     /// Serialize the edited document to bytes; caller owns the returned slice.
@@ -2725,8 +2733,8 @@ pub const DocumentEditor = struct {
         var code: i32 = 0;
         const p = c.document_editor_save_encrypted_to_bytes(
             h,
-            user_password.ptr,
-            owner_password.ptr,
+            try cStr(user_password),
+            try cStr(owner_password),
             &len,
             &code,
         ) orelse return fail(code);
@@ -2744,7 +2752,7 @@ pub const DocumentEditor = struct {
         errdefer failedIn("saveEncrypted");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.document_editor_save_encrypted(h, path.ptr, user_password.ptr, owner_password.ptr, &code) != 0)
+        if (c.document_editor_save_encrypted(h, try cStr(path), try cStr(user_password), try cStr(owner_password), &code) != 0)
             return fail(code);
     }
 
@@ -2761,7 +2769,7 @@ pub const DocumentEditor = struct {
         errdefer failedIn("mergeFrom");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.document_editor_merge_from(h, source_path.ptr, &code) != 0) return fail(code);
+        if (c.document_editor_merge_from(h, try cStr(source_path), &code) != 0) return fail(code);
     }
 
     /// Embed a file attachment into the document.
@@ -2769,7 +2777,7 @@ pub const DocumentEditor = struct {
         errdefer failedIn("embedFile");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.document_editor_embed_file(h, name.ptr, data.ptr, data.len, &code) != 0) return fail(code);
+        if (c.document_editor_embed_file(h, try cStr(name), data.ptr, data.len, &code) != 0) return fail(code);
     }
 
     pub fn deletePage(self: DocumentEditor, page_index: i32) Error!void {
@@ -2895,7 +2903,8 @@ pub const DocumentEditor = struct {
         if (c.document_editor_clear_erase_regions(h, page_index, &code) != 0) return fail(code);
     }
 
-    /// Apply redactions on a single (0-based) page (burn them in).
+    /// Mark a (0-based) page's redactions to be applied on save: what they
+    /// cover is removed from the file.
     pub fn applyPageRedactions(self: DocumentEditor, page_index: usize) Error!void {
         errdefer failedIn("applyPageRedactions");
         const h = try self.live();
@@ -2903,7 +2912,7 @@ pub const DocumentEditor = struct {
         if (c.document_editor_apply_page_redactions(h, page_index, &code) != 0) return fail(code);
     }
 
-    /// Apply all pending redactions across the document.
+    /// Mark every page's redactions to be applied on save.
     pub fn applyAllRedactions(self: DocumentEditor) Error!void {
         errdefer failedIn("applyAllRedactions");
         const h = try self.live();
@@ -2962,7 +2971,7 @@ pub const DocumentEditor = struct {
         errdefer failedIn("setFormFieldValue");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.document_editor_set_form_field_value(h, name.ptr, value.ptr, &code) != 0) return fail(code);
+        if (c.document_editor_set_form_field_value(h, try cStr(name), try cStr(value), &code) != 0) return fail(code);
     }
 
     /// Flatten all forms in the document.
@@ -3105,7 +3114,7 @@ pub const EmbeddedFont = struct {
     pub fn fromFile(path: [:0]const u8) Error!EmbeddedFont {
         errdefer failedIn("fromFile");
         var code: i32 = 0;
-        const h = c.pdf_embedded_font_from_file(path.ptr, &code) orelse return fail(code);
+        const h = c.pdf_embedded_font_from_file(try cStr(path), &code) orelse return fail(code);
         return .{ .handle = h };
     }
 
@@ -3114,7 +3123,7 @@ pub const EmbeddedFont = struct {
     pub fn fromBytes(data: []const u8, name: ?[:0]const u8) Error!EmbeddedFont {
         errdefer failedIn("fromBytes");
         var code: i32 = 0;
-        const name_ptr: ?[*:0]const u8 = if (name) |n| n.ptr else null;
+        const name_ptr: ?[*:0]const u8 = if (name) |n| try cStr(n) else null;
         const h = c.pdf_embedded_font_from_bytes(data.ptr, data.len, name_ptr, &code) orelse
             return fail(code);
         return .{ .handle = h };
@@ -3166,31 +3175,31 @@ pub const DocumentBuilder = struct {
         errdefer failedIn("setTitle");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_document_builder_set_title(h, title.ptr, &code) != 0) return fail(code);
+        if (c.pdf_document_builder_set_title(h, try cStr(title), &code) != 0) return fail(code);
     }
     pub fn setAuthor(self: DocumentBuilder, author: [:0]const u8) Error!void {
         errdefer failedIn("setAuthor");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_document_builder_set_author(h, author.ptr, &code) != 0) return fail(code);
+        if (c.pdf_document_builder_set_author(h, try cStr(author), &code) != 0) return fail(code);
     }
     pub fn setSubject(self: DocumentBuilder, subject: [:0]const u8) Error!void {
         errdefer failedIn("setSubject");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_document_builder_set_subject(h, subject.ptr, &code) != 0) return fail(code);
+        if (c.pdf_document_builder_set_subject(h, try cStr(subject), &code) != 0) return fail(code);
     }
     pub fn setKeywords(self: DocumentBuilder, keywords: [:0]const u8) Error!void {
         errdefer failedIn("setKeywords");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_document_builder_set_keywords(h, keywords.ptr, &code) != 0) return fail(code);
+        if (c.pdf_document_builder_set_keywords(h, try cStr(keywords), &code) != 0) return fail(code);
     }
     pub fn setCreator(self: DocumentBuilder, creator: [:0]const u8) Error!void {
         errdefer failedIn("setCreator");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_document_builder_set_creator(h, creator.ptr, &code) != 0) return fail(code);
+        if (c.pdf_document_builder_set_creator(h, try cStr(creator), &code) != 0) return fail(code);
     }
 
     /// Run JavaScript when the document is opened (`/OpenAction`).
@@ -3198,7 +3207,7 @@ pub const DocumentBuilder = struct {
         errdefer failedIn("onOpen");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_document_builder_on_open(h, script.ptr, &code) != 0) return fail(code);
+        if (c.pdf_document_builder_on_open(h, try cStr(script), &code) != 0) return fail(code);
     }
 
     /// Enable PDF/UA-1 tagged-PDF mode (opt-in).
@@ -3214,7 +3223,7 @@ pub const DocumentBuilder = struct {
         errdefer failedIn("language");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_document_builder_language(h, lang.ptr, &code) != 0) return fail(code);
+        if (c.pdf_document_builder_language(h, try cStr(lang), &code) != 0) return fail(code);
     }
 
     /// Register a named destination: `name` goes to the (0-based) page
@@ -3224,7 +3233,7 @@ pub const DocumentBuilder = struct {
         errdefer failedIn("namedDestination");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_document_builder_named_destination(h, name.ptr, page_index, &code) != 0) return fail(code);
+        if (c.pdf_document_builder_named_destination(h, try cStr(name), page_index, &code) != 0) return fail(code);
     }
 
     /// Add a role-map entry: custom structure type → standard PDF type.
@@ -3232,7 +3241,7 @@ pub const DocumentBuilder = struct {
         errdefer failedIn("roleMap");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_document_builder_role_map(h, custom.ptr, standard.ptr, &code) != 0) return fail(code);
+        if (c.pdf_document_builder_role_map(h, try cStr(custom), try cStr(standard), &code) != 0) return fail(code);
     }
 
     /// Register a TTF/OTF font under `name`. On success the builder takes
@@ -3243,7 +3252,7 @@ pub const DocumentBuilder = struct {
         const h = try self.live();
         const fh = font.handle orelse return failLocal(-1);
         var code: i32 = 0;
-        if (c.pdf_document_builder_register_embedded_font(h, name.ptr, fh, &code) != 0) return fail(code);
+        if (c.pdf_document_builder_register_embedded_font(h, try cStr(name), fh, &code) != 0) return fail(code);
         // Consumed on success: the builder now owns it.
         font.handle = null;
     }
@@ -3292,7 +3301,7 @@ pub const DocumentBuilder = struct {
         errdefer failedIn("save");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_document_builder_save(h, path.ptr, &code) != 0) return fail(code);
+        if (c.pdf_document_builder_save(h, try cStr(path), &code) != 0) return fail(code);
     }
 
     /// Build and save with AES-256 encryption to `path`.
@@ -3305,7 +3314,7 @@ pub const DocumentBuilder = struct {
         errdefer failedIn("saveEncrypted");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_document_builder_save_encrypted(h, path.ptr, user_password.ptr, owner_password.ptr, &code) != 0)
+        if (c.pdf_document_builder_save_encrypted(h, try cStr(path), try cStr(user_password), try cStr(owner_password), &code) != 0)
             return fail(code);
     }
 
@@ -3322,8 +3331,8 @@ pub const DocumentBuilder = struct {
         var code: i32 = 0;
         const p = c.pdf_document_builder_to_bytes_encrypted(
             h,
-            user_password.ptr,
-            owner_password.ptr,
+            try cStr(user_password),
+            try cStr(owner_password),
             &len,
             &code,
         ) orelse return fail(code);
@@ -3376,7 +3385,7 @@ pub const PageBuilder = struct {
         errdefer failedIn("font");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_font(h, name.ptr, size, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_font(h, try cStr(name), size, &code) != 0) return fail(code);
     }
     pub fn at(self: PageBuilder, x: f32, y: f32) Error!void {
         errdefer failedIn("at");
@@ -3388,19 +3397,19 @@ pub const PageBuilder = struct {
         errdefer failedIn("text");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_text(h, txt.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_text(h, try cStr(txt), &code) != 0) return fail(code);
     }
     pub fn heading(self: PageBuilder, level: u8, txt: [:0]const u8) Error!void {
         errdefer failedIn("heading");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_heading(h, level, txt.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_heading(h, level, try cStr(txt), &code) != 0) return fail(code);
     }
     pub fn paragraph(self: PageBuilder, txt: [:0]const u8) Error!void {
         errdefer failedIn("paragraph");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_paragraph(h, txt.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_paragraph(h, try cStr(txt), &code) != 0) return fail(code);
     }
     pub fn space(self: PageBuilder, points: f32) Error!void {
         errdefer failedIn("space");
@@ -3421,13 +3430,13 @@ pub const PageBuilder = struct {
         errdefer failedIn("columns");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_columns(h, column_count, gap_pt, txt.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_columns(h, column_count, gap_pt, try cStr(txt), &code) != 0) return fail(code);
     }
     pub fn footnote(self: PageBuilder, ref_mark: [:0]const u8, note_text: [:0]const u8) Error!void {
         errdefer failedIn("footnote");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_footnote(h, ref_mark.ptr, note_text.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_footnote(h, try cStr(ref_mark), try cStr(note_text), &code) != 0) return fail(code);
     }
 
     // ── inline runs ────────────────────────────────────────────────────────
@@ -3435,25 +3444,25 @@ pub const PageBuilder = struct {
         errdefer failedIn("inlineText");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_inline(h, txt.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_inline(h, try cStr(txt), &code) != 0) return fail(code);
     }
     pub fn inlineBold(self: PageBuilder, txt: [:0]const u8) Error!void {
         errdefer failedIn("inlineBold");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_inline_bold(h, txt.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_inline_bold(h, try cStr(txt), &code) != 0) return fail(code);
     }
     pub fn inlineItalic(self: PageBuilder, txt: [:0]const u8) Error!void {
         errdefer failedIn("inlineItalic");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_inline_italic(h, txt.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_inline_italic(h, try cStr(txt), &code) != 0) return fail(code);
     }
     pub fn inlineColor(self: PageBuilder, r: f32, g: f32, b: f32, txt: [:0]const u8) Error!void {
         errdefer failedIn("inlineColor");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_inline_color(h, r, g, b, txt.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_inline_color(h, r, g, b, try cStr(txt), &code) != 0) return fail(code);
     }
     pub fn newline(self: PageBuilder) Error!void {
         errdefer failedIn("newline");
@@ -3467,7 +3476,7 @@ pub const PageBuilder = struct {
         errdefer failedIn("linkUrl");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_link_url(h, url.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_link_url(h, try cStr(url), &code) != 0) return fail(code);
     }
     pub fn linkPage(self: PageBuilder, page_index: usize) Error!void {
         errdefer failedIn("linkPage");
@@ -3479,13 +3488,13 @@ pub const PageBuilder = struct {
         errdefer failedIn("linkNamed");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_link_named(h, destination.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_link_named(h, try cStr(destination), &code) != 0) return fail(code);
     }
     pub fn linkJavascript(self: PageBuilder, script: [:0]const u8) Error!void {
         errdefer failedIn("linkJavascript");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_link_javascript(h, script.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_link_javascript(h, try cStr(script), &code) != 0) return fail(code);
     }
 
     // ── page / field actions ─────────────────────────────────────────────────
@@ -3493,37 +3502,37 @@ pub const PageBuilder = struct {
         errdefer failedIn("onOpen");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_on_open(h, script.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_on_open(h, try cStr(script), &code) != 0) return fail(code);
     }
     pub fn onClose(self: PageBuilder, script: [:0]const u8) Error!void {
         errdefer failedIn("onClose");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_on_close(h, script.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_on_close(h, try cStr(script), &code) != 0) return fail(code);
     }
     pub fn fieldKeystroke(self: PageBuilder, script: [:0]const u8) Error!void {
         errdefer failedIn("fieldKeystroke");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_field_keystroke(h, script.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_field_keystroke(h, try cStr(script), &code) != 0) return fail(code);
     }
     pub fn fieldFormat(self: PageBuilder, script: [:0]const u8) Error!void {
         errdefer failedIn("fieldFormat");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_field_format(h, script.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_field_format(h, try cStr(script), &code) != 0) return fail(code);
     }
     pub fn fieldValidate(self: PageBuilder, script: [:0]const u8) Error!void {
         errdefer failedIn("fieldValidate");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_field_validate(h, script.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_field_validate(h, try cStr(script), &code) != 0) return fail(code);
     }
     pub fn fieldCalculate(self: PageBuilder, script: [:0]const u8) Error!void {
         errdefer failedIn("fieldCalculate");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_field_calculate(h, script.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_field_calculate(h, try cStr(script), &code) != 0) return fail(code);
     }
 
     // ── text decorations / annotations ───────────────────────────────────────
@@ -3555,19 +3564,19 @@ pub const PageBuilder = struct {
         errdefer failedIn("stickyNote");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_sticky_note(h, txt.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_sticky_note(h, try cStr(txt), &code) != 0) return fail(code);
     }
     pub fn stickyNoteAt(self: PageBuilder, x: f32, y: f32, txt: [:0]const u8) Error!void {
         errdefer failedIn("stickyNoteAt");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_sticky_note_at(h, x, y, txt.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_sticky_note_at(h, x, y, try cStr(txt), &code) != 0) return fail(code);
     }
     pub fn watermark(self: PageBuilder, txt: [:0]const u8) Error!void {
         errdefer failedIn("watermark");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_watermark(h, txt.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_watermark(h, try cStr(txt), &code) != 0) return fail(code);
     }
     pub fn watermarkConfidential(self: PageBuilder) Error!void {
         errdefer failedIn("watermarkConfidential");
@@ -3585,13 +3594,13 @@ pub const PageBuilder = struct {
         errdefer failedIn("stamp");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_stamp(h, type_name.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_stamp(h, try cStr(type_name), &code) != 0) return fail(code);
     }
     pub fn freetext(self: PageBuilder, x: f32, y: f32, w: f32, height: f32, txt: [:0]const u8) Error!void {
         errdefer failedIn("freetext");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_freetext(h, x, y, w, height, txt.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_freetext(h, x, y, w, height, try cStr(txt), &code) != 0) return fail(code);
     }
 
     // ── form fields ──────────────────────────────────────────────────────────
@@ -3607,14 +3616,14 @@ pub const PageBuilder = struct {
         errdefer failedIn("textField");
         const h = try self.live();
         var code: i32 = 0;
-        const dv: ?[*:0]const u8 = if (default_value) |d| d.ptr else null;
-        if (c.pdf_page_builder_text_field(h, name.ptr, x, y, w, height, dv, &code) != 0) return fail(code);
+        const dv: ?[*:0]const u8 = if (default_value) |d| try cStr(d) else null;
+        if (c.pdf_page_builder_text_field(h, try cStr(name), x, y, w, height, dv, &code) != 0) return fail(code);
     }
     pub fn checkbox(self: PageBuilder, name: [:0]const u8, x: f32, y: f32, w: f32, height: f32, checked: bool) Error!void {
         errdefer failedIn("checkbox");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_checkbox(h, name.ptr, x, y, w, height, @intFromBool(checked), &code) != 0)
+        if (c.pdf_page_builder_checkbox(h, try cStr(name), x, y, w, height, @intFromBool(checked), &code) != 0)
             return fail(code);
     }
 
@@ -3633,9 +3642,9 @@ pub const PageBuilder = struct {
         errdefer failedIn("comboBox");
         const h = try self.live();
         var code: i32 = 0;
-        const sel: ?[*:0]const u8 = if (selected) |s| s.ptr else null;
+        const sel: ?[*:0]const u8 = if (selected) |s| try cStr(s) else null;
         const opts: [*c]const [*c]const u8 = @ptrCast(options.ptr);
-        if (c.pdf_page_builder_combo_box(h, name.ptr, x, y, w, height, opts, options.len, sel, &code) != 0)
+        if (c.pdf_page_builder_combo_box(h, try cStr(name), x, y, w, height, opts, options.len, sel, &code) != 0)
             return fail(code);
     }
 
@@ -3656,22 +3665,22 @@ pub const PageBuilder = struct {
         const count = values.len;
         if (xs.len != count or ys.len != count or ws.len != count or hs.len != count) return failLocal(-1);
         var code: i32 = 0;
-        const sel: ?[*:0]const u8 = if (selected) |s| s.ptr else null;
+        const sel: ?[*:0]const u8 = if (selected) |s| try cStr(s) else null;
         const vals: [*c]const [*c]const u8 = @ptrCast(values.ptr);
-        if (c.pdf_page_builder_radio_group(h, name.ptr, vals, xs.ptr, ys.ptr, ws.ptr, hs.ptr, count, sel, &code) != 0)
+        if (c.pdf_page_builder_radio_group(h, try cStr(name), vals, xs.ptr, ys.ptr, ws.ptr, hs.ptr, count, sel, &code) != 0)
             return fail(code);
     }
     pub fn pushButton(self: PageBuilder, name: [:0]const u8, x: f32, y: f32, w: f32, height: f32, caption: [:0]const u8) Error!void {
         errdefer failedIn("pushButton");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_push_button(h, name.ptr, x, y, w, height, caption.ptr, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_push_button(h, try cStr(name), x, y, w, height, try cStr(caption), &code) != 0) return fail(code);
     }
     pub fn signatureField(self: PageBuilder, name: [:0]const u8, x: f32, y: f32, w: f32, height: f32) Error!void {
         errdefer failedIn("signatureField");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_signature_field(h, name.ptr, x, y, w, height, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_signature_field(h, try cStr(name), x, y, w, height, &code) != 0) return fail(code);
     }
 
     // ── barcodes ─────────────────────────────────────────────────────────────
@@ -3680,13 +3689,13 @@ pub const PageBuilder = struct {
         errdefer failedIn("barcode1d");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_barcode_1d(h, barcode_type, data.ptr, x, y, w, height, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_barcode_1d(h, barcode_type, try cStr(data), x, y, w, height, &code) != 0) return fail(code);
     }
     pub fn barcodeQr(self: PageBuilder, data: [:0]const u8, x: f32, y: f32, size: f32) Error!void {
         errdefer failedIn("barcodeQr");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_barcode_qr(h, data.ptr, x, y, size, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_barcode_qr(h, try cStr(data), x, y, size, &code) != 0) return fail(code);
     }
 
     // ── images ───────────────────────────────────────────────────────────────
@@ -3700,7 +3709,7 @@ pub const PageBuilder = struct {
         errdefer failedIn("imageWithAlt");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_image_with_alt(h, bytes.ptr, bytes.len, x, y, w, height, alt_text.ptr, &code) != 0)
+        if (c.pdf_page_builder_image_with_alt(h, bytes.ptr, bytes.len, x, y, w, height, try cStr(alt_text), &code) != 0)
             return fail(code);
     }
     pub fn imageArtifact(self: PageBuilder, bytes: []const u8, x: f32, y: f32, w: f32, height: f32) Error!void {
@@ -3793,7 +3802,7 @@ pub const PageBuilder = struct {
         errdefer failedIn("textInRect");
         const h = try self.live();
         var code: i32 = 0;
-        if (c.pdf_page_builder_text_in_rect(h, x, y, w, height, txt.ptr, align_mode, &code) != 0) return fail(code);
+        if (c.pdf_page_builder_text_in_rect(h, x, y, w, height, try cStr(txt), align_mode, &code) != 0) return fail(code);
     }
 
     /// Buffer a new-page transition; subsequent ops land on the new page.
@@ -3973,7 +3982,7 @@ pub const Certificate = struct {
     pub fn loadFromBytes(data: []const u8, password: [:0]const u8) Error!Certificate {
         errdefer failedIn("loadFromBytes");
         var code: i32 = 0;
-        const h = c.pdf_certificate_load_from_bytes(data.ptr, try cLen(data.len), password.ptr, &code) orelse
+        const h = c.pdf_certificate_load_from_bytes(data.ptr, try cLen(data.len), try cStr(password), &code) orelse
             return fail(code);
         return .{ .handle = h };
     }
@@ -3982,7 +3991,7 @@ pub const Certificate = struct {
     pub fn loadFromPem(cert_pem: [:0]const u8, key_pem: [:0]const u8) Error!Certificate {
         errdefer failedIn("loadFromPem");
         var code: i32 = 0;
-        const h = c.pdf_certificate_load_from_pem(cert_pem.ptr, key_pem.ptr, &code) orelse return fail(code);
+        const h = c.pdf_certificate_load_from_pem(try cStr(cert_pem), try cStr(key_pem), &code) orelse return fail(code);
         return .{ .handle = h };
     }
 
@@ -4175,9 +4184,9 @@ pub const TsaClient = struct {
         errdefer failedIn("create");
         var code: i32 = 0;
         const h = c.pdf_tsa_client_create(
-            url.ptr,
-            username.ptr,
-            password.ptr,
+            try cStr(url),
+            try cStr(username),
+            try cStr(password),
             timeout,
             hash_algo,
             use_nonce,
@@ -4742,7 +4751,7 @@ pub fn signBytes(
     const ch = try cert.live();
     var out_len: usize = 0;
     var code: i32 = 0;
-    const p = c.pdf_sign_bytes(pdf_data.ptr, pdf_data.len, ch, reason.ptr, location.ptr, &out_len, &code) orelse
+    const p = c.pdf_sign_bytes(pdf_data.ptr, pdf_data.len, ch, try cStr(reason), try cStr(location), &out_len, &code) orelse
         return fail(code);
     return takeBytes(alloc, p, out_len, code);
 }
@@ -4770,9 +4779,9 @@ pub fn signBytesIntoField(
         pdf_data.ptr,
         pdf_data.len,
         ch,
-        field_name.ptr,
-        if (reason) |r| r.ptr else null,
-        if (location) |l| l.ptr else null,
+        try cStr(field_name),
+        if (reason) |r| try cStr(r) else null,
+        if (location) |l| try cStr(l) else null,
         &out_len,
         &code,
     ) orelse return fail(code);
@@ -4813,7 +4822,7 @@ pub fn signBytesPades(
     const crls_m = try marshalDerArray(aa, crls);
     const ocsps_m = try marshalDerArray(aa, ocsps);
 
-    const tsa_ptr: ?[*:0]const u8 = if (tsa_url) |u| u.ptr else null;
+    const tsa_ptr: ?[*:0]const u8 = if (tsa_url) |u| try cStr(u) else null;
 
     var out_len: usize = 0;
     var code: i32 = 0;
@@ -4823,8 +4832,8 @@ pub fn signBytesPades(
         ch,
         level,
         tsa_ptr,
-        reason.ptr,
-        location.ptr,
+        try cStr(reason),
+        try cStr(location),
         certs_m.ptrs,
         certs_m.lens,
         certs.len,
@@ -4865,7 +4874,7 @@ pub fn signBytesPadesOpts(
     const crls_m = try marshalDerArray(aa, crls);
     const ocsps_m = try marshalDerArray(aa, ocsps);
 
-    const tsa_ptr: ?[*:0]const u8 = if (tsa_url) |u| u.ptr else null;
+    const tsa_ptr: ?[*:0]const u8 = if (tsa_url) |u| try cStr(u) else null;
 
     var options = c.PadesSignOptionsC{
         .certificate_handle = ch,
@@ -4879,8 +4888,8 @@ pub fn signBytesPadesOpts(
         .ocsp_lens = ocsps_m.lens,
         .n_ocsps = ocsps.len,
         .tsa_url = tsa_ptr,
-        .reason = reason.ptr,
-        .location = location.ptr,
+        .reason = try cStr(reason),
+        .location = try cStr(location),
         .level = level,
     };
 
@@ -4931,7 +4940,7 @@ pub const Barcode = struct {
     pub fn generateQrCode(data: [:0]const u8, error_correction: i32, size_px: i32) Error!Barcode {
         errdefer failedIn("generateQrCode");
         var code: i32 = 0;
-        const h = c.pdf_generate_qr_code(data.ptr, error_correction, size_px, &code) orelse return fail(code);
+        const h = c.pdf_generate_qr_code(try cStr(data), error_correction, size_px, &code) orelse return fail(code);
         return .{ .handle = h };
     }
 
@@ -4940,7 +4949,7 @@ pub const Barcode = struct {
     pub fn generateBarcode(data: [:0]const u8, format: i32, size_px: i32) Error!Barcode {
         errdefer failedIn("generateBarcode");
         var code: i32 = 0;
-        const h = c.pdf_generate_barcode(data.ptr, format, size_px, &code) orelse return fail(code);
+        const h = c.pdf_generate_barcode(try cStr(data), format, size_px, &code) orelse return fail(code);
         return .{ .handle = h };
     }
 
@@ -5112,7 +5121,7 @@ pub const OcrEngine = struct {
     pub fn create(det_model_path: [:0]const u8, rec_model_path: [:0]const u8, dict_path: [:0]const u8) Error!OcrEngine {
         errdefer failedIn("create");
         var code: i32 = 0;
-        const h = c.pdf_ocr_engine_create(det_model_path.ptr, rec_model_path.ptr, dict_path.ptr, &code) orelse
+        const h = c.pdf_ocr_engine_create(try cStr(det_model_path), try cStr(rec_model_path), try cStr(dict_path), &code) orelse
             return fail(code);
         return .{ .handle = h };
     }
@@ -5181,7 +5190,7 @@ pub fn addTimestamp(
     var out_data: [*c]u8 = null;
     var out_len: usize = 0;
     var code: i32 = 0;
-    const ok = c.pdf_add_timestamp(pdf_data.ptr, pdf_data.len, sig_index, tsa_url.ptr, &out_data, &out_len, &code);
+    const ok = c.pdf_add_timestamp(pdf_data.ptr, pdf_data.len, sig_index, try cStr(tsa_url), &out_data, &out_len, &code);
     if (!ok) return fail(code);
     return takeBytes(alloc, out_data, out_len, code);
 }
@@ -5217,7 +5226,7 @@ pub fn cryptoUseFips() i32 {
 
 /// Set the crypto policy from a `spec` string; returns a status (0=ok).
 pub fn cryptoSetPolicy(spec: [:0]const u8) i32 {
-    return c.pdf_oxide_crypto_set_policy(spec.ptr);
+    return c.pdf_oxide_crypto_set_policy(cStr(spec) catch return 1);
 }
 
 /// The active crypto policy as a string; caller owns the returned slice.
@@ -5243,7 +5252,7 @@ pub fn cryptoCbom(alloc: std.mem.Allocator) Error![]u8 {
 pub fn prefetchModels(alloc: std.mem.Allocator, languages_csv: ?[:0]const u8) Error![]u8 {
     errdefer failedIn("prefetchModels");
     var code: i32 = 0;
-    const csv: ?[*:0]const u8 = if (languages_csv) |l| l.ptr else null;
+    const csv: ?[*:0]const u8 = if (languages_csv) |l| try cStr(l) else null;
     return takeString(alloc, c.pdf_oxide_prefetch_models(csv, &code), code);
 }
 
@@ -5581,6 +5590,26 @@ test "DocumentBuilder/PageBuilder: create -> page -> build -> reopen coverage" {
 
 test "error path: open nonexistent returns error" {
     try testing.expectError(Error.PdfOxide, Document.open("/nonexistent/nope.pdf"));
+}
+
+test "a string with a NUL inside is refused, bytes with one are not" {
+    const a = testing.allocator;
+    const bytes = try samplePdf(a);
+    defer a.free(bytes);
+
+    try testing.expectError(Error.PdfOxide, Pdf.fromText("cut\x00here"));
+    try testing.expectEqual(@as(i32, 1), lastErrorCode());
+
+    var editor = try DocumentEditor.openFromBytes(bytes);
+    defer editor.deinit();
+    try testing.expectError(Error.PdfOxide, editor.saveEncryptedToBytes(a, "\x00secret", "owner"));
+    try testing.expectError(Error.PdfOxide, editor.saveEncryptedToBytes(a, "user", "ow\x00ner"));
+
+    const with_nul = try std.mem.concat(a, u8, &.{ bytes, "\n%\x00\n" });
+    defer a.free(with_nul);
+    var doc = try Document.openFromBytes(with_nul);
+    defer doc.deinit();
+    try testing.expect(try doc.pageCount() >= 1);
 }
 
 // ── PHASE-6 api-coverage tests ────────────────────────────────────────────────

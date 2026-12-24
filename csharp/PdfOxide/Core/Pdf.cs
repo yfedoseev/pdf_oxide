@@ -180,7 +180,7 @@ namespace PdfOxide.Core
                     fontLens[i] = (nuint)kv.Value.Length;
 
                     // UTF-8 NUL-terminated name
-                    var utf8 = System.Text.Encoding.UTF8.GetBytes(kv.Key + "\0");
+                    var utf8 = StringMarshaler.ToCString(kv.Key);
                     nameBuffers[i] = utf8;
                     nameHandles[i] = System.Runtime.InteropServices.GCHandle.Alloc(utf8, System.Runtime.InteropServices.GCHandleType.Pinned);
                     namePointers[i] = nameHandles[i].AddrOfPinnedObject();

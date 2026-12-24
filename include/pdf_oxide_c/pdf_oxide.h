@@ -1586,7 +1586,8 @@ int32_t document_editor_embed_file(DocumentEditor *handle,
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
- * Apply redactions on a single page (burn them in).
+ * Mark a page's redactions to be applied on save: what they cover is removed
+ * from the file.
  */
 int32_t document_editor_apply_page_redactions(DocumentEditor *handle,
                                               uintptr_t page,
@@ -1595,7 +1596,7 @@ int32_t document_editor_apply_page_redactions(DocumentEditor *handle,
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
 /**
- * Apply all pending redactions across the entire document.
+ * Mark every page's redactions to be applied on save.
  */
 int32_t document_editor_apply_all_redactions(DocumentEditor *handle, int32_t *error_code);
 #endif

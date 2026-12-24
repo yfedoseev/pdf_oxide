@@ -63,6 +63,109 @@ pub(crate) fn sample_buffer_len_within(
         })
 }
 
+/// How much work the draws made inside *repeated* form XObjects may add up to
+/// in one walk of a page.
+///
+/// A form drawn once costs what its content holds, and a page's own draws cost
+/// what the page holds. A form drawn again costs its content again, and one
+/// that draws the next form twice doubles the draws at every level (ISO
+/// 32000-1:2008 §8.10.1 sets no limit): a few kilobytes came to millions. Only
+/// what a repeated form draws is counted, so a page's own content, and every
+/// form's first drawing, is always read whole.
+pub(crate) const MAX_REPEATED_FORM_WORK: usize = 250_000;
+
+/// The most content, in decoded bytes, that repeated forms may replay in one
+/// walk of a page. Not everything a form does is a draw a walk counts, and
+/// reading it costs time too.
+pub(crate) const MAX_REPEATED_FORM_CONTENT: usize = 32 * 1024 * 1024;
+
+/// The counts of [`MAX_REPEATED_FORM_WORK`] and [`MAX_REPEATED_FORM_CONTENT`]
+/// over one walk.
+#[derive(Debug, Default)]
+pub(crate) struct FormBudget {
+    seen: std::collections::HashSet<crate::object::ObjectRef>,
+    /// For each form being walked, whether it is a repeat or inside one.
+    open: Vec<bool>,
+    spent: usize,
+    replayed: usize,
+    reported: bool,
+}
+
+impl FormBudget {
+    fn in_repeat(&self) -> bool {
+        self.open.last() == Some(&true)
+    }
+
+    /// Begin a form, to be ended by [`Self::leave`]; `false`, with nothing
+    /// begun, when it is a repeat and the budget is spent.
+    pub(crate) fn enter(&mut self, form: Option<crate::object::ObjectRef>) -> bool {
+        let again = form.is_some_and(|f| !self.seen.insert(f));
+        self.open.push(again || self.in_repeat());
+        let within = self.charge(1);
+        if !within {
+            self.leave();
+        }
+        within
+    }
+
+    /// Count the content, `length` decoded bytes, of the form just begun;
+    /// `false`, with the form ended, when it is a repeat and there is no
+    /// budget left for it.
+    pub(crate) fn read_content(&mut self, length: usize) -> bool {
+        if self.in_repeat() {
+            self.replayed = self.replayed.saturating_add(length);
+            if self.is_spent() {
+                self.report();
+                self.leave();
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_spent(&self) -> bool {
+        self.spent > MAX_REPEATED_FORM_WORK || self.replayed > MAX_REPEATED_FORM_CONTENT
+    }
+
+    fn report(&mut self) {
+        if !std::mem::replace(&mut self.reported, true) {
+            crate::extractors::warnings::report_content_skipped(format!(
+                "form XObjects drawn again and again came to more than \
+                 {MAX_REPEATED_FORM_WORK} draws or {MAX_REPEATED_FORM_CONTENT} bytes of content \
+                 on one page; the rest are left out"
+            ));
+        }
+    }
+
+    /// How many forms are being walked, for [`Self::leave_to`].
+    pub(crate) fn depth(&self) -> usize {
+        self.open.len()
+    }
+
+    /// End every form begun since there were `depth`.
+    pub(crate) fn leave_to(&mut self, depth: usize) {
+        self.open.truncate(depth);
+    }
+
+    pub(crate) fn leave(&mut self) {
+        self.open.pop();
+    }
+
+    /// Count `work` done by the content now being walked; `false`, reported
+    /// once, when a repeated form has no budget left for it.
+    pub(crate) fn charge(&mut self, work: usize) -> bool {
+        if !self.in_repeat() {
+            return true;
+        }
+        self.spent = self.spent.saturating_add(work);
+        if self.is_spent() {
+            self.report();
+            return false;
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 #[path = "_tests/limits__tests.rs"]
 mod tests;

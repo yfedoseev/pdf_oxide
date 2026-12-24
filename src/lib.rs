@@ -155,6 +155,9 @@ pub mod page_read_options;
 pub mod parser;
 /// Parser configuration options
 pub mod parser_config;
+// Files written through a temporary renamed into place
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod temporary_file;
 pub mod xref;
 pub mod xref_reconstruction;
 

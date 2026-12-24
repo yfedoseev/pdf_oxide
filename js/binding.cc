@@ -930,6 +930,16 @@ static std::string getErrorMessage(int errorCode) {
   return message;
 }
 
+// A JS string for a `const char*` parameter. The core reads up to the first NUL,
+// so a string with one inside is refused rather than passed on cut short.
+static std::string CStringArg(const Napi::Value& value) {
+  std::string text = value.As<Napi::String>().Utf8Value();
+  if (text.find('\0') != std::string::npos) {
+    throw Napi::TypeError::New(value.Env(), "a string argument must not contain a NUL character");
+  }
+  return text;
+}
+
 // A C string from the core as a JS string, built from the core's bytes with no
 // intermediate copy, and freed; `fallback` when the core gave none.
 static Napi::String TakeString(Napi::Env env, char* text, const char* fallback) {
@@ -1014,7 +1024,7 @@ Napi::Value OpenDocument(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "path must be a string");
   }
 
-  std::string path = info[0].As<Napi::String>().Utf8Value();
+  std::string path = CStringArg(info[0]);
   int errorCode = 0;
   void* handle = pdf_document_open(path.c_str(), &errorCode);
 
@@ -1236,7 +1246,7 @@ Napi::Value ExtractPageAuto(const Napi::CallbackInfo& info) {
   int32_t pageIndex = info[1].As<Napi::Number>().Int32Value();
   std::string optionsJson;
   if (info.Length() >= 3 && info[2].IsString()) {
-    optionsJson = info[2].As<Napi::String>().Utf8Value();
+    optionsJson = CStringArg(info[2]);
   }
   int errorCode = 0;
   char* s = pdf_document_extract_page_auto(handle, pageIndex, optionsJson.c_str(), &errorCode);
@@ -1355,7 +1365,7 @@ Napi::Value SearchPage(const Napi::CallbackInfo& info) {
   }
 
   LOCK_DOC(info, handle);
-  std::string text = info[1].As<Napi::String>().Utf8Value();
+  std::string text = CStringArg(info[1]);
   int32_t pageIndex = info[2].As<Napi::Number>().Int32Value();
   bool caseSensitive = info[3].As<Napi::Boolean>().Value();
   int errorCode = 0;
@@ -1377,7 +1387,7 @@ Napi::Value SearchAll(const Napi::CallbackInfo& info) {
   }
 
   LOCK_DOC(info, handle);
-  std::string text = info[1].As<Napi::String>().Utf8Value();
+  std::string text = CStringArg(info[1]);
   bool caseSensitive = info[2].As<Napi::Boolean>().Value();
   int errorCode = 0;
 
@@ -1565,7 +1575,7 @@ Napi::Value RenderPageWithOptions(const Napi::CallbackInfo& info) {
       if (!v.IsString()) {
         throw Napi::TypeError::New(env, "excludeLayers must be an array of strings");
       }
-      layers.push_back(v.As<Napi::String>().Utf8Value());
+      layers.push_back(CStringArg(v));
     }
   }
   std::vector<const char*> layerPtrs;
@@ -1631,9 +1641,9 @@ Napi::Value CreateOCREngine(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "invalid arguments: (detModelPath, recModelPath, dictPath)");
   }
 
-  std::string detModelPath = info[0].As<Napi::String>().Utf8Value();
-  std::string recModelPath = info[1].As<Napi::String>().Utf8Value();
-  std::string dictPath = info[2].As<Napi::String>().Utf8Value();
+  std::string detModelPath = CStringArg(info[0]);
+  std::string recModelPath = CStringArg(info[1]);
+  std::string dictPath = CStringArg(info[2]);
   int errorCode = 0;
 
   void* engine = pdf_ocr_engine_create(detModelPath.c_str(), recModelPath.c_str(), dictPath.c_str(), &errorCode);
@@ -1922,7 +1932,7 @@ Napi::Value GenerateQRCode(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "invalid arguments: (data, errorCorrection)");
   }
 
-  std::string data = info[0].As<Napi::String>().Utf8Value();
+  std::string data = CStringArg(info[0]);
   QrErrorCorrectionLevel errorCorrection = (QrErrorCorrectionLevel)info[1].As<Napi::Number>().Int32Value();
   int errorCode = 0;
 
@@ -1943,7 +1953,7 @@ Napi::Value GenerateBarcode(const Napi::CallbackInfo& info) {
   }
 
   BarcodeFormat format = (BarcodeFormat)info[0].As<Napi::Number>().Int32Value();
-  std::string data = info[1].As<Napi::String>().Utf8Value();
+  std::string data = CStringArg(info[1]);
   int errorCode = 0;
 
   void* barcode = pdf_generate_barcode(data.c_str(), (int)format, 300, &errorCode);
@@ -2015,7 +2025,7 @@ Napi::Value HasXFA(const Napi::CallbackInfo& info) {
 Napi::Value EditorOpen(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 1 || !info[0].IsString()) throw Napi::TypeError::New(env, "path must be a string");
-  std::string path = info[0].As<Napi::String>().Utf8Value();
+  std::string path = CStringArg(info[0]);
   int errorCode = 0;
   void* handle = document_editor_open(path.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to open editor: " + getErrorMessage(errorCode));
@@ -2033,7 +2043,7 @@ Napi::Value EditorSave(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 2) throw Napi::TypeError::New(env, "Expected (handle, path)");
   void* handle = HandleOf(info[0]);
-  std::string path = info[1].As<Napi::String>().Utf8Value();
+  std::string path = CStringArg(info[1]);
   int errorCode = 0;
   document_editor_save(handle, path.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to save: " + getErrorMessage(errorCode));
@@ -2058,7 +2068,7 @@ Napi::Value EditorIsModified(const Napi::CallbackInfo& info) {
 Napi::Value EditorSetTitle(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   void* handle = HandleOf(info[0]);
-  std::string val = info[1].As<Napi::String>().Utf8Value();
+  std::string val = CStringArg(info[1]);
   int errorCode = 0;
   document_editor_set_title(handle, val.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -2068,7 +2078,7 @@ Napi::Value EditorSetTitle(const Napi::CallbackInfo& info) {
 Napi::Value EditorSetAuthor(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   void* handle = HandleOf(info[0]);
-  std::string val = info[1].As<Napi::String>().Utf8Value();
+  std::string val = CStringArg(info[1]);
   int errorCode = 0;
   document_editor_set_author(handle, val.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -2130,7 +2140,7 @@ Napi::Value EditorAllowChangesCertificationForbids(const Napi::CallbackInfo& inf
 Napi::Value EditorMergeFrom(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   void* handle = HandleOf(info[0]);
-  std::string path = info[1].As<Napi::String>().Utf8Value();
+  std::string path = CStringArg(info[1]);
   int errorCode = 0;
   document_editor_merge_from(handle, path.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -2612,7 +2622,7 @@ Napi::Value ExtractTextWithOptions(const Napi::CallbackInfo& info) {
   }
   LOCK_DOC(info, handle);
   int32_t pageIndex = info[1].As<Napi::Number>().Int32Value();
-  std::string options = info[2].As<Napi::String>().Utf8Value();
+  std::string options = CStringArg(info[2]);
   int errorCode = 0;
   char* text = pdf_document_extract_text_with_options(handle, pageIndex, options.c_str(), &errorCode);
   return TakeDocString(env, text, errorCode, "Failed to extract text");
@@ -2704,10 +2714,10 @@ Napi::Value ReadJson(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "invalid arguments: (document, name, pageIndex, arg)");
   }
   LOCK_DOC(info, handle);
-  std::string name = info[1].As<Napi::String>().Utf8Value();
+  std::string name = CStringArg(info[1]);
   int32_t pageIndex = info[2].As<Napi::Number>().Int32Value();
   bool hasArg = info[3].IsString();
-  std::string arg = hasArg ? info[3].As<Napi::String>().Utf8Value() : std::string();
+  std::string arg = hasArg ? CStringArg(info[3]) : std::string();
   int errorCode = 0;
   char* text = pdf_document_read_json(handle, name.c_str(), pageIndex, hasArg ? arg.c_str() : nullptr, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -2727,7 +2737,7 @@ Napi::Value ConvertWithOptions(const Napi::CallbackInfo& info) {
   LOCK_DOC(info, handle);
   int32_t kind = info[1].As<Napi::Number>().Int32Value();
   int32_t pageIndex = info[2].As<Napi::Number>().Int32Value();
-  std::string opts = info[3].As<Napi::String>().Utf8Value();
+  std::string opts = CStringArg(info[3]);
   bool all = info[4].As<Napi::Boolean>().Value();
   int errorCode = 0;
   char* text = nullptr;
@@ -2761,7 +2771,7 @@ Napi::Value PlanSplitByBookmarks(const Napi::CallbackInfo& info) {
   LOCK_DOC(info, handle);
   std::string optsJson =
       (info.Length() > 1 && info[1].IsString())
-          ? info[1].As<Napi::String>().Utf8Value()
+          ? CStringArg(info[1])
           : std::string("{}");
   int errorCode = 0;
   char* text =
@@ -2963,7 +2973,7 @@ Napi::Value RenderPageRaw(const Napi::CallbackInfo& info) {
 Napi::Value SaveRenderedImage(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   void* image = HandleOf(info[0]);
-  std::string path = info[1].As<Napi::String>().Utf8Value();
+  std::string path = CStringArg(info[1]);
   int errorCode = 0;
   pdf_save_rendered_image(image, path.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -3045,8 +3055,8 @@ Napi::Value OpenWithPassword(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "Expected (path: string, password: string)");
   }
 
-  std::string path = info[0].As<Napi::String>().Utf8Value();
-  std::string password = info[1].As<Napi::String>().Utf8Value();
+  std::string path = CStringArg(info[0]);
+  std::string password = CStringArg(info[1]);
   int errorCode = 0;
   void* handle = pdf_document_open_with_password(path.c_str(), password.c_str(), &errorCode);
 
@@ -3094,7 +3104,7 @@ Napi::Value PrefetchModels(const Napi::CallbackInfo& info) {
     Napi::Array langs = info[0].As<Napi::Array>();
     for (uint32_t i = 0; i < langs.Length(); ++i) {
       if (i > 0) csv += ",";
-      csv += langs.Get(i).ToString().Utf8Value();
+      csv += CStringArg(langs.Get(i).ToString());
     }
   }
   int errorCode = 0;
@@ -3168,7 +3178,7 @@ Napi::Value SetCryptoPolicy(const Napi::CallbackInfo& info) {
   if (info.Length() < 1 || !info[0].IsString()) {
     throw Napi::Error::New(env, "setCryptoPolicy: expected a policy spec string");
   }
-  std::string spec = info[0].As<Napi::String>().Utf8Value();
+  std::string spec = CStringArg(info[0]);
   int code = pdf_oxide_crypto_set_policy(spec.c_str());
   if (code == 0) return env.Undefined();
   if (code == 1) {
@@ -3265,9 +3275,9 @@ Napi::Value EditorSaveEncrypted(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 4) throw Napi::TypeError::New(env, "Expected (handle, path, userPassword, ownerPassword)");
   void* handle = HandleOf(info[0]);
-  std::string path = info[1].As<Napi::String>().Utf8Value();
-  std::string userPwd = info[2].As<Napi::String>().Utf8Value();
-  std::string ownerPwd = info[3].As<Napi::String>().Utf8Value();
+  std::string path = CStringArg(info[1]);
+  std::string userPwd = CStringArg(info[2]);
+  std::string ownerPwd = CStringArg(info[3]);
   int errorCode = 0;
   document_editor_save_encrypted(handle, path.c_str(), userPwd.c_str(), ownerPwd.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to save encrypted: " + getErrorMessage(errorCode));
@@ -3277,7 +3287,7 @@ Napi::Value EditorSaveEncrypted(const Napi::CallbackInfo& info) {
 Napi::Value EditorSetCreationDate(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   void* handle = HandleOf(info[0]);
-  std::string date = info[1].As<Napi::String>().Utf8Value();
+  std::string date = CStringArg(info[1]);
   int errorCode = 0;
   document_editor_set_creation_date(handle, date.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -3288,8 +3298,8 @@ Napi::Value EditorSetFormFieldValue(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 3) throw Napi::TypeError::New(env, "Expected (handle, fieldName, value)");
   void* handle = HandleOf(info[0]);
-  std::string name = info[1].As<Napi::String>().Utf8Value();
-  std::string value = info[2].As<Napi::String>().Utf8Value();
+  std::string name = CStringArg(info[1]);
+  std::string value = CStringArg(info[2]);
   int errorCode = 0;
   document_editor_set_form_field_value(handle, name.c_str(), value.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to set form field: " + getErrorMessage(errorCode));
@@ -3381,7 +3391,7 @@ Napi::Value EditorGetKeywords(const Napi::CallbackInfo& info) {
 Napi::Value EditorSetKeywords(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   void* handle = HandleOf(info[0]);
-  std::string kw = info[1].As<Napi::String>().Utf8Value();
+  std::string kw = CStringArg(info[1]);
   int errorCode = 0;
   document_editor_set_keywords(handle, kw.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -3391,7 +3401,7 @@ Napi::Value EditorSetKeywords(const Napi::CallbackInfo& info) {
 Napi::Value EditorSetSubject(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   void* handle = HandleOf(info[0]);
-  std::string val = info[1].As<Napi::String>().Utf8Value();
+  std::string val = CStringArg(info[1]);
   int errorCode = 0;
   document_editor_set_subject(handle, val.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -3401,7 +3411,7 @@ Napi::Value EditorSetSubject(const Napi::CallbackInfo& info) {
 Napi::Value EditorSetProducer(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   void* handle = HandleOf(info[0]);
-  std::string val = info[1].As<Napi::String>().Utf8Value();
+  std::string val = CStringArg(info[1]);
   int errorCode = 0;
   document_editor_set_producer(handle, val.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -3429,7 +3439,7 @@ Napi::Value EditorMergeFromBytes(const Napi::CallbackInfo& info) {
 Napi::Value EditorEmbedFile(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   void* handle = HandleOf(info[0]);
-  std::string name = info[1].As<Napi::String>().Utf8Value();
+  std::string name = CStringArg(info[1]);
   const uint8_t* data;
   size_t length;
   if (info[2].IsBuffer()) {
@@ -3760,8 +3770,8 @@ Napi::Value DocumentSign(const Napi::CallbackInfo& info) {
   if (info.Length() < 2) throw Napi::TypeError::New(env, "Expected (document, certificate, [reason], [location])");
   LOCK_DOC(info, handle);
   void* cert = CertOf(env, info[1]);
-  std::string reason = info.Length() > 2 && info[2].IsString() ? info[2].As<Napi::String>().Utf8Value() : "";
-  std::string location = info.Length() > 3 && info[3].IsString() ? info[3].As<Napi::String>().Utf8Value() : "";
+  std::string reason = info.Length() > 2 && info[2].IsString() ? CStringArg(info[2]) : "";
+  std::string location = info.Length() > 3 && info[3].IsString() ? CStringArg(info[3]) : "";
   int errorCode = 0;
   pdf_document_sign(handle, cert, reason.c_str(), location.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to sign document: " + getErrorMessage(errorCode));
@@ -4037,7 +4047,7 @@ Napi::Value EditorImportXfdfBytes(const Napi::CallbackInfo& info) {
 
 Napi::Value PdfFromHtml(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  std::string html = info[0].As<Napi::String>().Utf8Value();
+  std::string html = CStringArg(info[0]);
   int errorCode = 0;
   void* handle = pdf_from_html(html.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to create PDF from HTML: " + getErrorMessage(errorCode));
@@ -4046,7 +4056,7 @@ Napi::Value PdfFromHtml(const Napi::CallbackInfo& info) {
 
 Napi::Value PdfFromImage(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  std::string path = info[0].As<Napi::String>().Utf8Value();
+  std::string path = CStringArg(info[0]);
   int errorCode = 0;
   void* handle = pdf_from_image(path.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to create PDF from image: " + getErrorMessage(errorCode));
@@ -4066,7 +4076,7 @@ Napi::Value PdfFromImageBytes(const Napi::CallbackInfo& info) {
 
 Napi::Value PdfFromMarkdown(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  std::string md = info[0].As<Napi::String>().Utf8Value();
+  std::string md = CStringArg(info[0]);
   int errorCode = 0;
   void* handle = pdf_from_markdown(md.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to create PDF from Markdown: " + getErrorMessage(errorCode));
@@ -4075,7 +4085,7 @@ Napi::Value PdfFromMarkdown(const Napi::CallbackInfo& info) {
 
 Napi::Value PdfFromText(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  std::string text = info[0].As<Napi::String>().Utf8Value();
+  std::string text = CStringArg(info[0]);
   int errorCode = 0;
   void* handle = pdf_from_text(text.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to create PDF from text: " + getErrorMessage(errorCode));
@@ -4090,7 +4100,7 @@ Napi::Value PdfMerge(const Napi::CallbackInfo& info) {
   std::vector<std::string> pathStrs(len);
   std::vector<const char*> pathPtrs(len);
   for (uint32_t i = 0; i < len; i++) {
-    pathStrs[i] = pathArr.Get(i).As<Napi::String>().Utf8Value();
+    pathStrs[i] = CStringArg(pathArr.Get(i));
     pathPtrs[i] = pathStrs[i].c_str();
   }
   int32_t dataLen = 0;
@@ -4108,7 +4118,7 @@ Napi::Value PdfMerge(const Napi::CallbackInfo& info) {
 Napi::Value PdfSave(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   void* handle = HandleOf(info[0]);
-  std::string path = info[1].As<Napi::String>().Utf8Value();
+  std::string path = CStringArg(info[1]);
   int errorCode = 0;
   pdf_save(handle, path.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to save PDF: " + getErrorMessage(errorCode));
@@ -4274,7 +4284,7 @@ Napi::Value CertificateGetValidity(const Napi::CallbackInfo& info) {
 Napi::Value CertificateLoadFromBytes(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   auto buf = info[0].As<Napi::Buffer<uint8_t>>();
-  std::string password = info.Length() > 1 && info[1].IsString() ? info[1].As<Napi::String>().Utf8Value() : "";
+  std::string password = info.Length() > 1 && info[1].IsString() ? CStringArg(info[1]) : "";
   // The C interface takes a 32-bit length: a longer input is refused, not wrapped.
   if (buf.Length() > static_cast<size_t>(INT32_MAX)) throw Napi::RangeError::New(env, "certificate is longer than the library accepts");
   int errorCode = 0;
@@ -4288,8 +4298,8 @@ Napi::Value CertificateLoadFromPem(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 2 || !info[0].IsString() || !info[1].IsString())
     throw Napi::TypeError::New(env, "certPem and keyPem must be strings");
-  std::string certPem = info[0].As<Napi::String>().Utf8Value();
-  std::string keyPem  = info[1].As<Napi::String>().Utf8Value();
+  std::string certPem = CStringArg(info[0]);
+  std::string keyPem  = CStringArg(info[1]);
   int errorCode = 0;
   void* cert = pdf_certificate_load_from_pem(certPem.c_str(), keyPem.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, "Failed to load PEM credentials: " + getErrorMessage(errorCode));
@@ -4317,8 +4327,8 @@ Napi::Value SignPdfBytes(const Napi::CallbackInfo& info) {
   }
 
   void* cert = CertOf(env, info[1]);
-  std::string reason   = (info.Length() > 2 && info[2].IsString()) ? info[2].As<Napi::String>().Utf8Value() : "";
-  std::string location = (info.Length() > 3 && info[3].IsString()) ? info[3].As<Napi::String>().Utf8Value() : "";
+  std::string reason   = (info.Length() > 2 && info[2].IsString()) ? CStringArg(info[2]) : "";
+  std::string location = (info.Length() > 3 && info[3].IsString()) ? CStringArg(info[3]) : "";
   const char* reasonPtr   = (info.Length() > 2 && !info[2].IsNull() && !info[2].IsUndefined()) ? reason.c_str()   : nullptr;
   const char* locationPtr = (info.Length() > 3 && !info[3].IsNull() && !info[3].IsUndefined()) ? location.c_str() : nullptr;
 
@@ -4354,11 +4364,11 @@ Napi::Value SignPdfBytesIntoField(const Napi::CallbackInfo& info) {
   }
 
   void* cert = CertOf(env, info[1]);
-  std::string field = info[2].As<Napi::String>().Utf8Value();
+  std::string field = CStringArg(info[2]);
   bool hasReason = info.Length() > 3 && info[3].IsString();
   bool hasLocation = info.Length() > 4 && info[4].IsString();
-  std::string reason = hasReason ? info[3].As<Napi::String>().Utf8Value() : "";
-  std::string location = hasLocation ? info[4].As<Napi::String>().Utf8Value() : "";
+  std::string reason = hasReason ? CStringArg(info[3]) : "";
+  std::string location = hasLocation ? CStringArg(info[4]) : "";
 
   int errorCode = 0;
   size_t outLen = 0;
@@ -4432,9 +4442,9 @@ Napi::Value SignPdfBytesPades(const Napi::CallbackInfo& info) {
   void* cert = CertOf(env, info[1]);
   int32_t level = (int32_t)info[2].As<Napi::Number>().Int32Value();
 
-  std::string tsa      = (info.Length() > 3 && info[3].IsString()) ? info[3].As<Napi::String>().Utf8Value() : "";
-  std::string reason   = (info.Length() > 4 && info[4].IsString()) ? info[4].As<Napi::String>().Utf8Value() : "";
-  std::string location = (info.Length() > 5 && info[5].IsString()) ? info[5].As<Napi::String>().Utf8Value() : "";
+  std::string tsa      = (info.Length() > 3 && info[3].IsString()) ? CStringArg(info[3]) : "";
+  std::string reason   = (info.Length() > 4 && info[4].IsString()) ? CStringArg(info[4]) : "";
+  std::string location = (info.Length() > 5 && info[5].IsString()) ? CStringArg(info[5]) : "";
   const char* tsaPtr      = (info.Length() > 3 && info[3].IsString()) ? tsa.c_str()      : nullptr;
   const char* reasonPtr   = (info.Length() > 4 && info[4].IsString()) ? reason.c_str()   : nullptr;
   const char* locationPtr = (info.Length() > 5 && info[5].IsString()) ? location.c_str() : nullptr;
@@ -4675,9 +4685,9 @@ Napi::Value TimestampParse(const Napi::CallbackInfo& info) {
 
 Napi::Value TsaClientCreate(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  std::string url = info[0].As<Napi::String>().Utf8Value();
-  std::string username = info.Length() > 1 && info[1].IsString() ? info[1].As<Napi::String>().Utf8Value() : "";
-  std::string password = info.Length() > 2 && info[2].IsString() ? info[2].As<Napi::String>().Utf8Value() : "";
+  std::string url = CStringArg(info[0]);
+  std::string username = info.Length() > 1 && info[1].IsString() ? CStringArg(info[1]) : "";
+  std::string password = info.Length() > 2 && info[2].IsString() ? CStringArg(info[2]) : "";
   int timeout = info.Length() > 3 ? info[3].As<Napi::Number>().Int32Value() : 30;
   int hashAlgo = info.Length() > 4 ? info[4].As<Napi::Number>().Int32Value() : 0;
   bool useNonce = info.Length() > 5 ? info[5].As<Napi::Boolean>().Value() : true;
@@ -5006,7 +5016,7 @@ Napi::Value Authenticate(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "invalid arguments: (document, password)");
   }
   LOCK_DOC(info, handle);
-  std::string password = info[1].As<Napi::String>().Utf8Value();
+  std::string password = CStringArg(info[1]);
   int errorCode = 0;
   bool ok = pdf_document_authenticate(handle, password.c_str(), &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
@@ -5716,7 +5726,7 @@ static std::string requireString(const Napi::CallbackInfo& info, size_t idx, con
   if (info.Length() <= idx || !info[idx].IsString()) {
     throw Napi::TypeError::New(info.Env(), std::string(name) + " must be a string");
   }
-  return info[idx].As<Napi::String>().Utf8Value();
+  return CStringArg(info[idx]);
 }
 
 static double requireNumber(const Napi::CallbackInfo& info, size_t idx, const char* name) {
@@ -5755,7 +5765,7 @@ Napi::Value EmbeddedFontFromBytes(const Napi::CallbackInfo& info) {
   const char* name = nullptr;
   std::string nameStr;
   if (info.Length() >= 2 && info[1].IsString()) {
-    nameStr = info[1].As<Napi::String>().Utf8Value();
+    nameStr = CStringArg(info[1]);
     name = nameStr.c_str();
   }
   int errorCode = 0;
@@ -6056,7 +6066,7 @@ Napi::Value PageBuilderTextField(const Napi::CallbackInfo& info) {
   const char* defaultValue = nullptr;
   std::string defaultStorage;
   if (info.Length() >= 7 && info[6].IsString()) {
-    defaultStorage = info[6].As<Napi::String>().Utf8Value();
+    defaultStorage = CStringArg(info[6]);
     defaultValue = defaultStorage.c_str();
   }
   int errorCode = 0;
@@ -6099,13 +6109,13 @@ Napi::Value PageBuilderComboBox(const Napi::CallbackInfo& info) {
   for (size_t i = 0; i < n; i++) {
     Napi::Value v = arr.Get(i);
     if (!v.IsString()) throw Napi::TypeError::New(env, "options[i] must be a string");
-    storage[i] = v.As<Napi::String>().Utf8Value();
+    storage[i] = CStringArg(v);
     ptrs[i] = storage[i].c_str();
   }
   const char* selected = nullptr;
   std::string selectedStorage;
   if (info.Length() >= 8 && info[7].IsString()) {
-    selectedStorage = info[7].As<Napi::String>().Utf8Value();
+    selectedStorage = CStringArg(info[7]);
     selected = selectedStorage.c_str();
   }
   int errorCode = 0;
@@ -6133,7 +6143,7 @@ Napi::Value PageBuilderRadioGroup(const Napi::CallbackInfo& info) {
     if (!v.IsArray()) throw Napi::TypeError::New(env, "buttons[i] must be a tuple array");
     auto tup = v.As<Napi::Array>();
     if (tup.Length() != 5) throw Napi::TypeError::New(env, "buttons[i] must have 5 entries");
-    valueStorage[i] = tup.Get((uint32_t)0).As<Napi::String>().Utf8Value();
+    valueStorage[i] = CStringArg(tup.Get((uint32_t)0));
     valuePtrs[i] = valueStorage[i].c_str();
     xs[i] = static_cast<float>(tup.Get((uint32_t)1).As<Napi::Number>().DoubleValue());
     ys[i] = static_cast<float>(tup.Get((uint32_t)2).As<Napi::Number>().DoubleValue());
@@ -6143,7 +6153,7 @@ Napi::Value PageBuilderRadioGroup(const Napi::CallbackInfo& info) {
   const char* selected = nullptr;
   std::string selectedStorage;
   if (info.Length() >= 4 && info[3].IsString()) {
-    selectedStorage = info[3].As<Napi::String>().Utf8Value();
+    selectedStorage = CStringArg(info[3]);
     selected = selectedStorage.c_str();
   }
   int errorCode = 0;
@@ -6588,7 +6598,7 @@ Napi::Value PageBuilderTable(const Napi::CallbackInfo& info) {
     if (cv.IsNull() || cv.IsUndefined()) {
       cellStorage.emplace_back();
     } else if (cv.IsString()) {
-      cellStorage.push_back(cv.As<Napi::String>().Utf8Value());
+      cellStorage.push_back(CStringArg(cv));
     } else {
       throw Napi::TypeError::New(env, "cells[i] must be string, null, or undefined");
     }
@@ -6638,7 +6648,7 @@ Napi::Value PageBuilderStreamingTableBeginV2(const Napi::CallbackInfo& info) {
   std::vector<int>   aligns(nCols);
   for (size_t i = 0; i < nCols; i++) {
     Napi::Value hv = headersArr.Get(i);
-    headerStorage[i] = hv.IsString() ? hv.As<Napi::String>().Utf8Value() : std::string();
+    headerStorage[i] = hv.IsString() ? CStringArg(hv) : std::string();
     headerPtrs[i] = headerStorage[i].c_str();
     Napi::Value wv = widthsArr.Get(i);
     widths[i] = wv.IsNumber() ? static_cast<float>(wv.As<Napi::Number>().DoubleValue()) : 0.0f;
@@ -6672,7 +6682,7 @@ Napi::Value PageBuilderStreamingTablePushRow(const Napi::CallbackInfo& info) {
   for (size_t i = 0; i < nCells; i++) {
     Napi::Value cv = cellsArr.Get(i);
     cellStorage[i] = (cv.IsNull() || cv.IsUndefined()) ? std::string()
-                     : cv.IsString() ? cv.As<Napi::String>().Utf8Value()
+                     : cv.IsString() ? CStringArg(cv)
                      : std::string();
     cellPtrs[i] = cellStorage[i].c_str();
   }
@@ -6701,11 +6711,11 @@ Napi::Value PageBuilderStreamingTablePushRowV2(const Napi::CallbackInfo& info) {
     if (cv.IsArray()) {
       auto pair = cv.As<Napi::Array>();
       Napi::Value tv = pair.Get(0u);
-      cellStorage[i] = tv.IsString() ? tv.As<Napi::String>().Utf8Value() : std::string();
+      cellStorage[i] = tv.IsString() ? CStringArg(tv) : std::string();
       Napi::Value rv = pair.Get(1u);
       rowspans[i] = rv.IsNumber() ? static_cast<size_t>(rv.As<Napi::Number>().Uint32Value()) : 1;
     } else {
-      cellStorage[i] = cv.IsString() ? cv.As<Napi::String>().Utf8Value() : std::string();
+      cellStorage[i] = cv.IsString() ? CStringArg(cv) : std::string();
     }
     if (rowspans[i] < 1) rowspans[i] = 1;
     cellPtrs[i] = cellStorage[i].c_str();
@@ -6874,7 +6884,7 @@ Napi::Value PdfFromHtmlCssWithFonts(const Napi::CallbackInfo& info) {
   for (size_t i = 0; i < n; i++) {
     Napi::Value nv = families.Get(i);
     if (!nv.IsString()) throw Napi::TypeError::New(env, "families[i] must be a string");
-    nameStorage.push_back(nv.As<Napi::String>().Utf8Value());
+    nameStorage.push_back(CStringArg(nv));
     namePtrs[i] = nameStorage[i].c_str();
     Napi::Value bv = fontArr.Get(i);
     if (!bv.IsBuffer()) throw Napi::TypeError::New(env, "fontBytes[i] must be a Buffer/Uint8Array");

@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
-using System.Text;
 using PdfOxide.Exceptions;
 using PdfOxide.Internal;
 
@@ -183,7 +182,7 @@ namespace PdfOxide.Core
             var aligns = new int[_nCols];
             for (int i = 0; i < _nCols; i++)
             {
-                headers[i] = Encoding.UTF8.GetBytes((columns[i].Header ?? string.Empty) + "\0");
+                headers[i] = StringMarshaler.ToCString(columns[i].Header);
                 widths[i] = columns[i].Width;
                 aligns[i] = (int)columns[i].Align;
             }
@@ -261,7 +260,7 @@ namespace PdfOxide.Core
 
             var cellBytes = new byte[_nCols][];
             for (int i = 0; i < _nCols; i++)
-                cellBytes[i] = Encoding.UTF8.GetBytes((cells[i] ?? string.Empty) + "\0");
+                cellBytes[i] = StringMarshaler.ToCString(cells[i]);
 
             var handles = new GCHandle[_nCols];
             var ptrs = new IntPtr[_nCols];
@@ -310,7 +309,7 @@ namespace PdfOxide.Core
             var rowspans = new nuint[_nCols];
             for (int i = 0; i < _nCols; i++)
             {
-                cellBytes[i] = Encoding.UTF8.GetBytes((cells[i].Text ?? string.Empty) + "\0");
+                cellBytes[i] = StringMarshaler.ToCString(cells[i].Text);
                 rowspans[i] = (nuint)Math.Max(1, cells[i].Rowspan);
             }
 

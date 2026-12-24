@@ -843,6 +843,59 @@ pub(super) struct Edge {
     pub(super) end: f32,
 }
 
+/// Which points of a grid of `nx` by `ny` are held, each by its index: a flag
+/// per point for a grid of ordinary size, a set for one so large (the rules of
+/// a hostile page) that its flags would cost more than its points.
+enum GridPoints {
+    Flags(Vec<bool>),
+    Set(std::collections::BTreeSet<usize>),
+}
+
+impl GridPoints {
+    /// The most flags kept.
+    const MAX_FLAGS: usize = 1 << 16;
+
+    fn of(nx: usize, ny: usize) -> Self {
+        match nx.checked_mul(ny) {
+            Some(n) if n <= Self::MAX_FLAGS => Self::Flags(vec![false; n]),
+            _ => Self::Set(std::collections::BTreeSet::new()),
+        }
+    }
+
+    fn insert(&mut self, k: usize) {
+        match self {
+            Self::Flags(f) => f[k] = true,
+            Self::Set(s) => {
+                s.insert(k);
+            },
+        }
+    }
+
+    fn remove(&mut self, k: usize) {
+        match self {
+            Self::Flags(f) => f[k] = false,
+            Self::Set(s) => {
+                s.remove(&k);
+            },
+        }
+    }
+
+    fn contains(&self, k: usize) -> bool {
+        match self {
+            Self::Flags(f) => f[k],
+            Self::Set(s) => s.contains(&k),
+        }
+    }
+
+    /// The points held, in ascending order.
+    fn all(&self) -> Vec<usize> {
+        match self {
+            Self::Flags(f) => (0..f.len()).filter(|&k| f[k]).collect(),
+            Self::Set(s) => s.iter().copied().collect(),
+        }
+    }
+}
+
 /// An intersection point on the grid.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Intersection {
@@ -861,6 +914,11 @@ pub(super) struct IntersectionCell {
 
 /// Extract horizontal and vertical edges from path content, decomposing rectangles.
 pub(super) fn extract_edges(lines: &[crate::elements::PathContent]) -> (Vec<Edge>, Vec<Edge>) {
+    extract_edges_of(&lines.iter().collect::<Vec<_>>())
+}
+
+/// [`extract_edges`] of some of a page's paths, picked out by reference.
+fn extract_edges_of(lines: &[&crate::elements::PathContent]) -> (Vec<Edge>, Vec<Edge>) {
     const LINE_AXIS_TOL: f32 = 2.0;
     #[cfg(test)]
     EDGE_EXTRACTIONS.with(|n| n.set(n.get() + 1));
@@ -1844,8 +1902,6 @@ pub(super) fn build_cells_from_ruled_intersections(
     pts: &[Intersection],
     rules: Option<(&[Edge], &[Edge])>,
 ) -> Vec<IntersectionCell> {
-    use std::collections::BTreeSet;
-
     // Collect unique sorted X and Y coordinates.
     let mut xs: Vec<f32> = pts.iter().map(|p| p.x).collect();
     let mut ys: Vec<f32> = pts.iter().map(|p| p.y).collect();
@@ -1867,7 +1923,7 @@ pub(super) fn build_cells_from_ruled_intersections(
     let nx = xs.len();
     let ny = ys.len();
     // present[yi * nx + xi] = true if intersection exists
-    let mut present: BTreeSet<usize> = BTreeSet::new();
+    let mut present = GridPoints::of(nx, ny);
     for p in pts {
         if let (Some(xi), Some(yi)) = (x_idx(p.x), y_idx(p.y)) {
             present.insert(yi * nx + xi);
@@ -1881,24 +1937,32 @@ pub(super) fn build_cells_from_ruled_intersections(
     // every point they reach re-checked.
     let mut on_row = vec![0usize; ny];
     let mut on_col = vec![0usize; nx];
-    for &k in &present {
+    let mut pending: Vec<usize> = present.all();
+    for &k in &pending {
         on_row[k / nx] += 1;
         on_col[k % nx] += 1;
     }
-    let mut pending: Vec<usize> = present.iter().copied().collect();
     while let Some(k) = pending.pop() {
         let (yi, xi) = (k / nx, k % nx);
-        if !present.contains(&k) || (on_row[yi] >= 2 && on_col[xi] >= 2) {
+        if !present.contains(k) || (on_row[yi] >= 2 && on_col[xi] >= 2) {
             continue;
         }
-        present.remove(&k);
+        present.remove(k);
         on_row[yi] -= 1;
         on_col[xi] -= 1;
-        pending.extend((0..nx).map(|o| yi * nx + o).filter(|o| present.contains(o)));
-        pending.extend((0..ny).map(|o| o * nx + xi).filter(|o| present.contains(o)));
+        pending.extend(
+            (0..nx)
+                .map(|o| yi * nx + o)
+                .filter(|&o| present.contains(o)),
+        );
+        pending.extend(
+            (0..ny)
+                .map(|o| o * nx + xi)
+                .filter(|&o| present.contains(o)),
+        );
     }
 
-    let has = |xi: usize, yi: usize| -> bool { present.contains(&(yi * nx + xi)) };
+    let has = |xi: usize, yi: usize| -> bool { present.contains(yi * nx + xi) };
 
     let mut cells = Vec::new();
     let sorted_rules = rules.map(|(h, v)| (sorted_by_coord(h), sorted_by_coord(v)));
@@ -3298,6 +3362,211 @@ fn with_title_bands(
         groups[gi].retain(|&i| i != ci);
         groups[hi].push(ci);
     }
+    // A band under a table's one header row, as wide as the table: the corners
+    // of the header's boxes and of the cells below line up across it, and the
+    // grid holds cells there that no divider parts. The band is what is drawn.
+    for gi in 0..groups.len() {
+        if groups[gi].is_empty() || !one_column(&groups[gi]) {
+            continue;
+        }
+        let near = |a: f32, b: f32| (a - b).abs() <= SNAP_TOL;
+        let bands: Vec<usize> = groups[gi]
+            .iter()
+            .copied()
+            .filter(|&ci| {
+                let c = &cells[ci];
+                let divided = v_edges.iter().any(|e| {
+                    e.coord > c.x1 + SNAP_TOL
+                        && e.coord < c.x2 - SNAP_TOL
+                        && e.end.min(c.y2) - e.start.max(c.y1) >= 0.5 * (c.y2 - c.y1)
+                });
+                !divided
+                    && holds_text(c)
+                    && side_ruled(c.x1, c.y1, c.y2)
+                    && side_ruled(c.x2, c.y1, c.y2)
+            })
+            .collect();
+        for ci in bands {
+            let c = cells[ci];
+            let table = groups.iter().position(|h| {
+                if h.is_empty() || one_column(h) {
+                    return false;
+                }
+                let (x0, x1, foot, top) = extent(h);
+                near(x0, c.x1)
+                    && near(x1, c.x2)
+                    && foot < c.y1 - SNAP_TOL
+                    && top > c.y2 + SNAP_TOL
+                    && h.iter()
+                        .map(|&i| &cells[i])
+                        .filter(|k| k.y2 > c.y2 + SNAP_TOL)
+                        .all(|k| near(k.y1, c.y2) && near(k.y2, top))
+            });
+            if let Some(t) = table {
+                groups[t].retain(|&i| {
+                    !(cells[i].y1 >= c.y1 - SNAP_TOL && cells[i].y2 <= c.y2 + SNAP_TOL)
+                });
+                groups[gi].retain(|&i| i != ci);
+                groups[t].push(ci);
+            }
+        }
+    }
+    groups.retain(|g| !g.is_empty());
+    groups
+}
+
+/// `groups` with each row of header boxes joined to the table it heads.
+///
+/// A header drawn as a row of boxes shares no whole side with the cells under
+/// it where a title band stands between them, or where its boxes each cover
+/// several columns, so its cells group apart. It is the table's header row
+/// (ISO 32000-1:2008 §14.8.4.3.4) where it sits directly on top of the table,
+/// between the same outer sides, and every line between its boxes is a column
+/// line of the table.
+///
+/// The corner over the row labels may be left undrawn: the header then ends
+/// at one outer side of the table and begins at a column line of it. So it
+/// does where the corner's cells are drawn as tall as the whole header. Such a
+/// row heads the table where a box of it covers several of the columns, a
+/// group's name over the columns of the group (§14.8.5.7, `ColSpan`).
+///
+/// Text in the part of the header left undrawn (a table with no outer sides,
+/// the last group's name and its columns' at the open one) is the header's
+/// too: that part is given cells, added to `cells`, or its text would be in no
+/// cell of the table it stands in.
+fn with_header_rows(
+    mut groups: Vec<Vec<usize>>,
+    cells: &mut Vec<IntersectionCell>,
+    spanning: &mut Vec<bool>,
+    spans: &[TextSpan],
+) -> Vec<Vec<usize>> {
+    let mut undrawn: Vec<(usize, IntersectionCell)> = Vec::new();
+    let near = |a: f32, b: f32| (a - b).abs() <= SNAP_TOL;
+    let sides = |g: &[usize]| {
+        g.iter().fold(
+            (f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY),
+            |(left, right, top), &i| {
+                (left.min(cells[i].x1), right.max(cells[i].x2), top.max(cells[i].y2))
+            },
+        )
+    };
+    // The lines between a group's cells, its outer sides left out.
+    let inner = |g: &[usize]| -> Vec<f32> {
+        let (left, right, _) = sides(g);
+        let mut xs: Vec<f32> = g
+            .iter()
+            .flat_map(|&i| [cells[i].x1, cells[i].x2])
+            .filter(|&x| !near(x, left) && !near(x, right))
+            .collect();
+        xs.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+        xs.dedup_by(|a, b| near(*a, *b));
+        xs
+    };
+    let one_row = |g: &[usize]| {
+        g.iter()
+            .all(|&i| near(cells[i].y1, cells[g[0]].y1) && near(cells[i].y2, cells[g[0]].y2))
+    };
+    // The one-row groups are few beside a page's grids, and only they ask.
+    let headers: Vec<usize> = (0..groups.len())
+        .filter(|&g| groups[g].len() >= 2 && one_row(&groups[g]))
+        .collect();
+    for h in headers {
+        let foot = cells[groups[h][0]].y1;
+        let (left, right, head) = sides(&groups[h]);
+        let lines = inner(&groups[h]);
+        let table = (0..groups.len()).find(|&t| {
+            if t == h || groups[t].is_empty() || one_row(&groups[t]) {
+                return false;
+            }
+            let (l, r, _) = sides(&groups[t]);
+            // The table's height under the header: a cell of the corner beside
+            // the header may be drawn as tall as both levels.
+            let mut under = f32::NEG_INFINITY;
+            let mut beside_fits = true;
+            for c in groups[t].iter().map(|&i| &cells[i]) {
+                if c.x1 >= left - SNAP_TOL && c.x2 <= right + SNAP_TOL {
+                    under = under.max(c.y2);
+                } else {
+                    beside_fits &= c.y2 <= foot + SNAP_TOL || near(c.y2, head);
+                }
+            }
+            if !near(under, foot) || !beside_fits || !(near(l, left) || near(r, right)) {
+                return false;
+            }
+            let columns = inner(&groups[t]);
+            let on_columns = |xs: &[f32]| xs.iter().all(|&x| columns.iter().any(|&c| near(c, x)));
+            if near(l, left) && near(r, right) {
+                return lines.len() >= 2 && on_columns(&lines);
+            }
+            let begins = if near(r, right) { left } else { right };
+            let covers_columns = groups[h].iter().any(|&i| {
+                let c = &cells[i];
+                columns
+                    .iter()
+                    .any(|&x| x > c.x1 + SNAP_TOL && x < c.x2 - SNAP_TOL)
+            });
+            on_columns(&[begins]) && on_columns(&lines) && covers_columns
+        });
+        if let Some(t) = table {
+            let (l, r, _) = sides(&groups[t]);
+            let (x1, x2) = if near(r, right) {
+                (l, left)
+            } else {
+                (right, r)
+            };
+            // Boxes stand there already: the table's, or another header's. A
+            // frame drawn around the whole table is none of them.
+            let frames = |c: &IntersectionCell| {
+                c.x1 <= l + SNAP_TOL
+                    && c.x2 >= r - SNAP_TOL
+                    && c.y1 < foot - SNAP_TOL
+                    && c.y2 >= head - SNAP_TOL
+            };
+            let boxes = groups.iter().flatten().map(|&i| &cells[i]);
+            let taken = boxes.filter(|c| !frames(c)).any(|c| {
+                c.x1 < x2 - SNAP_TOL
+                    && c.x2 > x1 + SNAP_TOL
+                    && c.y2 > foot + SNAP_TOL
+                    && c.y1 < head - SNAP_TOL
+            });
+            let names: Vec<&TextSpan> = if taken || x2 - x1 <= SNAP_TOL {
+                Vec::new()
+            } else {
+                let stands_there = |s: &&TextSpan| {
+                    let (x, y) = drawn_center(s);
+                    !s.text.trim().is_empty() && x > x1 && x < x2 && y > foot && y < head
+                };
+                spans.iter().filter(stands_there).collect()
+            };
+            if !names.is_empty() {
+                // One cell over each column, or over those a name runs across.
+                let crossed = |x: f32| {
+                    names.iter().any(|s| {
+                        let b = s.page_bbox();
+                        b.x < x - SNAP_TOL && b.x + b.width > x + SNAP_TOL
+                    })
+                };
+                let mut bounds = vec![x1];
+                bounds.extend(
+                    inner(&groups[t])
+                        .into_iter()
+                        .filter(|&x| x > x1 + SNAP_TOL && x < x2 - SNAP_TOL && !crossed(x)),
+                );
+                bounds.push(x2);
+                undrawn.extend(bounds.windows(2).map(|x| {
+                    let (x1, x2, y1, y2) = (x[0], x[1], foot, head);
+                    (t, IntersectionCell { x1, y1, x2, y2 })
+                }));
+            }
+            let header = std::mem::take(&mut groups[h]);
+            groups[t].extend(header);
+        }
+    }
+    for (t, cell) in undrawn {
+        groups[t].push(cells.len());
+        cells.push(cell);
+        spanning.push(false);
+    }
     groups.retain(|g| !g.is_empty());
     groups
 }
@@ -3962,12 +4231,15 @@ pub(super) fn detect_tables_from_intersections(
     lines: &[crate::elements::PathContent],
     config: &TableDetectionConfig,
 ) -> Vec<Table> {
-    let groups = build_grid_from_lines(lines, spans, config);
-    let unruled = unruled_cell_boundaries(lines);
     // The page's rules: rows the grid did not part are parted where one is
     // drawn across them; tables are split at the full-width ones below.
     let (mut h_edges, mut v_edges) = extract_edges(lines);
     snap_and_merge(&mut h_edges);
+    let groups = build_grid_from_lines(h_edges.clone(), v_edges.clone(), spans, config);
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let unruled = unruled_cell_boundaries(lines);
 
     let mut tables = Vec::new();
     let mut small = Vec::new();
@@ -4181,15 +4453,16 @@ fn without_columns_no_cell_begins_at(mut table: Table) -> Table {
 /// Steps 1-4: extract edges, find intersections, build cells, and group them
 /// into per-table cell groups with their grid boundaries.
 ///
-/// Returns one `(group_cells, xs, ys, num_cols)` tuple per table group.
+/// Takes the page's edges as [`extract_edges`] gives them, the horizontal ones
+/// snapped and merged. Returns one `(group_cells, xs, ys, num_cols)`
+/// tuple per table group.
 fn build_grid_from_lines(
-    lines: &[crate::elements::PathContent],
+    mut h_edges: Vec<Edge>,
+    mut v_edges: Vec<Edge>,
     spans: &[TextSpan],
     config: &TableDetectionConfig,
 ) -> Vec<(Vec<IntersectionCell>, Vec<bool>, Vec<f32>, Vec<f32>, usize)> {
-    // Step 1: Extract and preprocess edges.
-    let (mut h_edges, mut v_edges) = extract_edges(lines);
-    snap_and_merge(&mut h_edges);
+    // Step 1: Preprocess the edges.
     snap_and_merge(&mut v_edges);
 
     if h_edges.len() < 2 || v_edges.len() < 2 {
@@ -4211,7 +4484,7 @@ fn build_grid_from_lines(
     }
 
     // Step 3: Build cells.
-    let (cells, spanning) = if intersections.len() >= 4 {
+    let (mut cells, mut spanning) = if intersections.len() >= 4 {
         let c = build_cells_from_ruled_intersections(&intersections, Some((&h_edges, &v_edges)));
         if c.is_empty() {
             // Lines exist but don't form real intersection cells — try extended grid.
@@ -4239,6 +4512,7 @@ fn build_grid_from_lines(
     // Step 4: Group cells into tables and compute grid boundaries per group.
     let table_groups =
         with_title_bands(group_cells_into_tables_with(&cells, &spanning), &cells, spans, &v_edges);
+    let table_groups = with_header_rows(table_groups, &mut cells, &mut spanning, spans);
     let mut result = Vec::new();
     for group in &table_groups {
         let mut group_cells: Vec<IntersectionCell> = group.iter().map(|&i| cells[i]).collect();
@@ -4971,19 +5245,20 @@ fn finalize_intersection_tables(
 
     // Split on completely empty rows (same strategy as cluster-based approach).
     let mut tables = Vec::new();
-    let mut sub_start = 0;
-    while sub_start < table_rows.len() {
-        // Skip leading empty rows.
-        let row_is_empty = |r: &TableRow| r.cells.iter().all(|c| c.text.is_empty());
-        if row_is_empty(&table_rows[sub_start]) {
-            sub_start += 1;
+    let row_is_empty = |r: &TableRow| r.cells.iter().all(|c| c.text.is_empty());
+    let mut rest = table_rows.into_iter().peekable();
+    while rest.peek().is_some() {
+        // The rows up to the next empty one, which is dropped.
+        let mut sub_rows: Vec<TableRow> = Vec::new();
+        for row in rest.by_ref() {
+            if row_is_empty(&row) {
+                break;
+            }
+            sub_rows.push(row);
+        }
+        if sub_rows.is_empty() {
             continue;
         }
-        let mut sub_end = sub_start + 1;
-        while sub_end < table_rows.len() && !row_is_empty(&table_rows[sub_end]) {
-            sub_end += 1;
-        }
-        let sub_rows: Vec<TableRow> = table_rows[sub_start..sub_end].to_vec();
         let filled = filled_grid_positions(&sub_rows);
         // A part of two filled cells or more under the minimum is handed
         // back in `small`: whether it stands as a section of a table kept
@@ -5011,7 +5286,6 @@ fn finalize_intersection_tables(
             };
             // A ruled table's first row set bold, or larger, over plain rows
             // is its header, as the other table paths read it.
-            let mut sub_rows = sub_rows;
             let has_header = first_row_is_styled_header(&sub_rows);
             if has_header {
                 sub_rows[0].is_header = true;
@@ -5032,7 +5306,6 @@ fn finalize_intersection_tables(
                 small.push(table);
             }
         }
-        sub_start = sub_end;
     }
     tables
 }
@@ -5126,6 +5399,11 @@ fn split_table_at_section_dividers(
         EDGE_BAND,
     );
 
+    // A title band under the table's one header row does not end the header's
+    // columns: where each of them runs on below the band, neither of the
+    // band's two rules parts the table.
+    let under_header = title_band_under_the_header(&table, &relevant_v_edges);
+
     let mut divider_ys: Vec<f32> = Vec::new();
     for edge in h_edges {
         // Edge must overlap the table's horizontal extent significantly.
@@ -5138,6 +5416,11 @@ fn split_table_at_section_dividers(
         // Edge must be interior (not the top or bottom border of the table).
         let y = edge.coord;
         if y <= top + margin || y >= bottom - margin {
+            continue;
+        }
+        if under_header
+            .is_some_and(|(lo, hi)| (y - lo).abs() <= SNAP_TOL || (y - hi).abs() <= SNAP_TOL)
+        {
             continue;
         }
         // Count V-edges that cross through this Y-coordinate (i.e., their
@@ -5428,6 +5711,57 @@ fn split_table_at_section_dividers(
     }
 
     result
+}
+
+/// The lower and upper rule of a title band — one cell across the whole
+/// table — that stands directly under the table's first row, where that row is
+/// a header of the columns below the band: two dividers or more, each of them
+/// a divider of the rows under the band.
+fn title_band_under_the_header(table: &Table, v_edges: &[&Edge]) -> Option<(f32, f32)> {
+    let sides = table.bbox?;
+    let (left, right, top) = (sides.left(), sides.right(), sides.bottom());
+    let extent = |row: &TableRow| -> Option<(f32, f32)> {
+        row.cells
+            .iter()
+            .filter_map(|c| c.bbox)
+            .map(|b| (b.top(), b.bottom()))
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    };
+    let near = |a: f32, b: f32| (a - b).abs() <= SNAP_TOL + 1.0;
+    // A table merged from several groups does not list its rows in order.
+    let (header_foot, _) = table
+        .rows
+        .iter()
+        .filter(|r| r.cells.len() >= 3)
+        .filter_map(extent)
+        .find(|&(_, hi)| near(hi, top))?;
+    let (lo, hi) = table
+        .rows
+        .iter()
+        .filter(|r| {
+            r.cells.len() == 1
+                && r.cells[0]
+                    .bbox
+                    .is_some_and(|b| near(b.left(), left) && near(b.right(), right))
+        })
+        .filter_map(extent)
+        .find(|&(_, hi)| near(hi, header_foot))?;
+    let inside = |x: f32| x > left + SNAP_TOL && x < right - SNAP_TOL;
+    let header: Vec<f32> = v_edges
+        .iter()
+        .filter(|v| inside(v.coord) && near(v.start, hi) && v.end > hi + SNAP_TOL + 1.0)
+        .map(|v| v.coord)
+        .collect();
+    let below: Vec<f32> = v_edges
+        .iter()
+        .filter(|v| inside(v.coord) && near(v.end, lo) && v.start < lo - SNAP_TOL - 1.0)
+        .map(|v| v.coord)
+        .collect();
+    (header.len() >= 2
+        && header
+            .iter()
+            .all(|x| below.iter().any(|z| (x - z).abs() <= SNAP_TOL)))
+    .then_some((lo, hi))
 }
 
 /// Whether `part`, a section of a grid under the cell minimum, is kept
@@ -6320,6 +6654,18 @@ impl RuleEdges {
         }
     }
 
+    /// Whether a vertical rule stands inside `area`, more than a tenth of its
+    /// width from either side, down four fifths of it or more: the page parts
+    /// what stands left of the rule from what stands right of it.
+    pub(crate) fn divide(&self, area: &crate::geometry::Rect) -> bool {
+        let (x0, x1) = (area.left().min(area.right()), area.left().max(area.right()));
+        let (y0, y1) = (area.y.min(area.y + area.height), area.y.max(area.y + area.height));
+        let inside = 0.1 * (x1 - x0);
+        self.v.iter().any(|e| {
+            e.coord > x0 + inside && e.coord < x1 - inside && side_drawn(self, e.coord, y0, y1)
+        })
+    }
+
     /// How many grid positions the rules make: horizontal edges times
     /// vertical ones, the size every grid search over them is measured in.
     /// The vertical ones counted are the page's own, the ones a search
@@ -6753,7 +7099,7 @@ fn lines_of_cell(cell: &TableCell) -> Vec<CellLine> {
 /// Standard Annex #14) — its first word, or in a script written without
 /// spaces its first character — as its share of the run's width by
 /// characters.
-fn first_word_width(s: &TextSpan) -> f32 {
+pub(crate) fn first_word_width(s: &TextSpan) -> f32 {
     let text = s.text.trim();
     let chars = text.chars().count().max(1) as f32;
     let end = unicode_linebreak::linebreaks(text)
@@ -7114,10 +7460,10 @@ pub(crate) fn lines_can_bound_a_table(lines: &[crate::elements::PathContent]) ->
 /// strikes none either; a line of a grid drawn over the text strikes a glyph
 /// wherever it does not fall in a space or between two glyphs, and the
 /// lines of a set drawn together go with it (see below).
-pub(super) fn lines_clear_of_text(
+pub(super) fn lines_clear_of_text<'a>(
     spans: &[TextSpan],
-    lines: &[crate::elements::PathContent],
-) -> Vec<crate::elements::PathContent> {
+    lines: &'a [crate::elements::PathContent],
+) -> std::borrow::Cow<'a, [crate::elements::PathContent]> {
     const BUCKET: f32 = 16.0;
     // Past this many look-ups the search stops and the lines stand as drawn.
     const BUDGET: usize = 4_000_000;
@@ -7145,7 +7491,7 @@ pub(super) fn lines_clear_of_text(
             .saturating_add((bx1 - bx0 + 1) as usize)
             .saturating_add((by1 - by0 + 1) as usize);
         if registered > BUDGET {
-            return lines.to_vec();
+            return lines.into();
         }
         for b in bx0..=bx1 {
             by_x.entry(b).or_default().push(i);
@@ -7245,6 +7591,10 @@ pub(super) fn lines_clear_of_text(
         }
     };
     let struck: Vec<Vec<i64>> = lines.iter().map(&mut strikes).collect();
+    // A set falls only by the lines of it that strike text.
+    if struck.iter().all(Vec::is_empty) {
+        return lines.into();
+    }
     // The lines of one drawn set — one direction, one extent along it, one
     // stroke — stand or fall together. A set is a grid drawn over running
     // text when two of its lines or more, a quarter of them or more, strike
@@ -7359,6 +7709,9 @@ pub(super) fn lines_clear_of_text(
     let over_text = |l: &crate::elements::PathContent| {
         (l.is_vertical_line(2.0) || l.is_horizontal_line(2.0)) && falls.contains(&set_of(l))
     };
+    if falls.is_empty() {
+        return lines.into();
+    }
     lines.iter().filter(|l| !over_text(l)).cloned().collect()
 }
 
@@ -7379,6 +7732,10 @@ pub fn detect_tables_with_lines(
 /// rows keeps it (of two alike, the one found first). A table left with no
 /// rows is dropped, and one that lost rows is judged again as any table is.
 pub(super) fn without_rows_a_larger_table_reads(tables: Vec<Table>) -> Vec<Table> {
+    // One table shares no span with another.
+    if tables.len() < 2 {
+        return tables;
+    }
     fn key(s: &TextSpan) -> (u32, u32, &str) {
         (s.bbox.x.to_bits(), s.bbox.y.to_bits(), s.text.as_str())
     }
@@ -7499,7 +7856,7 @@ pub(crate) fn detect_tables_with_lines_sharing(
         valid(&t).then_some(t)
     };
     let clear = lines_clear_of_text(spans, lines);
-    let lines = clear.as_slice();
+    let lines = clear.as_ref();
     if let (TableStrategy::Lines, TableStrategy::Lines) =
         (config.horizontal_strategy, config.vertical_strategy)
     {
@@ -7527,12 +7884,11 @@ pub(crate) fn detect_tables_with_lines_sharing(
     {
         // The rules drawn as lines (a box's sides bound the box, not rows of
         // text).
-        let rule_paths: Vec<crate::elements::PathContent> = lines
+        let rule_paths: Vec<&crate::elements::PathContent> = lines
             .iter()
             .filter(|p| !p.is_rectangle() || p.is_horizontal_line(2.0) || p.is_vertical_line(2.0))
-            .cloned()
             .collect();
-        let (mut h_edges, _) = extract_edges(&rule_paths);
+        let (mut h_edges, _) = extract_edges_of(&rule_paths);
         snap_and_merge(&mut h_edges);
         // The rules no table found so far holds.
         h_edges.retain(|e| {
@@ -7805,12 +8161,9 @@ pub(crate) fn detect_tables_with_lines_sharing(
     if !final_tables.is_empty() {
         // Rules only: a shaded row's rectangle contributes an edge too, and
         // that edge would split a group's band at the shaded row.
-        let rules: Vec<crate::elements::PathContent> = lines
-            .iter()
-            .filter(|p| p.is_horizontal_line(2.0))
-            .cloned()
-            .collect();
-        let (mut h_edges, _) = extract_edges(&rules);
+        let rules: Vec<&crate::elements::PathContent> =
+            lines.iter().filter(|p| p.is_horizontal_line(2.0)).collect();
+        let (mut h_edges, _) = extract_edges_of(&rules);
         if h_edges.len() >= 2 {
             snap_and_merge(&mut h_edges);
             // Grid tables with a box of positive size: a band wholly inside

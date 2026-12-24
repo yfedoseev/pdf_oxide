@@ -98,7 +98,7 @@ impl RegionClass {
 }
 
 /// Per-line aggregate built during classification.
-struct LineStat {
+struct LineStat<'a> {
     top: f32,
     left: f32,
     right: f32,
@@ -106,12 +106,9 @@ struct LineStat {
     /// `run_columns`.
     length_columns: f32,
     /// Trimmed text of the leftmost span on the line (for numbered-entry shape).
-    lead_text: String,
-    /// Left edges of every span on the line (sorted ascending), for intra-line
-    /// gap (form) detection.
-    span_lefts: Vec<f32>,
-    /// Right edges paired with `span_lefts` order, for the same.
-    span_rights: Vec<f32>,
+    lead_text: &'a str,
+    /// The line's spans in the block's list of extents.
+    runs: std::ops::Range<usize>,
 }
 
 /// Classify the block formed by `spans[indices]`.
@@ -137,7 +134,7 @@ pub fn classify_region(spans: &[TextSpan], indices: &[usize]) -> RegionClass {
     // Median glyph height drives the line-clustering Y tolerance.
     let med_h = median_height(spans, indices).max(1.0);
 
-    let lines = cluster_lines(spans, indices, med_h);
+    let (lines, extents) = cluster_lines(spans, indices, med_h);
     let line_count = lines.len();
     if line_count < 6 {
         // Headings, captions, single paragraphs — leave to default behaviour.
@@ -156,10 +153,10 @@ pub fn classify_region(spans: &[TextSpan], indices: &[usize]) -> RegionClass {
         if extent >= region_width * 0.6 {
             wide_lines += 1;
         }
-        if starts_numbered_entry(&l.lead_text) {
+        if starts_numbered_entry(l.lead_text) {
             numbered_lines += 1;
         }
-        if line_has_label_value_gap(l, region_width) {
+        if line_has_label_value_gap(&extents[l.runs.clone()], region_width) {
             form_lines += 1;
         }
         left_edges.push(l.left);
@@ -225,8 +222,14 @@ fn median_height(spans: &[TextSpan], indices: &[usize]) -> f32 {
     crate::utils::median_upper(&mut hs)
 }
 
-/// Cluster spans into baseline lines (top→bottom), tolerant of small Y jitter.
-fn cluster_lines(spans: &[TextSpan], indices: &[usize], med_h: f32) -> Vec<LineStat> {
+/// Cluster spans into baseline lines (top→bottom), tolerant of small Y jitter,
+/// with the left and right edge of every span, line by line and sorted by the
+/// left one within each, for intra-line gap (form) detection.
+fn cluster_lines<'a>(
+    spans: &'a [TextSpan],
+    indices: &[usize],
+    med_h: f32,
+) -> (Vec<LineStat<'a>>, Vec<(f32, f32)>) {
     let mut order: Vec<usize> = indices.to_vec();
     order.sort_by(|&a, &b| {
         crate::utils::safe_float_cmp(spans[a].bbox.top(), spans[b].bbox.top())
@@ -235,45 +238,37 @@ fn cluster_lines(spans: &[TextSpan], indices: &[usize], med_h: f32) -> Vec<LineS
 
     let tol = med_h * 0.6;
     let mut lines: Vec<LineStat> = Vec::new();
+    let mut extents: Vec<(f32, f32)> = Vec::with_capacity(order.len());
     for &i in &order {
         let s = &spans[i];
         let columns = run_columns(s);
+        let at = extents.len();
+        extents.push((s.bbox.left(), s.bbox.right()));
         match lines.last_mut() {
             Some(l) if (s.bbox.top() - l.top).abs() <= tol => {
                 l.left = l.left.min(s.bbox.left());
                 l.right = l.right.max(s.bbox.right());
                 l.length_columns += columns;
-                if s.bbox.left() < l.span_lefts[0] {
+                if s.bbox.left() < extents[l.runs.start].0 {
                     // New leftmost span on this line → it owns the lead text.
-                    l.lead_text = s.text.trim_start().to_string();
+                    l.lead_text = s.text.trim_start();
                 }
-                l.span_lefts.push(s.bbox.left());
-                l.span_rights.push(s.bbox.right());
+                l.runs.end = at + 1;
             },
             _ => lines.push(LineStat {
                 top: s.bbox.top(),
                 left: s.bbox.left(),
                 right: s.bbox.right(),
                 length_columns: columns,
-                lead_text: s.text.trim_start().to_string(),
-                span_lefts: vec![s.bbox.left()],
-                span_rights: vec![s.bbox.right()],
+                lead_text: s.text.trim_start(),
+                runs: at..at + 1,
             }),
         }
     }
-    // Keep `span_lefts`/`span_rights` paired and left-sorted for gap analysis.
-    for l in &mut lines {
-        let mut paired: Vec<(f32, f32)> = l
-            .span_lefts
-            .iter()
-            .copied()
-            .zip(l.span_rights.iter().copied())
-            .collect();
-        paired.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
-        l.span_lefts = paired.iter().map(|p| p.0).collect();
-        l.span_rights = paired.iter().map(|p| p.1).collect();
+    for l in &lines {
+        extents[l.runs.clone()].sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
     }
-    lines
+    (lines, extents)
 }
 
 /// True when a line's leading text begins a numbered/bracketed reference entry:
@@ -299,19 +294,10 @@ fn starts_numbered_entry(lead: &str) -> bool {
 
 /// True when a line is a label … value row: one large interior horizontal gap
 /// (≥ 0.25 · region width) with real text on both sides — the IRS-form shape.
-fn line_has_label_value_gap(l: &LineStat, region_width: f32) -> bool {
-    if l.span_lefts.len() < 2 {
-        return false;
-    }
+fn line_has_label_value_gap(extents: &[(f32, f32)], region_width: f32) -> bool {
     let threshold = region_width * 0.25;
-    // Largest gap between the right edge of one span and the left of the next.
-    for w in 1..l.span_lefts.len() {
-        let gap = l.span_lefts[w] - l.span_rights[w - 1];
-        if gap >= threshold {
-            return true;
-        }
-    }
-    false
+    // A gap between the right edge of one span and the left of the next.
+    extents.windows(2).any(|w| w[1].0 - w[0].1 >= threshold)
 }
 
 /// Detect a hanging-indent two-level left edge: a primary entry-start edge `l0`

@@ -801,7 +801,7 @@ namespace PdfOxide.Core
         }
 
         /// <summary>
-        /// Burns in redaction annotations on a single page.
+        /// Applies the redactions of a single page when the document is saved: what they cover is removed from the file.
         /// </summary>
         public void ApplyPageRedactions(int pageIndex)
         {
@@ -811,7 +811,7 @@ namespace PdfOxide.Core
         }
 
         /// <summary>
-        /// Burns in all pending redaction annotations across the document.
+        /// Applies the redactions of every page when the document is saved: what they cover is removed from the file.
         /// </summary>
         public void ApplyAllRedactions()
         {

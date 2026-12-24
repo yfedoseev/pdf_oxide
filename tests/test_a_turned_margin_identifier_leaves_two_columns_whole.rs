@@ -74,3 +74,41 @@ fn test_a_turned_margin_identifier_leaves_the_columns_whole() {
         assert!(last_left < first_right, "{surface}: the left column is read first: {out}");
     }
 }
+
+/// The label up the right margin is drawn a word at a time, each word placed
+/// by its own matrix, under the page's number. Its words follow one another
+/// down the page, along the line (ISO 32000-1 §9.4.4), and are one line.
+#[test]
+fn test_a_margin_label_drawn_by_the_word_is_read_as_one_line() {
+    let mut c = String::from("BT /F1 9 Tf 566 742 Td (3) Tj ET\n");
+    for k in 0..12 {
+        let y = 700 - 14 * k;
+        c += &format!("BT /F1 10 Tf 72 {y} Td (left column line {k} runs on here) Tj ET\n");
+        c += &format!("BT /F1 10 Tf 320 {y} Td (right column line {k} goes on there) Tj ET\n");
+    }
+    for (word, y) in [
+        ("Trans.", 640),
+        ("B.", 602),
+        ("Soc.", 587),
+        ("412:", 557),
+        ("20", 531),
+    ] {
+        c += &format!("BT /F1 11 Tf 0 -1 1 0 569.4 {y} Tm ({word}) Tj ET\n");
+    }
+    let pdf = build(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+           /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        format!("<< /Length {} >>\nstream\n{c}endstream", c.len()).into_bytes(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ]);
+    let doc = PdfDocument::from_bytes(pdf).expect("open");
+    for out in [
+        doc.extract_text(0).expect("text"),
+        doc.to_markdown(0, &Default::default()).expect("markdown"),
+    ] {
+        assert!(out.lines().any(|l| l.trim() == "Trans. B. Soc. 412: 20"), "{out}");
+    }
+}

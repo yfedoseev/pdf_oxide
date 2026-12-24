@@ -461,7 +461,7 @@ fn test_an_overflowing_matrix_gives_a_box_that_is_not_finite() {
         f: 700.0,
     };
     let trm = text_rendering_matrix(big, 1.0, 0.0, &tm, &Matrix::identity());
-    let b = glyph_box(0.5, 1.0, -0.3, &trm);
+    let b = glyph_box(0.5, 1.0, 1.0, -0.3, &trm);
     let finite = [b.x, b.y, b.width, b.height].iter().all(|v| v.is_finite());
     assert!(!finite, "{b:?}");
 }

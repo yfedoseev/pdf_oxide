@@ -57,7 +57,7 @@ end
 
 # Run julia in a child process with the loader's variables removed, so only an
 # installed library can be found. Returns (exit code, combined output).
-function _julia(code; project, env = Pair{String,Any}[])
+function _julia(code; project, env = Pair{String,Any}[], dir = pwd())
     out = IOBuffer()
     cleared = [
         "PDF_OXIDE_LIB_PATH" => nothing,
@@ -74,7 +74,7 @@ function _julia(code; project, env = Pair{String,Any}[])
     proc = withenv(cleared..., env...) do
         run(
             pipeline(
-                ignorestatus(`$_JULIA --project=$project -e $code`);
+                ignorestatus(Cmd(`$_JULIA --project=$project -e $code`; dir = dir));
                 stdout = out,
                 stderr = out,
             ),
@@ -189,13 +189,41 @@ end
     end
 
     @testset "loading without a library names the command that installs it" begin
-        empty_cache = mktempdir()
-        rc, out = _julia(
-            "using PdfOxide";
-            project = _PKG_DIR,
-            env = ["PDF_OXIDE_CACHE_DIR" => empty_cache],
+        # The package in a checkout with nothing built in it: the loader looks
+        # in the checkout the package is in, and this one may hold a build.
+        checkout = mktempdir()
+        package = joinpath(checkout, "julia")
+        cp(_PKG_DIR, package)
+        load(dir) = _julia(
+            "using PdfOxide; print(\"loaded \", PdfOxide.LIB)";
+            project = package,
+            env = ["PDF_OXIDE_CACHE_DIR" => mktempdir()],
+            dir = dir,
         )
+        rc, out = load(pwd())
         @test rc != 0
         @test occursin("Pkg.build(\"PdfOxide\")", out)
+
+        # Libraries where a relative path would find them.
+        started_in = joinpath(mktempdir(), "folder")
+        for dir in (started_in, dirname(started_in))
+            planted = joinpath(dir, "target", "release", _lib_name())
+            mkpath(dirname(planted))
+            write(planted, "planted")
+        end
+        rc, out = load(started_in)
+        @test rc != 0
+        @test occursin("Pkg.build(\"PdfOxide\")", out)
+
+        if !have_library
+            @test_skip "no built cdylib: set PDF_OXIDE_LIB_DIR"
+        else
+            built = joinpath(checkout, "target", "release", _lib_name())
+            mkpath(dirname(built))
+            cp(library, built)
+            rc, out = load(started_in)
+            @test rc == 0
+            @test occursin("loaded", out)
+        end
     end
 end

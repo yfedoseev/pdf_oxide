@@ -11,12 +11,13 @@
 // way to skip the check.
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
 
 /// This package's version. Kept in sync with pubspec.yaml by
 /// scripts/sync_version.py.
-const String packageVersion = '0.3.80';
+const String packageVersion = '0.3.81';
 
 const String _defaultBaseUrl =
     'https://github.com/yfedoseev/pdf_oxide/releases/download';
@@ -84,6 +85,24 @@ String? installedLibraryPath() {
   final key = nativePlatformKey();
   if (key == null) return null;
   return '${nativeCacheRoot()}/$packageVersion/$key/${nativeLibraryName()}';
+}
+
+/// Where a build of the source checkout this package is in leaves the library,
+/// from the package's own location, or null when that is not known (a compiled
+/// program).
+String? checkoutLibraryPath() {
+  final Uri? library;
+  try {
+    library = Isolate.resolvePackageUriSync(
+      Uri.parse('package:pdf_oxide/pdf_oxide.dart'),
+    );
+  } on UnsupportedError {
+    return null;
+  }
+  if (library == null || !library.isScheme('file')) return null;
+  return library
+      .resolve('../../target/release/${nativeLibraryName()}')
+      .toFilePath();
 }
 
 /// Remove the userinfo and the query/fragment of every URL in [text], so a

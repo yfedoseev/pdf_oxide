@@ -52,7 +52,8 @@ LD_LIBRARY_PATH="$PWD/../target/release" julia --project=. examples/basic_extrac
 
 Native library resolution: `PDF_OXIDE_LIB_PATH` (full path; an error if it does
 not exist) → `PDF_OXIDE_LIB_DIR` → the library `deps/build.jl` installed →
-`../target/release` → `target/release` → system loader.
+`target/release` of the source checkout the package is in → system loader.
+Nothing is looked up relative to the current directory.
 
 ## Quick start
 

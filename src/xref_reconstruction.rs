@@ -588,6 +588,7 @@ fn reconstruct_minimal_trailer<R: Read + Seek>(
     // candidate set *before* sorting so a maliciously sparse/huge xref stays
     // O(n log MAX_SCAN) time / O(MAX_SCAN) memory.
     const MAX_SCAN: usize = 4096;
+    let mut reads = ObjectReads::new(reader, xref);
     let obj_nums = xref.smallest_object_numbers(MAX_SCAN);
     let mut checked = 0usize;
     for obj_num in obj_nums {
@@ -602,7 +603,7 @@ fn reconstruct_minimal_trailer<R: Read + Seek>(
             checked += 1;
 
             // Try to load and check this object
-            match load_object_at_offset(reader, entry.offset) {
+            match load_object_within(reader, entry.offset, &mut reads) {
                 Ok(obj) => {
                     if is_catalog(&obj) {
                         log::info!("Found catalog: object {} gen {}", obj_num, entry.generation);
@@ -717,6 +718,7 @@ fn synthesize_catalog_from_pages<R: Read + Seek>(
 
     // Deterministic, low-first scan (the same bound the Catalog scan uses).
     const MAX_SCAN: usize = 4096;
+    let mut reads = ObjectReads::new(reader, xref);
     let obj_nums = xref.smallest_object_numbers(MAX_SCAN);
 
     // Look for a surviving /Type /Pages node - prefer a genuine ROOT (no /Parent).
@@ -730,7 +732,7 @@ fn synthesize_catalog_from_pages<R: Read + Seek>(
         if !entry.in_use {
             continue;
         }
-        let Ok(obj) = load_object_at_offset(reader, entry.offset) else {
+        let Ok(obj) = load_object_within(reader, entry.offset, &mut reads) else {
             continue;
         };
         let Some(dict) = obj.as_dict() else { continue };
@@ -905,6 +907,7 @@ fn recover_from_objstms<R: Read + Seek>(
     catalog_num: u32,
 ) -> Option<(ObjectRef, Vec<(ObjectRef, Object)>)> {
     const MAX_SCAN: usize = 4096;
+    let mut reads = ObjectReads::new(reader, xref);
     let mut injected: Vec<(ObjectRef, Object)> = Vec::new();
     let mut catalog: Option<u32> = None;
     let mut pages_root: Option<u32> = None;
@@ -923,7 +926,7 @@ fn recover_from_objstms<R: Read + Seek>(
         if !entry.in_use {
             continue;
         }
-        let Ok(container) = load_object_at_offset(reader, entry.offset) else {
+        let Ok(container) = load_object_within(reader, entry.offset, &mut reads) else {
             continue;
         };
         // Only /Type /ObjStm streams carry other objects.
@@ -973,7 +976,7 @@ fn recover_from_objstms<R: Read + Seek>(
         let Some(entry) = xref.get(obj_num) else {
             continue;
         };
-        let Ok(container) = load_object_at_offset(reader, entry.offset) else {
+        let Ok(container) = load_object_within(reader, entry.offset, &mut reads) else {
             continue;
         };
         let Ok(contained) = crate::objstm::parse_object_stream(&container) else {
@@ -1070,15 +1073,83 @@ fn recover_from_objstms<R: Read + Seek>(
 /// This is a standalone function that doesn't require the full PdfDocument
 /// context, used during trailer reconstruction.
 fn load_object_at_offset<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<Object> {
+    load_object_until(reader, offset, None).0
+}
+
+/// How far a scan over a damaged file's objects reads for each.
+///
+/// An object ends at its `endobj`; one without it was read on for up to
+/// 1 MiB, over every object after it, so a file of such objects cost their
+/// number times its length. Objects do not overlap: read whole, they come to
+/// the file's length. Once a scan has read several times that, an object is
+/// read no further than where the next begins.
+struct ObjectReads {
+    /// Where the objects in use begin, ascending.
+    offsets: Vec<u64>,
+    left: u64,
+}
+
+impl ObjectReads {
+    fn new<R: Read + Seek>(reader: &mut R, xref: &CrossRefTable) -> Self {
+        let mut offsets: Vec<u64> = xref
+            .all_object_numbers()
+            .filter_map(|n| xref.get(n))
+            .filter(|e| e.in_use)
+            .map(|e| e.offset)
+            .collect();
+        offsets.sort_unstable();
+        let length = reader.seek(SeekFrom::End(0)).unwrap_or(0);
+        Self {
+            offsets,
+            left: length.saturating_mul(4).saturating_add(1024 * 1024),
+        }
+    }
+}
+
+/// [`load_object_at_offset`] as part of a scan.
+fn load_object_within<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    reads: &mut ObjectReads,
+) -> Result<Object> {
+    let end = (reads.left == 0)
+        .then(|| {
+            let next = reads.offsets.partition_point(|&o| o <= offset);
+            reads.offsets.get(next).copied()
+        })
+        .flatten();
+    let (object, read) = load_object_until(reader, offset, end);
+    reads.left = reads.left.saturating_sub(read as u64);
+    object
+}
+
+/// The object at `offset`, read no further than `end`, and how many bytes were
+/// read for it.
+fn load_object_until<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    end: Option<u64>,
+) -> (Result<Object>, usize) {
+    let mut read = 0;
+    let object = read_object_until(reader, offset, end, &mut read);
+    (object, read)
+}
+
+fn read_object_until<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    end: Option<u64>,
+    bytes_read: &mut usize,
+) -> Result<Object> {
     reader.seek(SeekFrom::Start(offset))?;
 
     // Read enough data to parse the object
-    let mut buf_reader = BufReader::new(reader);
+    let length = end.map_or(u64::MAX, |end| end.saturating_sub(offset));
+    let mut buf_reader = BufReader::new(reader.take(length));
     let mut content = Vec::new();
 
     // Read up to 1MB or until we find endobj
     // This is a conservative limit to avoid memory issues
-    let mut bytes_read = 0;
     const MAX_OBJECT_SIZE: usize = 1024 * 1024; // 1MB
 
     loop {
@@ -1093,9 +1164,9 @@ fn load_object_at_offset<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<
                 // short lines.
                 let search_from = content.len().saturating_sub(5);
                 content.extend_from_slice(&line);
-                bytes_read += n;
+                *bytes_read += n;
 
-                if bytes_read > MAX_OBJECT_SIZE {
+                if *bytes_read > MAX_OBJECT_SIZE {
                     return Err(Error::InvalidPdf("Object too large".to_string()));
                 }
 

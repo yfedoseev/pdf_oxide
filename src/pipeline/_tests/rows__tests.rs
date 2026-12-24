@@ -660,7 +660,8 @@ fn test_the_row_memo_walks_each_run_once_to_key_a_question() {
                 &format!("w{k}"),
                 (k % 30) as f32 * 20.0,
                 15.0,
-                700.0 - (k / 30) as f32 * 12.0,
+                // Baselines a little apart: such rows are searched for.
+                700.0 - (k / 30) as f32 * 12.0 - 0.2 * (k % 2) as f32,
                 10.0,
             )
         })
@@ -686,7 +687,8 @@ fn test_overlapping_row_questions_in_one_memo_walk_each_run_once() {
                 &format!("w{k}"),
                 (k % 20) as f32 * 25.0,
                 15.0,
-                700.0 - (k / 20) as f32 * 12.0,
+                // Baselines a little apart: such rows are searched for.
+                700.0 - (k / 20) as f32 * 12.0 - 0.2 * (k % 2) as f32,
                 10.0,
             )
         })
@@ -700,6 +702,7 @@ fn test_overlapping_row_questions_in_one_memo_walk_each_run_once() {
         let _ = snap_rows(&spans, second);
     });
     let walks = crate::work::count(crate::work::Work::MemoRunWalks);
+    assert!(walks > 0, "the questions are keyed");
     assert!(walks <= n, "{walks} run walks to key three questions over {n} runs");
 }
 
@@ -723,7 +726,7 @@ fn test_rows_asked_again_in_a_memo_equal_a_fresh_snap() {
         })
         .collect();
     let all: Vec<usize> = (0..spans.len()).collect();
-    let part = vec![0, 2];
+    let part = vec![0, 1, 2];
     let fresh_all = snap_rows(&spans, &all);
     let fresh_part = snap_rows(&spans, &part);
     let fresh_other = snap_rows(&other, &all);
@@ -740,7 +743,7 @@ fn test_rows_asked_again_in_a_memo_equal_a_fresh_snap() {
     assert_eq!(b, fresh_part);
     assert_eq!(again, fresh_all);
     assert_eq!(o, fresh_other);
-    assert_eq!(snap_probe::take_snapped(), vec![4, 2, 4], "sets snapped");
+    assert_eq!(snap_probe::take_snapped(), vec![4, 3, 4], "sets snapped");
 }
 
 /// The same runs asked about again from another copy of the page (a pass
@@ -752,7 +755,9 @@ fn test_rows_asked_again_in_a_memo_equal_a_fresh_snap() {
 fn test_the_same_runs_asked_about_from_a_copy_are_snapped_once() {
     let spans: Vec<crate::model::TextSpan> = (0..6)
         .map(|i| {
-            run(10.0 + 30.0 * (i % 3) as f32, 25.0, 700.0 - 14.0 * (i / 3) as f32, 10.0, "word")
+            // Baselines a little apart: such rows are searched for.
+            let y = 700.0 - 14.0 * (i / 3) as f32 - 0.2 * (i % 3) as f32;
+            run(10.0 + 30.0 * (i % 3) as f32, 25.0, y, 10.0, "word")
         })
         .collect();
     let copy = spans.clone();
@@ -1894,6 +1899,46 @@ fn test_a_script_nearest_a_brace_piece_is_on_its_base_line() {
     assert_eq!(rows[script], rows[base], "`𝑖` is on the row of `𝑢`; got {rows:?}");
 }
 
+/// A subscript whose top is level with the top of a brace's last piece,
+/// drawn further than a line's height below the piece before it: `kₘ + 1`
+/// is one line, and the brace's end is not the line of its `ₘ`.
+#[test]
+fn test_a_script_level_with_the_end_of_a_wide_set_brace_is_on_its_base_line() {
+    let mut spans = vec![
+        run(100.0, 8.0, 212.0, 9.0, "\u{23aa}"),
+        run(100.0, 8.0, 200.0, 9.0, "\u{23a9}"),
+    ];
+    let base = spans.len();
+    spans.push(run(108.2, 4.1, 204.0, 9.0, "k"));
+    let script = spans.len();
+    spans.push(run(112.3, 4.6, 203.0, 6.0, "m"));
+    spans.push(run(118.0, 7.0, 204.0, 9.0, "+"));
+    spans.push(run(127.0, 40.0, 204.0, 9.0, "1 if so"));
+    let idx: Vec<usize> = (0..spans.len()).collect();
+    let rows = snap_baselines_to_rows(&spans, &idx);
+    assert_eq!(rows[script], rows[base], "`m` is on the row of `k`; got {rows:?}");
+}
+
+/// A tall bracket drawn as one glyph that maps to a piece's character is one
+/// line's own bracket, not a stack: a script level with it is read as beside
+/// any other bracket.
+#[test]
+fn test_a_tall_bracket_of_one_glyph_is_no_stack() {
+    // The bracket of the line below stands at the same x.
+    let rows_with = |bracket: &str| {
+        let spans = vec![
+            run(100.0, 8.0, 240.0, 9.0, bracket),
+            run(100.0, 8.0, 200.0, 9.0, bracket),
+            run(108.2, 4.1, 204.0, 9.0, "k"),
+            run(112.3, 4.6, 203.0, 6.0, "m"),
+            run(118.0, 7.0, 204.0, 9.0, "+"),
+            run(127.0, 40.0, 204.0, 9.0, "1 if so"),
+        ];
+        snap_baselines_to_rows(&spans, &[0, 1, 2, 3, 4, 5])
+    };
+    assert_eq!(rows_with("\u{239d}"), rows_with("("));
+}
+
 /// A run at the same x a line away is not a piece of a script's
 /// stack. `Ω¹` with a brace piece's row nearer the `¹` than the line
 /// and, 13.7 pt under it, the next line's `(` at the same x: taken for
@@ -2744,4 +2789,71 @@ fn test_an_exponent_group_keeps_its_runs_on_one_row() {
     let row = snap_baselines_to_rows(&spans, &all);
     assert_eq!(row[6], row[3], "the group's later runs share its row: {row:?}");
     assert_eq!(row[7], row[3], "the group's later runs share its row: {row:?}");
+}
+
+/// Runs set in plain rows get their rows without a search, and the answer is
+/// the search's; one raised, small, overlapping or touching run sends the
+/// page to the search.
+#[test]
+fn test_rows_already_set_apart_are_read_as_they_stand() {
+    let mut spans = Vec::new();
+    for r in 0..6 {
+        for c in 0..4 {
+            // Rows given out of order, as a table drawn by columns does.
+            let y = 700.0 - 14.0 * ((r * 5) % 6) as f32;
+            spans.push(sized_at("Cell", 72.0 + 90.0 * c as f32, 30.0, y, 9.0));
+        }
+    }
+    let idx: Vec<usize> = (0..spans.len()).collect();
+    let (rows, seeds) = rows_set_apart(&spans, &idx).expect("plain rows");
+    let (searched, searched_seeds) = snap_rows_impl(&spans, &idx, None);
+    assert_eq!((&rows, &seeds), (&searched, &searched_seeds));
+    for (k, s) in spans.iter().enumerate() {
+        assert_eq!(rows[k], s.bbox.y);
+        assert_eq!(seeds[k], k - k % 4);
+    }
+
+    let refused = |change: &dyn Fn(&mut crate::model::TextSpan)| {
+        let mut spans = spans.clone();
+        change(&mut spans[5]);
+        rows_set_apart(&spans, &idx).is_none()
+    };
+    assert!(refused(&|s| s.text_rise = 2.0), "a raised run");
+    assert!(refused(&|s| s.font_size = 6.0), "a run of another size");
+    assert!(refused(&|s| s.bbox.x -= 65.0), "a run over its neighbour");
+    assert!(refused(&|s| s.bbox.y += 1.0), "a run into the row above");
+    assert!(refused(&|s| s.rotation_degrees = 90.0), "a turned run");
+    assert!(refused(&|s| s.text = " ".into()), "a blank run");
+}
+
+/// Runs the search moves onto another row are left to it: a radical sign
+/// above the line whose gap it fills, though no box reaches into the row
+/// above, and rows within the snap tolerance whose tops only round apart.
+#[test]
+fn test_rows_close_enough_to_snap_are_searched() {
+    let same = |spans: &[crate::model::TextSpan]| {
+        let idx: Vec<usize> = (0..spans.len()).collect();
+        assert_eq!(snap_rows(spans, &idx), snap_rows_impl(spans, &idx, None));
+    };
+    let mut radical = sized_at("\u{221a}", 100.0, 10.0, 700.0, 12.0);
+    radical.sequence = 1;
+    let mut after = sized_at("2 of them", 110.0, 40.0, 689.0, 11.0);
+    after.sequence = 2;
+    let spans = [
+        sized_at("the root /", 50.0, 50.0, 689.0, 11.0),
+        radical,
+        after,
+    ];
+    let (rows, _) = snap_rows(&spans, &[0, 1, 2]);
+    assert_eq!(rows, [689.0; 3], "the sign is on the line its gap is in");
+    same(&spans);
+    let low = |x: f32, y: f32, h: f32| {
+        let mut s = sized_at("word", x, 30.0, y, h);
+        s.font_size = 2.0;
+        s
+    };
+    same(&[low(0.0, 700.0, 3.000_000_2), low(50.0, 697.0, 3.000_000_2)]);
+    same(&[low(0.0, 1.0e8, 3.5), low(50.0, 99_999_992.0, 8.0)]);
+    let plain = |x: f32, y: f32| sized_at("word", x, 30.0, y, 9.0);
+    same(&[plain(100.0, -0.0), plain(0.0, 0.0), plain(0.0, 14.0)]);
 }

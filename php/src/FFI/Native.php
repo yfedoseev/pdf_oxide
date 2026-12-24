@@ -82,6 +82,20 @@ final class Native
         return $n;
     }
 
+    /**
+     * A string for a `const char *` argument. The library reads one up to its
+     * first NUL, so a string with a NUL inside is refused, not cut there.
+     *
+     * @return ($text is null ? null : string)
+     */
+    public static function text(?string $text): ?string
+    {
+        if ($text !== null && str_contains($text, "\0")) {
+            throw new \PdfOxide\Exceptions\ValidationException('a string argument must not contain a NUL byte');
+        }
+        return $text;
+    }
+
     /** Native memory holding `$bytes`, for a `const uint8_t *` argument. */
     public static function bytes(string $bytes): CData
     {

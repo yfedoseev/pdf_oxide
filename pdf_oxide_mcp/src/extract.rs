@@ -5,7 +5,11 @@ use pdf_oxide::converters::ConversionOptions;
 use pdf_oxide::PdfDocument;
 use serde_json::{json, Value};
 
-pub fn run(args: &Value) -> Result<Value, (i32, String)> {
+use crate::files;
+
+/// MCP `extract` tool. `root`, when the server is limited to a directory, is
+/// that directory, canonical: the input and everything written stay under it.
+pub fn run(args: &Value, root: Option<&Path>) -> Result<Value, (i32, String)> {
     let file_path = args
         .get("file_path")
         .and_then(|v| v.as_str())
@@ -33,6 +37,10 @@ pub fn run(args: &Value) -> Result<Value, (i32, String)> {
         .get("embed_images")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let overwrite = args
+        .get("overwrite")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     // Validate format
     if !matches!(format, "text" | "markdown" | "html" | "structured") {
@@ -56,9 +64,17 @@ pub fn run(args: &Value) -> Result<Value, (i32, String)> {
         },
     };
 
+    let input = files::admit(Path::new(file_path), root)?;
+    let output_name = Path::new(output_path)
+        .file_name()
+        .ok_or((-32602, format!("output_path names no file: {output_path}")))?;
+    let given_dir = Path::new(output_path).parent().unwrap_or(Path::new(""));
+    let output_dir = files::admit(given_dir, root)?;
+    let output = output_dir.join(output_name);
+
     // Open document
     let mut doc =
-        PdfDocument::open(file_path).map_err(|e| (-32603, format!("Failed to open PDF: {e}")))?;
+        PdfDocument::open(&input).map_err(|e| (-32603, format!("Failed to open PDF: {e}")))?;
 
     // Authenticate if password provided
     if let Some(pw) = password {
@@ -89,51 +105,62 @@ pub fn run(args: &Value) -> Result<Value, (i32, String)> {
         }
     }
 
+    if !overwrite {
+        files::refuse_existing(&output)?;
+    } else if fs::canonicalize(&output)
+        .is_ok_and(|p| fs::canonicalize(&input).is_ok_and(|i| i == p))
+    {
+        return Err((-32603, format!("{output_path} is the PDF being read; nothing was written")));
+    }
+
+    // Everything is written to a private directory first and put in place at
+    // the end, so a name already taken is found before anything is replaced.
+    if !output_dir.as_os_str().is_empty() {
+        fs::create_dir_all(&output_dir)
+            .map_err(|e| (-32603, format!("Failed to create output directory: {e}")))?;
+    }
+    let staging = files::Staging::in_dir(&output_dir)
+        .map_err(|e| (-32603, format!("Failed to write to the output directory: {e}")))?;
+    let linked_dir = staging.dir.join("linked");
+    let links_images = include_images && !embed_images;
+    let linked_path = linked_dir.to_str();
+    if links_images && linked_path.is_none() {
+        return Err((-32603, "The output directory's path is not valid Unicode".to_string()));
+    }
+
     // Build conversion options for markdown/html
-    let output_dir = Path::new(output_path)
-        .parent()
-        .unwrap_or(Path::new("."))
-        .to_path_buf();
     let opts = ConversionOptions {
         include_images,
         embed_images,
-        image_output_dir: if !embed_images {
-            Some(output_dir.to_string_lossy().into_owned())
-        } else {
-            None
-        },
+        image_output_dir: linked_path.filter(|_| links_images).map(str::to_string),
         ..Default::default()
     };
 
     // Extract content
-    let content = extract_pages(&mut doc, &page_indices, format, &opts, column_mode)?;
-
-    // Write output
-    if let Some(parent) = Path::new(output_path).parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| (-32603, format!("Failed to create output directory: {e}")))?;
-        }
+    let mut content = extract_pages(&mut doc, &page_indices, format, &opts, column_mode)?;
+    if let Some(staged) = linked_path.filter(|_| links_images) {
+        // The links name the images where they are put, not where they are staged.
+        let placed = match given_dir.to_string_lossy() {
+            dir if dir.is_empty() => String::new(),
+            dir => format!("{dir}/"),
+        };
+        content = content.replace(&format!("{staged}/"), &placed);
     }
-    fs::write(output_path, &content)
+    let staged_content = staging.dir.join("content");
+    fs::write(&staged_content, &content)
         .map_err(|e| (-32603, format!("Failed to write output: {e}")))?;
 
     // Extract images to files if requested
+    let staged_images = staging.dir.join("images");
     let mut images_extracted = 0;
     if images {
-        let img_dir = output_dir.join(
-            Path::new(output_path)
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .as_ref(),
-        );
-        fs::create_dir_all(&img_dir)
-            .map_err(|e| (-32603, format!("Failed to create image directory: {e}")))?;
-
         for &page_idx in &page_indices {
-            match doc.extract_images_to_files(page_idx, &img_dir, None, Some(images_extracted + 1))
-            {
+            match doc.extract_images_to_files(
+                page_idx,
+                &staged_images,
+                None,
+                Some(images_extracted + 1),
+            ) {
                 Ok(refs) => images_extracted += refs.len(),
                 Err(e) => {
                     eprintln!("Warning: image extraction failed for page {}: {e}", page_idx + 1)
@@ -142,7 +169,39 @@ pub fn run(args: &Value) -> Result<Value, (i32, String)> {
         }
     }
 
-    let file_size = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    // Put the files in place, the content last
+    let unreadable = |e: std::io::Error| (-32603, format!("Failed to write images: {e}"));
+    let mut placements = Vec::new();
+    let mut img_dir_to_create = None;
+    for name in files::names_in(&linked_dir).map_err(unreadable)? {
+        placements.push((linked_dir.join(&name), output_dir.join(&name)));
+    }
+    if images {
+        let img_dir = files::admit(
+            &output_dir.join(Path::new(output_path).file_stem().unwrap_or_default()),
+            root,
+        )?;
+        for name in files::names_in(&staged_images).map_err(unreadable)? {
+            placements.push((staged_images.join(&name), img_dir.join(&name)));
+        }
+        img_dir_to_create = Some(img_dir);
+    }
+    placements.push((staged_content, output.clone()));
+    if !overwrite {
+        for (_, to) in &placements {
+            files::refuse_existing(to)?;
+        }
+    }
+    if let Some(img_dir) = img_dir_to_create {
+        fs::create_dir_all(&img_dir)
+            .map_err(|e| (-32603, format!("Failed to create image directory: {e}")))?;
+    }
+    for (staged, to) in &placements {
+        files::place(staged, to, overwrite)
+            .map_err(|e| (-32603, format!("Failed to write {}: {e}", to.display())))?;
+    }
+
+    let file_size = fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
 
     let mut message = format!(
         "Extracted {} page(s) as {} to {} ({} bytes)",
@@ -310,14 +369,15 @@ fn parse_page_ranges(input: &str, page_count: usize) -> Result<Vec<usize>, (i32,
     Ok(pages)
 }
 
-fn open_authed(args: &Value) -> Result<PdfDocument, (i32, String)> {
+fn open_authed(args: &Value, root: Option<&Path>) -> Result<PdfDocument, (i32, String)> {
     let file_path = args
         .get("file_path")
         .and_then(|v| v.as_str())
         .ok_or((-32602, "Missing required parameter: file_path".to_string()))?;
     let password = args.get("password").and_then(|v| v.as_str());
+    let input = files::admit(Path::new(file_path), root)?;
     let doc =
-        PdfDocument::open(file_path).map_err(|e| (-32603, format!("Failed to open PDF: {e}")))?;
+        PdfDocument::open(&input).map_err(|e| (-32603, format!("Failed to open PDF: {e}")))?;
     if let Some(pw) = password {
         let ok = doc
             .authenticate(pw.as_bytes())
@@ -332,8 +392,8 @@ fn open_authed(args: &Value) -> Result<PdfDocument, (i32, String)> {
 /// MCP `classify` tool (#517): cheap per-page text-vs-OCR
 /// classification (no OCR/rasterisation) → JSON `DocumentClassification`
 /// as the text content, so an agent can branch on `pages_needing_ocr`.
-pub fn classify(args: &Value) -> Result<Value, (i32, String)> {
-    let doc = open_authed(args)?;
+pub fn classify(args: &Value, root: Option<&Path>) -> Result<Value, (i32, String)> {
+    let doc = open_authed(args, root)?;
     let cls = doc
         .classify_document()
         .map_err(|e| (-32603, format!("classify failed: {e}")))?;
@@ -345,7 +405,7 @@ pub fn classify(args: &Value) -> Result<Value, (i32, String)> {
 /// routing with graceful native fallback (never the opaque OCR error,
 /// #513). `format`: `text` (assembled) or `json` (rich
 /// `PageExtraction[]` with per-region bbox + typed reasons).
-pub fn auto(args: &Value) -> Result<Value, (i32, String)> {
+pub fn auto(args: &Value, root: Option<&Path>) -> Result<Value, (i32, String)> {
     let format = args
         .get("format")
         .and_then(|v| v.as_str())
@@ -353,7 +413,7 @@ pub fn auto(args: &Value) -> Result<Value, (i32, String)> {
     if !matches!(format, "text" | "json") {
         return Err((-32602, format!("Invalid format: {format}. Must be text or json")));
     }
-    let doc = open_authed(args)?;
+    let doc = open_authed(args, root)?;
     let n = doc
         .page_count()
         .map_err(|e| (-32603, format!("page_count failed: {e}")))?;
@@ -449,7 +509,7 @@ mod tests {
             "format": "text"
         });
 
-        let result = run(&args).expect("extract should succeed");
+        let result = run(&args, None).expect("extract should succeed");
         assert!(result["content"][0]["text"]
             .as_str()
             .unwrap()
@@ -471,7 +531,7 @@ mod tests {
             "format": "structured"
         });
 
-        run(&args).expect("structured extract should succeed");
+        run(&args, None).expect("structured extract should succeed");
         assert!(out.exists());
         let written = std::fs::read_to_string(&out).unwrap();
         let parsed: Value = serde_json::from_str(&written).expect("output is valid JSON");
@@ -501,7 +561,7 @@ mod tests {
             "output_path": out.to_str().unwrap(),
             "format": "bogus"
         });
-        assert!(run(&args).is_err(), "unknown format must be rejected");
+        assert!(run(&args, None).is_err(), "unknown format must be rejected");
     }
 
     #[test]
@@ -515,7 +575,7 @@ mod tests {
             "format": "structured",
             "column_mode": "sideways"
         });
-        assert!(run(&args).is_err(), "unknown column_mode must be rejected");
+        assert!(run(&args, None).is_err(), "unknown column_mode must be rejected");
     }
 
     #[test]
@@ -531,7 +591,7 @@ mod tests {
             "format": "structured",
             "column_mode": "single"
         });
-        run(&args).expect("structured extract with column_mode=single should succeed");
+        run(&args, None).expect("structured extract with column_mode=single should succeed");
         let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
         let pages = parsed["pages"].as_array().expect("pages array");
         for page in pages {
@@ -556,7 +616,7 @@ mod tests {
             "format": "markdown"
         });
 
-        let result = run(&args).expect("extract should succeed");
+        let result = run(&args, None).expect("extract should succeed");
         assert!(result["content"][0]["text"]
             .as_str()
             .unwrap()
@@ -576,7 +636,7 @@ mod tests {
             "format": "html"
         });
 
-        let result = run(&args).expect("extract should succeed");
+        let result = run(&args, None).expect("extract should succeed");
         assert!(result["content"][0]["text"]
             .as_str()
             .unwrap()
@@ -595,7 +655,7 @@ mod tests {
             "output_path": out.to_str().unwrap()
         });
 
-        let result = run(&args).expect("extract should succeed");
+        let result = run(&args, None).expect("extract should succeed");
         assert!(result["content"][0]["text"]
             .as_str()
             .unwrap()
@@ -622,7 +682,7 @@ mod tests {
         let least = (0..3)
             .map(|_| {
                 let started = std::time::Instant::now();
-                let err = run(&args).unwrap_err();
+                let err = run(&args, None).unwrap_err();
                 assert!(err.1.contains("out of range"), "{err:?}");
                 started.elapsed()
             })
@@ -646,7 +706,7 @@ mod tests {
             "pages": "999"
         });
 
-        let err = run(&args).unwrap_err();
+        let err = run(&args, None).unwrap_err();
         assert_eq!(err.0, -32602);
         assert!(err.1.contains("out of range"));
     }
@@ -662,7 +722,7 @@ mod tests {
             "output_path": out.to_str().unwrap()
         });
 
-        run(&args).expect("should create nested dirs");
+        run(&args, None).expect("should create nested dirs");
         assert!(out.exists());
     }
 
@@ -676,7 +736,7 @@ mod tests {
             "output_path": out.to_str().unwrap()
         });
 
-        let err = run(&args).unwrap_err();
+        let err = run(&args, None).unwrap_err();
         assert_eq!(err.0, -32603);
         assert!(err.1.contains("Failed to open PDF"));
     }
@@ -693,7 +753,7 @@ mod tests {
             "format": "csv"
         });
 
-        let err = run(&args).unwrap_err();
+        let err = run(&args, None).unwrap_err();
         assert_eq!(err.0, -32602);
         assert!(err.1.contains("csv"));
     }
@@ -701,7 +761,7 @@ mod tests {
     #[test]
     fn test_missing_file_path() {
         let args = json!({ "output_path": "/tmp/out.txt" });
-        let err = run(&args).unwrap_err();
+        let err = run(&args, None).unwrap_err();
         assert_eq!(err.0, -32602);
         assert!(err.1.contains("file_path"));
     }
@@ -709,7 +769,7 @@ mod tests {
     #[test]
     fn test_missing_output_path() {
         let args = json!({ "file_path": "test.pdf" });
-        let err = run(&args).unwrap_err();
+        let err = run(&args, None).unwrap_err();
         assert_eq!(err.0, -32602);
         assert!(err.1.contains("output_path"));
     }
@@ -774,11 +834,12 @@ mod tests {
                 "file_path": pdf.to_str().unwrap(),
                 "output_path": out.to_str().unwrap(),
                 "format": "markdown",
+                "overwrite": true,
             });
             args.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            run(&args).unwrap();
+            run(&args, None).unwrap();
             fs::read_to_string(&out).unwrap()
         };
         let with = markdown(json!({ "include_images": true }));
@@ -811,12 +872,242 @@ mod tests {
                 stream("", b"BT /F1 12 Tf 72 720 Td (omega) Tj ET"),
             ],
         );
-        let resp = auto(&json!({ "file_path": pdf.to_str().unwrap(), "pages": "2" })).unwrap();
+        let resp =
+            auto(&json!({ "file_path": pdf.to_str().unwrap(), "pages": "2" }), None).unwrap();
         let text = resp["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("omega") && !text.contains("alpha"), "{text:?}");
-        let err = auto(&json!({ "file_path": pdf.to_str().unwrap(), "pages": "1-100000000" }))
-            .unwrap_err();
+        let err =
+            auto(&json!({ "file_path": pdf.to_str().unwrap(), "pages": "1-100000000" }), None)
+                .unwrap_err();
         assert_eq!(err.0, -32602, "{err:?}");
+    }
+
+    /// A one-page PDF holding one image, in `dir`.
+    fn pdf_with_an_image(dir: &Path) -> PathBuf {
+        synthetic_pdf(
+            dir,
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                  /Resources << /XObject << /Im0 5 0 R >> >> >>"
+                    .to_vec(),
+                stream("", b"q 200 0 0 200 100 400 cm /Im0 Do Q"),
+                stream(
+                    "/Type /XObject /Subtype /Image /Width 48 /Height 48 \
+                     /ColorSpace /DeviceGray /BitsPerComponent 8",
+                    &[0x80; 48 * 48],
+                ),
+            ],
+        )
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        files::names_in(dir)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// `output_path` may come from what a document says: a file that is
+    /// there is replaced only when the call says so.
+    #[test]
+    fn test_an_existing_output_is_refused_without_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = pdf_with_an_image(dir.path());
+        let out = dir.path().join("notes.txt");
+        fs::write(&out, "mine").unwrap();
+        let mut args = json!({
+            "file_path": pdf.to_str().unwrap(),
+            "output_path": out.to_str().unwrap(),
+        });
+        let err = run(&args, None).unwrap_err();
+        assert_eq!(err.0, -32603, "the model sees the refusal");
+        assert!(err.1.contains("notes.txt") && err.1.contains("overwrite"), "{}", err.1);
+        assert_eq!(fs::read_to_string(&out).unwrap(), "mine");
+
+        args["overwrite"] = json!(true);
+        run(&args, None).unwrap();
+        assert_ne!(fs::read_to_string(&out).unwrap(), "mine");
+        assert_eq!(names(dir.path()), ["notes.txt", "synthetic.pdf"]);
+    }
+
+    #[test]
+    fn test_the_pdf_being_read_is_never_the_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = pdf_with_an_image(dir.path());
+        let before = fs::read(&pdf).unwrap();
+        let args = json!({
+            "file_path": pdf.to_str().unwrap(),
+            "output_path": pdf.to_str().unwrap(),
+            "overwrite": true,
+        });
+        assert!(run(&args, None).is_err());
+        assert_eq!(fs::read(&pdf).unwrap(), before);
+    }
+
+    /// The images written beside the output, in its folder or in the one
+    /// named after it, are held to the same rule, before anything is written.
+    #[test]
+    fn test_an_existing_image_is_refused_without_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = pdf_with_an_image(dir.path());
+        let cases = [
+            (
+                "linked.md",
+                json!({ "include_images": true, "embed_images": false }),
+                "page1_1.png",
+            ),
+            ("saved.md", json!({ "images": true }), "saved/img_001.png"),
+        ];
+        for (name, extra, image) in cases {
+            let out = dir.path().join(name);
+            let image = dir.path().join(image);
+            fs::create_dir_all(image.parent().unwrap()).unwrap();
+            fs::write(&image, "mine").unwrap();
+            let mut args = json!({
+                "file_path": pdf.to_str().unwrap(),
+                "output_path": out.to_str().unwrap(),
+                "format": "markdown",
+            });
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let err = run(&args, None).unwrap_err();
+            assert!(err.1.contains("already exists"), "{}", err.1);
+            assert_eq!(fs::read_to_string(&image).unwrap(), "mine");
+            assert!(!out.exists(), "{name} was written although its image was not");
+
+            args["overwrite"] = json!(true);
+            run(&args, None).unwrap();
+            assert!(fs::read(&image).unwrap().starts_with(b"\x89PNG"));
+            assert!(out.exists());
+        }
+        assert_eq!(
+            names(dir.path()),
+            [
+                "linked.md",
+                "page1_1.png",
+                "saved",
+                "saved.md",
+                "synthetic.pdf"
+            ],
+            "nothing else is left behind"
+        );
+    }
+
+    /// The linked images are named where they are, not where they were staged.
+    #[test]
+    fn test_linked_images_are_named_beside_the_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = pdf_with_an_image(dir.path());
+        for (format, name) in [("markdown", "a/out.md"), ("html", "b/out.html")] {
+            let out = dir.path().join(name);
+            let args = json!({
+                "file_path": pdf.to_str().unwrap(),
+                "output_path": out.to_str().unwrap(),
+                "format": format,
+                "include_images": true,
+                "embed_images": false,
+            });
+            run(&args, None).unwrap();
+            let image = format!("{}/page1_1.png", out.parent().unwrap().display());
+            let content = fs::read_to_string(&out).unwrap();
+            assert!(content.contains(&image), "{image} is not linked: {content}");
+            assert!(!content.contains("linked/"), "{content}");
+            assert!(Path::new(&image).exists());
+        }
+    }
+
+    /// With a root, what is read and written stays under it, however the
+    /// path is spelled.
+    #[test]
+    fn test_a_root_holds_every_path_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let outside = pdf_with_an_image(dir.path());
+        let inside = pdf_with_an_image(&root);
+        let at = |file: &Path, out: &Path| {
+            let args = json!({
+                "file_path": file.to_str().unwrap(),
+                "output_path": out.to_str().unwrap(),
+            });
+            run(&args, Some(&root))
+        };
+
+        at(&inside, &root.join("new/deep/out.txt")).unwrap();
+        assert!(root.join("new/deep/out.txt").exists());
+        at(&inside, &root.join("new/../up.txt")).unwrap();
+        assert!(root.join("up.txt").exists());
+
+        for out in [
+            dir.path().join("out.txt"),
+            root.join("../out.txt"),
+            root.join("absent/../../out.txt"),
+        ] {
+            let err = at(&inside, &out).unwrap_err();
+            assert!(err.1.contains("outside the directory"), "{}: {}", out.display(), err.1);
+        }
+        assert!(!dir.path().join("out.txt").exists());
+
+        // The same words whether or not the file is there.
+        let absent = dir.path().join("absent.pdf");
+        for file in [&outside, &absent] {
+            let err = at(file, &root.join("never.txt")).unwrap_err();
+            assert!(err.1.contains("outside the directory"), "{}", err.1);
+            let args = json!({ "file_path": file.to_str().unwrap() });
+            assert!(classify(&args, Some(&root)).is_err());
+            assert!(auto(&args, Some(&root)).is_err());
+        }
+        let args = json!({ "file_path": inside.to_str().unwrap() });
+        assert!(classify(&args, Some(&root)).is_ok());
+    }
+
+    /// A link under the root is followed before it is judged, and one at the
+    /// output is replaced, never written through.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_root_is_not_left_through_a_link() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let root = root.canonicalize().unwrap();
+        let pdf = pdf_with_an_image(&root);
+        let secret = pdf_with_an_image(&outside);
+        symlink(&outside, root.join("folder")).unwrap();
+        symlink(outside.join("absent"), root.join("dangling")).unwrap();
+        symlink(&secret, root.join("secret.pdf")).unwrap();
+        let at = |file: &Path, out: &str, extra: Value| {
+            let mut args = json!({
+                "file_path": file.to_str().unwrap(),
+                "output_path": root.join(out).to_str().unwrap(),
+                "overwrite": true,
+            });
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            run(&args, Some(&root))
+        };
+
+        assert!(at(&pdf, "folder/out.txt", json!({})).is_err());
+        assert!(at(&pdf, "dangling/out.txt", json!({})).is_err());
+        assert!(at(&root.join("secret.pdf"), "out.txt", json!({})).is_err());
+        // The images of `folder.txt` go to `folder`, which leads outside.
+        assert!(at(&pdf, "folder.txt", json!({ "images": true })).is_err());
+        assert_eq!(names(&outside), ["synthetic.pdf"]);
+
+        fs::write(outside.join("theirs"), "mine").unwrap();
+        symlink(outside.join("theirs"), root.join("out.txt")).unwrap();
+        at(&pdf, "out.txt", json!({})).unwrap();
+        assert_eq!(fs::read_to_string(outside.join("theirs")).unwrap(), "mine");
+        assert!(root.join("out.txt").symlink_metadata().unwrap().is_file());
     }
 }
 

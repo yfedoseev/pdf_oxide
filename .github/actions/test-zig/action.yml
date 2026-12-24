@@ -6,10 +6,35 @@ description: >
 runs:
   using: composite
   steps:
+    # The setup action tries the community mirrors in random order, waits
+    # minutes for each one that does not answer, and after such a wait may not
+    # end at all. It is given one that answers for both files it reads: a
+    # mirror can serve the signature and not the archive. With none found it
+    # goes through the mirrors itself. It checks the signature either way.
+    - name: Find a Zig mirror that answers
+      id: mirror
+      shell: bash
+      run: |
+        answers() {
+          curl -fsSL --connect-timeout 5 --max-time 20 --range 0-99 -o /dev/null "$1?source=pdf-oxide-ci"
+        }
+        list="$(curl -fsS --connect-timeout 5 --max-time 15 https://ziglang.org/download/community-mirrors.txt || true)"
+        for mirror in $(printf '%s\n' "$list" | sort -R); do
+          archive="$mirror/zig-x86_64-linux-0.17.1.tar.xz"
+          if answers "$archive.minisig" && answers "$archive"; then
+            echo "Using $mirror"
+            echo "url=$mirror" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "$mirror does not answer"
+        done
+        echo "No mirror answered; the setup action looks for one itself."
+
     - name: Set up Zig (pinned — pre-1.0 API drift)
       uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
       with:
         version: 0.17.1
+        mirror: ${{ steps.mirror.outputs.url }}
 
     - name: Format check (zig fmt)
       working-directory: zig

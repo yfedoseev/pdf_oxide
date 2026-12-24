@@ -82,10 +82,67 @@ pub fn tst_info(hash: ImprintHash, stamped: &[u8]) -> Vec<u8> {
     seq(&c)
 }
 
+/// `cert_der` made a time-stamping certificate: with the critical extended key
+/// usage `id-kp-timeStamping` alone (RFC 3161 §2.3). Its issuer's signature no
+/// longer holds, which no test here asks about.
+pub fn time_stamping(cert_der: &[u8]) -> Vec<u8> {
+    let parts = |c: &[u8]| -> Vec<(u8, Vec<u8>)> {
+        let mut rest = c;
+        let mut out = Vec::new();
+        while !rest.is_empty() {
+            let (n, head) = match rest[1] {
+                n if n < 0x80 => (n as usize, 2),
+                n => {
+                    let k = (n & 0x7F) as usize;
+                    (rest[2..2 + k].iter().fold(0, |a, &b| a << 8 | b as usize), 2 + k)
+                },
+            };
+            out.push((rest[0], rest[head..head + n].to_vec()));
+            rest = &rest[head + n..];
+        }
+        out
+    };
+    const OID_EKU: &[u8] = &[0x55, 0x1D, 0x25];
+    const OID_KP_TIME_STAMPING: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08];
+    let mut usage = oid(OID_EKU);
+    usage.extend_from_slice(&[0x01, 0x01, 0xFF]);
+    usage.extend(tag(0x04, &seq(&oid(OID_KP_TIME_STAMPING))));
+
+    let mut cert = parts(&parts(cert_der)[0].1);
+    let mut tbs = parts(&cert[0].1);
+    let mut extensions = Vec::new();
+    if let Some(at) = tbs.iter().position(|p| p.0 == 0xA3) {
+        for (t, c) in parts(&parts(&tbs.remove(at).1)[0].1) {
+            if !c.starts_with(&oid(OID_EKU)) {
+                extensions.extend(tag(t, &c));
+            }
+        }
+    }
+    extensions.extend(seq(&usage));
+    tbs.push((0xA3, seq(&extensions)));
+    // Extensions are a version 3 certificate's.
+    tbs.retain(|p| p.0 != 0xA0);
+    tbs.insert(0, (0xA0, vec![0x02, 0x01, 0x02]));
+    let join = |p: &[(u8, Vec<u8>)]| p.iter().flat_map(|(t, c)| tag(*t, c)).collect::<Vec<_>>();
+    cert[0].1 = join(&tbs);
+    seq(&join(&cert))
+}
+
+/// A TimeStampToken signed by a time-stamping authority: [`signed_token_by`]
+/// with `cert_der` made [`time_stamping`].
+pub fn signed_token(
+    cert_der: &[u8],
+    key_pkcs8: &[u8],
+    econtent_type: &[u8],
+    tst_info: &[u8],
+) -> Vec<u8> {
+    signed_token_by(&time_stamping(cert_der), key_pkcs8, econtent_type, tst_info)
+}
+
 /// A TimeStampToken: SignedData signed by `key_pkcs8`/`cert_der` over
 /// `tst_info`, whose encapsulated content type is `econtent_type` (the
 /// content octets of an OID; [`OID_CT_TSTINFO`] for a real token).
-pub fn signed_token(
+pub fn signed_token_by(
     cert_der: &[u8],
     key_pkcs8: &[u8],
     econtent_type: &[u8],

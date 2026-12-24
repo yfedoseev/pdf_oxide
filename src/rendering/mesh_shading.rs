@@ -411,7 +411,9 @@ fn decode_type5_stream(data: &[u8], p: &MeshParams, max_tris: usize) -> Vec<[Raw
 
     loop {
         // Read a full row; a short final row ends the mesh.
-        let mut row = Vec::with_capacity(vpr);
+        // A vertex takes at least one byte, so the data bounds the row whatever
+        // `/VerticesPerRow` says.
+        let mut row = Vec::with_capacity(vpr.min(reader.remaining() / 8));
         for _ in 0..vpr {
             match p.read_vertex(&mut reader) {
                 Some(v) => row.push(v),

@@ -84,7 +84,8 @@ impl PdfXLevel {
         matches!(self, Self::X5g | Self::X5pg)
     }
 
-    /// Get the GTS_PDFXVersion value for the Info dictionary.
+    /// The name of the level. It is the Info dictionary's GTS_PDFXVersion too,
+    /// but for PDF/X-1a:2001, whose version is `PDF/X-1:2001`.
     pub fn gts_pdfx_version(&self) -> &'static str {
         match self {
             Self::X1a2001 => "PDF/X-1a:2001",
@@ -97,6 +98,23 @@ impl PdfXLevel {
             Self::X5n => "PDF/X-5n",
             Self::X5pg => "PDF/X-5pg",
             Self::X6 => "PDF/X-6",
+        }
+    }
+
+    /// Whether the XMP metadata identifies a file of this level, as from
+    /// PDF/X-4 on; the Info dictionary does before.
+    pub(crate) fn is_identified_in_xmp(&self) -> bool {
+        self.info_identification().is_none()
+    }
+
+    /// The Info dictionary's `/GTS_PDFXVersion` of a file of this level, and
+    /// its `/GTS_PDFXConformance` where the level has one: PDF/X-1a:2001
+    /// alone, a conformance level of PDF/X-1:2001. `None` from PDF/X-4 on.
+    pub(crate) fn info_identification(&self) -> Option<(&'static str, Option<&'static str>)> {
+        match self {
+            Self::X1a2001 => Some(("PDF/X-1:2001", Some("PDF/X-1a:2001"))),
+            Self::X1a2003 | Self::X32002 | Self::X32003 => Some((self.gts_pdfx_version(), None)),
+            Self::X4 | Self::X4p | Self::X5g | Self::X5n | Self::X5pg | Self::X6 => None,
         }
     }
 
@@ -179,9 +197,9 @@ pub enum XErrorCode {
     XmpMetadataMissing,
     /// XMP metadata invalid or incomplete
     XmpMetadataInvalid,
-    /// GTS_PDFXVersion key missing
+    /// GTS_PDFXVersion key missing, or not the one of the level
     GtsPdfxVersionMissing,
-    /// GTS_PDFXConformance key missing (for X-1a, X-3)
+    /// GTS_PDFXConformance key missing or wrong (PDF/X-1a:2001 alone has it)
     GtsPdfxConformanceMissing,
 
     // Box errors

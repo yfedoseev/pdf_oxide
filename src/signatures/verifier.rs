@@ -693,11 +693,17 @@ fn gap_is_the_contents_string(pdf_data: &[u8], byte_range: &[i64; 4]) -> bool {
     else {
         return false;
     };
-    let Some(gap) = pdf_data.get(start..end) else {
-        return false;
-    };
+    pdf_data.get(start..end).is_some_and(is_hex_string)
+}
+
+/// Whether `gap` is one hex string, delimiters included, and nothing more.
+/// White space inside the string is ignored (§7.3.4.3); outside it, it would
+/// be bytes nothing signed.
+pub(super) fn is_hex_string(gap: &[u8]) -> bool {
     match gap {
-        [b'<', hex @ .., b'>'] => hex.iter().all(u8::is_ascii_hexdigit),
+        [b'<', hex @ .., b'>'] => hex
+            .iter()
+            .all(|&b| b.is_ascii_hexdigit() || crate::lexer::is_pdf_whitespace(b)),
         _ => false,
     }
 }
@@ -715,6 +721,11 @@ fn gap_holds_these_contents(pdf_data: &[u8], byte_range: &[i64; 4], contents: &[
         return false;
     };
     let digit = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+    let hex: Vec<u8> = hex
+        .iter()
+        .copied()
+        .filter(|&b| !crate::lexer::is_pdf_whitespace(b))
+        .collect();
     let decoded: Vec<u8> = hex
         .chunks(2)
         .map(|pair| digit(pair[0]) << 4 | pair.get(1).map_or(0, |&c| digit(c)))

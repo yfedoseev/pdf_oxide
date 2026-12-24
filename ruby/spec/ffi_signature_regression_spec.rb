@@ -264,8 +264,8 @@ RSpec.describe 'FFI input lengths match the C interface' do
   # An input length the C interface declares as int32_t, declared size_t
   # here, is passed with the wrong width; a longer input then reaches the
   # library as a different length.
-  header = File.read(File.expand_path('../../include/pdf_oxide_c/pdf_oxide.h', __dir__))
-  bindings = File.read(File.expand_path('../lib/pdf_oxide/ffi/bindings.rb', __dir__))
+  header = File.read(File.expand_path('../../include/pdf_oxide_c/pdf_oxide.h', __dir__), encoding: 'UTF-8')
+  bindings = File.read(File.expand_path('../lib/pdf_oxide/ffi/bindings.rb', __dir__), encoding: 'UTF-8')
 
   %w[pdf_certificate_load_from_bytes pdf_from_image_bytes].each do |name|
     it "#{name} declares its length with the header's width" do
@@ -273,5 +273,37 @@ RSpec.describe 'FFI input lengths match the C interface' do
       declared = bindings[/attach_function :#{name}, %i\[([^\]]*)\]/, 1]
       expect(declared.split[1]).to eq('int32')
     end
+  end
+end
+
+RSpec.describe 'FFI declarations match the C interface' do
+  # A wrong declaration is silent until its first caller passes a number
+  # where the library reads a pointer, so every one is compared.
+  c_kind = lambda do |type|
+    next :pointer if type.include?('*')
+
+    { 'int32_t' => :int32, 'uint32_t' => :uint32, 'int64_t' => :int64, 'uint64_t' => :uint64, 'uint8_t' => :uint8,
+      'uintptr_t' => :size_t, 'size_t' => :size_t, 'bool' => :bool, 'float' => :float, 'double' => :double,
+      'void' => :void }.fetch(type[/\w+/])
+  end
+  header = File.read(File.expand_path('../../include/pdf_oxide_c/pdf_oxide.h', __dir__), encoding: 'UTF-8')
+               .gsub(%r{/\*.*?\*/}m, '').gsub(%r{//.*}, '')
+  functions = header.scan(/^((?:const )?\w+ \*?)(\w+)\(([^)]*)\);/).to_h do |ret, name, args|
+    [name, [args.strip == 'void' ? [] : args.split(',').map { |arg| c_kind.call(arg.strip.sub(/\w+\z/, '').sub(/\Aconst /, '')) },
+            c_kind.call(ret.sub(/\Aconst /, ''))]]
+  end
+  bindings = File.read(File.expand_path('../lib/pdf_oxide/ffi/bindings.rb', __dir__), encoding: 'UTF-8').gsub(/#(?!\{).*/, '')
+  declared = bindings.scan(/attach_function :(\w+),\s*(?:%i)?\[([^\]]*)\],\s*:(\w+)/).map do |name, args, ret|
+    [name, [args.scan(/\w+/).map { |type| type == 'string' ? :pointer : type.to_sym }, ret.to_sym]]
+  end
+
+  it 'finds the declarations' do
+    expect(declared.length).to be > 300
+    expect(functions.length).to be > 300
+  end
+
+  it 'each has the types of the header' do
+    wrong = declared.reject { |name, signature| !functions.key?(name) || functions[name] == signature }
+    expect(wrong.map(&:first)).to eq([])
   end
 end

@@ -48,4 +48,4 @@ jobs:
           path-to-document: 'https://github.com/yfedoseev/pdf_oxide/blob/main/CLA.md'
           branch: 'cla-signatures'
           # Maintainer + bots never need to sign.
-          allowlist: 'yfedoseev,dependabot[bot],github-actions[bot],bot*'
+          allowlist: 'yfedoseev,dependabot[bot],github-actions[bot]'

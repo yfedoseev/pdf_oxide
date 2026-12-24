@@ -7,6 +7,7 @@ namespace PdfOxide\FFI\Bindings;
 use FFI;
 use FFI\CData;
 use PdfOxide\FFI\ErrorHandler;
+use PdfOxide\FFI\Native;
 use PdfOxide\FFI\StringMarshaller;
 
 /**
@@ -156,7 +157,7 @@ trait DocumentBindings
     public function pdfDocumentReadJson(CData $handle, string $name, int $pageIndex, ?string $arg): string
     {
         $errorCode = $this->ffi->new('int');
-        $json = $this->ffi->pdf_document_read_json($handle, $name, $pageIndex, $arg, FFI::addr($errorCode));
+        $json = $this->ffi->pdf_document_read_json($handle, Native::text($name), $pageIndex, Native::text($arg), FFI::addr($errorCode));
         ErrorHandler::check($errorCode->cdata, 'pdf_document_read_json', ['read' => $name]);
         return StringMarshaller::fromCString($json);
     }

@@ -89,7 +89,7 @@ namespace PdfOxide.Internal
         /// </summary>
         /// <param name="s">UTF-8 null-terminated string pointer.</param>
         /// <returns>Allocated string pointer (must be freed with FreeString).</returns>
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial IntPtr AllocString(
             string s);

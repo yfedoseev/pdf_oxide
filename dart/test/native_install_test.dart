@@ -121,11 +121,26 @@ class _Release {
       File(manifest).writeAsStringSync(jsonEncode(m));
 }
 
+/// Copy what a consumer of this package gets of it to [to].
+void _copyPackage(String to) {
+  Directory(to).createSync(recursive: true);
+  File('$_packageDir/pubspec.yaml').copySync('$to/pubspec.yaml');
+  for (final part in ['lib', 'bin']) {
+    final files = Directory('$_packageDir/$part').listSync(recursive: true);
+    for (final file in files.whereType<File>()) {
+      final copy = '$to${file.path.substring(_packageDir.length)}';
+      File(copy).parent.createSync(recursive: true);
+      file.copySync(copy);
+    }
+  }
+}
+
 void main() {
   late Directory tmp;
   late _Release release;
   late String consumer;
   late String cacheDir;
+  late String checkout;
 
   final builtLibrary = _builtLibrary();
   final skip = builtLibrary == null
@@ -137,6 +152,10 @@ void main() {
     release = _Release('${tmp.path}/release');
     cacheDir = '${tmp.path}/cache';
     consumer = '${tmp.path}/consumer';
+    // The package in a checkout with nothing built in it: the loader looks in
+    // the checkout the package is in, and this one may hold a build.
+    checkout = '${tmp.path}/checkout';
+    _copyPackage('$checkout/dart');
     Directory('$consumer/bin').createSync(recursive: true);
     File('$consumer/pubspec.yaml').writeAsStringSync('''
 name: consumer
@@ -145,7 +164,7 @@ environment:
   sdk: ^3.8.0
 dependencies:
   pdf_oxide:
-    path: $_packageDir
+    path: $checkout/dart
 ''');
     File('$consumer/bin/use.dart').writeAsStringSync('''
 import 'package:pdf_oxide/pdf_oxide.dart';
@@ -245,6 +264,31 @@ void main() {
       expect(r.exitCode, isNot(0), reason: _out(r));
       expect(_out(r), contains('v0.0.1'));
       expect(File(installedLibrary()).existsSync(), isFalse);
+    },
+    skip: skip,
+  );
+
+  test('test_a_library_in_the_current_directory_is_not_loaded', () async {
+    // `use` runs in the consumer's directory.
+    for (final dir in [consumer, tmp.path]) {
+      File('$dir/target/release/$_libName')
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync('planted');
+    }
+    final u = await use();
+    expect(u.exitCode, isNot(0), reason: _out(u));
+    expect(_out(u), contains('dart run pdf_oxide:install'));
+  });
+
+  test(
+    'test_the_library_built_in_the_checkout_of_the_package_is_loaded',
+    () async {
+      final built = File('$checkout/target/release/$_libName')
+        ..parent.createSync(recursive: true);
+      File(builtLibrary!).copySync(built.path);
+      final u = await use();
+      expect(u.exitCode, 0, reason: _out(u));
+      expect(u.stdout, contains('loaded'));
     },
     skip: skip,
   );

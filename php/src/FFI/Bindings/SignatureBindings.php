@@ -7,6 +7,7 @@ namespace PdfOxide\FFI\Bindings;
 use FFI;
 use FFI\CData;
 use PdfOxide\FFI\ErrorHandler;
+use PdfOxide\FFI\Native;
 use PdfOxide\FFI\StringMarshaller;
 
 /**
@@ -229,9 +230,9 @@ trait SignatureBindings
                 $this->ffi->cast('uint8_t*', $pdfBuf),
                 $pdfLen,
                 $certificateHandle,
-                $fieldName,
-                $reason,
-                $location,
+                Native::text($fieldName),
+                Native::text($reason),
+                Native::text($location),
                 FFI::addr($outLen),
                 FFI::addr($errorCode)
             );

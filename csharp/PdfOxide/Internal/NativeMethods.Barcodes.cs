@@ -27,7 +27,7 @@ namespace PdfOxide.Internal
         /// <param name="size">Image size in pixels.</param>
         /// <param name="errorCode">Output parameter for error code.</param>
         /// <returns>Barcode image handle, or null on error.</returns>
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial NativeHandle pdf_generate_qr_code(
             string data,
@@ -47,7 +47,7 @@ namespace PdfOxide.Internal
         // IntPtr handles (no SafeHandle) and EntryPoint overrides so these
         // coexist with the existing barcode entries above that have
         // divergent legacy signatures.
-        [LibraryImport(LibName, EntryPoint = "pdf_generate_barcode", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "pdf_generate_barcode", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial IntPtr PdfGenerateBarcode(string data, int format, int sizePx, out int errorCode);
 
@@ -71,7 +71,7 @@ namespace PdfOxide.Internal
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial IntPtr PdfBarcodeGetSvg(IntPtr handle, int sizePx, out int errorCode);
 
-        [LibraryImport(LibName, EntryPoint = "pdf_generate_qr_code", StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, EntryPoint = "pdf_generate_qr_code", StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial IntPtr PdfGenerateQrCode(string data, int errorCorrection, int sizePx, out int errorCode);
 
@@ -83,7 +83,7 @@ namespace PdfOxide.Internal
 
         // --- Barcode functions used by BarcodesManager ---
 
-        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+        [LibraryImport(LibName, StringMarshalling = StringMarshalling.Custom, StringMarshallingCustomType = typeof(CStringMarshaller))]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static partial NativeHandle pdf_generate_barcode(
             string data,

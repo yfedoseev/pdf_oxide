@@ -31,6 +31,51 @@ static RE_URL: LazyLock<Regex> =
 static RE_EMAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})").unwrap());
 
+/// Whether what follows `out` is escaped by the backslashes it ends with.
+fn ends_in_an_escape(out: &str) -> bool {
+    out.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+/// `text`, words the page shows, with what a Markdown reader would act on
+/// written as the characters they are: a `<` that opens a tag, a comment or
+/// an autolink (CommonMark §6.5, §6.6) and a `![`, which loads an image as
+/// soon as it is displayed (§6.4). A page's text is anyone's: passed on
+/// live, it could run a script or call an address. A `<` that ends the run
+/// may be followed by the rest of its tag in the next.
+fn escape_live_markup(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('<') && !text.contains("![") {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let next = chars.peek().copied();
+        let live = match c {
+            '<' => next.is_none_or(|n| n.is_ascii_alphabetic() || matches!(n, '/' | '!' | '?')),
+            '!' => next == Some('['),
+            _ => false,
+        };
+        if live && !ends_in_an_escape(&out) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.into()
+}
+
+/// Add `text` to `out`, where the `!` that ends the one and the `[` that
+/// begins the other stay two characters and open no image.
+fn push_apart_from_a_bang(out: &mut String, text: &str) {
+    if text.starts_with('[') && out.ends_with('!') {
+        out.pop();
+        if !ends_in_an_escape(out) {
+            out.push('\\');
+        }
+        out.push('!');
+    }
+    out.push_str(text);
+}
+
 /// Put `out` at the start of a line before a block-level marker is written
 /// into it.
 ///
@@ -1072,7 +1117,7 @@ impl MarkdownOutputConverter {
         } else {
             (previous.span.bbox.y - current.span.bbox.y).abs()
         };
-        if gap > rhythm.gap_limit(line_height, self.paragraph_gap_ratio)
+        if gap > rhythm.gap_limit(&previous.span, line_height, self.paragraph_gap_ratio)
             || rhythm.indent_opens(&current.span, &previous.span)
             || rhythm.short_title_before_number(&current.span, &previous.span)
         {
@@ -2902,7 +2947,9 @@ impl MarkdownOutputConverter {
                         // into two tokens "1 10".
                         let mut processed_text = String::new();
                         crate::document::PdfDocument::push_span_text(&mut processed_text, span);
-                        let mut text = processed_text.replace('|', "\\|").replace('\n', " ");
+                        let mut text = escape_live_markup(&processed_text)
+                            .replace('|', "\\|")
+                            .replace('\n', " ");
                         // A run inside a link is written as a link, the
                         // whitespace at its edges outside it.
                         // A `|` in the target would end the cell: it is
@@ -2942,7 +2989,7 @@ impl MarkdownOutputConverter {
                                 open_marks.push(Mark::Italic);
                             }
                         }
-                        cell_md.push_str(&text);
+                        push_apart_from_a_bang(&mut cell_md, &text);
                     }
 
                     // Final close: CommonMark forbids whitespace adjacent
@@ -2960,7 +3007,9 @@ impl MarkdownOutputConverter {
 
                     coalesce_adjacent_links(&cell_md)
                 } else {
-                    cell.text.replace('|', "\\|").replace('\n', " ")
+                    escape_live_markup(&cell.text)
+                        .replace('|', "\\|")
+                        .replace('\n', " ")
                 };
 
                 output.push_str(cell_text.trim());
@@ -3227,7 +3276,8 @@ impl MarkdownOutputConverter {
         // token is also present, and vice-versa. When either half is
         // missing the plan is empty and rendering is byte-identical to
         // before. See `detect_footnotes` for the heuristics.
-        let footnote_plan = detect_footnotes(&sorted, heading_base.page_size);
+        let footnote_plan =
+            detect_footnotes(&sorted, heading_base.page_size, write_note_run_markdown);
         // A script attaches to its host with no space, as in the text.
         let attached = super::attached_scripts(&sorted);
 
@@ -4948,6 +4998,11 @@ impl MarkdownOutputConverter {
                     .replace('~', "\\~")
                     .replace('*', "\\*")
             };
+            let escaped = if inline_code || is_code {
+                escaped
+            } else {
+                escape_live_markup(&escaped).into_owned()
+            };
             // §14.8.5.4.3, Table 344: a tagged run declared raised or lowered
             // (BaselineShift) is a superscript or a subscript, as in HTML.
             let escaped = match span.layout.baseline_shift {
@@ -5032,7 +5087,7 @@ impl MarkdownOutputConverter {
             {
                 current_line.pop();
             }
-            current_line.push_str(&escaped);
+            push_apart_from_a_bang(&mut current_line, &escaped);
 
             // A ruby annotation is set off its base's line: what follows
             // continues from the base.
@@ -5467,7 +5522,8 @@ pub(super) struct FootnotePlan {
     /// assembled definition lines (`"[^1]: Smith et al. 2019"`), ordered.
     pub(super) definitions: Vec<String>,
     /// The same definitions as (label, marker as printed, text), in the same
-    /// order, for a surface that writes them in its own syntax.
+    /// order, for a surface that writes them in its own syntax. The text is
+    /// in the syntax of the [`NoteRunWriter`] that wrote it.
     pub(super) definition_items: Vec<(String, String, String)>,
 }
 
@@ -5556,12 +5612,30 @@ fn note_runs_part(prev: &OrderedTextSpan, cur: &OrderedTextSpan) -> bool {
     super::ordered_spans_have_gap(None, prev, cur)
 }
 
+/// Adds a run of a note's text to what is written of the note, escaped for one
+/// output syntax and linked to the run's target, if it has one.
+pub(super) type NoteRunWriter = fn(&mut String, &str, Option<&str>);
+
+/// The [`NoteRunWriter`] of Markdown.
+fn write_note_run_markdown(out: &mut String, text: &str, link: Option<&str>) {
+    let Some(destination) = link.and_then(super::markdown_link_destination) else {
+        push_apart_from_a_bang(out, &escape_live_markup(text));
+        return;
+    };
+    let label = text
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]");
+    let label = escape_live_markup(&label);
+    push_apart_from_a_bang(out, &format!("[{label}]({destination})"));
+}
+
 /// The footnotes of a tagged page, from its structure (ISO 32000-1:2008 Table
 /// 338): each `Note` element a `Reference` in the body cites is a definition,
 /// its `Lbl` its label (a running number when it has none), and the
 /// `Reference` whose text is that label is the marker. The structure is authoritative; nothing is guessed
 /// from position or size.
-fn tagged_footnotes(spans: &[&OrderedTextSpan]) -> FootnotePlan {
+fn tagged_footnotes(spans: &[&OrderedTextSpan], write_run: NoteRunWriter) -> FootnotePlan {
     use std::collections::HashMap;
     let mut plan = FootnotePlan::default();
     // The notes, in reading order: (label, text, span indices, the last run
@@ -5599,21 +5673,7 @@ fn tagged_footnotes(spans: &[&OrderedTextSpan]) -> FootnotePlan {
             }
             entry.3 = Some(i);
             entry.4 = false;
-            // A linked run keeps its link inside the definition.
-            match s
-                .link_uri
-                .as_deref()
-                .and_then(super::markdown_link_destination)
-            {
-                Some(destination) => {
-                    let label = text
-                        .replace('\\', "\\\\")
-                        .replace('[', "\\[")
-                        .replace(']', "\\]");
-                    entry.1.push_str(&format!("[{label}]({destination})"))
-                },
-                None => entry.1.push_str(text),
-            }
+            write_run(&mut entry.1, text, s.link_uri.as_deref());
         }
         entry.2.push(i);
     }
@@ -5768,10 +5828,16 @@ fn adjacent_body_span(spans: &[&OrderedTextSpan], i: usize) -> Option<usize> {
 /// adjacent body span and its baseline raised by > 0.1× that body font;
 /// the definition band is the bottom 18% of the page's baseline range and
 /// its leading span must be < 0.92× the body font.
-pub(super) fn detect_footnotes(spans: &[&OrderedTextSpan], base_font_size: f32) -> FootnotePlan {
+///
+/// `write_run` writes the notes' text in the syntax of the surface it is for.
+pub(super) fn detect_footnotes(
+    spans: &[&OrderedTextSpan],
+    base_font_size: f32,
+    write_run: NoteRunWriter,
+) -> FootnotePlan {
     use std::collections::{HashMap, HashSet};
     if spans.iter().any(|s| s.layout.note.is_some()) {
-        let plan = tagged_footnotes(spans);
+        let plan = tagged_footnotes(spans, write_run);
         if !plan.definitions.is_empty() {
             return plan;
         }
@@ -5948,7 +6014,7 @@ pub(super) fn detect_footnotes(spans: &[&OrderedTextSpan], base_font_size: f32) 
             if spaced && !text.ends_with(' ') {
                 text.push(' ');
             }
-            text.push_str(t);
+            write_run(&mut text, t, None);
             before_prev = prev_run.map(|p| super::RunEnd::of(&p.span));
             prev_run = Some(ord);
         }
@@ -6312,13 +6378,24 @@ const MONO_SENTINEL: char = '\u{0}';
 fn merge_header_rows(table: &Table, header_rows: usize) -> Table {
     let (placed, width) = table.placements();
     let mut columns: Vec<Vec<String>> = vec![Vec::new(); width.max(table.col_count)];
+    /// How many bytes one header may repeat over the columns its cells span.
+    const REPEATED_HEADER_BYTES: usize = 64 * 1024;
+    let mut allowance = REPEATED_HEADER_BYTES;
     for row in placed.iter().take(header_rows) {
         for &(col, cell) in row {
             let text = cell.text.trim();
             if text.is_empty() {
                 continue;
             }
-            let span = cell.colspan.max(1) as usize;
+            let mut span = cell.colspan.max(1) as usize;
+            // Repeated over a wide span, a long text outgrew the file it came
+            // from; past the allowance it is written once.
+            let repeated = text.len().saturating_mul(span - 1);
+            if repeated > allowance {
+                span = 1;
+            } else {
+                allowance -= repeated;
+            }
             for column in columns.iter_mut().skip(col).take(span) {
                 column.push(text.to_string());
             }
@@ -6545,7 +6622,7 @@ fn is_column_gap_in(
         // next column resumes at the same height). Only a ~one-line downward
         // step is an ordinary wrap.
         let y_drop = prev.span.bbox.y - current.span.bbox.y;
-        if y_drop > font_size * 0.5 && y_drop < rhythm.wrap_drop_limit(font_size) {
+        if y_drop > font_size * 0.5 && y_drop < rhythm.wrap_drop_limit(&prev.span, font_size) {
             return false; // ordinary line wrap, not a column boundary
         }
         return true;

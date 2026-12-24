@@ -26,7 +26,7 @@
 //!
 //! ## What this does not assert
 //!
-//! **Not a particular number.** `release-fips.yml` uses 30 days deliberately,
+//! **Not a particular number.** `fips-packages.yml` uses 30 days deliberately,
 //! for post-release debugging, and that is a choice rather than an oversight
 //! even though it makes `pdf_oxide_fips-go` the largest single family at
 //! 35.43 GB. Requiring 7 everywhere would overwrite a decision with a habit.

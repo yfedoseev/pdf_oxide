@@ -85,7 +85,7 @@ runs:
     - name: Install npm dependencies
       working-directory: js
       shell: bash
-      run: npm install --ignore-scripts
+      run: npm ci --ignore-scripts
 
     - name: Build native NAPI addon with node-gyp
       working-directory: js

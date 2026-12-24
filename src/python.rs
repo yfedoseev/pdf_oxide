@@ -3924,7 +3924,10 @@ impl PyPdfDocument {
         Ok(list.into())
     }
 
-    /// Flatten forms.
+    /// Draw the form fields' values into the page content and remove the fields.
+    ///
+    /// The pages change when the document is written: read the result from
+    /// `to_bytes()` or the saved file, not from this object.
     fn flatten_forms(&mut self) -> PyResult<()> {
         self.ensure_open()?;
         let result = (|| -> PyResult<()> {
@@ -8620,7 +8623,7 @@ impl PyFluentPageBuilder {
     /// release routes measurement through the parent builder's
     /// `FontManager`.
     fn measure(&self, text: &str) -> PyResult<f32> {
-        let fm = crate::writer::FontManager::new();
+        let fm = crate::writer::FontManager::base14();
         Ok(fm.text_width(text, &self.current_font, self.current_size))
     }
 

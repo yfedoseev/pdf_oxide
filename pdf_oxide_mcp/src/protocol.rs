@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use std::path::Path;
 
 use crate::extract;
 
@@ -6,7 +7,8 @@ const SERVER_NAME: &str = "pdf-oxide-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
-pub fn handle_message(line: &str) -> Option<String> {
+/// Answer one message. `root` is the directory the server is limited to, if any.
+pub fn handle_message(line: &str, root: Option<&Path>) -> Option<String> {
     let msg: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => {
@@ -29,7 +31,7 @@ pub fn handle_message(line: &str) -> Option<String> {
         "initialize" => handle_initialize(),
         "ping" => Ok(json!({})),
         "tools/list" => handle_tools_list(),
-        "tools/call" => handle_tools_call(&msg),
+        "tools/call" => handle_tools_call(&msg, root),
         _ => Err((-32601, format!("Method not found: {method}"))),
     };
 
@@ -72,7 +74,7 @@ fn handle_tools_list() -> Result<Value, (i32, String)> {
                         },
                         "output_path": {
                             "type": "string",
-                            "description": "Path to write extracted content to"
+                            "description": "Path to write extracted content to. A file already there is an error unless overwrite is true"
                         },
                         "format": {
                             "type": "string",
@@ -108,6 +110,11 @@ fn handle_tools_list() -> Result<Value, (i32, String)> {
                             "enum": ["auto", "two", "single"],
                             "default": "auto",
                             "description": "Column detection for format=structured: auto (heuristic), two (force a two-column split for reference-edition layouts the heuristic is conservative about), or single (suppress columns). Applies to untagged/geometric pages only."
+                        },
+                        "overwrite": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Replace files already at output_path and at the paths of the extracted images"
                         }
                     }
                 }
@@ -150,15 +157,15 @@ fn handle_tools_list() -> Result<Value, (i32, String)> {
     }))
 }
 
-fn handle_tools_call(msg: &Value) -> Result<Value, (i32, String)> {
+fn handle_tools_call(msg: &Value, root: Option<&Path>) -> Result<Value, (i32, String)> {
     let params = msg.get("params").unwrap_or(&Value::Null);
     let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
     let arguments = params.get("arguments").unwrap_or(&Value::Null);
 
     let outcome = match tool_name {
-        "extract" => extract::run(arguments),
-        "classify" => extract::classify(arguments),
-        "auto" => extract::auto(arguments),
+        "extract" => extract::run(arguments, root),
+        "classify" => extract::classify(arguments, root),
+        "auto" => extract::auto(arguments, root),
         _ => Err((-32602, format!("Unknown tool: {tool_name}"))),
     };
     // An unknown tool or invalid arguments (-32602) is a protocol error. A
@@ -181,7 +188,7 @@ mod tests {
     use super::*;
 
     fn parse_response(line: &str) -> Value {
-        let resp = handle_message(line).expect("expected a response");
+        let resp = handle_message(line, None).expect("expected a response");
         serde_json::from_str(&resp).expect("response should be valid JSON")
     }
 
@@ -216,6 +223,9 @@ mod tests {
             .expect("required array");
         assert!(required.contains(&json!("file_path")));
         assert!(required.contains(&json!("output_path")));
+        let overwrite = &tools[0]["inputSchema"]["properties"]["overwrite"];
+        assert_eq!(overwrite["type"], "boolean");
+        assert_eq!(overwrite["default"], false);
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(names.contains(&"classify"));
         assert!(names.contains(&"auto"));
@@ -239,7 +249,8 @@ mod tests {
 
     #[test]
     fn test_initialized_notification_no_response() {
-        let resp = handle_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        let resp =
+            handle_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, None);
         assert!(resp.is_none());
     }
 
@@ -252,7 +263,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"tools/list"}"#,
             r#"{"jsonrpc":"2.0","method":"foo/bar"}"#,
         ] {
-            assert!(handle_message(line).is_none(), "replied to {line}");
+            assert!(handle_message(line, None).is_none(), "replied to {line}");
         }
     }
 

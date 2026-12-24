@@ -203,7 +203,8 @@ pub fn cluster_chars_into_words(chars: &[TextChar], epsilon: f32) -> Vec<Vec<usi
 /// # Returns
 ///
 /// A vector of line clusters, each a vector of indices into `words`, sorted
-/// left-to-right within the cluster.
+/// left-to-right within the cluster. Words painted over other text of the
+/// line come together after the text they cover.
 ///
 /// # Examples
 ///
@@ -291,12 +292,13 @@ pub fn cluster_words_into_lines(words: &[TextBlock], epsilon_y: f32) -> Vec<Vec<
         band.sort_by(|&a, &b| crate::utils::safe_float_cmp(words[a].bbox.x, words[b].bbox.x));
 
         let mut cluster = vec![band[0]];
+        let mut reach = words[band[0]].bbox.right();
 
         for &idx in &band[1..] {
             let prev_idx = *cluster.last().unwrap();
-            let x_dist = (words[idx].bbox.left() - words[prev_idx].bbox.right())
-                .abs()
-                .min((words[prev_idx].bbox.left() - words[idx].bbox.right()).abs());
+            // From where the text so far ends: a short word painted over a
+            // long one ends before it does.
+            let x_dist = words[idx].bbox.left() - reach;
 
             // Font-size-relative line-break threshold, shared with
             // `is_column_gap` in the markdown converter — one function
@@ -316,15 +318,36 @@ pub fn cluster_words_into_lines(words: &[TextBlock], epsilon_y: f32) -> Vec<Vec<
             if x_dist < column_gap_threshold {
                 cluster.push(idx);
             } else {
-                clusters.push(std::mem::take(&mut cluster));
+                clusters.push(in_painted_runs(words, std::mem::take(&mut cluster)));
                 cluster.push(idx);
+                reach = f32::NEG_INFINITY;
             }
+            reach = reach.max(words[idx].bbox.right());
         }
 
-        clusters.push(cluster);
+        clusters.push(in_painted_runs(words, cluster));
     }
 
     clusters
+}
+
+/// `line`, given from the left, with text painted over other text of the line
+/// after the text it covers (see [`super::overdrawn`]).
+fn in_painted_runs(words: &[TextBlock], line: Vec<usize>) -> Vec<usize> {
+    let pieces: Vec<super::overdrawn::Piece> = line
+        .iter()
+        .map(|&k| super::overdrawn::Piece {
+            bbox: words[k].bbox,
+            sequence: words[k].sequence,
+            size: words[k].avg_font_size,
+            text: &words[k].text,
+            parts: &[],
+        })
+        .collect();
+    match super::overdrawn::of_line(&pieces) {
+        Some(layers) => layers.order().into_iter().map(|k| line[k]).collect(),
+        None => line,
+    }
 }
 
 #[cfg(test)]

@@ -194,7 +194,10 @@ class Coverage(unittest.TestCase):
         jobs = yaml.safe_load(steps.WORKFLOW.read_text())["jobs"]
         done = called()
         needed = {
-            (name, s.get("name")) for name, job in jobs.items() for s in job["steps"] if "run" in s
+            (name, s.get("name"))
+            for name, job in jobs.items()
+            for s in job.get("steps") or []
+            if "run" in s
         }
         self.assertGreater(len(needed), 90)
         listed = {(job, step) for job, names in steps.NOT_RUN.items() for step in names}
@@ -218,20 +221,36 @@ class Coverage(unittest.TestCase):
             "bindings.yml",
             "quality.yml",
             "release.yml",
-            "release-fips.yml",
             "fips-packages.yml",
         ):
             self.assertNotIn(".labels", (WORKFLOWS / file).read_text(), file)
 
     def test_every_artifact_a_release_job_downloads_was_uploaded_before_it(self):
-        for file in ("release.yml", "release-fips.yml"):
-            jobs = with_called(workflow_jobs(WORKFLOWS / file))
-            for name, job in jobs.items():
-                before = {a for j in upstream(jobs, name) for a in artifacts(jobs[j], "upload")}
-                for wanted in artifacts(job, "download"):
-                    self.assertTrue(
-                        fnmatch.filter(before, wanted), f"{file}: {name} downloads {wanted}"
-                    )
+        jobs = with_called(workflow_jobs(steps.WORKFLOW))
+        for name, job in jobs.items():
+            before = {a for j in upstream(jobs, name) for a in artifacts(jobs[j], "upload")}
+            for wanted in artifacts(job, "download"):
+                self.assertTrue(fnmatch.filter(before, wanted), f"{name} downloads {wanted}")
+
+    def test_the_release_refuses_a_commit_that_is_not_on_main(self):
+        named = {s.get("name"): s for s in workflow_jobs(steps.WORKFLOW)["validate"]["steps"]}
+        check = named["Verify release is from main branch"]
+        self.assertIn("merge-base --is-ancestor", check["run"])
+        self.assertEqual(check["if"], "${{ github.event_name != 'pull_request' }}")
+
+    def test_a_job_that_publishes_to_npm_runs_no_package_scripts(self):
+        """The registry token is in the environment of the publish step, and npm
+        runs the package's scripts, and with them the development tools."""
+        published = 0
+        for name, job in workflow_jobs(steps.WORKFLOW).items():
+            text = "\n".join(str(s.get("run", "")) for s in job.get("steps") or [])
+            calls = re.findall(r"^.*\bnpm publish .*$", text, re.M)
+            published += len(calls)
+            for call in calls:
+                self.assertIn(" --ignore-scripts", call, name)
+            if calls:
+                self.assertIsNone(re.search(r"\bnpm (ci|install|run|pack)\b", text), name)
+        self.assertEqual(published, 3)
 
     def test_the_release_guard_waits_for_every_job(self):
         jobs = yaml.safe_load(steps.WORKFLOW.read_text())["jobs"]

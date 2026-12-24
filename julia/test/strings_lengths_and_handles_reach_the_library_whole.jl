@@ -67,6 +67,14 @@ end
         @test [unsafe_string(p) for p in pointers] == ["one", "two", "three"]
     end
 
+    # The library reads a string up to its first NUL.
+    @testset "a string with a NUL inside is refused" begin
+        @test_throws ArgumentError from_text("cut\0here")
+        @test_throws ArgumentError PdfOxide._cstring_array(["one", "t\0wo"])
+        source = read(joinpath(pkgdir(PdfOxide), "src", "PdfOxide.jl"), String)
+        @test !occursin(r"Cstring\(pointer\(", source)
+    end
+
     @testset "arrays must hold the count they claim" begin
         b = DocumentBuilder()
         p = page(b, 612, 792)

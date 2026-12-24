@@ -7,7 +7,7 @@ Every environment variable the pdf_oxide code reads: the library, the bindings a
 
 ## How a binding finds the native library
 
-A binding that loads the pdf_oxide native library at run time looks for it in one order: (1) `PDF_OXIDE_LIB_PATH`, the library file itself — set to a file that does not exist, or to a directory, loading fails naming it instead of falling back; (2) `PDF_OXIDE_LIB_DIR`, a directory holding the library under its platform name (a directory without it is passed over); (3) the copy the package installed or bundles; (4) the build of a source checkout: PHP and Ruby look in `target/release` at the repository root the package sits in; Dart and Julia look in `../target/release` and `target/release` relative to the current directory, a convenience for working in a checkout that only applies when the package installed no library — in production install the library or set the variables; (5) the system loader's search path. Whichever it finds, the loader then compares the library's `pdf_oxide_version()` with its own version and fails naming both when they differ. Because the C++, Elixir, Objective-C, R and Zig builds read the same two variables, a shell that exports them for a development build makes these loaders use that build too. Each loader below reads the two variables in that order, which scripts/check_env_registry.py checks.
+A binding that loads the pdf_oxide native library at run time looks for it in one order: (1) `PDF_OXIDE_LIB_PATH`, the library file itself — set to a file that does not exist, or to a directory, loading fails naming it instead of falling back; (2) `PDF_OXIDE_LIB_DIR`, a directory holding the library under its platform name (a directory without it is passed over); (3) the copy the package installed or bundles; (4) the build of a source checkout: PHP, Ruby, Dart and Julia look in `target/release` at the repository root the package sits in, never relative to the current directory; (5) the system loader's search path. Whichever it finds, the loader then compares the library's `pdf_oxide_version()` with its own version and fails naming both when they differ. Because the C++, Elixir, Objective-C, R and Zig builds read the same two variables, a shell that exports them for a development build makes these loaders use that build too. Each loader below reads the two variables in that order, which scripts/check_env_registry.py checks.
 
 | Binding | Loader |
 |---|---|
@@ -282,6 +282,27 @@ Office-conversion probe: print the date fields it parses.
 - Default: `text,md,html`
 - Read by: `examples/dump_corpus.rs`
 
+### `GITHUB_OUTPUT`
+
+Set by GitHub Actions: the file a step writes its outputs to. The question whether a macOS job passed earlier in the run is answered there.
+
+- Default: none; the script stops without it
+- Read by: `scripts/already_published.py`, `scripts/passed_earlier.py`
+
+### `GITHUB_RUN_ATTEMPT`
+
+Set by GitHub Actions: which attempt of the workflow run this is. Attempts before it are looked at for a macOS job that passed.
+
+- Default: none; the job counts as not passed
+- Read by: `scripts/passed_earlier.py`
+
+### `GITHUB_RUN_ID`
+
+Set by GitHub Actions: the workflow run whose earlier attempts are looked at.
+
+- Default: none; the job counts as not passed
+- Read by: `scripts/passed_earlier.py`
+
 ### `GITHUB_STEP_SUMMARY`
 
 Set by GitHub Actions: the file a step appends Markdown to for the run summary. The public-corpus compare writes its report there as well as to stdout.
@@ -358,6 +379,13 @@ Log filter for the developer binaries under `src/bin/` and the examples that sta
 
 - Default: unset: errors only
 - Read by: `examples/extract_structured.rs`, `examples/ocr_scanned_pdf.rs`, `src/bin/analyze_gaps.rs`, `src/bin/debug_extraction.rs`, `src/bin/export_to_markdown.rs`, `src/bin/validate_dataset.rs`, `src/bin/validate_structured.rs`, `tools/debug/debug_text.rs`, `tools/diagnose_font_encoding.rs`
+
+### `SINCE`
+
+The attempt of the workflow run that started all jobs, from the `changes` job. Earlier attempts do not count.
+
+- Default: none; the job counts as not passed
+- Read by: `scripts/passed_earlier.py`
 
 ## Set by Cargo while it builds the crate
 

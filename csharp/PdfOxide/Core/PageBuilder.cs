@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
-using System.Text;
 using PdfOxide.Exceptions;
 using PdfOxide.Internal;
 
@@ -360,7 +359,7 @@ namespace PdfOxide.Core
             {
                 for (int i = 0; i < n; i++)
                 {
-                    buffers[i] = System.Text.Encoding.UTF8.GetBytes(options[i] + "\0");
+                    buffers[i] = StringMarshaler.ToCString(options[i]);
                     handles[i] = System.Runtime.InteropServices.GCHandle.Alloc(buffers[i], System.Runtime.InteropServices.GCHandleType.Pinned);
                     pointers[i] = handles[i].AddrOfPinnedObject();
                 }
@@ -406,7 +405,7 @@ namespace PdfOxide.Core
             {
                 for (int i = 0; i < n; i++)
                 {
-                    valueBuffers[i] = System.Text.Encoding.UTF8.GetBytes(buttons[i].value + "\0");
+                    valueBuffers[i] = StringMarshaler.ToCString(buttons[i].value);
                     handles[i] = System.Runtime.InteropServices.GCHandle.Alloc(valueBuffers[i], System.Runtime.InteropServices.GCHandleType.Pinned);
                     pointers[i] = handles[i].AddrOfPinnedObject();
                     xs[i] = buttons[i].x;
@@ -833,13 +832,13 @@ namespace PdfOxide.Core
             if (spec.HasHeader)
             {
                 for (int c = 0; c < nCols; c++)
-                    cellBytes[idx++] = Encoding.UTF8.GetBytes((spec.Columns[c].Header ?? string.Empty) + "\0");
+                    cellBytes[idx++] = StringMarshaler.ToCString(spec.Columns[c].Header);
             }
             for (int r = 0; r < nRows; r++)
             {
                 var row = spec.Rows[r];
                 for (int c = 0; c < nCols; c++)
-                    cellBytes[idx++] = Encoding.UTF8.GetBytes((row[c] ?? string.Empty) + "\0");
+                    cellBytes[idx++] = StringMarshaler.ToCString(row[c]);
             }
 
             var handles = new GCHandle[totalCells];

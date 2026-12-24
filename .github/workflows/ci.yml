@@ -46,8 +46,12 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      # The attempt that started all jobs; "Re-run failed jobs" keeps it.
+      run_attempt: ${{ steps.attempt.outputs.run_attempt }}
       fips: ${{ steps.paths.outputs.fips }}
     steps:
+      - id: attempt
+        run: echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - id: paths
         env:
           GH_TOKEN: ${{ github.token }}
@@ -56,7 +60,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           BEFORE: ${{ github.event.before }}
           SHA: ${{ github.sha }}
-          RULES: '{"fips":{"pull_request":{"paths":["src/**","Cargo.toml","Cargo.lock","pyproject.toml","java/**","pdf_oxide_jni/**",".github/actions/**",".github/workflows/ci.yml",".github/workflows/release-fips.yml","js/**","csharp/**","go/**","scripts/shrink-staticlib.sh",".github/workflows/fips-packages.yml"]},"push":{"paths":["src/**","Cargo.toml","Cargo.lock","pyproject.toml","java/**","pdf_oxide_jni/**",".github/actions/**",".github/workflows/ci.yml",".github/workflows/release-fips.yml","js/**","csharp/**","go/**","scripts/shrink-staticlib.sh",".github/workflows/fips-packages.yml"]}}}'
+          RULES: '{"fips":{"pull_request":{"paths":["src/**","Cargo.toml","Cargo.lock","pyproject.toml","java/**","pdf_oxide_jni/**",".github/actions/**",".github/workflows/ci.yml","js/**","csharp/**","go/**","scripts/shrink-staticlib.sh",".github/workflows/fips-packages.yml"]},"push":{"paths":["src/**","Cargo.toml","Cargo.lock","pyproject.toml","java/**","pdf_oxide_jni/**",".github/actions/**",".github/workflows/ci.yml","js/**","csharp/**","go/**","scripts/shrink-staticlib.sh",".github/workflows/fips-packages.yml"]}}}'
         run: |
           python3 - <<'PY'
           import fnmatch, json, os, re, subprocess, sys
@@ -530,8 +534,9 @@ jobs:
 
       - name: Pull requests build each binding once
         run: |
-          python3 -m unittest scripts/test_check_workflow_triggers.py scripts/test_run_fuzz.py \
-            scripts/test_run_mutants.py scripts/test_rerun_dropped_jobs.py
+          python3 -m unittest scripts/test_check_workflow_triggers.py scripts/test_workflow_cancellation.py scripts/test_run_fuzz.py \
+            scripts/test_run_mutants.py scripts/test_rerun_dropped_jobs.py scripts/test_passed_earlier.py \
+            scripts/test_dependabot_approval.py
           python3 scripts/check_workflow_triggers.py
 
       - name: Release builds use features that exist, and pull requests build them
@@ -559,7 +564,7 @@ jobs:
         # Every published crate packages with the license texts, and the
         # release guard waits on every job in the release workflow.
         run: |
-          python3 -m unittest scripts/test_check_release_preflight.py scripts/test_check_artifact_licenses.py scripts/test_check_nupkg_runtimes.py scripts/test_check_glibc_floor.py
+          python3 -m unittest scripts/test_check_release_preflight.py scripts/test_check_artifact_licenses.py scripts/test_check_nupkg_runtimes.py scripts/test_check_glibc_floor.py scripts/test_check_packagist.py scripts/test_release_is_all_or_nothing.py
           python3 scripts/check_release_preflight.py
 
       - name: Every numbered example is run
@@ -661,15 +666,20 @@ jobs:
       - name: Install zizmor
         run: python -m pip install zizmor==1.32.0
       - name: Audit the workflows
-        continue-on-error: true
         shell: bash
         run: |
+          # Findings are reported and do not block. A workflow that zizmor cannot
+          # read does: it leaves out that one, or audits none at all.
+          audited=true
+          zizmor --strict-collection --no-exit-codes --min-severity medium --no-progress .github/workflows > audit.txt 2>&1 || audited=false
           {
             echo "### zizmor (medium severity and above)"
             echo '```'
-            zizmor --min-severity medium --no-progress .github/workflows 2>&1 | head -300
+            head -300 audit.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          tail -10 audit.txt
+          "$audited" || { echo "::error::zizmor could not audit the workflows"; exit 1; }
 
   # Build and test
   test:
@@ -744,7 +754,8 @@ jobs:
   # another macOS job. Each step runs whatever the one before gave. Three more
   # are in bindings.yml; check_workflow_triggers.py counts them all.
   mac-core:
-    if: ${{ github.triggering_actor != 'dependabot[bot]' }}
+    # A run started again asks `mac-core-attempt-1-passed` first.
+    if: ${{ github.triggering_actor != 'dependabot[bot]' && github.run_attempt == 1 }}
     needs: [changes]
     name: macOS, library tests, examples and FIPS
     timeout-minutes: 240
@@ -752,8 +763,8 @@ jobs:
     outputs:
       started: ${{ steps.started.outputs.started }}
     steps: &mac-core
-      # Tells a job that ran from one GitHub found no machine for.
       - name: Note that the job has a machine
+        # Tells a job that ran from one GitHub found no machine for.
         id: started
         run: echo "started=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -874,10 +885,36 @@ jobs:
           rust: beta
           os: macos-latest
 
+  # "Re-run failed jobs" starts a job again that GitHub had no machine for, though
+  # a later attempt of it passed. No machine is asked for then.
+  mac-core-attempt-1-passed:
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.triggering_actor != 'dependabot[bot]' && github.run_attempt > 1 }}
+    needs: [changes, mac-core]
+    name: macOS, library tests, examples and FIPS (did it pass earlier?)
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read   # the jobs of the run's earlier attempts
+    env:
+      JOB: macOS, library tests, examples and FIPS
+    outputs:
+      passed: ${{ steps.passed.outputs.passed }}
+    steps: &passed-earlier
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look at the earlier attempts of this run
+        id: passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SINCE: ${{ needs.changes.outputs.run_attempt }}
+        run: python3 scripts/passed_earlier.py "$JOB"
+
   # GitHub cancels a job it finds no machine for; such a job is asked for again.
   mac-core-attempt-2:
-    if: ${{ !cancelled() && needs.changes.result == 'success' && github.triggering_actor != 'dependabot[bot]' && needs.mac-core.outputs.started != 'true' }}
-    needs: [changes, mac-core]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.triggering_actor != 'dependabot[bot]' && needs.mac-core.outputs.started != 'true' && needs.mac-core-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-core, mac-core-attempt-1-passed]
     name: macOS, library tests, examples and FIPS (second attempt)
     timeout-minutes: 240
     runs-on: macos-latest
@@ -886,8 +923,8 @@ jobs:
     steps: *mac-core
 
   mac-core-attempt-3:
-    if: ${{ !cancelled() && needs.changes.result == 'success' && github.triggering_actor != 'dependabot[bot]' && needs.mac-core.outputs.started != 'true' && needs.mac-core-attempt-2.outputs.started != 'true' }}
-    needs: [changes, mac-core, mac-core-attempt-2]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.triggering_actor != 'dependabot[bot]' && needs.mac-core.outputs.started != 'true' && needs.mac-core-attempt-2.outputs.started != 'true' && needs.mac-core-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-core, mac-core-attempt-1-passed, mac-core-attempt-2]
     name: macOS, library tests, examples and FIPS (third attempt)
     timeout-minutes: 240
     runs-on: macos-latest
@@ -896,8 +933,8 @@ jobs:
     steps: *mac-core
 
   mac-core-attempt-4:
-    if: ${{ !cancelled() && needs.changes.result == 'success' && github.triggering_actor != 'dependabot[bot]' && needs.mac-core.outputs.started != 'true' && needs.mac-core-attempt-2.outputs.started != 'true' && needs.mac-core-attempt-3.outputs.started != 'true' }}
-    needs: [changes, mac-core, mac-core-attempt-2, mac-core-attempt-3]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.triggering_actor != 'dependabot[bot]' && needs.mac-core.outputs.started != 'true' && needs.mac-core-attempt-2.outputs.started != 'true' && needs.mac-core-attempt-3.outputs.started != 'true' && needs.mac-core-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-core, mac-core-attempt-1-passed, mac-core-attempt-2, mac-core-attempt-3]
     name: macOS, library tests, examples and FIPS (fourth attempt)
     timeout-minutes: 240
     runs-on: macos-latest
@@ -906,8 +943,8 @@ jobs:
     steps: *mac-core
 
   mac-core-attempt-5:
-    if: ${{ !cancelled() && needs.changes.result == 'success' && github.triggering_actor != 'dependabot[bot]' && needs.mac-core.outputs.started != 'true' && needs.mac-core-attempt-2.outputs.started != 'true' && needs.mac-core-attempt-3.outputs.started != 'true' && needs.mac-core-attempt-4.outputs.started != 'true' }}
-    needs: [changes, mac-core, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.triggering_actor != 'dependabot[bot]' && needs.mac-core.outputs.started != 'true' && needs.mac-core-attempt-2.outputs.started != 'true' && needs.mac-core-attempt-3.outputs.started != 'true' && needs.mac-core-attempt-4.outputs.started != 'true' && needs.mac-core-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-core, mac-core-attempt-1-passed, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4]
     name: macOS, library tests, examples and FIPS (fifth attempt)
     timeout-minutes: 240
     runs-on: macos-latest
@@ -915,16 +952,67 @@ jobs:
       started: ${{ steps.started.outputs.started }}
     steps: *mac-core
 
+  mac-core-attempt-6:
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.triggering_actor != 'dependabot[bot]' && needs.mac-core.outputs.started != 'true' && needs.mac-core-attempt-2.outputs.started != 'true' && needs.mac-core-attempt-3.outputs.started != 'true' && needs.mac-core-attempt-4.outputs.started != 'true' && needs.mac-core-attempt-5.outputs.started != 'true' && needs.mac-core-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-core, mac-core-attempt-1-passed, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4, mac-core-attempt-5]
+    name: macOS, library tests, examples and FIPS (sixth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-core
+
+  mac-core-attempt-7:
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.triggering_actor != 'dependabot[bot]' && needs.mac-core.outputs.started != 'true' && needs.mac-core-attempt-2.outputs.started != 'true' && needs.mac-core-attempt-3.outputs.started != 'true' && needs.mac-core-attempt-4.outputs.started != 'true' && needs.mac-core-attempt-5.outputs.started != 'true' && needs.mac-core-attempt-6.outputs.started != 'true' && needs.mac-core-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-core, mac-core-attempt-1-passed, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4, mac-core-attempt-5, mac-core-attempt-6]
+    name: macOS, library tests, examples and FIPS (seventh attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-core
+
+  mac-core-attempt-8:
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.triggering_actor != 'dependabot[bot]' && needs.mac-core.outputs.started != 'true' && needs.mac-core-attempt-2.outputs.started != 'true' && needs.mac-core-attempt-3.outputs.started != 'true' && needs.mac-core-attempt-4.outputs.started != 'true' && needs.mac-core-attempt-5.outputs.started != 'true' && needs.mac-core-attempt-6.outputs.started != 'true' && needs.mac-core-attempt-7.outputs.started != 'true' && needs.mac-core-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-core, mac-core-attempt-1-passed, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4, mac-core-attempt-5, mac-core-attempt-6, mac-core-attempt-7]
+    name: macOS, library tests, examples and FIPS (eighth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-core
+
+  mac-core-attempt-9:
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.triggering_actor != 'dependabot[bot]' && needs.mac-core.outputs.started != 'true' && needs.mac-core-attempt-2.outputs.started != 'true' && needs.mac-core-attempt-3.outputs.started != 'true' && needs.mac-core-attempt-4.outputs.started != 'true' && needs.mac-core-attempt-5.outputs.started != 'true' && needs.mac-core-attempt-6.outputs.started != 'true' && needs.mac-core-attempt-7.outputs.started != 'true' && needs.mac-core-attempt-8.outputs.started != 'true' && needs.mac-core-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-core, mac-core-attempt-1-passed, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4, mac-core-attempt-5, mac-core-attempt-6, mac-core-attempt-7, mac-core-attempt-8]
+    name: macOS, library tests, examples and FIPS (ninth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-core
+
+  mac-core-attempt-10:
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.triggering_actor != 'dependabot[bot]' && needs.mac-core.outputs.started != 'true' && needs.mac-core-attempt-2.outputs.started != 'true' && needs.mac-core-attempt-3.outputs.started != 'true' && needs.mac-core-attempt-4.outputs.started != 'true' && needs.mac-core-attempt-5.outputs.started != 'true' && needs.mac-core-attempt-6.outputs.started != 'true' && needs.mac-core-attempt-7.outputs.started != 'true' && needs.mac-core-attempt-8.outputs.started != 'true' && needs.mac-core-attempt-9.outputs.started != 'true' && needs.mac-core-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [changes, mac-core, mac-core-attempt-1-passed, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4, mac-core-attempt-5, mac-core-attempt-6, mac-core-attempt-7, mac-core-attempt-8, mac-core-attempt-9]
+    name: macOS, library tests, examples and FIPS (tenth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-core
+
   mac-release:
-    if: ${{ github.triggering_actor != 'dependabot[bot]' }}
+    # A run started again asks `mac-release-attempt-1-passed` first.
+    if: ${{ github.triggering_actor != 'dependabot[bot]' && github.run_attempt == 1 }}
     name: macOS, release programs, Go, Node.js and C#
     timeout-minutes: 240
     runs-on: macos-latest
     outputs:
       started: ${{ steps.started.outputs.started }}
     steps: &mac-release
-      # Tells a job that ran from one GitHub found no machine for.
       - name: Note that the job has a machine
+        # Tells a job that ran from one GitHub found no machine for.
         id: started
         run: echo "started=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -984,10 +1072,25 @@ jobs:
           target: x86_64-apple-darwin
           jobs: build-binaries build-java-native
 
+  mac-release-attempt-1-passed:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && github.run_attempt > 1 }}
+    needs: [changes, mac-release]
+    name: macOS, release programs, Go, Node.js and C# (did it pass earlier?)
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read   # the jobs of the run's earlier attempts
+    env:
+      JOB: macOS, release programs, Go, Node.js and C#
+    outputs:
+      passed: ${{ steps.passed.outputs.passed }}
+    steps: *passed-earlier
+
   # GitHub cancels a job it finds no machine for; such a job is asked for again.
   mac-release-attempt-2:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && needs.mac-release.outputs.started != 'true' }}
-    needs: [mac-release]
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && needs.mac-release.outputs.started != 'true' && needs.mac-release-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [mac-release, mac-release-attempt-1-passed]
     name: macOS, release programs, Go, Node.js and C# (second attempt)
     timeout-minutes: 240
     runs-on: macos-latest
@@ -996,8 +1099,8 @@ jobs:
     steps: *mac-release
 
   mac-release-attempt-3:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && needs.mac-release.outputs.started != 'true' && needs.mac-release-attempt-2.outputs.started != 'true' }}
-    needs: [mac-release, mac-release-attempt-2]
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && needs.mac-release.outputs.started != 'true' && needs.mac-release-attempt-2.outputs.started != 'true' && needs.mac-release-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [mac-release, mac-release-attempt-1-passed, mac-release-attempt-2]
     name: macOS, release programs, Go, Node.js and C# (third attempt)
     timeout-minutes: 240
     runs-on: macos-latest
@@ -1006,8 +1109,8 @@ jobs:
     steps: *mac-release
 
   mac-release-attempt-4:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && needs.mac-release.outputs.started != 'true' && needs.mac-release-attempt-2.outputs.started != 'true' && needs.mac-release-attempt-3.outputs.started != 'true' }}
-    needs: [mac-release, mac-release-attempt-2, mac-release-attempt-3]
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && needs.mac-release.outputs.started != 'true' && needs.mac-release-attempt-2.outputs.started != 'true' && needs.mac-release-attempt-3.outputs.started != 'true' && needs.mac-release-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [mac-release, mac-release-attempt-1-passed, mac-release-attempt-2, mac-release-attempt-3]
     name: macOS, release programs, Go, Node.js and C# (fourth attempt)
     timeout-minutes: 240
     runs-on: macos-latest
@@ -1016,9 +1119,59 @@ jobs:
     steps: *mac-release
 
   mac-release-attempt-5:
-    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && needs.mac-release.outputs.started != 'true' && needs.mac-release-attempt-2.outputs.started != 'true' && needs.mac-release-attempt-3.outputs.started != 'true' && needs.mac-release-attempt-4.outputs.started != 'true' }}
-    needs: [mac-release, mac-release-attempt-2, mac-release-attempt-3, mac-release-attempt-4]
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && needs.mac-release.outputs.started != 'true' && needs.mac-release-attempt-2.outputs.started != 'true' && needs.mac-release-attempt-3.outputs.started != 'true' && needs.mac-release-attempt-4.outputs.started != 'true' && needs.mac-release-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [mac-release, mac-release-attempt-1-passed, mac-release-attempt-2, mac-release-attempt-3, mac-release-attempt-4]
     name: macOS, release programs, Go, Node.js and C# (fifth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-release
+
+  mac-release-attempt-6:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && needs.mac-release.outputs.started != 'true' && needs.mac-release-attempt-2.outputs.started != 'true' && needs.mac-release-attempt-3.outputs.started != 'true' && needs.mac-release-attempt-4.outputs.started != 'true' && needs.mac-release-attempt-5.outputs.started != 'true' && needs.mac-release-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [mac-release, mac-release-attempt-1-passed, mac-release-attempt-2, mac-release-attempt-3, mac-release-attempt-4, mac-release-attempt-5]
+    name: macOS, release programs, Go, Node.js and C# (sixth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-release
+
+  mac-release-attempt-7:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && needs.mac-release.outputs.started != 'true' && needs.mac-release-attempt-2.outputs.started != 'true' && needs.mac-release-attempt-3.outputs.started != 'true' && needs.mac-release-attempt-4.outputs.started != 'true' && needs.mac-release-attempt-5.outputs.started != 'true' && needs.mac-release-attempt-6.outputs.started != 'true' && needs.mac-release-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [mac-release, mac-release-attempt-1-passed, mac-release-attempt-2, mac-release-attempt-3, mac-release-attempt-4, mac-release-attempt-5, mac-release-attempt-6]
+    name: macOS, release programs, Go, Node.js and C# (seventh attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-release
+
+  mac-release-attempt-8:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && needs.mac-release.outputs.started != 'true' && needs.mac-release-attempt-2.outputs.started != 'true' && needs.mac-release-attempt-3.outputs.started != 'true' && needs.mac-release-attempt-4.outputs.started != 'true' && needs.mac-release-attempt-5.outputs.started != 'true' && needs.mac-release-attempt-6.outputs.started != 'true' && needs.mac-release-attempt-7.outputs.started != 'true' && needs.mac-release-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [mac-release, mac-release-attempt-1-passed, mac-release-attempt-2, mac-release-attempt-3, mac-release-attempt-4, mac-release-attempt-5, mac-release-attempt-6, mac-release-attempt-7]
+    name: macOS, release programs, Go, Node.js and C# (eighth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-release
+
+  mac-release-attempt-9:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && needs.mac-release.outputs.started != 'true' && needs.mac-release-attempt-2.outputs.started != 'true' && needs.mac-release-attempt-3.outputs.started != 'true' && needs.mac-release-attempt-4.outputs.started != 'true' && needs.mac-release-attempt-5.outputs.started != 'true' && needs.mac-release-attempt-6.outputs.started != 'true' && needs.mac-release-attempt-7.outputs.started != 'true' && needs.mac-release-attempt-8.outputs.started != 'true' && needs.mac-release-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [mac-release, mac-release-attempt-1-passed, mac-release-attempt-2, mac-release-attempt-3, mac-release-attempt-4, mac-release-attempt-5, mac-release-attempt-6, mac-release-attempt-7, mac-release-attempt-8]
+    name: macOS, release programs, Go, Node.js and C# (ninth attempt)
+    timeout-minutes: 240
+    runs-on: macos-latest
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps: *mac-release
+
+  mac-release-attempt-10:
+    if: ${{ !cancelled() && github.triggering_actor != 'dependabot[bot]' && needs.mac-release.outputs.started != 'true' && needs.mac-release-attempt-2.outputs.started != 'true' && needs.mac-release-attempt-3.outputs.started != 'true' && needs.mac-release-attempt-4.outputs.started != 'true' && needs.mac-release-attempt-5.outputs.started != 'true' && needs.mac-release-attempt-6.outputs.started != 'true' && needs.mac-release-attempt-7.outputs.started != 'true' && needs.mac-release-attempt-8.outputs.started != 'true' && needs.mac-release-attempt-9.outputs.started != 'true' && needs.mac-release-attempt-1-passed.outputs.passed != 'true' }}
+    needs: [mac-release, mac-release-attempt-1-passed, mac-release-attempt-2, mac-release-attempt-3, mac-release-attempt-4, mac-release-attempt-5, mac-release-attempt-6, mac-release-attempt-7, mac-release-attempt-8, mac-release-attempt-9]
+    name: macOS, release programs, Go, Node.js and C# (tenth attempt)
     timeout-minutes: 240
     runs-on: macos-latest
     outputs:
@@ -1096,6 +1249,7 @@ jobs:
     timeout-minutes: 60
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         features:
           - ""
@@ -1233,6 +1387,12 @@ jobs:
           mkdir linked
           cp target/${{ matrix.target }}/release/{pdf-oxide,pdf-oxide-mcp} linked/
           python3 scripts/check_glibc_floor.py linked
+      # The version release.yml packages with, by the same action.
+      - name: Install cargo-deb
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-deb@3.8.0
       # The release's own .deb: what it depends on is read from the program.
       - name: Package the CLI as a .deb
         if: ${{ !cancelled() && runner.os == 'Linux' }}
@@ -2234,7 +2394,7 @@ jobs:
   # the release calls. Dependency updates included: they are what most often
   # breaks this build.
   fips-packages:
-    needs: [changes, mac-core, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4, mac-core-attempt-5]
+    needs: [changes, mac-core, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4, mac-core-attempt-5, mac-core-attempt-6, mac-core-attempt-7, mac-core-attempt-8, mac-core-attempt-9, mac-core-attempt-10]
     if: ${{ !cancelled() && needs.changes.outputs.fips == 'true' }}
     name: FIPS packages
     uses: ./.github/workflows/fips-packages.yml
@@ -2275,23 +2435,38 @@ jobs:
   ci-success:
     name: CI success
     if: ${{ !cancelled() || github.event_name != 'pull_request' }}
-    needs: [changes, mac-core, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4, mac-core-attempt-5, mac-release, mac-release-attempt-2, mac-release-attempt-3, mac-release-attempt-4, mac-release-attempt-5, fmt, c-header, fixture-hygiene, installer, package-crate, release-archives, release-targets, release-nuget, release-java-profile, release-sbom, clippy, zizmor, test, rendering, features, fips, rust-examples, ocr, wasm-build, build-lib, go-nodejs-csharp, csharp-bare-features, coverage, bench, audit, osv-scanner, dependency-review, deny, geiger, taplo, shear, features-powerset, msrv, dco, fips-lib, fips-java, fips-packages, version-consistency]
+    needs: [changes, mac-core, mac-core-attempt-1-passed, mac-core-attempt-2, mac-core-attempt-3, mac-core-attempt-4, mac-core-attempt-5, mac-core-attempt-6, mac-core-attempt-7, mac-core-attempt-8, mac-core-attempt-9, mac-core-attempt-10, mac-release, mac-release-attempt-1-passed, mac-release-attempt-2, mac-release-attempt-3, mac-release-attempt-4, mac-release-attempt-5, mac-release-attempt-6, mac-release-attempt-7, mac-release-attempt-8, mac-release-attempt-9, mac-release-attempt-10, fmt, c-header, fixture-hygiene, installer, package-crate, release-archives, release-targets, release-nuget, release-java-profile, release-sbom, clippy, zizmor, test, rendering, features, fips, rust-examples, ocr, wasm-build, build-lib, go-nodejs-csharp, csharp-bare-features, coverage, bench, audit, osv-scanner, dependency-review, deny, geiger, taplo, shear, features-powerset, msrv, dco, fips-lib, fips-java, fips-packages, version-consistency]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Wait for the owner's approval of a Dependabot update
+        # A person who starts only this job again has started no check either.
+        if: ${{ github.triggering_actor == 'dependabot[bot]' || needs.fmt.result == 'skipped' || needs.test.result == 'skipped' }}
+        run: |
+          echo "::error::nothing was built: approve the pull request to start the checks"
+          exit 1
       - name: Fail when any job failed or was cancelled
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           python3 - <<'PY'
-          import json, os
+          import json, os, re
           needs = json.loads(os.environ["NEEDS"])
           # A job GitHub found no machine for counts as its last attempt.
-          last = {}
-          for k, v in sorted(needs.items()):
+          # The job that asks whether an attempt passed earlier decides nothing.
+          last, asked = {}, {}
+          # In their order: the tenth attempt comes after the second.
+          number = lambda k: int(re.sub(r"^.*-attempt-(\d+).*$", r"\1", k) if "-attempt-" in k else 1)
+          for k, v in sorted(needs.items(), key=lambda kv: number(kv[0])):
               job = k.partition("-attempt-")[0]
-              if v["result"] != "skipped" or job not in last:
+              if k.endswith("-attempt-1-passed"):
+                  asked[job] = v
+              elif v["result"] != "skipped" or job not in last:
                   last[job] = v["result"]
+          for job, v in asked.items():
+              passed = (v.get("outputs") or {}).get("passed") == "true"
+              if last.get(job) == "skipped" and v["result"] != "skipped" and not passed:
+                  last[job] = "never passed"
           bad = {k: r for k, r in last.items() if r not in ("success", "skipped")}
           for k, v in sorted(needs.items()):
               print(f"{v['result']:>10}  {k}")

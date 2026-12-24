@@ -23,8 +23,12 @@ use der::{Decode, Encode, SliceReader};
 const OID_SIGNATURE_TIME_STAMP: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.14");
 
-/// Whether the CMS blob's first `SignerInfo` carries the B-T signature
-/// timestamp unsigned attribute. Malformed CMS ⇒ `false` (conservative:
+/// Whether the CMS blob's first `SignerInfo` carries a B-T signature
+/// timestamp: the unsigned attribute, holding a token whose imprint is the
+/// hash of this signature's value and whose own signature holds (RFC 3161
+/// Appendix A). Anyone can add an unsigned attribute, so its presence alone
+/// says nothing. Whether the authority is one to trust is not judged. A
+/// token that cannot be checked is not counted. Malformed CMS ⇒ `false` (conservative:
 /// never over-claim a level).
 fn has_bt_timestamp(cms: &[u8]) -> bool {
     // A PDF `/Contents` value is the CMS DER followed by zero-padding to
@@ -47,10 +51,19 @@ fn has_bt_timestamp(cms: &[u8]) -> bool {
     let Some(signer) = sd.signer_infos.0.iter().next() else {
         return false;
     };
-    match signer.unsigned_attrs.as_ref() {
-        Some(attrs) => attrs.iter().any(|a| a.oid == OID_SIGNATURE_TIME_STAMP),
-        None => false,
-    }
+    let stamps_this_signature = |token: &[u8]| {
+        crate::signatures::Timestamp::from_der(token).is_ok_and(|t| {
+            t.imprint_matches(signer.signature.as_bytes()) == Some(true)
+                && t.verify().unwrap_or(false)
+        })
+    };
+    signer.unsigned_attrs.as_ref().is_some_and(|attrs| {
+        attrs
+            .iter()
+            .filter(|a| a.oid == OID_SIGNATURE_TIME_STAMP)
+            .flat_map(|a| a.values.iter())
+            .any(|v| v.to_der().is_ok_and(|token| stamps_this_signature(&token)))
+    })
 }
 
 /// The VRI key for a signature: uppercase hex of SHA-1 over the raw
@@ -77,7 +90,8 @@ pub fn vri_key(contents: &[u8]) -> Option<String> {
 ///   `ETSI.CAdES.detached` `/SubFilter` is the PAdES marker but a
 ///   missing/other SubFilter is still reported as `BB`, not a separate
 ///   "not PAdES" state — the v0.3.50 enum has no such variant).
-/// - `BT`  — `BB` + the `id-aa-signatureTimeStampToken` unsigned attr.
+/// - `BT`  — `BB` + an `id-aa-signatureTimeStampToken` unsigned attribute
+///   whose token stamps this signature and verifies.
 /// - `BLt` — `BT` + a DSS `/VRI` entry keyed by this signature's
 ///   `uppercase-hex SHA-1(/Contents)`.
 ///

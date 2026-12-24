@@ -12,13 +12,15 @@ pub fn run(
     bookmark_level: u32,
     ignore_case: bool,
     no_front_matter: bool,
+    force: bool,
 ) -> pdf_oxide::Result<()> {
     // #482: split at outline/bookmark boundaries instead of per-page.
     // Backward compatible — without --by-bookmarks the legacy per-page
     // path below is byte-for-byte unchanged.
     if by_bookmarks {
         use pdf_oxide::split_bookmarks::{
-            split_by_bookmarks_to_dir, BookmarkLevel, SplitByBookmarksOptions,
+            split_by_bookmarks_to_dir, split_by_bookmarks_to_dir_replacing, BookmarkLevel,
+            SplitByBookmarksOptions,
         };
         // `split_by_bookmarks_to_dir` re-reads the file as raw bytes and
         // cannot decrypt. Rather than silently ignore `--password` and
@@ -44,7 +46,18 @@ pub fn run(
             include_front_matter: !no_front_matter,
             ..Default::default()
         };
-        let paths = split_by_bookmarks_to_dir(file, &out_dir, &opts)?;
+        let paths = if force {
+            split_by_bookmarks_to_dir_replacing(file, &out_dir, &opts)?
+        } else {
+            split_by_bookmarks_to_dir(file, &out_dir, &opts).map_err(|e| match e {
+                pdf_oxide::Error::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists => {
+                    pdf_oxide::Error::InvalidOperation(format!(
+                        "{io}. Pass --force to replace it, or --output to write elsewhere"
+                    ))
+                },
+                e => e,
+            })?
+        };
         for p in &paths {
             status!("Wrote {}", p.display());
         }

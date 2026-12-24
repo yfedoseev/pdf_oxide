@@ -510,6 +510,9 @@ pub fn snap_rows_with_scripts(
     all_spans: &[crate::model::TextSpan],
     indices: &[usize],
 ) -> (Vec<f32>, Vec<usize>, Vec<bool>) {
+    if let Some((rows, seeds)) = rows_set_apart(all_spans, indices) {
+        return (rows, seeds, vec![false; indices.len()]);
+    }
     let mut moved = Vec::new();
     let (rows, seeds) = snap_rows_impl(all_spans, indices, Some(&mut moved));
     (rows, seeds, moved)
@@ -524,6 +527,9 @@ pub fn snap_rows(
     all_spans: &[crate::model::TextSpan],
     indices: &[usize],
 ) -> (Vec<f32>, Vec<usize>) {
+    if let Some(rows) = rows_set_apart(all_spans, indices) {
+        return rows;
+    }
     let key = row_memo::key(all_spans, indices);
     if let Some(hit) = key.and_then(|k| row_memo::lookup(k, indices)) {
         // A kept result is the one these runs give: checked in the tests,
@@ -541,6 +547,94 @@ pub fn snap_rows(
         row_memo::store(k, indices, &rows);
     }
     rows
+}
+
+/// The rows of runs already set in rows: every run upright, unraised, inked
+/// and as drawn; the runs of one row of one size, on one baseline exactly,
+/// one after another; each row's boxes wholly under the row above; and rows
+/// further apart than the snap tolerance and than the em of the row above, the
+/// furthest a run is moved into a gap of the line under it. Then no run is
+/// within reach of another row, none is a script of another, and each is on the row its baseline says, seeded by the row's first run: what
+/// [`snap_rows_impl`] finds, without looking. `None` where any of that does
+/// not hold.
+fn rows_set_apart(
+    all_spans: &[crate::model::TextSpan],
+    indices: &[usize],
+) -> Option<(Vec<f32>, Vec<usize>)> {
+    /// How far two runs of a row may overlap and stand side by side: the
+    /// least overlap [`snap_rows_impl`] takes for one drawn over the other.
+    const MAX_OVERLAP_PT: f32 = 2.0;
+    let set_plainly = |s: &crate::model::TextSpan| {
+        s.rotation_degrees == 0.0
+            && s.text_rise == 0.0
+            && s.snap_shift == 0.0
+            && s.drawn_parts.is_empty()
+            && s.font_size.is_finite()
+            && s.bbox.x.is_finite()
+            && s.bbox.y.is_finite()
+            && s.bbox.width.is_finite()
+            && s.bbox.width >= 0.0
+            && s.bbox.height.is_finite()
+            && s.bbox.height > ROW_BAND_TOLERANCE_PT
+            && s.text.chars().next().is_some_and(|c| !c.is_whitespace())
+    };
+    let runs = || indices.iter().map(|&i| &all_spans[i]);
+    if !runs().all(set_plainly) {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..indices.len()).collect();
+    let y = |k: usize| all_spans[indices[k]].bbox.y;
+    if !runs().is_sorted_by(|a, b| a.bbox.y >= b.bbox.y) {
+        order.sort_by(|&a, &b| safe_float_cmp(y(b), y(a)));
+    }
+    let mut rows = vec![0.0f32; indices.len()];
+    let mut seeds = vec![0usize; indices.len()];
+    // The open row: its first run, the furthest right edge and the lowest top
+    // in it; and the baseline, em and lowest top of the row above.
+    let mut row: Option<(usize, f32, f32)> = None;
+    let mut above = (f32::INFINITY, 1.0f32, f32::INFINITY);
+    for k in order {
+        let s = &all_spans[indices[k]];
+        let right = s.bbox.x + s.bbox.width;
+        let top = s.bbox.y + s.bbox.height;
+        let seed = match row {
+            Some((seed, reached, lowest)) if all_spans[seed].bbox.y == s.bbox.y => {
+                let first = &all_spans[seed];
+                if s.font_size != first.font_size || reached - s.bbox.x > MAX_OVERLAP_PT {
+                    return None;
+                }
+                row = Some((seed, reached.max(right), lowest.min(top)));
+                seed
+            },
+            _ => {
+                if let Some((seed, _, lowest)) = row {
+                    let first = &all_spans[seed];
+                    above = (first.bbox.y, first.font_size.max(1.0), lowest);
+                }
+                row = Some((indices[k], right, top));
+                indices[k]
+            },
+        };
+        let (over, em, lowest) = above;
+        let apart = over - s.bbox.y;
+        // The tops are compared as well as the baselines: far from the origin
+        // a sum rounds by more than the tolerance.
+        if top > over
+            || apart < em
+            || apart <= ROW_BAND_TOLERANCE_PT
+            || lowest - top <= ROW_BAND_TOLERANCE_PT
+        {
+            return None;
+        }
+        rows[k] = all_spans[seed].bbox.y;
+        seeds[k] = seed;
+    }
+    #[cfg(test)]
+    {
+        let searched = snap_probe::paused(|| snap_rows_impl(all_spans, indices, None));
+        assert_eq!((&rows, &seeds), (&searched.0, &searched.1), "rows set apart");
+    }
+    Some((rows, seeds))
 }
 
 /// Run `f` with the rows [`snap_rows`] finds for runs of `spans` kept,
@@ -1538,8 +1632,26 @@ fn snap_rows_impl(
                         .push(i);
                 }
             }
-            let mut out = std::collections::HashSet::new();
+            // A character that is a bracket's piece says so itself, however
+            // far apart the pieces of a brace stretched over many lines are.
+            // One alone in its column is no stack: some faces draw a whole
+            // tall bracket as one glyph and call it by a piece's name.
+            let piece = |i: usize| {
+                let mut ink = all_spans[i].text.trim().chars();
+                ink.next().filter(|c| {
+                    ink.next().is_none()
+                        && matches!(c, '\u{239B}'..='\u{23AE}' | '\u{23B0}'..='\u{23B3}')
+                })
+            };
+            let mut out: std::collections::HashSet<usize> = std::collections::HashSet::new();
             for column in by_column.values().filter(|c| c.len() > 1) {
+                let first = column.iter().find_map(|&i| piece(i));
+                if column
+                    .iter()
+                    .any(|&i| piece(i).is_some_and(|c| Some(c) != first))
+                {
+                    out.extend(column.iter().copied().filter(|&i| piece(i).is_some()));
+                }
                 // The column's runs at a baseline that is a number, by baseline:
                 // a piece is looked for only in the two bands where it can lie,
                 // more than 0.1 pt and at most 1.05 heights off (a little wider,
