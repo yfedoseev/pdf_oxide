@@ -2,6 +2,19 @@
 
 All notable changes to PDFOxide are documented here.
 
+## [0.3.83] - 2027-01-01
+
+> The space of a word gap, and pages without text
+
+### Fixed
+
+- **The space put in at a word gap has the width of the gap.** Where the size of the text is set in the text matrix its box was too narrow, and in turned text it lay across the line. Reported by @Tsafaras (#3504).
+- **`has_text_layer` is false for a page whose text objects show nothing.** An empty text object, an empty string, only spaces or text in a hidden layer counted, so such a scan was not sent to OCR. Reported by @Tsafaras (#3508).
+
+### Changed
+
+- **The development packages of the PHP binding install on any PHP 8.3** (#3511).
+
 ## [0.3.82] - 2026-12-25
 
 > Rendering memory, separation plates, the simple converters, and limits for damaged files; every dependency updated
