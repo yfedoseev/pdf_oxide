@@ -2458,6 +2458,12 @@ fn run_axes(combined: &Matrix) -> Option<[f32; 4]> {
     ])
 }
 
+/// Whether text under `combined` stands upright on the page, neither turned
+/// nor mirrored nor sheared.
+fn is_upright(combined: &Matrix) -> bool {
+    combined.b.abs() <= 1e-4 && combined.c.abs() <= 1e-4 && combined.a > 0.0 && combined.d > 0.0
+}
+
 /// The page-space box of the marks a run of glyphs lays down, for the clip
 /// test: `bbox` gives its origin (`x`, `y`), its advance (`width`) and its
 /// size (`height`) as an upright box does; `axes` (see [`run_axes`]) carry
@@ -11957,12 +11963,13 @@ impl<'doc> TextExtractor<'doc> {
                                 let combined = text_matrix.multiply(&ctm);
                                 let effective_font_size = font_size * combined.across_axis_scale();
                                 // The gap on the page, along the writing direction.
-                                let gap_advance = tx.abs()
+                                let gap_on_page = tx
                                     * if text_wmode == 0 {
                                         combined.a.hypot(combined.b)
                                     } else {
                                         combined.c.hypot(combined.d)
                                     };
+                                let gap_advance = gap_on_page.abs();
 
                                 // Get font for determining weight
                                 let font = font_name.as_ref().and_then(|name| self.fonts.get(name));
@@ -12001,18 +12008,38 @@ impl<'doc> TextExtractor<'doc> {
                                 // Calculate rotation from matrix: atan2(b, a)
                                 let rotation_degrees = final_matrix.rotation_degrees();
 
+                                // The gap by the height of the text, turned as
+                                // the text is (§9.4.4), and signed as the box of
+                                // a glyph is where the size is negative. In vertical writing it
+                                // runs along y, and the glyphs are centred on
+                                // the line (§9.7.4.3).
+                                let gap_box = if text_wmode == 0 {
+                                    let upright =
+                                        Rect::new(pos.x, pos.y, gap_on_page, effective_font_size);
+                                    if is_upright(&combined) {
+                                        upright
+                                    } else {
+                                        run_extent(&upright, run_axes(&combined))
+                                    }
+                                } else {
+                                    let across = font_size * combined.a.hypot(combined.b);
+                                    let half = font_size / 2.0;
+                                    let centred = Rect::new(
+                                        pos.x - combined.a * half,
+                                        pos.y - combined.b * half,
+                                        across,
+                                        gap_on_page,
+                                    );
+                                    run_extent(&centred, run_axes(&combined))
+                                };
+
                                 let mut space_char = TextChar {
                                     // The library's space for a word gap, not
                                     // a glyph the stream shows.
                                     synthetic: true,
                                     sequence: 0,
                                     char: ' ',
-                                    bbox: Rect::new(
-                                        pos.x,               // X position in user space
-                                        pos.y,               // Y position in user space
-                                        tx.abs(),            // Width = the gap being created
-                                        effective_font_size, // Height = effective font size
-                                    ),
+                                    bbox: gap_box,
                                     font_name: font_name_str,
                                     font_size: effective_font_size,
                                     font_weight,
@@ -12415,10 +12442,10 @@ impl<'doc> TextExtractor<'doc> {
         // run, and its glyphs stand in no gap of it. A copy stands within a
         // row of its run, so its run looks in its own row and the two beside.
         let centre_row = |s: &TextSpan| GlyphCentres::row(s.bbox.y + s.bbox.height / 2.0);
-        let mut along_x: Vec<usize> = (0..self.spans.len()).filter(|&i| overlapped[i]).collect();
-        along_x.sort_by(|&a, &b| self.spans[a].bbox.x.total_cmp(&self.spans[b].bbox.x));
+        let mut centred: Vec<usize> = (0..self.spans.len()).filter(|&i| overlapped[i]).collect();
+        centred.sort_by(|&a, &b| self.spans[a].bbox.x.total_cmp(&self.spans[b].bbox.x));
         let mut same_text: HashMap<(&str, i64), Vec<usize>> = HashMap::new();
-        for i in along_x {
+        for i in centred {
             let s = &self.spans[i];
             same_text
                 .entry((s.text.as_str(), centre_row(s)))
@@ -16332,10 +16359,7 @@ impl<'doc> TextExtractor<'doc> {
                     // mapped to the page: at ±90° the advance runs down or up
                     // the page, at 180° leftward and the height downward.
                     // Upright runs keep the box above, as they were.
-                    let upright = combined_char.b.abs() <= 1e-4
-                        && combined_char.c.abs() <= 1e-4
-                        && combined_char.a > 0.0
-                        && combined_char.d > 0.0;
+                    let upright = is_upright(&combined_char);
                     let across_len = combined_char.c.hypot(combined_char.d);
                     if wmode == 0 && !upright && across_len > 1e-6 {
                         // Along the matrix's first column, the height along
