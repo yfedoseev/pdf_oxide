@@ -65,7 +65,7 @@ pkg-fmt = "zip"
 
 [package.metadata.deb]
 maintainer = "Yury Fedoseev <yfedoseev@gmail.com>"
-copyright = "2025-2026, Yury Fedoseev"
+copyright = "2025-2027, Yury Fedoseev"
 depends = "$auto"
 section = "utility"
 priority = "optional"
