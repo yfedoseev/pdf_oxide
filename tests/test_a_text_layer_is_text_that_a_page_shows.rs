@@ -75,3 +75,131 @@ fn test_text_in_a_hidden_layer_is_no_text_layer() {
     assert!(has_text_layer(page("ON")));
     assert!(!has_text_layer(page("OFF")));
 }
+
+/// Where nothing was found but part of the page was not read, the caller is told
+/// to go on and extract.
+#[test]
+fn test_a_page_that_is_not_read_whole_may_have_a_text_layer() {
+    let damaged =
+        |entries: &str| stream_body(&format!("{entries} /Filter /FlateDecode"), b"damaged");
+    let form = damaged("/Type /XObject /Subtype /Form /BBox [0 0 612 792]");
+    let resources = "/Resources << /Font << /F1 5 0 R >> /XObject << /Fm 6 0 R >> >>";
+    let with_form = one_page_bodies(resources, "/Fm Do", HELVETICA, vec![form]);
+
+    let mut with_contents = one_page_bodies(FONT, "", HELVETICA, vec![damaged("")]);
+    let page = String::from_utf8(with_contents[2].clone()).expect("the page's dictionary");
+    let page = page.replace("/Contents 4 0 R", "/Contents [4 0 R 6 0 R]");
+    with_contents[2] = page.into_bytes();
+
+    for bodies in [with_form, with_contents] {
+        let doc = PdfDocument::from_bytes(raw_pdf(&bodies, 0)).expect("open");
+        // Asked twice: what was kept of the first reading does not change it.
+        assert!(doc.has_text_layer(0).expect("first"));
+        assert!(doc.has_text_layer(0).expect("second"));
+    }
+}
+
+/// The digits of `instructions` as an `ASCIIHexDecode` stream that breaks off.
+fn cut_stream(entries: &str, instructions: &str) -> Vec<u8> {
+    let digits: String = instructions.bytes().map(|b| format!("{b:02X}")).collect();
+    stream_body(&format!("{entries} /Filter /ASCIIHexDecode"), format!("{digits}!").as_bytes())
+}
+
+/// What a filter gives before the damage of a stream is read, and the rest may
+/// have been text.
+#[test]
+fn test_a_page_with_a_stream_that_breaks_off_may_have_a_text_layer() {
+    let mut with_contents = one_page_bodies(FONT, "", HELVETICA, vec![]);
+    with_contents[3] = cut_stream("", "0 0 10 10 re f ");
+
+    let resources = "/Resources << /Font << /F1 5 0 R >> /XObject << /Fm 6 0 R >> >>";
+    let form = |instructions: &str| {
+        // With a font of its own, the form is one whose text is kept for its next use.
+        let entries = "/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
+                       /Resources << /Font << /F1 5 0 R >> >>";
+        let form = cut_stream(entries, instructions);
+        one_page_bodies(resources, "/Fm Do", HELVETICA, vec![form])
+    };
+
+    for bodies in [with_contents, form("0 0 10 10 re f "), form("BT ET ")] {
+        let doc = PdfDocument::from_bytes(raw_pdf(&bodies, 0)).expect("open");
+        // The stream is decoded once: what was kept of it must tell as well.
+        for _ in 0..4 {
+            assert!(doc.has_text_layer(0).expect("has_text_layer"));
+            assert_eq!(doc.extract_text(0).expect("text"), "");
+        }
+    }
+}
+
+/// The damage of a form is told through the form that draws it.
+#[test]
+fn test_a_form_that_breaks_off_inside_another_may_have_a_text_layer() {
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 612 792]";
+    let outer = format!("{form} /Resources << /Font << /F1 5 0 R >> /XObject << /In 7 0 R >> >>");
+    let inner = format!("{form} /Resources << /Font << /F1 5 0 R >> >>");
+    let forms = vec![stream_body(&outer, b"/In Do"), cut_stream(&inner, "BT ET ")];
+    let page_entries = "/Resources << /XObject << /Fm 6 0 R >> >>";
+    let bodies = one_page_bodies(page_entries, "/Fm Do", HELVETICA, forms);
+    let doc = PdfDocument::from_bytes(raw_pdf(&bodies, 0)).expect("open");
+    for _ in 0..5 {
+        assert!(doc.has_text_layer(0).expect("has_text_layer"));
+    }
+}
+
+/// A form that does not parse is content that is not read.
+#[test]
+fn test_a_form_that_does_not_load_may_have_a_text_layer() {
+    let page_entries = "/Resources << /XObject << /Fm 6 0 R >> >>";
+    let form = b"<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] ]".to_vec();
+    let bodies = one_page_bodies(page_entries, "/Fm Do", HELVETICA, vec![form]);
+    let doc = PdfDocument::from_bytes(raw_pdf(&bodies, 0)).expect("open");
+    for _ in 0..3 {
+        assert!(doc.has_text_layer(0).expect("has_text_layer"));
+        assert_eq!(doc.extract_text(0).expect("text"), "");
+    }
+}
+
+/// Text is shown in a font (§9.3.1), so a scan with none has no text in the
+/// part that was not read either.
+#[test]
+fn test_a_page_without_fonts_has_no_text_layer_however_damaged() {
+    for damage in [
+        cut_stream("", "0 0 10 10 re f "),
+        stream_body("/Filter /FlateDecode", b"damaged"),
+    ] {
+        let mut bodies = one_page_bodies("/Resources << >>", "", HELVETICA, vec![]);
+        bodies[3] = damage;
+        assert!(!has_text_layer(raw_pdf(&bodies, 0)));
+    }
+}
+
+/// Content that was read whole leaves nothing to look for, even where a warning
+/// says that some of it is left out of the text: the content of a `Private`
+/// element is not exported (§14.8.4.2, Table 333).
+#[test]
+fn test_a_page_whose_text_is_private_has_no_text_layer() {
+    let page = |kind: &str| {
+        let content = "/P << /MCID 0 >> BDC BT /F1 12 Tf 100 700 Td (ab) Tj ET EMC";
+        let entries = format!("{FONT} /StructParents 0");
+        let tree = vec![
+            b"<< /Type /StructTreeRoot /K [7 0 R] /ParentTree 8 0 R >>".to_vec(),
+            format!("<< /Type /StructElem /S /{kind} /P 6 0 R /Pg 3 0 R /K [0] >>").into_bytes(),
+            b"<< /Nums [0 [7 0 R]] >>".to_vec(),
+        ];
+        let mut bodies = one_page_bodies(&entries, content, HELVETICA, tree);
+        bodies[0] =
+            b"<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot 6 0 R >>"
+                .to_vec();
+        raw_pdf(&bodies, 0)
+    };
+    assert!(has_text_layer(page("P")));
+    assert!(!has_text_layer(page("Private")));
+}
+
+/// An annotation is drawn over the page (§12.5), and is no part of its content.
+#[test]
+fn test_the_text_of_an_annotation_is_not_text_of_the_page() {
+    let note = "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /Contents (note) >>";
+    let page = format!("{FONT} /Annots [{note}]");
+    assert!(!has_text_layer(one_page(&page, "BT ET", HELVETICA, vec![])));
+}

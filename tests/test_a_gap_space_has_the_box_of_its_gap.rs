@@ -48,8 +48,8 @@ fn test_a_gap_space_follows_the_direction_of_the_text() {
     );
 }
 
-/// Text turned over by a negative size, or run leftward by a negative scale, is
-/// read in the order of its glyphs, the space between the words.
+/// Text turned over by a negative size, or run leftward by a negative scale:
+/// the characters are listed from left to right, the space between the words.
 #[test]
 fn test_a_gap_space_stays_between_its_words_where_the_size_is_negative() {
     let text = |ops: &str| -> String {
@@ -66,9 +66,9 @@ fn test_a_gap_space_stays_between_its_words_where_the_size_is_negative() {
     assert_eq!(text("-100 Tz /F1 12 Tf 1 0 0 1 300 700 Tm"), "dc ba");
 }
 
-/// In vertical writing the number moves the pen along y, here half an em up from
-/// the end of a glyph one em long, and the em is centred on the line, which
-/// stands at x = 100 (§9.4.4, §9.7.4.3).
+/// In vertical writing the gap runs down the line from the end of a glyph one em
+/// long, and the em is centred on the line, which stands at x = 100 (§9.4.4,
+/// §9.7.4.3).
 #[test]
 fn test_a_gap_space_in_vertical_writing_runs_along_its_line() {
     let font = "<< /Type /Font /Subtype /Type0 /BaseFont /Song /Encoding /UniGB-UCS2-V \
@@ -78,12 +78,27 @@ fn test_a_gap_space_in_vertical_writing_runs_along_its_line() {
         "/F1 12 Tf 1 0 0 1 100 700 Tm",
         "/F1 1 Tf 12 0 0 12 100 700 Tm",
     ] {
-        let content = format!("BT {size} [<4E00> -500 <4E8C>] TJ ET");
+        let content = format!("BT {size} [<4E00> 500 <4E8C>] TJ ET");
         let doc = PdfDocument::from_bytes(one_page(FONT, &content, font, vec![])).expect("open");
         let chars = doc.extract_chars(0).expect("characters");
         let space = chars.iter().find(|c| c.synthetic).expect("a space");
         let b = space.bbox;
         let hundredths = [b.x, b.y, b.width, b.height].map(|v| (v * 100.0).round() as i32);
-        assert_eq!(hundredths, [9400, 68800, 1200, 600], "{size}");
+        assert_eq!(hundredths, [9400, 68200, 1200, 600], "{size}");
     }
+}
+
+/// The spacing of a line set at a negative size is reckoned along its glyphs: a
+/// positive `Tc` then draws them together (§9.4.4).
+#[test]
+fn test_a_number_that_undoes_the_spacing_of_a_negative_size_is_no_gap() {
+    let characters = |ops: &str| -> String {
+        let content = format!("BT /F1 -12 Tf 1 0 0 1 300 700 Tm {ops} TJ ET");
+        let doc =
+            PdfDocument::from_bytes(one_page(FONT, &content, HELVETICA, vec![])).expect("open");
+        let chars = doc.extract_chars(0).expect("characters");
+        chars.iter().map(|c| c.char).collect()
+    };
+    assert_eq!(characters("2.4 Tc [(ab) -200 (cd)]"), "dcba");
+    assert_eq!(characters("-2.4 Tc [(ab) -200 (cd)]"), "dc ba");
 }

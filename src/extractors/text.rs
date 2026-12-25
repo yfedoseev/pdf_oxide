@@ -235,6 +235,9 @@ pub struct TextExtractionConfig {
     /// **HEURISTIC**: When a TJ array contains a negative offset (in text space units),
     /// and that offset exceeds this threshold, a space character is inserted.
     ///
+    /// In vertical writing a positive offset opens the gap, and is compared
+    /// negated.
+    ///
     /// **Default**: -120.0 units ≈ 0.12em
     /// - Typical word space: 0.25-0.33em (250-330 units)
     /// - Typical letter kerning: <0.1em (<100 units)
@@ -4245,6 +4248,17 @@ impl<'doc> TextExtractor<'doc> {
         self.flush_tj_span_buffer()
     }
 
+    /// A `TJ` number as horizontal writing states it: a negative one opens a
+    /// gap. Down a vertical line it is a positive one that does (ISO
+    /// 32000-1:2008 §9.4.3, Table 109).
+    fn tj_number_along_line(&self, offset: f32) -> f32 {
+        if self.state_stack.current().text_wmode == 0 {
+            offset
+        } else {
+            -offset
+        }
+    }
+
     /// A `TJ` number as the value the word-space test weighs, in thousandths
     /// of an em: a stand-in for the decision, not a gap. ISO 32000-1:2008
     /// §9.4.4 moves the pen after each glyph by its width less the number,
@@ -4258,14 +4272,21 @@ impl<'doc> TextExtractor<'doc> {
     /// an em apart (the word margin other readers use), it is weighed as it
     /// stands, so a lightly tracked line keeps a word gap the threshold
     /// passes. A positive `Tc` is the run's own letter spacing, opened
-    /// between every glyph alike, and is not counted.
+    /// between every glyph alike, and is not counted. Down a vertical line a
+    /// positive `Tc` draws the glyphs together (§9.3.2), and so it does where
+    /// the size is negative.
     fn tj_offset_gap(&self, offset: f32) -> f32 {
         let state = self.state_stack.current();
-        let size = state.font_size.abs();
-        if size.is_nan() || size <= 0.0 || !state.char_space.is_finite() || !offset.is_finite() {
+        let offset = self.tj_number_along_line(offset);
+        let spacing_em = if state.text_wmode == 0 {
+            state.char_space / state.font_size
+        } else {
+            -state.char_space / state.font_size
+        };
+        if !spacing_em.is_finite() || !offset.is_finite() {
             return offset;
         }
-        let tracking = -1000.0 * state.char_space.min(0.0) / size;
+        let tracking = -1000.0 * spacing_em.min(0.0);
         if tracking <= 0.0 {
             return offset;
         }
@@ -11440,6 +11461,7 @@ impl<'doc> TextExtractor<'doc> {
                 if let Err(e) = self.process_xobject(&name) {
                     // Log error but continue processing - don't fail the entire extraction
                     log::warn!("Failed to process XObject '{}': {}", name, e);
+                    crate::extractors::warnings::note_content_left_unread();
                 }
             },
 
@@ -11958,6 +11980,7 @@ impl<'doc> TextExtractor<'doc> {
                                 let stroke_color_rgb = state.stroke_color_rgb;
                                 let render_mode = state.render_mode;
                                 let text_wmode = state.text_wmode;
+                                let horizontal_scaling = state.horizontal_scaling;
 
                                 // Calculate effective font size (accounting for CTM and text matrix scaling)
                                 let combined = text_matrix.multiply(&ctm);
@@ -12010,27 +12033,32 @@ impl<'doc> TextExtractor<'doc> {
 
                                 // The gap by the height of the text, turned as
                                 // the text is (§9.4.4), and signed as the box of
-                                // a glyph is where the size is negative. In vertical writing it
-                                // runs along y, and the glyphs are centred on
-                                // the line (§9.7.4.3).
+                                // a glyph is where the size is negative. In
+                                // vertical writing it runs along y, and the
+                                // glyphs are centred on the line (§9.7.4.3).
+                                // The sides keep their signs until the box is
+                                // turned: `Rect::new` would move its corner.
                                 let gap_box = if text_wmode == 0 {
-                                    let upright =
-                                        Rect::new(pos.x, pos.y, gap_on_page, effective_font_size);
+                                    let gap = Rect {
+                                        x: pos.x,
+                                        y: pos.y,
+                                        width: gap_on_page,
+                                        height: effective_font_size,
+                                    };
                                     if is_upright(&combined) {
-                                        upright
+                                        gap.normalize()
                                     } else {
-                                        run_extent(&upright, run_axes(&combined))
+                                        run_extent(&gap, run_axes(&combined)).normalize()
                                     }
                                 } else {
-                                    let across = font_size * combined.a.hypot(combined.b);
-                                    let half = font_size / 2.0;
-                                    let centred = Rect::new(
-                                        pos.x - combined.a * half,
-                                        pos.y - combined.b * half,
-                                        across,
-                                        gap_on_page,
-                                    );
-                                    run_extent(&centred, run_axes(&combined))
+                                    let em = font_size * horizontal_scaling / 100.0;
+                                    let centred = Rect {
+                                        x: pos.x - combined.a * em / 2.0,
+                                        y: pos.y - combined.b * em / 2.0,
+                                        width: em * combined.a.hypot(combined.b),
+                                        height: gap_on_page,
+                                    };
+                                    run_extent(&centred, run_axes(&combined)).normalize()
                                 };
 
                                 let mut space_char = TextChar {
@@ -12442,10 +12470,10 @@ impl<'doc> TextExtractor<'doc> {
         // run, and its glyphs stand in no gap of it. A copy stands within a
         // row of its run, so its run looks in its own row and the two beside.
         let centre_row = |s: &TextSpan| GlyphCentres::row(s.bbox.y + s.bbox.height / 2.0);
-        let mut centred: Vec<usize> = (0..self.spans.len()).filter(|&i| overlapped[i]).collect();
-        centred.sort_by(|&a, &b| self.spans[a].bbox.x.total_cmp(&self.spans[b].bbox.x));
+        let mut along_x: Vec<usize> = (0..self.spans.len()).filter(|&i| overlapped[i]).collect();
+        along_x.sort_by(|&a, &b| self.spans[a].bbox.x.total_cmp(&self.spans[b].bbox.x));
         let mut same_text: HashMap<(&str, i64), Vec<usize>> = HashMap::new();
-        for i in centred {
+        for i in along_x {
             let s = &self.spans[i];
             same_text
                 .entry((s.text.as_str(), centre_row(s)))
@@ -12994,6 +13022,7 @@ impl<'doc> TextExtractor<'doc> {
     }
 
     fn report_resource_cap(&mut self, which: &str, limit: u32) {
+        crate::extractors::warnings::note_content_left_unread();
         if self.xobject_limit_reported {
             return;
         }
@@ -13102,6 +13131,7 @@ impl<'doc> TextExtractor<'doc> {
             .lock_or_reset()
             .contains(&xobject_ref)
         {
+            doc.note_if_read_in_part(xobject_ref);
             return Ok(());
         }
 
@@ -13160,6 +13190,7 @@ impl<'doc> TextExtractor<'doc> {
             Some(d) => d,
             None => {
                 log::debug!("XObject '{}' is not a dictionary", name);
+                crate::extractors::warnings::note_content_left_unread();
                 return Ok(());
             },
         };
@@ -13249,6 +13280,7 @@ impl<'doc> TextExtractor<'doc> {
                     match doc.decode_stream_with_encryption(&xobject, xobject_ref) {
                         Ok(data) => doc.cache_xobject_stream_shared(xobject_ref, data),
                         Err(e) => {
+                            crate::extractors::warnings::note_content_left_unread();
                             crate::extractors::warnings::report_content_skipped(format!(
                                 "Failed to decode Form XObject '{}' stream: {}, skipping",
                                 name, e
@@ -13257,6 +13289,10 @@ impl<'doc> TextExtractor<'doc> {
                         },
                     }
                 };
+                // Before the note: a form that was read in part is not kept, so that
+                // each use of it tells.
+                let unread_at_entry = crate::extractors::warnings::content_left_unread();
+                doc.note_if_read_in_part(xobject_ref);
 
                 if !crate::document::PdfDocument::may_contain_text(&stream_data) {
                     log::debug!(
@@ -13639,8 +13675,9 @@ impl<'doc> TextExtractor<'doc> {
                 // We still require `has_own_resources` so that font lookups are
                 // self-contained; XObjects that inherit page-level fonts would
                 // produce spans whose glyph mappings depend on caller context.
-                // A form that met an unreadable resource is not cached: another page
-                // drawing it must meet, and report, the same failure. Nor is one
+                // A form that met an unreadable resource, or a form in it that
+                // could not be read, is not cached: another page drawing it must
+                // meet, and report, the same failure. Nor is one
                 // in which a nested form was skipped as already drawn at that
                 // place on this page: what it holds then depends on the page,
                 // and another page drawing it shows the nested form's text.
@@ -13661,6 +13698,7 @@ impl<'doc> TextExtractor<'doc> {
                     && self.extract_spans
                     && recordable_under_filters
                     && self.resource_failures == failures_before_form
+                    && crate::extractors::warnings::content_left_unread() == unread_at_entry
                     && self.xobject_skips[skips_at_entry..]
                         .iter()
                         .all(|&skipped| skipped > drawn_at)
@@ -14131,16 +14169,17 @@ impl<'doc> TextExtractor<'doc> {
                     }
                 },
                 TextElement::Offset(offset) => {
+                    let along_line = self.tj_number_along_line(*offset);
                     // Track TJ offset for statistical analysis
                     // Per ISO 32000-1:2008 Section 9.4.4, collect all TJ values
                     // to detect justified vs normal text through coefficient of variation
                     if self.tj_offset_history.len() < 10000 {
                         // Keep history reasonable size (first 10k offsets per document)
                         // and update the running accumulators.
-                        let x = *offset as f64;
+                        let x = along_line as f64;
                         self.tj_sum += x;
                         self.tj_sum_sq += x * x;
-                        self.tj_offset_history.push(*offset);
+                        self.tj_offset_history.push(along_line);
                         self.tj_stats_len = self.tj_offset_history.len();
                     }
 
@@ -14148,11 +14187,12 @@ impl<'doc> TextExtractor<'doc> {
                     // The offset applies AFTER the previous string, affecting spacing to next string
                     if !self.tj_character_array.is_empty() {
                         let last_idx = self.tj_character_array.len() - 1;
-                        self.tj_character_array[last_idx].tj_offset = Some(*offset as i32);
+                        self.tj_character_array[last_idx].tj_offset = Some(along_line as i32);
                     }
 
                     // Check if this offset indicates a word boundary
-                    // Per PDF spec: negative offsets increase spacing
+                    // Per PDF spec: negative offsets increase spacing, or
+                    // positive ones in vertical writing (§9.4.3)
                     // Use geometry-based adaptive threshold
                     let threshold = self.calculate_adaptive_tj_threshold();
                     if self.tj_offset_gap(*offset) < threshold {
@@ -14220,7 +14260,7 @@ impl<'doc> TextExtractor<'doc> {
                             }
                             if self.spans.len() == before + 1 {
                                 // The offset is in thousandths of an em (§9.4.3).
-                                let gap_em = -*offset / 1000.0;
+                                let gap_em = -along_line / 1000.0;
                                 offset_space =
                                     buffer_last.map(|c| (before, buffer_base, c, gap_em));
                             }

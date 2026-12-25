@@ -251,10 +251,37 @@ thread_local! {
     /// Warnings raised on this thread, counted before a repeat or a full sink
     /// drops them.
     static RAISED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// See [`content_left_unread`].
+    static LEFT_UNREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// See [`streams_cut`].
+    static STREAMS_CUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-fn note_warning_raised() {
-    RAISED.with(|r| r.set(r.get().wrapping_add(1)));
+fn count_one(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>) {
+    counter.with(|n| n.set(n.get().wrapping_add(1)));
+}
+
+/// Notes that instructions of a page were not read: a stream of them is
+/// damaged, or a limit was reached.
+pub(crate) fn note_content_left_unread() {
+    count_one(&LEFT_UNREAD);
+}
+
+/// How many times this thread left instructions of a page unread: a mark for
+/// telling whether some work read them all.
+pub(crate) fn content_left_unread() -> u64 {
+    LEFT_UNREAD.with(std::cell::Cell::get)
+}
+
+/// Notes that a filter gave only the part of a stream before its damage.
+pub(crate) fn note_stream_cut() {
+    count_one(&STREAMS_CUT);
+}
+
+/// How many streams this thread has decoded only in part: a mark for telling
+/// whether one was decoded whole.
+pub(crate) fn streams_cut() -> u64 {
+    STREAMS_CUT.with(std::cell::Cell::get)
 }
 
 /// How many warnings this thread has raised, to a document's sink or its own:
@@ -337,7 +364,7 @@ pub(crate) fn recording_warnings<R>(f: impl FnOnce() -> R) -> (R, Vec<(RaisedTo,
 /// Push a structured warning into this thread's sink. Called by
 /// free-function log sites that can't access a `&PdfDocument`.
 pub fn push_global_warning(warning: Warning) {
-    note_warning_raised();
+    count_one(&RAISED);
     WARNING_SINK.with(|sink| {
         let mut v = sink.borrow_mut();
         if v.len() >= MAX_SINK_ENTRIES {
@@ -459,7 +486,7 @@ impl WarningSink {
     /// existing `log::warn!` sites continue to fire on their own. Use
     /// `push_with_log` from the migrated call sites to emit both.
     pub fn push(&self, warning: Warning) {
-        note_warning_raised();
+        count_one(&RAISED);
         if let Ok(mut v) = self.warnings.lock() {
             // The same repeat rule as the thread sink: a page's text is
             // extracted by more than one extractor pass, and a font that

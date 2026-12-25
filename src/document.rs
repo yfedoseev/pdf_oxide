@@ -2411,6 +2411,10 @@ pub struct PdfDocument {
     /// Runs the running-artifact pass on one thread at a time; see
     /// [`PassGate`].
     running_artifact_gate: PassGate,
+    /// The pages whose kept content lacks what could not be decoded.
+    pages_with_lost_content: Mutex<HashSet<usize>>,
+    /// The streams whose filters gave only the part before their damage.
+    streams_read_in_part: Mutex<HashSet<ObjectRef>>,
     /// Runs [`Self::compute_repeated_running_head_foot`] on one thread at a
     /// time.
     repeated_head_foot_gate: PassGate,
@@ -4493,6 +4497,8 @@ impl PdfDocument {
             ),
             running_artifact_signatures: Mutex::new(None),
             running_artifact_gate: PassGate::new(),
+            pages_with_lost_content: Mutex::new(HashSet::new()),
+            streams_read_in_part: Mutex::new(HashSet::new()),
             repeated_head_foot_gate: PassGate::new(),
             hyphenated_vocabulary: Mutex::new(None),
             page_label_ranges: Mutex::new(None),
@@ -4859,6 +4865,31 @@ impl PdfDocument {
     /// # }
     /// ```
     pub fn decode_stream_with_encryption(
+        &self,
+        stream_obj: &Object,
+        obj_ref: ObjectRef,
+    ) -> Result<Vec<u8>> {
+        let cut = crate::extractors::warnings::streams_cut();
+        let decoded = self.decrypt_and_decode_stream(stream_obj, obj_ref);
+        if crate::extractors::warnings::streams_cut() != cut {
+            self.streams_read_in_part.lock_or_recover().insert(obj_ref);
+        }
+        decoded
+    }
+
+    /// Notes that content was left unread when `stream` was decoded only in
+    /// part, now or earlier: the data kept of it do not say so.
+    pub(crate) fn note_if_read_in_part(&self, stream: ObjectRef) {
+        if self
+            .streams_read_in_part
+            .lock_or_recover()
+            .contains(&stream)
+        {
+            crate::extractors::warnings::note_content_left_unread();
+        }
+    }
+
+    fn decrypt_and_decode_stream(
         &self,
         stream_obj: &Object,
         obj_ref: ObjectRef,
@@ -5384,6 +5415,8 @@ impl PdfDocument {
         *self.page_label_ranges.lock_or_recover() = None;
         self.decoded_object_streams.lock_or_recover().clear();
         self.page_content_cache.lock_or_recover().clear();
+        self.pages_with_lost_content.lock_or_recover().clear();
+        self.streams_read_in_part.lock_or_recover().clear();
         self.page_spans_cache.lock_or_recover().clear();
         self.converter_layouts_cache.lock_or_recover().clear();
         self.page_texts_cache.lock_or_recover().clear();
@@ -7834,11 +7867,10 @@ impl PdfDocument {
         // If already in object cache, check directly
         let cached_opt = self.object_cache.lock_or_recover().get(&obj_ref).cloned();
         if let Some(cached) = cached_opt {
-            let is_form = cached
-                .as_dict()
-                .and_then(|d| d.get("Subtype"))
-                .and_then(|s| s.as_name())
-                == Some("Form");
+            let Some(dict) = cached.as_dict() else {
+                return true; // conservative fallback: the object is damaged or absent
+            };
+            let is_form = dict.get("Subtype").and_then(|s| s.as_name()) == Some("Form");
             if !is_form {
                 self.image_xobject_cache.lock_or_reset().insert(obj_ref);
             }
@@ -10805,6 +10837,9 @@ impl PdfDocument {
     }
 
     fn report_content_stream_loss(&self, page_index: usize, detail: &str) {
+        self.pages_with_lost_content
+            .lock_or_recover()
+            .insert(page_index);
         self.push_structured_warning(crate::extractors::warnings::Warning {
             category: crate::extractors::warnings::WarningCategory::SpecViolation,
             page: Some(page_index),
@@ -22931,12 +22966,18 @@ impl PdfDocument {
     /// The invisible text that OCR sets over a scan counts. A text object that
     /// shows nothing, or only spaces, does not (ISO 32000-1:2008 §9.4.1,
     /// §9.4.3), and nor does text that extraction leaves out: in a hidden
-    /// layer, outside a clip or off the page. Form fields and annotations are
-    /// not the content of the page.
+    /// layer, outside a clip, off the page, or in a font whose codes have no
+    /// Unicode. So `false` does not mean that the page hides no text. Form
+    /// fields and annotations are not the content of the page.
     ///
-    /// Returns `true` for a page whose content cannot be read at all, so that
-    /// the caller still tries to extract it.
+    /// Returns `true` where no text was found but part of the content could
+    /// not be read (it is damaged, or past a limit), so that the caller still
+    /// tries to extract it. A page with no font and no form has nothing that
+    /// could show text (§9.3.1), whatever part of it was read.
+    ///
+    /// Reads the page's text, and no other page.
     pub fn has_text_layer(&self, page_index: usize) -> Result<bool> {
+        self.require_authenticated()?;
         let page = self.page_object(page_index)?;
         let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
             offset: 0,
@@ -22947,11 +22988,29 @@ impl PdfDocument {
             return Ok(false);
         }
         if self.cached_page_content(page_index).is_err() {
-            return Ok(true);
+            return Ok(!self.page_cannot_have_text(page_dict));
         }
-        // The spans are kept for the extraction that usually follows.
-        let spans = self.visible_spans_shared(page_index)?;
-        Ok(spans.iter().any(|span| !span.text.trim().is_empty()))
+        // The page alone, not `page_spans`: its running-artifact pass reads
+        // every page of the document, and it adds the annotations' text.
+        let unread = crate::extractors::warnings::content_left_unread();
+        let mut spans = self.extract_spans_raw_with_default_layers(page_index)?;
+        self.drop_offpage_spans(page_index, &mut spans);
+        self.drop_private_content(page_index, &mut spans);
+        let erased = self
+            .erase_regions
+            .lock_or_recover()
+            .get(&page_index)
+            .cloned();
+        let shown = spans.iter().any(|span| {
+            let is_erased = || erased.iter().flatten().any(|r| r.intersects(&span.bbox));
+            !span.text.trim().is_empty() && !is_erased()
+        });
+        Ok(shown
+            || crate::extractors::warnings::content_left_unread() != unread
+            || self
+                .pages_with_lost_content
+                .lock_or_recover()
+                .contains(&page_index))
     }
 
     /// Returns the document's `/P` permission flags as a `PdfPermissions`
@@ -42628,9 +42687,12 @@ impl PdfDocument {
         };
 
         // Contents can be either a single stream, an array of streams, or a direct stream object
+        let mut cut = crate::extractors::warnings::streams_cut();
         let content_data = if let Some(contents_ref_val) = contents_ref.as_reference() {
             // Contents is a reference - it could point to either a Stream or an Array
             let contents = self.load_object(contents_ref_val)?;
+            // An object stream cut while the object was loaded is not the page's content.
+            cut = crate::extractors::warnings::streams_cut();
 
             // Check if the loaded object is an Array (indirect array)
             if let Some(contents_array) = contents.as_array() {
@@ -42649,6 +42711,11 @@ impl PdfDocument {
             // For direct objects, use regular decoding (no encryption key)
             contents_ref.decode_stream_data()?
         };
+        if crate::extractors::warnings::streams_cut() != cut {
+            self.pages_with_lost_content
+                .lock_or_recover()
+                .insert(page_index);
+        }
 
         log::debug!(
             "Retrieved {} bytes of content data for page {}: {:?}",

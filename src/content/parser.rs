@@ -174,6 +174,7 @@ fn push_operator_cap_warning() {
     let cap = effective_max_operators();
     let msg = format!("Content stream exceeded {cap} operators, truncating");
     log::warn!("{msg}");
+    crate::extractors::warnings::note_content_left_unread();
     crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
         category: crate::extractors::warnings::WarningCategory::OperatorCapExceeded,
         page: None,

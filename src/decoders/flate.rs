@@ -699,6 +699,7 @@ fn report_recovery(message: String) {
 /// the stream, and nothing in them says so (§7.4.4 defers to zlib, which
 /// ends the stream at the damage).
 fn report_partial_recovery(message: String) {
+    crate::extractors::warnings::note_stream_cut();
     log::warn!("{message}");
     crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
         category: crate::extractors::warnings::WarningCategory::ContentSkipped,

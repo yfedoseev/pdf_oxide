@@ -437,24 +437,9 @@ fn probe10_per_span_wmode_visible_via_extract_spans_but_not_in_html_output() {
 
 /// `[<0001> -32767 <0002>] TJ` under vertical mode: pin no overflow, no NaN.
 ///
-/// Sign convention observation: per ISO 32000-1 §9.4.3 a TJ number element
-/// is "subtracted from the current... vertical coordinate". The
-/// implementation encodes this as `displacement = -offset/1000 * fs`, so a
-/// negative offset (-32767) produces a POSITIVE displacement (+393.2 in
-/// text-space y). With identity Tm under WMode 1, this moves the cursor
-/// UP in PDF user space, NOT downward in the writing direction. The net
-/// effect with the glyph's negative w1y is that B ends up ABOVE A.
-///
-/// This may or may not be a spec-conformance bug — the spec text doesn't
-/// directly say whether "subtracted from the vertical coordinate" means
-/// "text-space y" or "writing-direction-forward". Several real
-/// implementations (Adobe Reader observed) treat negative TJ offsets in
-/// vertical mode as moving DOWNWARD (forward in writing direction), which
-/// would require the formula to be `+offset/1000 * fs` in vertical, or
-/// equivalently the displacement to be NEGATIVE in y for negative offset.
-///
-/// Pin: the current behavior makes B sit ABOVE A. If a future fix changes
-/// this convention, update this test.
+/// A TJ number "shall be subtracted from the current vertical coordinate"
+/// (ISO 32000-1 §9.4.3, Table 109), so a negative one moves the pen up the
+/// line: B stands above A.
 #[test]
 fn probe11_large_negative_tj_offset_in_vertical_mode_no_overflow_or_nan() {
     // Td 100 200, not 100 700. The offset shifts B upward by ~381 (see below),

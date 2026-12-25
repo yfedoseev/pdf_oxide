@@ -60,6 +60,7 @@ fn recovered_prefix(output: Vec<u8>, bad: u8) -> Result<Vec<u8>> {
     if output.is_empty() {
         return Err(Error::Decode(format!("ASCIIHexDecode: invalid hex digit '{}'", bad as char)));
     }
+    crate::extractors::warnings::note_stream_cut();
     let message = format!(
         "ASCIIHexDecode stream recovered only in part, the rest is lost: {} bytes decoded \
          before the invalid digit '{}'",

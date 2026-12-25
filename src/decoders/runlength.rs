@@ -83,6 +83,7 @@ fn recovered_prefix(output: Vec<u8>, fault: String) -> Result<Vec<u8>> {
     if output.is_empty() {
         return Err(Error::Decode(format!("RunLengthDecode: {fault}")));
     }
+    crate::extractors::warnings::note_stream_cut();
     let message = format!(
         "RunLengthDecode stream recovered only in part, the rest is lost: {} bytes decoded \
          before the fault ({fault})",

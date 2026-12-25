@@ -50,6 +50,7 @@ pub struct CharacterInfo {
 
     /// TJ array offset value (in thousandths of em) - negative = extra space
     /// Per spec: Negative values in TJ array increase spacing between characters
+    /// (in vertical writing positive ones do; they are given negated here)
     pub tj_offset: Option<i32>,
 
     /// Current font size in points
