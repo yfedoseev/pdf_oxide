@@ -310,9 +310,10 @@ impl PyPdfDocument {
     /// reference to it (`doc[i]`, `iter(doc)`, `doc.pages`): a shared borrow, and
     /// a closed document raises.
     fn open_page_count(slf: &Py<Self>, py: Python<'_>) -> PyResult<usize> {
-        let doc = slf.borrow(py);
+        let doc = slf.try_borrow(py)?;
         doc.ensure_open()?;
-        doc.inner.page_count().map_err(|e| {
+        let inner = &doc.inner;
+        py.detach(|| inner.page_count()).map_err(|e| {
             py_error("open_page_count", format!("Failed to get page count: {}", e), &e)
         })
     }
@@ -631,9 +632,9 @@ impl PyPdfDocument {
         self.ensure_open()?;
         // `inner` is brought up to date after every edit, so it counts the pages
         // as edited; reading it needs only a shared borrow.
-        let value = self
-            .inner
-            .page_count()
+        let inner = &self.inner;
+        let value = py
+            .detach(|| inner.page_count())
             .map_err(|e| py_error("page_count", format!("Failed to get page count: {}", e), &e))?;
         // A real `int` (a Python subclass that also accepts the deprecated call
         // form), not a hand-written look-alike.
@@ -653,10 +654,10 @@ impl PyPdfDocument {
     ///     layers = doc.get_layers()
     ///     # ['Dieline', 'Varnish', 'Text', 'Barcode']
     ///     text = doc.extract_text(0, exclude_layers=['Dieline', 'Varnish'])
-    fn get_layers(&self) -> PyResult<Vec<String>> {
+    fn get_layers(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         self.ensure_open()?;
-        self.inner
-            .get_layers()
+        let inner = &self.inner;
+        py.detach(|| inner.get_layers())
             .map_err(|e| py_error("get_layers", format!("Failed to get layers: {}", e), &e))
     }
 
@@ -672,10 +673,10 @@ impl PyPdfDocument {
     ///     inks = doc.get_page_inks(0)
     ///     # ['PANTONE 186 C', 'Spot Varnish', 'Die Cut']
     ///     text = doc.extract_text(0, exclude_inks=['Spot Varnish', 'Die Cut'])
-    fn get_page_inks(&self, page: usize) -> PyResult<Vec<String>> {
+    fn get_page_inks(&self, py: Python<'_>, page: usize) -> PyResult<Vec<String>> {
         self.ensure_open()?;
-        self.inner
-            .get_page_inks(page)
+        let inner = &self.inner;
+        py.detach(|| inner.get_page_inks(page))
             .map_err(|e| py_error("get_page_inks", format!("Failed to get page inks: {}", e), &e))
     }
 
@@ -702,9 +703,10 @@ impl PyPdfDocument {
     /// Example:
     ///     inks = doc.get_page_inks_deep(0)
     ///     # ['Cut', 'PANTONE 186 C', 'yellow fluorescent']
-    fn get_page_inks_deep(&self, page: usize) -> PyResult<Vec<String>> {
+    fn get_page_inks_deep(&self, py: Python<'_>, page: usize) -> PyResult<Vec<String>> {
         self.ensure_open()?;
-        self.inner.get_page_inks_deep(page).map_err(|e| {
+        let inner = &self.inner;
+        py.detach(|| inner.get_page_inks_deep(page)).map_err(|e| {
             py_error("get_page_inks_deep", format!("Failed to get page inks (deep): {}", e), &e)
         })
     }
@@ -715,35 +717,42 @@ impl PyPdfDocument {
     ///
     /// Mirrors Rust `signatures::enumerate_signatures` and the C#
     /// `PdfDocument.Signatures` surface.
-    fn signatures(&self) -> PyResult<Vec<PySignature>> {
+    fn signatures(&self, py: Python<'_>) -> PyResult<Vec<PySignature>> {
         self.ensure_open()?;
-        let list = crate::signatures::enumerate_signatures(&self.inner).map_err(|e| {
-            py_error("signatures", format!("Failed to enumerate signatures: {}", e), &e)
-        })?;
+        let inner = &self.inner;
+        let list = py
+            .detach(|| crate::signatures::enumerate_signatures(inner))
+            .map_err(|e| {
+                py_error("signatures", format!("Failed to enumerate signatures: {}", e), &e)
+            })?;
         Ok(list.into_iter().map(|info| PySignature { info }).collect())
     }
 
     /// Count existing PDF signatures without materialising them.
-    fn signature_count(&self) -> PyResult<usize> {
+    fn signature_count(&self, py: Python<'_>) -> PyResult<usize> {
         self.ensure_open()?;
-        crate::signatures::count_signatures(&self.inner).map_err(|e| {
-            py_error("signature_count", format!("Failed to count signatures: {}", e), &e)
-        })
+        let inner = &self.inner;
+        py.detach(|| crate::signatures::count_signatures(inner))
+            .map_err(|e| {
+                py_error("signature_count", format!("Failed to count signatures: {}", e), &e)
+            })
     }
 
     /// The document's Document Security Store (`/DSS`) as a :class:`Dss`,
     /// or ``None`` if the PDF has no DSS. Mirrors Rust
     /// `signatures::read_dss`.
-    fn dss(&self) -> PyResult<Option<PyDss>> {
+    fn dss(&self, py: Python<'_>) -> PyResult<Option<PyDss>> {
         self.ensure_open()?;
         #[cfg(feature = "signatures")]
         {
-            crate::signatures::read_dss(&self.inner)
+            let inner = &self.inner;
+            py.detach(|| crate::signatures::read_dss(inner))
                 .map(|opt| opt.map(|dss| PyDss { dss }))
                 .map_err(|e| py_error("dss", format!("Failed to read DSS: {}", e), &e))
         }
         #[cfg(not(feature = "signatures"))]
         {
+            let _ = py;
             Ok(None)
         }
     }
@@ -860,13 +869,14 @@ impl PyPdfDocument {
 
     /// Identify and remove headers.
     #[pyo3(signature = (threshold=0.8))]
-    fn remove_headers(&mut self, threshold: f32) -> PyResult<usize> {
+    fn remove_headers(&mut self, py: Python<'_>, threshold: f32) -> PyResult<usize> {
         self.ensure_open()?;
         let result = (|| -> PyResult<usize> {
             // The editor must exist for the erasures to reach it: `save()`
             // opens one lazily and the sync below skips a missing one.
             self.ensure_editor()?;
-            let count = self.inner.remove_headers(threshold).map_err(|e| {
+            let inner = &mut self.inner;
+            let count = py.detach(|| inner.remove_headers(threshold)).map_err(|e| {
                 py_error("remove_headers", format!("Header removal failed: {}", e), &e)
             })?;
 
@@ -879,13 +889,14 @@ impl PyPdfDocument {
 
     /// Identify and remove footers.
     #[pyo3(signature = (threshold=0.8))]
-    fn remove_footers(&mut self, threshold: f32) -> PyResult<usize> {
+    fn remove_footers(&mut self, py: Python<'_>, threshold: f32) -> PyResult<usize> {
         self.ensure_open()?;
         let result = (|| -> PyResult<usize> {
             // The editor must exist for the erasures to reach it: `save()`
             // opens one lazily and the sync below skips a missing one.
             self.ensure_editor()?;
-            let count = self.inner.remove_footers(threshold).map_err(|e| {
+            let inner = &mut self.inner;
+            let count = py.detach(|| inner.remove_footers(threshold)).map_err(|e| {
                 py_error("remove_footers", format!("Footer removal failed: {}", e), &e)
             })?;
 
@@ -898,15 +909,18 @@ impl PyPdfDocument {
 
     /// Identify and remove both headers and footers.
     #[pyo3(signature = (threshold=0.8))]
-    fn remove_artifacts(&mut self, threshold: f32) -> PyResult<usize> {
+    fn remove_artifacts(&mut self, py: Python<'_>, threshold: f32) -> PyResult<usize> {
         self.ensure_open()?;
         let result = (|| -> PyResult<usize> {
             // The editor must exist for the erasures to reach it: `save()`
             // opens one lazily and the sync below skips a missing one.
             self.ensure_editor()?;
-            let count = self.inner.remove_artifacts(threshold).map_err(|e| {
-                py_error("remove_artifacts", format!("Artifact removal failed: {}", e), &e)
-            })?;
+            let inner = &mut self.inner;
+            let count = py
+                .detach(|| inner.remove_artifacts(threshold))
+                .map_err(|e| {
+                    py_error("remove_artifacts", format!("Artifact removal failed: {}", e), &e)
+                })?;
 
             self.sync_editor_erasures()?;
             Ok(count)
@@ -947,11 +961,12 @@ impl PyPdfDocument {
     }
 
     /// Erase header area.
-    fn erase_header(&mut self, page: usize) -> PyResult<()> {
+    fn erase_header(&mut self, py: Python<'_>, page: usize) -> PyResult<()> {
         self.ensure_open()?;
         let result = (|| -> PyResult<()> {
             self.ensure_editor()?;
-            self.inner.erase_header(page).map_err(|e| {
+            let inner = &mut self.inner;
+            py.detach(|| inner.erase_header(page)).map_err(|e| {
                 py_error("erase_header", format!("Failed to erase header: {}", e), &e)
             })?;
             self.sync_editor_erasures()?;
@@ -962,17 +977,18 @@ impl PyPdfDocument {
     }
 
     /// Deprecated: Use erase_header instead.
-    fn edit_header(&mut self, page: usize) -> PyResult<()> {
+    fn edit_header(&mut self, py: Python<'_>, page: usize) -> PyResult<()> {
         self.ensure_open()?;
-        self.erase_header(page)
+        self.erase_header(py, page)
     }
 
     /// Erase footer area.
-    fn erase_footer(&mut self, page: usize) -> PyResult<()> {
+    fn erase_footer(&mut self, py: Python<'_>, page: usize) -> PyResult<()> {
         self.ensure_open()?;
         let result = (|| -> PyResult<()> {
             self.ensure_editor()?;
-            self.inner.erase_footer(page).map_err(|e| {
+            let inner = &mut self.inner;
+            py.detach(|| inner.erase_footer(page)).map_err(|e| {
                 py_error("erase_footer", format!("Failed to erase footer: {}", e), &e)
             })?;
             self.sync_editor_erasures()?;
@@ -983,17 +999,18 @@ impl PyPdfDocument {
     }
 
     /// Deprecated: Use erase_footer instead.
-    fn edit_footer(&mut self, page: usize) -> PyResult<()> {
+    fn edit_footer(&mut self, py: Python<'_>, page: usize) -> PyResult<()> {
         self.ensure_open()?;
-        self.erase_footer(page)
+        self.erase_footer(py, page)
     }
 
     /// Erase both header and footer content.
-    fn erase_artifacts(&mut self, page: usize) -> PyResult<()> {
+    fn erase_artifacts(&mut self, py: Python<'_>, page: usize) -> PyResult<()> {
         self.ensure_open()?;
         let result = (|| -> PyResult<()> {
             self.ensure_editor()?;
-            self.inner.erase_artifacts(page).map_err(|e| {
+            let inner = &mut self.inner;
+            py.detach(|| inner.erase_artifacts(page)).map_err(|e| {
                 py_error("erase_artifacts", format!("Failed to erase artifacts: {}", e), &e)
             })?;
             self.sync_editor_erasures()?;
@@ -1011,7 +1028,7 @@ impl PyPdfDocument {
         page: usize,
         bbox: (f32, f32, f32, f32),
     ) -> PyResult<PyPdfPageRegion> {
-        slf.borrow(py).ensure_open()?;
+        slf.try_borrow(py)?.ensure_open()?;
         Ok(PyPdfPageRegion {
             doc: slf,
             page_index: page,
@@ -1130,6 +1147,7 @@ impl PyPdfDocument {
     #[allow(clippy::too_many_arguments)]
     fn render_page_fit(
         &self,
+        py: Python<'_>,
         page: usize,
         width: u32,
         height: u32,
@@ -1160,13 +1178,15 @@ impl PyPdfDocument {
                 max_output_pixels,
             )?;
 
-            crate::rendering::render_page_fit(&self.inner, page, width, height, &options)
+            let inner = &self.inner;
+            py.detach(|| crate::rendering::render_page_fit(inner, page, width, height, &options))
                 .map(|img| img.data)
                 .map_err(|e| pdf_error("render_page_fit", format!("Failed to render page: {e}")))
         }
         #[cfg(not(feature = "rendering"))]
         {
             let _ = (
+                py,
                 page,
                 width,
                 height,
@@ -1564,18 +1584,18 @@ impl PyPdfDocument {
     }
 
     /// Get the computed adaptive layout parameters for a page.
-    fn page_layout_params(&self, page: usize) -> PyResult<PyLayoutParams> {
+    fn page_layout_params(&self, py: Python<'_>, page: usize) -> PyResult<PyLayoutParams> {
         self.ensure_open()?;
         use crate::layout::{AdaptiveLayoutParams, DocumentProperties};
 
-        let spans = self.inner.visible_spans_in_rows(page).map_err(|e| {
+        let inner = &self.inner;
+        let (spans, media_box) =
+            py.detach(|| (inner.visible_spans_in_rows(page), inner.get_page_media_box(page)));
+        let spans = spans.map_err(|e| {
             py_error("page_layout_params", format!("Failed to extract spans: {}", e), &e)
         })?;
 
-        let media_box = self
-            .inner
-            .get_page_media_box(page)
-            .unwrap_or((0.0, 0.0, 612.0, 792.0));
+        let media_box = media_box.unwrap_or((0.0, 0.0, 612.0, 792.0));
         let page_bbox =
             crate::geometry::Rect::new(media_box.0, media_box.1, media_box.2, media_box.3);
 
@@ -1596,8 +1616,9 @@ impl PyPdfDocument {
     }
 
     /// Check if Tagged PDF.
-    fn has_structure_tree(&self) -> bool {
-        self.inner.has_structure_tree()
+    fn has_structure_tree(&self, py: Python<'_>) -> bool {
+        let inner = &self.inner;
+        py.detach(|| inner.has_structure_tree())
     }
 
     /// Convert page to plain text.
@@ -2102,66 +2123,69 @@ impl PyPdfDocument {
     }
 
     /// Convert the entire PDF to a DOCX file on disk.
-    fn to_docx(&self, path: &str) -> PyResult<()> {
+    fn to_docx(&self, py: Python<'_>, path: &str) -> PyResult<()> {
         self.ensure_open()?;
-        self.inner
-            .to_docx(path)
+        let inner = &self.inner;
+        py.detach(|| inner.to_docx(path))
             .map_err(|e| py_error("to_docx", format!("Failed to convert to DOCX: {}", e), &e))
     }
 
     /// Convert the entire PDF to DOCX bytes in memory.
     fn to_docx_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         self.ensure_open()?;
-        let bytes = self.inner.to_docx_bytes().map_err(|e| {
+        let inner = &self.inner;
+        let bytes = py.detach(|| inner.to_docx_bytes()).map_err(|e| {
             py_error("to_docx_bytes", format!("Failed to convert to DOCX: {}", e), &e)
         })?;
         Ok(PyBytes::new(py, &bytes))
     }
 
     /// Convert the entire PDF to a PPTX file on disk.
-    fn to_pptx(&self, path: &str) -> PyResult<()> {
+    fn to_pptx(&self, py: Python<'_>, path: &str) -> PyResult<()> {
         self.ensure_open()?;
-        self.inner
-            .to_pptx(path)
+        let inner = &self.inner;
+        py.detach(|| inner.to_pptx(path))
             .map_err(|e| py_error("to_pptx", format!("Failed to convert to PPTX: {}", e), &e))
     }
 
     /// Convert the entire PDF to PPTX bytes in memory.
     fn to_pptx_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         self.ensure_open()?;
-        let bytes = self.inner.to_pptx_bytes().map_err(|e| {
+        let inner = &self.inner;
+        let bytes = py.detach(|| inner.to_pptx_bytes()).map_err(|e| {
             py_error("to_pptx_bytes", format!("Failed to convert to PPTX: {}", e), &e)
         })?;
         Ok(PyBytes::new(py, &bytes))
     }
 
     /// Convert the entire PDF to an XLSX file on disk.
-    fn to_xlsx(&self, path: &str) -> PyResult<()> {
+    fn to_xlsx(&self, py: Python<'_>, path: &str) -> PyResult<()> {
         self.ensure_open()?;
-        self.inner
-            .to_xlsx(path)
+        let inner = &self.inner;
+        py.detach(|| inner.to_xlsx(path))
             .map_err(|e| py_error("to_xlsx", format!("Failed to convert to XLSX: {}", e), &e))
     }
 
     /// Convert the entire PDF to XLSX bytes in memory.
     fn to_xlsx_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         self.ensure_open()?;
-        let bytes = self.inner.to_xlsx_bytes().map_err(|e| {
+        let inner = &self.inner;
+        let bytes = py.detach(|| inner.to_xlsx_bytes()).map_err(|e| {
             py_error("to_xlsx_bytes", format!("Failed to convert to XLSX: {}", e), &e)
         })?;
         Ok(PyBytes::new(py, &bytes))
     }
 
     /// Get page object for DOM access.
-    fn page(&mut self, index: usize) -> PyResult<PyPdfPage> {
+    fn page(&mut self, py: Python<'_>, index: usize) -> PyResult<PyPdfPage> {
         self.ensure_open()?;
         let result = (|| -> PyResult<PyPdfPage> {
             self.ensure_editor()?;
             let editor = self.editor.as_mut().ok_or_else(|| {
                 pdf_error("page", "Internal error: editor missing after initialization")
             })?;
-            let page = editor
-                .get_page(index)
+            let page = py
+                .detach(|| editor.get_page(index))
                 .map_err(|e| py_error("page", format!("Failed to get page: {}", e), &e))?;
             Ok(PyPdfPage { inner: page })
         })();
@@ -3038,8 +3062,8 @@ impl PyPdfDocument {
 
     /// Drop the cached search index, if any, freeing its memory.
     /// `search()`/`search_page()` rebuild it lazily on next use.
-    fn clear_search_index(&self) {
-        self.inner.clear_search_index();
+    fn clear_search_index(&self, py: Python<'_>) {
+        py.detach(|| self.inner.clear_search_index());
     }
 
     /// Extract images metadata.
@@ -3318,9 +3342,9 @@ impl PyPdfDocument {
             },
         };
 
-        let page_text = self
-            .inner
-            .extract_page_text_with_options(page, order)
+        let inner = &self.inner;
+        let page_text = py
+            .detach(|| inner.extract_page_text_with_options(page, order))
             .map_err(|e| py_error("extract_page_text", e.to_string(), &e))?;
 
         let dict = pyo3::types::PyDict::new(py);
@@ -3347,9 +3371,9 @@ impl PyPdfDocument {
     /// Get document outline.
     fn get_outline(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         self.ensure_open()?;
-        let outline = self
-            .inner
-            .get_outline()
+        let inner = &self.inner;
+        let outline = py
+            .detach(|| inner.get_outline())
             .map_err(|e| py_error("get_outline", e.to_string(), &e))?;
         match outline {
             Some(items) => Ok(Some(outline_items_to_py(py, &items)?)),
@@ -3360,27 +3384,27 @@ impl PyPdfDocument {
     /// Extract a page as structured typed regions, returned as a
     /// JSON string (deserialize with `json.loads`): a `StructuredPage` whose
     /// `regions` each carry `kind`, `text`, `bbox`, `spans`, and `column_index`.
-    fn extract_structured(&self, page: usize) -> PyResult<String> {
+    fn extract_structured(&self, py: Python<'_>, page: usize) -> PyResult<String> {
         self.ensure_open()?;
-        let structured = self
-            .inner
-            .extract_structured(page)
+        let inner = &self.inner;
+        let structured = py
+            .detach(|| inner.extract_structured(page))
             .map_err(|e| py_error("extract_structured", e.to_string(), &e))?;
         serde_json::to_string(&structured)
             .map_err(|e| py_error("extract_structured", e.to_string(), &e))
     }
 
     /// Same as `extract_structured`, named for the JSON it returns.
-    fn extract_structured_json(&self, page: usize) -> PyResult<String> {
-        self.extract_structured(page)
+    fn extract_structured_json(&self, py: Python<'_>, page: usize) -> PyResult<String> {
+        self.extract_structured(py, page)
     }
 
     /// Get page annotations info.
     fn get_annotations(&self, py: Python<'_>, page: usize) -> PyResult<Py<PyAny>> {
         self.ensure_open()?;
-        let annos = self
-            .inner
-            .get_annotations(page)
+        let inner = &self.inner;
+        let annos = py
+            .detach(|| inner.get_annotations(page))
             .map_err(|e| py_error("get_annotations", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for a in &annos {
@@ -3469,12 +3493,14 @@ impl PyPdfDocument {
         region: Option<(f32, f32, f32, f32)>,
     ) -> PyResult<Py<PyAny>> {
         self.ensure_open()?;
-        let res = if let Some(r) = region {
-            self.inner
-                .extract_paths_in_rect(page, crate::geometry::Rect::new(r.0, r.1, r.2, r.3))
-        } else {
-            self.inner.extract_paths(page)
-        };
+        let inner = &self.inner;
+        let res = py.detach(|| {
+            if let Some(r) = region {
+                inner.extract_paths_in_rect(page, crate::geometry::Rect::new(r.0, r.1, r.2, r.3))
+            } else {
+                inner.extract_paths(page)
+            }
+        });
         let paths = res.map_err(|e| py_error("extract_paths", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for p in &paths {
@@ -3492,12 +3518,14 @@ impl PyPdfDocument {
         region: Option<(f32, f32, f32, f32)>,
     ) -> PyResult<Py<PyAny>> {
         self.ensure_open()?;
-        let res = if let Some(r) = region {
-            self.inner
-                .extract_rects_in_rect(page, crate::geometry::Rect::new(r.0, r.1, r.2, r.3))
-        } else {
-            self.inner.extract_rects(page)
-        };
+        let inner = &self.inner;
+        let res = py.detach(|| {
+            if let Some(r) = region {
+                inner.extract_rects_in_rect(page, crate::geometry::Rect::new(r.0, r.1, r.2, r.3))
+            } else {
+                inner.extract_rects(page)
+            }
+        });
         let paths = res.map_err(|e| py_error("extract_rects", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for p in &paths {
@@ -3534,32 +3562,32 @@ impl PyPdfDocument {
     /// Cheap per-page text-vs-OCR classification → JSON
     /// `PageClassification` (the frozen cross-binding envelope —
     /// `json.loads` it). No OCR/rasterisation.
-    fn classify_page(&self, page: usize) -> PyResult<String> {
+    fn classify_page(&self, py: Python<'_>, page: usize) -> PyResult<String> {
         self.ensure_open()?;
-        let c = self
-            .inner
-            .classify_page(page)
+        let inner = &self.inner;
+        let c = py
+            .detach(|| inner.classify_page(page))
             .map_err(|e| py_error("classify_page", e.to_string(), &e))?;
         serde_json::to_string(&c).map_err(|e| py_error("classify_page", e.to_string(), &e))
     }
 
     /// Cheap whole-document classification → JSON
     /// `DocumentClassification` (per-page kinds + `pages_needing_ocr`).
-    fn classify_document(&self) -> PyResult<String> {
+    fn classify_document(&self, py: Python<'_>) -> PyResult<String> {
         self.ensure_open()?;
-        let c = self
-            .inner
-            .classify_document()
+        let inner = &self.inner;
+        let c = py
+            .detach(|| inner.classify_document())
             .map_err(|e| py_error("classify_document", e.to_string(), &e))?;
         serde_json::to_string(&c).map_err(|e| py_error("classify_document", e.to_string(), &e))
     }
 
     /// One-shot auto text extraction — auto-routes text-vs-OCR
     /// with graceful native fallback (never the opaque OCR error an earlier report).
-    fn extract_text_auto(&self, page: usize) -> PyResult<String> {
+    fn extract_text_auto(&self, py: Python<'_>, page: usize) -> PyResult<String> {
         self.ensure_open()?;
-        self.inner
-            .extract_text_auto(page)
+        let inner = &self.inner;
+        py.detach(|| inner.extract_text_auto(page))
             .map_err(|e| py_error("extract_text_auto", e.to_string(), &e))
     }
 
@@ -3568,7 +3596,12 @@ impl PyPdfDocument {
     /// `options_json` is `{}`-tolerant `AutoExtractOptions`; None/empty
     /// → defaults.
     #[pyo3(signature = (page, options_json=None))]
-    fn extract_page_auto(&self, page: usize, options_json: Option<&str>) -> PyResult<String> {
+    fn extract_page_auto(
+        &self,
+        py: Python<'_>,
+        page: usize,
+        options_json: Option<&str>,
+    ) -> PyResult<String> {
         self.ensure_open()?;
         let opts = match options_json {
             Some(s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(|e| {
@@ -3576,8 +3609,9 @@ impl PyPdfDocument {
             })?,
             _ => crate::extractors::auto::AutoExtractOptions::default(),
         };
-        let pe = crate::extractors::auto::AutoExtractor::with(opts)
-            .extract_page(&self.inner, page)
+        let inner = &self.inner;
+        let pe = py
+            .detach(|| crate::extractors::auto::AutoExtractor::with(opts).extract_page(inner, page))
             .map_err(|e| py_error("extract_page_auto", e.to_string(), &e))?;
         serde_json::to_string(&pe).map_err(|e| py_error("extract_page_auto", e.to_string(), &e))
     }
@@ -3721,10 +3755,12 @@ impl PyPdfDocument {
     /// extraction gives, the invisible text over a scan included; False for a
     /// page that is an image, is empty, or whose text objects show nothing.
     /// Callers route such pages to OCR.
-    fn has_text_layer(&self, page: usize) -> PyResult<bool> {
+    fn has_text_layer(&self, py: Python<'_>, page: usize) -> PyResult<bool> {
         self.ensure_open()?;
-        self.inner
-            .has_text_layer(page)
+        // Released: reading the page can wait for a thread that logs, which
+        // takes the GIL.
+        let inner = &self.inner;
+        py.detach(|| inner.has_text_layer(page))
             .map_err(|e| py_error("has_text_layer", e.to_string(), &e))
     }
 
@@ -3734,7 +3770,8 @@ impl PyPdfDocument {
     /// the flags are advisory; pdf_oxide does not enforce them.
     fn permissions(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.ensure_open()?;
-        match self.inner.permissions() {
+        let inner = &self.inner;
+        match py.detach(|| inner.permissions()) {
             None => Ok(py.None()),
             Some(p) => {
                 let dict = pyo3::types::PyDict::new(py);
@@ -3764,7 +3801,8 @@ impl PyPdfDocument {
     /// renamed in for the same reason.
     fn structured_warnings(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.ensure_open()?;
-        let warnings = self.inner.structured_warnings();
+        let inner = &self.inner;
+        let warnings = py.detach(|| inner.structured_warnings());
         let list = pyo3::types::PyList::empty(py);
         for w in warnings {
             let entry = pyo3::types::PyDict::new(py);
@@ -3778,10 +3816,12 @@ impl PyPdfDocument {
     }
 
     /// Get form fields.
-    fn get_form_fields(&self) -> PyResult<Vec<PyFormField>> {
+    fn get_form_fields(&self, py: Python<'_>) -> PyResult<Vec<PyFormField>> {
         self.ensure_open()?;
         use crate::extractors::forms::FormExtractor;
-        let fields = FormExtractor::extract_fields(&self.inner)
+        let inner = &self.inner;
+        let fields = py
+            .detach(|| FormExtractor::extract_fields(inner))
             .map_err(|e| py_error("get_form_fields", e.to_string(), &e))?;
         Ok(fields
             .into_iter()
@@ -3878,9 +3918,9 @@ impl PyPdfDocument {
         keep_original: bool,
     ) -> PyResult<Py<PyAny>> {
         self.ensure_open()?;
-        let images = self
-            .inner
-            .extract_images(page)
+        let inner = &self.inner;
+        let images = py
+            .detach(|| inner.extract_images(page))
             .map_err(|e| py_error("extract_image_bytes", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for img in &images {
@@ -4082,7 +4122,9 @@ impl PyPdfDocument {
     fn page_labels(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.ensure_open()?;
         use crate::extractors::page_labels::PageLabelExtractor;
-        let labels = PageLabelExtractor::extract(&self.inner)
+        let inner = &self.inner;
+        let labels = py
+            .detach(|| PageLabelExtractor::extract(inner))
             .map_err(|e| py_error("page_labels", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for l in &labels {
@@ -4316,7 +4358,9 @@ impl PyPdfDocument {
     fn xmp_metadata(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.ensure_open()?;
         use crate::extractors::xmp::XmpExtractor;
-        let meta = XmpExtractor::extract(&self.inner)
+        let inner = &self.inner;
+        let meta = py
+            .detach(|| XmpExtractor::extract(inner))
             .map_err(|e| py_error("xmp_metadata", e.to_string(), &e))?;
         match meta {
             Some(xmp) => {
@@ -4384,7 +4428,9 @@ impl PyPdfDocument {
                 )))
             },
         };
-        let result = validate_pdf_a(&self.inner, pdf_level)
+        let inner = &self.inner;
+        let result = py
+            .detach(|| validate_pdf_a(inner, pdf_level))
             .map_err(|e| py_error("validate_pdf_a", e.to_string(), &e))?;
         let d = pyo3::types::PyDict::new(py);
         d.set_item("valid", result.errors.is_empty())?;
@@ -4460,7 +4506,10 @@ impl PyPdfDocument {
     fn validate_pdf_ua(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.ensure_open()?;
         use crate::compliance::pdf_ua::validate_pdf_ua;
-        let result = validate_pdf_ua(&self.inner, crate::compliance::pdf_ua::PdfUaLevel::Ua1)
+        let inner = &self.inner;
+        let level = crate::compliance::pdf_ua::PdfUaLevel::Ua1;
+        let result = py
+            .detach(|| validate_pdf_ua(inner, level))
             .map_err(|e| py_error("validate_pdf_ua", e.to_string(), &e))?;
         let d = pyo3::types::PyDict::new(py);
         d.set_item("valid", result.errors.is_empty())?;
@@ -4489,7 +4538,9 @@ impl PyPdfDocument {
                 )))
             },
         };
-        let result = validate_pdf_x(&self.inner, pdf_level)
+        let inner = &self.inner;
+        let result = py
+            .detach(|| validate_pdf_x(inner, pdf_level))
             .map_err(|e| py_error("validate_pdf_x", e.to_string(), &e))?;
         let d = pyo3::types::PyDict::new(py);
         d.set_item("valid", result.errors.is_empty())?;
@@ -4660,12 +4711,12 @@ impl PyPdfDocument {
         }
     }
 
-    fn __len__(&self) -> PyResult<usize> {
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
         self.ensure_open()?;
         // `page_count` returns a Python int subclass; call the inner Rust
         // method directly here for the unsigned int we need.
-        self.inner
-            .page_count()
+        let inner = &self.inner;
+        py.detach(|| inner.page_count())
             .map_err(|e| py_error("__len__", format!("Failed to get page count: {}", e), &e))
     }
 
@@ -4842,9 +4893,10 @@ impl PyPdfDocument {
     /// from the edited one, which a full save writes decrypted (as `save` and
     /// `to_bytes` do), so this turns false. Use the encrypted saves to keep
     /// a password on the result.
-    fn is_encrypted(&self) -> PyResult<bool> {
+    fn is_encrypted(&self, py: Python<'_>) -> PyResult<bool> {
         self.ensure_open()?;
-        Ok(self.inner.is_encrypted())
+        let inner = &self.inner;
+        Ok(py.detach(|| inner.is_encrypted()))
     }
 
     /// Authenticate with a password.
@@ -5052,10 +5104,10 @@ impl PyDocPage {
 
     #[getter]
     fn bbox(&self, py: Python<'_>) -> PyResult<(f32, f32, f32, f32)> {
-        let doc = self.doc.borrow(py);
+        let doc = self.doc.try_borrow(py)?;
         doc.ensure_open()?;
-        doc.inner
-            .get_page_media_box(self.page_index)
+        let (inner, page) = (&doc.inner, self.page_index);
+        py.detach(|| inner.get_page_media_box(page))
             .map_err(|e| py_error("bbox", e.to_string(), &e))
     }
 
@@ -5072,14 +5124,14 @@ impl PyDocPage {
     #[getter]
     fn text(&self, py: Python<'_>) -> PyResult<String> {
         self.doc
-            .borrow(py)
+            .try_borrow(py)?
             .extract_text(py, self.page_index, None, None, None, true, true)
     }
 
     #[getter]
     fn chars(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyList>> {
         self.doc
-            .borrow(py)
+            .try_borrow(py)?
             .extract_chars(py, self.page_index, None, None, None, None)
     }
 
@@ -5090,46 +5142,56 @@ impl PyDocPage {
         // this getter (and the `lines` getter below) to match — there's no shared
         // constant because pyo3 signatures need literal bools.
         self.doc
-            .borrow(py)
+            .try_borrow(py)?
             .extract_words(py, self.page_index, true, None, None, None)
     }
 
     #[getter]
     fn lines(&self, py: Python<'_>) -> PyResult<Vec<PyTextLine>> {
-        self.doc
-            .borrow(py)
-            .extract_text_lines(py, self.page_index, true, None, None, None, None)
+        self.doc.try_borrow(py)?.extract_text_lines(
+            py,
+            self.page_index,
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     #[getter]
     fn spans(&self, py: Python<'_>) -> PyResult<Vec<PyTextSpan>> {
         self.doc
-            .borrow(py)
+            .try_borrow(py)?
             .extract_spans(py, self.page_index, None, None)
     }
 
     #[getter]
     fn tables(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.doc
-            .borrow(py)
+            .try_borrow(py)?
             .extract_tables(py, self.page_index, None, None)
     }
 
     #[getter]
     fn images(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.doc
-            .borrow(py)
+            .try_borrow(py)?
             .extract_images(py, self.page_index, None)
     }
 
     #[getter]
     fn annotations(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.doc.borrow(py).get_annotations(py, self.page_index)
+        self.doc
+            .try_borrow(py)?
+            .get_annotations(py, self.page_index)
     }
 
     #[getter]
     fn paths(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.doc.borrow(py).extract_paths(py, self.page_index, None)
+        self.doc
+            .try_borrow(py)?
+            .extract_paths(py, self.page_index, None)
     }
 
     #[pyo3(signature = (preserve_layout=false, detect_headings=true, include_images=false, image_output_dir=None, embed_images=true, include_form_fields=true, include_artifacts=true, tables="full"))]
@@ -5146,7 +5208,7 @@ impl PyDocPage {
         include_artifacts: bool,
         tables: &str,
     ) -> PyResult<String> {
-        self.doc.borrow(py).to_markdown(
+        self.doc.try_borrow(py)?.to_markdown(
             py,
             self.page_index,
             preserve_layout,
@@ -5172,7 +5234,7 @@ impl PyDocPage {
         include_artifacts: bool,
         include_form_fields: bool,
     ) -> PyResult<String> {
-        self.doc.borrow(py).to_plain_text(
+        self.doc.try_borrow(py)?.to_plain_text(
             py,
             self.page_index,
             preserve_layout,
@@ -5198,7 +5260,7 @@ impl PyDocPage {
         include_artifacts: bool,
         tables: &str,
     ) -> PyResult<String> {
-        self.doc.borrow(py).to_html(
+        self.doc.try_borrow(py)?.to_html(
             py,
             self.page_index,
             preserve_layout,
@@ -5235,7 +5297,7 @@ impl PyDocPage {
         excluded_layers: Option<Vec<String>>,
         max_output_pixels: Option<u64>,
     ) -> PyResult<Vec<u8>> {
-        self.doc.borrow(py).render_page(
+        self.doc.try_borrow(py)?.render_page(
             py,
             self.page_index,
             dpi,
@@ -5260,7 +5322,7 @@ impl PyDocPage {
         max_output_pixels: Option<u64>,
     ) -> PyResult<Py<pyo3::PyAny>> {
         self.doc
-            .borrow(py)
+            .try_borrow(py)?
             .render_pixmap(py, self.page_index, dpi, max_output_pixels)
     }
 
@@ -5274,7 +5336,7 @@ impl PyDocPage {
         whole_word: bool,
         max_results: usize,
     ) -> PyResult<Py<PyAny>> {
-        self.doc.borrow(py).search_page(
+        self.doc.try_borrow(py)?.search_page(
             py,
             self.page_index,
             pattern,
@@ -5563,9 +5625,15 @@ impl PyPdf {
     /// `.notdef`. See `from_html_css_with_fonts` for a multi-font
     /// cascade.
     #[staticmethod]
-    fn from_html_css(html: &str, css: &str, font_bytes: &Bound<'_, PyBytes>) -> PyResult<Self> {
+    fn from_html_css(
+        py: Python<'_>,
+        html: &str,
+        css: &str,
+        font_bytes: &Bound<'_, PyBytes>,
+    ) -> PyResult<Self> {
         let bytes = font_bytes.as_bytes().to_vec();
-        let pdf = crate::api::Pdf::from_html_css(html, css, bytes)
+        let pdf = py
+            .detach(|| crate::api::Pdf::from_html_css(html, css, bytes))
             .map_err(|e| pdf_error("from_html_css", format!("from_html_css failed: {e}")))?;
         Ok(PyPdf {
             bytes: pdf.into_bytes(),
@@ -5578,6 +5646,7 @@ impl PyPdf {
     /// registered family.
     #[staticmethod]
     fn from_html_css_with_fonts(
+        py: Python<'_>,
         html: &str,
         css: &str,
         fonts: Vec<(String, Bound<'_, PyBytes>)>,
@@ -5589,9 +5658,14 @@ impl PyPdf {
             .into_iter()
             .map(|(name, b)| (name, b.as_bytes().to_vec()))
             .collect();
-        let pdf = crate::api::Pdf::from_html_css_with_fonts(html, css, font_vec).map_err(|e| {
-            pdf_error("from_html_css_with_fonts", format!("from_html_css_with_fonts failed: {e}"))
-        })?;
+        let pdf = py
+            .detach(|| crate::api::Pdf::from_html_css_with_fonts(html, css, font_vec))
+            .map_err(|e| {
+                pdf_error(
+                    "from_html_css_with_fonts",
+                    format!("from_html_css_with_fonts failed: {e}"),
+                )
+            })?;
         Ok(PyPdf {
             bytes: pdf.into_bytes(),
         })
@@ -5770,16 +5844,16 @@ impl PyPdfPageRegion {
         (self.region.x, self.region.y, self.region.width, self.region.height)
     }
     fn extract_text(&self, py: Python<'_>) -> PyResult<String> {
-        let d = self.doc.bind(py).borrow();
+        let d = self.doc.try_borrow(py)?;
         d.extract_text(py, self.page_index, Some(self.bbox()), None, None, true, true)
     }
     fn extract_words(&self, py: Python<'_>) -> PyResult<Vec<PyWord>> {
-        let d = self.doc.bind(py).borrow();
+        let d = self.doc.try_borrow(py)?;
         let (doc, page, bbox) = (&*d, self.page_index, self.bbox());
         py.detach(move || doc.words_in(page, true, Some(bbox), None, None))
     }
     fn extract_text_lines(&self, py: Python<'_>) -> PyResult<Vec<PyTextLine>> {
-        let d = self.doc.bind(py).borrow();
+        let d = self.doc.try_borrow(py)?;
         let (doc, page, bbox) = (&*d, self.page_index, self.bbox());
         py.detach(move || doc.lines_in(page, true, Some(bbox), None, None, None))
     }
@@ -5789,18 +5863,18 @@ impl PyPdfPageRegion {
         py: Python<'_>,
         table_settings: Option<Bound<'_, pyo3::types::PyDict>>,
     ) -> PyResult<Py<PyAny>> {
-        let d = self.doc.bind(py).borrow();
+        let d = self.doc.try_borrow(py)?;
         d.extract_tables(py, self.page_index, Some(self.bbox()), table_settings)
     }
     fn extract_images(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let d = self.doc.bind(py).borrow();
+        let d = self.doc.try_borrow(py)?;
         d.extract_images(py, self.page_index, Some(self.bbox()))
     }
     fn extract_paths(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let d = self.doc.bind(py).borrow();
-        let res = d
-            .inner
-            .extract_paths_in_rect(self.page_index, self.region)
+        let d = self.doc.try_borrow(py)?;
+        let (inner, page, region) = (&d.inner, self.page_index, self.region);
+        let res = py
+            .detach(|| inner.extract_paths_in_rect(page, region))
             .map_err(|e| py_error("extract_paths", e.to_string(), &e))?;
         let list = pyo3::types::PyList::empty(py);
         for p in &res {
@@ -10664,7 +10738,7 @@ fn split_by_bookmarks(
 /// cache dir is still created (no fetch) — query
 /// :func:`prefetch_available`.
 #[pyfunction]
-fn prefetch_models(languages: Vec<String>) -> PyResult<String> {
+fn prefetch_models(py: Python<'_>, languages: Vec<String>) -> PyResult<String> {
     use crate::extractors::auto::{AutoExtractor, OcrLanguage};
     let langs: Vec<OcrLanguage> = languages
         .iter()
@@ -10675,7 +10749,8 @@ fn prefetch_models(languages: Vec<String>) -> PyResult<String> {
     } else {
         langs
     };
-    let dir = AutoExtractor::prefetch_models(&want)
+    let dir = py
+        .detach(|| AutoExtractor::prefetch_models(&want))
         .map_err(|e| py_error("prefetch_models", e.to_string(), &e))?;
     Ok(dir.to_string_lossy().into_owned())
 }
@@ -11084,35 +11159,43 @@ pub fn py_sign_pdf_bytes_pades<'py>(
             })
             .unwrap_or_default();
 
-        #[cfg(feature = "tsa-client")]
-        let ts_closure: Option<Box<dyn Fn(&[u8]) -> crate::error::Result<Vec<u8>>>> =
-            tsa_url.map(|u| {
-                let client = crate::signatures::TsaClient::new(
-                    crate::signatures::TsaClientConfig::new(u.to_owned()),
-                );
-                Box::new(move |sig: &[u8]| {
-                    client
-                        .request_timestamp(sig)
-                        .map(|t| t.token_bytes().to_vec())
-                }) as Box<dyn Fn(&[u8]) -> crate::error::Result<Vec<u8>>>
-            });
-        #[cfg(not(feature = "tsa-client"))]
-        let ts_closure: Option<Box<dyn Fn(&[u8]) -> crate::error::Result<Vec<u8>>>> = {
-            let _ = tsa_url;
-            None
-        };
+        // The timestamp is asked for over the network.
+        let (pdf_bytes, credentials, level) = (pdf_data.as_bytes(), &cert.creds, level.to_core());
+        let signed = py
+            .detach(|| {
+                #[cfg(feature = "tsa-client")]
+                let ts_closure: Option<
+                    Box<dyn Fn(&[u8]) -> crate::error::Result<Vec<u8>>>,
+                > = tsa_url.map(|u| {
+                    let client = crate::signatures::TsaClient::new(
+                        crate::signatures::TsaClientConfig::new(u.to_owned()),
+                    );
+                    Box::new(move |sig: &[u8]| {
+                        client
+                            .request_timestamp(sig)
+                            .map(|t| t.token_bytes().to_vec())
+                    }) as Box<dyn Fn(&[u8]) -> crate::error::Result<Vec<u8>>>
+                });
+                #[cfg(not(feature = "tsa-client"))]
+                let ts_closure: Option<
+                    Box<dyn Fn(&[u8]) -> crate::error::Result<Vec<u8>>>,
+                > = {
+                    let _ = tsa_url;
+                    None
+                };
 
-        let signed = sign_pdf_bytes_pades(
-            pdf_data.as_bytes(),
-            &cert.creds,
-            opts,
-            level.to_core(),
-            ts_closure.as_deref(),
-            &material,
-        )
-        .map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("sign_pdf_bytes_pades failed: {e}"))
-        })?;
+                sign_pdf_bytes_pades(
+                    pdf_bytes,
+                    credentials,
+                    opts,
+                    level,
+                    ts_closure.as_deref(),
+                    &material,
+                )
+            })
+            .map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!("sign_pdf_bytes_pades failed: {e}"))
+            })?;
         Ok(PyBytes::new(py, &signed))
     }
     #[cfg(not(feature = "signatures"))]
