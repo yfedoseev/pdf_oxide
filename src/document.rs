@@ -22924,39 +22924,34 @@ impl PdfDocument {
         Ok((spans, class))
     }
 
-    /// Returns `true` if the page has any text-bearing content (fonts in
-    /// resources + at least one `BT`/`Do` operator in the content stream),
-    /// `false` if the page is image-only or genuinely empty.
+    /// Whether the content of the page has text that extraction gives: `false`
+    /// for a page that is an image or is empty, which a caller can send to OCR
+    /// (`extract_text_ocr_only(page, engine)`).
     ///
-    /// Callers can route image-only pages to OCR
-    /// (`extract_text_ocr_only(page, engine)`) instead of receiving
-    /// an empty string with no signal.
+    /// The invisible text that OCR sets over a scan counts. A text object that
+    /// shows nothing, or only spaces, does not (ISO 32000-1:2008 §9.4.1,
+    /// §9.4.3), and nor does text that extraction leaves out: in a hidden
+    /// layer, outside a clip or off the page. Form fields and annotations are
+    /// not the content of the page.
     ///
-    /// Conservative: returns `true` when the page resources can't be
-    /// inspected (load error, encrypted-not-authenticated, etc.) so the
-    /// caller still attempts extraction.
-    ///
-    /// # PDF spec basis
-    ///
-    /// §8.8 (Image XObjects): image-only pages have `/Resources` whose
-    /// only `/XObject` entries are `/Subtype /Image` with no `/Font`
-    /// resources.
+    /// Returns `true` for a page whose content cannot be read at all, so that
+    /// the caller still tries to extract it.
     pub fn has_text_layer(&self, page_index: usize) -> Result<bool> {
         let page = self.page_object(page_index)?;
         let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
             offset: 0,
             reason: "Page is not a dictionary".to_string(),
         })?;
+        // Most scans are answered here, without their images being read.
         if self.page_has_no_text_content(page_index, page_dict) {
             return Ok(false);
         }
-        // Probe content stream for text-showing operators. If we can't
-        // read the content stream, be conservative and say yes (let
-        // extraction try).
-        match self.cached_page_content(page_index) {
-            Ok(content_data) => Ok(Self::may_contain_text(&content_data)),
-            Err(_) => Ok(true),
+        if self.cached_page_content(page_index).is_err() {
+            return Ok(true);
         }
+        // The spans are kept for the extraction that usually follows.
+        let spans = self.visible_spans_shared(page_index)?;
+        Ok(spans.iter().any(|span| !span.text.trim().is_empty()))
     }
 
     /// Returns the document's `/P` permission flags as a `PdfPermissions`

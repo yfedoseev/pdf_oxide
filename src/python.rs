@@ -3717,9 +3717,10 @@ impl PyPdfDocument {
         }
     }
 
-    /// Python wrapper: returns True if the page has a
-    /// text layer; False for image-only / genuinely-empty pages.
-    /// Callers route image-only pages to OCR.
+    /// Python wrapper: returns True if the content of the page has text that
+    /// extraction gives, the invisible text over a scan included; False for a
+    /// page that is an image, is empty, or whose text objects show nothing.
+    /// Callers route such pages to OCR.
     fn has_text_layer(&self, page: usize) -> PyResult<bool> {
         self.ensure_open()?;
         self.inner
