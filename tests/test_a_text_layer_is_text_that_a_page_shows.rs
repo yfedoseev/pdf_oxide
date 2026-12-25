@@ -146,6 +146,30 @@ fn test_a_form_that_breaks_off_inside_another_may_have_a_text_layer() {
     }
 }
 
+/// Two pages draw one form, and the first has drawn the damaged form inside it
+/// before: the answer is the same for both, in either order.
+#[test]
+fn test_a_form_whose_damage_was_met_before_may_have_a_text_layer() {
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 612 792]";
+    let outer = format!("{form} /Resources << /Font << /F1 5 0 R >> /XObject << /In 7 0 R >> >>");
+    let page_entries = "/Resources << /XObject << /Fm 6 0 R /In 7 0 R >> >>";
+    let more = vec![
+        stream_body(&outer, b"/In Do"),
+        cut_stream(form, "0 0 10 10 re f "),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] {page_entries} /Contents 9 0 R >>")
+            .into_bytes(),
+        stream_body("", b"/Fm Do"),
+    ];
+    let mut bodies = one_page_bodies(page_entries, "/In Do /Fm Do", HELVETICA, more);
+    bodies[1] = b"<< /Type /Pages /Kids [3 0 R 8 0 R] /Count 2 >>".to_vec();
+    for order in [[0, 0, 0, 1], [1, 1, 1, 0]] {
+        let doc = PdfDocument::from_bytes(raw_pdf(&bodies, 0)).expect("open");
+        for page in order {
+            assert!(doc.has_text_layer(page).expect("has_text_layer"), "page {page} in {order:?}");
+        }
+    }
+}
+
 /// A form that does not parse is content that is not read.
 #[test]
 fn test_a_form_that_does_not_load_may_have_a_text_layer() {

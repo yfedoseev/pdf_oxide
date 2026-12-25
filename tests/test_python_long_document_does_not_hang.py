@@ -119,17 +119,23 @@ def test_a_page_read_while_its_document_is_in_use_raises(long_document):
 import logging, sys, pdf_oxide
 doc = pdf_oxide.PdfDocument(sys.argv[1])
 page, region = doc[0], doc.within(0, (0, 0, 612, 792))
-raised = set()
+outcomes = {}
 class Reader(logging.Handler):
     def emit(self, record):
-        for read in (lambda: page.text, lambda: page.bbox, region.extract_text, lambda: doc[1]):
+        reads = {
+            "text": lambda: page.text,
+            "bbox": lambda: page.bbox,
+            "region": region.extract_text,
+            "item": lambda: doc[1],
+        }
+        for name, read in reads.items():
             try:
-                read()
+                outcomes[name] = type(read()).__name__
             except RuntimeError as error:
-                raised.add(str(error))
+                outcomes[name] = str(error)
 logging.getLogger().addHandler(Reader())
 doc.remove_headers(0.5)
-print(sorted(raised))
+print(*sorted(set(outcomes.values())), len(outcomes))
 """
     done = subprocess.run(
         [sys.executable, "-c", program, str(long_document)],
@@ -138,4 +144,4 @@ print(sorted(raised))
         timeout=60,
         check=False,
     )
-    assert (done.returncode, done.stdout) == (0, "['Already mutably borrowed']\n"), done.stderr
+    assert (done.returncode, done.stdout) == (0, "Already mutably borrowed 4\n"), done.stderr

@@ -22972,8 +22972,9 @@ impl PdfDocument {
     ///
     /// Returns `true` where no text was found but part of the content could
     /// not be read (it is damaged, or past a limit), so that the caller still
-    /// tries to extract it. A page with no font and no form has nothing that
-    /// could show text (§9.3.1), whatever part of it was read.
+    /// tries to extract it. A page with no font, no form and no text object in
+    /// what was read gives `false` all the same: text is shown in a font
+    /// (§9.3.1).
     ///
     /// Reads the page's text, and no other page.
     pub fn has_text_layer(&self, page_index: usize) -> Result<bool> {

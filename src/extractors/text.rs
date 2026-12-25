@@ -2529,6 +2529,8 @@ pub(crate) struct CachedFormSpans {
     /// a page replaying the form has the page's fonts loaded, which may name
     /// another font by the same resource name.
     fonts: Vec<Option<Arc<FontInfo>>>,
+    /// Whether instructions of the form, or of one it draws, were not read.
+    is_read_in_part: bool,
 }
 
 impl CachedFormSpans {
@@ -2560,6 +2562,7 @@ impl CachedFormSpans {
             code_mapping: CodeMapping::default(),
             nested: Vec::new(),
             fonts: Vec::new(),
+            is_read_in_part: false,
         }
     }
 }
@@ -13114,6 +13117,8 @@ impl<'doc> TextExtractor<'doc> {
             });
             if !textless {
                 self.xobject_skips.push(drawn_at);
+            } else if let Some(doc) = self.document {
+                doc.note_if_read_in_part(xobject_ref);
             }
             return Ok(());
         }
@@ -13175,6 +13180,9 @@ impl<'doc> TextExtractor<'doc> {
                     self.mark_xobject_drawn(*key);
                 }
                 self.replay_cached_form_spans(&cached);
+                if cached.is_read_in_part {
+                    crate::extractors::warnings::note_content_left_unread();
+                }
                 #[cfg(test)]
                 form_replay_probe::add();
                 return Ok(());
@@ -13289,8 +13297,6 @@ impl<'doc> TextExtractor<'doc> {
                         },
                     }
                 };
-                // Before the note: a form that was read in part is not kept, so that
-                // each use of it tells.
                 let unread_at_entry = crate::extractors::warnings::content_left_unread();
                 doc.note_if_read_in_part(xobject_ref);
 
@@ -13698,7 +13704,6 @@ impl<'doc> TextExtractor<'doc> {
                     && self.extract_spans
                     && recordable_under_filters
                     && self.resource_failures == failures_before_form
-                    && crate::extractors::warnings::content_left_unread() == unread_at_entry
                     && self.xobject_skips[skips_at_entry..]
                         .iter()
                         .all(|&skipped| skipped > drawn_at)
@@ -13734,6 +13739,8 @@ impl<'doc> TextExtractor<'doc> {
                         .iter()
                         .map(|span| self.span_font(span.sequence).cloned())
                         .collect();
+                    cached.is_read_in_part =
+                        crate::extractors::warnings::content_left_unread() != unread_at_entry;
                     let mut cache = doc.xobject_spans_cache.lock_or_recover();
                     cache.insert(spans_cache_key, std::sync::Arc::new(cached));
                 }
