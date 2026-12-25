@@ -2,6 +2,7 @@
 //!
 //! Provides `Pdf` for simple operations and `PdfBuilder` for customized creation.
 
+use super::text_fonts::TextFonts;
 use crate::converters::ConversionOptions;
 use crate::editor::{DocumentEditor, PdfPage};
 use crate::error::{Error, Result};
@@ -229,12 +230,12 @@ struct InlineRun {
 /// That is the discipline [`parse_inline_runs`] already applies to `*` and
 /// back-ticks: a delimiter with no matching closer stays visible rather than
 /// swallowing the rest of the line.
-fn split_link(chars: &[char], i: usize) -> Option<(String, String, usize)> {
-    let close = (i + 1..chars.len()).find(|&k| chars[k] == ']')?;
+fn split_link(chars: &[char], closers: &Closers, i: usize) -> Option<(String, String, usize)> {
+    let close = closers.next_bracket(i + 1)?;
     if chars.get(close + 1) != Some(&'(') {
         return None;
     }
-    let end = (close + 2..chars.len()).find(|&k| chars[k] == ')')?;
+    let end = closers.next_parenthesis(close + 2)?;
     Some((
         chars[i + 1..close].iter().collect(),
         chars[close + 2..end].iter().collect(),
@@ -242,12 +243,45 @@ fn split_link(chars: &[char], i: usize) -> Option<(String, String, usize)> {
     ))
 }
 
-/// True if `pat` occurs anywhere in `chars[from..]`.
-fn contains_subslice(chars: &[char], from: usize, pat: &[char]) -> bool {
-    if pat.is_empty() || from >= chars.len() || chars.len() - from < pat.len() {
-        return false;
+/// Where the closing delimiters of a line are, found once: looking ahead from
+/// every opening one takes the square of the line's length.
+struct Closers {
+    brackets: Vec<usize>,
+    parentheses: Vec<usize>,
+    last_backtick: Option<usize>,
+    last_star: Option<usize>,
+    last_double_star: Option<usize>,
+}
+
+impl Closers {
+    fn of(chars: &[char]) -> Self {
+        let all = |wanted: char| -> Vec<usize> {
+            let found = chars.iter().enumerate().filter(|(_, &ch)| ch == wanted);
+            found.map(|(at, _)| at).collect()
+        };
+        let last = |wanted: char| chars.iter().rposition(|&ch| ch == wanted);
+        Self {
+            brackets: all(']'),
+            parentheses: all(')'),
+            last_backtick: last('`'),
+            last_star: last('*'),
+            last_double_star: chars.windows(2).rposition(|pair| pair == ['*', '*']),
+        }
     }
-    (from..=chars.len() - pat.len()).any(|k| chars[k..k + pat.len()] == *pat)
+
+    fn next_bracket(&self, from: usize) -> Option<usize> {
+        Self::next(&self.brackets, from)
+    }
+
+    fn next_parenthesis(&self, from: usize) -> Option<usize> {
+        Self::next(&self.parentheses, from)
+    }
+
+    fn next(places: &[usize], from: usize) -> Option<usize> {
+        places
+            .get(places.partition_point(|&place| place < from))
+            .copied()
+    }
 }
 
 /// Split one Markdown line into styled runs, honouring `**bold**`,
@@ -293,6 +327,7 @@ fn parse_inline_runs(s: &str) -> Vec<InlineRun> {
     }
 
     let chars: Vec<char> = s.chars().collect();
+    let closers = Closers::of(&chars);
     let mut runs: Vec<InlineRun> = Vec::new();
     let mut buf = String::new();
     let (mut bold, mut italic, mut code) = (false, false, false);
@@ -306,14 +341,14 @@ fn parse_inline_runs(s: &str) -> Vec<InlineRun> {
             // linked: activating a picture's caption should not open the
             // picture's own URL, and §12.5.6.5 link annotations are for
             // hypertext links, not for embedded resources.
-            if let Some((alt, _target, next)) = split_link(&chars, i + 1) {
+            if let Some((alt, _target, next)) = split_link(&chars, &closers, i + 1) {
                 flush(&mut runs, &mut buf, bold, italic, code);
                 push_label(&mut runs, &alt, bold, italic, code, None);
                 i = next;
                 continue;
             }
         } else if c == '[' && !code {
-            if let Some((label, target, next)) = split_link(&chars, i) {
+            if let Some((label, target, next)) = split_link(&chars, &closers, i) {
                 flush(&mut runs, &mut buf, bold, italic, code);
                 push_label(&mut runs, &label, bold, italic, code, Some(&target));
                 i = next;
@@ -327,7 +362,7 @@ fn parse_inline_runs(s: &str) -> Vec<InlineRun> {
                 i += 1;
                 continue;
             }
-            if contains_subslice(&chars, i + 1, &['`']) {
+            if closers.last_backtick > Some(i) {
                 flush(&mut runs, &mut buf, bold, italic, code);
                 code = true;
                 i += 1;
@@ -336,13 +371,13 @@ fn parse_inline_runs(s: &str) -> Vec<InlineRun> {
         } else if c == '*' && !code {
             let dbl = i + 1 < chars.len() && chars[i + 1] == '*';
             if dbl {
-                if bold || contains_subslice(&chars, i + 2, &['*', '*']) {
+                if bold || closers.last_double_star > Some(i + 1) {
                     flush(&mut runs, &mut buf, bold, italic, code);
                     bold = !bold;
                     i += 2;
                     continue;
                 }
-            } else if italic || contains_subslice(&chars, i + 1, &['*']) {
+            } else if italic || closers.last_star > Some(i) {
                 flush(&mut runs, &mut buf, bold, italic, code);
                 italic = !italic;
                 i += 1;
@@ -3498,109 +3533,28 @@ impl PdfBuilder {
         content: &str,
         extra_fonts: &[(String, Vec<u8>)],
     ) -> Result<Vec<u8>> {
-        let mut builder = DocumentBuilder::new().compress_streams(true);
-
-        // Set metadata
-        let mut metadata = DocumentMetadata::new();
-        if let Some(ref title) = self.config.title {
-            metadata = metadata.title(title);
-        }
-        if let Some(ref author) = self.config.author {
-            metadata = metadata.author(author);
-        }
-        if let Some(ref subject) = self.config.subject {
-            metadata = metadata.subject(subject);
-        }
-        builder = builder.metadata(metadata);
-
-        if let Some(ref template) = self.config.template {
-            builder = builder.template(template.clone());
-        }
-
-        // If the markdown contains chars outside WinAnsiEncoding (Greek,
-        // Cyrillic, …), register a bundled Unicode-capable font so those
-        // chars render through the Type-0/CIDFontType2 path. The standard
-        // 14 PDF fonts only support WinAnsi (~256 chars) and would drop
-        // anything else.
-        let needs_unicode = crate::fonts::bundled::needs_unicode_font(content);
-        if needs_unicode {
-            if let Ok(font) = crate::writer::EmbeddedFont::from_data(
-                Some("DejaVuSans".to_string()),
-                crate::fonts::bundled::DEJAVU_SANS.to_vec(),
-            ) {
-                builder = builder.register_embedded_font("DejaVuSans", font);
-            }
-            // Bold face for headings / **bold** spans on the Unicode path
-            // (the Base-14 Helvetica-Bold only covers WinAnsi).
-            if let Ok(font) = crate::writer::EmbeddedFont::from_data(
-                Some("DejaVuSans-Bold".to_string()),
-                crate::fonts::bundled::DEJAVU_SANS_BOLD.to_vec(),
-            ) {
-                builder = builder.register_embedded_font("DejaVuSans-Bold", font);
-            }
-        }
-        // Caller-provided fonts (typically extracted from a source PDF in a
-        // round-trip pipeline). Registered after DejaVu so they take
-        // precedence when the renderer needs to pick a font by name.
-        for (name, data) in extra_fonts {
-            if let Ok(font) =
-                crate::writer::EmbeddedFont::from_data(Some(name.clone()), data.clone())
-            {
-                builder = builder.register_embedded_font(name.clone(), font);
-            }
-        }
+        let (mut builder, fonts) = TextFonts::register(
+            self.document_builder().compress_streams(true),
+            content,
+            extra_fonts,
+        )?;
 
         // Parse and render Markdown
         let (page_width, page_height) = self.config.page_size.dimensions();
         let start_y = page_height - self.config.margin_top;
 
-        // Resolve the font family up front. The Unicode path embeds DejaVu
-        // (regular + bold registered above); the ASCII path uses the
-        // Base-14 Helvetica family plus Courier for code — all
-        // auto-registered by the font manager, so nothing to embed there.
-        // Italic on the Unicode path degrades to regular/bold (no oblique
-        // DejaVu is bundled); headings/bold still apply correctly.
-        //
-        // `mono_font` on the Unicode path is **Courier**, not
-        // `DejaVuSans` — DejaVuSans is proportional, which would break
-        // alignment in fenced code blocks and GFM tables (both of which
-        // rely on space-padding for visual layout). Courier is monospace
-        // and ASCII-safe; the trade-off is that non-ASCII characters
-        // inside code spans/blocks render as missing glyphs (WinAnsi
-        // can't represent them). DejaVuSansMono isn't bundled because
-        // it would add ~330 KB to the wasm artifact for a fallback that
-        // matters only for non-ASCII code, and the alignment loss in
-        // the much more common ASCII-code-in-Unicode-prose case is the
-        // more visible bug.
-        let (body_font, bold_font, italic_font, bolditalic_font, mono_font): (
-            &'static str,
-            &'static str,
-            &'static str,
-            &'static str,
-            &'static str,
-        ) = if needs_unicode {
-            ("DejaVuSans", "DejaVuSans-Bold", "DejaVuSans", "DejaVuSans-Bold", "Courier")
-        } else {
-            (
-                "Helvetica",
-                "Helvetica-Bold",
-                "Helvetica-Oblique",
-                "Helvetica-BoldOblique",
-                "Courier",
-            )
-        };
         let font_for = |r: &InlineRun, heading_bold: bool| -> &'static str {
             let bold = r.bold || heading_bold;
             if r.code {
-                mono_font
+                fonts.mono
             } else if bold && r.italic {
-                bolditalic_font
+                fonts.bold_italic
             } else if bold {
-                bold_font
+                fonts.bold
             } else if r.italic {
-                italic_font
+                fonts.italic
             } else {
-                body_font
+                fonts.regular
             }
         };
 
@@ -3608,12 +3562,12 @@ impl PdfBuilder {
         // shown with. Inline emphasis is resolved here so one source line
         // can fan out into several differently-styled runs sharing a `y`.
         struct LaidRun {
+            page: usize,
             x0: f32,
             y: f32,
             text: String,
-            font: &'static str,
+            font: String,
             size: f32,
-            first: bool,
             /// Carried from [`InlineRun::link`]; emitted as a link
             /// annotation over this run's own box once the run is drawn.
             link: Option<String>,
@@ -3624,6 +3578,7 @@ impl PdfBuilder {
 
         let mut runs_out: Vec<LaidRun> = Vec::new();
         let mut y = start_y;
+        let mut page_index = 0;
         let mut in_code = false;
 
         // Collect all lines for table detection
@@ -3649,8 +3604,7 @@ impl PdfBuilder {
                 // alignment row is not a string the reader is meant to see.
                 // Column x is the running sum of (widest cell × half an em
                 // plus one em of gap). Half an em is the advance this pass
-                // can know before the font is measured; `first` parks the
-                // pen at that x rather than after the previous cell.
+                // can know before the font is measured.
                 if let Some(table) = GfmTable::parse(&table_lines) {
                     let table_font_size = self.config.font_size * 0.9;
                     let line_height = table_font_size * self.config.line_height;
@@ -3662,36 +3616,40 @@ impl PdfBuilder {
                         .map(|w| *w as f32 * advance + gap)
                         .collect();
 
-                    let place = |cells: &[String], y: &mut f32, runs: &mut Vec<LaidRun>| {
+                    let place = |cells: &[String],
+                                 y: &mut f32,
+                                 page_index: &mut usize,
+                                 runs: &mut Vec<LaidRun>| {
                         *y -= line_height;
                         if *y < self.config.margin_bottom {
                             *y = start_y - line_height;
+                            *page_index += 1;
                         }
                         let mut x = self.config.margin_left;
                         for (i, cell) in cells.iter().enumerate() {
                             let col = col_pts.get(i).copied().unwrap_or(gap * 4.0);
                             if !cell.is_empty() {
                                 let text_w = cell.chars().count() as f32 * advance;
-                                let x_text = match table
-                                    .alignments
-                                    .get(i)
-                                    .copied()
-                                    .unwrap_or(GfmAlign::Left)
-                                {
+                                let align = table.alignments.get(i).copied();
+                                let mut pen = match align.unwrap_or(GfmAlign::Left) {
                                     GfmAlign::Right => x + (col - text_w).max(0.0),
                                     GfmAlign::Center => x + ((col - text_w) * 0.5).max(0.0),
                                     GfmAlign::Left => x,
                                 };
-                                runs.push(LaidRun {
-                                    x0: x_text,
-                                    y: *y,
-                                    text: cell.clone(),
-                                    font: body_font,
-                                    size: table_font_size,
-                                    first: true,
-                                    link: None,
-                                    rule_to: None,
-                                });
+                                for (font, text) in fonts.split(&builder, fonts.regular, cell) {
+                                    let width = builder.text_width(&font, table_font_size, &text);
+                                    runs.push(LaidRun {
+                                        page: *page_index,
+                                        x0: pen,
+                                        y: *y,
+                                        text,
+                                        font,
+                                        size: table_font_size,
+                                        link: None,
+                                        rule_to: None,
+                                    });
+                                    pen += width;
+                                }
                             }
                             x += col;
                         }
@@ -3709,26 +3667,26 @@ impl PdfBuilder {
                     let measure_x1 = page_width - self.config.margin_right;
                     let table_x1 = (self.config.margin_left + col_pts.iter().sum::<f32>() - gap)
                         .max(measure_x1);
-                    let rule = |y: f32| LaidRun {
+                    let rule = |page: usize, y: f32| LaidRun {
+                        page,
                         x0: self.config.margin_left,
                         y,
                         text: String::new(),
-                        font: body_font,
+                        font: fonts.regular.to_string(),
                         size: table_font_size,
-                        first: true,
                         link: None,
                         rule_to: Some(table_x1),
                     };
                     let below = line_height - table_font_size * 0.75;
                     y -= line_height * 0.5;
                     let header_at = runs_out.len();
-                    place(&table.headers, &mut y, &mut runs_out);
-                    runs_out.insert(header_at, rule(y + table_font_size));
-                    runs_out.push(rule(y - below * 0.5));
+                    place(&table.headers, &mut y, &mut page_index, &mut runs_out);
+                    runs_out.insert(header_at, rule(page_index, y + table_font_size));
+                    runs_out.push(rule(page_index, y - below * 0.5));
                     for row in &table.rows {
-                        place(row, &mut y, &mut runs_out);
+                        place(row, &mut y, &mut page_index, &mut runs_out);
                     }
-                    runs_out.push(rule(y - below * 0.5));
+                    runs_out.push(rule(page_index, y - below * 0.5));
                     y -= line_height * 0.5;
 
                     i = j; // Skip all table lines
@@ -3748,6 +3706,10 @@ impl PdfBuilder {
             // `heading_bold` renders the whole line in the bold face.
             let (block_text, size, heading_bold, indent) = if in_code {
                 (line.to_string(), self.config.font_size * 0.9, false, 0.0)
+            } else if let Some(rest) = line.strip_prefix("###### ") {
+                (rest.to_string(), self.config.font_size * 0.9, true, 0.0)
+            } else if let Some(rest) = line.strip_prefix("##### ") {
+                (rest.to_string(), self.config.font_size, true, 0.0)
             } else if let Some(rest) = line.strip_prefix("#### ") {
                 (rest.to_string(), self.config.font_size * 1.1, true, 0.0)
             } else if let Some(rest) = line.strip_prefix("### ") {
@@ -3772,6 +3734,7 @@ impl PdfBuilder {
             y -= line_height;
             if y < self.config.margin_bottom {
                 y = start_y - line_height;
+                page_index += 1;
             }
 
             let bullet = !in_code && block_text.starts_with('\u{2022}');
@@ -3794,12 +3757,20 @@ impl PdfBuilder {
             // the left edge (a bullet's continuation under its first word).
             let x0 = self.config.margin_left + indent;
             let max_width = page_width - self.config.margin_right - x0;
-            let parsed: Vec<&InlineRun> = parsed.iter().filter(|r| !r.text.is_empty()).collect();
-            let texts: Vec<&str> = parsed.iter().map(|r| r.text.as_str()).collect();
-            let measure = |run: usize, text: &str| {
-                builder.text_width(font_for(parsed[run], heading_bold), size, text)
-            };
-            let hang = if bullet && !parsed.is_empty() {
+            // Each piece with the run it is of and the font it is drawn in.
+            let styled: Vec<(&InlineRun, String, String)> = parsed
+                .iter()
+                .flat_map(|run| {
+                    let font = font_for(run, heading_bold);
+                    let pieces = fonts.split(&builder, font, &run.text);
+                    pieces
+                        .into_iter()
+                        .map(move |(font, text)| (run, font, text))
+                })
+                .collect();
+            let texts: Vec<&str> = styled.iter().map(|(_, _, text)| text.as_str()).collect();
+            let measure = |run: usize, text: &str| builder.text_width(&styled[run].1, size, text);
+            let hang = if bullet && !styled.is_empty() {
                 measure(0, "\u{2022} ")
             } else {
                 0.0
@@ -3812,17 +3783,18 @@ impl PdfBuilder {
                     y -= line_height;
                     if y < self.config.margin_bottom {
                         y = start_y - line_height;
+                        page_index += 1;
                     }
                 }
                 for piece in pieces {
-                    let r = parsed[piece.run];
+                    let (r, font, _) = &styled[piece.run];
                     runs_out.push(LaidRun {
+                        page: page_index,
                         x0: x0 + piece.x,
                         y,
                         text: piece.text,
-                        font: font_for(r, heading_bold),
+                        font: font.clone(),
                         size,
-                        first: true,
                         link: r.link.clone(),
                         rule_to: None,
                     });
@@ -3832,50 +3804,49 @@ impl PdfBuilder {
             i += 1;
         }
 
-        // Emit. A run whose baseline rose above the previous one marks a
-        // page break the layout loop introduced when it ran out of space.
-        // Successive runs on the same line share `y`; `first` resets the
-        // horizontal pen, and each run advances it by its measured width
-        // so inline style changes stay visually contiguous.
-        {
-            let mut page = builder
-                .page(self.config.page_size)
-                .font(body_font, self.config.font_size);
-            let mut last_y = f32::MAX;
-            let mut pen_x = self.config.margin_left;
-
-            for run in runs_out {
-                if run.y > last_y {
-                    page.done();
-                    page = builder
-                        .page(self.config.page_size)
-                        .font(body_font, self.config.font_size);
-                }
-                if let Some(x1) = run.rule_to {
-                    page = page.line(run.x0, run.y, x1, run.y);
-                    last_y = run.y;
-                    continue;
-                }
-                if run.first {
-                    pen_x = run.x0;
-                }
-                page = page.font(run.font, run.size);
-                let width = page.measure(&run.text);
-                page = page.at(pen_x, run.y).text(&run.text);
-                if let Some(url) = &run.link {
-                    // `link_url` covers the box of the text just drawn, which
-                    // is this run and no more — so `[**a** b](u)` gets one
-                    // annotation per styled run rather than one box that
-                    // guesses where the label ended.
-                    page = page.link_url(url);
-                }
-                pen_x += width;
-                last_y = run.y;
+        fonts.report_missing();
+        let mut page = builder.page(self.config.page_size);
+        let mut drawn_page = runs_out.first().map_or(0, |run| run.page);
+        for run in runs_out {
+            if run.page != drawn_page {
+                page.done();
+                page = builder.page(self.config.page_size);
+                drawn_page = run.page;
             }
-            page.done();
+            if let Some(x1) = run.rule_to {
+                page = page.line(run.x0, run.y, x1, run.y);
+                continue;
+            }
+            page = page
+                .font(&run.font, run.size)
+                .at(run.x0, run.y)
+                .text(&run.text);
+            if let Some(url) = &run.link {
+                // `link_url` covers the box of the text just drawn, so a
+                // label of several styles gets one annotation for each.
+                page = page.link_url(url);
+            }
         }
+        page.done();
 
         builder.build()
+    }
+
+    /// A builder with the metadata and the page template of the
+    /// configuration.
+    fn document_builder(&self) -> DocumentBuilder {
+        let metadata = DocumentMetadata {
+            title: self.config.title.clone(),
+            author: self.config.author.clone(),
+            subject: self.config.subject.clone(),
+            keywords: self.config.keywords.clone(),
+            ..DocumentMetadata::new()
+        };
+        let builder = DocumentBuilder::new().metadata(metadata);
+        match &self.config.template {
+            Some(template) => builder.template(template.clone()),
+            None => builder,
+        }
     }
 
     /// Render HTML content to PDF bytes.
@@ -3895,17 +3866,38 @@ impl PdfBuilder {
     fn html_to_markdown(&self, html: &str) -> String {
         use crate::html_css::html::{parse_document, Dom, NodeId, NodeKind};
 
-        fn walk(dom: &Dom, id: NodeId, out: &mut String) {
+        /// Drop the indentation before a tag that begins a line, which is no
+        /// text of the document, and end the line of a text before it.
+        fn start_line(out: &mut String) {
+            let line = out.rfind('\n').map_or(0, |end| end + 1);
+            if out[line..].trim().is_empty() {
+                out.truncate(line);
+            } else if !out.ends_with("> ") {
+                out.push('\n');
+            }
+        }
+
+        /// `number` is that of the next item of the list `id` is in, `None`
+        /// where the items have bullets.
+        fn walk(dom: &Dom, id: NodeId, number: &mut Option<i64>, out: &mut String) {
             let node = dom.node(id);
-            let tag = match &node.kind {
+            let (tag, attrs) = match &node.kind {
                 NodeKind::Text(text) => {
                     out.push_str(text);
                     return;
                 },
                 NodeKind::Comment(_) | NodeKind::RawText { .. } => return,
-                NodeKind::Document => None,
-                NodeKind::Element { tag, .. } => Some(tag.as_str()),
+                NodeKind::Document => (None, &[][..]),
+                NodeKind::Element { tag, attrs, .. } => (Some(tag.as_str()), attrs.as_slice()),
             };
+            let number_in = |name: &str| -> Option<i64> {
+                let (_, value) = attrs
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))?;
+                value.trim().parse().ok()
+            };
+            let mut inner = *number;
+            let marker;
             let (open, close) = match tag {
                 Some("h1") => ("# ", "\n"),
                 Some("h2") => ("## ", "\n"),
@@ -3920,88 +3912,112 @@ impl PdfBuilder {
                 Some("code") => ("`", "`"),
                 Some("pre") => ("```\n", "\n```"),
                 Some("blockquote") => ("> ", "\n"),
-                Some("li") => ("- ", "\n"),
+                Some("ol") => {
+                    inner = Some(number_in("start").unwrap_or(1));
+                    ("", "")
+                },
+                Some("ul") => {
+                    inner = None;
+                    ("", "")
+                },
+                Some("li") => {
+                    start_line(out);
+                    match number {
+                        Some(next) => {
+                            let value = number_in("value").unwrap_or(*next);
+                            *next = value.saturating_add(1);
+                            marker = format!("{value}. ");
+                            (marker.as_str(), "\n")
+                        },
+                        None => ("- ", "\n"),
+                    }
+                },
                 Some("head" | "script" | "style" | "template") => return,
                 _ => ("", ""),
             };
             out.push_str(open);
+            let is_list = matches!(tag, Some("ol" | "ul"));
             for &child in &node.children {
-                walk(dom, child, out);
+                // The white space between the items of a list is no text.
+                let is_blank = matches!(&dom.node(child).kind,
+                    NodeKind::Text(text) if text.trim().is_empty());
+                if is_list && is_blank {
+                    continue;
+                }
+                walk(dom, child, &mut inner, out);
+            }
+            // An element around some items of a list leaves its count running.
+            if !is_list && tag != Some("li") {
+                *number = inner;
             }
             out.push_str(close);
         }
 
         let dom = parse_document(html);
         let mut markdown = String::new();
-        walk(&dom, Dom::ROOT, &mut markdown);
+        walk(&dom, Dom::ROOT, &mut None, &mut markdown);
         markdown.lines().collect::<Vec<_>>().join("\n")
     }
 
     /// Render plain text to PDF bytes.
     fn render_text(&self, content: &str) -> Result<Vec<u8>> {
-        let mut builder = DocumentBuilder::new();
-
-        // Set metadata
-        let mut metadata = DocumentMetadata::new();
-        if let Some(ref title) = self.config.title {
-            metadata = metadata.title(title);
-        }
-        if let Some(ref author) = self.config.author {
-            metadata = metadata.author(author);
-        }
-        builder = builder.metadata(metadata);
-
-        if let Some(ref template) = self.config.template {
-            builder = builder.template(template.clone());
-        }
+        let (mut builder, fonts) = TextFonts::register(self.document_builder(), content, &[])?;
 
         // Render text
         let (page_width, page_height) = self.config.page_size.dimensions();
         let start_y = page_height - self.config.margin_top;
         let line_height = self.config.font_size * self.config.line_height;
 
-        // Collect lines with their positions
-        let mut text_items: Vec<(f32, f32, String)> = Vec::new();
+        struct Piece {
+            page: usize,
+            x: f32,
+            y: f32,
+            font: String,
+            text: String,
+        }
+        let mut pieces_out: Vec<Piece> = Vec::new();
         let mut y = start_y;
+        let mut page_index = 0;
 
-        // The page draws in its default font; a line wraps at the right
-        // margin by that font's widths.
-        let text_font = crate::writer::TextConfig::default();
+        let size = self.config.font_size;
         let max_width = page_width - self.config.margin_right - self.config.margin_left;
-        let measure =
-            |_: usize, text: &str| builder.text_width(&text_font.font, text_font.size, text);
         for line in content.lines() {
-            for (n, pieces) in wrap_styled_runs(&[line], max_width, 0.0, &measure)
-                .into_iter()
-                .enumerate()
-            {
-                if n == 0 || !pieces.is_empty() {
-                    y -= line_height;
-                    if y < self.config.margin_bottom {
-                        y = start_y - line_height;
-                    }
+            let styled = fonts.split(&builder, fonts.regular, line);
+            let texts: Vec<&str> = styled.iter().map(|(_, text)| text.as_str()).collect();
+            let measure = |run: usize, text: &str| builder.text_width(&styled[run].0, size, text);
+            for pieces in wrap_styled_runs(&texts, max_width, 0.0, &measure) {
+                y -= line_height;
+                if y < self.config.margin_bottom {
+                    y = start_y - line_height;
+                    page_index += 1;
                 }
                 for piece in pieces {
-                    text_items.push((self.config.margin_left + piece.x, y, piece.text));
+                    pieces_out.push(Piece {
+                        page: page_index,
+                        x: self.config.margin_left + piece.x,
+                        y,
+                        font: styled[piece.run].0.clone(),
+                        text: piece.text,
+                    });
                 }
             }
         }
 
-        // Now render all items
-        {
-            let mut page = builder.page(self.config.page_size);
-            let mut last_y = f32::MAX;
-
-            for (x, y, text) in text_items {
-                if y > last_y {
-                    page.done();
-                    page = builder.page(self.config.page_size);
-                }
-                page = page.at(x, y).text(&text);
-                last_y = y;
+        fonts.report_missing();
+        let mut page = builder.page(self.config.page_size);
+        let mut drawn_page = pieces_out.first().map_or(0, |piece| piece.page);
+        for piece in pieces_out {
+            if piece.page != drawn_page {
+                page.done();
+                page = builder.page(self.config.page_size);
+                drawn_page = piece.page;
             }
-            page.done();
+            page = page
+                .font(&piece.font, size)
+                .at(piece.x, piece.y)
+                .text(&piece.text);
         }
+        page.done();
 
         builder.build()
     }

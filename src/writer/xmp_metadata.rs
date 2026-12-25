@@ -5,6 +5,7 @@
 //! traditional Info dictionary. See ISO 32000-1:2008, Section 14.3.2.
 
 use crate::model::XmpMetadata;
+use crate::utils::escape_xml;
 
 /// XMP namespace URIs
 const NS_X: &str = "adobe:ns:meta/";
@@ -360,31 +361,6 @@ impl Default for XmpWriter {
     fn default() -> Self {
         Self::default_metadata()
     }
-}
-
-/// Escape special XML characters, and replace the characters XML 1.0 cannot
-/// carry at all.
-///
-/// The `Char` production of XML 1.0 (§2.2) excludes the C0 controls other
-/// than tab, line feed and carriage return, and U+FFFE/U+FFFF; not even a
-/// character reference may name them, so a value holding one made the whole
-/// packet malformed. They are written as U+FFFD, which keeps the packet
-/// parseable and leaves the substitution visible.
-fn escape_xml(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            '\t' | '\n' | '\r' => out.push(c),
-            c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => out.push('\u{FFFD}'),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// Whether `key` can be written as an element name: an XML `Name` without a

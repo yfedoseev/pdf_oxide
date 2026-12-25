@@ -1,4 +1,4 @@
-torch>=2.14.0
-transformers>=5.16.1
-onnx>=1.22.0
-onnxruntime>=1.29.0
+torch>=2.16.0
+transformers>=5.27.1
+onnx>=1.24.0
+onnxruntime>=1.32.0

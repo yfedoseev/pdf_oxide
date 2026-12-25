@@ -255,7 +255,7 @@ fn centre(plate: &pdf_oxide::rendering::SeparationPlate) -> u8 {
 // ===========================================================================
 // SCRUTINY (a) — transparency + overprint co-occurrence.
 //
-// The dispatch criterion `page_declares_transparency` excludes /OP, /op.
+// /OP and /op alone do not make a page composited.
 // Pages with /ca<1 + /OP route to the composite path. The composite
 // path's overprint handler does additive merge per channel for OPM=0,
 // which is a composite-preview approximation, not the per-plate spec
@@ -583,15 +583,8 @@ fn qa_c1_knockout_merge_byte_equality_skip_preserves_correctness() {
 /// indicate the impl's policy is non-symmetric across ink swaps,
 /// which would be a real bug.
 ///
-/// Per the CompatibleOverprint policy (HONEST_GAP_KNOCKOUT_DIFFERENT_
-/// INK_SPOT_INTERACTION): paint 2 (now to /InkA) leaves the InkB
-/// lane alone (because paint 2 doesn't name InkB). Paint 1's InkB
-/// tint 0.4 → InkB lane = 0.4 → u8 102.
-/// Paint 2's InkA tint 0.6 → InkA lane = 0.6 → u8 153.
-///
-/// Same as P8 result modulo the ink-name swap. The probe pins
-/// byte-exact under the swap; failure means the impl's /K replay is
-/// order-sensitive.
+/// §11.4.6: paint 2 is composited with the group's backdrop, not with paint 1,
+/// so of the two only InkA is left: 0.6 → u8 153.
 #[test]
 fn qa_c2_knockout_different_inks_symmetric_under_order_swap() {
     let icc = build_constant_cmyk_icc(135);
@@ -623,26 +616,7 @@ endstream\nendobj\n";
     let plates = render_separations(&doc, 0, 72).expect("render");
     let inka = plate(&plates, "InkA");
     let inkb = plate(&plates, "InkB");
-    // InkA painted at tint 0.6 last; α=1, backdrop 0 → 0.6 → u8 153.
-    // InkB painted at tint 0.4 first; α=1, backdrop 0 → 0.4 → u8 102.
-    // CompatibleOverprint policy: paint 2 (InkA) leaves InkB alone;
-    // paint 1's InkB survives.
-    assert_eq!(
-        centre(inka),
-        153,
-        "Reversed-order /K group: InkA last paint should compose to \
-         u8 153 (tint 0.6 over backdrop 0 at α=1). Got {}.",
-        centre(inka)
-    );
-    assert_eq!(
-        centre(inkb),
-        102,
-        "Reversed-order /K group: InkB first paint should survive \
-         paint 2 (which targets InkA only) → u8 102. Got {}. \
-         Asymmetry vs round-3 P8 indicates the /K replay is order-\
-         sensitive in a way the impl should not be.",
-        centre(inkb)
-    );
+    assert_eq!([centre(inka), centre(inkb)], [153, 0], "InkA and InkB");
 }
 
 // ===========================================================================
@@ -1045,13 +1019,12 @@ fn qa_6_mech_do_dispatcher_does_not_remirror_outer_spot_over_form_internal_write
     // The outer's `cs/scn` populates `gs.fill_spot_inks = [("InkA", 0.6)]`
     // which would trip the pre-fix Do dispatcher's spot mirror.
     //
-    // The page's `/ExtGState` carries an unused `/Trigger` /ca<1 entry
-    // so `page_declares_transparency` returns true and the dispatcher
-    // routes through the composite-then-decompose path that owns the
+    // The page sets a `/Trigger` with /ca < 1 that nothing is painted
+    // with, so the dispatcher routes through the composite-then-decompose path that owns the
     // sidecar machinery. Without this trigger the per-plate walker
     // path (sidecar-blind by design) would handle the page and the
     // probe wouldn't exercise the Do dispatcher we're pinning.
-    let content = "/CS_PMS cs\n0.6 scn\n/Form Do\n";
+    let content = "q /Trigger gs Q\n/CS_PMS cs\n0.6 scn\n/Form Do\n";
     let resources = format!(
         "/XObject << /Form 6 0 R >> \
          /ExtGState << /Trigger << /Type /ExtGState /ca 0.99 >> >> \
@@ -1162,8 +1135,7 @@ fn qa_7_knockout_group_with_smask_spot_paint_attenuates_correctly() {
 // ===========================================================================
 
 /// QA-8: a page with /OP true (overprint) only triggers the per-plate
-/// walker (composite path is excluded by `page_declares_transparency`
-/// dropping /OP). This is the round-3 self-flagged correctness
+/// walker. This is the round-3 self-flagged correctness
 /// guarantee. The probe pins per-plate walker output for an OPM=0
 /// DeviceCMYK paint with /OP true, which validates the walker's
 /// §11.7.4 OPM logic and indirectly confirms the dispatch's perf-
@@ -1344,9 +1316,8 @@ fn qa_10_composite_path_does_not_panic_on_none_sidecar() {
 }
 
 // ===========================================================================
-// Adversarial probe 11: page_declares_transparency regression coverage.
-// The helper must fire on every transparency trigger and NOT fire on
-// /OP/op alone.
+// Adversarial probe 11: which pages are composited: those with any use of
+// transparency, and not those with /OP or /op alone.
 // ===========================================================================
 
 /// QA-11a: /SMask non-None triggers the helper. Probe routes through
@@ -1377,7 +1348,7 @@ fn qa_11a_smask_triggers_composite_dispatch() {
     assert_eq!(
         centre(inka),
         77,
-        "page_declares_transparency must fire on /SMask non-None. \
+        "the page must be composited for /SMask non-None. \
          Composite path → SMask attenuates mirror 153 to 77. Got {}.",
         centre(inka)
     );
@@ -1408,7 +1379,7 @@ fn qa_11b_blend_mode_triggers_composite_dispatch() {
     assert_eq!(
         centre(inka),
         194,
-        "page_declares_transparency must fire on /BM non-Normal even \
+        "the page must be composited for /BM non-Normal even \
          without /ca. Composite path → Multiply(0.4, 0.6) at α=1 = \
          0.76 (complemented, §11.3.4) → u8 194. Got {}.",
         centre(inka)
@@ -1437,7 +1408,7 @@ fn qa_11c_blend_mode_array_form_triggers_composite_dispatch() {
     assert_eq!(
         centre(inka),
         194,
-        "page_declares_transparency must fire on /BM array first-\
+        "the page must be composited for /BM array first-\
          recognised non-Normal. Got {}.",
         centre(inka)
     );
@@ -1465,7 +1436,7 @@ fn qa_11d_op_alone_does_not_trigger_composite_dispatch() {
     assert_eq!(
         centre(c),
         153,
-        "page_declares_transparency must NOT fire on /OP alone. Per-\
+        "the page must not be composited for /OP alone. Per-\
          plate walker writes Cyan = 0.6 → u8 153. Got {}.",
         centre(c)
     );
@@ -1484,19 +1455,16 @@ fn qa_11e_op_lowercase_alone_does_not_trigger_composite_dispatch() {
     assert_eq!(
         centre(c),
         153,
-        "page_declares_transparency must NOT fire on /op lowercase \
+        "the page must not be composited for /op lowercase \
          alone. Per-plate walker writes Cyan = 0.6 → u8 153. Got {}.",
         centre(c)
     );
 }
 
-/// QA-11f: XObject with /Group dict triggers the helper. A page
-/// /Resources/XObject/Form whose Form dict has /Group /S /Transparency
-/// — even without any /ExtGState — must route to composite. Probe
-/// renders an InkA paint via the Form Do; composite path produces
-/// the alpha-composed plate.
+/// An opaque, Normal group shows what its paints show drawn
+/// straight onto the page, so its ink is the paint's own.
 #[test]
-fn qa_11f_xobject_group_triggers_composite_dispatch() {
+fn test_an_opaque_group_has_the_ink_of_its_paints() {
     let icc = build_constant_cmyk_icc(135);
     let psfunc = "<< /FunctionType 2 /Domain [0 1] /Range [0 1 0 1 0 1 0 1] \
                   /C0 [0.0 0.0 0.0 0.0] /C1 [0.0 1.0 0.0 0.0] /N 1 >>";
@@ -1518,14 +1486,10 @@ fn qa_11f_xobject_group_triggers_composite_dispatch() {
     let doc = PdfDocument::from_bytes(pdf).expect("parse");
     let plates = render_separations(&doc, 0, 72).expect("render");
     let inka = plate(&plates, "InkA");
-    // Group with /S /Transparency triggers the helper. Composite path
-    // produces lane = 0.5 → u8 128.
     assert_eq!(
         centre(inka),
         128,
-        "page_declares_transparency must fire on XObject /Group. \
-         Composite path → InkA tint 0.5 at α=1 = 0.5 → u8 128. Got \
-         {}.",
+        "an opaque group: InkA tint 0.5 at α=1 = 0.5 → u8 128. Got {}.",
         centre(inka)
     );
 }

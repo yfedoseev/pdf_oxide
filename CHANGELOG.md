@@ -2,6 +2,59 @@
 
 All notable changes to PDFOxide are documented here.
 
+## [0.3.82] - 2026-12-25
+
+> Rendering memory, separation plates, the simple converters, and limits for damaged files; every dependency updated
+
+### Added
+
+- **Python: a pixel budget for a render, and its size beforehand.** `render_page`, `render_page_fit`, `render_pixmap` and `render_pages` take `max_output_pixels`, and `render_page_info` tells the width, height and scale an image will have without rendering it. In Rust, `rendering::render_output_size` and `render_output_size_fit` do the same. Requested, with a first version, by @karup (#3383, #3390).
+- **The streams of an encrypted document can be read through the public Rust API.** `PdfDocument::decode_stream_with_encryption` gives the decoded data and `decrypt_stream_for_copy` the stream as stored, decrypted. Requested by @metheglin (#3487).
+- **`TabOrder` is exported**, so `FluentPageBuilder::tab_order` can be called (#3495).
+
+### Fixed
+
+- **A page with many images and many colour spaces renders in ordinary memory again.** Each image kept a copy of every colour space of the page. Reported by @metheglin (#3471).
+- **A large black-and-white scan stored with an Indexed colour space is drawn.** It was expanded to three colours a pixel, found too large, and dropped. Reported by @metheglin (#3486).
+- **Words and lines stand where their characters do.** The moves drawn inside one `TJ` array were left out of the place of the words after them, which drifted along the line. Reported by @karup (#3386).
+- **A list whose numbers are drawn apart from its entries is read down its columns.** A reference list in three columns was read across the page, and a heading over such a list went before the column beside it (#3466).
+- **Rows set without rules under a titled header of boxes join its table.** `extract_tables` gave the header as a table of its own (#3433).
+- **The separation plates hold the ink the page shows.** The strokes of the closing paint operators, a page of one gray or RGB image, JPEG images in gray, RGB or a spot colour, a spot colour that only an image or a gradient names, a stencil in the initial black and forms that share a name were missing, and a stencil inked its whole box, not only what it marks; a hidden layer leaves no ink, where a JPEG has fewer rows or columns than its image the plate keeps what is under it, and what the plates leave out is reported (#3496, #3497).
+- **Colours and lines on the separation plates.** Text in a CMYK colour with a profile was solid black, and gray and RGB paints with a profile had no ink. A line in a spot colour or a colour with a profile has its width, caps, joins and dashes. A frame made of two opposite rectangles was filled solid and hid what is inside it, and a rectangle without a height or a width was not drawn.
+- **Forms on the separation plates.** Text in a form is in the font the form names, where another font, wrong letters or nothing was drawn, and a form starts with the line width, dashes and text settings in force where it is used. The font set by a graphics state is used, a colour profile that does not give its number of components is read by the colour space it names instead, and a transfer function, which the plates do not apply, is reported.
+- **Images on the separation plates.** Fax-coded images, stencils coded as JBIG2, JPEG 2000 or fax, inline images and images with a palette or in `CalGray`, `CalRGB` or `Lab` are on the plates, and so are the letters of bitmap fonts and spot colours that only a palette, an inline image or a drawn letter names; an image's own mask hides it there too; and an image takes away the ink under it, as other paints do, unless it overprints.
+- **Gradients, patterns and transparency on the separation plates.** Gradients and patterns were left out. Those in process or spot inks have the tint of each point, and what a tiling pattern shows is on the process plates. On a page with transparency, text, stencils, images and some fills had no ink; overprint, `/All`, `/None` and knockout groups now work there as on any page, a very thin line has its own ink and not that of a line a pixel wide, and annotations are left out as on any page.
+- **A spot-colour JPEG is shown in its colour**, not as its negative or not at all.
+- **A fax-coded image in a spot colour, or in a gray with a profile, is shown and extracted in its colours**, also where it does not say that it has one bit a sample.
+- **A soft mask of the graphics state applies to an inline image** as to every other paint.
+- **Letters with a dot are drawn in compact fonts made from Type 1 fonts.** An `i` whose outline holds the old `dotsection` operator was left out.
+- **The simple converters keep what they are given.** A page of blank lines no longer brings the next text over the first page (#3488); `h5`, `h6` and numbered lists are written as such, and a list indented in the source is not set further apart (#3489); `PdfBuilder::font_size` sets the size of `from_text` (#3490); text the standard fonts lack is drawn in a bundled font, and what no font has is reported (#3491); `from_markdown_with_fonts` uses its fonts, and says so when it cannot read one (#3492); keywords and subject are written (#3493).
+- **The separator line of a page template's header or footer is drawn** (#3494).
+- **The choices of a list field are written to XFDF as one `<value>` each.** They were joined with commas, and read back as one text.
+- **Accented letters beside CJK text in a flattened form field are right, and exported XML holds no control characters** (#3498).
+- **An annotation just added to a page takes a new rectangle, contents and colour.** The setters did nothing before the file was saved. A kind that has no contents or colour stays as it is, with a warning in the log (#3499).
+- **Python, WebAssembly and C: a streamed table row that is refused fails the page.** The row was missing from the PDF without an error (#3258).
+- **C: page labels that cannot be read are an error.** `pdf_document_get_page_labels` answered with an empty list, and its header described another form of JSON than it returns (#3265).
+- **A file with the 40-bit encryption of version 1 opens whatever `/Length` it gives.** The right password was refused where the length was not 40 (ISO 32000-1 Table 20).
+- **Merging, flattening, validating and saving finish on chains of objects of any length**, and on objects that name themselves.
+- **A small file with one very high object number is saved at once.** The save looked up every number up to the highest one.
+- **`pdf-oxide metadata --strip` removes the XMP packet and the `/Metadata` of pages and images too.** It emptied `/Info` only. The private data of applications (`/PieceInfo`) goes too. What stands inside an image's own data, as a camera writes it into a JPEG, stays, and the command says so.
+- **A redaction rectangle with a coordinate that is not a finite number is refused.** It removed nothing, or not all of what it named.
+- **A redaction refuses more of what it cannot remove**: a fill or a smooth shading that a clip gives a shape or an edge inside the region, a turned rectangle, shapes in one path with a rectangle, a line whose width reaches into the region from outside, the stroke on top of a filled rectangle where it shows in the region, and a form whose `/Matrix` cannot be read. Text drawn as an outline is removed where the width of its line reaches the region.
+- **The time of a signature or an annotation keeps its time zone when the date has no seconds.** Such a date was read as UTC, hours off, in C, Python and WebAssembly. A day, an hour or a time zone that does not exist, a time zone without an hour, or other text after the date makes it no date any more (ISO 32000-1 §7.9.4), PDF/A conversion does not copy it into the XMP packet, and an attached file's date that does not exist is left out, while one with a space for its `T` keeps its time.
+
+### Changed
+
+- **What a damaged file can ask for is limited** in JBIG2 images, image masks, tiling patterns, font character maps, XFA forms, objects without `endobj`, Brotli windows, accented Type 1 characters, JPEG scans and CSS `calc()`; what is left out is reported.
+- **A redaction refuses a page whose content is damaged.** Where an operator is unknown, has the wrong operands or cannot be read, what the page shows cannot be located with certainty; the error says what is wrong.
+- **`from_markdown_with_fonts` fails for a font it cannot read.** It ignored the font.
+- **The MCP server answers with an error when a tool fails unexpectedly**, and goes on.
+- **The Rust version the packages are built with is written down** in `rust-toolchain.toml` (1.101.0), so a build does not change when a new Rust comes out.
+
+### Dependencies
+
+- Every dependency of the library and of its bindings is at its newest release that supports Rust 1.92 and Java 11 (quick-xml stays at the one office_oxide uses, and ureq below 3.6, which would replace the TLS cryptography library of the native packages), among them hayro-jbig2 0.5, hayro-jpeg2000 0.6, taffy 0.17 and datamatrix 0.4.
+
 ## [0.3.81] - 2026-12-24
 
 > Reading order, tables, merging and redaction: the regressions found since 0.3.78, and the reports on 0.3.80

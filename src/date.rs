@@ -25,13 +25,13 @@ pub struct PdfDate {
 }
 
 impl PdfDate {
-    /// Parse a PDF date string. The `D:` prefix is optional (§7.9.4 makes it
-    /// recommended), and the apostrophe after the offset hours may be absent.
-    /// `None` when the string does not start with a four-digit year or a
-    /// field is out of range.
+    /// Parse a PDF date string. The `D:` prefix may be missing (§7.9.4
+    /// requires it), and the apostrophe after the offset hours may be absent.
+    /// `None` when the string does not start with a four-digit year, a field is
+    /// out of range, or anything but a time zone follows the last field.
     pub fn parse(s: &str) -> Option<Self> {
         let d = crate::compliance::dates::parse_pdf_date(s)?;
-        let date = Self {
+        Some(Self {
             year: d.year,
             month: d.month,
             day: d.day,
@@ -39,14 +39,7 @@ impl PdfDate {
             minute: d.minute,
             second: d.second,
             offset_minutes: d.offset_minutes,
-        };
-        let valid = (1..=12).contains(&date.month)
-            && (1..=31).contains(&date.day)
-            && date.hour <= 23
-            && date.minute <= 59
-            && date.second <= 59
-            && date.offset_minutes.is_none_or(|m| m.abs() < 24 * 60);
-        valid.then_some(date)
+        })
     }
 
     /// Seconds since 1970-01-01T00:00:00 UT, taking a date with no stated

@@ -266,3 +266,119 @@ fn test_the_glyph_is_judged_in_the_table_it_is_drawn_from() {
     assert!(judged(&file(3), 1), "an empty glyph");
     assert!(!judged(&file(65_536), 1));
 }
+
+/// Where each contour of a glyph starts.
+struct Starts(Vec<(f32, f32)>);
+
+impl ttf_parser::OutlineBuilder for Starts {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.push((x, y));
+    }
+    fn line_to(&mut self, _: f32, _: f32) {}
+    fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+    fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+    fn close(&mut self) {}
+}
+
+fn starts(program: &[u8], gid: u16) -> Vec<(f32, f32)> {
+    let mut drawn = Starts(Vec::new());
+    let table = ttf_parser::cff::Table::parse(program).unwrap();
+    let _ = table.outline(ttf_parser::GlyphId(gid), &mut drawn);
+    drawn.0
+}
+
+/// TN #5177: `dotsection` is no operation. A stem, a move and a line, then
+/// `dotsection` and a second contour, as in an `i` converted from Type 1; the
+/// hint mask after it is as long as before.
+#[test]
+fn test_a_dotsection_is_taken_out_and_the_glyph_keeps_its_contours() {
+    let line = [number(10), number(10), vec![5]].concat();
+    let first = [
+        number(1),
+        number(2),
+        vec![1],
+        number(3),
+        number(4),
+        vec![21],
+    ]
+    .concat();
+    let second = [number(5), number(6), vec![21]].concat();
+    let glyph = |mark: &[u8]| {
+        let parts = [&first, &line, mark, &[19, 0x80], &second, &line, &[14]];
+        parts.concat()
+    };
+    let program = cff(&[], &[vec![14], glyph(&[12, 0])], &[66]);
+    assert_eq!(starts(&program, 1), [(3.0, 4.0)], "the reader stops at the operator");
+
+    let drawable = without_dot_sections(&program).unwrap();
+    assert_eq!(drawable, cff(&[], &[vec![14], glyph(&[1, 1])], &[66]));
+    assert_eq!(starts(&drawable, 1), [(3.0, 4.0), (18.0, 20.0)]);
+
+    let file = |cff: Vec<u8>| font_file(&[(b"CFF ", cff)], 2);
+    let mut wrapped = file(program);
+    let mut expected = file(drawable);
+    for font in [&mut wrapped, &mut expected] {
+        font[..4].copy_from_slice(b"OTTO");
+    }
+    assert_eq!(without_dot_sections(&wrapped).unwrap(), expected);
+}
+
+/// In a subroutine that two glyphs call it is one operator.
+#[test]
+fn test_a_dotsection_in_a_subroutine_is_taken_out() {
+    let subroutine = |mark: [u8; 2]| [mark.to_vec(), vec![11]].concat();
+    let glyphs = [vec![14], calling(), calling()];
+    let program = cff(&[subroutine([12, 0])], &glyphs, &[66, 67]);
+    let expected = cff(&[subroutine([1, 1])], &glyphs, &[66, 67]);
+    assert_eq!(without_dot_sections(&program), Some(expected));
+}
+
+/// The two bytes elsewhere are not the operator: in a number, in a hint mask,
+/// in a glyph the walk stops before; nor is a font of another kind read.
+#[test]
+fn test_bytes_that_are_no_dotsection_are_left_alone() {
+    let stems = [number(1), number(2)].concat().repeat(9);
+    for glyph in [
+        [number(12 * 256), number(1), vec![21, 14]].concat(),
+        [stems, vec![19, 12, 0, 14]].concat(),
+        vec![14, 12, 0],
+    ] {
+        let program = cff(&[], &[vec![14], glyph], &[66]);
+        assert!(program.windows(2).any(|w| w == [12, 0]));
+        assert_eq!(without_dot_sections(&program), None);
+    }
+    for other in [
+        &b"%!PS-AdobeFont\x0c\0"[..],
+        &[0, 1, 0, 0, 12, 0],
+        b"OTTO\x0c\0",
+        &[],
+    ] {
+        assert_eq!(without_dot_sections(other), None);
+    }
+}
+
+#[test]
+fn test_the_font_dict_of_every_glyph_is_that_of_each_glyph() {
+    // TN #5176 §19: format 0 has one for each glyph, format 3 ranges that start
+    // at a glyph. The last two are damaged: one starts late and goes back, one
+    // is cut short.
+    let selects: [&[u8]; 5] = [
+        &[0, 2, 1, 0, 1],
+        &[3, 0, 2, 0, 0, 1, 0, 3, 0, 0, 6],
+        &[1, 0, 0],
+        &[3, 0, 3, 0, 1, 1, 0, 4, 2, 0, 2, 0, 0, 6],
+        &[3, 0, 9, 0, 0, 1, 0],
+    ];
+    let expected = [
+        vec![Some(2), Some(1), Some(0), Some(1), None, None],
+        vec![Some(1), Some(1), Some(1), Some(0), Some(0), Some(0)],
+        vec![None; 6],
+        vec![None, Some(1), Some(1), Some(1), Some(0), Some(0)],
+        vec![Some(1); 6],
+    ];
+    for (select, expected) in selects.into_iter().zip(expected) {
+        assert_eq!(fd_indices(select, 6), expected, "{select:?}");
+        let each: Vec<_> = (0..6).map(|gid| fd_index(select, gid)).collect();
+        assert_eq!(each, expected, "{select:?}, one by one");
+    }
+}

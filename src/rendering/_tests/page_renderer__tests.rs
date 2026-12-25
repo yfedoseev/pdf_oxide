@@ -1192,8 +1192,7 @@ fn pipeline_resolve_text_colors_strokes_magenta_under_tr1() {
     // fallback would put black on the stroke channel; the pipeline
     // must produce magenta (R high, G low, B high).
     let mut renderer = PageRenderer::new(RenderOptions::default());
-    renderer
-        .color_spaces
+    Arc::make_mut(&mut renderer.color_spaces)
         .insert("SpotMagenta".to_string(), type4_magenta_separation_space());
 
     let mut gs = GraphicsState::new();
@@ -1283,8 +1282,7 @@ fn pipeline_resolve_paint_gs_image_mask_resolves_type4_separation_fill() {
     // `1 - tint = 0` black. Same helper, same colour-stage path,
     // just driven by the ImageMask variant.
     let mut renderer = PageRenderer::new(RenderOptions::default());
-    renderer
-        .color_spaces
+    Arc::make_mut(&mut renderer.color_spaces)
         .insert("SpotMagenta".to_string(), type4_magenta_separation_space());
 
     let mut gs = GraphicsState::new();
@@ -2892,4 +2890,80 @@ fn test_a_devicen_backdrop_with_sixteen_bit_samples_is_evaluated() {
     let form = devicen_group_form(two_input_sampled(16, &data));
     assert_eq!(evaluate_devicen_bc_to_rgb(&form, &[1.0, 1.0], &doc), Some((255, 255, 255)));
     assert_eq!(evaluate_devicen_bc_to_rgb(&form, &[0.5, 0.5], &doc), Some((64, 64, 64)));
+}
+
+/// Every four spot inks a page keeps beside its colours count as one more
+/// raster against the pixel budget. An opaque page keeps none, unless its plates
+/// are made.
+#[test]
+fn test_the_spot_inks_of_a_transparent_page_share_its_pixel_budget() {
+    let planned = |inks: usize, alpha: f32, makes_plates: bool| {
+        let tint = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0 0 1] /N 1 >>";
+        let spaces: String = (0..inks)
+            .map(|i| format!("/S{i} [/Separation /Ink{i} /DeviceCMYK {tint}] "))
+            .collect();
+        let page = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+             /Resources << /ExtGState << /G << /ca {alpha} >> >> /ColorSpace << {spaces} >> >> >>"
+        );
+        let doc = doc_from_objects(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            &page,
+            "<< /Length 3 >>\nstream\nq Q\nendstream",
+        ]);
+        let mut options = RenderOptions::with_dpi(72).as_raw();
+        options.max_output_pixels = 3_000;
+        let mut renderer = PageRenderer::new(options);
+        renderer.force_cmyk_sidecar = makes_plates;
+        renderer.output_size(&doc, 0).unwrap().width
+    };
+    // 3,000 pixels are 54 x 54; a half of them 38 x 38, a third 31 x 31.
+    assert_eq!([0, 3, 4, 7, 8].map(|inks| planned(inks, 0.5, true)), [54, 54, 38, 38, 31]);
+    assert_eq!((planned(8, 1.0, true), planned(8, 1.0, false)), (31, 54));
+}
+
+/// The budgets for pattern cells and tiles are for one page: what the last one
+/// left does not matter.
+#[test]
+fn test_each_page_has_the_whole_budget_for_patterns() {
+    let doc = doc_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Contents 4 0 R \
+         /Resources << /Pattern << /P 5 0 R >> >> >>",
+        "<< /Length 38 >>\nstream\n/Pattern cs /P scn 0 0 20 20 re f     \nendstream",
+        "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 \
+         /Resources << >> /Length 21 >>\nstream\n1 0 0 rg 0 0 5 5 re f\nendstream",
+    ]);
+    let mut renderer = PageRenderer::new(RenderOptions::with_dpi(72).as_raw());
+    let fresh = renderer.render_page(&doc, 0).unwrap().data;
+    assert_eq!(fresh[..4], [255, 0, 0, 255]);
+    renderer.tiled_pixels_left = 0;
+    assert!(renderer.render_page(&doc, 0).unwrap().data == fresh);
+    renderer.pattern_cell_pixels_left = 0;
+    assert!(renderer.render_page(&doc, 0).unwrap().data == fresh);
+}
+
+/// A mask over the limit of any image is taken when most of its samples are
+/// there, up to a limit of its own; a few bytes do not back one.
+#[test]
+fn test_a_large_mask_needs_half_of_its_samples() {
+    assert!(check_mask_size(20_000, 20_000, 50_000_000).is_ok());
+    assert!(check_mask_size(20_000, 20_000, 49_999_999).is_ok());
+    assert!(check_mask_size(20_000, 20_000, 24_999_999).is_err());
+    assert!(check_mask_size(16_384, 16_384, 4).is_ok());
+    assert!(check_mask_size(65_536, 32_768, 256 << 20).is_err());
+    assert!(check_mask_size(u32::MAX, u32::MAX, usize::MAX).is_err());
+}
+
+/// A long, narrow image under a wide mask is not enlarged to a grid of
+/// gigabytes: the mask is averaged onto the image's own.
+#[test]
+fn test_an_image_is_not_enlarged_past_the_limit_for_its_mask() {
+    let mut base = image::RgbaImage::from_pixel(1, 40_000, image::Rgba([9, 9, 9, 255]));
+    let mask = image::GrayImage::from_fn(40_000, 1, |x, _| image::Luma([(x % 2) as u8 * 200]));
+    assert!(fold_mask_into_alpha(&mut base, &mask, Some((40_000, 40_000))));
+    assert_eq!(base.dimensions(), (1, 40_000));
+    assert!(base.pixels().all(|pixel| pixel.0 == [9, 9, 9, 100]));
 }

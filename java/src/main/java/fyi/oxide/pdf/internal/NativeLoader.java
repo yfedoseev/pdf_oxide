@@ -109,7 +109,7 @@ public final class NativeLoader {
     static final String NATIVE_RESOURCE_ROOT = "/fyi/oxide/pdf/native";
 
     /** Implementation version; bumped lockstep with Cargo / Maven. */
-    static final String VERSION = "0.3.81";
+    static final String VERSION = "0.3.82";
 
     /** System property: full path to a native library to load directly. */
     static final String PROP_LIB_PATH = "fyi.oxide.pdf.lib.path";

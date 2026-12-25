@@ -41,49 +41,6 @@ use pdf_oxide::rendering::{render_separations, PageRenderer, RenderOptions};
 // HONEST_GAP markers — documented spec gaps round 3 does NOT close.
 // ===========================================================================
 
-/// `/K` (knockout) groups whose constituent paints target DIFFERENT
-/// spot inks at the same pixel. ISO 32000-1 §11.4.6.2 says the
-/// group's "constituent objects shall be composited with the group's
-/// initial backdrop rather than with each other". §11.3.3 + §11.7.3
-/// say the single (shape, opacity) per pixel applies to BOTH process
-/// AND spot lanes. Together this means: if paint 1 writes InkA and
-/// paint 2 writes InkB at the same pixel under a /K group, paint 2's
-/// (shape, opacity) — extended to every lane — composes the InkB
-/// source against the InkB backdrop. The InkA lane is "not specified"
-/// by paint 2, which per §11.7.3 takes additive 1.0 (subtractive
-/// tint 0.0) as the source; under /Normal at full alpha this would
-/// ERASE the InkA backdrop. Paint 1 had already written the InkA
-/// backdrop value, but paint 1 is now treated as composing against
-/// the GROUP backdrop too, so paint 1's InkA tint composes against
-/// the group's initial InkA backdrop, then paint 2's
-/// "unsourced-erase" overwrites it.
-///
-/// The round-2 spot mirror adopted the §11.7.4.3 CompatibleOverprint
-/// reading on unsourced spot lanes — they PRESERVE the backdrop
-/// rather than erase it. Under that reading, paint 2 leaves InkA's
-/// post-paint-1 lane alone; paint 1's InkA value survives the
-/// knockout. Under the strict §11.7.3 reading, paint 2's
-/// "unsourced-erase" wins and InkA is back at the group backdrop.
-///
-/// Both readings are defensible. Round 3 honours the round-2
-/// CompatibleOverprint policy on unsourced spot lanes inside /K
-/// groups for consistency — the /K rule covers what each paint
-/// touches, and round 2 already pinned "if you didn't name it, don't
-/// touch it".
-pub const HONEST_GAP_KNOCKOUT_DIFFERENT_INK_SPOT_INTERACTION: &str =
-    "HONEST_GAP_KNOCKOUT_DIFFERENT_INK_SPOT_INTERACTION: ISO 32000-1 \
-     §11.4.6.2 + §11.7.3 + §11.7.4.3 admit two readings for a /K \
-     group whose paints target DIFFERENT spot inks at the same \
-     pixel: (a) §11.7.3 strict — unsourced spot lanes get additive \
-     1.0 source from every paint, erasing earlier paint's lane writes; \
-     (b) §11.7.4.3 CompatibleOverprint — unsourced spot lanes \
-     preserve the backdrop. Round 2 adopted (b) as policy \
-     (HONEST_GAP_SPOT_LANE_UNSOURCED_PRESERVE_BACKDROP). Round 3 \
-     honours that policy inside /K groups too: paint 2 to InkB at \
-     the same pixel as paint 1 to InkA leaves InkA's paint-1 value \
-     intact. The InkB lane gets paint 2's tint composed against the \
-     group's InkB backdrop (the /K rule for paint 2 itself).";
-
 // HONEST_GAP_SEPARATION_TEXT_DO_SH_COVERAGE is closed: text /
 // Image Do / shading sh paint sites now feed rasterised per-pixel
 // coverage masks into the spot mirror, and the
@@ -362,7 +319,7 @@ fn round3_p1_separation_paint_with_multiply_and_alpha_composites_correctly() {
 // ===========================================================================
 
 /// ISO 32000-1 §10.5: a Separation /InkA paint at tint 1.0 produces a
-/// full-tint plate. Round 3's detection gate skips the composite path
+/// full-tint plate. Round 3's detection skips the composite path
 /// when no transparency trigger is declared, so this probe runs
 /// through the existing per-plate walker — same code as pre-round-3.
 /// The probe pins centre = 255 byte-exact (the walker's `fill_separation`
@@ -372,8 +329,7 @@ fn round3_p2_detection_off_page_renders_via_per_plate_walker_byte_identical() {
     let psfunc = "<< /FunctionType 2 /Domain [0 1] /Range [0 1 0 1 0 1 0 1] \
                   /C0 [0.0 0.0 0.0 0.0] /C1 [0.0 1.0 0.0 0.0] /N 1 >>";
     // No transparency trigger: no /ca, no /SMask, no /BM, no /OP. So
-    // page_declares_transparency returns false and the per-plate
-    // walker takes the request.
+    // the per-plate walker takes the request.
     let content = "/CS_PMS cs\n1.0 scn\n0 0 100 100 re\nf\n";
     let resources =
         format!("/ColorSpace << /CS_PMS [/Separation /InkA /DeviceCMYK {} ] >>", psfunc);
@@ -555,7 +511,7 @@ fn round3_p5_smask_attenuates_spot_plate_via_composite_path() {
 // ===========================================================================
 
 /// Page has three paints under /ca 0.99 (just barely triggers the
-/// transparency detection gate):
+/// transparency detection):
 ///  (a) /DeviceCMYK paint (0.3, 0.0, 0.0, 0.0) → Cyan plate only.
 ///  (b) /Separation /PANTONE_185_C paint at tint 0.7 → PMS lane only.
 ///  (c) /DeviceN [/Cyan /Magenta /Yellow /Black /SpotA] /Process /CMYK
@@ -570,7 +526,7 @@ fn round3_p5_smask_attenuates_spot_plate_via_composite_path() {
 ///    spot plates — they are filtered out per §8.6.6.5 /Process.
 ///
 /// The test pins:
-///  - The PANTONE 185 C plate value at centre (composed from (b) only).
+///  - The PANTONE 185 C plate value at centre (what (c) leaves of (b)).
 ///  - The SpotA plate value at centre (composed from (c) only).
 ///  - The Cyan plate value at centre (composed from (a) + (c) /Process).
 ///  - The /Process channel names ARE NOT in the plate list as standalone spots.
@@ -624,13 +580,11 @@ fn round3_p6_mixed_shape_page_routes_paints_to_correct_plates() {
         names
     );
 
-    // PANTONE 185 C lane: paint (b) only — backdrop 0, source 0.7,
-    // α = 1·0.99 = 0.99.
-    //   lane = (1-0.99)·0 + 0.99·0.7 = 0.6930 → u8 round(176.715) = 177.
+    // PANTONE 185 C lane: paint (b), 0.99·0.7 → u8 177, and then paint (c),
+    // which does not name it: a tint of 0 at α = 0.99 (§11.7.3).
+    //   lane = (1-0.99)·177 + 0.99·0 = 1.77 → u8 2.
     let pms = plate(&plates, "PANTONE 185 C");
-    let exp_pms = tint_to_u8(compose_normal(0.0, 0.7, 0.99));
-    assert_eq!(exp_pms, 177);
-    assert_eq!(centre(pms), exp_pms, "PANTONE 185 C centre u8 = {}", exp_pms);
+    assert_eq!(centre(pms), 2, "PANTONE 185 C centre");
 
     // SpotA lane: paint (c) only — backdrop 0, source 0.4, α=0.99.
     //   lane = 0.99·0.4 = 0.396 → u8 round(100.98) = 101.
@@ -723,33 +677,24 @@ endstream\nendobj\n";
 }
 
 // ===========================================================================
-// PROBE 8: knockout /K with paints to DIFFERENT spot inks. Honours
-// round 3's HONEST_GAP_KNOCKOUT_DIFFERENT_INK_SPOT_INTERACTION
-// policy: paint 2 to InkB leaves InkA's paint-1 value intact.
+// PROBE 8: knockout /K with paints to DIFFERENT spot inks.
 // ===========================================================================
 
-/// ISO 32000-1 §11.4.6.2 + §11.7.3 + §11.7.4.3: a /K group with
-/// paint 1 to /InkA followed by paint 2 to /InkB at the same pixel.
-/// Per HONEST_GAP_KNOCKOUT_DIFFERENT_INK_SPOT_INTERACTION the
-/// CompatibleOverprint reading wins: paint 2 does not name InkA, so
-/// it leaves the InkA lane alone, and paint 1's InkA write (composed
-/// against the group's initial InkA backdrop = 0) survives.
-///
-/// Paint 1: InkA at tint 0.6, /ca 1.0. lane_A = (1-1)·0 + 1·0.6 = 0.6
-/// → u8 153.
-/// Paint 2: InkB at tint 0.4, /ca 1.0. lane_B = (1-1)·0 + 1·0.4 = 0.4
-/// → u8 102.
-///
-/// Both lanes should reflect their respective paints — InkA survives
-/// the /K group because paint 2 didn't touch it.
+/// Paint 1 inks /InkA with 0.6 and paint 2, over it, /InkB with 0.4, in a /K
+/// group. §11.4.6: each "shall be composited with the group's initial backdrop
+/// rather than with the stack of preceding elements", so paint 2 leaves no
+/// InkA; an overprinting one keeps the InkA of that backdrop, which has none.
 #[test]
-fn round3_p8_knockout_group_different_inks_preserve_each_other() {
+fn test_knockout_group_different_inks_leave_only_the_last() {
     let icc = build_constant_cmyk_icc(135);
     let psfunc = "<< /FunctionType 2 /Domain [0 1] /Range [0 1 0 1 0 1 0 1] \
                   /C0 [0.0 0.0 0.0 0.0] /C1 [0.0 1.0 0.0 0.0] /N 1 >>";
-    let form = "6 0 obj\n\
+    for overprint in ["false", "true"] {
+        let form = format!(
+            "6 0 obj\n\
         << /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] \
-           /Resources << /ColorSpace << \
+           /Resources << /ExtGState << /Ov << /OP {overprint} /op {overprint} >> >> \
+              /ColorSpace << \
               /CS_A [/Separation /InkA /DeviceCMYK \
                  << /FunctionType 2 /Domain [0 1] /Range [0 1 0 1 0 1 0 1] \
                     /C0 [0.0 0.0 0.0 0.0] /C1 [0.0 1.0 0.0 0.0] /N 1 >> ] \
@@ -757,47 +702,27 @@ fn round3_p8_knockout_group_different_inks_preserve_each_other() {
                  << /FunctionType 2 /Domain [0 1] /Range [0 1 0 1 0 1 0 1] \
                     /C0 [0.0 0.0 0.0 0.0] /C1 [1.0 0.0 0.0 0.0] /N 1 >> ] >> >> \
            /Group << /Type /Group /S /Transparency /K true /CS /DeviceCMYK >> \
-           /Length 71 >>\n\
-        stream\n/CS_A cs\n0.6 scn\n0 0 100 100 re\nf\n\
+           /Length 78 >>\n\
+        stream\n/Ov gs\n/CS_A cs\n0.6 scn\n0 0 100 100 re\nf\n\
 /CS_B cs\n0.4 scn\n0 0 100 100 re\nf\n\
-endstream\nendobj\n";
-    let content = "/Form Do\n";
-    let resources = format!(
-        "/XObject << /Form 6 0 R >> \
+endstream\nendobj\n"
+        );
+        let content = "/Form Do\n";
+        let resources = format!(
+            "/XObject << /Form 6 0 R >> \
          /ColorSpace << /CS_A [/Separation /InkA /DeviceCMYK {} ] \
                         /CS_B [/Separation /InkB /DeviceCMYK {} ] >>",
-        psfunc, psfunc
-    );
-    let pdf = build_pdf_with_output_intent(content, &resources, &icc, &[form]);
-    let doc = PdfDocument::from_bytes(pdf).expect("parse");
-    let plates = render_separations(&doc, 0, 72).expect("render");
-    let inka = plate(&plates, "InkA");
-    let inkb = plate(&plates, "InkB");
+            psfunc, psfunc
+        );
+        let pdf = build_pdf_with_output_intent(content, &resources, &icc, &[&form]);
+        let doc = PdfDocument::from_bytes(pdf).expect("parse");
+        let plates = render_separations(&doc, 0, 72).expect("render");
+        let inka = plate(&plates, "InkA");
+        let inkb = plate(&plates, "InkB");
 
-    // Paint 1: InkA tint 0.6 at α=1, backdrop 0 → 0.6 → u8 153.
-    let expected_a = tint_to_u8(compose_normal(0.0, 0.6, 1.0));
-    assert_eq!(expected_a, 153);
-    // Paint 2: InkB tint 0.4 at α=1, backdrop 0 → 0.4 → u8 102.
-    let expected_b = tint_to_u8(compose_normal(0.0, 0.4, 1.0));
-    assert_eq!(expected_b, 102);
-    assert_eq!(
-        centre(inka),
-        expected_a,
-        "{} — InkA preserved across /K group: paint 2 (to InkB) does \
-         not touch the InkA lane. paint 1's InkA composed against the \
-         group's initial InkA backdrop (=0) → u8 {}. Got {}.",
-        HONEST_GAP_KNOCKOUT_DIFFERENT_INK_SPOT_INTERACTION,
-        expected_a,
-        centre(inka)
-    );
-    assert_eq!(
-        centre(inkb),
-        expected_b,
-        "InkB lane: paint 2 composes against the group's initial InkB \
-         backdrop (=0) → 0.4 → u8 {}. Got {}.",
-        expected_b,
-        centre(inkb)
-    );
+        let found = [centre(inka), centre(inkb)];
+        assert_eq!(found, [0, 102], "InkA and InkB, overprint {overprint}");
+    }
 }
 
 // ===========================================================================
@@ -874,7 +799,7 @@ fn round3_p10_hex_escaped_spot_ink_name_routes_to_decoded_plate() {
     let icc = build_constant_cmyk_icc(135);
     let psfunc = "<< /FunctionType 2 /Domain [0 1] /Range [0 1 0 1 0 1 0 1] \
                   /C0 [0.0 0.0 0.0 0.0] /C1 [0.0 1.0 1.0 0.0] /N 1 >>";
-    // /Trig fires the transparency detection gate (ca < 1.0). The
+    // /Trig fires the transparency detection (ca < 1.0). The
     // spot paint at tint 1.0 with /ca 0.5 produces lane = 0.5·1.0 = 0.5
     // → u8 128.
     let content = "/Trig gs\n\

@@ -492,19 +492,8 @@ pub(crate) fn discover_page_spot_inks(doc: &PdfDocument, page_index: usize) -> V
 /// non-Normal `/BM`, `/Group`, XObject `/SMask`). Overprint flags
 /// (`/OP`, `/op`) are intentionally NOT counted.
 ///
-/// Used by the separation entry point to decide whether to route
-/// through the composite-then-decompose path. The §11.4 transparency
-/// model requires composite-first for correctness; the §11.7.4
-/// overprint model is per-plate by definition (the per-plate walker
-/// already implements OPM=0 / OPM=1 correctly), so routing pure-OP
-/// pages through the composite path would either produce wrong plate
-/// values (the page renderer's overprint handler is RGB-composite-
-/// oriented, not per-plate) or require duplicating overprint logic
-/// in the sidecar mirror. Drawing the line at "transparency only"
-/// keeps the seam clean: detection-OFF and OP-only pages stay on the
-/// per-plate walker; pages that mix transparency with overprint go
-/// through composite-then-decompose where the §11.4 model evaluates
-/// against the composite buffer.
+/// A declaration, not a use: whether a page's plates are made from the
+/// composited page is decided from its content.
 pub(crate) fn page_declares_transparency(doc: &PdfDocument, resources: &Object) -> bool {
     let mut visited: std::collections::HashSet<crate::object::ObjectRef> =
         std::collections::HashSet::new();
@@ -533,34 +522,46 @@ fn ext_g_states_signal_transparency_only(
         let Some(state_dict) = state_resolved.as_dict() else {
             continue;
         };
-        for key in ["CA", "ca"] {
-            if let Some(v_raw) = state_dict.get(key) {
-                let v = doc.resolve_object(v_raw).unwrap_or_else(|_| v_raw.clone());
-                let alpha = match v {
-                    Object::Real(r) => r as f32,
-                    Object::Integer(i) => i as f32,
-                    _ => 1.0,
-                };
-                if alpha < 1.0 {
-                    return true;
-                }
-            }
+        if state_signals_transparency(doc, state_dict) {
+            return true;
         }
-        if let Some(smask_raw) = state_dict.get("SMask") {
-            let smask = doc
-                .resolve_object(smask_raw)
-                .unwrap_or_else(|_| smask_raw.clone());
-            if !matches!(&smask, Object::Name(n) if n == "None") {
+    }
+    false
+}
+
+/// Whether setting the graphics state `state_dict` makes later paints
+/// transparent: an alpha below 1, a soft mask, or a blend mode (Table 58).
+pub(crate) fn state_signals_transparency(
+    doc: &PdfDocument,
+    state_dict: &HashMap<String, Object>,
+) -> bool {
+    for key in ["CA", "ca"] {
+        if let Some(v_raw) = state_dict.get(key) {
+            let v = doc.resolve_object(v_raw).unwrap_or_else(|_| v_raw.clone());
+            let alpha = match v {
+                Object::Real(r) => r as f32,
+                Object::Integer(i) => i as f32,
+                _ => 1.0,
+            };
+            if alpha < 1.0 {
                 return true;
             }
         }
-        if let Some(bm_raw) = state_dict.get("BM") {
-            let bm = doc
-                .resolve_object(bm_raw)
-                .unwrap_or_else(|_| bm_raw.clone());
-            if bm_is_non_normal(&bm) {
-                return true;
-            }
+    }
+    if let Some(smask_raw) = state_dict.get("SMask") {
+        let smask = doc
+            .resolve_object(smask_raw)
+            .unwrap_or_else(|_| smask_raw.clone());
+        if !matches!(&smask, Object::Name(n) if n == "None") {
+            return true;
+        }
+    }
+    if let Some(bm_raw) = state_dict.get("BM") {
+        let bm = doc
+            .resolve_object(bm_raw)
+            .unwrap_or_else(|_| bm_raw.clone());
+        if bm_is_non_normal(&bm) {
+            return true;
         }
     }
     false

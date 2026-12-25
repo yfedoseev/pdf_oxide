@@ -84,3 +84,86 @@ fn test_a_superscript_joined_to_its_word_keeps_its_baseline() {
     );
     assert_one_baseline_for_one_glyph(&doc);
 }
+
+/// Every glyph of the page's lines with its place along the line, beside the
+/// same from `extract_chars`.
+fn places(doc: &PdfDocument) -> [Vec<(char, f32)>; 2] {
+    let place = |c: &pdf_oxide::layout::TextChar| (c.char, c.origin_x);
+    let lines = doc.extract_text_lines(0).expect("lines");
+    let from_lines = lines.iter().flat_map(|l| &l.words).flat_map(|w| &w.chars);
+    let chars = doc.extract_chars(0).expect("chars");
+    [
+        from_lines.map(place).collect(),
+        chars.iter().map(place).collect(),
+    ]
+    .map(|glyphs: Vec<_>| glyphs.into_iter().filter(|g| g.0 != ' ').collect())
+}
+
+fn assert_places(content: &str, expected: &[(char, f32)]) {
+    let doc = page(content);
+    for (glyphs, reader) in places(&doc).into_iter().zip(["lines", "characters"]) {
+        assert_eq!(glyphs.len(), expected.len(), "{reader}: {glyphs:?}");
+        for (glyph, wanted) in glyphs.iter().zip(expected) {
+            let same = glyph.0 == wanted.0 && (glyph.1 - wanted.1).abs() < 0.02;
+            assert!(same, "{reader}: {glyphs:?}, expected {expected:?}");
+        }
+    }
+}
+
+#[test]
+fn test_glyphs_after_a_small_move_of_the_text_matrix_keep_their_places() {
+    // Helvetica: a, b, d and e are 5.56 wide at 10 points, c 5, f 2.78. Each
+    // move adds two points, less than a word space.
+    assert_places(
+        "BT /F1 10 Tf 1 0 0 1 72 700 Tm (ab) Tj 1 0 0 1 85.12 700 Tm (cd) Tj \
+         1 0 0 1 97.68 700 Tm (ef) Tj ET",
+        &[
+            ('a', 72.0),
+            ('b', 77.56),
+            ('c', 85.12),
+            ('d', 90.12),
+            ('e', 97.68),
+            ('f', 103.24),
+        ],
+    );
+}
+
+#[test]
+fn test_glyphs_after_a_move_are_placed_with_the_size_in_the_matrix() {
+    assert_places(
+        "BT /F1 1 Tf 10 0 0 10 72 700 Tm (ab) Tj 10 0 0 10 84.12 700 Tm (cd) Tj ET",
+        &[('a', 72.0), ('b', 77.56), ('c', 84.12), ('d', 89.12)],
+    );
+}
+
+#[test]
+fn test_a_run_cut_at_wide_spacing_places_the_glyphs_after_a_move() {
+    // `Tc` makes a word space after every glyph but the first two, which a
+    // `TJ` number draws together again; the move is inside a later piece.
+    assert_places(
+        "BT /F1 10 Tf 4 Tc 1 0 0 1 72 700 Tm [(a) 400 (bcd)] TJ 0 Tc \
+         1 0 0 1 107.62 700 Tm (e) Tj ET",
+        &[
+            ('a', 72.0),
+            ('b', 77.56),
+            ('c', 87.12),
+            ('d', 96.12),
+            ('e', 107.62),
+        ],
+    );
+}
+
+/// A row of digits set as wide as cells gets spaces between them; a `Tm` after
+/// the last digit moves none of those before it.
+#[test]
+fn test_a_move_after_the_last_of_spaced_digits_moves_none_of_them() {
+    let row = "BT /F1 10 Tf 12 Tc 1 0 0 1 72 700 Tm (123) Tj";
+    for after in ["", "1 0 0 1 125.68 700 Tm"] {
+        let doc = page(&format!("{row} {after} ET"));
+        let place = |c: &pdf_oxide::layout::TextChar| (c.char, (c.origin_x * 100.0).round());
+        let words = doc.extract_words(0).expect("words");
+        let found: Vec<_> = words.iter().flat_map(|w| &w.chars).map(place).collect();
+        let found: Vec<_> = found.into_iter().filter(|c| c.0 != ' ').collect();
+        assert_eq!(found, [('1', 7200.0), ('2', 8956.0), ('3', 10712.0)], "`{after}`");
+    }
+}

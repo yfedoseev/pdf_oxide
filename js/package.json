@@ -1,6 +1,6 @@
 {
   "name": "pdf-oxide",
-  "version": "0.3.81",
+  "version": "0.3.82",
   "type": "module",
   "description": "The fastest Node.js PDF library — median 0.8 ms per document and 5× faster than the industry leaders on 3,830 conformance and regression PDFs, all of which pass. Prebuilt native bindings, no build toolchain: text extraction, Markdown/HTML conversion, PDF creation and editing.",
   "main": "lib/index.js",
@@ -70,10 +70,10 @@
     "async-mutex": "^0.5.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "node-addon-api": "^8.9.2",
-    "rimraf": "^6.1.4",
-    "typescript": "^7.0.2"
+    "rimraf": "^6.1.6",
+    "typescript": "^7.1.2"
   },
   "gypfile": false
 }

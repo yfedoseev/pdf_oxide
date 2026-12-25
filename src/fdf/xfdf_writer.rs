@@ -5,6 +5,7 @@
 use crate::error::Result;
 use crate::extractors::forms::FormField;
 use crate::fdf::fdf_writer::{FdfField, FdfValue};
+use crate::utils::escape_xml;
 use std::path::Path;
 
 /// XFDF file writer.
@@ -88,7 +89,7 @@ impl XfdfWriter {
 
         // File reference (optional)
         if let Some(ref file_spec) = self.file_spec {
-            xml.push_str(&format!("  <f href=\"{}\"/>\n", xml_escape(file_spec)));
+            xml.push_str(&format!("  <f href=\"{}\"/>\n", escape_xml(file_spec)));
         }
 
         // Fields container
@@ -115,30 +116,20 @@ fn field_to_xml(field: &FdfField, indent_level: usize) -> String {
     let indent = "  ".repeat(indent_level);
     let mut xml = String::new();
 
-    xml.push_str(&format!("{}<field name=\"{}\">\n", indent, xml_escape(&field.name)));
+    xml.push_str(&format!("{}<field name=\"{}\">\n", indent, escape_xml(&field.name)));
 
     if field.kids.is_empty() {
         // Terminal field - output value
-        let value_str = match &field.value {
-            FdfValue::Text(s) => xml_escape(s),
-            FdfValue::Boolean(b) => {
-                if *b {
-                    "Yes".to_string()
-                } else {
-                    "Off".to_string()
-                }
-            },
-            FdfValue::Name(s) => xml_escape(s),
-            FdfValue::Array(arr) => arr
-                .iter()
-                .map(|s| xml_escape(s))
-                .collect::<Vec<_>>()
-                .join(","),
-            FdfValue::None => String::new(),
+        let values: Vec<&str> = match &field.value {
+            FdfValue::Text(s) | FdfValue::Name(s) if s.is_empty() => vec![],
+            FdfValue::Text(s) | FdfValue::Name(s) => vec![s],
+            FdfValue::Boolean(is_on) => vec![if *is_on { "Yes" } else { "Off" }],
+            // Each choice of a list is a value of its own, an empty one too.
+            FdfValue::Array(choices) => choices.iter().map(String::as_str).collect(),
+            FdfValue::None => vec![],
         };
-
-        if !value_str.is_empty() {
-            xml.push_str(&format!("{}  <value>{}</value>\n", indent, value_str));
+        for value in values {
+            xml.push_str(&format!("{indent}  <value>{}</value>\n", escape_xml(value)));
         }
     } else {
         // Non-terminal field - recurse into kids
@@ -149,22 +140,6 @@ fn field_to_xml(field: &FdfField, indent_level: usize) -> String {
 
     xml.push_str(&format!("{}</field>\n", indent));
     xml
-}
-
-/// Escape special XML characters.
-fn xml_escape(s: &str) -> String {
-    let mut escaped = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '&' => escaped.push_str("&amp;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&apos;"),
-            _ => escaped.push(c),
-        }
-    }
-    escaped
 }
 
 #[cfg(test)]

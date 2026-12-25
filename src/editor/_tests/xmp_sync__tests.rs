@@ -176,3 +176,16 @@ fn test_large_packet_with_many_properties_and_prefixes_completes() {
     assert!(!out.contains(">Old<"));
     assert_eq!(out.matches(":title>").count(), 2);
 }
+
+/// XML 1.0 §2.2 has no form for most control characters, so one in a value
+/// made the packet unreadable.
+#[test]
+fn test_a_control_character_in_a_value_leaves_the_packet_well_formed() {
+    let out = sync_xmp(PACKET, &update(Some("A\u{1}B\tC"), Some("P\u{0}\u{FFFE}")));
+    // The same packet as for the values with U+FFFD in their place.
+    let values = update(Some("A\u{FFFD}B\tC"), Some("P\u{FFFD}\u{FFFD}"));
+    assert_eq!(out, sync_xmp(PACKET, &values));
+    let title = "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">\
+                 A\u{FFFD}B\tC</rdf:li></rdf:Alt></dc:title>";
+    assert_eq!(out.lines().filter(|line| *line == title).count(), 1, "{out}");
+}

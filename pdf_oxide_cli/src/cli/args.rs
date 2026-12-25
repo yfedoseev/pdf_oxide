@@ -259,7 +259,8 @@ pub enum Command {
         #[arg(long)]
         keywords: Option<String>,
 
-        /// Strip all metadata fields
+        /// Remove the document's metadata, and what applications stored for
+        /// themselves (/PieceInfo)
         #[arg(long)]
         strip: bool,
     },

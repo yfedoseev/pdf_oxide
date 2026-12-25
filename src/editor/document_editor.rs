@@ -1033,6 +1033,100 @@ impl ImportNumbers {
     }
 }
 
+/// An object of a merged document, whose references are being given their new
+/// numbers.
+struct PendingImport {
+    id: u32,
+    object: Object,
+    /// The references in `object` still to be numbered, in the order
+    /// [`Self::collect`] meets them, each with whether the pages share it.
+    references: std::vec::IntoIter<(ObjectRef, bool)>,
+    /// What stands for the references before those, in the same order.
+    resolved: Vec<Object>,
+}
+
+impl PendingImport {
+    fn new(id: u32, object: Object, shared: bool) -> Self {
+        let mut references = Vec::new();
+        Self::collect(&object, shared, &mut references);
+        Self {
+            id,
+            object,
+            resolved: Vec::with_capacity(references.len()),
+            references: references.into_iter(),
+        }
+    }
+
+    fn next_reference(&mut self) -> Option<(ObjectRef, bool)> {
+        self.references.next()
+    }
+
+    /// The object with its references replaced.
+    fn finish(self) -> (u32, Object) {
+        let object = Self::rewrite(self.object, &mut self.resolved.into_iter());
+        (self.id, object)
+    }
+
+    fn collect(object: &Object, shared: bool, references: &mut Vec<(ObjectRef, bool)>) {
+        match object {
+            Object::Reference(reference) => references.push((*reference, shared)),
+            Object::Array(items) => {
+                for item in items {
+                    Self::collect(item, shared, references);
+                }
+            },
+            Object::Dictionary(dict) | Object::Stream { dict, .. } => {
+                for (key, value) in Self::entries(dict) {
+                    // `/Resources` is shared wherever it stands (§7.8.3).
+                    Self::collect(value, shared || key == "Resources", references);
+                }
+            },
+            _ => {},
+        }
+    }
+
+    fn rewrite(object: Object, resolved: &mut impl Iterator<Item = Object>) -> Object {
+        match object {
+            Object::Reference(_) => resolved.next().unwrap_or(Object::Null),
+            Object::Array(items) => Object::Array(
+                items
+                    .into_iter()
+                    .map(|item| Self::rewrite(item, resolved))
+                    .collect(),
+            ),
+            Object::Dictionary(dict) => Object::Dictionary(Self::rewrite_entries(dict, resolved)),
+            Object::Stream { dict, data } => Object::Stream {
+                dict: Self::rewrite_entries(dict, resolved),
+                data,
+            },
+            other => other,
+        }
+    }
+
+    fn rewrite_entries(
+        mut dict: HashMap<String, Object>,
+        resolved: &mut impl Iterator<Item = Object>,
+    ) -> HashMap<String, Object> {
+        let keys: Vec<String> = Self::entries(&dict).map(|(key, _)| key.clone()).collect();
+        // The values are moved: a copy of each would hold a copy of all that
+        // is nested in it, once per level.
+        keys.into_iter()
+            .filter_map(|key| {
+                let value = dict.remove(&key)?;
+                Some((key, Self::rewrite(value, resolved)))
+            })
+            .collect()
+    }
+
+    /// The entries that are imported, in a fixed order: not the keys into the
+    /// source's structure parent tree, which is not merged (§14.7.4.4).
+    fn entries(dict: &HashMap<String, Object>) -> impl Iterator<Item = (&String, &Object)> {
+        entries_by_key(dict)
+            .into_iter()
+            .filter(|(key, _)| *key != "StructParent" && *key != "StructParents")
+    }
+}
+
 /// Data for a single page imported from another PDF during a merge operation.
 #[derive(Debug, Clone)]
 struct MergedPageData {
@@ -1142,6 +1236,13 @@ fn ensure_readable_source(source: &PdfDocument) -> Result<()> {
                 .to_string(),
         ))
     }
+}
+
+fn unbounded_redaction(page: &str) -> Error {
+    Error::InvalidOperation(format!(
+        "a redaction of {page} has a coordinate that is not a finite number or is too \
+         large, so what it covers is not known. To redact the whole page, give the page's /MediaBox"
+    ))
 }
 
 impl DocumentEditor {
@@ -1500,6 +1601,9 @@ impl DocumentEditor {
             .and_then(|d| d.get("Size"))
             .and_then(|s| s.as_integer())
             .and_then(|size| u32::try_from(size).ok())
+            // Past Annex C.2's limit it is damage: numbers given from there
+            // would run into the end of their range.
+            .filter(|&size| size <= crate::xref::MAX_OBJECT_NUMBER + 1)
             .unwrap_or(0);
         let past_highest = doc.highest_known_object_id().saturating_add(1);
         // A number the page tree names is taken too, though the file holds no
@@ -2684,14 +2788,14 @@ impl DocumentEditor {
             Object::Dictionary(dict) => {
                 let mut page = HashMap::with_capacity(dict.len());
                 for (key, value) in entries_by_key(dict) {
-                    let shared = key == "Contents";
+                    let shared = key == "Contents" || key == "Resources";
                     let value =
-                        self.import_entry(source, key, value, numbers, &mut collected, shared)?;
+                        self.import_value(source, value, numbers, &mut collected, shared)?;
                     page.insert(key.clone(), value);
                 }
                 Object::Dictionary(page)
             },
-            other => self.deep_import_object(source, other, numbers, &mut collected, false)?,
+            other => self.import_value(source, other, numbers, &mut collected, false)?,
         };
 
         let form_fields = Self::merged_page_fields(&final_page, &mut collected);
@@ -2823,135 +2927,101 @@ impl DocumentEditor {
         roots
     }
 
-    /// Recursively import a PDF object, remapping all indirect references.
+    /// Import `value`, with every object it leads to: each is loaded from the
+    /// source document and given a new number, and the references name that.
     ///
-    /// When an `Object::Reference` is encountered, the referenced object is
-    /// loaded from the source document, assigned a new ID, and recursively
-    /// imported. The reference is rewritten to point to the new ID.
-    ///
-    /// `shared` says that `obj` belongs to what the pages of the merge share
+    /// `shared` says that `value` belongs to what the pages of the merge share
     /// ([`ImportNumbers::shared`]) and not to the page alone.
-    fn deep_import_object(
+    ///
+    /// The objects wait on a stack of their own, not on the thread's: a chain
+    /// of references is as long as the file makes it.
+    fn import_value(
         &mut self,
         source: &mut PdfDocument,
-        obj: &Object,
-        numbers: &mut ImportNumbers,
-        collected: &mut Vec<(u32, Object)>,
-        shared: bool,
-    ) -> Result<Object> {
-        match obj {
-            Object::Reference(obj_ref) => {
-                // Already imported, or being imported further up: a cycle
-                // names the number its object is stored under when done.
-                if let Some(new_id) = numbers.new_number(obj_ref.id, shared) {
-                    return Ok(Object::Reference(ObjectRef::new(new_id, 0)));
-                }
-                // A page that is not imported, or a node of the source page
-                // tree, is not brought along (§7.3.10: a reference to an
-                // object that is not there is null).
-                if numbers.pages.contains(&obj_ref.id) {
-                    return Ok(Object::Null);
-                }
-                let loaded = match source.load_object(*obj_ref) {
-                    Err(_) if source.names_no_object(*obj_ref) => {
-                        crate::extractors::warnings::report_content_skipped(format!(
-                            "merge: {obj_ref} is not in the source file; what names it is \
-                             merged without it"
-                        ));
-                        return Ok(Object::Null);
-                    },
-                    loaded => loaded?,
-                };
-                let kind = match &loaded {
-                    Object::Dictionary(d) => d.get("Type").and_then(Object::as_name),
-                    _ => None,
-                };
-                if kind == Some("Pages") {
-                    return Ok(Object::Null);
-                }
-                // A stream names no page, so it is one object for them all.
-                let shared = shared
-                    || matches!(loaded, Object::Stream { .. })
-                    || kind == Some("OCMD")
-                    || numbers.layers.contains(&obj_ref.id);
-
-                // Allocate a new ID for this object
-                let new_id = self.allocate_object_id();
-                let map = if shared {
-                    &mut numbers.shared
-                } else {
-                    &mut numbers.page
-                };
-                map.insert(obj_ref.id, new_id);
-
-                // Recursively import the referenced object. An
-                // encrypted source's stream data is ciphertext keyed to its
-                // own object number; it is decrypted here, since the object
-                // lands under a new number in a document with its own
-                // encryption, or none.
-                let loaded = source.decrypt_stream_for_copy(loaded, *obj_ref)?;
-                let remapped =
-                    self.deep_import_object(source, &loaded, numbers, collected, shared)?;
-
-                // Store the imported object
-                collected.push((new_id, remapped));
-
-                Ok(Object::Reference(ObjectRef::new(new_id, 0)))
-            },
-            Object::Dictionary(dict) => Ok(Object::Dictionary(
-                self.import_entries(source, dict, numbers, collected, shared)?,
-            )),
-            Object::Array(arr) => {
-                let mut new_arr = Vec::with_capacity(arr.len());
-                for item in arr {
-                    new_arr
-                        .push(self.deep_import_object(source, item, numbers, collected, shared)?);
-                }
-                Ok(Object::Array(new_arr))
-            },
-            Object::Stream { dict, data } => Ok(Object::Stream {
-                dict: self.import_entries(source, dict, numbers, collected, shared)?,
-                data: data.clone(),
-            }),
-            // Primitive types need no remapping
-            _ => Ok(obj.clone()),
-        }
-    }
-
-    /// The entries of a dictionary, or of a stream's, imported.
-    fn import_entries(
-        &mut self,
-        source: &mut PdfDocument,
-        dict: &HashMap<String, Object>,
-        numbers: &mut ImportNumbers,
-        collected: &mut Vec<(u32, Object)>,
-        shared: bool,
-    ) -> Result<HashMap<String, Object>> {
-        let mut new_dict = HashMap::with_capacity(dict.len());
-        for (key, value) in entries_by_key(dict) {
-            // Keys into the source's structure parent tree, which is
-            // not merged (§14.7.4.4).
-            if key == "StructParent" || key == "StructParents" {
-                continue;
-            }
-            let value = self.import_entry(source, key, value, numbers, collected, shared)?;
-            new_dict.insert(key.clone(), value);
-        }
-        Ok(new_dict)
-    }
-
-    /// The value of a dictionary's `key` imported: `/Resources` is shared
-    /// wherever it stands (§7.8.3).
-    fn import_entry(
-        &mut self,
-        source: &mut PdfDocument,
-        key: &str,
         value: &Object,
         numbers: &mut ImportNumbers,
         collected: &mut Vec<(u32, Object)>,
         shared: bool,
     ) -> Result<Object> {
-        self.deep_import_object(source, value, numbers, collected, shared || key == "Resources")
+        let mut stack = Vec::new();
+        let mut current = PendingImport::new(0, value.clone(), shared);
+        loop {
+            if let Some((reference, shared)) = current.next_reference() {
+                let (named, found) = self.import_reference(source, reference, numbers, shared)?;
+                current.resolved.push(named);
+                if let Some(found) = found {
+                    stack.push(std::mem::replace(&mut current, found));
+                }
+                continue;
+            }
+            let (id, object) = current.finish();
+            match stack.pop() {
+                Some(waiting) => {
+                    collected.push((id, object));
+                    current = waiting;
+                },
+                None => return Ok(object),
+            }
+        }
+    }
+
+    /// What a reference of the source becomes, and the object it names when
+    /// that is still to be imported.
+    fn import_reference(
+        &mut self,
+        source: &mut PdfDocument,
+        reference: ObjectRef,
+        numbers: &mut ImportNumbers,
+        shared: bool,
+    ) -> Result<(Object, Option<PendingImport>)> {
+        // Already imported, or being imported: a cycle names the number its
+        // object is stored under when done.
+        if let Some(new_id) = numbers.new_number(reference.id, shared) {
+            return Ok((Object::Reference(ObjectRef::new(new_id, 0)), None));
+        }
+        // A page that is not imported, or a node of the source page tree, is
+        // not brought along (§7.3.10: a reference to an object that is not
+        // there is null).
+        if numbers.pages.contains(&reference.id) {
+            return Ok((Object::Null, None));
+        }
+        let loaded = match source.load_object(reference) {
+            Err(_) if source.names_no_object(reference) => {
+                crate::extractors::warnings::report_content_skipped(format!(
+                    "merge: {reference} is not in the source file; what names it is merged \
+                     without it"
+                ));
+                return Ok((Object::Null, None));
+            },
+            loaded => loaded?,
+        };
+        let kind = match &loaded {
+            Object::Dictionary(d) => d.get("Type").and_then(Object::as_name),
+            _ => None,
+        };
+        if kind == Some("Pages") {
+            return Ok((Object::Null, None));
+        }
+        // A stream names no page, so it is one object for them all.
+        let shared = shared
+            || matches!(loaded, Object::Stream { .. })
+            || kind == Some("OCMD")
+            || numbers.layers.contains(&reference.id);
+
+        let new_id = self.allocate_object_id();
+        let map = if shared {
+            &mut numbers.shared
+        } else {
+            &mut numbers.page
+        };
+        map.insert(reference.id, new_id);
+
+        // An encrypted source's stream data is ciphertext keyed to its own
+        // object number; it is decrypted here, since the object lands under a
+        // new number in a document with its own encryption, or none.
+        let loaded = source.decrypt_stream_for_copy(loaded, reference)?;
+        let found = PendingImport::new(new_id, loaded, shared);
+        Ok((Object::Reference(ObjectRef::new(new_id, 0)), Some(found)))
     }
 
     /// The objects the merged pages depend on, in the order their references
@@ -9390,7 +9460,9 @@ impl DocumentEditor {
             Some(ids) => ids,
             None => {
                 let mut layout = Vec::new();
-                for id in 0..=max_id {
+                // The numbers listed, not every number up to the highest:
+                // that one is the file's to choose, and can be in the millions.
+                for id in listed {
                     if let Some((offset, gen, _)) = entry_map.get(&id) {
                         layout.extend_from_slice(&id.to_be_bytes());
                         layout.extend_from_slice(&offset.to_be_bytes());
@@ -10555,11 +10627,11 @@ impl DocumentEditor {
             .collect();
 
         // Collect root field refs that survive the partial flatten
-        let flattened = self.flatten_forms_pages.clone();
+        let mut barren = HashSet::new();
         let mut surviving: Vec<Object> = Vec::new();
         for field_entry in &fields_array {
             if let Object::Reference(field_ref) = field_entry {
-                if self.field_has_surviving_widgets(field_ref, &flattened, &page_ref_to_index)? {
+                if self.field_has_surviving_widgets(*field_ref, &page_ref_to_index, &mut barren) {
                     surviving.push(Object::Reference(*field_ref));
                 }
             }
@@ -10571,51 +10643,41 @@ impl DocumentEditor {
         Ok(Some(Object::Dictionary(new_acroform)))
     }
 
-    /// Returns true if `field_ref` or any of its descendants has a widget whose
-    /// `/P` page reference maps to a page that was NOT flattened.
+    /// Whether `root` or a field below it has a widget whose `/P` names a page
+    /// that was not flattened. `barren` holds the fields known to have none;
+    /// those of `root` are added when it has none.
     fn field_has_surviving_widgets(
-        &mut self,
-        field_ref: &ObjectRef,
-        flattened_pages: &HashSet<usize>,
+        &self,
+        root: ObjectRef,
         page_ref_to_index: &HashMap<u32, usize>,
-    ) -> Result<bool> {
-        let field_obj = match self.source.load_object(*field_ref) {
-            Ok(o) => o,
-            Err(_) => return Ok(true), // can't load → keep to be safe
-        };
-        let dict = match field_obj.as_dict() {
-            Some(d) => d.clone(),
-            None => return Ok(true),
-        };
-
-        if let Some(Object::Array(kids)) = dict.get("Kids").cloned() {
-            // Non-terminal field — recurse into kids
-            for kid in &kids {
-                if let Object::Reference(kid_ref) = kid {
-                    if self.field_has_surviving_widgets(
-                        kid_ref,
-                        flattened_pages,
-                        page_ref_to_index,
-                    )? {
-                        return Ok(true);
-                    }
-                }
+        barren: &mut HashSet<ObjectRef>,
+    ) -> bool {
+        let mut seen = HashSet::new();
+        let mut pending = vec![root];
+        while let Some(field) = pending.pop() {
+            if barren.contains(&field) || !seen.insert(field) {
+                continue;
             }
-            Ok(false)
-        } else {
-            // Terminal field / merged field+widget — check /P (page ref)
-            match dict.get("P") {
-                Some(Object::Reference(page_ref)) => {
-                    match page_ref_to_index.get(&page_ref.id) {
-                        Some(idx) => Ok(!flattened_pages.contains(idx)),
-                        // Page ref not in map — keep the field (unknown page)
-                        None => Ok(true),
-                    }
-                },
-                // No /P — keep the field
-                _ => Ok(true),
+            // What cannot be read is kept.
+            let Ok(object) = self.source.load_object(field) else {
+                return true;
+            };
+            let Some(dict) = object.as_dict() else {
+                return true;
+            };
+            if let Some(Object::Array(kids)) = dict.get("Kids") {
+                pending.extend(kids.iter().filter_map(Object::as_reference));
+                continue;
+            }
+            // So is a field without a page, or on one that is not known.
+            let page = dict.get("P").and_then(Object::as_reference);
+            let page = page.and_then(|page| page_ref_to_index.get(&page.id));
+            if !page.is_some_and(|page| self.flatten_forms_pages.contains(page)) {
+                return true;
             }
         }
+        barren.extend(seen);
+        false
     }
 
     // =========================================================================
@@ -12328,22 +12390,6 @@ impl DocumentEditor {
         }))
     }
 
-    /// Escape a string for a PDF literal `(...)` text operand.
-    fn escape_pdf_literal(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
-        for c in s.chars() {
-            match c {
-                '\\' => out.push_str("\\\\"),
-                '(' => out.push_str("\\("),
-                ')' => out.push_str("\\)"),
-                '\r' => out.push_str("\\r"),
-                '\n' => out.push_str("\\n"),
-                _ => out.push(c),
-            }
-        }
-        out
-    }
-
     /// Whether a new value for a text-bearing widget can be drawn: every
     /// character is one the `/DA` font shows with a WinAnsi code or one a
     /// bundled face covers. When one is neither, baking the value would paint
@@ -12491,6 +12537,21 @@ impl DocumentEditor {
         // Parse the value into runs, and build one EmbeddedFont per fallback
         // kind present, recording the glyphs each run uses.
         let runs = form_fallback::split_runs(text);
+        // The other runs are written in the codes of the /DA font (§9.10.2).
+        // Without a code for each character the plain path has to report it.
+        let font = self.appearance_resource_font(&da_font);
+        let mut da_operands = Vec::with_capacity(runs.len());
+        for run in &runs {
+            if run.fallback.is_some() {
+                da_operands.push(String::new());
+                continue;
+            }
+            let codes = da_font_codes(font.as_ref(), &run.text).ok();
+            let Some(operand) = codes.and_then(|codes| codes.operand(&run.text)) else {
+                return Ok(None);
+            };
+            da_operands.push(operand);
+        }
         let mut fonts: BTreeMap<Fallback, EmbeddedFont> = BTreeMap::new();
         for run in &runs {
             if let Some(kind) = run.fallback {
@@ -12544,11 +12605,10 @@ impl DocumentEditor {
         let y = ((height - font_size) / 2.0).max(2.0);
         content.push_str(&format!("2 {} Td\n", y));
 
-        for (run, gids) in runs.iter().zip(run_gids.iter()) {
+        for ((run, gids), operand) in runs.iter().zip(&run_gids).zip(&da_operands) {
             match run.fallback {
                 None => {
-                    content.push_str(&format!("{} {} Tf\n", da_font, font_size));
-                    content.push_str(&format!("({}) Tj\n", Self::escape_pdf_literal(&run.text)));
+                    content.push_str(&format!("{da_font} {font_size} Tf\n{operand} Tj\n"));
                 },
                 Some(kind) => {
                     let (res_name, remapper) = placed.get(&kind).expect("placed font");
@@ -13687,7 +13747,9 @@ impl DocumentEditor {
     /// [`apply_page_redactions`]: DocumentEditor::apply_page_redactions
     ///
     /// # Errors
-    /// [`Error::InvalidPdf`] if `page` is out of range.
+    /// [`Error::InvalidPdf`] if `page` is out of range, and
+    /// [`Error::InvalidOperation`] if a number of `rect` is not finite or is
+    /// too large.
     pub fn add_redaction(
         &mut self,
         page: usize,
@@ -13698,9 +13760,15 @@ impl DocumentEditor {
             return Err(Error::InvalidPdf(format!("Page index {} out of range", page)));
         }
         let source_page = self.source_page_of(page)?;
-        self.redaction_regions.entry(source_page).or_default().push(
-            crate::redaction::RedactionRegion::from_rect(rect[0], rect[1], rect[2], rect[3], fill),
-        );
+        let region =
+            crate::redaction::RedactionRegion::from_rect(rect[0], rect[1], rect[2], rect[3], fill);
+        if !region.is_finite(crate::redaction::region::DEFAULT_EDGE_PADDING) {
+            return Err(unbounded_redaction(&format!("page index {page}")));
+        }
+        self.redaction_regions
+            .entry(source_page)
+            .or_default()
+            .push(region);
         self.apply_redactions_pages.insert(source_page);
         self.mark_modified();
         Ok(())
@@ -13915,7 +13983,8 @@ impl DocumentEditor {
                         Some(r) => self.source.load_object(r).ok(),
                         None => Some(val.clone()),
                     };
-                    xobjects.insert(name.clone(), xobject_placement(resolved.as_ref()));
+                    xobjects
+                        .insert(name.clone(), xobject_placement(&self.source, resolved.as_ref()));
                 }
             }
         }
@@ -15015,6 +15084,11 @@ impl DocumentEditor {
         }
         if rs.is_empty() {
             return Ok(crate::redaction::RedactionReport::default());
+        }
+        if !rs.regions.iter().all(|r| r.is_finite(opts.edge_padding)) {
+            return Err(unbounded_redaction(&format!(
+                "page index {src} of the file as it was opened"
+            )));
         }
         // A page whose content was replaced with `set_page_content` is
         // written from that content, not from the stream a redaction would
@@ -16788,40 +16862,56 @@ fn values_in_id_order(dict: &HashMap<String, Object>) -> Vec<&Object> {
 }
 
 /// Where an XObject paints, read from its stream dictionary (§8.9.5, §8.10.2).
-fn xobject_placement(obj: Option<&Object>) -> crate::redaction::XObjectPlacement {
+/// An array or a number in it may be an object of its own (§7.3.10).
+fn xobject_placement(
+    source: &PdfDocument,
+    obj: Option<&Object>,
+) -> crate::redaction::XObjectPlacement {
     use crate::redaction::XObjectPlacement;
     let Some(Object::Stream { dict, .. }) = obj else {
         return XObjectPlacement::Unknown;
     };
-    let nums = |key: &str, n: usize| -> Option<Vec<f32>> {
-        let arr = dict.get(key)?.as_array()?;
-        let v: Vec<f32> = arr
-            .iter()
-            .filter_map(|o| o.as_real().or_else(|| o.as_integer().map(|i| i as f64)))
-            .map(|x| x as f32)
-            .collect();
-        (v.len() == n).then_some(v)
-    };
     match dict.get("Subtype").and_then(|s| s.as_name()) {
         Some("Image") => XObjectPlacement::Image,
         Some("Form") => {
-            // A form without a usable /BBox has no bound on where it paints.
-            let Some(b) = nums("BBox", 4) else {
-                return XObjectPlacement::Unknown;
+            let matrix = match dict.get("Matrix").map(|m| resolved(source, m)) {
+                None | Some(Some(Object::Null)) => Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+                Some(given) => given.and_then(|m| numbers(source, &m)),
             };
-            let m = nums("Matrix", 6).unwrap_or_else(|| vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-            XObjectPlacement::Form {
-                bbox: [
-                    b[0].min(b[2]),
-                    b[1].min(b[3]),
-                    b[0].max(b[2]),
-                    b[1].max(b[3]),
-                ],
-                matrix: [m[0], m[1], m[2], m[3], m[4], m[5]],
+            let bbox: Option<[f32; 4]> = dict.get("BBox").and_then(|b| numbers(source, b));
+            // Without a usable /BBox nothing bounds where a form paints, and
+            // without its /Matrix the place is not known.
+            match (bbox, matrix) {
+                (Some([x0, y0, x1, y1]), Some(matrix)) => XObjectPlacement::Form {
+                    bbox: [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)],
+                    matrix,
+                },
+                _ => XObjectPlacement::Unknown,
             }
         },
         _ => XObjectPlacement::Unknown,
     }
+}
+
+/// The object `o` stands for: what it refers to, or itself.
+fn resolved(source: &PdfDocument, o: &Object) -> Option<Object> {
+    match o {
+        Object::Reference(r) => source.load_object(*r).ok(),
+        other => Some(other.clone()),
+    }
+}
+
+/// The `N` numbers of the array `o`; `None` if it is not an array of as many.
+/// The array and each number in it may be an object of its own (§7.3.10).
+fn numbers<const N: usize>(source: &PdfDocument, o: &Object) -> Option<[f32; N]> {
+    let array = resolved(source, o)?;
+    let given = array.as_array().filter(|a| a.len() == N)?;
+    let mut n = [0.0f32; N];
+    for (n, v) in n.iter_mut().zip(given) {
+        let v = resolved(source, v)?;
+        *n = v.as_real().or_else(|| v.as_integer().map(|i| i as f64))? as f32;
+    }
+    Some(n)
 }
 
 /// The sorted indices into a choice field's `/Opt` (§12.7.4.4, Table 231)
@@ -16851,24 +16941,13 @@ fn choice_option_indices(opt: &[Object], value: &Object) -> Vec<i64> {
     indices
 }
 
-/// The rectangle of the annotation `d`; the array and each number in it may be
-/// an object of its own (ISO 32000-1 §7.3.10).
+/// The rectangle of the annotation `d`.
 fn annotation_rect(
     source: &PdfDocument,
     d: &HashMap<String, Object>,
 ) -> Option<crate::geometry::Rect> {
-    let resolved = |o: &Object| match o {
-        Object::Reference(r) => source.load_object(*r).ok(),
-        other => Some(other.clone()),
-    };
-    let array = resolved(d.get("Rect")?)?;
-    let mut n = [0.0f32; 4];
-    let numbers = array.as_array().filter(|a| a.len() == 4)?;
-    for (n, v) in n.iter_mut().zip(numbers) {
-        let v = resolved(v)?;
-        *n = v.as_real().or_else(|| v.as_integer().map(|i| i as f64))? as f32;
-    }
-    Some(crate::geometry::Rect::from_points(n[0], n[1], n[2], n[3]))
+    let [x0, y0, x1, y1] = numbers(source, d.get("Rect")?)?;
+    Some(crate::geometry::Rect::from_points(x0, y0, x1, y1))
 }
 
 // Host-only: these tests read files by path and call the C ABI, which the

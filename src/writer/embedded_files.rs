@@ -84,19 +84,41 @@ impl AFRelationship {
 }
 
 /// An ISO 8601 date (`2024-01-15T10:30:00Z`) as a PDF date string
-/// (§7.9.4), keeping its zone (`Z`, `+02'00'`). A value that is not an ISO
-/// date is assumed to be in PDF form already.
-fn pdf_date_from_iso(date: &str) -> String {
-    let iso = date.as_bytes().get(4) == Some(&b'-');
-    iso.then(|| crate::compliance::dates::xmp_date_to_pdf(date))
-        .flatten()
-        .unwrap_or_else(|| {
-            if date.starts_with("D:") {
-                date.to_string()
-            } else {
-                format!("D:{date}")
-            }
-        })
+/// (§7.9.4), keeping its zone (`Z`, `+02'00'`); one in PDF form already stays,
+/// with the `D:` it may lack. Anything else, or a date that does not exist, is
+/// reported and left out: the entry is optional (Table 46).
+fn pdf_date_from_iso(date: &str) -> Option<String> {
+    use crate::compliance::dates::{parse_pdf_date, xmp_date_to_pdf};
+    let pdf_date = xmp_date_to_pdf(&as_xmp_writes_it(date)).or_else(|| {
+        parse_pdf_date(date)?;
+        let date = date.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        Some(format!("D:{}", date.strip_prefix("D:").unwrap_or(date)))
+    });
+    if pdf_date.is_none() {
+        log::warn!(
+            "The date {date:?} of an embedded file is left out: it is neither an ISO 8601 \
+             date (`2024-01-15T10:30:00Z`) nor a PDF date, or does not exist"
+        );
+    }
+    pdf_date
+}
+
+/// An ISO 8601 date with a space for its `T`, or a zone without its colon or
+/// minutes (`+0200`, `+02`), in the one form XMP has for it.
+fn as_xmp_writes_it(date: &str) -> String {
+    let mut date = date.trim().to_string();
+    if date.as_bytes().get(10) == Some(&b' ') {
+        date.replace_range(10..11, "T");
+    }
+    let sign = date
+        .get(11..)
+        .and_then(|time| Some(11 + time.rfind(['+', '-'])?));
+    match sign.map(|at| (at, date.len() - at)) {
+        Some((_, 3)) => date.push_str(":00"),
+        Some((at, 5)) if date.is_char_boundary(at + 3) => date.insert(at + 3, ':'),
+        _ => {},
+    }
+    date
 }
 
 impl EmbeddedFile {
@@ -170,18 +192,16 @@ impl EmbeddedFile {
         let mut params = HashMap::new();
         params.insert("Size".to_string(), Object::Integer(self.data.len() as i64));
 
-        if let Some(ref creation) = self.creation_date {
-            params.insert(
-                "CreationDate".to_string(),
-                Object::String(pdf_date_from_iso(creation).into_bytes()),
-            );
+        if let Some(creation) = self.creation_date.as_deref().and_then(pdf_date_from_iso) {
+            params.insert("CreationDate".to_string(), Object::String(creation.into_bytes()));
         }
 
-        if let Some(ref modification) = self.modification_date {
-            params.insert(
-                "ModDate".to_string(),
-                Object::String(pdf_date_from_iso(modification).into_bytes()),
-            );
+        if let Some(modification) = self
+            .modification_date
+            .as_deref()
+            .and_then(pdf_date_from_iso)
+        {
+            params.insert("ModDate".to_string(), Object::String(modification.into_bytes()));
         }
 
         // CheckSum: MD5 per PDF spec (ISO 32000-1 §7.11.4). When legacy-crypto

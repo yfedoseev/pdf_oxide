@@ -6371,7 +6371,7 @@ impl WasmDocumentBuilder {
                     }
                     let mut t = rust_page.streaming_table(cfg);
                     for row in rows {
-                        let _ = t.push_row(|r| {
+                        t.push_row(|r| {
                             for (text, span) in &row {
                                 if *span > 1 {
                                     r.span_cell(text.as_str(), *span);
@@ -6379,7 +6379,8 @@ impl WasmDocumentBuilder {
                                     r.cell(text.as_str());
                                 }
                             }
-                        });
+                        })
+                        .map_err(|e| error_of(&e))?;
                     }
                     t.finish()
                 },

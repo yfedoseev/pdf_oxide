@@ -1549,7 +1549,7 @@ class Document {
         return detail::take_string(pdf_document_get_outline(ptr(), &code), code,
                                    "Document::get_outline");
     }
-    /// Page labels (e.g. roman/decimal numbering ranges) as JSON.
+    /// The label of every page as JSON, in page order: `[{"page":0,"label":"i"}, ...]`.
     std::string get_page_labels() const {
         int32_t code = 0;
         return detail::take_string(pdf_document_get_page_labels(ptr(), &code), code,

@@ -113,3 +113,32 @@ fn test_md5_hash() {
     let hash3 = md5_hash(b"different data");
     assert_ne!(hash, hash3);
 }
+
+/// A date that does not exist is left out, not written in another form.
+#[test]
+fn test_a_file_keeps_only_dates_that_exist() {
+    for (given, written) in [
+        ("2024-02-29T10:30:00+02:00", Some("D:20240229103000+02'00'")),
+        ("2024-02-29 10:30:00", Some("D:20240229103000")),
+        ("2024-02-29 10:30:00.25-0530", Some("D:20240229103000-05'30'")),
+        ("2024-02-29T10:30:00+02", Some("D:20240229103000+02'00'")),
+        ("2024-02-29 25:30:00", None),
+        ("2024-02-29 10:30:00+02é", None),
+        ("D:20240229103000Z", Some("D:20240229103000Z")),
+        ("20240229", Some("D:20240229")),
+        (" D:20240229\n", Some("D:20240229")),
+        ("2023-02-29", None),
+        ("D:20230229", None),
+        ("January 5", None),
+    ] {
+        let dict = EmbeddedFile::new("a.txt", Vec::new())
+            .with_creation_date(given)
+            .with_modification_date(given)
+            .build_stream_dict();
+        let params = dict["Params"].as_dict().unwrap();
+        for entry in ["CreationDate", "ModDate"] {
+            let date = params.get(entry).and_then(Object::as_string);
+            assert_eq!(date, written.map(str::as_bytes), "{given}");
+        }
+    }
+}

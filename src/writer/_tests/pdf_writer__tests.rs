@@ -1518,3 +1518,14 @@ fn write_issue_425_visual_verification() {
     println!("  Bot-left  → solid BLUE  (ImageContent::new PNG)");
     println!("  Bot-right → solid PURPLE (ImageContent::new JPEG)");
 }
+
+#[test]
+fn test_a_control_character_in_a_title_leaves_the_pdf_ua_packet_well_formed() {
+    let packet = String::from_utf8(build_pdfua_xmp("A\u{1}<B>", "C\u{2}", "en")).unwrap();
+    // The same packet as for the text with U+FFFD in their place.
+    let replaced = build_pdfua_xmp("A\u{FFFD}<B>", "C\u{FFFD}", "en");
+    assert_eq!(packet, String::from_utf8(replaced).unwrap());
+    let title = "   <dc:title><rdf:Alt><rdf:li xml:lang=\"en\">\
+                 A\u{FFFD}&lt;B&gt;</rdf:li></rdf:Alt></dc:title>";
+    assert_eq!(packet.lines().filter(|line| *line == title).count(), 1, "{packet}");
+}

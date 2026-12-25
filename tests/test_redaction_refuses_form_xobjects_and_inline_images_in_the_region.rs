@@ -77,12 +77,13 @@ fn redaction_does_not_leave(bytes: Vec<u8>, region: [f32; 4], secret: &[u8]) {
     }
 }
 
-#[test]
-fn test_form_xobject_text_in_the_region_is_not_left_behind() {
+/// A page that draws a form whose `/Matrix` entry is `matrix`, with a number
+/// of it in object 7.
+fn page_with_a_form(matrix: &str) -> Vec<u8> {
     let form_body = b"BT /F1 12 Tf 10 20 Td (SECRET) Tj ET";
     let form = [
         format!(
-            "<< /Type /XObject /Subtype /Form /BBox [0 0 200 50] /Matrix [1 0 0 1 72 600] \
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 200 50] /Matrix {matrix} \
              /Resources << /Font << /F1 5 0 R >> >> /Length {} >>\nstream\n",
             form_body.len()
         )
@@ -91,8 +92,36 @@ fn test_form_xobject_text_in_the_region_is_not_left_behind() {
         b"\nendstream".to_vec(),
     ]
     .concat();
-    let bytes = page_with(b"/Fm1 Do", "/XObject << /Fm1 6 0 R >>", &[(6, form)]);
-    redaction_does_not_leave(bytes, [60.0, 590.0, 300.0, 660.0], b"SECRET");
+    page_with(b"/Fm1 Do", "/XObject << /Fm1 6 0 R >>", &[(6, form), (7, b"600".to_vec())])
+}
+
+#[test]
+fn test_form_xobject_text_in_the_region_is_not_left_behind() {
+    // The matrix may hold a number as an object of its own (§7.3.10); one
+    // without six numbers does not say where the form is.
+    for matrix in ["[1 0 0 1 72 600]", "[1 0 0 1 72 7 0 R]", "[1 0 0 1 72]"] {
+        let bytes = page_with_a_form(matrix);
+        redaction_does_not_leave(bytes, [60.0, 590.0, 300.0, 660.0], b"SECRET");
+    }
+}
+
+/// A form is where its `/Matrix` and `/BBox` place it: a region elsewhere on
+/// the page is redacted, and the form is left as it is.
+#[test]
+fn test_a_form_outside_the_region_is_kept() {
+    let mut editor =
+        DocumentEditor::from_bytes(page_with_a_form("[1 0 0 1 72 600]")).expect("open");
+    editor
+        .add_redaction(0, [60.0, 100.0, 300.0, 500.0], None)
+        .expect("queue");
+    editor
+        .apply_redactions_destructive(RedactionOptions::default())
+        .expect("nothing is in the region");
+    let saved = editor.save_to_bytes().expect("save");
+    let text = pdf_oxide::PdfDocument::from_bytes(saved)
+        .and_then(|doc| doc.extract_text(0))
+        .expect("the page");
+    assert_eq!(text.trim(), "SECRET");
 }
 
 #[test]

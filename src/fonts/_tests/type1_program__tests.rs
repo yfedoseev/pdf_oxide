@@ -229,3 +229,139 @@ fn a_number_of_every_width_round_trips() {
         assert_eq!(it.sbx, v as f32, "value {v}");
     }
 }
+
+/// `hsbw`, then `seac` of `base` and `accent` (codes in StandardEncoding).
+fn accented_charstring(base: u8, accent: u8) -> Vec<u8> {
+    let mut cs = Vec::new();
+    for v in [50, 600] {
+        cs.extend(num(v));
+    }
+    cs.push(13); // hsbw
+    for v in [0, 100, 200, i32::from(base), i32::from(accent)] {
+        cs.extend(num(v));
+    }
+    cs.extend([12, 6]); // seac
+    cs
+}
+
+/// An accented character is its base and, moved, its accent.
+#[test]
+fn test_an_accented_character_is_its_base_and_its_accent() {
+    let pfa = build_pfa(
+        &[
+            ("A", square_charstring()),
+            ("B", square_charstring()),
+            ("C", accented_charstring(b'A', b'B')),
+        ],
+        &[(67, "C")],
+    );
+    let glyph = Type1Program::parse(&pfa).unwrap().glyph("C").unwrap();
+    assert_eq!(glyph.advance, 600.0);
+    assert_eq!(glyph.path.len(), 10);
+    assert_eq!(glyph.path[0], PathOp::MoveTo(50.0, 0.0));
+    assert_eq!(glyph.path[5], PathOp::MoveTo(200.0, 200.0));
+}
+
+/// A character made of itself twice doubled its work at each of 30 levels.
+#[test]
+fn test_an_accented_character_made_of_itself_ends() {
+    let pfa = build_pfa(&[("A", accented_charstring(b'A', b'A'))], &[(65, "A")]);
+    let glyph = Type1Program::parse(&pfa).unwrap().glyph("A").unwrap();
+    assert!(glyph.path.is_empty());
+    assert_eq!(glyph.advance, 600.0);
+}
+
+/// The steps of the parts are steps of the character, so the limit holds for
+/// all of them together.
+#[test]
+fn test_the_parts_of_an_accented_character_share_its_steps() {
+    let mut long = vec![];
+    for v in [0, 600] {
+        long.extend(num(v));
+    }
+    long.push(13); // hsbw
+    for _ in 0..30_000 {
+        long.extend(num(1));
+        long.push(6); // hlineto
+    }
+    long.push(14); // endchar
+    let pfa =
+        build_pfa(&[("A", long), ("C", accented_charstring(b'A', b'A'))], &[(65, "A"), (67, "C")]);
+    let font = Type1Program::parse(&pfa).unwrap();
+    let lines = |name: &str| {
+        let path = font.glyph(name).unwrap().path;
+        path.iter()
+            .filter(|op| matches!(op, PathOp::LineTo(..)))
+            .count()
+    };
+    assert_eq!(lines("A"), 30_000);
+    assert!((49_000..50_001).contains(&lines("C")), "{}", lines("C"));
+}
+
+/// The parts are plain glyphs: a part made of parts itself is left out, not
+/// drawn at every level. One that leaves its outline open has it closed, and
+/// the accent's own side bearing is taken off its shift.
+#[test]
+fn test_the_parts_of_an_accented_character_are_plain_closed_glyphs() {
+    let mut open = square_charstring();
+    let end = open.iter().rposition(|&b| b == 9).unwrap();
+    open.remove(end); // closepath
+    let mut shifted = Vec::new();
+    for v in [50, 600] {
+        shifted.extend(num(v));
+    }
+    shifted.push(13); // hsbw
+    for v in [10, 100, 200, i32::from(b'A'), i32::from(b'A')] {
+        shifted.extend(num(v));
+    }
+    shifted.extend([12, 6]); // seac
+    let pfa = build_pfa(
+        &[
+            ("A", square_charstring()),
+            ("B", accented_charstring(b'A', b'A')),
+            ("C", accented_charstring(b'B', b'A')),
+            ("D", open),
+            ("E", accented_charstring(b'D', b'D')),
+            ("F", shifted),
+        ],
+        &[(67, "C")],
+    );
+    let font = Type1Program::parse(&pfa).unwrap();
+    let path = |name: &str| font.glyph(name).unwrap().path;
+    assert_eq!(path("C"), path("B")[5..], "only the plain accent");
+    let closed = path("E").iter().filter(|op| **op == PathOp::Close).count();
+    assert_eq!(closed, 2, "{:?}", path("E"));
+    assert_eq!(path("F")[5], PathOp::MoveTo(190.0, 200.0));
+}
+
+/// A glyph cut short at the limit is reported, a whole one is not.
+#[test]
+fn test_a_glyph_cut_short_is_reported() {
+    use crate::extractors::warnings::drain_global_warnings;
+    let of_lines = |count: usize| {
+        let mut charstring = Vec::new();
+        for v in [0, 600] {
+            charstring.extend(num(v));
+        }
+        charstring.push(13); // hsbw
+        for _ in 0..count {
+            charstring.extend(num(1));
+            charstring.push(6); // hlineto
+        }
+        charstring.push(14); // endchar
+        charstring
+    };
+    let pfa = build_pfa(&[("A", of_lines(60_000)), ("B", of_lines(9))], &[(65, "A")]);
+    let font = Type1Program::parse(&pfa).unwrap();
+    let told = format!(
+        "the outline of glyph \"A\" of an embedded Type 1 font takes more than \
+         {MAX_CHARSTRING_STEPS} steps to draw; it is cut short"
+    );
+    for (name, expected) in [("A", vec![told]), ("B", vec![])] {
+        let _ = drain_global_warnings();
+        font.glyph(name).unwrap();
+        let warnings = drain_global_warnings().into_iter();
+        let messages: Vec<String> = warnings.map(|w| w.message).collect();
+        assert_eq!(messages, expected, "{name}");
+    }
+}

@@ -633,7 +633,7 @@ impl PdfXValidator {
             for found in page_transparency(document, page_num)? {
                 let code = match found {
                     TransparencyUse::SoftMask(_) => XErrorCode::SMaskNotAllowed,
-                    TransparencyUse::ImageSoftMask(_) => XErrorCode::SoftMaskNotAllowed,
+                    TransparencyUse::ImageSoftMask { .. } => XErrorCode::SoftMaskNotAllowed,
                     TransparencyUse::BlendMode { .. } => XErrorCode::BlendModeNotAllowed,
                     TransparencyUse::PageGroup
                     | TransparencyUse::FormGroup(_)
@@ -1043,23 +1043,23 @@ impl PdfXValidator {
         }
     }
 
-    #[allow(clippy::only_used_in_recursion)]
     fn get_colorspace_name(&self, cs: &Object, document: &PdfDocument) -> Result<String> {
-        match cs {
-            Object::Name(n) => Ok(n.clone()),
-            Object::Array(arr) => {
-                if let Some(Object::Name(n)) = arr.first() {
-                    Ok(n.clone())
-                } else {
-                    Ok("Unknown".to_string())
-                }
-            },
-            Object::Reference(r) => {
-                let resolved = document.load_object(*r)?;
-                self.get_colorspace_name(&resolved, document)
-            },
-            _ => Ok("Unknown".to_string()),
+        // An object holds no reference in place of its value (§7.3.10); a
+        // file may still have one, and it may lead back to itself.
+        const MAX_REFERENCES: usize = 16;
+        let mut cs = cs.clone();
+        for _ in 0..MAX_REFERENCES {
+            let Some(reference) = cs.as_reference() else {
+                break;
+            };
+            cs = document.load_object(reference)?;
         }
+        let family = match &cs {
+            Object::Array(items) => items.first(),
+            name => Some(name),
+        };
+        let name = family.and_then(Object::as_name).unwrap_or("Unknown");
+        Ok(name.to_string())
     }
 
     /// Parse a PDF rectangle array [llx, lly, urx, ury] into [f64; 4].

@@ -42,7 +42,7 @@ runs:
       run: git -c core.longpaths=true clean -qffdx ruby
 
     - name: Set up Ruby ${{ inputs.version }}
-      uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1.343.0
+      uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
       with:
         ruby-version: ${{ inputs.version }}
         # The current Bundler, not each Ruby's stock one, so every cell
@@ -139,7 +139,7 @@ runs:
 
     - name: Upload coverage to Codecov
       if: inputs.coverage == 'true'
-      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
       with:
         files: ruby/coverage/lcov.info
         flags: ruby

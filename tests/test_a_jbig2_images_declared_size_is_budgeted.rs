@@ -147,6 +147,11 @@ fn stream_obj(dict: &str, data: &[u8]) -> Vec<u8> {
 /// A 100 × 100 page drawing one JBIG2 XObject whose dictionary declares
 /// `width` × `height`.
 fn page(width: u32, height: u32) -> Vec<u8> {
+    page_of(width, height, &jbig2_8x8(4))
+}
+
+/// As [`page`], with the bitstream given.
+fn page_of(width: u32, height: u32, bitstream: &[u8]) -> Vec<u8> {
     let content = b"q 100 0 0 100 0 0 cm /Im0 Do Q".to_vec();
     let dict = format!(
         "/Type /XObject /Subtype /Image /Width {width} /Height {height} \
@@ -159,7 +164,7 @@ fn page(width: u32, height: u32) -> Vec<u8> {
            /Resources << /XObject << /Im0 5 0 R >> >> >>"
             .to_vec(),
         stream_obj("", &content),
-        stream_obj(&dict, &jbig2_8x8(4)),
+        stream_obj(&dict, bitstream),
     ])
 }
 
@@ -184,4 +189,66 @@ fn test_the_same_bitstream_at_its_own_size_decodes() {
         .to_dynamic_image()
         .expect("the 8 x 8 image decodes");
     assert_eq!((img.width(), img.height()), (8, 8));
+}
+
+/// A page of 2048 x 2048 pixels showing a halftone of `cells` x `cells` cells
+/// that all lie in its corner, each drawing the same pattern of 255 x 255 pixels
+/// (ITU-T T.88 §7.4.4, §7.4.5). The pattern dictionary comes after the halftone;
+/// segments are decoded by their numbers.
+fn jbig2_halftone(cells: u32) -> Vec<u8> {
+    let side = be32(2_048);
+    let page = [&side[..], &side, &[0; 11]].concat();
+    // MMR, the size of a pattern, one pattern; each row is as the one above it.
+    let patterns = [&[1, 255, 255, 0, 0, 0, 0][..], &[0xFF; 32]].concat();
+    let region = [&side[..], &side, &[0; 9]].concat();
+    // MMR; the grid's size, then its place and vector.
+    let grid = [&[1][..], &be32(cells), &be32(cells), &[0; 12]].concat();
+    let halftone = [region, grid].concat();
+    segments(&[
+        (0, 48, &[], page),
+        (2, 22, &[1], halftone),
+        (1, 16, &[], patterns),
+    ])
+}
+
+/// Segments of page 1: the number, the type, the segments referred to, the data.
+fn segments(all: &[(u32, u8, &[u8], Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (number, kind, refers_to, data) in all {
+        out.extend_from_slice(&be32(*number));
+        out.push(*kind);
+        out.push((refers_to.len() as u8) << 5);
+        out.extend_from_slice(refers_to);
+        out.push(1);
+        out.extend_from_slice(&be32(data.len() as u32));
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+/// Each part is within its limit, and together they are the work of thousands of
+/// pages from some hundred bytes.
+#[test]
+fn test_a_halftone_that_draws_a_large_pattern_millions_of_times_is_not_decoded() {
+    for (cells, decodes) in [(16, true), (2_048, false)] {
+        let pdf = page_of(2_048, 2_048, &jbig2_halftone(cells));
+        let doc = PdfDocument::from_bytes(pdf).expect("fixture parses");
+        let images = doc.extract_images(0).expect("page extracts");
+        let decoded = images.iter().any(|image| image.to_dynamic_image().is_ok());
+        assert_eq!(decoded, decodes, "{cells} x {cells} cells");
+    }
+}
+
+/// A strip chart has few pixels and many rows, all coded as the one above them.
+#[test]
+fn test_a_long_narrow_fax_coded_strip_is_decoded() {
+    let (width, height) = (64, 60_000);
+    let size = [be32(width), be32(height)].concat();
+    let page = [&size[..], &[0; 11]].concat();
+    let region = [&size[..], &[0; 9], &[1], &[0xFF; 60_000 / 8]].concat();
+    let bitstream = segments(&[(0, 48, &[], page), (1, 38, &[], region)]);
+    let doc = PdfDocument::from_bytes(page_of(width, height, &bitstream)).expect("fixture parses");
+    let images = doc.extract_images(0).expect("page extracts");
+    let image = images[0].to_dynamic_image().expect("the strip decodes");
+    assert_eq!((image.width(), image.height()), (width, height));
 }

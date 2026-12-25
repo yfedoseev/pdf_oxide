@@ -1,0 +1,8 @@
+# The Rust version of every build, on CI and here. A new release of Rust brings
+# new lints, and CI treats warnings as errors: with the version written down it
+# arrives as a pull request of its own instead of failing `main` overnight.
+# The beta, nightly and minimum-version jobs name theirs and ignore this file.
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

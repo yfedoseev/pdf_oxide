@@ -23,14 +23,18 @@
 
 use super::options::{RedactionOptions, RedactionReport};
 use super::overlay::region_overlay_ops;
-use super::region::RegionSet;
+use super::painted_path::{Area, DevicePath, Pen};
+use super::region::{RegionSet, DEFAULT_EDGE_PADDING};
 use super::serialize::serialize_operator;
-use super::text_engine::{redact_text_stream, FontMetrics, GLYPH_ENVELOPE, MAX_DECLARED_EXTENT};
-use crate::content::parser::parse_content_stream;
+use super::text_engine::{
+    redact_text_stream, FontMetrics, PenChange, GLYPH_ENVELOPE, MAX_DECLARED_EXTENT,
+};
+use crate::content::parser::{
+    effective_max_operators, parse_content_stream, validate_content_stream,
+};
 use crate::content::{Matrix, Operator};
 use crate::error::{Error, Result};
 use crate::fonts::{Encoding, FontInfo};
-use crate::geometry::Rect;
 use crate::object::Object;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -66,6 +70,8 @@ pub struct PaintResources {
     /// `/ExtGState` names and whether each sets (`true`) or clears
     /// (`false`) the soft mask; names that leave it are absent.
     pub soft_masks: HashMap<String, bool>,
+    /// `/ExtGState` names that set the pen of a stroke, and how.
+    pub(crate) pens: HashMap<String, PenChange>,
     /// `/ExtGState` names that select a font (`/Font`, Table 58).
     pub font_states: std::collections::HashSet<String>,
     /// `/Font` names of Type 3 fonts and where their glyphs draw.
@@ -130,6 +136,28 @@ impl PaintResources {
                 .is_some_and(|f| !matches!(f, Object::Null))
             {
                 out.font_states.insert(name.clone());
+            }
+            let as_number = |value: &Object| match resolve(value)? {
+                Object::Integer(n) => Some(n as f32),
+                Object::Real(n) => Some(n as f32),
+                _ => None,
+            };
+            let number = |key: &str| d.get(key).and_then(as_number);
+            // `[array phase]` (Table 58).
+            let dashes = d
+                .get("D")
+                .and_then(resolve)
+                .and_then(|dash| resolve(dash.as_array()?.first()?));
+            let pen = PenChange {
+                width: number("LW"),
+                is_mitered: number("LJ").map(Pen::joins_with_a_miter),
+                miter_limit: number("ML"),
+                is_dashed: dashes.as_ref().and_then(Object::as_array).map(|array| {
+                    Pen::leaves_gaps(array.iter().map(|v| as_number(v).unwrap_or(f32::NAN)))
+                }),
+            };
+            if pen != PenChange::default() {
+                out.pens.insert(name.clone(), pen);
             }
             match d.get("SMask") {
                 Some(Object::Name(n)) if n == "None" => {
@@ -420,6 +448,10 @@ impl FontMetrics for FontInfoMetrics {
         self.paints.soft_masks.get(name).copied()
     }
 
+    fn ext_gstate_pen(&self, name: &str) -> PenChange {
+        self.paints.pens.get(name).copied().unwrap_or_default()
+    }
+
     fn xobject(&self, name: &str) -> crate::redaction::XObjectPlacement {
         self.xobjects
             .as_ref()
@@ -600,7 +632,15 @@ pub(crate) fn redact_content_stream_with_marks(
     opts: &RedactionOptions,
     fonts: &dyn FontMetrics,
 ) -> Result<(Vec<u8>, RedactionReport, TouchedMarks)> {
+    refuse_unreadable(content)?;
     let mut ops = parse_content_stream(content)?;
+    if ops.len() >= effective_max_operators() {
+        return Err(Error::Unsupported(format!(
+            "the content stream has more than {} operators; the rest is not read, so \
+             redaction is refused",
+            effective_max_operators()
+        )));
+    }
     let mut hidden_removed = 0usize;
     if opts.optional_content != crate::redaction::OcgPolicy::Keep {
         (ops, hidden_removed) = strip_hidden_optional_content(ops, fonts);
@@ -667,6 +707,19 @@ pub(crate) fn redact_content_stream_with_marks(
         objects: Vec::new(),
     };
     Ok((body, report, marks))
+}
+
+/// Refuse content that cannot be read without a guess (§7.8.2). The parser goes
+/// on past an unknown operator, wrong operands and unreadable bytes, and other
+/// readers go on differently: text would stand where the redaction does not
+/// look for it, and be left in the file.
+fn refuse_unreadable(content: &[u8]) -> Result<()> {
+    validate_content_stream(content).map_err(|e| {
+        Error::Unsupported(format!(
+            "the page's content is damaged, so what it shows cannot be located with \
+             certainty; redaction is refused rather than risk leaving text: {e}"
+        ))
+    })
 }
 
 /// Remove the content a document hides by default: marked content tagged
@@ -808,9 +861,11 @@ fn find_unwiped_content(
     let mut found = UnwipedContent::default();
     let mut ctm = Matrix::identity();
     // Saved with the CTM: whether the fill can carry content of its own,
-    // whether a soft mask is in force, and the clipping area's device box
-    // (None: the clip is the whole page).
-    let mut stack: Vec<(Matrix, bool, bool, Option<Rect>)> = Vec::new();
+    // whether a soft mask is in force, the clipping area's device box
+    // (None: the clip is the whole page), whether the clip has a shape
+    // other than a box, and the pen.
+    let mut stack: Vec<(Matrix, bool, bool, Option<Area>, bool, Pen)> = Vec::new();
+    let mut pen = Pen::default();
     // `scn` with a pattern name makes the fill a pattern (§8.7.3.1). A
     // tiling pattern's cell is content of its own, and so is a shading that
     // is not a smooth blend, so a rectangle filled with either is no uniform
@@ -819,38 +874,35 @@ fn find_unwiped_content(
     // A soft mask (§11.6.5.2) shapes what a paint leaves on the page by the
     // mask's own content: a rectangle painted through it is no uniform cover.
     let mut soft_mask = false;
-    let mut clip: Option<Rect> = None;
+    let mut clip: Option<Area> = None;
+    // Whatever is painted through such a clip shows the clip's outline, which
+    // can be that of letters.
+    let mut clip_has_shape = false;
     // A `W`/`W*` takes effect after the painting operator that ends its path
     // (§8.5.4).
     let mut clip_pending = false;
-    // Current path, in device space: every construction operator's points are
-    // mapped through the CTM in force when they are given, which is what the
-    // painting operator later covers.
-    let mut path: Vec<(f32, f32)> = Vec::new();
-    let mut cur = (0.0f32, 0.0f32);
-    // A path made of exactly one `re` and nothing else. Filled, that is a
-    // uniform block: whatever it covers, it covers with a single colour, so it
-    // carries no information from inside the region. The redaction overlay this
-    // engine draws is exactly that shape, which is why a second redaction pass
-    // over an already-redacted page must not treat it as content it failed to
-    // remove.
-    let mut path_is_single_rect = false;
-    let mut path_segments = 0usize;
-
-    let push = |path: &mut Vec<(f32, f32)>, ctm: &Matrix, x: f32, y: f32| {
+    // Every construction operator's points are mapped through the CTM in force
+    // when they are given, which is what the painting operator later covers.
+    let mut path = DevicePath::default();
+    let to_device = |ctm: &Matrix, x: f32, y: f32| {
         let p = ctm.transform_point(x, y);
-        path.push((p.x, p.y));
+        (p.x, p.y)
     };
 
     for op in ops {
         match op {
-            Operator::SaveState => stack.push((ctm, fill_carries_content, soft_mask, clip)),
+            Operator::SaveState => {
+                stack.push((ctm, fill_carries_content, soft_mask, clip, clip_has_shape, pen))
+            },
             Operator::RestoreState => {
-                if let Some((m, carries, masked, saved_clip)) = stack.pop() {
+                if let Some((m, carries, masked, saved_clip, saved_shape, saved_pen)) = stack.pop()
+                {
                     ctm = m;
                     fill_carries_content = carries;
                     soft_mask = masked;
                     clip = saved_clip;
+                    clip_has_shape = saved_shape;
+                    pen = saved_pen;
                 }
             },
             Operator::SetFillColorN { name, .. } => {
@@ -867,7 +919,26 @@ fn find_unwiped_content(
                 if let Some(masked) = resources.ext_gstate_soft_mask(dict_name) {
                     soft_mask = masked;
                 }
+                pen.change(resources.ext_gstate_pen(dict_name));
             },
+            Operator::SetLineWidth { width } => pen.width = *width,
+            Operator::SetLineJoin { join_style } => {
+                pen.is_mitered = Pen::joins_with_a_miter(f32::from(*join_style));
+            },
+            Operator::SetDash { array, .. } => {
+                pen.is_dashed = Pen::leaves_gaps(array.iter().copied());
+            },
+            Operator::SetStrokeColorN { name, .. } => {
+                pen.carries_content = name
+                    .as_deref()
+                    .is_some_and(|n| !resources.pattern_is_smooth(n));
+            },
+            Operator::SetStrokeColor { .. }
+            | Operator::SetStrokeColorSpace { .. }
+            | Operator::SetStrokeGray { .. }
+            | Operator::SetStrokeRgb { .. }
+            | Operator::SetStrokeCmyk { .. } => pen.carries_content = false,
+            Operator::SetMiterLimit { limit } => pen.miter_limit = *limit,
             Operator::Cm { a, b, c, d, e, f } => {
                 ctm = Matrix {
                     a: *a,
@@ -879,16 +950,8 @@ fn find_unwiped_content(
                 }
                 .multiply(&ctm);
             },
-            Operator::MoveTo { x, y } => {
-                cur = (*x, *y);
-                path_segments += 1;
-                push(&mut path, &ctm, *x, *y);
-            },
-            Operator::LineTo { x, y } => {
-                cur = (*x, *y);
-                path_segments += 1;
-                push(&mut path, &ctm, *x, *y);
-            },
+            Operator::MoveTo { x, y } => path.begin(to_device(&ctm, *x, *y)),
+            Operator::LineTo { x, y } => path.go_to(to_device(&ctm, *x, *y)),
             Operator::CurveTo {
                 x1,
                 y1,
@@ -896,43 +959,28 @@ fn find_unwiped_content(
                 y2,
                 x3,
                 y3,
-            } => {
-                // The control points bound the curve, so the hull of all three
-                // is a conservative cover — never smaller than the true curve.
-                for (x, y) in [(*x1, *y1), (*x2, *y2), (*x3, *y3)] {
-                    push(&mut path, &ctm, x, y);
-                }
-                cur = (*x3, *y3);
-            },
+            } => path
+                .curve_to([(*x1, *y1), (*x2, *y2), (*x3, *y3)].map(|(x, y)| to_device(&ctm, x, y))),
+            // `v` takes the current point for its first control point and `y`
+            // its end for the second: both are points of the path already.
             Operator::CurveToV { x2, y2, x3, y3 } => {
-                for (x, y) in [(cur.0, cur.1), (*x2, *y2), (*x3, *y3)] {
-                    push(&mut path, &ctm, x, y);
-                }
-                cur = (*x3, *y3);
+                path.curve_to([(*x2, *y2), (*x3, *y3)].map(|(x, y)| to_device(&ctm, x, y)));
             },
             Operator::CurveToY { x1, y1, x3, y3 } => {
-                for (x, y) in [(*x1, *y1), (*x3, *y3)] {
-                    push(&mut path, &ctm, x, y);
-                }
-                cur = (*x3, *y3);
+                path.curve_to([(*x1, *y1), (*x3, *y3)].map(|(x, y)| to_device(&ctm, x, y)));
             },
+            Operator::ClosePath => path.close(),
             Operator::Rectangle {
                 x,
                 y,
                 width,
                 height,
             } => {
-                for (px, py) in [
-                    (*x, *y),
-                    (*x + *width, *y),
-                    (*x + *width, *y + *height),
-                    (*x, *y + *height),
-                ] {
-                    push(&mut path, &ctm, px, py);
-                }
-                cur = (*x, *y);
-                path_is_single_rect = path_segments == 0;
-                path_segments += 1;
+                path.begin(to_device(&ctm, *x, *y));
+                path.go_to(to_device(&ctm, *x + *width, *y));
+                path.go_to(to_device(&ctm, *x + *width, *y + *height));
+                path.go_to(to_device(&ctm, *x, *y + *height));
+                path.close();
             },
             Operator::Stroke
             | Operator::CloseAndStroke
@@ -942,54 +990,74 @@ fn find_unwiped_content(
             | Operator::FillStrokeEvenOdd
             | Operator::CloseFillStroke
             | Operator::CloseFillStrokeEvenOdd => {
-                // Only a *fill* can be an opaque cover; a stroked rectangle
-                // marks its outline and leaves the interior showing.
-                let filled = matches!(
+                if matches!(
                     op,
-                    Operator::Fill
-                        | Operator::FillEvenOdd
-                        | Operator::FillStroke
-                        | Operator::FillStrokeEvenOdd
+                    Operator::CloseAndStroke
                         | Operator::CloseFillStroke
                         | Operator::CloseFillStrokeEvenOdd
-                );
-                let is_cover = filled && path_is_single_rect && !fill_carries_content && !soft_mask;
-                if path_meets_a_region(&path, regions, min_padding, is_cover) {
+                ) {
+                    path.close();
+                }
+                // Only a *fill* can be an opaque cover; a stroked rectangle
+                // marks its outline and leaves the interior showing.
+                let is_filled = !matches!(op, Operator::Stroke | Operator::CloseAndStroke);
+                let is_stroked = !matches!(op, Operator::Fill | Operator::FillEvenOdd);
+                let reach = if is_stroked {
+                    pen.reach(&ctm, &path)
+                } else {
+                    0.0
+                };
+                let is_box = path.is_upright_box();
+                let outline = Area::around(path.points()).filter(|_| reach.is_finite());
+                let painted = outline.map(|b| b.grown(reach));
+                let cover = outline
+                    .filter(|_| is_filled && is_box && !fill_carries_content && !soft_mask)
+                    .map(|b| cover_within_the_stroke(b, &pen, reach, min_padding));
+                // Through a clip only what the clip lets show is painted: a
+                // small box clip makes a bar of a rectangle over the page, and
+                // one with a shape shows an edge anywhere.
+                let is_clipped_away = painted
+                    .zip(clip)
+                    .is_some_and(|(painted, clip)| painted.overlap(clip).is_none());
+                let within_the_clip = |area: Area| clip.map_or(Some(area), |c| area.overlap(c));
+                let painted = painted.and_then(within_the_clip);
+                let cover = cover.filter(|_| !clip_has_shape).and_then(within_the_clip);
+                if !path.is_empty()
+                    && !is_clipped_away
+                    && paints_in_a_region(painted, cover, regions, min_padding)
+                {
                     found.paths += 1;
                 }
-                if std::mem::take(&mut clip_pending) {
+                if std::mem::take(&mut clip_pending) && !path.is_empty() {
                     clip = clip_to_path(clip, &path);
+                    clip_has_shape |= !is_box;
                 }
                 path.clear();
-                path_is_single_rect = false;
-                path_segments = 0;
             },
             Operator::ClipNonZero | Operator::ClipEvenOdd => clip_pending = true,
             Operator::EndPath => {
                 // `n` paints nothing; it ends the path a `W` clips to.
-                if std::mem::take(&mut clip_pending) {
+                if std::mem::take(&mut clip_pending) && !path.is_empty() {
                     clip = clip_to_path(clip, &path);
+                    clip_has_shape |= !path.is_upright_box();
                 }
                 path.clear();
-                path_is_single_rect = false;
-                path_segments = 0;
             },
             Operator::PaintShading { name } => {
                 // `sh` paints the shading over the whole clipping area
                 // (§8.7.4.2). A smooth blend between colours shows nothing
-                // of what it covers; any other shading can be sampled data
-                // or a picture, and meets a region when the clip does.
-                let meets = (soft_mask || !resources.shading_is_smooth(name))
-                    && match clip {
-                        None => !regions.regions.is_empty(),
-                        Some(c) => path_meets_a_region(
-                            &[(c.left(), c.top()), (c.right(), c.bottom())],
-                            regions,
-                            min_padding,
-                            false,
-                        ),
-                    };
-                if meets {
+                // of what it covers, where the clip is a box over the whole
+                // region; any other shading can be sampled data or a picture.
+                let is_cover = resources.shading_is_smooth(name) && !soft_mask && !clip_has_shape;
+                // Without a clip it paints the whole page.
+                let is_met = match clip {
+                    None => !is_cover && !regions.regions.is_empty(),
+                    Some(area) => {
+                        let cover = is_cover.then_some(area);
+                        paints_in_a_region(Some(area), cover, regions, min_padding)
+                    },
+                };
+                if is_met {
                     found.shadings += 1;
                 }
             },
@@ -1023,7 +1091,7 @@ fn find_unwiped_content(
                         (p.x, p.y)
                     })
                     .collect();
-                    if path_meets_a_region(&corners, regions, min_padding, false) {
+                    if paints_in_a_region(Area::around(&corners), None, regions, min_padding) {
                         found.forms.push(name.clone());
                     }
                 },
@@ -1054,72 +1122,68 @@ fn find_unwiped_content(
 }
 
 /// The clipping area after intersecting `clip` with the box of `path`, both
-/// in device space. A path with no finite box leaves the clip as it was,
-/// which over-reports what a shading may paint rather than under-reports.
-fn clip_to_path(clip: Option<Rect>, path: &[(f32, f32)]) -> Option<Rect> {
-    let x0 = path.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
-    let x1 = path.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
-    let y0 = path.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
-    let y1 = path.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
-    if !(x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite()) {
+/// in device space. A path with no finite box leaves the clip as it was, and
+/// one apart from the clip leaves a single point, which over-reports what is
+/// painted rather than under-reports.
+fn clip_to_path(clip: Option<Area>, path: &DevicePath) -> Option<Area> {
+    let Some(area) = Area::around(path.points()) else {
         return clip;
-    }
-    let b = Rect::from_points(x0, y0, x1, y1);
-    Some(match clip {
-        None => b,
-        Some(c) => {
-            let (l, t) = (c.left().max(b.left()), c.top().max(b.top()));
-            let (r, btm) = (c.right().min(b.right()), c.bottom().min(b.bottom()));
-            Rect::from_points(l, t, r.max(l), btm.max(t))
-        },
+    };
+    let Some(clip) = clip else {
+        return Some(area);
+    };
+    let (x, y) = (clip.x0.max(area.x0), clip.y0.max(area.y0));
+    let point = Area {
+        x0: x,
+        y0: y,
+        x1: x,
+        y1: y,
+    };
+    Some(clip.overlap(area).unwrap_or(point))
+}
+
+/// Whether what is painted in `painted` marks any point inside a padded
+/// region's box. A region that `cover` holds whole does not count: a uniform
+/// fill hides everything inside it and encodes nothing about it, and all that
+/// can be read off it is where its own edges are, which are outside. This is
+/// what makes redacting an already-redacted page work: the overlay drawn by
+/// the previous pass is exactly that.
+///
+/// The box is the conservative test: a shape whose box meets the region may or
+/// may not mark pixels inside it, and over-reporting costs a refusal while
+/// under-reporting costs a leak. For the same reason `None`, a box that is not
+/// known, meets every region.
+fn paints_in_a_region(
+    painted: Option<Area>,
+    cover: Option<Area>,
+    regions: &RegionSet,
+    min_padding: f32,
+) -> bool {
+    regions.regions.iter().any(|region| {
+        let [x0, y0, x1, y1] = region.bbox;
+        let bare = Area { x0, y0, x1, y1 };
+        let padded = bare.grown(region.effective_padding(min_padding));
+        painted.is_none_or(|painted| painted.meets(padded))
+            && !cover.is_some_and(|cover| cover.covers(bare))
     })
 }
 
-/// Does any point of `path` fall inside a padded region's box?
-///
-/// The bounding box of the path is the conservative test: a path whose box
-/// meets the region may or may not mark pixels inside it, and over-reporting
-/// costs a refusal while under-reporting costs a leak.
-fn path_meets_a_region(
-    path: &[(f32, f32)],
-    regions: &RegionSet,
-    min_padding: f32,
-    is_opaque_cover: bool,
-) -> bool {
-    if path.is_empty() {
-        return false;
+/// The part of the box `fill`, painted with one colour, that no stroke of
+/// `pen` on its edge shows in. `reach` is how far that stroke paints. One in a
+/// single colour without gaps frames the box, and may be as wide as a region's
+/// edge is uncertain; dashes and patterns are content.
+fn cover_within_the_stroke(fill: Area, pen: &Pen, reach: f32, min_padding: f32) -> Area {
+    /// What a product of matrices adds to a width as large as the padding.
+    const ROUNDING: f32 = 1e-4;
+    let is_plain = !pen.is_dashed && !pen.carries_content;
+    if !is_plain {
+        // The thinnest line still marks a pixel at the edge (§8.4.3.2).
+        fill.grown(-reach.max(DEFAULT_EDGE_PADDING))
+    } else if reach <= min_padding + ROUNDING {
+        fill
+    } else {
+        fill.grown(-reach)
     }
-    let x0 = path.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
-    let x1 = path.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
-    let y0 = path.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
-    let y1 = path.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
-    if !(x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite()) {
-        // A non-finite path cannot be shown not to overlap; treat it as
-        // covered rather than assume it is safe.
-        return true;
-    }
-    let bbox = Rect::from_points(x0, y0, x1, y1);
-    regions.regions.iter().any(|r| {
-        if !r.padded_rect(min_padding).intersects(&bbox) {
-            return false;
-        }
-        // A uniform fill that covers the whole region hides everything inside
-        // it and encodes nothing about it: the only thing recoverable from the
-        // path is where the rectangle's own edges are, and those are outside.
-        // This is what makes redacting an already-redacted page work — the
-        // overlay drawn by the previous pass is exactly this shape.
-        // `Rect::top()` is the smaller y here and `bottom()` the larger, since
-        // `from_points` normalises to a min corner with positive extents.
-        if is_opaque_cover
-            && bbox.left() <= r.bbox[0]
-            && bbox.top() <= r.bbox[1]
-            && bbox.right() >= r.bbox[2]
-            && bbox.bottom() >= r.bbox[3]
-        {
-            return false;
-        }
-        true
-    })
 }
 
 #[cfg(test)]

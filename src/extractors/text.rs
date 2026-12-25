@@ -2301,6 +2301,10 @@ struct TjBuffer {
     /// Sub-threshold TJ offsets folded into the advance of the character at
     /// the given index, in text space (see `fold_offset_into_buffer`).
     folded_offsets: Vec<(usize, f32)>,
+    /// Moves of the text position along the run made without a glyph (a `Tm`
+    /// that continues it), in text space: each with the index of the character
+    /// after it. `accumulated_width` has them, `char_widths` does not.
+    moves: Vec<(usize, f32)>,
     /// Word spacing (Tw) when buffer started
     word_space: f32,
     /// Horizontal scaling (Th) when buffer started
@@ -2630,6 +2634,7 @@ impl TjBuffer {
             char_space: state.char_space,
             tf_size: state.font_size,
             folded_offsets: Vec::new(),
+            moves: Vec::new(),
             word_space: state.word_space,
             horizontal_scaling: state.horizontal_scaling,
             mcid,
@@ -2712,16 +2717,16 @@ impl TjBuffer {
         if self.replacement || self.wmode != 0 || self.rotation_degrees != 0.0 {
             return Vec::new();
         }
-        // The widths say where the glyphs are only where they add up to the
-        // pen's advance and stand in drawing order: a text position moved
-        // within the run without a width (a `Tm` along the line, a glyph that
-        // gave no character), strings drawn reversed, or a string's advance
-        // spread evenly over its characters leave them saying otherwise, and
-        // the run carries no origins rather than wrong ones.
+        // The widths and moves say where the glyphs are only where they add up
+        // to the pen's advance and stand in drawing order: a glyph that gave
+        // no character, strings drawn reversed, or a string's advance spread
+        // evenly over its characters leave them saying otherwise, and the run
+        // carries no origins rather than wrong ones.
         if self.reversed || self.widths_spread {
             return Vec::new();
         }
-        let sum: f32 = self.char_widths.iter().sum();
+        let moved: f32 = self.moves.iter().map(|&(_, by)| by).sum();
+        let sum = self.char_widths.iter().sum::<f32>() + moved;
         if (sum - self.accumulated_width).abs() > 1e-3 * (1.0 + self.accumulated_width.abs()) {
             return Vec::new();
         }
@@ -2729,9 +2734,14 @@ impl TjBuffer {
             return Vec::new();
         }
         let mut x = 0.0f32;
+        let mut moves = self.moves.iter().peekable();
         self.char_widths
             .iter()
-            .map(|w| {
+            .enumerate()
+            .map(|(i, w)| {
+                while let Some(&(_, by)) = moves.next_if(|&&(at, _)| at <= i) {
+                    x += by;
+                }
                 let o = self.user_pos_x + x * self.user_h_scale;
                 x += w;
                 o
@@ -2970,10 +2980,12 @@ impl TjBuffer {
             self.unicode = unicode;
             self.char_widths = widths;
             self.char_extras = extras;
-            for offset in &mut self.folded_offsets {
-                if let Some(&at) = index.get(offset.0) {
-                    offset.0 = at;
-                }
+            for offset in self.folded_offsets.iter_mut().chain(&mut self.moves) {
+                // One after the last glyph stays after it.
+                offset.0 = index
+                    .get(offset.0)
+                    .copied()
+                    .unwrap_or(self.char_widths.len());
             }
             return None;
         }
@@ -3000,6 +3012,8 @@ impl TjBuffer {
         let widths = std::mem::take(&mut self.char_widths);
         let extras = std::mem::take(&mut self.char_extras);
         let offsets = std::mem::take(&mut self.folded_offsets);
+        let moves = std::mem::take(&mut self.moves);
+        let mut next_move = 0usize;
         self.unicode.clear();
         let mut parts = Vec::with_capacity(cuts.len() + 1);
         let (mut start, mut cursor, mut next_offset) = (0usize, 0.0f32, 0usize);
@@ -3015,6 +3029,18 @@ impl TjBuffer {
             part.char_widths = widths[start..end].to_vec();
             part.char_extras = extras[start..end].to_vec();
             let advance: f32 = part.char_widths.iter().sum();
+            // A move before the piece's first glyph places the piece; one
+            // within it belongs to it.
+            let mut moved = 0.0f32;
+            while let Some(&(at, by)) = moves.get(next_move).filter(|m| m.0 < end) {
+                if at <= start {
+                    cursor += by;
+                } else {
+                    part.moves.push((at - start, by));
+                    moved += by;
+                }
+                next_move += 1;
+            }
             // A piece cut at a gap ends at its last glyph: the gap is the
             // space between the pieces, not part of either.
             if let (Some(trim), Some(w), Some(e)) =
@@ -3023,7 +3049,7 @@ impl TjBuffer {
                 *w -= trim;
                 *e -= trim;
             }
-            part.accumulated_width = part.char_widths.iter().sum();
+            part.accumulated_width = part.char_widths.iter().sum::<f32>() + moved;
             part.user_pos_x = self.user_pos_x + cursor * self.user_h_scale;
             while next_offset < offsets.len() && offsets[next_offset].0 < end {
                 let (i, a) = offsets[next_offset];
@@ -3032,7 +3058,7 @@ impl TjBuffer {
                 }
                 next_offset += 1;
             }
-            cursor += advance;
+            cursor += advance + moved;
             parts.push(part);
             start = end;
         }
@@ -10086,6 +10112,9 @@ impl<'doc> TextExtractor<'doc> {
                                             .char_extras
                                             .resize(buffer.char_widths.len() - 1, 0.0);
                                         buffer.char_extras.push(skipped / axis);
+                                    } else if buffer.wmode == 0 && skipped != 0.0 {
+                                        let next = buffer.char_widths.len();
+                                        buffer.moves.push((next, skipped / axis));
                                     }
                                     // A vertical run's extent runs down the
                                     // column and is negative, as the glyph

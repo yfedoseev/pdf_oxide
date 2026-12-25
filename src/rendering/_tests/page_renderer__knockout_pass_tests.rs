@@ -17,7 +17,7 @@ fn solid(pixmap: &mut Pixmap, r: PixelRect, rgba: [u8; 4]) {
 #[test]
 fn test_each_knockout_element_starts_from_the_backdrop() {
     let mut pixmap = Pixmap::new(10, 10).expect("pixmap");
-    let mut pass = KnockoutPass::new(&pixmap, None);
+    let mut pass = KnockoutPass::new(&pixmap, None, false);
     let first = PixelRect {
         x0: 0,
         y0: 0,
@@ -58,7 +58,7 @@ fn test_a_knockout_element_replaces_in_proportion_to_its_shape() {
         x1: 4,
         y1: 1,
     };
-    let mut pass = KnockoutPass::new(&pixmap, None);
+    let mut pass = KnockoutPass::new(&pixmap, None, false);
     pass.begin_element(whole, None, &mut pixmap, None);
     solid(&mut pixmap, whole, [200, 0, 0, 255]);
     pass.take_element(&pixmap, None);

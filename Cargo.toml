@@ -65,7 +65,7 @@ manual_checked_ops = "allow"
 
 [package]
 name = "pdf_oxide"
-version = "0.3.81"
+version = "0.3.82"
 # MSRV 1.92, raised from 1.88 for v0.3.79 so every dependency can be at its
 # latest release (Rust 1.92 shipped about ten months before 1.100):
 #   - default features: aes 0.9.3+, uuid 1.27+ and zip 9.8+ (via office_oxide)
@@ -186,7 +186,7 @@ ttf-parser = "0.25" # TrueType/OpenType parsing: embedded-font cmap, glyph outli
 # Unmaintained (RUSTSEC-2026-0192); only our own call sites remain, to be ported to skrifa — rationale in osv-scanner.toml.
 subsetter = "0.2" # Binary TrueType/OpenType subsetting (Typst's; MIT/Apache). Used by writer-side
 # EmbeddedFont to shrink embedded fonts to only the glyphs actually used.
-taffy = { version = "0.15", default-features = false, features = [
+taffy = { version = "0.17", default-features = false, features = [
     "std",
     "taffy_tree",
     "block_layout",
@@ -338,8 +338,8 @@ fast_image_resize = { version = "6", optional = true } # SIMD-accelerated image 
 #   - Watched. Fixes go upstream first; if a project goes stale, the fallback is
 #     to vendor a reviewed snapshot under this crate's own fuzzing.
 # `tests/test_untrusted_codec_decoders_are_pinned.rs` holds the first three.
-hayro-jbig2 = { version = "=0.4.0", optional = true, default-features = false }    # Pure-Rust JBIG2 decoder (Apache-2.0 OR MIT)
-hayro-jpeg2000 = { version = "=0.5.0", optional = true, default-features = false } # Pure-Rust JPEG 2000 decoder, no_std + WASM-safe (Apache-2.0 OR MIT)
+hayro-jbig2 = { version = "=0.5.0", optional = true, default-features = false }    # Pure-Rust JBIG2 decoder (Apache-2.0 OR MIT)
+hayro-jpeg2000 = { version = "=0.6.0", optional = true, default-features = false } # Pure-Rust JPEG 2000 decoder, no_std + WASM-safe (Apache-2.0 OR MIT)
 fontdb = { version = "0.24", optional = true }
 harfrust = { version = "0.16", optional = true }
 
@@ -347,13 +347,15 @@ uuid = { version = "1.26", features = ["v4", "js"] }
 
 # Barcode/QR code generation (optional)
 qrcode = { version = "0.15", optional = true }
-datamatrix = { version = "0.3", optional = true }
+datamatrix = { version = "0.4", optional = true }
 barcoders = { version = "2.0", optional = true }
 
 # Office document conversion (PDF to and from DOCX, PPTX, XLSX) via
 # office_oxide, behind the `office` feature (on by default).
 office_oxide = { version = "0.1.12", default-features = false, optional = true }
-ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
+# Below 3.6: from there on `rustls` means AWS-LC in place of `ring`, 1.1 MB more
+# in every native library and a C build that needs clang-cl on Windows ARM.
+ureq = { version = ">=3.5, <3.6", default-features = false, features = ["rustls"], optional = true }
 
 # The local UTC offset only (page-template dates); the library reads the clock
 # and writes every date itself (`pdf_date`). The zone is read in Rust: the zone

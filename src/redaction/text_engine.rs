@@ -22,6 +22,7 @@
 //! trait abstracts width/encoding so the security-critical logic is
 //! exhaustively unit-testable without a real document.
 
+use super::painted_path::Pen;
 use super::region::RegionSet;
 use super::text_prune::{prune_run, Glyph, TextPruneResult};
 use crate::content::graphics_state::{GraphicsStateStack, Matrix};
@@ -55,6 +56,20 @@ pub(crate) const GLYPH_ENVELOPE: (f32, f32) = (1.0, -0.30);
 /// baseline; a larger declared value is implausible and the envelope is
 /// kept instead.
 pub(crate) const MAX_DECLARED_EXTENT: (f32, f32) = (2.0, 1.0);
+
+/// The parameters of a stroke that a graphics state dictionary sets; `None`
+/// leaves one as it was.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct PenChange {
+    /// `/LW`, the line width in user space units.
+    pub width: Option<f32>,
+    /// Whether `/LJ` asks for mitered joins.
+    pub is_mitered: Option<bool>,
+    /// `/ML`, the miter limit.
+    pub miter_limit: Option<f32>,
+    /// Whether `/D` gives a dash array with gaps.
+    pub is_dashed: Option<bool>,
+}
 
 /// Glyph metrics + encoding for the fonts referenced by a content stream.
 ///
@@ -109,6 +124,12 @@ pub trait FontMetrics {
     /// `None` leaves it as it was. The default knows of none.
     fn ext_gstate_soft_mask(&self, _name: &str) -> Option<bool> {
         None
+    }
+
+    /// What the `/ExtGState` resource `name` sets of the pen (`/LW`, `/LJ`,
+    /// `/ML` and `/D`, Table 58). The default knows of none.
+    fn ext_gstate_pen(&self, _name: &str) -> PenChange {
+        PenChange::default()
     }
 
     /// Whether the `/ExtGState` resource `name` selects a font (`/Font`,
@@ -308,6 +329,11 @@ fn ink_is_the_outline(mode: u8) -> bool {
     matches!(mode, 0 | 4)
 }
 
+/// Whether text render mode `mode` strokes a glyph's outline (Table 106).
+fn is_stroked(mode: u8) -> bool {
+    matches!(mode, 1 | 2 | 5 | 6)
+}
+
 /// Minimal text state tracked between text-showing operators.
 #[derive(Clone)]
 struct TextState {
@@ -322,6 +348,8 @@ struct TextState {
     font: String,
     /// `Tr` (§9.3.6).
     render_mode: u8,
+    /// What strokes the outlines in render modes 1, 2, 5 and 6.
+    pen: Pen,
 }
 
 impl Default for TextState {
@@ -337,6 +365,7 @@ impl Default for TextState {
             leading: 0.0,
             font: String::new(),
             render_mode: 0,
+            pen: Pen::default(),
         }
     }
 }
@@ -386,6 +415,15 @@ fn show_string(
             } else {
                 bbox.union(&drawn)
             };
+        }
+        if is_stroked(ts.render_mode) {
+            let reach = ts.pen.reach_around_text(ctm);
+            bbox = Rect::new(
+                bbox.x - reach,
+                bbox.y - reach,
+                bbox.width + 2.0 * reach,
+                bbox.height + 2.0 * reach,
+            );
         }
         glyphs.push(Glyph {
             bytes: src,
@@ -520,6 +558,11 @@ pub fn redact_text_stream(
                 if fonts.ext_gstate_sets_font(dict_name) {
                     ts.font = format!("\0gs {dict_name}");
                 }
+                ts.pen.change(fonts.ext_gstate_pen(dict_name));
+                out.push(op.clone());
+            },
+            Operator::SetLineWidth { width } => {
+                ts.pen.width = *width;
                 out.push(op.clone());
             },
             Operator::Tr { render } => {

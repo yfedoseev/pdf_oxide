@@ -27,6 +27,7 @@ use super::font_manager::{EmbeddedFont, FontManager, TextLayout};
 use super::freetext::FreeTextAnnotation;
 use super::page_template::PageTemplate;
 use super::pdf_writer::{PdfWriter, PdfWriterConfig};
+use super::running_text::RunningText;
 use super::stamp::{StampAnnotation, StampType};
 use super::table_renderer::{FontMetrics, Table};
 use super::text_annotations::TextAnnotation;
@@ -3084,6 +3085,19 @@ impl DocumentBuilder {
         }
     }
 
+    /// Whether the font `name` has a glyph for `ch`: an embedded font by its
+    /// own table, a standard font by WinAnsiEncoding.
+    pub(crate) fn font_has(&self, name: &str, ch: char) -> bool {
+        let codepoint = u32::from(ch);
+        match self.embedded_fonts.iter().rev().find(|(n, _)| n == name) {
+            Some((_, font)) => font.glyph_id(codepoint).is_some(),
+            None => {
+                let base = crate::fonts::encoding::math_alphanumeric_base(codepoint);
+                crate::fonts::encoding::unicode_to_winansi(base.unwrap_or(codepoint)).is_some()
+            },
+        }
+    }
+
     /// Set document title (convenience passthrough to
     /// `DocumentMetadata::title`).
     pub fn title(mut self, title: impl Into<String>) -> Self {
@@ -3254,7 +3268,9 @@ impl DocumentBuilder {
             writer.set_layers(layers.clone());
         }
 
-        let total_pages = self.pages.len();
+        let running_text = self
+            .template
+            .map(|template| RunningText::new(template, &self.metadata, self.pages.len()));
 
         for (idx, page_data) in self.pages.iter().enumerate() {
             let mut page = writer.add_page(page_data.width, page_data.height);
@@ -3351,136 +3367,8 @@ impl DocumentBuilder {
             }
 
             // 2. Apply Template (Headers/Footers) - Draw on top of content
-            if let Some(ref template) = self.template {
-                let page_number = idx + 1;
-                let context =
-                    crate::writer::page_template::PlaceholderContext::new(page_number, total_pages)
-                        .with_title(self.metadata.title.clone().unwrap_or_default())
-                        .with_author(self.metadata.author.clone().unwrap_or_default());
-
-                let layout_engine = TextLayout::new();
-
-                // Apply Header
-                if let Some(header) = template.get_header(page_number) {
-                    for element in header.elements() {
-                        let text = element.resolve(&context);
-                        let style = element.style.as_ref().unwrap_or(&header.style);
-
-                        let font_spec = crate::elements::FontSpec {
-                            name: style.font_name.clone(),
-                            size: style.font_size,
-                        };
-
-                        // Calculate width for alignment
-                        let (text_width, _) = layout_engine.text_bounds(
-                            &text,
-                            &font_spec.name,
-                            font_spec.size,
-                            page_data.width,
-                        );
-
-                        let x = match element.alignment {
-                            crate::writer::ArtifactAlignment::Left => template.margin_left,
-                            crate::writer::ArtifactAlignment::Center => {
-                                (page_data.width - text_width) / 2.0
-                            },
-                            crate::writer::ArtifactAlignment::Right => {
-                                page_data.width - template.margin_right - text_width
-                            },
-                        };
-                        let y = page_data.height - header.offset;
-
-                        page.add_element(&ContentElement::Text(TextContent {
-                            artifact_type: Some(crate::model::ArtifactType::Pagination(
-                                crate::model::PaginationSubtype::Header,
-                            )),
-                            text,
-                            bbox: Rect::new(x, y, text_width, style.font_size),
-                            font: font_spec,
-                            style: crate::elements::TextStyle {
-                                color: crate::model::Color {
-                                    r: style.color.0,
-                                    g: style.color.1,
-                                    b: style.color.2,
-                                },
-                                weight: match style.font_weight {
-                                    crate::writer::font_manager::FontWeight::Normal => {
-                                        crate::model::FontWeight::Normal
-                                    },
-                                    crate::writer::font_manager::FontWeight::Bold => {
-                                        crate::model::FontWeight::Bold
-                                    },
-                                },
-                                ..Default::default()
-                            },
-                            reading_order: None,
-                            origin: None,
-                            rotation_degrees: None,
-                            matrix: None,
-                        }));
-                    }
-                }
-
-                // Apply Footer
-                if let Some(footer) = template.get_footer(page_number) {
-                    for element in footer.elements() {
-                        let text = element.resolve(&context);
-                        let style = element.style.as_ref().unwrap_or(&footer.style);
-
-                        let font_spec = crate::elements::FontSpec {
-                            name: style.font_name.clone(),
-                            size: style.font_size,
-                        };
-
-                        // Calculate width for alignment
-                        let (text_width, _) = layout_engine.text_bounds(
-                            &text,
-                            &font_spec.name,
-                            font_spec.size,
-                            page_data.width,
-                        );
-
-                        let x = match element.alignment {
-                            crate::writer::ArtifactAlignment::Left => template.margin_left,
-                            crate::writer::ArtifactAlignment::Center => {
-                                (page_data.width - text_width) / 2.0
-                            },
-                            crate::writer::ArtifactAlignment::Right => {
-                                page_data.width - template.margin_right - text_width
-                            },
-                        };
-                        let y = footer.offset;
-
-                        page.add_element(&ContentElement::Text(TextContent {
-                            artifact_type: Some(crate::model::ArtifactType::Pagination(
-                                crate::model::PaginationSubtype::Footer,
-                            )),
-                            text,
-                            bbox: Rect::new(x, y, text_width, style.font_size),
-                            font: font_spec,
-                            style: crate::elements::TextStyle {
-                                color: crate::model::Color {
-                                    r: style.color.0,
-                                    g: style.color.1,
-                                    b: style.color.2,
-                                },
-                                weight: match style.font_weight {
-                                    crate::writer::font_manager::FontWeight::Normal => {
-                                        crate::model::FontWeight::Normal
-                                    },
-                                    crate::writer::font_manager::FontWeight::Bold => {
-                                        crate::model::FontWeight::Bold
-                                    },
-                                },
-                                ..Default::default()
-                            },
-                            reading_order: None,
-                            origin: None,
-                            rotation_degrees: None,
-                            matrix: None,
-                        }));
-                    }
-                }
+            if let Some(running_text) = &running_text {
+                running_text.draw(&mut page, idx + 1, (page_data.width, page_data.height));
             }
 
             // 3. Add annotations

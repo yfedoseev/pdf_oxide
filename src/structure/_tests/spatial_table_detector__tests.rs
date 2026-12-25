@@ -1767,6 +1767,65 @@ fn test_a_header_only_table_takes_the_rows_set_under_it() {
     assert!(t.bbox.unwrap().y > 640.0, "the heading stays out: {:?}", t.bbox);
 }
 
+/// A title band is one cell as wide as the table, with text; it is not counted
+/// among the header's rows. A header of one row whose cells do not all reach
+/// its foot is no row of columns.
+#[test]
+fn test_the_title_band_over_a_header_is_told_by_its_width() {
+    let cell = |text: &str, x: f32, y: f32, width: f32, height: f32| {
+        let mut span = create_test_span(text, x + 2.0, y + 2.0, 20.0, 9.0);
+        span.font_size = 7.0;
+        TableCell {
+            text: text.to_string(),
+            spans: vec![span],
+            colspan: 1,
+            rowspan: 1,
+            mcids: Vec::new(),
+            bbox: Some(Rect::new(x, y, width, height)),
+            is_header: true,
+        }
+    };
+    let row = |cells: Vec<TableCell>| TableRow {
+        is_header: true,
+        cells,
+    };
+    let columns = || {
+        row(vec![
+            cell("ID", 85.0, 666.0, 100.0, 13.0),
+            cell("Field", 185.0, 666.0, 100.0, 13.0),
+        ])
+    };
+    let table = |rows: Vec<TableRow>, height: f32| {
+        let mut table = Table::new();
+        table.rows = rows;
+        table.bbox = Some(Rect::new(85.0, 666.0, 200.0, height));
+        table
+    };
+    let body: Vec<TextSpan> = [654.0, 641.0]
+        .into_iter()
+        .flat_map(|y| [("A", 87.0), ("LEVEL", 187.0)].map(|(text, x)| (text, x, y)))
+        .map(|(text, x, y)| {
+            let mut span = create_test_span(text, x, y, 20.0, 9.0);
+            span.font_size = 7.0;
+            span
+        })
+        .collect();
+    let rows_after = |table: Table| {
+        let mut tables = vec![table];
+        extend_header_only_tables(&mut tables, &body, 1);
+        tables[0].rows.len()
+    };
+    let banded = |band: TableCell| table(vec![row(vec![band]), columns()], 26.0);
+    assert_eq!(rows_after(banded(cell("Title", 85.0, 679.0, 200.0, 13.0))), 4);
+    assert_eq!(rows_after(banded(cell("Title", 85.0, 679.0, 100.0, 13.0))), 2, "too narrow");
+    assert_eq!(rows_after(banded(cell("Title", 135.0, 679.0, 200.0, 13.0))), 2, "off to a side");
+    assert_eq!(rows_after(banded(cell(" ", 85.0, 679.0, 200.0, 13.0))), 2, "no text");
+    let mut uneven = columns();
+    uneven.cells.push(cell("Up", 285.0, 672.0, 50.0, 7.0));
+    assert_eq!(rows_after(table(vec![columns()], 13.0)), 3);
+    assert_eq!(rows_after(table(vec![uneven], 13.0)), 1, "a cell above the foot");
+}
+
 /// A stack of cells in one column spans its rows where the row line
 /// between them comes from the cells beside it, directly or past a
 /// neighbouring column that itself spans the rows; a rule at the same
@@ -8029,6 +8088,12 @@ fn test_columns_stand_apart_only_with_a_clear_gutter() {
     let mut rows: Vec<[(&str, f32); 2]> = vec![[("Orderable part", 72.0), ("Status", 140.0)]];
     rows.extend((0..6).map(|_| [("Part", 72.0), ("Active", 200.0)]));
     assert!(columns_stand_apart(&table_of(&rows)));
+    // A header over three rows may still cross once; the same line crossed
+    // by a row below the first is set by four lines of words, such as a
+    // title page's names set wide.
+    assert!(columns_stand_apart(&table_of(&rows[..4])));
+    rows[..4].rotate_left(1);
+    assert!(!columns_stand_apart(&table_of(&rows[..4])));
 }
 
 /// One pair of columns without a gutter is a ragged column of a table

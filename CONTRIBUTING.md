@@ -329,7 +329,9 @@ enthusiastic, and not for disagreeing with the maintainer.
 ### Prerequisites
 - **Rust**: the pinned MSRV is in `Cargo.toml` (`rust-version`, currently
   **1.92**). CI builds the library at exactly this floor — don't use newer
-  language features without raising it deliberately. ([Install Rust](https://rustup.rs/))
+  language features without raising it deliberately. The version everything else
+  is built and linted with is in `rust-toolchain.toml`; `rustup` installs and
+  uses it by itself. ([Install Rust](https://rustup.rs/))
 - **Python**: **3.11+** for the Python bindings (3.9 and 3.10 are end of life).
 - **C compiler**: gcc or clang, for native dependencies.
 

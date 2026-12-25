@@ -52,11 +52,11 @@ fn many_inks(inks: usize, paints: usize, flood: bool) -> PdfDocument {
 }
 
 fn visits_and_reports(doc: &PdfDocument) -> (usize, usize, Vec<SeparationPlate>) {
-    let _ = crate::extractors::warnings::drain_global_warnings();
     crate::work::reset();
     let plates = render_separations(doc, 0, 18).expect("separations");
     let visits = crate::work::count(crate::work::Work::SeparationPlateVisits);
-    let reports = crate::extractors::warnings::drain_global_warnings()
+    let reports = doc
+        .take_structured_warnings()
         .into_iter()
         .filter(|w| w.message.contains("knockouts"))
         .count();

@@ -15,6 +15,18 @@ pub(crate) struct DateParts {
     pub(crate) offset_minutes: Option<i32>,
 }
 
+impl DateParts {
+    /// The date itself, unless a field is out of its range.
+    fn if_it_exists(self) -> Option<Self> {
+        let exists = (1..=12).contains(&self.month)
+            && (1..=days_in_month(self.year, self.month)).contains(&self.day)
+            && self.hour <= 23
+            && self.minute <= 59
+            && self.second <= 59;
+        exists.then_some(self)
+    }
+}
+
 fn digits(s: &[u8], at: usize, len: usize) -> Option<u32> {
     let field = s.get(at..at + len)?;
     field
@@ -22,9 +34,24 @@ fn digits(s: &[u8], at: usize, len: usize) -> Option<u32> {
         .try_fold(0u32, |v, b| b.is_ascii_digit().then(|| v * 10 + u32::from(b - b'0')))
 }
 
-/// Parse `D:YYYYMMDDHHmmSSOHH'mm'`, every part after the year optional.
+/// The number of days of a month, 1 to 12, in the Gregorian calendar.
+fn days_in_month(year: u32, month: u32) -> u32 {
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Parse `D:YYYYMMDDHHmmSSOHH'mm'`, every part after the year optional and a
+/// time zone only after the hour (ISO 32000-1 §7.9.4). `None` when a field is
+/// out of its range or what follows the last field is no time zone: the moment
+/// meant is not known then.
 pub(crate) fn parse_pdf_date(s: &str) -> Option<DateParts> {
-    let b = s.trim().strip_prefix("D:").unwrap_or(s.trim()).as_bytes();
+    let s = s.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+    let b = s.strip_prefix("D:").unwrap_or(s).as_bytes();
     let year = digits(b, 0, 4)?;
     let mut at = 4;
     let mut next = |len| {
@@ -36,79 +63,122 @@ pub(crate) fn parse_pdf_date(s: &str) -> Option<DateParts> {
     };
     let month = next(2).unwrap_or(1);
     let day = next(2).unwrap_or(1);
-    let hour = next(2).unwrap_or(0);
+    let hour = next(2);
     let minute = next(2).unwrap_or(0);
     let second = next(2).unwrap_or(0);
     let offset_minutes = match b.get(at) {
-        Some(b'Z') => Some(0),
-        Some(&sign @ (b'+' | b'-')) => {
-            let h = digits(b, at + 1, 2).unwrap_or(0);
-            let m = digits(b, at + 4, 2)
-                .or_else(|| digits(b, at + 3, 2))
-                .unwrap_or(0);
-            let v = i32::try_from(h * 60 + m).ok()?;
-            Some(if sign == b'-' { -v } else { v })
+        None => None,
+        Some(&sign) => {
+            hour?;
+            Some(zone_offset(sign, &b[at + 1..])?)
         },
-        _ => None,
     };
-    Some(DateParts {
+    DateParts {
         year,
         month,
         day,
-        hour,
+        hour: hour.unwrap_or(0),
         minute,
         second,
         offset_minutes,
-    })
+    }
+    .if_it_exists()
 }
 
-/// Parse an XMP date, `YYYY[-MM[-DD[Thh:mm[:ss[.s+]][TZD]]]]`.
+/// The offset in minutes of a PDF date's time zone: `sign` is `Z`, `+` or `-`
+/// and `rest` is `HH'mm'`, whose minutes and apostrophes may be missing. After
+/// `Z` the hours may be missing too, and an offset other than zero is refused.
+fn zone_offset(sign: u8, rest: &[u8]) -> Option<i32> {
+    fn after_quote(b: &[u8]) -> &[u8] {
+        b.strip_prefix(b"'").unwrap_or(b)
+    }
+    if sign == b'Z' && after_quote(rest).is_empty() {
+        return Some(0);
+    }
+    let hours = digits(rest, 0, 2)?;
+    let rest = after_quote(&rest[2..]);
+    let minutes = if rest.is_empty() {
+        0
+    } else {
+        digits(rest, 0, 2).filter(|_| after_quote(&rest[2..]).is_empty())?
+    };
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    let offset = i32::try_from(hours * 60 + minutes).ok()?;
+    match sign {
+        b'+' => Some(offset),
+        b'-' => Some(-offset),
+        b'Z' if offset == 0 => Some(0),
+        _ => None,
+    }
+}
+
+/// Parse an XMP date, `YYYY[-MM[-DD[Thh:mm[:ss[.s+]][TZD]]]]`; `None` when a
+/// field is out of its range or anything else follows the last one. A leap
+/// second, which a PDF date has no number for, is the second before it.
 pub(crate) fn parse_xmp_date(s: &str) -> Option<DateParts> {
     let b = s.trim().as_bytes();
     let year = digits(b, 0, 4)?;
-    let month = if b.get(4) == Some(&b'-') {
-        digits(b, 5, 2)?
-    } else {
-        1
+    let mut at = 4;
+    let mut next = |separator: u8| match b.get(at) {
+        Some(&found) if found == separator => {
+            at += 3;
+            digits(b, at - 2, 2).map(Some)
+        },
+        _ => Some(None),
     };
-    let day = if b.get(7) == Some(&b'-') {
-        digits(b, 8, 2)?
+    let month = next(b'-')?;
+    let day = if month.is_some() { next(b'-')? } else { None };
+    let hour = if day.is_some() { next(b'T')? } else { None };
+    let minute = if hour.is_some() {
+        Some(next(b':')??)
     } else {
-        1
+        None
     };
-    let (mut hour, mut minute, mut second, mut offset_minutes) = (0, 0, 0, None);
-    if b.get(10) == Some(&b'T') {
-        hour = digits(b, 11, 2)?;
-        minute = digits(b, 14, 2)?;
-        let mut at = 16;
-        if b.get(16) == Some(&b':') {
-            second = digits(b, 17, 2)?;
-            at = 19;
-            if b.get(at) == Some(&b'.') {
-                at += 1;
-                while b.get(at).is_some_and(u8::is_ascii_digit) {
-                    at += 1;
-                }
-            }
+    let second = if minute.is_some() { next(b':')? } else { None };
+    if second.is_some() && b.get(at) == Some(&b'.') {
+        let fraction = b[at + 1..].iter().take_while(|c| c.is_ascii_digit());
+        let length = fraction.count();
+        if length == 0 {
+            return None;
         }
-        offset_minutes = match b.get(at) {
-            Some(b'Z') => Some(0),
-            Some(&sign @ (b'+' | b'-')) => {
-                let v = i32::try_from(digits(b, at + 1, 2)? * 60 + digits(b, at + 4, 2)?).ok()?;
-                Some(if sign == b'-' { -v } else { v })
-            },
-            _ => None,
-        };
+        at += 1 + length;
     }
-    Some(DateParts {
+    let offset_minutes = match b.get(at..)? {
+        [] => None,
+        _ if minute.is_none() => return None,
+        b"Z" => Some(0),
+        &[sign @ (b'+' | b'-'), ref zone @ ..] if zone.len() == 5 && zone[2] == b':' => {
+            let (h, m) = (digits(zone, 0, 2)?, digits(zone, 3, 2)?);
+            if h > 23 || m > 59 {
+                return None;
+            }
+            let v = i32::try_from(h * 60 + m).ok()?;
+            Some(if sign == b'-' { -v } else { v })
+        },
+        _ => return None,
+    };
+    let (hour, minute) = (hour.unwrap_or(0), minute.unwrap_or(0));
+    let second = match second {
+        // The last minute of a day, in UT, is the one that may have 61.
+        Some(60) => {
+            let local = i32::try_from(hour * 60 + minute).ok()?;
+            let ut = (local - offset_minutes.unwrap_or(0)).rem_euclid(24 * 60);
+            (ut == 24 * 60 - 1).then_some(59)?
+        },
+        second => second.unwrap_or(0),
+    };
+    DateParts {
         year,
-        month,
-        day,
+        month: month.unwrap_or(1),
+        day: day.unwrap_or(1),
         hour,
         minute,
         second,
         offset_minutes,
-    })
+    }
+    .if_it_exists()
 }
 
 /// The date as XMP writes it, with seconds, and its time zone when it has one.

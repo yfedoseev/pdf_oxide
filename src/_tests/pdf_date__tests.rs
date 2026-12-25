@@ -119,6 +119,48 @@ fn rejects_invalid_month_day() {
     assert_eq!(parse_pdf_date_to_epoch("D:20260400"), None);
 }
 
+/// The example of §7.9.4 leaves out the seconds and states a zone; a zone after
+/// the hour is read too. One after the day tells no moment.
+#[test]
+fn test_the_time_zone_follows_the_last_field_given() {
+    let day = 1_734_998_400; // 2024-12-24T00:00:00Z
+    let (fifteen, half_past) = (day + 15 * 3600, day + 15 * 3600 + 30 * 60);
+    for (fields, local) in [
+        ("D:20241224153000", half_past),
+        ("D:202412241530", half_past),
+        ("D:2024122415", fifteen),
+    ] {
+        for (zone, offset) in [("", 0), ("Z", 0), ("+02'00'", 7_200), ("-05'30'", -19_800)] {
+            let date = format!("{fields}{zone}");
+            assert_eq!(parse_pdf_date_to_epoch(&date), Some(local - offset), "{date}");
+        }
+    }
+    assert_eq!(parse_pdf_date_to_epoch("D:20241224"), Some(day));
+    assert_eq!(parse_pdf_date_to_epoch("D:20241224Z"), None);
+    assert_eq!(parse_pdf_date_to_epoch("D:20241224+02'00'"), None);
+}
+
+#[test]
+fn test_a_moment_that_does_not_exist_is_no_date() {
+    for date in [
+        "D:20230229",
+        "2024/12/24",
+        "D:20241224T153000",
+        "D:2024122",
+        "D:20240431",
+        "D:19000229",
+        "D:20241224990000Z",
+        "D:20241224120000-5'00'",
+        "D:20241224120000+",
+        "D:20241224120000+01'60'",
+        "2024-12-24",
+    ] {
+        assert_eq!(parse_pdf_date_to_epoch(date), None, "{date}");
+    }
+    assert!(parse_pdf_date_to_epoch("D:20240229").is_some());
+    assert!(parse_pdf_date_to_epoch("D:20000229").is_some());
+}
+
 // ── format_pdf_date: leap-year-correct dates ─────────────────────
 
 #[test]

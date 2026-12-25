@@ -86,6 +86,7 @@ fn fill_routes_cmyk_to_matching_plates() {
         pixmaps: &mut plates,
         inks: &inks,
         base_transform: Transform::identity(),
+        line: &GraphicsState::new(),
     };
     let mut backend = SeparationBackend::new();
     backend.paint(&cmd, surface).unwrap();
@@ -127,6 +128,7 @@ fn fill_skips_spot_plates_when_overprint_enabled() {
         pixmaps: &mut plates,
         inks: &inks,
         base_transform: Transform::identity(),
+        line: &GraphicsState::new(),
     };
     let mut backend = SeparationBackend::new();
     backend.paint(&cmd, surface).unwrap();
@@ -186,6 +188,7 @@ fn per_channel_devicen_routes_named_plates() {
         pixmaps: &mut plates,
         inks: &inks,
         base_transform: Transform::identity(),
+        line: &GraphicsState::new(),
     };
     let mut backend = SeparationBackend::new();
     backend.paint(&cmd, surface).unwrap();
@@ -231,6 +234,7 @@ fn rgb_color_routes_to_no_plates() {
         pixmaps: &mut plates,
         inks: &inks,
         base_transform: Transform::identity(),
+        line: &GraphicsState::new(),
     };
     let mut backend = SeparationBackend::new();
     backend.paint(&cmd, surface).unwrap();
@@ -265,6 +269,7 @@ fn opm1_zero_component_on_cmyk_skips_matching_plate() {
         pixmaps: &mut plates,
         inks: &inks,
         base_transform: Transform::identity(),
+        line: &GraphicsState::new(),
     };
     let mut backend = SeparationBackend::new();
     backend.paint(&cmd, surface).unwrap();
@@ -310,6 +315,7 @@ fn color_only_intent_paints_nothing() {
         pixmaps: &mut plates,
         inks: &inks,
         base_transform: Transform::identity(),
+        line: &GraphicsState::new(),
     };
     let mut backend = SeparationBackend::new();
     backend.paint(&cmd, surface).unwrap();
@@ -340,6 +346,7 @@ fn assert_backend_matches_inline(
         pixmaps: &mut backend_plates,
         inks,
         base_transform: Transform::identity(),
+        line: &GraphicsState::new(),
     };
     let mut backend = SeparationBackend::new();
     backend.paint(&cmd, surface).unwrap();
@@ -419,6 +426,7 @@ fn all_inks_paints_every_plate_at_same_tint() {
         pixmaps: &mut plates,
         inks: &inks,
         base_transform: Transform::identity(),
+        line: &GraphicsState::new(),
     };
     let mut backend = SeparationBackend::new();
     backend.paint(&cmd, surface).unwrap();
@@ -469,6 +477,7 @@ fn none_inks_paints_no_plates() {
         pixmaps: &mut plates,
         inks: &inks,
         base_transform: Transform::identity(),
+        line: &GraphicsState::new(),
     };
     let mut backend = SeparationBackend::new();
     backend.paint(&cmd, surface).unwrap();

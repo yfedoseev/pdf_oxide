@@ -63,3 +63,27 @@ fn test_the_byte_fast_path_takes_exactly_its_operands() {
     assert_eq!(parse_floats::<2>(b" 10 20 "), Some([10.0, 20.0]));
     assert_eq!(parse_floats_str::<2>(b"9 10 20"), None);
 }
+
+/// The parser reads `J` and `j` in three places: with paths, in a text object
+/// and among any other operators.
+#[test]
+fn test_a_line_style_is_the_same_wherever_it_is_read() {
+    for (written, style) in [("1", 1), ("1.0", 1), ("2", 2), ("-1", 255), ("300", 255)] {
+        let line = format!("{written} J {written} j");
+        for content in [
+            line.clone(),
+            format!("0 0 m {line} 5 5 l S"),
+            format!("BT {line} ET"),
+        ] {
+            let styles: Vec<_> = ops(content.as_bytes())
+                .iter()
+                .filter_map(|op| match op {
+                    Operator::SetLineCap { cap_style } => Some(("J", *cap_style)),
+                    Operator::SetLineJoin { join_style } => Some(("j", *join_style)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(styles, [("J", style), ("j", style)], "{content}");
+        }
+    }
+}

@@ -65,7 +65,7 @@ pub fn set_max_ops_per_stream(limit: Option<usize>) -> Option<usize> {
 /// Current effective operator cap. Reads the override if set; otherwise
 /// returns [`MAX_OPERATORS`]. Internal hot-path helper.
 #[inline]
-fn effective_max_operators() -> usize {
+pub(crate) fn effective_max_operators() -> usize {
     let override_val = MAX_OPERATORS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
     if override_val == 0 {
         MAX_OPERATORS
@@ -1114,12 +1114,12 @@ impl<'a> PathOpReader<'a> {
                                 .map(|f| PathToken::Op(Operator::SetLineWidth { width: f[0] })),
                             b'J' => parse_floats::<1>(operands).map(|f| {
                                 PathToken::Op(Operator::SetLineCap {
-                                    cap_style: f[0] as u8,
+                                    cap_style: line_style(f[0]),
                                 })
                             }),
                             b'j' => parse_floats::<1>(operands).map(|f| {
                                 PathToken::Op(Operator::SetLineJoin {
-                                    join_style: f[0] as u8,
+                                    join_style: line_style(f[0]),
                                 })
                             }),
                             b'M' => parse_floats::<1>(operands)
@@ -4350,13 +4350,13 @@ fn build_operator(name: &str, mut operands: SmallVec<[Object; 6]>) -> Operator {
         "J" => {
             // J operator: integer J
             // 0=butt cap, 1=round cap, 2=projecting square cap
-            let cap_style = get_integer(&operands, 0).unwrap_or(0) as u8;
+            let cap_style = line_style(get_number(&operands, 0).unwrap_or(0.0));
             Operator::SetLineCap { cap_style }
         },
         "j" => {
             // j operator: integer j
             // 0=miter join, 1=round join, 2=bevel join
-            let join_style = get_integer(&operands, 0).unwrap_or(0) as u8;
+            let join_style = line_style(get_number(&operands, 0).unwrap_or(0.0));
             Operator::SetLineJoin { join_style }
         },
         "M" => {
@@ -4523,8 +4523,14 @@ fn get_number(operands: &[Object], index: usize) -> Option<f32> {
     })
 }
 
-fn get_integer(operands: &[Object], index: usize) -> Option<i64> {
-    operands.get(index).and_then(|obj| obj.as_integer())
+/// The style that `J` or `j` names (§8.4.3.3, §8.4.3.4); one out of a byte's
+/// range stays an unknown one.
+fn line_style(number: f32) -> u8 {
+    if (0.0..256.0).contains(&number) {
+        number as u8
+    } else {
+        u8::MAX
+    }
 }
 
 fn get_string(operands: &[Object], index: usize) -> Option<Vec<u8>> {
@@ -6292,14 +6298,14 @@ fn parse_text_operator_fast(input: &[u8]) -> Option<(&[u8], Operator)> {
                     },
                     b"J" => {
                         let cap_style = match &operands[0] {
-                            Some(FastOperand::Number(n)) => *n as u8,
+                            Some(FastOperand::Number(n)) => line_style(*n),
                             _ => 0,
                         };
                         Operator::SetLineCap { cap_style }
                     },
                     b"j" => {
                         let join_style = match &operands[0] {
-                            Some(FastOperand::Number(n)) => *n as u8,
+                            Some(FastOperand::Number(n)) => line_style(*n),
                             _ => 0,
                         };
                         Operator::SetLineJoin { join_style }

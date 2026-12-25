@@ -115,6 +115,7 @@ fn render_options_of(
     render_annotations: Option<bool>,
     jpeg_quality: Option<u8>,
     excluded_layers: Option<Vec<String>>,
+    max_output_pixels: Option<u64>,
 ) -> PyResult<crate::rendering::RenderOptions> {
     use pyo3::exceptions::PyValueError;
     let quality = match jpeg_quality {
@@ -150,7 +151,23 @@ fn render_options_of(
     if let Some(layers) = excluded_layers {
         options.excluded_layers = layers.into_iter().collect();
     }
+    set_pixel_budget(&mut options, max_output_pixels)?;
     Ok(options)
+}
+
+/// Limit the image to `max_output_pixels`, or to the default when not given.
+#[cfg(feature = "rendering")]
+fn set_pixel_budget(
+    options: &mut crate::rendering::RenderOptions,
+    max_output_pixels: Option<u64>,
+) -> PyResult<()> {
+    if let Some(pixels) = max_output_pixels {
+        if pixels == 0 {
+            return Err(PyValueError::new_err("max_output_pixels must be > 0"));
+        }
+        options.max_output_pixels = pixels;
+    }
+    Ok(())
 }
 
 /// The table mode a conversion's `tables` argument names: `"off"`,
@@ -1016,6 +1033,10 @@ impl PyPdfDocument {
     /// - `render_annotations`: toggle for annotation rendering.
     /// - `jpeg_quality`: 1..=100, only applied when `format="jpeg"`.
     /// - `excluded_layers`: list of OCG layer names to hide during rendering.
+    /// - `max_output_pixels`: the most pixels the image may have, 16 million
+    ///   by default; an image that would be larger is made smaller, and
+    ///   `render_page_info` tells its size and scale. A higher limit gives up
+    ///   the bound on memory it sets for a page of enormous size.
     #[pyo3(signature = (
         page,
         dpi=None,
@@ -1025,6 +1046,7 @@ impl PyPdfDocument {
         render_annotations=None,
         jpeg_quality=None,
         excluded_layers=None,
+        max_output_pixels=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn render_page(
@@ -1038,6 +1060,7 @@ impl PyPdfDocument {
         render_annotations: Option<bool>,
         jpeg_quality: Option<u8>,
         excluded_layers: Option<Vec<String>>,
+        max_output_pixels: Option<u64>,
     ) -> PyResult<Vec<u8>> {
         self.ensure_open()?;
         #[cfg(feature = "rendering")]
@@ -1050,6 +1073,7 @@ impl PyPdfDocument {
                 render_annotations,
                 jpeg_quality,
                 excluded_layers,
+                max_output_pixels,
             )?;
 
             let inner = &self.inner;
@@ -1071,6 +1095,7 @@ impl PyPdfDocument {
                 render_annotations,
                 jpeg_quality,
                 excluded_layers,
+                max_output_pixels,
             );
             Err(feature_error("render_page", "Rendering feature not enabled."))
         }
@@ -1092,13 +1117,15 @@ impl PyPdfDocument {
     ///     render_annotations (bool, optional): default True.
     ///     jpeg_quality (int, optional): 1-100, default 85.
     ///     excluded_layers (list[str], optional): OCG layer names to hide.
+    ///     max_output_pixels (int, optional): see `render_page`.
     ///
-    /// Returns: bytes of the rendered image. An earlier report / an earlier report.
+    /// Returns: bytes of the rendered image.
     #[pyo3(signature = (
         page, width, height, *,
         format=None, background=None, transparent=false,
         render_annotations=None, jpeg_quality=None,
         excluded_layers=None,
+        max_output_pixels=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn render_page_fit(
@@ -1112,6 +1139,7 @@ impl PyPdfDocument {
         render_annotations: Option<bool>,
         jpeg_quality: Option<u8>,
         excluded_layers: Option<Vec<String>>,
+        max_output_pixels: Option<u64>,
     ) -> PyResult<Vec<u8>> {
         self.ensure_open()?;
         #[cfg(feature = "rendering")]
@@ -1121,42 +1149,16 @@ impl PyPdfDocument {
             if width == 0 || height == 0 {
                 return Err(PyValueError::new_err("width and height must be > 0"));
             }
-            let quality = match jpeg_quality {
-                Some(q) => {
-                    if !(1..=100).contains(&q) {
-                        return Err(PyValueError::new_err(format!(
-                            "jpeg_quality must be 1-100, got {q}",
-                        )));
-                    }
-                    q
-                },
-                None => 85,
-            };
-
-            let mut options = crate::rendering::RenderOptions::default();
-            if let Some(fmt) = format {
-                if fmt.eq_ignore_ascii_case("jpeg") || fmt.eq_ignore_ascii_case("jpg") {
-                    options = options.as_jpeg(quality);
-                } else if fmt.eq_ignore_ascii_case("png") {
-                    // default — no change
-                } else {
-                    return Err(PyValueError::new_err(format!(
-                        "format must be 'png' or 'jpeg', got {fmt:?}",
-                    )));
-                }
-            }
-            if let Some((r, g, b, a)) = background {
-                options.background = Some([r, g, b, a]);
-            }
-            if transparent {
-                options.background = None;
-            }
-            if let Some(flag) = render_annotations {
-                options.render_annotations = flag;
-            }
-            if let Some(layers) = excluded_layers {
-                options.excluded_layers = layers.into_iter().collect();
-            }
+            let options = render_options_of(
+                Some(crate::rendering::RenderOptions::default().dpi),
+                format,
+                background,
+                transparent,
+                render_annotations,
+                jpeg_quality,
+                excluded_layers,
+                max_output_pixels,
+            )?;
 
             crate::rendering::render_page_fit(&self.inner, page, width, height, &options)
                 .map(|img| img.data)
@@ -1174,6 +1176,7 @@ impl PyPdfDocument {
                 render_annotations,
                 jpeg_quality,
                 excluded_layers,
+                max_output_pixels,
             );
             Err(feature_error("render_page_fit", "Rendering feature not enabled."))
         }
@@ -1195,17 +1198,21 @@ impl PyPdfDocument {
     /// Args:
     ///     page (int): Zero-based page index.
     ///     dpi (int, optional): Resolution (default 150).
-    #[pyo3(signature = (page, dpi=None))]
+    ///     max_output_pixels (int, optional): see `render_page`.
+    #[pyo3(signature = (page, dpi=None, max_output_pixels=None))]
     fn render_pixmap(
         &self,
         py: Python<'_>,
         page: usize,
         dpi: Option<u32>,
+        max_output_pixels: Option<u64>,
     ) -> PyResult<Py<pyo3::PyAny>> {
         self.ensure_open()?;
         #[cfg(feature = "rendering")]
         {
-            let options = crate::rendering::RenderOptions::with_dpi(dpi.unwrap_or(150)).as_raw();
+            let mut options =
+                crate::rendering::RenderOptions::with_dpi(dpi.unwrap_or(150)).as_raw();
+            set_pixel_budget(&mut options, max_output_pixels)?;
             let inner = &self.inner;
             let img = py
                 .detach(move || crate::rendering::render_page(inner, page, &options))
@@ -1218,8 +1225,58 @@ impl PyPdfDocument {
         }
         #[cfg(not(feature = "rendering"))]
         {
-            let _ = (py, page, dpi);
+            let _ = (py, page, dpi, max_output_pixels);
             Err(feature_error("render_pixmap", "Rendering feature not enabled."))
+        }
+    }
+
+    /// The size and scale a render of a page comes out at, without rendering
+    /// it.
+    ///
+    /// ``render_page_info(page, dpi=d)`` is for ``render_page`` (whose
+    /// default is 72 dpi) and ``render_pixmap`` (150) at that resolution;
+    /// with ``fit=(width, height)`` it is for ``render_page_fit``.
+    ///
+    /// Args:
+    ///     page (int): Zero-based page index.
+    ///     dpi (int, optional): Resolution (default 72).
+    ///     fit (tuple[int, int], optional): Target box in pixels; ``dpi`` is
+    ///         then not used.
+    ///     max_output_pixels (int, optional): see `render_page`.
+    ///
+    /// Returns a ``RenderPageInfo`` namedtuple with fields ``width`` and
+    /// ``height`` (int, pixels) and ``scale`` (float, pixels per unit of the
+    /// page's user space, so it includes the page's ``/UserUnit``).
+    #[pyo3(signature = (page, *, dpi=None, fit=None, max_output_pixels=None))]
+    fn render_page_info(
+        &self,
+        py: Python<'_>,
+        page: usize,
+        dpi: Option<u32>,
+        fit: Option<(u32, u32)>,
+        max_output_pixels: Option<u64>,
+    ) -> PyResult<Py<PyAny>> {
+        self.ensure_open()?;
+        #[cfg(feature = "rendering")]
+        {
+            let mut options = crate::rendering::RenderOptions::with_dpi(dpi.unwrap_or(72));
+            set_pixel_budget(&mut options, max_output_pixels)?;
+            let inner = &self.inner;
+            let size = py
+                .detach(move || match fit {
+                    Some((width, height)) => crate::rendering::render_output_size_fit(
+                        inner, page, width, height, &options,
+                    ),
+                    None => crate::rendering::render_output_size(inner, page, &options),
+                })
+                .map_err(|e| py_error("render_page_info", e.to_string(), &e))?;
+            let class = py.import("pdf_oxide")?.getattr("RenderPageInfo")?;
+            Ok(class.call1((size.width, size.height, size.scale))?.into())
+        }
+        #[cfg(not(feature = "rendering"))]
+        {
+            let _ = (py, page, dpi, fit, max_output_pixels);
+            Err(feature_error("render_page_info", "Rendering feature not enabled."))
         }
     }
 
@@ -1986,6 +2043,7 @@ impl PyPdfDocument {
         jpeg_quality=None,
         excluded_layers=None,
         threads=None,
+        max_output_pixels=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn render_pages(
@@ -2001,6 +2059,7 @@ impl PyPdfDocument {
         jpeg_quality: Option<u8>,
         excluded_layers: Option<Vec<String>>,
         threads: Option<usize>,
+        max_output_pixels: Option<u64>,
     ) -> PyResult<Vec<Vec<u8>>> {
         self.ensure_open()?;
         #[cfg(feature = "rendering")]
@@ -2013,6 +2072,7 @@ impl PyPdfDocument {
                 render_annotations,
                 jpeg_quality,
                 excluded_layers,
+                max_output_pixels,
             )?;
             let inner = &self.inner;
             py.detach(move || {
@@ -2035,6 +2095,7 @@ impl PyPdfDocument {
                 jpeg_quality,
                 excluded_layers,
                 threads,
+                max_output_pixels,
             );
             Err(feature_error("render_pages", "Rendering feature not enabled."))
         }
@@ -5158,6 +5219,7 @@ impl PyDocPage {
         render_annotations=None,
         jpeg_quality=None,
         excluded_layers=None,
+        max_output_pixels=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn render(
@@ -5170,6 +5232,7 @@ impl PyDocPage {
         render_annotations: Option<bool>,
         jpeg_quality: Option<u8>,
         excluded_layers: Option<Vec<String>>,
+        max_output_pixels: Option<u64>,
     ) -> PyResult<Vec<u8>> {
         self.doc.borrow(py).render_page(
             py,
@@ -5181,15 +5244,23 @@ impl PyDocPage {
             render_annotations,
             jpeg_quality,
             excluded_layers,
+            max_output_pixels,
         )
     }
 
     /// Render this page as raw premultiplied RGBA8888 pixels.
     /// Delegates to :meth:`PdfDocument.render_pixmap`. See that method for
     /// full documentation.
-    #[pyo3(signature = (dpi=None))]
-    fn render_pixmap(&self, py: Python<'_>, dpi: Option<u32>) -> PyResult<Py<pyo3::PyAny>> {
-        self.doc.borrow(py).render_pixmap(py, self.page_index, dpi)
+    #[pyo3(signature = (dpi=None, max_output_pixels=None))]
+    fn render_pixmap(
+        &self,
+        py: Python<'_>,
+        dpi: Option<u32>,
+        max_output_pixels: Option<u64>,
+    ) -> PyResult<Py<pyo3::PyAny>> {
+        self.doc
+            .borrow(py)
+            .render_pixmap(py, self.page_index, dpi, max_output_pixels)
     }
 
     #[pyo3(signature = (pattern, case_insensitive=false, literal=false, whole_word=false, max_results=100))]
@@ -9130,7 +9201,7 @@ impl PyFluentPageBuilder {
                     }
                     let mut st = page.streaming_table(cfg);
                     for row in rows {
-                        let _ = st.push_row(|r| {
+                        st.push_row(|r| {
                             for (text, span) in row {
                                 if span > 1 {
                                     r.span_cell(text, span);
@@ -9138,7 +9209,8 @@ impl PyFluentPageBuilder {
                                     r.cell(text);
                                 }
                             }
-                        });
+                        })
+                        .map_err(|e| py_error("done", e.to_string(), &e))?;
                     }
                     st.finish()
                 },

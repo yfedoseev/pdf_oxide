@@ -20,6 +20,7 @@ pub mod font_scrub;
 pub mod image_prune;
 pub mod options;
 pub mod overlay;
+mod painted_path;
 pub mod path_prune;
 pub mod region;
 pub mod sanitize;

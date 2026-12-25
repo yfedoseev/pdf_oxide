@@ -20,7 +20,8 @@ ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = re.compile(
     r"(^|/)(Cargo\.toml|pyproject\.toml|requirements[^/]*\.txt|go\.mod|package\.json|Gemfile|[^/]+\.gemspec|"
     r"pom\.xml|build\.gradle(\.kts)?|pubspec\.yaml|composer\.json|mix\.exs|Package\.swift|build\.sbt|"
-    r"Project\.toml|DESCRIPTION|deps\.edn|project\.clj|[^/]+\.csproj|build\.zig\.zon|conanfile\.py|[^/]+\.podspec)$"
+    r"Project\.toml|DESCRIPTION|deps\.edn|project\.clj|[^/]+\.csproj|build\.zig\.zon|conanfile\.py|"
+    r"rust-toolchain(\.toml)?|[^/]+\.podspec)$"
 )
 
 # (path pattern, kind, detail): kind is "dependabot" (detail = (ecosystem,
@@ -30,6 +31,7 @@ RULES = [
     (r"Cargo\.toml", "dependabot", ("cargo", "/")),
     (r"pdf_oxide_(cli|jni|mcp)/Cargo\.toml", "dependabot", ("cargo", "/")),  # workspace members
     (r"fuzz/Cargo\.toml", "dependabot", ("cargo", "/fuzz")),  # its own workspace and lockfile
+    (r"rust-toolchain\.toml", "dependabot", ("rust-toolchain", "/")),
     (r"pyproject\.toml", "dependabot", ("pip", "/")),
     (r"scripts/requirements\.txt", "dependabot", ("pip", "/scripts")),
     (r"go/go\.mod", "dependabot", ("gomod", "/go")),

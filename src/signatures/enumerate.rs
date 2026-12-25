@@ -69,7 +69,9 @@ fn leaves_out_only_a_hex_string(doc: &PdfDocument, byte_range: &[i64]) -> Result
     let &[_, start, end, _] = byte_range else {
         return Ok(false);
     };
-    let (Ok(start), Ok(length)) = (u64::try_from(start), usize::try_from(end - start)) else {
+    let (Ok(start), Ok(length)) =
+        (u64::try_from(start), usize::try_from(end.saturating_sub(start)))
+    else {
         return Ok(false);
     };
     let gap = doc.read_source_range(start, length)?;

@@ -221,3 +221,76 @@ fn test_xfa_option() {
     assert_eq!(option.text, "Display Text");
     assert_eq!(option.value, "actual_value");
 }
+
+/// The path of a table's cell is far longer than the cell.
+#[test]
+fn test_a_table_of_many_short_cells_is_read_whole() {
+    let cells: String = ('a'..='j').map(|c| format!("<{c}>1</{c}>")).collect();
+    let rows = format!("<Row1>{cells}</Row1>").repeat(2_000);
+    let datasets = format!(
+        "<xfa:datasets xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><xfa:data>\
+         <topmostSubform><Page1><SectionB><LineItems><Table1>{rows}</Table1></LineItems>\
+         </SectionB></Page1></topmostSubform></xfa:data></xfa:datasets>"
+    );
+    let mut parser = XfaParser::new();
+    parser.parse_datasets(&datasets).unwrap();
+    assert_eq!(parser.form.dataset_values.len(), 20_000);
+}
+
+/// Each field carries the names of all it stands in, so a long one costs its
+/// length once per field: a megabyte of XML asked for gigabytes.
+#[test]
+fn test_a_long_name_carried_by_many_fields_is_refused() {
+    let name = "n".repeat(1 << 20);
+    let template = |fields: String| {
+        format!("<template><subform name=\"{name}\">{fields}</subform></template>")
+    };
+    let too_large = "Invalid PDF: the form data's fields are larger than its size allows";
+    for field in [
+        "<field name=\"a\"></field>",
+        "<exclGroup name=\"a\"></exclGroup>",
+    ] {
+        let mut parser = XfaParser::new();
+        assert!(parser.parse_template(&template(field.repeat(9))).is_ok(), "{field}");
+        let refused = parser.parse_template(&template(field.repeat(100)));
+        let refused = refused.unwrap_err().to_string();
+        assert_eq!(refused, too_large);
+    }
+    let datasets = |rows: usize| {
+        let rows = "<a>1</a>".repeat(rows);
+        format!("<datasets><data><{name}>{rows}</{name}></data></datasets>")
+    };
+    let mut parser = XfaParser::new();
+    assert!(parser.parse_datasets(&datasets(9)).is_ok());
+    let refused = parser
+        .parse_datasets(&datasets(100))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(refused, too_large);
+}
+
+/// Elements nest up to 256 deep; past that the packet is refused.
+#[test]
+fn test_elements_nest_up_to_the_limit() {
+    let nested = |depth: usize| {
+        let inner = depth - 1;
+        format!("<template>{}{}</template>", "<area>".repeat(inner), "</area>".repeat(inner))
+    };
+    assert!(XfaParser::new().parse_template(&nested(256)).is_ok());
+    let refused = XfaParser::new().parse_template(&nested(257)).unwrap_err();
+    assert_eq!(refused.to_string(), "Invalid PDF: XFA elements nest too deeply");
+}
+
+/// Of several values a name could mean, the smallest binding's is taken,
+/// whatever order they come in.
+#[test]
+fn test_a_name_means_the_smallest_binding_that_ends_in_it() {
+    let values: HashMap<String, String> = ["c[0].x[0]", "a[0].x[0]", "b[0].x[0]", "a[0].b.y[0]"]
+        .into_iter()
+        .map(|binding| (binding.to_string(), format!("of {binding}")))
+        .collect();
+    let by_name = values_by_name(&values);
+    assert_eq!(by_name["x[0]"].1, "of a[0].x[0]");
+    assert_eq!(by_name["y[0]"].1, "of a[0].b.y[0]");
+    assert_eq!(by_name["b.y[0]"].1, "of a[0].b.y[0]");
+}

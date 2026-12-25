@@ -1,3 +1,3 @@
-url: https://github.com/yfedoseev/pdf_oxide/releases/download/v0.3.81/pdf_oxide-rsrc.tar.xz
+url: https://github.com/yfedoseev/pdf_oxide/releases/download/v0.3.82/pdf_oxide-rsrc.tar.xz
 sha256: SET-BY-RELEASE
 rust-version: 1.88

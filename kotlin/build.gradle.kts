@@ -9,7 +9,7 @@
 // taken from a classifier jar, or the `-Dfyi.oxide.pdf.lib.path=<file>` /
 // `-Dfyi.oxide.pdf.use.systemlib=true` overrides.
 plugins {
-    kotlin("jvm") version "2.4.21"
+    kotlin("jvm") version "2.5.0"
     `java-library`
     id("io.gitlab.arturbosch.detekt") version "1.23.8"
     // Publishing to Maven Central via the post-OSSRH Sonatype Central Portal
@@ -18,7 +18,7 @@ plugins {
 }
 
 group = "fyi.oxide"
-version = "0.3.81"
+version = "0.3.82"
 
 repositories {
     // mavenLocal first so a freshly `mvn install`-ed Java artifact (dev/CI)
@@ -42,11 +42,20 @@ detekt {
 dependencies {
     // The Java binding owns the JNI bridge; we re-export its types (api scope)
     // so Kotlin callers `import fyi.oxide.pdf.*` and get them transitively.
-    api("fyi.oxide:pdf-oxide:0.3.81")
+    api("fyi.oxide:pdf-oxide:0.3.82")
     testImplementation(kotlin("test"))
 }
 
-kotlin { jvmToolchain(17) }
+kotlin {
+    jvmToolchain(17)
+    // A Kotlin compiler reads libraries of its own version and of the next
+    // one: the jar stays usable with 2.3, and brings no newer standard library.
+    coreLibrariesVersion = "2.4.21"
+    compilerOptions {
+        languageVersion = org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_4
+        apiVersion = org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_4
+    }
+}
 
 // Resolve the JNI cdylib (built from the `pdf_oxide_jni` crate) for the Java
 // NativeLoader. Override with -DPDF_OXIDE_JNI_LIB=<full path to the .so/.dylib>.

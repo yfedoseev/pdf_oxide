@@ -393,3 +393,22 @@ fn synthetic_flatten_embeds_emoji() {
         "emoji value must embed a glyph-capable font when flattened"
     );
 }
+
+/// The part of a value that needs no fallback font is written in the codes of
+/// the `/DA` font, one byte per character, not in UTF-8 (§9.10.2).
+#[cfg(feature = "cjk-form-fonts")]
+#[test]
+fn test_accented_letters_beside_cjk_text_are_flattened_as_they_were_set() {
+    let form = String::from_utf8_lossy(&form_with_empty_ap("full_name")).into_owned();
+    // `/DR` gives the font an encoding that has the accented letters.
+    let form = form
+        .replace("/BaseFont /Helvetica >>", "/BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+    let mut editor = DocumentEditor::from_bytes(form.into_bytes()).unwrap();
+    let value = FormFieldValue::Text("Café (ü) 山田".into());
+    editor.set_form_field_value("full_name", value).unwrap();
+    editor.flatten_forms().unwrap();
+    let document = PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
+    let chars = document.extract_chars(0).unwrap();
+    let drawn: String = chars.iter().map(|c| c.char).collect();
+    assert_eq!(drawn, "Café (ü) 山田");
+}

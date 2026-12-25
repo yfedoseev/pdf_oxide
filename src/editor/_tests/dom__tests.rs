@@ -2457,32 +2457,29 @@ fn test_find_in_region_recursive() {
     assert!(results.iter().any(|e| e.is_text()));
 }
 
-#[test]
-fn test_annotation_wrapper_set_contents_on_write_only() {
-    // Setting contents on a write-only wrapper (no original) should be a no-op
+/// A link this session adds, not read from the document.
+fn added_link() -> AnnotationWrapper {
     let link = LinkAnnotation::uri(Rect::new(0.0, 0.0, 50.0, 12.0), "https://example.com");
-    let mut wrapper = AnnotationWrapper::from_write(link);
+    AnnotationWrapper::from_write(link)
+}
+
+#[test]
+fn test_a_link_added_takes_no_contents() {
+    let mut wrapper = added_link();
     wrapper.set_contents("test");
-    // contents() returns None because there's no original
     assert!(wrapper.contents().is_none());
 }
 
 #[test]
-fn test_annotation_wrapper_set_rect_on_write_only() {
-    let link = LinkAnnotation::uri(Rect::new(0.0, 0.0, 50.0, 12.0), "https://example.com");
-    let mut wrapper = AnnotationWrapper::from_write(link);
+fn test_an_added_annotation_takes_a_new_rectangle() {
+    let mut wrapper = added_link();
     wrapper.set_rect(Rect::new(10.0, 20.0, 30.0, 40.0));
-    // The rect should come from the writer annotation, not the non-existent original
-    let rect = wrapper.rect();
-    // Since set_rect modifies original (which is None), the rect comes from writer
-    assert_eq!(rect.x, 0.0); // unchanged writer rect
+    assert_eq!(wrapper.rect(), Rect::new(10.0, 20.0, 30.0, 40.0));
 }
 
 #[test]
-fn test_annotation_wrapper_set_color_on_write_only() {
-    let link = LinkAnnotation::uri(Rect::new(0.0, 0.0, 50.0, 12.0), "https://example.com");
-    let mut wrapper = AnnotationWrapper::from_write(link);
+fn test_an_added_annotation_takes_a_new_colour() {
+    let mut wrapper = added_link();
     wrapper.set_color(0.5, 0.5, 0.5);
-    // color() only reads from original, which is None
-    assert!(wrapper.color().is_none());
+    assert_eq!(wrapper.color(), Some((0.5, 0.5, 0.5)));
 }

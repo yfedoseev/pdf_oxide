@@ -844,12 +844,15 @@ impl AnnotationWrapper {
         if let Some(ref original) = self.original {
             original.contents.as_deref()
         } else {
-            None
+            self.writer_annotation.as_ref().and_then(|a| a.contents())
         }
     }
 
     /// Get the annotation color as RGB (0.0-1.0 for each component).
     pub fn color(&self) -> Option<(f32, f32, f32)> {
+        if let Some(ref annotation) = self.writer_annotation {
+            return annotation.color();
+        }
         if let Some(ref original) = self.original {
             if let Some(ref color) = original.color {
                 if color.len() >= 3 {
@@ -881,15 +884,23 @@ impl AnnotationWrapper {
     }
 
     /// Set the contents/text of the annotation.
+    ///
+    /// A new annotation of a kind that is written without contents, a link or
+    /// a popup, stays as it is, and a warning is logged.
     pub fn set_contents(&mut self, text: impl Into<String>) {
         if let Some(ref mut original) = self.original {
             original.contents = Some(text.into());
             self.edits.contents = true;
             self.modified = true;
+        } else {
+            self.edit_new("contents", |annotation| annotation.set_contents(text.into()));
         }
     }
 
     /// Set the rectangle bounds of the annotation.
+    ///
+    /// The points of a new annotation (a line's ends, the strokes of an ink
+    /// annotation, the quadrilaterals of a marked text) move with it.
     pub fn set_rect(&mut self, rect: Rect) {
         if let Some(ref mut original) = self.original {
             original.rect = Some([
@@ -900,24 +911,48 @@ impl AnnotationWrapper {
             ]);
             self.edits.rect = true;
             self.modified = true;
+        } else {
+            self.edit_new("rectangle", |annotation| {
+                annotation.set_rect(rect);
+                true
+            });
         }
     }
 
     /// Set the color of the annotation (RGB, 0.0-1.0).
+    ///
+    /// A new annotation of a kind that is written without a colour, such as a
+    /// stamp or a popup, stays as it is, and a warning is logged.
     pub fn set_color(&mut self, r: f32, g: f32, b: f32) {
         if let Some(ref mut original) = self.original {
             original.color = Some(vec![r as f64, g as f64, b as f64]);
             self.edits.color = true;
             self.modified = true;
+        } else {
+            self.edit_new("colour", |annotation| annotation.set_color(Some((r, g, b))));
         }
     }
 
     /// Remove the colour of the annotation: the saved dictionary has no `/C`.
+    ///
+    /// A new watermark, whose text needs a colour, keeps it, as the kinds that
+    /// [`Self::set_color`] leaves alone stay as they are.
     pub fn clear_color(&mut self) {
         if let Some(ref mut original) = self.original {
             original.color = None;
             self.edits.color = true;
             self.modified = true;
+        } else {
+            self.edit_new("colour", |annotation| annotation.set_color(None));
+        }
+    }
+
+    /// Change the `property` of an annotation not saved yet.
+    fn edit_new(&mut self, property: &str, edit: impl FnOnce(&mut WriteAnnotation) -> bool) {
+        if !self.writer_annotation.as_mut().is_some_and(edit) {
+            log::warn!(
+                "the {property} of this new annotation cannot be set as asked; left as it is"
+            );
         }
     }
 

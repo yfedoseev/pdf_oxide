@@ -5,6 +5,9 @@
 //! dictionary that omits it was read with a 128-bit key, so the file key
 //! derived from the empty user password did not authenticate and nothing
 //! decrypted.
+//!
+//! The key of version 1 always has 40 bits (Algorithm 2, step i), whatever
+//! `/Length` a file gives beside it: with it, the right password was refused.
 #![cfg(legacy_crypto)]
 
 use md5::{Digest, Md5};
@@ -47,19 +50,21 @@ fn hex(bytes: &[u8]) -> String {
 /// A one-page file encrypted with RC4 at `/V 2 /R 3`, the key `key_bytes`
 /// long; `/Length` is written only when `length_entry` is set.
 fn encrypted(key_bytes: usize, length_entry: bool) -> Vec<u8> {
+    let length = length_entry.then_some(key_bytes * 8);
+    encrypted_as(2, 3, key_bytes, length)
+}
+
+/// As [`encrypted`], for a `/V` and `/R` and any `/Length` in bits.
+fn encrypted_as(version: u32, revision: u32, key_bytes: usize, length: Option<usize>) -> Vec<u8> {
     let file_id = b"0123456789abcdef";
     let permissions = -4i32;
-    let owner = compute_owner_password_hash(b"owner", b"", 3, key_bytes).unwrap();
-    let key =
-        compute_encryption_key(b"", &owner, permissions, file_id, 3, key_bytes, true).unwrap();
-    let user = compute_user_password_hash(&key, file_id, 3).unwrap();
+    let owner = compute_owner_password_hash(b"owner", b"", revision, key_bytes).unwrap();
+    let key = compute_encryption_key(b"", &owner, permissions, file_id, revision, key_bytes, true)
+        .unwrap();
+    let user = compute_user_password_hash(&key, file_id, revision).unwrap();
 
     let content = rc4(&object_key(&key, 4), b"BT /F1 24 Tf 72 700 Td (Forty bits) Tj ET");
-    let length = if length_entry {
-        format!(" /Length {}", key_bytes * 8)
-    } else {
-        String::new()
-    };
+    let length = length.map_or(String::new(), |bits| format!(" /Length {bits}"));
     let mut objects: Vec<Vec<u8>> = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
@@ -74,7 +79,7 @@ fn encrypted(key_bytes: usize, length_entry: bool) -> Vec<u8> {
     objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
     objects.push(
         format!(
-            "<< /Filter /Standard /V 2 /R 3{length} /O <{}> /U <{}> /P {permissions} >>",
+            "<< /Filter /Standard /V {version} /R {revision}{length} /O <{}> /U <{}> /P {permissions} >>",
             hex(&owner),
             hex(&user)
         )
@@ -110,19 +115,28 @@ fn encrypted(key_bytes: usize, length_entry: bool) -> Vec<u8> {
 fn test_v2_without_length_decrypts_with_a_40_bit_key() {
     let doc = PdfDocument::from_bytes(encrypted(5, false)).unwrap();
     let text = doc.extract_text(0).unwrap();
-    assert!(text.contains("Forty bits"), "{text:?}");
+    assert_eq!(text.trim(), "Forty bits");
 }
 
 #[test]
 fn test_v2_with_an_explicit_128_bit_length_still_decrypts() {
     let doc = PdfDocument::from_bytes(encrypted(16, true)).unwrap();
     let text = doc.extract_text(0).unwrap();
-    assert!(text.contains("Forty bits"), "{text:?}");
+    assert_eq!(text.trim(), "Forty bits");
 }
 
 #[test]
 fn test_v2_with_an_explicit_40_bit_length_decrypts() {
     let doc = PdfDocument::from_bytes(encrypted(5, true)).unwrap();
     let text = doc.extract_text(0).unwrap();
-    assert!(text.contains("Forty bits"), "{text:?}");
+    assert_eq!(text.trim(), "Forty bits");
+}
+
+#[test]
+fn test_v1_has_a_40_bit_key_whatever_length_says() {
+    for (revision, length) in [(2, Some(128)), (2, Some(40)), (2, None), (3, Some(128))] {
+        let doc = PdfDocument::from_bytes(encrypted_as(1, revision, 5, length)).unwrap();
+        let text = doc.extract_text(0).unwrap();
+        assert_eq!(text.trim(), "Forty bits", "/R {revision} {length:?}");
+    }
 }

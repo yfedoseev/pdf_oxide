@@ -54,7 +54,7 @@ pub use ink_limit::{
     TacMap, TacReport,
 };
 pub use page_renderer::{
-    ImageFormat, PageRenderer, RenderIntent, RenderOptions, RenderedImage,
+    ImageFormat, OutputSize, PageRenderer, RenderIntent, RenderOptions, RenderedImage,
     DEFAULT_MAX_OUTPUT_PIXELS,
 };
 pub use separation_renderer::{render_separation, render_separations, SeparationPlate};
@@ -776,6 +776,44 @@ pub fn render_page_fit(
     fit_h_px: u32,
     options: &RenderOptions,
 ) -> Result<RenderedImage> {
+    let fitted = fit_options(doc, page_num, fit_w_px, fit_h_px, options)?;
+    render_page(doc, page_num, &fitted)
+}
+
+/// The size [`render_page`] gives the page's image with `options`, without
+/// rendering it.
+///
+/// [`RenderOptions::max_output_pixels`] makes an image that would be larger
+/// smaller instead of failing; `scale` says what it was made at, for whoever
+/// maps pixels back to the page.
+pub fn render_output_size(
+    doc: &crate::document::PdfDocument,
+    page_num: usize,
+    options: &RenderOptions,
+) -> Result<OutputSize> {
+    PageRenderer::new(options.clone()).output_size(doc, page_num)
+}
+
+/// [`render_output_size`] for [`render_page_fit`].
+pub fn render_output_size_fit(
+    doc: &crate::document::PdfDocument,
+    page_num: usize,
+    fit_w_px: u32,
+    fit_h_px: u32,
+    options: &RenderOptions,
+) -> Result<OutputSize> {
+    let fitted = fit_options(doc, page_num, fit_w_px, fit_h_px, options)?;
+    render_output_size(doc, page_num, &fitted)
+}
+
+/// `options` with the scale at which the page fits the box.
+fn fit_options(
+    doc: &crate::document::PdfDocument,
+    page_num: usize,
+    fit_w_px: u32,
+    fit_h_px: u32,
+    options: &RenderOptions,
+) -> Result<RenderOptions> {
     if fit_w_px == 0 || fit_h_px == 0 {
         return Err(crate::Error::InvalidPdf("fit width/height must be positive".into()));
     }
@@ -791,7 +829,7 @@ pub fn render_page_fit(
     let scale = (fit_w_px as f32 / page_w_pt).min(fit_h_px as f32 / page_h_pt);
     let mut opts = options.clone();
     opts.scale_override = Some(scale);
-    render_page(doc, page_num, &opts)
+    Ok(opts)
 }
 
 /// Create a flattened PDF where each page is rendered as an image.

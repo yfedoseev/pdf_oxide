@@ -60,7 +60,9 @@ impl StreamDecoder for Jbig2Decoder {
 /// as they are well formed. A region must fit the budget every other image
 /// buffer is held to, and may not be far larger than the page it is drawn on.
 /// Encoders do round a region up to a byte or a strip, so it is refused only
-/// past both [`REGION_FREE_AREA`] and four times the page.
+/// past both [`REGION_FREE_AREA`] and four times the page. The same goes for
+/// the grid of a halftone region (§7.4.5.1.2) and for the bitmap a pattern
+/// dictionary (§7.4.4.1) holds its patterns in, side by side.
 ///
 /// A region that does not fit ends the stream there, and the regions before it
 /// are kept, as for any region that fails to decode; with none before it there
@@ -77,7 +79,8 @@ pub(crate) fn decodable_part(data: &[u8]) -> Result<&[u8]> {
     let mut at = 0usize;
     let mut page_area: Option<u64> = None;
     let mut drawn = false;
-    // A segment that cannot be read is left to the decoder to report.
+    let mut total = 0u64;
+    // A segment that  cannot be read is left to the decoder to report.
     while let Some((kind, body, length)) = segment_header(data, at) {
         // The page information segment (§7.4.8) gives the page bitmap's size;
         // a height of 0xFFFFFFFF is a page of unknown height (striped).
@@ -97,9 +100,23 @@ pub(crate) fn decodable_part(data: &[u8]) -> Result<&[u8]> {
         } else {
             (length as usize, None)
         };
-        if matches!(kind, 4 | 6 | 7 | 20 | 22 | 23 | 36 | 38 | 39 | 40 | 42 | 43) {
-            if let (Some(w), Some(h)) = (be32(body), rows.or_else(|| be32(body + 4))) {
-                if let Err(refused) = check_region(w, h, page_area) {
+        let is_region = matches!(kind, 4 | 6 | 7 | 20 | 22 | 23 | 36 | 38 | 39 | 40 | 42 | 43);
+        // The size of the grid follows the region's own fields (17 bytes) and
+        // the halftone flags.
+        let inner = match kind {
+            20 | 22 | 23 => be32(body + 18).zip(be32(body + 22)),
+            16 => pattern_bitmap(data, body),
+            _ => None,
+        };
+        let region = is_region
+            .then(|| be32(body).zip(rows.or_else(|| be32(body + 4))))
+            .flatten();
+        if is_region || inner.is_some() {
+            for (w, h) in region.into_iter().chain(inner) {
+                total += u64::from(w) * u64::from(h);
+                if let Err(refused) =
+                    check_region(w, h, page_area).and_then(|()| check_total(total))
+                {
                     if !drawn {
                         return Err(refused);
                     }
@@ -108,7 +125,7 @@ pub(crate) fn decodable_part(data: &[u8]) -> Result<&[u8]> {
                 }
             }
             // The other kinds are intermediate: kept for a later segment.
-            drawn |= !matches!(kind, 4 | 20 | 36 | 40);
+            drawn |= is_region && !matches!(kind, 4 | 20 | 36 | 40);
         }
         at = match body.checked_add(length) {
             Some(next) => next,
@@ -116,6 +133,17 @@ pub(crate) fn decodable_part(data: &[u8]) -> Result<&[u8]> {
         };
     }
     Ok(data)
+}
+
+/// The width and height of the bitmap that holds the patterns of the pattern
+/// dictionary segment at `body` (§7.4.4.1, §6.7.5): flags, the width and
+/// height of a pattern, and the number of the last one.
+fn pattern_bitmap(data: &[u8], body: usize) -> Option<(u32, u32)> {
+    let &[_, width, height, a, b, c, d] = data.get(body..body.checked_add(7)?)? else {
+        return None;
+    };
+    let count = u32::from_be_bytes([a, b, c, d]).saturating_add(1);
+    Some((count.saturating_mul(u32::from(width)), u32::from(height)))
 }
 
 /// A region up to this many pixels (a letter page is 8.4 million at 300 dpi)
@@ -131,6 +159,40 @@ fn check_region(w: u32, h: u32, page_area: Option<u64>) -> Result<()> {
         )),
         _ => Ok(()),
     }
+}
+
+/// The most work one image may ask the decoder for, its own segments and those
+/// it shares with others together. The decoder asks whether to go on about once
+/// for each 65,536 pixels it decodes or 16,384 words of 32 pixels it copies: this
+/// is a gigapixel at least, eight letter pages at 1200 dpi. In fax-coded data it
+/// asks for each row, however short.
+#[cfg(feature = "rendering")]
+const MAX_WORK: u32 = 1 << 15;
+
+/// The rows of an image past which no more work is allowed for them: a strip
+/// chart of 12 metres at 200 dpi.
+#[cfg(feature = "rendering")]
+const MAX_ROWS_COUNTED: u32 = 100_000;
+
+/// Ends the decoding of an image of `rows` rows past [`MAX_WORK`]. A few bytes can name the
+/// same large pattern, symbol or region over and over, each within the limits
+/// of [`decodable_part`].
+#[cfg(feature = "rendering")]
+pub(crate) fn work_limit(rows: u32) -> hayro_jbig2::CancelHandle {
+    let most = MAX_WORK + rows.min(MAX_ROWS_COUNTED);
+    let asked = std::sync::atomic::AtomicU32::new(0);
+    hayro_jbig2::CancelHandle::new(move || {
+        asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= most
+    })
+}
+
+/// All the regions of a stream together are held to the pixels that eight of
+/// the largest images have.
+fn check_total(pixels: u64) -> Result<()> {
+    if pixels <= 8 * crate::limits::MAX_SAMPLE_BUFFER_BYTES as u64 {
+        return Ok(());
+    }
+    Err(Error::Decode(format!("JBIG2 regions of {pixels} pixels in all are too many")))
 }
 
 /// The type, data offset and data length of the segment at `at` (§7.2).

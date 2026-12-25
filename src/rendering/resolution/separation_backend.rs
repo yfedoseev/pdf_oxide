@@ -46,9 +46,10 @@ use std::sync::Arc;
 
 use tiny_skia::{FillRule, Mask, Pixmap, Transform};
 
-use crate::content::graphics_state::Matrix;
+use crate::content::graphics_state::{GraphicsState, Matrix};
 use crate::error::Result;
-use crate::rendering::{guarded_fill_path, guarded_stroke_path};
+use crate::rendering::guarded_fill_path;
+use crate::rendering::separation_renderer::stroke_separation;
 
 use super::backend::PaintBackend;
 use super::ink::{InkAction, InkRouter};
@@ -69,6 +70,8 @@ pub(crate) struct SeparationSurface<'a> {
     /// the operator walker imposes (Form XObject `/Matrix`, etc.). The
     /// command's own `ctm` is *post*-composed onto this when painting.
     pub(crate) base_transform: Transform,
+    /// The graphics state a stroke takes its width, caps, joins and dash from.
+    pub(crate) line: &'a GraphicsState,
 }
 
 /// Per-plate paint backend driven by [`super::ResolutionPipeline`] output.
@@ -149,11 +152,11 @@ impl PaintBackend for SeparationBackend {
         // info it needs — so one default state serves every plate.
         let gs = crate::content::graphics_state::GraphicsState::new();
         let bbox = match &cmd.kind {
-            // A stroke here is drawn with the default stroke (`paint_one_plate`).
             PaintKind::Path { path, .. } => crate::rendering::separation_renderer::paint_box(
                 path,
                 combine_transforms(surface.base_transform, &cmd.ctm),
-                matches!(cmd.side, PaintSide::Stroke).then_some((1.0, 4.0)),
+                matches!(cmd.side, PaintSide::Stroke)
+                    .then_some((surface.line.line_width, surface.line.miter_limit)),
             ),
             _ => None,
         };
@@ -168,7 +171,7 @@ impl PaintBackend for SeparationBackend {
                 continue;
             }
             let pixmap = &mut surface.pixmaps[plate_idx];
-            paint_one_plate(pixmap, cmd, surface.base_transform, tint, shared_clip);
+            paint_one_plate(pixmap, cmd, surface.base_transform, surface.line, tint, shared_clip);
         }
         Ok(())
     }
@@ -180,6 +183,7 @@ fn paint_one_plate(
     pixmap: &mut Pixmap,
     cmd: &ResolvedPaintCmd,
     base_transform: Transform,
+    line: &GraphicsState,
     tint: f32,
     clip: Option<&Mask>,
 ) {
@@ -188,16 +192,7 @@ fn paint_one_plate(
         PaintKind::Path { path, fill_rule } => match cmd.side {
             PaintSide::Fill => fill_plate(pixmap, path, transform, tint, fill_rule, clip),
             PaintSide::Stroke => {
-                // Stroke parameters (line width, cap, join, miter, dash) are
-                // not carried in the resolved command yet — wave 5 stays
-                // RGBA-side. Until those land on the pipeline, the stroke
-                // is rendered with default tiny_skia stroke settings; the
-                // tint and geometry are still correct, the stroke style is
-                // the gap. This is the same scope boundary as the inline
-                // separation renderer's stroke handling — it pulls those
-                // fields off `gs` directly. See follow-up branch.
-                let stroke = tiny_skia::Stroke::default();
-                stroke_plate(pixmap, path, transform, &stroke, tint, clip);
+                stroke_separation(pixmap, path, transform, line, tint, clip);
             },
         },
         // ColorOnly intents are colour-resolution-only — there is no
@@ -247,37 +242,6 @@ fn fill_plate(
         return;
     }
     guarded_fill_path(pixmap, path, &paint, fill_rule, transform, clip);
-}
-
-/// Stroke a path into a single plate with the given tint value.
-///
-/// Mirrors `super::super::separation_renderer::stroke_separation` for the
-/// tint encoding; the stroke parameters come from the caller (the resolved
-/// command does not yet carry them — see [`paint_one_plate`]).
-fn stroke_plate(
-    pixmap: &mut Pixmap,
-    path: &tiny_skia::Path,
-    transform: Transform,
-    stroke: &tiny_skia::Stroke,
-    tint: f32,
-    clip: Option<&Mask>,
-) {
-    let gray = (tint.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let color = tiny_skia::Color::from_rgba8(gray, gray, gray, 255);
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color(color);
-    paint.anti_alias = true;
-    let reach = stroke.width.abs().max(1.0)
-        * stroke.miter_limit.max(1.0)
-        * crate::rendering::device_stretch(transform);
-    if gray == 0
-        && crate::rendering::separation_renderer::plate_has_no_ink_under(
-            pixmap, path, transform, reach,
-        )
-    {
-        return;
-    }
-    guarded_stroke_path(pixmap, path, &paint, stroke, transform, clip, false);
 }
 
 /// Compose a base device transform with a PDF CTM. Matches the

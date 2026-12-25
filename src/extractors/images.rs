@@ -688,6 +688,36 @@ impl PdfImage {
             .unwrap_or(img)
     }
 
+    /// The samples of an image that is a JPEG, with no conversion through its
+    /// colour space.
+    #[cfg(feature = "rendering")]
+    pub(crate) fn jpeg_samples(&self) -> Result<JpegSamples> {
+        let ImageData::Jpeg(jpeg) = &self.data else {
+            return Err(Error::Image("not a JPEG".to_string()));
+        };
+        let components = jpeg_components(jpeg)?;
+        let (samples, carried) = jpeg_samples_on_grid(jpeg, components, (self.width, self.height))?;
+        Ok(JpegSamples {
+            samples,
+            components,
+            carried,
+        })
+    }
+
+    /// The one-bit samples of a fax-coded image as 0 or 255, its `/Decode`
+    /// applied (§7.4.6, §8.9.5.2); `None` when it is not fax-coded.
+    #[cfg(feature = "rendering")]
+    pub(crate) fn ccitt_samples(&self) -> Option<Result<Vec<u8>>> {
+        let (Some(params), ImageData::Raw { pixels, .. }) = (&self.ccitt_params, &self.data) else {
+            return None;
+        };
+        Some(
+            ccitt_bilevel::decompress_ccitt(pixels, params).and_then(|rows| {
+                ccitt_bilevel::bilevel_to_grayscale(&rows, self.width, self.height)
+            }),
+        )
+    }
+
     /// `to_dynamic_image` before the colour-space conversion of Lab samples.
     fn decode_to_dynamic_image(&self) -> Result<image::DynamicImage> {
         match &self.data {
@@ -1063,13 +1093,6 @@ fn palette_under_decode(
     Some(out)
 }
 
-/// `data` padded with zero bytes to the `height` rows of `width` samples of
-/// `ncomp` components at `bpc` bits that the image declares, with a warning.
-/// Left as it is when it is long enough, at a depth the spec does not define,
-/// when the declared size is past the decode limit, or when the data is less
-/// than a 1024th of it — the most a Deflate stream can expand — so a stream
-/// of a few bytes cannot claim a buffer of hundreds of megabytes. The length
-/// checks downstream then reject it as before.
 /// The bytes of one stored row of samples (ISO 32000-1:2008 §8.9.3): `width` x
 /// `ncomp` components x `bpc` bits, padded to a whole byte; `u32::MAX` past it.
 fn stored_row_bytes(width: u32, ncomp: usize, bpc: u8) -> u32 {
@@ -1079,6 +1102,13 @@ fn stored_row_bytes(width: u32, ncomp: usize, bpc: u8) -> u32 {
     u32::try_from(bits.div_ceil(8)).unwrap_or(u32::MAX)
 }
 
+/// `data` padded with zero bytes to the `height` rows of `width` samples of
+/// `ncomp` components at `bpc` bits that the image declares, with a warning.
+/// Left as it is when it is long enough, at a depth the spec does not define,
+/// when the declared size is past the decode limit, or when the data is less
+/// than a 1024th of it — the most a Deflate stream can expand — so a stream
+/// of a few bytes cannot claim a buffer of hundreds of megabytes. The length
+/// checks downstream then reject it as before.
 fn pad_short_samples(mut data: Vec<u8>, width: u32, height: u32, ncomp: usize, bpc: u8) -> Vec<u8> {
     if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
         return data;
@@ -1390,7 +1420,7 @@ fn samples_to_decoded_bytes(
     // displaced one padding gives.
     //
     // Refusing was also what bounded this allocation, so bound it directly:
-    // the same 256 MiB ceiling `expand_indexed_to_rgb_with_transform` uses.
+    // the same 256 MiB ceiling `expand_indexed` uses.
     /// Hard cap on the unpacked output buffer (256 MiB), matching the
     /// Indexed expander. A legitimate image does not reach it; a hostile
     /// `/Width` × `/Height` does.
@@ -1453,14 +1483,14 @@ fn samples_to_decoded_bytes(
     Some(out)
 }
 
-/// The one-bit samples of a fax-coded Indexed image, packed a row to whole
+/// The one-bit samples of a fax-coded image, packed a row to whole
 /// bytes, the leftmost sample in the high bit (§8.9.5.1): the stream decoded
 /// under its filter's own /DecodeParms (§7.4.6, Table 11). The decoder
 /// reports black as 1, and inverts its output under /BlackIs1 true; a PDF
 /// sample is 0 for black under /BlackIs1 false and 1 under true. Either way a
-/// sample is the decoder's bit inverted. /Decode is not folded in: for an
-/// Indexed image it maps samples to indices, which the palette step does.
-fn indexed_fax_samples(
+/// sample is the decoder's bit inverted. /Decode is not folded in: the steps
+/// that convert the samples apply it.
+fn fax_samples(
     dict: &std::collections::HashMap<String, crate::object::Object>,
     doc: Option<&crate::document::PdfDocument>,
     coded: &[u8],
@@ -1475,7 +1505,7 @@ fn indexed_fax_samples(
     let mut params =
         crate::object::extract_ccitt_params_with_width(decode_parms.as_ref(), Some(width))
             .ok_or_else(|| {
-                Error::Image("CCITTFaxDecode: no parameters for an Indexed image".to_string())
+                Error::Image("CCITTFaxDecode: no parameters for the image".to_string())
             })?;
     if params.rows.is_none() {
         params.rows = Some(height);
@@ -1871,9 +1901,17 @@ fn extract_image_from_xobject_with(
         .iter()
         .any(|n| n.eq_ignore_ascii_case("CCITTFaxDecode"));
 
+    // Table 89: the filter "shall always deliver 1-bit samples", whatever the
+    // entry says or does not say.
+    let bits_per_component = if is_ccitt { 1 } else { bits_per_component };
+
     // Bit depth of the buffer actually stored: raised to 8 when a transform
     // below (sub-byte unpack, /Decode application, 16-bit reduction) rewrites
     // the samples as one byte per component.
+    let stays_fax_coded = is_ccitt
+        && bits_per_component == 1
+        && color_space == ColorSpace::DeviceGray
+        && indexed_resolution.is_none();
     let mut stored_bpc = bits_per_component;
     // Cleared when a transform below moves the stored samples out of the raw
     // sample space, so consumers that range-test them against dictionary
@@ -1966,6 +2004,47 @@ fn extract_image_from_xobject_with(
             });
         let transformed =
             apply_dct_color_transform(decoded, dct_color_transform(dict), (width, height));
+        // §8.6.6.4, §8.6.6.5: the samples of a spot-colour JPEG are ink tints
+        // like any other's, and the tint transform makes them colours.
+        let tint = if keep_ink_tints {
+            None
+        } else {
+            resolve_tint_transform(doc, &resolved_color_space)
+        };
+        let ink_colours = tint.as_ref().and_then(|tint| {
+            let tints = match &transformed {
+                DctSamples::Rgb(samples) if tint.inks == 3 => Ok(samples.clone()),
+                DctSamples::Rgb(_) => Err(Error::Image("three components".to_string())),
+                DctSamples::Jpeg(jpeg) => jpeg_components(jpeg).and_then(|components| {
+                    if components != tint.inks {
+                        return Err(Error::Image(format!("{components} component(s)")));
+                    }
+                    jpeg_samples_on_grid(jpeg, components, (width, height)).map(|(s, _)| s)
+                }),
+            };
+            let mut tints = match tints {
+                Ok(tints) => tints,
+                Err(e) => {
+                    log::warn!("DCTDecode: not read as {} ink tint(s): {e}", tint.inks);
+                    return None;
+                },
+            };
+            let ranges = decode_ranges(dict.get("Decode"), tint.inks)
+                .filter(|r| r.iter().any(|&range| range != (0.0, 1.0)));
+            if let Some(ranges) = ranges {
+                tints =
+                    samples_to_decoded_bytes(&tints, width, height, tint.inks, 8, Some(&ranges))?;
+            }
+            if let Some(m) = matte {
+                if m.mask_size == (width, height)
+                    && unblend_matte_samples(&mut tints, tint.inks, m.mask, m.matte)
+                {
+                    m.applied = true;
+                }
+            }
+            apply_tint_transform(&tints, width, height, tint)
+                .map(|pixels| (pixels, tint.alternate, tint.alternate_format))
+        });
         let decoded_samples = dct_decode.as_ref().and_then(|ranges| {
             let samples = match &transformed {
                 // Samples decoded as three components serve only a space of
@@ -1995,8 +2074,14 @@ fn extract_image_from_xobject_with(
             }?;
             samples_to_decoded_bytes(&samples, width, height, ncomp, 8, Some(ranges))
         });
-        match (decoded_samples, transformed) {
-            (Some(pixels), _) => {
+        match (ink_colours, decoded_samples, transformed) {
+            (Some((pixels, alternate, format)), ..) => {
+                samples_are_raw = false;
+                decode_folded_in = true;
+                tinted_color_space = Some(alternate);
+                ImageData::Raw { pixels, format }
+            },
+            (None, Some(pixels), _) => {
                 samples_are_raw = false;
                 decode_folded_in = true;
                 ImageData::Raw {
@@ -2004,11 +2089,11 @@ fn extract_image_from_xobject_with(
                     format: color_space_to_pixel_format(&color_space),
                 }
             },
-            (None, DctSamples::Rgb(pixels)) => ImageData::Raw {
+            (None, None, DctSamples::Rgb(pixels)) => ImageData::Raw {
                 pixels,
                 format: PixelFormat::RGB,
             },
-            (None, DctSamples::Jpeg(decoded)) => {
+            (None, None, DctSamples::Jpeg(decoded)) => {
                 let reduced = target
                     .filter(|_| {
                         indexed_resolution.is_none()
@@ -2061,14 +2146,14 @@ fn extract_image_from_xobject_with(
             };
             pad_short_samples(decoded_data, width, height, ncomp, bits_per_component)
         };
-        // An Indexed image's samples are indices (§8.6.6.3), and a fax stream
-        // codes one-bit samples whatever the colour space (§7.4.6): the
-        // stream is decoded to them before they index the palette. Left
-        // coded, its bytes were read as indices, and the image was dropped
-        // when they fell short of it.
-        let decoded_data = match indexed_resolution.as_ref() {
-            Some(_) if is_ccitt => indexed_fax_samples(dict, doc, &decoded_data, width, height)?,
-            _ => decoded_data,
+        // A fax stream codes one-bit samples whatever the colour space
+        // (§7.4.6). Only a plain gray image keeps it coded, to be decoded when
+        // its pixels are asked for: the samples of any other are palette
+        // indices, tints or calibrated values, which the steps below convert.
+        let decoded_data = if is_ccitt && !stays_fax_coded {
+            fax_samples(dict, doc, &decoded_data, width, height)?
+        } else {
+            decoded_data
         };
         if let Some(ir) = indexed_resolution.as_ref() {
             // Build a Transform if the Indexed base has a profile so
@@ -2087,22 +2172,26 @@ fn extract_image_from_xobject_with(
             if decoded_palette.is_some() {
                 decode_folded_in = true;
             }
-            let expanded = expand_indexed_to_rgb_with_transform(
-                &decoded_data,
+            let palette = IndexedPalette::new(
                 decoded_palette.as_deref().unwrap_or(&ir.palette),
                 ir.base_fmt,
-                width,
-                height,
-                bits_per_component,
                 transform.as_ref(),
+            );
+            let coded_len = match xobject {
+                crate::object::Object::Stream { data, .. } => data.len(),
+                _ => 0,
+            };
+            let (pixels, format) = expand_indexed(
+                &decoded_data,
+                coded_len,
+                &palette,
+                (width, height),
+                bits_per_component,
             )?;
-            // Palette lookup replaces index samples with RGB, so the buffer
+            // Palette lookup replaces index samples with colours, so the buffer
             // is no longer in the space the dictionary's entries describe.
             samples_are_raw = false;
-            ImageData::Raw {
-                pixels: expanded,
-                format: PixelFormat::RGB,
-            }
+            ImageData::Raw { pixels, format }
         } else {
             let pixel_format = color_space_to_pixel_format(&color_space);
             // ISO 32000-1 §8.9.5.2: BitsPerComponent 16 stores each colour
@@ -2168,11 +2257,11 @@ fn extract_image_from_xobject_with(
                 resolve_tint_transform(doc, &resolved_color_space)
             };
             let representable = ncomp == pixel_format.bytes_per_pixel() || tint.is_some();
-            // CCITT keeps its packed stream — decompression happens lazily
+            // A plain gray fax image keeps its packed stream — decompression happens lazily
             // and /Decode is folded into `black_is_1` below. Lab samples are
             // not confined to [0, 1], so the linear-to-byte mapping does not
             // apply to them.
-            let keep_raw = is_ccitt || color_space == ColorSpace::Lab || !representable;
+            let keep_raw = stays_fax_coded || color_space == ColorSpace::Lab || !representable;
             let ranges = decode_ranges(dict.get("Decode"), ncomp)
                 .filter(|r| r.iter().any(|&(lo, hi)| (lo, hi) != (0.0, 1.0)));
 
@@ -2379,7 +2468,7 @@ fn extract_image_from_xobject_with(
     }
     image.set_rendering_intent(rendering_intent);
 
-    if bits_per_component == 1 && image.color_space == ColorSpace::DeviceGray && is_ccitt {
+    if stays_fax_coded {
         // §7.3.10: any object may be written as an indirect reference, and
         // `/DecodeParms` routinely is. `extract_ccitt_params_with_width` reads
         // a dictionary or an array and returns None for a reference, so an
@@ -2768,18 +2857,8 @@ fn reduce_16_to_8(hi: u8, lo: u8) -> u8 {
     ((v * 255 + 32_767) / 65_535) as u8
 }
 
-/// Expand packed Indexed image indices into RGB bytes using the palette.
-///
-/// Supports 1, 2, 4, and 8 bit-per-component index streams. Rows are padded
-/// to byte boundaries per the PDF spec.
-///
-/// Returns `Err(Error::Image)` when the requested dimensions would require
-/// more than `MAX_INDEXED_OUTPUT_BYTES` to decode, or when the `usize`
-/// arithmetic on `width * height * channels` / `width * bpc` overflows,
-/// or when the input `raw` buffer is too short to supply every row of the
-/// requested height. This is an input-amplification guard for maliciously
-/// crafted PDFs that pair tiny streams with extreme Indexed image
-/// dimensions.
+/// Expand packed Indexed image indices into RGB bytes using the palette, as
+/// [`expand_indexed`] does for a stream as long as its indices.
 #[cfg(test)]
 fn expand_indexed_to_rgb(
     raw: &[u8],
@@ -2789,180 +2868,148 @@ fn expand_indexed_to_rgb(
     height: u32,
     bpc: u8,
 ) -> Result<Vec<u8>> {
-    expand_indexed_to_rgb_with_transform(raw, palette, base_fmt, width, height, bpc, None)
+    expand_indexed(
+        raw,
+        raw.len(),
+        &IndexedPalette::new(palette, base_fmt, None),
+        (width, height),
+        bpc,
+    )
+    .map(|(pixels, _)| pixels)
 }
 
-/// Like [`expand_indexed_to_rgb`] but routes CMYK palette entries
-/// through an ICC transform when one is supplied. Used during image
-/// extraction when the base colour space is `/ICCBased` with N=4.
-fn expand_indexed_to_rgb_with_transform(
+/// The colours of an Indexed image's table, converted to RGB once.
+struct IndexedPalette {
+    entries: Vec<[u8; 3]>,
+}
+
+impl IndexedPalette {
+    /// The complete entries of `table`, whose base space has `base_fmt`
+    /// components. CMYK entries go through `transform` when the base is
+    /// `/ICCBased` and its profile could be read.
+    fn new(
+        table: &[u8],
+        base_fmt: PixelFormat,
+        transform: Option<&crate::color::Transform>,
+    ) -> Self {
+        let entries = table
+            .chunks_exact(base_fmt.bytes_per_pixel())
+            .map(|entry| match (base_fmt, transform) {
+                (PixelFormat::RGB, _) => [entry[0], entry[1], entry[2]],
+                (PixelFormat::Grayscale, _) => [entry[0]; 3],
+                (PixelFormat::CMYK, Some(t)) => {
+                    t.convert_cmyk_pixel(entry[0], entry[1], entry[2], entry[3])
+                },
+                (PixelFormat::CMYK, None) => {
+                    cmyk_pixel_to_rgb(entry[0], entry[1], entry[2], entry[3])
+                },
+            })
+            .collect();
+        Self { entries }
+    }
+
+    /// The colour of an index. One outside the table is "adjusted to the
+    /// nearest value within that range" (ISO 32000-1:2008 §8.6.6.3); a table
+    /// without a complete entry gives black.
+    fn colour(&self, index: u8) -> [u8; 3] {
+        let last = self.entries.len().saturating_sub(1);
+        self.entries
+            .get(usize::from(index).min(last))
+            .copied()
+            .unwrap_or([0; 3])
+    }
+
+    fn is_gray(&self) -> bool {
+        self.entries.iter().all(|[r, g, b]| r == g && g == b)
+    }
+}
+
+/// The format an Indexed image of `size` is expanded to: RGB, or gray when
+/// the RGB samples are over the limit for a sample buffer and the table holds
+/// grays only, which is what a large black-and-white scan stores.
+///
+/// Colours over that limit are accepted up to the size a JPEG may have, and as
+/// there only when the stored stream, `coded_len` bytes, is in proportion.
+fn indexed_output(
+    palette: &IndexedPalette,
+    size: (u32, u32),
+    coded_len: usize,
+) -> Result<(PixelFormat, usize)> {
+    use crate::limits::{
+        sample_buffer_len, sample_buffer_len_within, JPEG_MAX_SAMPLES_PER_BYTE,
+        MAX_JPEG_FRAME_BYTES,
+    };
+    const WHAT: &str = "Indexed image";
+    let (width, height) = size;
+    let refused = match sample_buffer_len(width, height, 3, WHAT) {
+        Ok(len) => return Ok((PixelFormat::RGB, len)),
+        Err(refused) => refused,
+    };
+    if palette.is_gray() {
+        return Ok((PixelFormat::Grayscale, sample_buffer_len(width, height, 1, WHAT)?));
+    }
+    match sample_buffer_len_within(width, height, 3, WHAT, MAX_JPEG_FRAME_BYTES) {
+        Ok(len) if coded_len >= len / JPEG_MAX_SAMPLES_PER_BYTE => Ok((PixelFormat::RGB, len)),
+        _ => Err(refused),
+    }
+}
+
+/// Look the packed indices of an Indexed image up in its table. Rows of
+/// 1, 2, 4 or 8-bit indices are padded to whole bytes (ISO 32000-1:2008
+/// §8.9.3). `coded_len` is the length of the stream the indices came from.
+///
+/// An error when the samples are more than [`indexed_output`] allows, when
+/// `raw` does not reach to the last row, or for any other depth: a few bytes
+/// can declare an image of billions of pixels, and none of these is drawn as
+/// something it is not.
+fn expand_indexed(
     raw: &[u8],
-    palette: &[u8],
-    base_fmt: PixelFormat,
-    width: u32,
-    height: u32,
+    coded_len: usize,
+    palette: &IndexedPalette,
+    size: (u32, u32),
     bpc: u8,
-    transform: Option<&crate::color::Transform>,
-) -> Result<Vec<u8>> {
-    /// Hard cap on the decoded output buffer size (256 MiB). Legitimate
-    /// Indexed images in real PDFs are several orders of magnitude below
-    /// this — the cap only fires on pathological / adversarial inputs
-    /// where `width * height` is billions of pixels.
-    const MAX_INDEXED_OUTPUT_BYTES: usize = crate::limits::MAX_SAMPLE_BUFFER_BYTES;
-
-    let w = width as usize;
-    let h = height as usize;
-    let n = base_fmt.bytes_per_pixel();
-
-    // ISO 32000-2 §8.9.5.1 mandates bpc ∈ {1, 2, 4, 8} for Indexed color
-    // spaces. Anything else (0, 3, 5, 6, 7, 9, 12, 16, …) used to be
-    // accepted silently — bpc=0 was coerced to 1 and any other value fell
-    // through the `read_index` `_ => 0` arm, producing a solid palette-
-    // entry-0 image with no error. Reject up front so malformed input is
-    // surfaced instead of decoded into nonsense pixels.
+) -> Result<(Vec<u8>, PixelFormat)> {
     if !matches!(bpc, 1 | 2 | 4 | 8) {
         return Err(Error::Image(format!(
             "Indexed image has invalid /BitsPerComponent {bpc} \
              (PDF spec requires 1, 2, 4, or 8)"
         )));
     }
-
-    // Checked arithmetic for `bytes_per_row = ceil(w * bpc / 8)`.
-    let bytes_per_row = w
-        .checked_mul(bpc as usize)
-        .map(|v| v.div_ceil(8))
-        .ok_or_else(|| {
-            Error::Image(format!("Indexed image row width overflow: {w} × {bpc} bpc exceeds usize"))
-        })?;
-
-    // Checked arithmetic for `w * h * 3` (output always written as RGB).
-    let output_bytes = w
-        .checked_mul(h)
-        .and_then(|v| v.checked_mul(3))
-        .ok_or_else(|| {
-            Error::Image(format!("Indexed image output size overflow: {w} × {h} × 3 exceeds usize"))
-        })?;
-
-    if output_bytes > MAX_INDEXED_OUTPUT_BYTES {
+    let (format, output_len) = indexed_output(palette, size, coded_len)?;
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let row_len = stored_row_bytes(size.0, 1, bpc) as usize;
+    let required = row_len.checked_mul(height);
+    if required.is_none_or(|required| raw.len() < required) {
         return Err(Error::Image(format!(
-            "Indexed image decode would produce {output_bytes} bytes, \
-             exceeds guard limit of {MAX_INDEXED_OUTPUT_BYTES} bytes \
-             (width={w}, height={h})"
-        )));
-    }
-
-    // The decoded index stream must cover every row of the image.
-    // Truncated streams used to get silently zero-padded, which lets a
-    // malicious PDF pair a 10-byte stream with a 10 000 × 10 000 image
-    // and force a ~300 MiB allocation filled with default palette entry
-    // 0. Reject that shape up front.
-    let required_bytes = bytes_per_row.checked_mul(h).ok_or_else(|| {
-        Error::Image(format!(
-            "Indexed image required-input size overflow: {bytes_per_row} × {h} exceeds usize"
-        ))
-    })?;
-    if raw.len() < required_bytes {
-        return Err(Error::Image(format!(
-            "Indexed image index stream truncated: {} bytes available, \
-             {} required ({} bytes/row × {} rows)",
+            "Indexed image index stream truncated: {} bytes available for {height} rows of \
+             {row_len} bytes",
             raw.len(),
-            required_bytes,
-            bytes_per_row,
-            h
         )));
     }
+    if output_len == 0 {
+        return Ok((Vec::new(), format));
+    }
 
-    let mut out = Vec::with_capacity(output_bytes);
-
-    let read_index = |row: &[u8], x: usize| -> usize {
-        match bpc {
-            8 => row.get(x).copied().unwrap_or(0) as usize,
-            4 => {
-                let byte_idx = x / 2;
-                let b = row.get(byte_idx).copied().unwrap_or(0);
-                if x.is_multiple_of(2) {
-                    (b >> 4) as usize
-                } else {
-                    (b & 0x0F) as usize
-                }
-            },
-            2 => {
-                let byte_idx = x / 4;
-                let b = row.get(byte_idx).copied().unwrap_or(0);
-                let shift = 6 - (x % 4) * 2;
-                ((b >> shift) & 0x03) as usize
-            },
-            1 => {
-                let byte_idx = x / 8;
-                let b = row.get(byte_idx).copied().unwrap_or(0);
-                let shift = 7 - (x % 8);
-                ((b >> shift) & 0x01) as usize
-            },
-            // Unreachable: bpc is validated to be in {1, 2, 4, 8} above
-            // before the closure is called, so this arm only exists to
-            // satisfy exhaustiveness on `u8`.
-            _ => unreachable!("bpc validated to {{1,2,4,8}} before read_index"),
-        }
-    };
-
-    for y in 0..h {
-        let row_start = y * bytes_per_row;
-        let row_end = (row_start + bytes_per_row).min(raw.len());
-        let row: &[u8] = if row_start < raw.len() {
-            &raw[row_start..row_end]
-        } else {
-            &[]
-        };
-        // The palette defines the valid index range, so its last complete
-        // entry is `hival` as far as this buffer is concerned.
-        let last_entry = if n == 0 {
-            0
-        } else {
-            (palette.len() / n).saturating_sub(1)
-        };
-        for x in 0..w {
-            // ISO 32000-1:2008 §8.6.6.3 (`docs/spec/pdf.md`:11053-11054): the
-            // index "should be an integer in the range 0 to hival … if it is
-            // outside the range 0 to hival, it shall be adjusted to the
-            // nearest value within that range."
-            //
-            // Adjusted to the nearest value, not treated as an error. Emitting
-            // black for an out-of-range index — which is what this did — is a
-            // colour the file never asked for, and it darkens the page: on the
-            // file named for this case we rendered a mean tone of 222.34 where
-            // four engines agree on 231.72–235.49.
-            let idx = read_index(row, x).min(last_entry);
-            let off = idx * n;
-            if off + n > palette.len() {
-                out.extend_from_slice(&[0, 0, 0]);
-                continue;
-            }
-            match base_fmt {
-                PixelFormat::RGB => out.extend_from_slice(&palette[off..off + 3]),
-                PixelFormat::Grayscale => {
-                    let g = palette[off];
-                    out.push(g);
-                    out.push(g);
-                    out.push(g);
-                },
-                PixelFormat::CMYK => {
-                    let c = palette[off];
-                    let m = palette[off + 1];
-                    let y_c = palette[off + 2];
-                    let k = palette[off + 3];
-                    let [r, g, b] = if let Some(t) = transform {
-                        t.convert_cmyk_pixel(c, m, y_c, k)
-                    } else {
-                        cmyk_pixel_to_rgb(c, m, y_c, k)
-                    };
-                    out.push(r);
-                    out.push(g);
-                    out.push(b);
-                },
-            }
+    // The samples of the pixels each byte value holds, from its high bits down.
+    let channels = format.bytes_per_pixel();
+    let mut of_byte: Vec<u8> = Vec::with_capacity(256 * 8 * 3);
+    for byte in 0..=u8::MAX {
+        for shift in (0..8).step_by(usize::from(bpc)).rev() {
+            let index = (byte >> shift) & (u8::MAX >> (8 - bpc));
+            of_byte.extend_from_slice(&palette.colour(index)[..channels]);
         }
     }
-    Ok(out)
+    let per_byte = of_byte.len() / 256;
+
+    let mut out = Vec::with_capacity(output_len + per_byte);
+    for (y, row) in raw.chunks_exact(row_len).take(height).enumerate() {
+        for &byte in row {
+            out.extend_from_slice(&of_byte[usize::from(byte) * per_byte..][..per_byte]);
+        }
+        // The bits that pad the row's last byte are no pixels.
+        out.truncate((y + 1) * width * channels);
+    }
+    Ok((out, format))
 }
 
 /// Convert a single DeviceCMYK pixel to RGB.
@@ -3120,87 +3167,6 @@ pub fn decode_cmyk_jpeg_to_rgb(jpeg_data: &[u8]) -> Result<Vec<u8>> {
     decode_cmyk_jpeg_to_rgb_with_profile(jpeg_data, None)
 }
 
-/// Decode a DeviceCMYK JPEG to raw 8-bpc CMYK samples (W*H*4 bytes,
-/// channel order C, M, Y, K). Output is the raw DCT sample plane treated
-/// as straight CMYK ink (0 = no ink, 255 = full coverage), matching how
-/// poppler / Ghostscript render DCTDecode CMYK streams inside a PDF.
-///
-/// `jpeg-decoder` 0.3 applies Adobe's `255 - x` inversion to EVERY
-/// 4-component JPEG that carries an Adobe APP14 marker
-/// (`color_convert_line_cmyk` for `transform = 0`; `color_convert_line_ycck`
-/// for `transform = 2`). PDF renderers do not do that inversion - they use
-/// the raw DCT samples as the CMYK ink. So whenever an Adobe marker is
-/// present, pdf_oxide must undo the decoder's inversion with a second
-/// `255 - x` to recover the raw samples:
-///
-/// - `color_transform = 0` (plain CMYK, Photoshop / Distiller default) -
-///   undo the decoder's `color_convert_line_cmyk` inversion.
-/// - `color_transform = 2` (YCCK, Adobe Illustrator default) - the decoder
-///   ran YCbCr->RGB plus `255 - K`; the same `255 - x` on all four channels
-///   recovers the raw CMYK plane.
-/// - no APP14 marker - the samples are used as-is (non-Adobe convention),
-///   left unchanged to avoid disturbing non-Adobe JPEG handling.
-///
-/// The jpeg-decoder inversion contract is pinned by
-/// `tests/test_jpeg_decoder_cmyk_contract.rs`; the Adobe decode path is
-/// covered by `tests/test_cmyk_jpeg_adobe_inversion.rs`. If a future
-/// jpeg-decoder release changes its inversion behaviour, those tests fire
-/// before real fixtures regress.
-///
-/// Used by the separation pipeline to route CMYK image channels directly
-/// to the matching ink plates without going through a colour-space
-/// conversion to RGB and back. Only the rendering feature consumes this;
-/// without it the function would be dead code under `-D warnings`.
-#[cfg(feature = "rendering")]
-pub(crate) fn decode_cmyk_jpeg_to_raw_cmyk(jpeg_data: &[u8]) -> Result<Vec<u8>> {
-    if !jpeg_frame_within_ceiling(jpeg_data) {
-        return Err(Error::Image(
-            "CMYK JPEG: the frame declares more samples than the decode limit".to_string(),
-        ));
-    }
-    let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg_data));
-    let cmyk = decoder
-        .decode()
-        .map_err(|e| Error::Decode(format!("Failed to decode CMYK JPEG: {}", e)))?;
-    let info = decoder
-        .info()
-        .ok_or_else(|| Error::Decode("JPEG info unavailable".to_string()))?;
-
-    let pixel_count = (info.width as usize) * (info.height as usize);
-    let expected = pixel_count * 4;
-    if cmyk.len() < expected {
-        return Err(Error::Decode(format!(
-            "CMYK JPEG decoded {} bytes, expected {}",
-            cmyk.len(),
-            expected
-        )));
-    }
-
-    let mut raw = cmyk;
-    raw.truncate(expected);
-    // jpeg-decoder has already applied a `255 - x` inversion; undo it to
-    // recover the raw DCT samples poppler uses as straight CMYK ink.
-    //
-    // The undo used to run only when an Adobe APP14 marker was present, which
-    // is wrong twice over. ISO 32000-1:2008 Table 13 (`docs/spec/pdf.md:2979`)
-    // says that when the marker is absent "the default value of ColorTransform
-    // shall be 1 if the image has three components and **0 otherwise**" — so
-    // for four components, no marker *is* transform 0, the very case the undo
-    // handles. And measurement settles it independently: `jpeg-decoder`
-    // returns byte-identical samples for the same image with and without the
-    // marker, pinned by `tests/test_cmyk_jpeg_without_app14_marker.rs`. A
-    // marker-less 4-component JPEG therefore kept the decoder's inversion and
-    // rendered as the complement of its ink.
-    //
-    // Only an explicit marker declaring some other transform opts out.
-    if cmyk_jpeg_samples_are_inverted(jpeg_data) {
-        for b in raw.iter_mut() {
-            *b = 255 - *b;
-        }
-    }
-    Ok(raw)
-}
-
 /// The DCT filter's `/ColorTransform` (ISO 32000-1:2008 Table 13), when the
 /// stream dictionary sets one.
 fn dct_color_transform(
@@ -3211,6 +3177,16 @@ fn dct_color_transform(
         .as_integer()
 }
 
+/// The samples of a JPEG, one byte a component, on the grid of its image.
+#[cfg(feature = "rendering")]
+pub(crate) struct JpegSamples {
+    /// Row by row; 0 where the JPEG carries none.
+    pub(crate) samples: Vec<u8>,
+    pub(crate) components: usize,
+    /// The columns and rows, from the top left, that the JPEG carries.
+    pub(crate) carried: (u32, u32),
+}
+
 /// A DCT stream after its `/ColorTransform` is applied.
 enum DctSamples {
     /// The JPEG, to be decoded as its own markers say.
@@ -3219,14 +3195,42 @@ enum DctSamples {
     Rgb(Vec<u8>),
 }
 
-/// Whether a JPEG's frame is one a decode to samples may allocate for: at most the raw-sample
+/// The number of scans of a JPEG: its SOS markers (ISO/IEC 10918-1, B.1.1.3). In coded
+/// data a byte FF is followed by 00 or by a restart marker, so no SOS is found there; one
+/// inside another segment (a thumbnail) is stepped over with the segment.
+fn jpeg_scan_count(jpeg: &[u8]) -> usize {
+    const START_OF_SCAN: u8 = 0xDA;
+    let mut scans = 0;
+    let mut at = 0;
+    while let Some(found) = jpeg.get(at..).and_then(|rest| memchr::memchr(0xFF, rest)) {
+        at += found + 1;
+        let Some(&marker) = jpeg.get(at) else { break };
+        // Stuffing, fill bytes, and the markers that stand alone.
+        if matches!(marker, 0x00 | 0x01 | 0xD0..=0xD9 | 0xFF) {
+            continue;
+        }
+        scans += usize::from(marker == START_OF_SCAN);
+        let length = match jpeg.get(at + 1..at + 3) {
+            Some(bytes) => usize::from(u16::from_be_bytes([bytes[0], bytes[1]])),
+            None => break,
+        };
+        at += 1 + length;
+    }
+    scans
+}
+
+/// Whether a JPEG is one a decode to samples may take on: no more than
+/// `limits::MAX_JPEG_SCANS` scans, and a frame it may allocate for, at most the raw-sample
 /// ceiling, or up to `limits::MAX_JPEG_FRAME_BYTES` when the stream is in proportion to it.
 /// Read from the header alone, because the frame is two 16-bit sizes and a few hundred
 /// bytes can declare 17 GB. Asked before the `/ColorTransform` conversion and the two
 /// CMYK decodes; the plain RGB and grey decode of the `image` crate is bounded by that
 /// crate's own allocation limit instead.
-fn jpeg_frame_within_ceiling(jpeg: &[u8]) -> bool {
+fn jpeg_is_within_limits(jpeg: &[u8]) -> bool {
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg));
+    if jpeg_scan_count(jpeg) > crate::limits::MAX_JPEG_SCANS {
+        return false;
+    }
     if decoder.read_info().is_err() {
         return true; // not a readable frame: the decode that follows reports it
     }
@@ -3279,16 +3283,13 @@ fn apply_dct_color_transform(
     let Some(info) = decoder.read_info().ok().and_then(|()| decoder.info()) else {
         return DctSamples::Jpeg(jpeg);
     };
-    if !jpeg_frame_within_ceiling(&jpeg) {
+    if !jpeg_is_within_limits(&jpeg) {
         // The JPEG is kept as it is; its colours follow the conversion its own
         // markers imply, not /ColorTransform, so the loss is said, not logged only.
         crate::extractors::warnings::report_content_skipped(
-            "DCTDecode: /ColorTransform not applied: the JPEG frame is over the decode limit"
-                .to_string(),
+            "DCTDecode: /ColorTransform not applied: the JPEG is over the decode limit".to_string(),
         );
-        log::warn!(
-            "DCTDecode: /ColorTransform not applied: the JPEG frame is over the decode limit"
-        );
+        log::warn!("DCTDecode: /ColorTransform not applied: the JPEG is over the decode limit");
         return DctSamples::Jpeg(jpeg);
     }
     match (info.pixel_format, ct) {
@@ -3446,10 +3447,8 @@ fn reduced_dct_decode(
 /// colour space (or when the document's `OutputIntents` supplied a
 /// default CMYK profile).
 ///
-/// APP14 handling matches `decode_cmyk_jpeg_to_raw_cmyk`: when an Adobe
-/// marker is present (CMYK transform 0 or YCCK transform 2), jpeg-decoder's
-/// `255 - x` inversion is undone to recover the raw DCT samples poppler
-/// treats as straight CMYK; without a marker the samples pass through.
+/// The samples are taken as straight ink, as poppler does, with or without an
+/// Adobe APP14 marker.
 pub fn decode_cmyk_jpeg_to_rgb_with_profile(
     jpeg_data: &[u8],
     transform: Option<&crate::color::Transform>,
@@ -3477,13 +3476,16 @@ fn cmyk_samples_to_rgb(
     rgb
 }
 
-/// A four-component JPEG's samples as straight CMYK ink, with its frame
-/// width and height.
+/// A four-component JPEG's samples as straight ink (0 is none, 255 is all),
+/// with its frame width and height.
+///
+/// `jpeg-decoder` gives `255 - x` for each sample `x` (pinned by
+/// `tests/test_jpeg_decoder_cmyk_contract.rs`). A PDF reader takes the samples
+/// as the ink, so that is undone, unless an Adobe marker declares a transform
+/// that four components do not have.
 fn straight_cmyk_jpeg_samples(jpeg_data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
-    if !jpeg_frame_within_ceiling(jpeg_data) {
-        return Err(Error::Image(
-            "CMYK JPEG: the frame declares more samples than the decode limit".to_string(),
-        ));
+    if !jpeg_is_within_limits(jpeg_data) {
+        return Err(over_the_jpeg_limit());
     }
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg_data));
     let cmyk = decoder
@@ -3503,10 +3505,6 @@ fn straight_cmyk_jpeg_samples(jpeg_data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
         )));
     }
 
-    // Undo jpeg-decoder's Adobe `255 - x` inversion (applied for any APP14
-    // CMYK transform 0 or YCCK transform 2) to recover the raw DCT samples,
-    // which poppler / Ghostscript render as straight CMYK ink. No marker ->
-    // pass through unchanged.
     let straight_cmyk: Vec<u8> = if cmyk_jpeg_samples_are_inverted(jpeg_data) {
         cmyk[..expected].iter().map(|b| 255 - *b).collect()
     } else {
@@ -3515,32 +3513,54 @@ fn straight_cmyk_jpeg_samples(jpeg_data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
     Ok((straight_cmyk, u32::from(info.width), u32::from(info.height)))
 }
 
-/// A JPEG's samples, one byte per component, as the colour space's `ncomp`
-/// components (1, 3 or 4) — before any colour conversion, so `/Decode` and
-/// a colour-key `/Mask` can address them (§8.9.5.2, §8.9.6.4) — with the
-/// frame width and height.
 /// A DCT stream's samples in its frame's own component count (§7.4.8), for
 /// a stream with no image dictionary to say how many there are.
 pub(crate) fn dct_stream_samples(jpeg_data: &[u8]) -> Result<Vec<u8>> {
+    let ncomp = jpeg_components(jpeg_data)?;
+    dct_samples(jpeg_data, ncomp).map(|(samples, _, _)| samples)
+}
+
+/// How many components the frame header of a JPEG declares.
+fn jpeg_components(jpeg_data: &[u8]) -> Result<usize> {
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg_data));
     decoder
         .read_info()
         .map_err(|e| Error::Decode(format!("JPEG frame header unreadable: {e}")))?;
-    let ncomp = match decoder.info().map(|i| i.pixel_format) {
+    Ok(match decoder.info().map(|i| i.pixel_format) {
         Some(jpeg_decoder::PixelFormat::CMYK32) => 4,
         Some(jpeg_decoder::PixelFormat::RGB24) => 3,
         _ => 1,
-    };
-    dct_samples(jpeg_data, ncomp).map(|(samples, _, _)| samples)
+    })
 }
 
-pub(crate) fn dct_samples(jpeg_data: &[u8], ncomp: usize) -> Result<(Vec<u8>, u32, u32)> {
-    // The frame header is read first and its size held to the decode limit,
-    // so a JPEG whose frame is far larger than its image cannot make the
-    // decoder allocate it.
+/// Refuse a JPEG whose frame is over the decode limit, from its header alone,
+/// so that the decoder does not allocate it. Components the frame does not have
+/// (gray read as RGB) are held to the limit of raw samples.
+fn check_dct_frame(jpeg_data: &[u8], ncomp: usize) -> Result<()> {
     let (w, h) = jpeg_frame_size(jpeg_data)
         .ok_or_else(|| Error::Decode("JPEG frame header unreadable".to_string()))?;
-    crate::limits::sample_buffer_len(w, h, ncomp.max(1), "JPEG samples")?;
+    if !jpeg_is_within_limits(jpeg_data) {
+        return Err(over_the_jpeg_limit());
+    }
+    if ncomp > jpeg_components(jpeg_data)? {
+        crate::limits::sample_buffer_len(w, h, ncomp, "JPEG samples")?;
+    }
+    Ok(())
+}
+
+fn over_the_jpeg_limit() -> Error {
+    Error::Image(
+        "JPEG: the frame declares more samples, or the file has more scans, than the decode limit"
+            .to_string(),
+    )
+}
+
+/// A JPEG's samples, one byte per component, as the colour space's `ncomp`
+/// components (1, 3 or 4) — before any colour conversion, so `/Decode` and
+/// a colour-key `/Mask` can address them (§8.9.5.2, §8.9.6.4) — with the
+/// frame width and height.
+pub(crate) fn dct_samples(jpeg_data: &[u8], ncomp: usize) -> Result<(Vec<u8>, u32, u32)> {
+    check_dct_frame(jpeg_data, ncomp)?;
     match ncomp {
         4 => straight_cmyk_jpeg_samples(jpeg_data),
         1 | 3 => {
@@ -3556,6 +3576,32 @@ pub(crate) fn dct_samples(jpeg_data: &[u8], ncomp: usize) -> Result<(Vec<u8>, u3
         },
         _ => Err(Error::Decode(format!("a JPEG of {ncomp} components"))),
     }
+}
+
+/// [`dct_samples`] on the `width` x `height` grid of the image that holds the
+/// JPEG: what lies past the grid is left out, and what the JPEG lacks is 0.
+/// With them, the columns and rows, from the top left, that the JPEG carries.
+fn jpeg_samples_on_grid(
+    jpeg: &[u8],
+    components: usize,
+    (width, height): (u32, u32),
+) -> Result<(Vec<u8>, (u32, u32))> {
+    let (decoded, frame_width, frame_height) = dct_samples(jpeg, components)?;
+    let carried = (frame_width.min(width), frame_height.min(height));
+    if (frame_width, frame_height) == (width, height) {
+        return Ok((decoded, carried));
+    }
+    // No more than was decoded, or the limit of raw samples.
+    let limit = crate::limits::MAX_SAMPLE_BUFFER_BYTES.max(decoded.len());
+    let length = crate::limits::sample_buffer_len_within(width, height, components, "JPEG", limit)?;
+    let mut samples = vec![0; length];
+    let [row, frame_row, kept] =
+        [width, frame_width, carried.0].map(|pixels| pixels.max(1) as usize * components);
+    let rows = samples.chunks_exact_mut(row);
+    for (to, from) in rows.zip(decoded.chunks_exact(frame_row)) {
+        to[..kept].copy_from_slice(&from[..kept]);
+    }
+    Ok((samples, carried))
 }
 
 /// Walk the JPEG marker stream for an Adobe APP14 ("Adobe") segment and
@@ -3813,13 +3859,20 @@ fn decode_jbig2_image(
 
     // Not strict: a stream cut short, or a region that fails, keeps what was
     // decoded before it, as other readers show such an image (the decoder's
-    // strict mode refuses the whole image instead).
+    // strict mode refuses the whole image instead). Only one past the memory
+    // limit below is refused whole.
     let jbig2_bytes = crate::decoders::jbig2::decodable_part(&jbig2_bytes)?;
     let globals = globals
         .as_deref()
         .map(crate::decoders::jbig2::decodable_part)
         .transpose()?;
-    let settings = hayro_jbig2::DecodeSettings::default();
+    let settings = hayro_jbig2::DecodeSettings {
+        // The bitmaps the stream makes on the way (its symbols and regions)
+        // are held to the budget of the image itself.
+        memory_limit: Some(crate::limits::MAX_SAMPLE_BUFFER_BYTES),
+        cancel: Some(crate::decoders::jbig2::work_limit(height)),
+        ..Default::default()
+    };
     let globals = globals
         .map(|g| hayro_jbig2::Globals::new(g, &settings))
         .transpose()
@@ -3827,48 +3880,19 @@ fn decode_jbig2_image(
     let image = hayro_jbig2::Page::new_embedded(jbig2_bytes, globals.as_ref(), &settings)
         .map_err(|e| Error::Image(format!("JBIG2 decode error: {e}")))?;
 
-    struct PixelCollector {
-        pixels: Vec<u8>,
-        row_buf: Vec<u8>,
-    }
-
-    impl hayro_jbig2::Decoder for PixelCollector {
-        fn push_pixel(&mut self, black: bool) {
-            self.row_buf.push(if black { 0 } else { 255 });
-        }
-
-        // chunk_count is the number of 8-pixel groups, not individual pixels.
-        fn push_pixel_chunk(&mut self, black: bool, chunk_count: u32) {
-            let v = if black { 0u8 } else { 255u8 };
-            let n = chunk_count as usize * 8;
-            self.row_buf.extend(std::iter::repeat_n(v, n));
-        }
-
-        fn next_line(&mut self) {
-            self.pixels.append(&mut self.row_buf);
-        }
-    }
-
     // The decoder fills the region its own page-information segment declares,
-    // which need not be the dictionary's; both are budgeted before either
-    // buffer is reserved.
+    // which need not be the dictionary's; both are budgeted before the samples
+    // are written.
     crate::limits::sample_buffer_len(image.width(), image.height(), 1, "JBIG2 region")?;
-    let mut collector = PixelCollector {
-        pixels: Vec::with_capacity(crate::limits::sample_buffer_len(
-            width,
-            height,
-            1,
-            "JBIG2 samples",
-        )?),
-        row_buf: Vec::with_capacity(width as usize),
-    };
-
-    image
-        .decode(&mut collector)
+    crate::limits::sample_buffer_len(width, height, 1, "JBIG2 samples")?;
+    let pixels = image
+        .decode()
+        .map_err(|e| Error::Image(format!("JBIG2 pixel decode error: {e}")))?
+        .data_u8()
         .map_err(|e| Error::Image(format!("JBIG2 pixel decode error: {e}")))?;
 
     Ok(ImageData::Raw {
-        pixels: collector.pixels,
+        pixels,
         format: PixelFormat::Grayscale,
     })
 }
@@ -3960,24 +3984,14 @@ fn decode_jpx_image(
     // /BitsPerComponent says the codestream packed them at.
     if let Some((ir, transform)) = indexed {
         let img = crate::decoders::jpx::decode_jpx_indices_at(&codestream, target)?;
-        let expanded = expand_indexed_to_rgb_with_transform(
+        let (pixels, format) = expand_indexed(
             &img.samples,
-            &ir.palette,
-            ir.base_fmt,
-            img.width,
-            img.height,
+            codestream.len(),
+            &IndexedPalette::new(&ir.palette, ir.base_fmt, transform),
+            (img.width, img.height),
             8,
-            transform,
         )?;
-        return Ok((
-            ImageData::Raw {
-                pixels: expanded,
-                format: PixelFormat::RGB,
-            },
-            img.width,
-            img.height,
-            None,
-        ));
+        return Ok((ImageData::Raw { pixels, format }, img.width, img.height, None));
     }
 
     let img = crate::decoders::jpx::decode_jpx_at(&codestream, target)?;
