@@ -1138,11 +1138,11 @@ fn upright_variable_text(
                 let needed = match comb_cells {
                     Some(cells) => {
                         let widest = text.chars().map(em).fold(0.0f32, f32::max);
-                        (widest > 0.0).then(|| (w / cells as f32 - PADDING) / widest)
+                        (widest > 0.0).then_some((w / cells as f32 - PADDING) / widest)
                     },
                     None => {
                         let line: f32 = text.chars().map(em).sum();
-                        (line > 0.0).then(|| (w - 2.0 * PADDING) / line)
+                        (line > 0.0).then_some((w - 2.0 * PADDING) / line)
                     },
                 };
                 needed.map_or(by_height, |s| by_height.min(s))

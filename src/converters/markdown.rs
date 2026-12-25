@@ -914,7 +914,7 @@ impl MarkdownConverter {
 
         // Apply XY-Cut algorithm
         let strategy = XYCutStrategy::new()
-            .with_valley_threshold(0.25)   // Slightly more sensitive for narrow gutters
+            .with_valley_threshold(0.25) // Slightly more sensitive for narrow gutters
             .with_min_valley_width(12.0); // 12pt minimum gap for column detection
 
         let groups = strategy.partition_region(&spans);

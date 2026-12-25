@@ -63,7 +63,7 @@
 //! `/Luminosity`, §11.3.5) AND the two separable-but-non-white-
 //! preserving modes (`/Difference`, `/Exclusion`, §11.3.5 Note 2)
 //! all trigger `/Normal` substitution on spot lanes. This is encoded
-//! by [`BlendModeClass`](crate::rendering::sidecar::BlendModeClass)
+//! by [`BlendModeClass`]
 //! below.
 //!
 //! Process lanes always honour the requested blend mode; for non-sep

@@ -3644,7 +3644,7 @@ fn test_the_tj_pre_pass_decodes_each_code_of_a_font_once() {
     let memo = &extractor.tj_prepass_memo[&(Arc::as_ptr(&font) as usize)].1;
     for code in 0..=255u8 {
         match code {
-            b'a' | b'b' | b'c' => assert_eq!(memo[usize::from(code)], Some(fresh(code))),
+            b'a'..=b'c' => assert_eq!(memo[usize::from(code)], Some(fresh(code))),
             _ => assert_eq!(memo[usize::from(code)], None, "code {code} was never shown"),
         }
     }

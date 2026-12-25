@@ -76,7 +76,7 @@ Former name of `PDF_OXIDE_LIB_PATH` in the PHP and Ruby loaders and the Ruby gem
 Directory holding the pdf_oxide native library. A runtime loader looks there second, after `PDF_OXIDE_LIB_PATH`; a binding built against the C header (C++, Elixir, Objective-C, R, Swift, Zig) links against the library in it.
 
 - Default: unset (each build names its default, normally `../target/release`)
-- Read by: `.github/actions/test-cpp/action.yml`, `.github/actions/test-elixir/action.yml`, `.github/actions/test-julia/action.yml`, `.github/actions/test-objc/action.yml`, `.github/actions/test-r/action.yml`, `.github/actions/test-swift/action.yml`, `.github/actions/test-zig/action.yml`, `.github/workflows/bindings.yml`, `csharp/PdfOxide/Internal/NativeLibraryLoader.cs`, `dart/lib/pdf_oxide.dart`, `dart/test/native_install_test.dart`, `elixir/Makefile`, `go/native_library_lookup_purego_test.go`, `go/pdf_oxide_purego.go`, `julia/src/PdfOxide.jl`, `julia/test/native_install.jl`, `objc/Makefile`, `php/src/FFI/NativeLibrary.php`, `php/tests/bootstrap.php`, `r/configure`, `ruby/lib/pdf_oxide/ffi/library.rb`, `ruby/spec/native_library_lookup_spec.rb`
+- Read by: `.github/actions/test-cpp/action.yml`, `.github/actions/test-elixir/action.yml`, `.github/actions/test-julia/action.yml`, `.github/actions/test-objc/action.yml`, `.github/actions/test-r/action.yml`, `.github/actions/test-swift/action.yml`, `.github/actions/test-zig/action.yml`, `.github/workflows/bindings.yml`, `csharp/PdfOxide/Internal/NativeLibraryLoader.cs`, `dart/lib/pdf_oxide.dart`, `dart/test/native_install_test.dart`, `elixir/Makefile`, `go/native_library_lookup_purego_test.go`, `go/pdf_oxide_purego.go`, `julia/src/PdfOxide.jl`, `julia/test/native_install.jl`, `objc/Makefile`, `php/src/FFI/NativeLibrary.php`, `php/tests/bootstrap.php`, `r/configure`, `r/configure.win`, `ruby/lib/pdf_oxide/ffi/library.rb`, `ruby/spec/native_library_lookup_spec.rb`
 
 ### `PDF_OXIDE_LIB_PATH`
 
@@ -164,7 +164,7 @@ Release `install.sh` / `install.ps1` install.
 R `configure`: a Cargo target triple to build the bundled library for.
 
 - Default: the host
-- Read by: `r/configure`
+- Read by: `r/configure`, `r/configure.win`
 
 ### `PDF_OXIDE_FEATURES`
 
@@ -459,7 +459,7 @@ Windows per-user application-data root; the default caches are under it.
 Executable search path: the PHP loader searches it for `pdf_oxide.dll` on Windows; tests look oracle tools up on it.
 
 - Default: set by the OS
-- Read by: `php/src/FFI/NativeLibrary.php`, `tests/common/oracles.rs`
+- Read by: `php/src/FFI/NativeLibrary.php`, `scripts/test_check_r_windows_linker.py`, `tests/common/oracles.rs`
 
 ### `SCRIPT_FILENAME`
 

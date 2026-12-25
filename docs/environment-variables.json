@@ -115,6 +115,7 @@
     "php/src/FFI/NativeLibrary.php",
     "php/tests/bootstrap.php",
     "r/configure",
+    "r/configure.win",
     "ruby/lib/pdf_oxide/ffi/library.rb",
     "ruby/spec/native_library_lookup_spec.rb"
    ]
@@ -297,7 +298,8 @@
    "purpose": "R `configure`: a Cargo target triple to build the bundled library for.",
    "default": "the host",
    "read_by": [
-    "r/configure"
+    "r/configure",
+    "r/configure.win"
    ]
   },
   {
@@ -747,6 +749,7 @@
    "default": "set by the OS",
    "read_by": [
     "php/src/FFI/NativeLibrary.php",
+    "scripts/test_check_r_windows_linker.py",
     "tests/common/oracles.rs"
    ]
   },

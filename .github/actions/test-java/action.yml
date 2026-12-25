@@ -34,7 +34,10 @@ runs:
     - name: Set up JDK ${{ inputs.version }}
       uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
       with:
-        distribution: 'temurin'
+        # Signed builds whose signature the action checks on every machine; a JDK
+        # that an image brings along is taken unchecked.
+        distribution: microsoft
+        verify-signature: true
         java-version: ${{ inputs.version }}
         # Maven Central answers some shared runners with "too many requests";
         # Google's mirror of it is asked for what Central refuses.

@@ -1079,7 +1079,7 @@ impl ContentStreamBuilder {
         for (row_idx, row) in table.rows.iter().enumerate() {
             let row_height = row
                 .height
-                .unwrap_or_else(|| table.bbox.height / table.rows.len() as f32);
+                .unwrap_or(table.bbox.height / table.rows.len() as f32);
             current_y -= row_height;
 
             let mut current_x = table.bbox.x;
@@ -1197,7 +1197,7 @@ impl ContentStreamBuilder {
                 for row in &table.rows {
                     let row_height = row
                         .height
-                        .unwrap_or_else(|| table.bbox.height / table.rows.len() as f32);
+                        .unwrap_or(table.bbox.height / table.rows.len() as f32);
                     y -= row_height;
                     if y > table.bbox.y {
                         self.op(ContentStreamOp::MoveTo(table.bbox.x, y));

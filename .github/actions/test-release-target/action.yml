@@ -28,6 +28,9 @@ runs:
           if [ "$job" = build-native-libs ] && [ "$RUNNER_OS" = Linux ]; then
             steps+=("Shrink staticlib")
           fi
+          if [ "$job" = build-native-libs ] && [ "$TARGET" = x86_64-pc-windows-gnu ]; then
+            steps+=("The MinGW library works with the linkers people have")
+          fi
           uv run --no-project --with pyyaml==6.0.3 python scripts/run_release_steps.py \
             "$job" --matrix "target=$TARGET" "${steps[@]}"
         done

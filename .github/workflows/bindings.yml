@@ -2027,8 +2027,16 @@ jobs:
         with:
           cache: false
           rustflags: ''
+          # A later Rust needs GNU ld 2.44, which Rtools does not have:
+          # r/configure.win refuses the pair.
+          toolchain: ${{ matrix.os == 'windows-latest' && '1.100.1' || '' }}
           target: ${{ matrix.os == 'windows-latest' && 'x86_64-pc-windows-gnu' || '' }}
           build-warnings: warn
+      # The check builds the package outside this folder.
+      - name: Use this Rust in every folder
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: echo "RUSTUP_TOOLCHAIN=1.100.1" >> "$GITHUB_ENV"
       - name: Test R source package
         uses: ./.github/actions/test-r-cran
 
@@ -2422,7 +2430,8 @@ jobs:
       - name: Set up JDK
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: 'temurin'
+          distribution: microsoft
+          verify-signature: true
           java-version: '17'
 
       - name: Set up Python

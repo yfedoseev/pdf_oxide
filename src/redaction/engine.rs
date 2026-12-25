@@ -112,7 +112,7 @@ impl PaintResources {
         for (name, p) in entries("Pattern") {
             let Some(d) = dict_of(&p) else { continue };
             if d.get("PatternType").and_then(|t| t.as_integer()) == Some(2)
-                && d.get("Shading").is_some_and(&smooth)
+                && d.get("Shading").is_some_and(smooth)
             {
                 out.smooth_patterns.insert(name);
             }
@@ -126,7 +126,7 @@ impl PaintResources {
         for (name, gs) in entries("ExtGState") {
             let Some(d) = dict_of(&gs) else { continue };
             if d.get("Font")
-                .and_then(&resolve)
+                .and_then(resolve)
                 .is_some_and(|f| !matches!(f, Object::Null))
             {
                 out.font_states.insert(name.clone());

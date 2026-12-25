@@ -1211,7 +1211,7 @@ fn resolve_tint_transform<'d>(
     let alternate = match resolve(arr.get(2)?)? {
         Object::Array(mut parts) if matches!(parts.first(), Some(Object::Name(n)) if n == "ICCBased") =>
         {
-            if let Some(profile) = parts.get(1).and_then(&resolve) {
+            if let Some(profile) = parts.get(1).and_then(resolve) {
                 parts[1] = profile;
             }
             Object::Array(parts)

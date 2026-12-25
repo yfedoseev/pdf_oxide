@@ -38,7 +38,9 @@ LD_LIBRARY_PATH="$PWD/target/release" \
 ```
 
 On Windows (Rtools), `configure.win` builds for the `x86_64-pc-windows-gnu`
-target (or `aarch64-pc-windows-gnullvm` on ARM).
+target (or `aarch64-pc-windows-gnullvm` on ARM). Rust 1.101 and later need GNU
+ld 2.44 or later there; with the ld of an earlier Rtools, install Rust 1.100.1
+and set `RUSTUP_TOOLCHAIN=1.100.1`.
 
 ## Quick start
 

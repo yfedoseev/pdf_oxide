@@ -111,7 +111,12 @@ fn cells() -> Vec<Vec<String>> {
     md.lines()
         .filter(|l| l.trim_start().starts_with('|'))
         // Drop the delimiter row (`|---|---|`), which is not data.
-        .filter(|l| !l.trim().trim_matches('|').chars().all(|c| matches!(c, '-' | ':' | '|' | ' ')))
+        .filter(|l| {
+            !l.trim()
+                .trim_matches('|')
+                .chars()
+                .all(|c| matches!(c, '-' | ':' | '|' | ' '))
+        })
         .map(|l| {
             l.trim()
                 .trim_matches('|')

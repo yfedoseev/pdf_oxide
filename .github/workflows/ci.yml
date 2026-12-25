@@ -328,6 +328,8 @@ jobs:
         with:
           cache: false
           rustflags: ''
+          # As the release has it: see check_mingw_library.py.
+          toolchain: ${{ matrix.target == 'x86_64-pc-windows-gnu' && '1.100.1' || '' }}
           target: ${{ matrix.target }}
           build-warnings: warn
 
@@ -391,7 +393,8 @@ jobs:
       - name: Set up JDK 11
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: 'temurin'
+          distribution: microsoft
+          verify-signature: true
           java-version: '11'
 
       # On placeholder libraries: the digest table, the jar around it, and what
@@ -1699,6 +1702,8 @@ jobs:
         with:
           cache: false
           rustflags: ''
+          # As the release has it: see check_mingw_library.py.
+          toolchain: ${{ matrix.extra-target == 'x86_64-pc-windows-gnu' && '1.100.1' || '' }}
           build-warnings: warn
 
       - name: Add cross-compile target
@@ -2315,7 +2320,8 @@ jobs:
       - name: Set up JDK 11
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: 'temurin'
+          distribution: microsoft
+          verify-signature: true
           java-version: '11'
 
       - name: Cache Cargo dependencies

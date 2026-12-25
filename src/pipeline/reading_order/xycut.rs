@@ -3487,7 +3487,11 @@ impl XYCutStrategy {
                 // The block that divides is the one the widest gap runs
                 // through: the open middle of a figure, its sparse marks
                 // the lopsided side.
-                let (block, lines) = if ws >= ve { (&above, &below) } else { (&below, &above) };
+                let (block, lines) = if ws >= ve {
+                    (&above, &below)
+                } else {
+                    (&below, &above)
+                };
                 self.divides_over_lines_across(all_spans, block, lines)
                     .then_some((above, below))
             })
