@@ -2856,7 +2856,7 @@ jobs:
         # Held on v5: v6 moves caching into a closed-source component that
         # requires accepting the Gradle Terms of Use, a licence decision
         # rather than a version bump.
-        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       # The facade is pure-JVM and depends on fyi.oxide:pdf-oxide — install
       # it to the local Maven repo so the publish build resolves it (skip
