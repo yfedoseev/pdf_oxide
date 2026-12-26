@@ -1,14 +1,17 @@
 /**
- * FormFieldManager for form field operations
- *
- * Manages form fields in PDF documents including retrieval, modification, and flattening.
- * API is consistent with Python, Java, C#, Go, and Swift implementations.
+ * The form fields of a document, and the edits a `DocumentEditor` can make to
+ * them.
  */
 
 import { EventEmitter } from 'events';
+import { writeFile } from 'fs/promises';
+
+import { documentCall, unavailable } from './managers/unavailable.js';
 
 /**
- * Types of form fields
+ * The kinds of field. The library names the four of ISO 32000-1:2008, 12.7.4:
+ * `Button`, `Text`, `Choice` and `Signature`. Asking for one of the others
+ * throws, as it does not tell them apart.
  */
 export enum FormFieldType {
   Text = 'Text',
@@ -17,13 +20,13 @@ export enum FormFieldType {
   ComboBox = 'ComboBox',
   ListBox = 'ListBox',
   Button = 'Button',
+  Choice = 'Choice',
   Signature = 'Signature',
   TextArea = 'TextArea',
 }
 
-/**
- * Field visibility options
- */
+const NAMED_BY_THE_LIBRARY = new Set<string>(['Button', 'Text', 'Choice', 'Signature']);
+
 export enum FieldVisibility {
   Visible = 'Visible',
   Hidden = 'Hidden',
@@ -31,24 +34,20 @@ export enum FieldVisibility {
   NoView = 'NoView',
 }
 
-/**
- * Form field information
- */
+/** A field as `PdfDocument.getFormFields()` returns it, under these names too. */
 export interface FormField {
   fieldName: string;
   fieldType: FormFieldType;
-  pageIndex?: number;
   isRequired: boolean;
   isReadOnly: boolean;
+  currentValue?: string;
+  /** The library does not report this, nor the three below: they are `undefined`. */
+  pageIndex?: number;
   visibility: FieldVisibility;
   defaultValue?: string;
-  currentValue?: string;
   toolTip?: string;
 }
 
-/**
- * Configuration for form field creation
- */
 export interface FormFieldConfig {
   fieldName: string;
   fieldType?: FormFieldType;
@@ -61,590 +60,244 @@ export interface FormFieldConfig {
   defaultValue?: string;
 }
 
+type Rgb = [number, number, number];
+
 /**
- * Form Field Manager for form operations
- *
- * Provides methods to:
- * - Retrieve form field information
- * - Get and set field values
- * - Create new form fields
- * - Manage field properties
- * - Flatten forms
+ * Reads need a `PdfDocument`, edits a `DocumentEditor`. An operation the given
+ * object cannot do, or the library does not have, throws
+ * `UnsupportedFeatureException`.
  */
 export class FormFieldManager extends EventEmitter {
-  private document: any;
-  private resultCache = new Map<string, any>();
-  private maxCacheSize = 100;
+  private fields?: FormField[];
 
-  constructor(document: any) {
+  constructor(private readonly document: any) {
     super();
-    this.document = document;
   }
 
-  /**
-   * Gets all form fields in the document
-   * Matches: Python getAllFields(), Java getAllFields(), C# GetAllFields()
-   */
   async getAllFields(): Promise<FormField[]> {
-    const cacheKey = 'formfields:all';
-    if (this.resultCache.has(cacheKey)) {
-      return this.resultCache.get(cacheKey);
+    if (!this.fields) {
+      const records: any[] = await documentCall(this.document, 'getFormFields', 'getAllFields');
+      this.fields = records.map((record) => ({
+        ...record,
+        fieldName: record.name,
+        fieldType: record.type,
+        currentValue: record.value,
+        isReadOnly: record.readonly,
+        isRequired: record.required,
+      }));
+      this.emit('fieldsRetrieved', this.fields.length);
     }
-
-    // Call native PdfDocument method
-    try {
-      const fields = (this.document.getFormFields?.() as any[]) ?? [];
-      this.setCached(cacheKey, fields);
-      this.emit('fieldsRetrieved', fields.length);
-      return fields;
-    } catch (err) {
-      this.emit('error', err);
-      return [];
-    }
+    return this.fields;
   }
 
-  /**
-   * Gets a specific form field by name
-   * Matches: Python getField(), Java getField(), C# GetField()
-   */
   async getField(fieldName: string): Promise<FormField | undefined> {
-    const allFields = await this.getAllFields();
-    return allFields.find((f) => f.fieldName === fieldName);
+    return (await this.getAllFields()).find((field) => field.fieldName === fieldName);
   }
 
-  /**
-   * Gets fields of a specific type
-   * Matches: Python getFieldsOfType(), Java getFieldsOfType(), C# GetFieldsOfType()
-   */
   async getFieldsOfType(fieldType: FormFieldType): Promise<FormField[]> {
-    const allFields = await this.getAllFields();
-    return allFields.filter((f) => f.fieldType === fieldType);
+    if (!NAMED_BY_THE_LIBRARY.has(fieldType)) {
+      unavailable('getFieldsOfType', `the library does not tell ${fieldType} fields apart`);
+    }
+    return (await this.getAllFields()).filter((field) => field.fieldType === fieldType);
   }
 
-  /**
-   * Gets the value of a form field
-   * Matches: Python getFieldValue(), Java getFieldValue(), C# GetFieldValue()
-   */
+  /** The field's value, or `undefined` when there is no such field. */
   async getFieldValue(fieldName: string): Promise<string | undefined> {
-    const cacheKey = `formfields:value:${fieldName}`;
-    if (this.resultCache.has(cacheKey)) {
-      return this.resultCache.get(cacheKey);
-    }
-
-    // Call native PdfDocument method
-    try {
-      const value = this.document.getFieldValue?.(fieldName);
-      this.setCached(cacheKey, value);
-      return value || undefined;
-    } catch (err) {
-      this.emit('error', err);
-      return undefined;
-    }
+    return (await this.getField(fieldName))?.currentValue;
   }
 
-  /**
-   * Sets the value of a form field
-   * Matches: Python setFieldValue(), Java setFieldValue(), C# SetFieldValue()
-   */
-  async setFieldValue(fieldName: string, value: string): Promise<void> {
-    // Call native PdfDocument method
-    try {
-      this.document.setFieldValue?.(fieldName, value);
-      this.clearCachePattern(`formfields:value:${fieldName}`);
-      this.emit('fieldValueChanged', fieldName, value);
-    } catch (err) {
-      this.emit('error', err);
-      throw err;
+  /** The values of the named fields; a name no field has is left out. */
+  async getBatchValues(fieldNames: string[]): Promise<Record<string, string>> {
+    const wanted = new Set(fieldNames);
+    const values = new Map<string, string>();
+    for (const { fieldName, currentValue } of await this.getAllFields()) {
+      // Of two fields with one name the first counts, as in getField().
+      if (wanted.has(fieldName) && !values.has(fieldName)) {
+        values.set(fieldName, currentValue ?? '');
+      }
     }
+    return Object.fromEntries(values);
   }
 
-  /**
-   * Gets field count
-   * Matches: Python getFieldCount(), Java getFieldCount(), C# GetFieldCount()
-   */
   async getFieldCount(): Promise<number> {
-    const cacheKey = 'formfields:count';
-    if (this.resultCache.has(cacheKey)) {
-      return this.resultCache.get(cacheKey);
-    }
-
-    // Call native PdfDocument method via getAllFields
-    try {
-      const fields = await this.getAllFields();
-      const count = fields.length;
-      this.setCached(cacheKey, count);
-      return count;
-    } catch (err) {
-      this.emit('error', err);
-      return 0;
-    }
+    return (await this.getAllFields()).length;
   }
 
-  /**
-   * Checks if form has fields
-   * Matches: Python hasForm(), Java hasForm(), C# HasForm()
-   */
   async hasForm(): Promise<boolean> {
-    const count = await this.getFieldCount();
-    return count > 0;
+    return (await this.getFieldCount()) > 0;
+  }
+
+  async isFieldReadonly(fieldName: string): Promise<boolean> {
+    return (await this.existingField(fieldName)).isReadOnly;
+  }
+
+  async isFieldRequired(fieldName: string): Promise<boolean> {
+    return (await this.existingField(fieldName)).isRequired;
+  }
+
+  async getFormStatistics(): Promise<Record<string, number>> {
+    const fields = await this.getAllFields();
+    return {
+      total_fields: fields.length,
+      required_fields: fields.filter((field) => field.isRequired).length,
+      readonly_fields: fields.filter((field) => field.isReadOnly).length,
+    };
+  }
+
+  async setFieldValue(fieldName: string, value: string): Promise<void> {
+    await documentCall(this.document, 'setFormFieldValue', 'setFieldValue', fieldName, value);
+    this.fields = undefined;
+    this.emit('fieldValueChanged', fieldName, value);
   }
 
   /**
-   * Creates a new form field
-   * Matches: Python createField(), Java createField(), C# CreateField()
+   * Sets each value in turn and returns how many were set. When one is refused
+   * this throws, and the values before it stay set.
    */
-  async createField(config: FormFieldConfig): Promise<void> {
-    // In real implementation, would call native FFI
-    this.clearCachePattern('formfields:.*');
-    this.emit('fieldCreated', config.fieldName);
+  async batchSetValues(values: Record<string, string>): Promise<number> {
+    const entries = Object.entries(values);
+    for (const [fieldName, value] of entries) await this.setFieldValue(fieldName, value);
+    this.emit('batchValuesSet', entries.length);
+    return entries.length;
   }
 
-  /**
-   * Removes a form field
-   * Matches: Python removeField(), Java removeField(), C# RemoveField()
-   */
-  async removeField(fieldName: string): Promise<void> {
-    // In real implementation, would call native FFI
-    this.clearCachePattern('formfields:.*');
-    this.emit('fieldRemoved', fieldName);
-  }
-
-  /**
-   * Flattens form fields (convert to content)
-   * Matches: Python flattenForm(), Java flattenForm(), C# FlattenForm()
-   */
   async flattenForm(): Promise<void> {
-    // In real implementation, would call native FFI
-    this.clearCachePattern('formfields:.*');
+    await documentCall(this.document, 'flattenForms', 'flattenForm');
+    this.fields = undefined;
     this.emit('formFlattened');
   }
 
-  /**
-   * Resets all form fields to defaults
-   * Matches: Python resetForm(), Java resetForm(), C# ResetForm()
-   */
-  async resetForm(): Promise<void> {
-    // In real implementation, would call native FFI
-    this.clearCachePattern('formfields:.*');
-    this.emit('formReset');
+  /** The form's values as an FDF (`0`) or an XFDF (`1`) file. */
+  async exportFormDataBytes(format = 0): Promise<Uint8Array> {
+    const bytes = await this.formDataFile(format, 'exportFormDataBytes');
+    this.emit('formDataExportedToBytes', format);
+    return bytes;
   }
 
-  /**
-   * Clears the result cache
-   * Matches: Python clearCache(), Java clearCache(), C# ClearCache()
-   */
+  /** Writes what `exportFormDataBytes` gives and returns the number of fields. */
+  async exportFormData(filename: string, format = 0): Promise<number> {
+    const bytes = await this.formDataFile(format, 'exportFormData');
+    const count = await this.getFieldCount();
+    await writeFile(filename, bytes);
+    this.emit('formDataExported', filename, format);
+    return count;
+  }
+
+  private async formDataFile(format: number, operation: string): Promise<Uint8Array> {
+    const name = ['fdf', 'xfdf'][format];
+    if (!name) unavailable(operation, `form data has no format ${format}`);
+    return await documentCall(this.document, 'exportFormData', operation, name);
+  }
+
   clearCache(): void {
-    this.resultCache.clear();
+    this.fields = undefined;
     this.emit('cacheCleared');
   }
 
-  /**
-   * Gets cache statistics
-   * Matches: Python getCacheStats(), Java getCacheStats(), C# GetCacheStats()
-   */
   getCacheStats(): Record<string, any> {
-    return {
-      cacheSize: this.resultCache.size,
-      maxCacheSize: this.maxCacheSize,
-      entries: Array.from(this.resultCache.keys()),
-    };
+    const entries = this.fields ? ['formfields:all'] : [];
+    return { cacheSize: entries.length, maxCacheSize: 1, entries };
   }
 
-  // ========== New FFI-based Form Operations (22 new methods) ==========
-
-  /**
-   * Gets the AcroForm handle from the document
-   * Provides access to lower-level form operations
-   * @returns AcroForm handle
-   */
-  async getFormAcroform(): Promise<any> {
-    const cacheKey = 'form:acroform';
-    if (this.resultCache.has(cacheKey)) {
-      return this.resultCache.get(cacheKey);
-    }
-
-    // In real implementation, would call native FFI
-    // FormFieldFFI.documentGetAcroform(docHandle)
-    const acroformHandle = null;
-    this.setCached(cacheKey, acroformHandle);
-    return acroformHandle;
+  async createField(_config: FormFieldConfig): Promise<void> {
+    unavailable('createField', 'fields are added while a page is built, with DocumentBuilder');
   }
 
-  /**
-   * Exports form data to a file
-   * Supports FDF (0), XFDF (1), and JSON (2) formats
-   * @param filename Path to output file
-   * @param format Format type (0=FDF, 1=XFDF, 2=JSON)
-   * @returns Number of fields exported
-   */
-  async exportFormData(filename: string, format: number = 0): Promise<number> {
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldExportFormData(acroformHandle, filename, format)
-    this.clearCachePattern('form:.*');
-    this.emit('formDataExported', filename, format);
-    return 0;
+  async removeField(_fieldName: string): Promise<void> {
+    unsupported('removeField');
   }
 
-  /**
-   * Exports form data to bytes in memory
-   * Supports FDF (0), XFDF (1), and JSON (2) formats
-   * @param format Format type (0=FDF, 1=XFDF, 2=JSON)
-   * @returns Form data as byte array
-   */
-  async exportFormDataBytes(format: number = 0): Promise<Uint8Array> {
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldExportFormDataBytes(acroformHandle, format)
-    this.emit('formDataExportedToBytes', format);
-    return new Uint8Array();
+  async resetForm(): Promise<void> {
+    unsupported('resetForm');
   }
 
-  /**
-   * Resets all form fields to their default values
-   * @returns Number of fields reset
-   */
   async resetAllFields(): Promise<number> {
-    // In real implementation, would call native FFI
-    // FormFieldFFI.documentResetFormFields(docHandle)
-    this.clearCachePattern('form:.*');
-    this.emit('allFieldsReset');
-    return 0;
+    return unsupported('resetAllFields');
   }
 
-  /**
-   * Gets the default value of a form field
-   * @param fieldName Name of the field
-   * @returns Default value or empty string
-   */
-  async getFieldDefaultValue(fieldName: string): Promise<string> {
-    const cacheKey = `form:defaultvalue:${fieldName}`;
-    if (this.resultCache.has(cacheKey)) {
-      return this.resultCache.get(cacheKey);
-    }
-
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldGetDefaultValue(fieldHandle)
-    const value = '';
-    this.setCached(cacheKey, value);
-    return value;
+  async getFormAcroform(): Promise<any> {
+    return unsupported('getFormAcroform');
   }
 
-  /**
-   * Sets the default value of a form field
-   * @param fieldName Name of the field
-   * @param value New default value
-   */
-  async setFieldDefaultValue(fieldName: string, value: string): Promise<void> {
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldSetDefaultValue(fieldHandle, value)
-    this.clearCachePattern(`form:defaultvalue:${fieldName}`);
-    this.emit('fieldDefaultValueChanged', fieldName, value);
+  async getFieldDefaultValue(_fieldName: string): Promise<string> {
+    return unsupported('getFieldDefaultValue');
   }
 
-  /**
-   * Gets the flags of a form field (combination of bit flags)
-   * @param fieldName Name of the field
-   * @returns Field flags as integer
-   */
-  async getFieldFlags(fieldName: string): Promise<number> {
-    const cacheKey = `form:flags:${fieldName}`;
-    if (this.resultCache.has(cacheKey)) {
-      return this.resultCache.get(cacheKey);
-    }
-
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldGetFlags(fieldHandle)
-    const flags = 0;
-    this.setCached(cacheKey, flags);
-    return flags;
+  async setFieldDefaultValue(_fieldName: string, _value: string): Promise<void> {
+    unsupported('setFieldDefaultValue');
   }
 
-  /**
-   * Sets the flags of a form field
-   * Flags control field properties like readonly, required, etc.
-   * @param fieldName Name of the field
-   * @param flags New flags value
-   */
-  async setFieldFlags(fieldName: string, flags: number): Promise<void> {
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldSetFlags(fieldHandle, flags)
-    this.clearCachePattern(`form:flags:${fieldName}`);
-    this.emit('fieldFlagsChanged', fieldName, flags);
+  async getFieldFlags(_fieldName: string): Promise<number> {
+    return unsupported('getFieldFlags');
   }
 
-  /**
-   * Gets the tooltip text for a form field
-   * @param fieldName Name of the field
-   * @returns Tooltip text or empty string
-   */
-  async getFieldTooltip(fieldName: string): Promise<string> {
-    const cacheKey = `form:tooltip:${fieldName}`;
-    if (this.resultCache.has(cacheKey)) {
-      return this.resultCache.get(cacheKey);
-    }
-
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldGetTooltip(fieldHandle)
-    const tooltip = '';
-    this.setCached(cacheKey, tooltip);
-    return tooltip;
+  async setFieldFlags(_fieldName: string, _flags: number): Promise<void> {
+    unsupported('setFieldFlags');
   }
 
-  /**
-   * Sets the tooltip text for a form field
-   * @param fieldName Name of the field
-   * @param tooltip New tooltip text
-   */
-  async setFieldTooltip(fieldName: string, tooltip: string): Promise<void> {
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldSetTooltip(fieldHandle, tooltip)
-    this.clearCachePattern(`form:tooltip:${fieldName}`);
-    this.emit('fieldTooltipChanged', fieldName, tooltip);
+  async getFieldTooltip(_fieldName: string): Promise<string> {
+    return unsupported('getFieldTooltip');
   }
 
-  /**
-   * Gets the alternate name (UI name) for a form field
-   * @param fieldName Name of the field
-   * @returns Alternate name or empty string
-   */
-  async getFieldAlternateName(fieldName: string): Promise<string> {
-    const cacheKey = `form:altname:${fieldName}`;
-    if (this.resultCache.has(cacheKey)) {
-      return this.resultCache.get(cacheKey);
-    }
-
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldGetAlternateName(fieldHandle)
-    const name = '';
-    this.setCached(cacheKey, name);
-    return name;
+  async setFieldTooltip(_fieldName: string, _tooltip: string): Promise<void> {
+    unsupported('setFieldTooltip');
   }
 
-  /**
-   * Sets the alternate name (UI name) for a form field
-   * @param fieldName Name of the field
-   * @param alternateName New alternate name
-   */
-  async setFieldAlternateName(fieldName: string, alternateName: string): Promise<void> {
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldSetAlternateName(fieldHandle, alternateName)
-    this.clearCachePattern(`form:altname:${fieldName}`);
-    this.emit('fieldAlternateNameChanged', fieldName, alternateName);
+  async getFieldAlternateName(_fieldName: string): Promise<string> {
+    return unsupported('getFieldAlternateName');
   }
 
-  /**
-   * Checks if a form field is read-only
-   * @param fieldName Name of the field
-   * @returns True if field is read-only
-   */
-  async isFieldReadonly(fieldName: string): Promise<boolean> {
-    const cacheKey = `form:readonly:${fieldName}`;
-    if (this.resultCache.has(cacheKey)) {
-      return this.resultCache.get(cacheKey);
-    }
-
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldIsReadonly(fieldHandle)
-    const readonly = false;
-    this.setCached(cacheKey, readonly);
-    return readonly;
+  async setFieldAlternateName(_fieldName: string, _alternateName: string): Promise<void> {
+    unsupported('setFieldAlternateName');
   }
 
-  /**
-   * Sets the read-only status of a form field
-   * @param fieldName Name of the field
-   * @param readonly True to make field read-only
-   */
-  async setFieldReadonly(fieldName: string, readonly: boolean): Promise<void> {
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldSetReadonly(fieldHandle, readonly)
-    this.clearCachePattern(`form:readonly:${fieldName}`);
-    this.emit('fieldReadonlyChanged', fieldName, readonly);
+  async setFieldReadonly(_fieldName: string, _readonly: boolean): Promise<void> {
+    unsupported('setFieldReadonly');
   }
 
-  /**
-   * Checks if a form field is required
-   * @param fieldName Name of the field
-   * @returns True if field is required
-   */
-  async isFieldRequired(fieldName: string): Promise<boolean> {
-    const cacheKey = `form:required:${fieldName}`;
-    if (this.resultCache.has(cacheKey)) {
-      return this.resultCache.get(cacheKey);
-    }
-
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldIsRequired(fieldHandle)
-    const required = false;
-    this.setCached(cacheKey, required);
-    return required;
+  async setFieldRequired(_fieldName: string, _required: boolean): Promise<void> {
+    unsupported('setFieldRequired');
   }
 
-  /**
-   * Sets the required status of a form field
-   * @param fieldName Name of the field
-   * @param required True to make field required
-   */
-  async setFieldRequired(fieldName: string, required: boolean): Promise<void> {
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldSetRequired(fieldHandle, required)
-    this.clearCachePattern(`form:required:${fieldName}`);
-    this.emit('fieldRequiredChanged', fieldName, required);
+  async getFieldBackgroundColor(_fieldName: string): Promise<Rgb | null> {
+    return unsupported('getFieldBackgroundColor');
   }
 
-  /**
-   * Gets the background color of a form field
-   * @param fieldName Name of the field
-   * @returns Color as [R, G, B] array (0-255) or null if no color
-   */
-  async getFieldBackgroundColor(fieldName: string): Promise<[number, number, number] | null> {
-    const cacheKey = `form:bgcolor:${fieldName}`;
-    if (this.resultCache.has(cacheKey)) {
-      return this.resultCache.get(cacheKey);
-    }
-
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldGetBackgroundColor(fieldHandle) -> packed RGB
-    // Unpack: [(rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF]
-    const color: [number, number, number] | null = null;
-    this.setCached(cacheKey, color);
-    return color;
-  }
-
-  /**
-   * Sets the background color of a form field
-   * @param fieldName Name of the field
-   * @param red Red component (0-255)
-   * @param green Green component (0-255)
-   * @param blue Blue component (0-255)
-   */
   async setFieldBackgroundColor(
-    fieldName: string,
-    red: number,
-    green: number,
-    blue: number
+    _fieldName: string,
+    _red: number,
+    _green: number,
+    _blue: number
   ): Promise<void> {
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldSetBackgroundColor(fieldHandle, red, green, blue)
-    this.clearCachePattern(`form:bgcolor:${fieldName}`);
-    this.emit('fieldBackgroundColorChanged', fieldName, [red, green, blue]);
+    unsupported('setFieldBackgroundColor');
   }
 
-  /**
-   * Gets the text color of a form field
-   * @param fieldName Name of the field
-   * @returns Color as [R, G, B] array (0-255) or null if no color
-   */
-  async getFieldTextColor(fieldName: string): Promise<[number, number, number] | null> {
-    const cacheKey = `form:textcolor:${fieldName}`;
-    if (this.resultCache.has(cacheKey)) {
-      return this.resultCache.get(cacheKey);
-    }
-
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldGetTextColor(fieldHandle) -> packed RGB
-    // Unpack: [(rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF]
-    const color: [number, number, number] | null = null;
-    this.setCached(cacheKey, color);
-    return color;
+  async getFieldTextColor(_fieldName: string): Promise<Rgb | null> {
+    return unsupported('getFieldTextColor');
   }
 
-  /**
-   * Sets the text color of a form field
-   * @param fieldName Name of the field
-   * @param red Red component (0-255)
-   * @param green Green component (0-255)
-   * @param blue Blue component (0-255)
-   */
   async setFieldTextColor(
-    fieldName: string,
-    red: number,
-    green: number,
-    blue: number
+    _fieldName: string,
+    _red: number,
+    _green: number,
+    _blue: number
   ): Promise<void> {
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldSetTextColor(fieldHandle, red, green, blue)
-    this.clearCachePattern(`form:textcolor:${fieldName}`);
-    this.emit('fieldTextColorChanged', fieldName, [red, green, blue]);
+    unsupported('setFieldTextColor');
   }
 
-  /**
-   * Validates a form field
-   * Checks field consistency and compliance
-   * @param fieldName Name of the field
-   * @returns True if field is valid
-   */
-  async validateField(fieldName: string): Promise<boolean> {
-    // In real implementation, would call native FFI
-    // FormFieldFFI.formFieldValidate(fieldHandle)
-    this.emit('fieldValidated', fieldName);
-    return true;
+  async validateField(_fieldName: string): Promise<boolean> {
+    return unsupported('validateField');
   }
 
-  /**
-   * Gets form statistics
-   * @returns Object with form statistics
-   */
-  async getFormStatistics(): Promise<Record<string, number>> {
-    const cacheKey = 'form:statistics';
-    if (this.resultCache.has(cacheKey)) {
-      return this.resultCache.get(cacheKey);
-    }
-
-    // In real implementation, would combine multiple FFI calls
-    const stats = {
-      total_fields: 0,
-      required_fields: 0,
-      readonly_fields: 0,
-    };
-    this.setCached(cacheKey, stats);
-    return stats;
+  private async existingField(fieldName: string): Promise<FormField> {
+    const field = await this.getField(fieldName);
+    if (!field) throw new Error(`the document has no form field named ${fieldName}`);
+    return field;
   }
+}
 
-  /**
-   * Batch sets multiple field values
-   * @param values Map of field names to values
-   * @returns Number of fields updated
-   */
-  async batchSetValues(values: Record<string, string>): Promise<number> {
-    // In real implementation, would call FFI for each field
-    this.clearCachePattern('form:.*');
-    this.emit('batchValuesSet', Object.keys(values).length);
-    return Object.keys(values).length;
-  }
-
-  /**
-   * Batch gets multiple field values
-   * @param fieldNames Array of field names
-   * @returns Map of field names to values
-   */
-  async getBatchValues(fieldNames: string[]): Promise<Record<string, string>> {
-    const result: Record<string, string> = {};
-    for (const name of fieldNames) {
-      result[name] = '';
-    }
-    return result;
-  }
-
-  // Private helper methods
-  private setCached(key: string, value: any): void {
-    this.resultCache.set(key, value);
-
-    // Simple LRU eviction
-    if (this.resultCache.size > this.maxCacheSize) {
-      const firstKey = this.resultCache.keys().next().value;
-      if (firstKey !== undefined) {
-        this.resultCache.delete(firstKey);
-      }
-    }
-  }
-
-  private clearCachePattern(pattern: string): void {
-    const regex = new RegExp(pattern);
-    const keysToDelete = Array.from(this.resultCache.keys()).filter((key) => regex.test(key));
-    keysToDelete.forEach((key) => {
-      this.resultCache.delete(key);
-    });
-  }
+function unsupported(op: string): never {
+  return unavailable(op, 'the Node.js package has no such operation on form fields');
 }
 
 export default FormFieldManager;

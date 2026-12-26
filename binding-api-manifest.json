@@ -8742,6 +8742,7 @@
     "PdfDocumentImpl.convertToPdfA",
     "PdfDocumentImpl.documentInfo",
     "PdfDocumentImpl.estimateRenderTime",
+    "PdfDocumentImpl.exportFormData",
     "PdfDocumentImpl.extractAllText",
     "PdfDocumentImpl.extractChars",
     "PdfDocumentImpl.extractPageAuto",

@@ -773,6 +773,14 @@ class PdfDocumentImpl {
     this.ensureOpen();
     return native.getFormFields(this._handle);
   }
+
+  /** The values of the form as an FDF (ISO 32000-1:2008, 12.7.7) or an XFDF file. */
+  exportFormData(format: 'fdf' | 'xfdf' = 'fdf'): Buffer {
+    this.ensureOpen();
+    const formatType = ['fdf', 'xfdf'].indexOf(format);
+    if (formatType < 0) throw new TypeError(`form data is 'fdf' or 'xfdf', not ${format}`);
+    return native.documentExportFormData(this._handle, formatType);
+  }
   getOutline(): any {
     this.ensureOpen();
     return native.getOutline(this._handle);

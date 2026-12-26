@@ -9,6 +9,7 @@ All notable changes to PDFOxide are documented here.
 ### Added
 
 - **The characters of a page can be read without `/ToUnicode`.** For a file whose map is known to be wrong, `extract_chars` takes `use_to_unicode=False` in Python, and the same option in every binding that reads characters: each font is then read by its encoding and by the tables of its own program. In Rust it is `extract_chars_with_options` with `CharReadOptions`, in C `pdf_document_extract_chars_with_options`. Requested by @Tsafaras (#3515).
+- **Node.js: `PdfDocument.exportFormData('fdf' | 'xfdf')`** gives the values of the form as an FDF or XFDF file.
 
 ### Fixed
 
@@ -18,6 +19,7 @@ All notable changes to PDFOxide are documented here.
 - **A word gap in vertical writing is read as one.** Down a vertical line a positive number in a `TJ` array opens a gap; only negative ones, which draw the glyphs together, were taken for word gaps (#3512).
 - **Python methods return on a long document that raises a warning.** `extract_text_auto`, `extract_page_auto`, `classify_page`, `classify_document`, `page_layout_params`, `page`, the `remove_*` and `erase_*` methods of headers, footers and artifacts, and the conversions to DOCX, PPTX and XLSX held the GIL while threads that needed it for logging read the pages, from 256 pages on. They now release it, and so do the other methods that several threads can call on one document at once, which could wait for each other for ever at any length, and `Pdf.from_html_css`. A method that needs the document for itself (an edit, `page`, `metadata`, `page_rotation` and others) raises `RuntimeError` while another thread reads it, as it already did beside `extract_text`, and a `Page` that is read meanwhile raises it as well, not a panic (#3513).
 - **A document keeps at most 1,000 warnings.** Read again and again, a damaged page added its warnings to `structured_warnings` each time, without end. One last entry now says that further ones were dropped.
+- **Node.js: `FormFieldManager` makes no answer up.** It reported edits it never made, called every field valid and exported nothing. It now reads the fields of the document, changes values and flattens through a `DocumentEditor`, exports FDF and XFDF, and throws `UnsupportedFeatureException` for what the package cannot do. Asking whether an unknown field is read-only or required is an error, `getBatchValues` leaves unknown names out, and a failed read rejects instead of emitting `error` (#3517).
 - **A logger that waits for another thread does not stop the reading of documents.** The locks of the `/ToUnicode` maps were held while the logger was called.
 
 ### Changed
