@@ -225,6 +225,7 @@
   "pdf_document_export_form_data_to_bytes",
   "pdf_document_extract_all_text",
   "pdf_document_extract_chars",
+  "pdf_document_extract_chars_with_options",
   "pdf_document_extract_chars_with_reading_order",
   "pdf_document_extract_images_in_rect",
   "pdf_document_extract_lines_in_rect",
@@ -734,7 +735,7 @@
     "pdf_document_erase_header",
     "pdf_document_export_form_data_to_bytes",
     "pdf_document_extract_all_text",
-    "pdf_document_extract_chars_with_reading_order",
+    "pdf_document_extract_chars_with_options",
     "pdf_document_extract_images_in_rect",
     "pdf_document_extract_page_auto",
     "pdf_document_extract_paths",
@@ -1046,7 +1047,8 @@
     "pdf_validate_pdf_x_level"
    ],
    "removed": {
-    "pdf_document_extract_chars": "Read through pdf_document_extract_chars_with_reading_order, the same characters in the order the caller picks.",
+    "pdf_document_extract_chars": "Read through pdf_document_extract_chars_with_options, the same characters in the order the caller picks.",
+    "pdf_document_extract_chars_with_reading_order": "Read through pdf_document_extract_chars_with_options, which takes the reading order too.",
     "pdf_get_rendered_image_data": "Read through the borrowing getter (pdf_get_rendered_image_data_borrowed), which the binding copies once; the copying getter stays in the C ABI.",
     "pdf_oxide_char_count": "A page's words, characters, lines and tables are read in one native call through the list reads; the per-field getters stay in the C ABI.",
     "pdf_oxide_char_get_bbox": "A page's words, characters, lines and tables are read in one native call through the list reads; the per-field getters stay in the C ABI.",
@@ -1094,7 +1096,7 @@
     "pdf_document_erase_footer",
     "pdf_document_erase_header",
     "pdf_document_extract_all_text",
-    "pdf_document_extract_chars_with_reading_order",
+    "pdf_document_extract_chars_with_options",
     "pdf_document_extract_page_auto",
     "pdf_document_extract_structured_to_json",
     "pdf_document_extract_text",
@@ -1204,7 +1206,10 @@
     "pdf_sign_bytes_pades_opts",
     "pdf_signature_free",
     "pdf_signature_get_pades_level"
-   ]
+   ],
+   "removed": {
+    "pdf_document_extract_chars_with_reading_order": "Read through pdf_document_extract_chars_with_options, which takes the reading order too."
+   }
   },
   "node:symbols": {
    "names": [
@@ -1310,7 +1315,7 @@
     "pdf_document_export_form_data_to_bytes",
     "pdf_document_extract_all_text",
     "pdf_document_extract_chars",
-    "pdf_document_extract_chars_with_reading_order",
+    "pdf_document_extract_chars_with_options",
     "pdf_document_extract_images_in_rect",
     "pdf_document_extract_lines_in_rect",
     "pdf_document_extract_page_auto",
@@ -1700,6 +1705,7 @@
     "pdf_validate_pdf_x_level"
    ],
    "removed": {
+    "pdf_document_extract_chars_with_reading_order": "Read through pdf_document_extract_chars_with_options, which takes the reading order too.",
     "pdf_document_import_form_data": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_form_import_from_file": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_render_page_with_options": "The addon renders through pdf_render_page_with_options_ex, the same call with the optional-content layers to leave out (RenderOptions.excludedLayers); no layers is the same render.",
@@ -1829,7 +1835,7 @@
     "pdf_document_export_form_data_to_bytes",
     "pdf_document_extract_all_text",
     "pdf_document_extract_chars",
-    "pdf_document_extract_chars_with_reading_order",
+    "pdf_document_extract_chars_with_options",
     "pdf_document_extract_images_in_rect",
     "pdf_document_extract_lines_in_rect",
     "pdf_document_extract_page_auto",
@@ -2220,6 +2226,7 @@
    ],
    "removed": {
     "pdf_add_barcode_to_page": "The declaration had parameters the library's entry does not have, and no C# method called it.",
+    "pdf_document_extract_chars_with_reading_order": "Read through pdf_document_extract_chars_with_options, which takes the reading order too.",
     "pdf_document_import_form_data": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_document_sign": "The declaration did not match the library's signature, and no C# method called it.",
     "pdf_form_import_from_file": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry."
@@ -2289,7 +2296,7 @@
     "pdf_document_clear_search_index",
     "pdf_document_export_form_data_to_bytes",
     "pdf_document_extract_chars",
-    "pdf_document_extract_chars_with_reading_order",
+    "pdf_document_extract_chars_with_options",
     "pdf_document_extract_page_auto",
     "pdf_document_extract_paths",
     "pdf_document_extract_structured_to_json",
@@ -2694,6 +2701,7 @@
     "pdf_document_erase_footer": "Attached with a placeholder signature that is not the library's, and no Ruby method called it; Ruby attaches only the symbols it calls, with their real signatures.",
     "pdf_document_erase_header": "Attached with a placeholder signature that is not the library's, and no Ruby method called it; Ruby attaches only the symbols it calls, with their real signatures.",
     "pdf_document_extract_all_text": "Attached with a placeholder signature that is not the library's, and no Ruby method called it; Ruby attaches only the symbols it calls, with their real signatures.",
+    "pdf_document_extract_chars_with_reading_order": "Read through pdf_document_extract_chars_with_options, which takes the reading order too.",
     "pdf_document_extract_images_in_rect": "Attached with a placeholder signature that is not the library's, and no Ruby method called it; Ruby attaches only the symbols it calls, with their real signatures.",
     "pdf_document_extract_lines_in_rect": "Attached with a placeholder signature that is not the library's, and no Ruby method called it; Ruby attaches only the symbols it calls, with their real signatures.",
     "pdf_document_extract_tables": "Attached with a placeholder signature that is not the library's, and no Ruby method called it; Ruby attaches only the symbols it calls, with their real signatures.",
@@ -2801,7 +2809,7 @@
     "pdf_document_classify_document",
     "pdf_document_classify_page",
     "pdf_document_clear_search_index",
-    "pdf_document_extract_chars_with_reading_order",
+    "pdf_document_extract_chars_with_options",
     "pdf_document_extract_page_auto",
     "pdf_document_extract_paths",
     "pdf_document_extract_structured_to_json",
@@ -3096,6 +3104,7 @@
     "pdf_validate_pdf_ua"
    ],
    "removed": {
+    "pdf_document_extract_chars_with_reading_order": "Read through pdf_document_extract_chars_with_options, which takes the reading order too.",
     "pdf_oxide_char_count": "read through the whole-list `pdf_oxide_*_list_records` call, one native call per list; the per-field getter stays in the C ABI and the binding's own API is unchanged",
     "pdf_oxide_line_count": "read through the whole-list `pdf_oxide_*_list_records` call, one native call per list; the per-field getter stays in the C ABI and the binding's own API is unchanged",
     "pdf_oxide_line_get_bbox": "read through the whole-list `pdf_oxide_*_list_records` call, one native call per list; the per-field getter stays in the C ABI and the binding's own API is unchanged",
@@ -3207,7 +3216,7 @@
     "pdf_document_erase_header",
     "pdf_document_export_form_data_to_bytes",
     "pdf_document_extract_all_text",
-    "pdf_document_extract_chars_with_reading_order",
+    "pdf_document_extract_chars_with_options",
     "pdf_document_extract_images_in_rect",
     "pdf_document_extract_lines_in_rect",
     "pdf_document_extract_page_auto",
@@ -3566,6 +3575,7 @@
    ],
    "removed": {
     "pdf_document_extract_chars": "no longer called: the binding reads this list through `pdf_oxide_*_list_records`",
+    "pdf_document_extract_chars_with_reading_order": "Read through pdf_document_extract_chars_with_options, which takes the reading order too.",
     "pdf_document_import_form_data": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_form_import_from_file": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_oxide_char_count": "read through the whole-list `pdf_oxide_*_list_records` call, one native call per list; the per-field getter stays in the C ABI and the binding's own API is unchanged",
@@ -3703,7 +3713,7 @@
     "pdf_document_export_form_data_to_bytes",
     "pdf_document_extract_all_text",
     "pdf_document_extract_chars",
-    "pdf_document_extract_chars_with_reading_order",
+    "pdf_document_extract_chars_with_options",
     "pdf_document_extract_images_in_rect",
     "pdf_document_extract_lines_in_rect",
     "pdf_document_extract_page_auto",
@@ -4060,6 +4070,7 @@
     "pdf_validate_pdf_x_level"
    ],
    "removed": {
+    "pdf_document_extract_chars_with_reading_order": "Read through pdf_document_extract_chars_with_options, which takes the reading order too.",
     "pdf_document_import_form_data": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_form_import_from_file": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_oxide_char_count": "read through the whole-list `pdf_oxide_*_list_records` call, one native call per list; the per-field getter stays in the C ABI and the binding's own API is unchanged",
@@ -4196,6 +4207,7 @@
     "pdf_document_erase_header",
     "pdf_document_export_form_data_to_bytes",
     "pdf_document_extract_all_text",
+    "pdf_document_extract_chars_with_options",
     "pdf_document_extract_chars_with_reading_order",
     "pdf_document_extract_images_in_rect",
     "pdf_document_extract_lines_in_rect",
@@ -4578,7 +4590,7 @@
     "pdf_validate_pdf_x_level"
    ],
    "removed": {
-    "pdf_document_extract_chars": "Read through pdf_document_extract_chars_with_reading_order, the same characters in the order the caller picks.",
+    "pdf_document_extract_chars": "Read through pdf_document_extract_chars_with_options, the same characters in the order the caller picks.",
     "pdf_document_import_form_data": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_form_import_from_file": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_oxide_char_get_bbox": "read through the whole-list `pdf_oxide_*_list_records` call, one native call per list; the per-field getter stays in the C ABI and the binding's own API is unchanged",
@@ -4689,7 +4701,7 @@
     "pdf_document_erase_header",
     "pdf_document_export_form_data_to_bytes",
     "pdf_document_extract_all_text",
-    "pdf_document_extract_chars_with_reading_order",
+    "pdf_document_extract_chars_with_options",
     "pdf_document_extract_images_in_rect",
     "pdf_document_extract_lines_in_rect",
     "pdf_document_extract_page_auto",
@@ -5044,7 +5056,8 @@
     "pdf_validate_pdf_x_level"
    ],
    "removed": {
-    "pdf_document_extract_chars": "Read through pdf_document_extract_chars_with_reading_order, the same characters in the order the caller picks.",
+    "pdf_document_extract_chars": "Read through pdf_document_extract_chars_with_options, the same characters in the order the caller picks.",
+    "pdf_document_extract_chars_with_reading_order": "Read through pdf_document_extract_chars_with_options, which takes the reading order too.",
     "pdf_document_import_form_data": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_form_import_from_file": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_get_rendered_image_data": "Read through the borrowing getter (pdf_get_rendered_image_data_borrowed), which the binding copies once; the copying getter stays in the C ABI.",
@@ -5173,7 +5186,7 @@
     "pdf_document_erase_header",
     "pdf_document_export_form_data_to_bytes",
     "pdf_document_extract_all_text",
-    "pdf_document_extract_chars_with_reading_order",
+    "pdf_document_extract_chars_with_options",
     "pdf_document_extract_images_in_rect",
     "pdf_document_extract_lines_in_rect",
     "pdf_document_extract_page_auto",
@@ -5529,7 +5542,8 @@
     "pdf_validate_pdf_x_level"
    ],
    "removed": {
-    "pdf_document_extract_chars": "Read through pdf_document_extract_chars_with_reading_order, the same characters in the order the caller picks.",
+    "pdf_document_extract_chars": "Read through pdf_document_extract_chars_with_options, the same characters in the order the caller picks.",
+    "pdf_document_extract_chars_with_reading_order": "Read through pdf_document_extract_chars_with_options, which takes the reading order too.",
     "pdf_document_import_form_data": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_form_import_from_file": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_oxide_char_count": "read through the whole-list `pdf_oxide_*_list_records` call, one native call per list; the per-field getter stays in the C ABI and the binding's own API is unchanged",
@@ -5667,7 +5681,7 @@
     "pdf_document_erase_header",
     "pdf_document_export_form_data_to_bytes",
     "pdf_document_extract_all_text",
-    "pdf_document_extract_chars_with_reading_order",
+    "pdf_document_extract_chars_with_options",
     "pdf_document_extract_images_in_rect",
     "pdf_document_extract_lines_in_rect",
     "pdf_document_extract_page_auto",
@@ -6023,7 +6037,8 @@
     "pdf_validate_pdf_x_level"
    ],
    "removed": {
-    "pdf_document_extract_chars": "Read through pdf_document_extract_chars_with_reading_order, the same characters in the order the caller picks.",
+    "pdf_document_extract_chars": "Read through pdf_document_extract_chars_with_options, the same characters in the order the caller picks.",
+    "pdf_document_extract_chars_with_reading_order": "Read through pdf_document_extract_chars_with_options, which takes the reading order too.",
     "pdf_document_import_form_data": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_form_import_from_file": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_oxide_char_count": "read through the whole-list `pdf_oxide_*_list_records` call, one native call per list; the per-field getter stays in the C ABI and the binding's own API is unchanged",
@@ -6154,7 +6169,7 @@
     "pdf_document_export_form_data_to_bytes",
     "pdf_document_extract_all_text",
     "pdf_document_extract_chars",
-    "pdf_document_extract_chars_with_reading_order",
+    "pdf_document_extract_chars_with_options",
     "pdf_document_extract_images_in_rect",
     "pdf_document_extract_lines_in_rect",
     "pdf_document_extract_page_auto",
@@ -6483,6 +6498,7 @@
     "pdf_validate_pdf_x_level"
    ],
    "removed": {
+    "pdf_document_extract_chars_with_reading_order": "Read through pdf_document_extract_chars_with_options, which takes the reading order too.",
     "pdf_document_import_form_data": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_form_import_from_file": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_oxide_char_count": "read through the whole-list `pdf_oxide_*_list_records` call, one native call per list; the per-field getter stays in the C ABI and the binding's own API is unchanged",
@@ -6609,7 +6625,7 @@
     "pdf_document_export_form_data_to_bytes",
     "pdf_document_extract_all_text",
     "pdf_document_extract_chars",
-    "pdf_document_extract_chars_with_reading_order",
+    "pdf_document_extract_chars_with_options",
     "pdf_document_extract_images_in_rect",
     "pdf_document_extract_lines_in_rect",
     "pdf_document_extract_page_auto",
@@ -6934,6 +6950,7 @@
     "pdf_validate_pdf_x_level"
    ],
    "removed": {
+    "pdf_document_extract_chars_with_reading_order": "Read through pdf_document_extract_chars_with_options, which takes the reading order too.",
     "pdf_document_import_form_data": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_form_import_from_file": "The C entry is kept but always fails as unsupported: form data is imported through the document editor, so the binding no longer reaches the document-handle entry.",
     "pdf_get_rendered_image_data": "read through the borrowing getter (`*_data_borrowed`), which the binding copies once; the copying getter stays in the C ABI",
@@ -7146,6 +7163,7 @@
     "PdfDocument.extract_chars",
     "PdfDocument.extract_chars_filtered",
     "PdfDocument.extract_chars_in_rect",
+    "PdfDocument.extract_chars_with_options",
     "PdfDocument.extract_embedded_files",
     "PdfDocument.extract_embedded_fonts",
     "PdfDocument.extract_embedded_fonts_with_unicode_maps",
@@ -9574,8 +9592,8 @@
     "Java_fyi_oxide_pdf_PdfDocument_nativeVersion",
     "Java_fyi_oxide_pdf_PdfDocument_nativeViewerSettings",
     "Java_fyi_oxide_pdf_PdfPage_nativeAnnotations",
-    "Java_fyi_oxide_pdf_PdfPage_nativeChars",
-    "Java_fyi_oxide_pdf_PdfPage_nativeCharsJson",
+    "Java_fyi_oxide_pdf_PdfPage_nativeCharsJsonWithOptions",
+    "Java_fyi_oxide_pdf_PdfPage_nativeCharsWithOptions",
     "Java_fyi_oxide_pdf_PdfPage_nativeImageHandles",
     "Java_fyi_oxide_pdf_PdfPage_nativeImages",
     "Java_fyi_oxide_pdf_PdfPage_nativeLines",
@@ -9603,7 +9621,11 @@
     "Java_fyi_oxide_pdf_Pdf_nativePlanSplitCount",
     "Java_fyi_oxide_pdf_Pdf_nativeSaveBytes",
     "Java_fyi_oxide_pdf_Pdf_nativeSplitBytes"
-   ]
+   ],
+   "removed": {
+    "Java_fyi_oxide_pdf_PdfPage_nativeChars": "nativeCharsWithOptions takes whether to use /ToUnicode too; the new name makes a library and a jar of different versions fail to link.",
+    "Java_fyi_oxide_pdf_PdfPage_nativeCharsJson": "nativeCharsJsonWithOptions takes whether to use /ToUnicode too; the new name makes a library and a jar of different versions fail to link."
+   }
   },
   "java:methods": {
    "names": [
@@ -9909,7 +9931,9 @@
     "PdfOcrUnavailableException.PdfOcrUnavailableException/2",
     "PdfPage.annotations/0",
     "PdfPage.chars/0",
+    "PdfPage.chars/1",
     "PdfPage.charsJson/1",
+    "PdfPage.charsJson/2",
     "PdfPage.cropBox/0",
     "PdfPage.height/0",
     "PdfPage.imageHandles/0",
@@ -10175,6 +10199,7 @@
     "PdfDocument.searchSeq/1",
     "PdfPage.annotationsSeq/0",
     "PdfPage.charsSeq/0",
+    "PdfPage.charsSeq/1",
     "PdfPage.imageHandlesSeq/0",
     "PdfPage.imagesSeq/0",
     "PdfPage.linesSeq/0",
@@ -10203,8 +10228,11 @@
     "pdf-oxide.core/bbox->map/1",
     "pdf-oxide.core/char->map/1",
     "pdf-oxide.core/char-maps/1",
+    "pdf-oxide.core/char-maps/2",
     "pdf-oxide.core/chars-json/3",
+    "pdf-oxide.core/chars-json/4",
     "pdf-oxide.core/chars/1",
+    "pdf-oxide.core/chars/2",
     "pdf-oxide.core/classify-document/1",
     "pdf-oxide.core/classify-level/1",
     "pdf-oxide.core/classify-page/2",
@@ -10600,6 +10628,7 @@
     "PdfDocument.ExtractAllTextAsync/0",
     "PdfDocument.ExtractCharRecords/1",
     "PdfDocument.ExtractCharRecords/2",
+    "PdfDocument.ExtractCharRecords/3",
     "PdfDocument.ExtractChars/1",
     "PdfDocument.ExtractImages/1",
     "PdfDocument.ExtractPageAuto/1",
@@ -11710,6 +11739,7 @@
     "PdfDocument.ExportFormData",
     "PdfDocument.ExtractAllText",
     "PdfDocument.ExtractChars",
+    "PdfDocument.ExtractCharsWithOptions",
     "PdfDocument.ExtractCharsWithReadingOrder",
     "PdfDocument.ExtractImagesInRect",
     "PdfDocument.ExtractPageAuto",
@@ -12261,6 +12291,7 @@
     "Document.exportFormDataToBytes",
     "Document.extractAllText",
     "Document.extractChars",
+    "Document.extractCharsWithOptions",
     "Document.extractCharsWithReadingOrder",
     "Document.extractImagesInRect",
     "Document.extractLinesInRect",
@@ -12761,7 +12792,7 @@
     "PdfOxide.Native.doc_export_form_data_to_bytes",
     "PdfOxide.Native.doc_extract_all_text",
     "PdfOxide.Native.doc_extract_chars",
-    "PdfOxide.Native.doc_extract_chars_ordered",
+    "PdfOxide.Native.doc_extract_chars_with_options",
     "PdfOxide.Native.doc_extract_images_in_rect",
     "PdfOxide.Native.doc_extract_lines_in_rect",
     "PdfOxide.Native.doc_extract_page_auto",
@@ -13475,6 +13506,7 @@
     "PdfOxide.xmp_metadata"
    ],
    "removed": {
+    "PdfOxide.Native.doc_extract_chars_ordered": "Native.doc_extract_chars_with_options takes the reading order and whether to use /ToUnicode.",
     "PdfOxide.Native.doc_import_form_data": "Removed in 0.3.79: the document-handle form-import entries always answered unsupported; form data is imported through the editor (CHANGELOG, Changed).",
     "PdfOxide.Native.form_import_from_file": "Removed in 0.3.79: the document-handle form-import entries always answered unsupported; form data is imported through the editor (CHANGELOG, Changed).",
     "PdfOxide.form_import_from_file": "Removed in 0.3.79: the document-handle form-import entries always answered unsupported; form data is imported through the editor (CHANGELOG, Changed).",
@@ -13537,6 +13569,7 @@
     "POXDocument.extractAllTextWithError:",
     "POXDocument.extractChars:error:",
     "POXDocument.extractChars:readingOrder:error:",
+    "POXDocument.extractChars:readingOrder:useToUnicode:error:",
     "POXDocument.extractImagesInRect:x:y:width:height:error:",
     "POXDocument.extractLinesInRect:x:y:width:height:error:",
     "POXDocument.extractPageAuto:optionsJson:error:",

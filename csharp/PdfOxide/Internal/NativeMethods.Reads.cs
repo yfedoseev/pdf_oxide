@@ -38,7 +38,7 @@ namespace PdfOxide.Internal
 
         [LibraryImport(LibName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        public static partial IntPtr pdf_document_extract_chars_with_reading_order(IntPtr handle, int pageIndex, int readingOrder, out int errorCode);
+        public static partial IntPtr pdf_document_extract_chars_with_options(IntPtr handle, int pageIndex, int readingOrder, [MarshalAs(UnmanagedType.I1)] bool useToUnicode, out int errorCode);
 
         [LibraryImport(LibName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

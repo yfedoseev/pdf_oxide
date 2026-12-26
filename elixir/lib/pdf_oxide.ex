@@ -463,14 +463,28 @@ defmodule PdfOxide do
 
   Options: `reading_order: :top_to_bottom` (default) or `:content_stream`
   (sorted by `sequence`); another order is an `ArgumentError`.
+  `use_to_unicode: false` reads every font as one that has no `/ToUnicode`: by
+  its encoding and by the tables of its own program. It is for a file whose
+  `/ToUnicode` is known to be wrong; where the map is right, the text read
+  without it is poorer.
   """
   def extract_chars(%Document{ref: ref}, page, opts \\ []) do
     order = Keyword.get(opts, :reading_order, :top_to_bottom)
+    use_to_unicode = Keyword.get(opts, :use_to_unicode, true)
+
+    unless is_boolean(use_to_unicode),
+      do: raise(ArgumentError, "use_to_unicode is true or false, not #{inspect(use_to_unicode)}")
 
     unless order in [:top_to_bottom, :content_stream],
       do: raise(ArgumentError, "characters have no #{inspect(order)} order")
 
-    with {:ok, list} <- Native.doc_extract_chars_ordered(ref, page, @reading_orders[order]) do
+    with {:ok, list} <-
+           Native.doc_extract_chars_with_options(
+             ref,
+             page,
+             @reading_orders[order],
+             use_to_unicode
+           ) do
       {:ok,
        Enum.map(list, fn char ->
          {cp, x, y, w, h, font, size, synthetic, ascent, descent, advance, matrix, sequence,

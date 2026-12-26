@@ -4,14 +4,21 @@ All notable changes to PDFOxide are documented here.
 
 ## [0.3.83] - 2027-01-01
 
-> Python methods that never returned, word gaps in vertical text, and pages without text
+> Python methods that never returned, word gaps in vertical text, pages without text, and characters read without `/ToUnicode`
+
+### Added
+
+- **The characters of a page can be read without `/ToUnicode`.** For a file whose map is known to be wrong, `extract_chars` takes `use_to_unicode=False` in Python, and the same option in every binding that reads characters: each font is then read by its encoding and by the tables of its own program. In Rust it is `extract_chars_with_options` with `CharReadOptions`, in C `pdf_document_extract_chars_with_options`. Requested by @Tsafaras (#3515).
 
 ### Fixed
 
+- **A character of slanted text has the box of its advance.** Where the text matrix leans the letters, as an italic made of an upright font does, the lean was added to the width, so each box ran over the next character. Reported by @Tsafaras (#3514).
 - **The space put in at a word gap has the width of the gap.** Where the size of the text is set in the text matrix its box was too narrow, and in turned text it lay across the line. Reported by @Tsafaras (#3504).
-- **`has_text_layer` is false for a page whose text objects show nothing.** An empty text object, an empty string or only spaces counted, so such a scan was not sent to OCR. It now reads the page's text, so text in a hidden layer, under a clip, off the page or in a font without Unicode does not count either, and an encrypted document that was not opened with its password is an error. Where part of a page with fonts or forms could not be read, or is past a limit, it is true, as that part may have held text. Reported by @Tsafaras (#3508).
+- **`has_text_layer` (Rust and Python) is false for a page whose text objects show nothing.** An empty text object, an empty string or only spaces counted, so such a scan was not sent to OCR. It now reads the page's text, so text in a hidden layer, under a clip, off the page or in a font without Unicode does not count either, and an encrypted document that was not opened with its password is an error. Where part of a page with fonts or forms could not be read, or is past a limit, it is true, as that part may have held text. Reported by @Tsafaras (#3508).
 - **A word gap in vertical writing is read as one.** Down a vertical line a positive number in a `TJ` array opens a gap; only negative ones, which draw the glyphs together, were taken for word gaps (#3512).
 - **Python methods return on a long document that raises a warning.** `extract_text_auto`, `extract_page_auto`, `classify_page`, `classify_document`, `page_layout_params`, `page`, the `remove_*` and `erase_*` methods of headers, footers and artifacts, and the conversions to DOCX, PPTX and XLSX held the GIL while threads that needed it for logging read the pages, from 256 pages on. They now release it, and so do the other methods that several threads can call on one document at once, which could wait for each other for ever at any length, and `Pdf.from_html_css`. A method that needs the document for itself (an edit, `page`, `metadata`, `page_rotation` and others) raises `RuntimeError` while another thread reads it, as it already did beside `extract_text`, and a `Page` that is read meanwhile raises it as well, not a panic (#3513).
+- **A document keeps at most 1,000 warnings.** Read again and again, a damaged page added its warnings to `structured_warnings` each time, without end. One last entry now says that further ones were dropped.
+- **A logger that waits for another thread does not stop the reading of documents.** The locks of the `/ToUnicode` maps were held while the logger was called.
 
 ### Changed
 

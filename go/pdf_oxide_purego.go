@@ -272,7 +272,7 @@ var (
 	ffiPdfDocumentToHTMLAllWithOptions     func(handle uintptr, opts string, errCode *int32) *byte
 	ffiPdfDocumentToPlainTextAllWithOpts   func(handle uintptr, opts string, errCode *int32) *byte
 	ffiPdfPageGetElementsWithReadingOrder  func(handle uintptr, pageIndex int32, order int32, errCode *int32) uintptr
-	ffiPdfDocumentExtractCharsWithOrder    func(handle uintptr, pageIndex int32, order int32, errCode *int32) uintptr
+	ffiPdfDocumentExtractCharsWithOptions  func(handle uintptr, pageIndex int32, order int32, useToUnicode bool, errCode *int32) uintptr
 	ffiPdfOxideCharCount                   func(chars uintptr) int32
 	ffiPdfOxideCharGetChar                 func(chars uintptr, index int32, errCode *int32) uint32
 	ffiPdfOxideCharGetBbox                 func(chars uintptr, index int32, x, y, w, h *float32, errCode *int32)
@@ -424,7 +424,7 @@ func registerFFI(lib uintptr) {
 	r(&ffiPdfDocumentToHTMLAllWithOptions, "pdf_document_to_html_all_with_options")
 	r(&ffiPdfDocumentToPlainTextAllWithOpts, "pdf_document_to_plain_text_all_with_options")
 	r(&ffiPdfPageGetElementsWithReadingOrder, "pdf_page_get_elements_with_reading_order")
-	r(&ffiPdfDocumentExtractCharsWithOrder, "pdf_document_extract_chars_with_reading_order")
+	r(&ffiPdfDocumentExtractCharsWithOptions, "pdf_document_extract_chars_with_options")
 	r(&ffiPdfOxideCharCount, "pdf_oxide_char_count")
 	r(&ffiPdfOxideCharGetChar, "pdf_oxide_char_get_char")
 	r(&ffiPdfOxideCharGetBbox, "pdf_oxide_char_get_bbox")
@@ -2472,13 +2472,18 @@ func (doc *PdfDocument) ExtractChars(pageIndex int) ([]Char, error) {
 // ReadingOrderTopToBottom or ReadingOrderContentStream (sorted by Sequence).
 // Any other order is an error: characters have no column or structure order.
 func (doc *PdfDocument) ExtractCharsWithReadingOrder(pageIndex int, order ReadingOrder) ([]Char, error) {
+	return doc.ExtractCharsWithOptions(pageIndex, CharReadOptions{ReadingOrder: order})
+}
+
+// ExtractCharsWithOptions extracts a page's characters as options says.
+func (doc *PdfDocument) ExtractCharsWithOptions(pageIndex int, options CharReadOptions) ([]Char, error) {
 	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return nil, err
 	}
 	defer doc.mu.RUnlock()
 	var ec int32
-	h := ffiPdfDocumentExtractCharsWithOrder(doc.handle, int32(pageIndex), int32(order), &ec)
+	h := ffiPdfDocumentExtractCharsWithOptions(doc.handle, int32(pageIndex), int32(options.ReadingOrder), !options.IgnoreToUnicode, &ec)
 	if ec != 0 {
 		return nil, ffiErrorFromInt(int(ec))
 	}

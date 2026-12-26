@@ -1422,7 +1422,13 @@ impl PyPdfDocument {
     ///     reading_order (str, optional): ``"top_to_bottom"`` (default) or
     ///         ``"content_stream"``, the order the page draws the characters in
     ///         (each character's ``sequence``)
-    #[pyo3(signature = (page, region=None, exclude_layers=None, exclude_inks=None, reading_order=None))]
+    ///     use_to_unicode (bool, optional): Default ``True``. With ``False`` every
+    ///         font is read as one that has no ``/ToUnicode``: by its encoding and
+    ///         by the tables of its own program. It is for a file whose
+    ///         ``/ToUnicode`` is known to be wrong; where the map is right, the
+    ///         text read without it is poorer.
+    #[pyo3(signature = (page, region=None, exclude_layers=None, exclude_inks=None, reading_order=None, use_to_unicode=true))]
+    #[allow(clippy::too_many_arguments)]
     fn extract_chars(
         &self,
         py: Python<'_>,
@@ -1431,6 +1437,7 @@ impl PyPdfDocument {
         exclude_layers: Option<Vec<String>>,
         exclude_inks: Option<Vec<String>>,
         reading_order: Option<&str>,
+        use_to_unicode: bool,
     ) -> PyResult<Py<pyo3::types::PyList>> {
         self.ensure_open()?;
         let in_stream_order = match reading_order {
@@ -1442,16 +1449,18 @@ impl PyPdfDocument {
                 )))
             },
         };
-        let has_filters = exclude_layers.is_some() || exclude_inks.is_some();
-        let layers: HashSet<String> = exclude_layers.unwrap_or_default().into_iter().collect();
-        let inks: HashSet<String> = exclude_inks.unwrap_or_default().into_iter().collect();
+        let has_options = exclude_layers.is_some() || exclude_inks.is_some() || !use_to_unicode;
+        let options = crate::page_read_options::CharReadOptions::default()
+            .with_excluded_layers(exclude_layers.unwrap_or_default().into_iter().collect())
+            .with_excluded_inks(exclude_inks.unwrap_or_default().into_iter().collect())
+            .with_use_to_unicode(use_to_unicode);
 
         let inner = &self.inner;
         let chars_result = py.detach(move || {
-            let chars = if has_filters {
+            let chars = if has_options {
                 // Apply region filter on top if specified
                 inner
-                    .extract_chars_filtered(page, layers, inks)
+                    .extract_chars_with_options(page, options)
                     .map(|chars| match region {
                         Some((x, y, w, h)) => {
                             use crate::layout::SpatialCollectionFiltering;
@@ -4471,7 +4480,9 @@ impl PyPdfDocument {
         self.sync_with_edits()?;
         let mut erased: Vec<_> = self.inner.erase_regions_snapshot().into_iter().collect();
         erased.sort_unstable_by_key(|(page, _)| *page);
-        let result = convert_to_pdf_a(&mut self.inner, pdf_level)
+        let inner = &mut self.inner;
+        let result = py
+            .detach(move || convert_to_pdf_a(inner, pdf_level))
             .map_err(|e| py_error("convert_to_pdf_a", e.to_string(), &e))?;
         for (page, rects) in erased {
             for rect in rects {
@@ -5132,7 +5143,7 @@ impl PyDocPage {
     fn chars(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyList>> {
         self.doc
             .try_borrow(py)?
-            .extract_chars(py, self.page_index, None, None, None, None)
+            .extract_chars(py, self.page_index, None, None, None, None, true)
     }
 
     #[getter]

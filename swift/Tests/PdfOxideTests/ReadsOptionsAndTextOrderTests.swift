@@ -8,11 +8,11 @@ import XCTest
 @testable import PdfOxide
 
 final class ReadsOptionsAndTextOrderTests: XCTestCase {
-    private func open() throws -> Document {
+    private func open(_ name: String = "read_surface.pdf") throws -> Document {
         let path = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("tests/fixtures/read_surface.pdf").path
+            .appendingPathComponent("tests/fixtures/\(name)").path
         return try Document.open(path)
     }
 
@@ -101,5 +101,16 @@ final class ReadsOptionsAndTextOrderTests: XCTestCase {
         XCTAssertTrue(l.strokeColor == nil || l.strokeColor?.count == 3)
         XCTAssertLessThanOrEqual(l.renderMode, 7)
         XCTAssertEqual(l.isVisible, l.renderMode != 3 && l.renderMode != 7)
+    }
+
+    func testCharsAreReadWithoutToUnicodeWhenAsked() throws {
+        let doc = try open("to_unicode_one_letter_off.pdf")
+        func read(_ useToUnicode: Bool) throws -> String {
+            let scalars = try doc.extractChars(0, useToUnicode: useToUnicode)
+                .compactMap { Unicode.Scalar(UInt32($0.character)) }
+            return String(String.UnicodeScalarView(scalars))
+        }
+        XCTAssertEqual(try read(true), "tbu")
+        XCTAssertEqual(try read(false), "sat")
     }
 }

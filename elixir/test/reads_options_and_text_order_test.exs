@@ -117,4 +117,22 @@ defmodule PdfOxide.ReadsOptionsAndTextOrderTest do
     assert l.render_mode in 0..7
     assert PdfOxide.Char.visible?(l) == l.render_mode not in [3, 7]
   end
+
+  test "the characters are read without /ToUnicode when asked" do
+    path = Path.expand("../../tests/fixtures/to_unicode_one_letter_off.pdf", __DIR__)
+    {:ok, doc} = PdfOxide.open(path)
+    on_exit(fn -> PdfOxide.close(doc) end)
+
+    read = fn options ->
+      {:ok, chars} = PdfOxide.extract_chars(doc, 0, options)
+      chars |> Enum.map(& &1.character) |> List.to_string()
+    end
+
+    assert read.([]) == "tbu"
+    assert read.(use_to_unicode: false) == "sat"
+
+    assert_raise ArgumentError, fn ->
+      PdfOxide.extract_chars(doc, 0, use_to_unicode: nil)
+    end
+  end
 end

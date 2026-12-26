@@ -110,7 +110,20 @@ public final class PdfPage {
 
     /** @return list of characters on this page, in reading order. */
     public List<TextChar> chars() {
-        return parent.withHandle(nativePtr -> nativeChars(nativePtr, index));
+        return chars(true);
+    }
+
+    /**
+     * The characters on this page, in reading order, as {@link #chars()} gives them.
+     *
+     * @param useToUnicode {@code false} to read every font as one that has no
+     *     {@code /ToUnicode}: by its encoding and by the tables of its own program. It is for a
+     *     file whose {@code /ToUnicode} is known to be wrong; where the map is right, the text
+     *     read without it is poorer.
+     * @return list of characters on this page
+     */
+    public List<TextChar> chars(boolean useToUnicode) {
+        return parent.withHandle(nativePtr -> nativeCharsWithOptions(nativePtr, index, useToUnicode));
     }
 
     /**
@@ -128,8 +141,20 @@ public final class PdfPage {
      *     {@code sequence}); another order throws.
      */
     public String charsJson(fyi.oxide.pdf.text.ReadingOrder order) {
+        return charsJson(order, true);
+    }
+
+    /**
+     * The page's characters in {@code order} as JSON, as
+     * {@link #charsJson(fyi.oxide.pdf.text.ReadingOrder)} gives them.
+     *
+     * @param order the order, as there
+     * @param useToUnicode as in {@link #chars(boolean)}
+     */
+    public String charsJson(fyi.oxide.pdf.text.ReadingOrder order, boolean useToUnicode) {
         java.util.Objects.requireNonNull(order, "order");
-        return parent.withHandle(nativePtr -> nativeCharsJson(nativePtr, index, order.ordinal()));
+        return parent.withHandle(
+                nativePtr -> nativeCharsJsonWithOptions(nativePtr, index, order.ordinal(), useToUnicode));
     }
 
     /**
@@ -234,9 +259,10 @@ public final class PdfPage {
 
     private static native List<TextLine> nativeLines(long handle, int pageIndex);
 
-    private static native List<TextChar> nativeChars(long handle, int pageIndex);
+    private static native List<TextChar> nativeCharsWithOptions(long handle, int pageIndex, boolean useToUnicode);
 
-    private static native String nativeCharsJson(long handle, int pageIndex, int order);
+    private static native String nativeCharsJsonWithOptions(
+            long handle, int pageIndex, int order, boolean useToUnicode);
 
     private static native String nativeSpansJson(long handle, int pageIndex, int order);
 

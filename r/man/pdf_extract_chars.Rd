@@ -4,7 +4,12 @@
 \alias{pdf_extract_chars}
 \title{Extract positioned characters for one (0-based) page.}
 \usage{
-pdf_extract_chars(doc, page, reading_order = "top_to_bottom")
+pdf_extract_chars(
+  doc,
+  page,
+  reading_order = "top_to_bottom",
+  use_to_unicode = TRUE
+)
 }
 \arguments{
 \item{doc}{A `pdfoxide_document`.}
@@ -13,6 +18,11 @@ pdf_extract_chars(doc, page, reading_order = "top_to_bottom")
 
 \item{reading_order}{`"top_to_bottom"` (default) or `"content_stream"`
 (sorted by `sequence`); another order is an error.}
+
+\item{use_to_unicode}{`TRUE` (default), or `FALSE` to read every font as one
+that has no `/ToUnicode`: by its encoding and by the tables of its own
+program. It is for a file whose `/ToUnicode` is known to be wrong; where
+the map is right, the text read without it is poorer.}
 }
 \value{
 A list of `Char` records, each `list(character=, bbox=, font_name=,

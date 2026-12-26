@@ -46,6 +46,9 @@ extension (page: PdfPage)
   def wordsSeq: Seq[TextWord] = page.words.asScala.toSeq
   def linesSeq: Seq[TextLine] = page.lines.asScala.toSeq
   def charsSeq: Seq[TextChar] = page.chars.asScala.toSeq
+
+  /** `charsSeq`, reading the fonts without their `/ToUnicode` when `useToUnicode` is false. */
+  def charsSeq(useToUnicode: Boolean): Seq[TextChar] = page.chars(useToUnicode).asScala.toSeq
   def tablesSeq: Seq[Table] = page.tables.asScala.toSeq
   def imagesSeq: Seq[ExtractedImage] = page.images.asScala.toSeq
   def imageHandlesSeq: Seq[ImageHandle] = page.imageHandles.asScala.toSeq

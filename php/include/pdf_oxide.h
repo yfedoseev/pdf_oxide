@@ -1276,6 +1276,12 @@ FfiCharList *pdf_document_extract_chars_with_reading_order(PdfDocument *handle,
                                                            int32_t reading_order,
                                                            int32_t *error_code);
 
+FfiCharList *pdf_document_extract_chars_with_options(PdfDocument *handle,
+                                                     int32_t page_index,
+                                                     int32_t reading_order,
+                                                     bool use_to_unicode,
+                                                     int32_t *error_code);
+
 int32_t pdf_oxide_char_count(const FfiCharList *chars);
 
 uint32_t pdf_oxide_char_get_char(const FfiCharList *chars, int32_t index, int32_t *error_code);

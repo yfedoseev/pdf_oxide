@@ -1075,6 +1075,51 @@ impl TextChar {
         !matches!(self.render_mode, 3 | 7)
     }
 
+    /// How far along the line the slant of the text carries the top of the
+    /// glyph: nothing for text that is not slanted.
+    fn lean(&self) -> (f32, f32) {
+        let Some(matrix) = self.matrix else {
+            return (0.0, 0.0);
+        };
+        let [a, b, c, d, ..] = matrix.map(f64::from);
+        let (along, area) = (a.hypot(b), (a * d - b * c).abs());
+        // The size of the glyph is across the line, and is negative for one
+        // that hangs from it.
+        let lean = f64::from(self.font_size) * (a * c + b * d) / area;
+        let (dx, dy) = ((lean * a / along) as f32, (lean * b / along) as f32);
+        if dx.is_finite() && dy.is_finite() {
+            (dx, dy)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// `bbox`, moved.
+    fn moved_box(&self, dx: f32, dy: f32) -> crate::geometry::Rect {
+        crate::geometry::Rect {
+            x: self.bbox.x + dx,
+            y: self.bbox.y + dy,
+            ..self.bbox
+        }
+    }
+
+    /// The box of the glyph's marks on the page as it is drawn, for a caller
+    /// that asks what the glyph may cover: `bbox`, and for a slanted glyph,
+    /// whose top stands beside its box, as far as the top reaches.
+    pub(crate) fn marks(&self) -> crate::geometry::Rect {
+        let (dx, dy) = self.lean();
+        self.bbox.union(&self.moved_box(dx, dy))
+    }
+
+    /// [`Self::marks`] of a character whose box may have been turned with a
+    /// page that is read upside down, which its matrix is not: the slant
+    /// counts both ways.
+    #[cfg(feature = "signatures")]
+    pub(crate) fn marks_either_way(&self) -> crate::geometry::Rect {
+        let (dx, dy) = self.lean();
+        self.marks().union(&self.moved_box(-dx, -dy))
+    }
+
     /// Get the rotation angle in radians.
     pub fn rotation_radians(&self) -> f32 {
         self.rotation_degrees.to_radians()

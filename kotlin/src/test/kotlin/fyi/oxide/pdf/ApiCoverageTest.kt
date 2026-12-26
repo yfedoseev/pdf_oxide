@@ -192,6 +192,18 @@ class ApiCoverageTest {
             }
     }
 
+    @Test fun charactersAreReadWithoutToUnicodeWhenAsked() {
+        PdfDocument
+            .open(
+                java.nio.file.Paths
+                    .get("../tests/fixtures/to_unicode_one_letter_off.pdf"),
+            ).use { doc ->
+                val page = doc.page(0)
+                assertEquals("tbu", page.chars().joinToString("") { it.asString() })
+                assertEquals("sat", page.chars(false).joinToString("") { it.asString() })
+            }
+    }
+
     @Test fun formFieldOrNull() {
         // No form fields in the sample, so construct the reachable value type.
         val withValue = FormField("f", FormFieldType.TEXT, "v", BBox(0.0, 0.0, 1.0, 1.0), 0)

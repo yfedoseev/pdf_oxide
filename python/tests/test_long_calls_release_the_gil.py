@@ -185,3 +185,9 @@ def test_a_timestamp_request_lets_other_threads_run():
 def test_building_the_search_index_lets_other_threads_run():
     # The first build reads every page; a second would find the index built.
     _assert_other_threads_run("prepare_search", _many_page_pdf(8), lambda doc: doc.prepare_search())
+
+
+def test_a_conversion_to_pdf_a_lets_other_threads_run():
+    _assert_other_threads_run(
+        "convert_to_pdf_a", _many_page_pdf(40), lambda doc: doc.convert_to_pdf_a("2b")
+    )

@@ -742,12 +742,17 @@ class Document {
     /// Extract individual characters for one page (0-based), in `order`:
     /// `TopToBottom` (default) or `ContentStream` (sorted by `sequence`); any
     /// other order throws.
-    std::vector<Char>
-    extract_chars(int page_index,
-                  ReadingOrder order = ReadingOrder::TopToBottom) const {
+    ///
+    /// With `use_to_unicode` false every font is read as one that has no
+    /// `/ToUnicode`: by its encoding and by the tables of its own program. It
+    /// is for a file whose `/ToUnicode` is known to be wrong; where the map is
+    /// right, the text read without it is poorer.
+    std::vector<Char> extract_chars(int page_index,
+                                    ReadingOrder order = ReadingOrder::TopToBottom,
+                                    bool use_to_unicode = true) const {
         int32_t code = 0;
-        FfiCharList* list = pdf_document_extract_chars_with_reading_order(
-            ptr(), page_index, static_cast<int32_t>(order), &code);
+        FfiCharList* list = pdf_document_extract_chars_with_options(
+            ptr(), page_index, static_cast<int32_t>(order), use_to_unicode, &code);
         if (list == nullptr) {
             throw Error(code, "Document::extract_chars");
         }

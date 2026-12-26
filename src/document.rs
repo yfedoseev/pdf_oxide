@@ -4,6 +4,7 @@ use crate::encryption::EncryptionHandler;
 use crate::error::{Error, Result};
 use crate::layout::TextSpan;
 use crate::object::{Object, ObjectRef};
+use crate::page_read_options::CharReadOptions;
 use crate::parser::parse_object;
 use crate::parser_config::ParserOptions;
 use crate::pipeline::{
@@ -1770,6 +1771,33 @@ struct FontNameSet {
     full_check: Arc<std::sync::OnceLock<Option<[u8; 32]>>>,
 }
 
+/// What a cached font set is found by, and whether its fonts are read without
+/// their `/ToUnicode`: the two readings of one `/Font` dictionary are two sets.
+type FontSetKey<K> = (K, bool);
+
+/// The fonts of a set, by name.
+type SharedFontSlots = Arc<Vec<(String, FontSlot)>>;
+
+/// One entry of `PdfDocument::fonts_without_to_unicode`: the font made, and
+/// the font it was made from, kept so that its address names no other.
+#[derive(Clone)]
+pub(crate) struct FontWithoutToUnicode {
+    source: Arc<crate::fonts::FontInfo>,
+    pub(crate) made: Arc<crate::fonts::FontInfo>,
+}
+
+impl FontWithoutToUnicode {
+    /// The most this map keeps for later pages. Past it a page makes its own.
+    /// The font sets hold the fonts in them besides, as they do all others.
+    const MAX_KEPT_BYTES: usize = 64 * 1024 * 1024;
+
+    fn retained_bytes(&self) -> usize {
+        self.source
+            .retained_bytes()
+            .saturating_add(self.made.retained_bytes())
+    }
+}
+
 /// One entry of `PdfDocument::borrowed_cmap_fonts`: the font made, and the
 /// two it was made from, held so their addresses stay theirs.
 struct BorrowedCmapFont {
@@ -1961,7 +1989,7 @@ pub struct PdfDocument {
     /// Pages sharing the same /Font dict skip the entire load_fonts() loop.
     /// Bounded at 256 entries.
     /// Shared (`Arc`): a hit reads the set where the cache keeps it.
-    font_set_cache: Mutex<BoundedEntryCache<ObjectRef, Arc<Vec<(String, FontSlot)>>>>,
+    font_set_cache: Mutex<BoundedEntryCache<FontSetKey<ObjectRef>, SharedFontSlots>>,
     /// The `/Resources` a form XObject writes in its own dictionary, by the
     /// form's object, shared: each draw of the form reads the same one
     /// instead of copying it out of the form.
@@ -1974,14 +2002,14 @@ pub struct PdfDocument {
     /// Fingerprint-based font set cache for direct /Font dictionaries.
     /// Keyed by sorted font ObjectRefs hash, catches pages with different
     /// /Resources but same font references. Bounded at 256 entries.
-    font_fingerprint_cache: Mutex<BoundedEntryCache<u64, Arc<Vec<(String, FontSlot)>>>>,
+    font_fingerprint_cache: Mutex<BoundedEntryCache<FontSetKey<u64>, SharedFontSlots>>,
     /// Name-based font set cache keyed by hash of sorted font names.
     /// Catches pages with different font ObjectRefs but the same font name→base font
     /// mapping (common in PDFs that create new font objects per page).
     /// Stores the resolved font set (Arc-wrapped to avoid cloning) plus the
     /// SHA-256 check over every font's name and full identity digest
     /// (`font_set_check_digest`), verified before reuse. Bounded at 256 entries.
-    font_name_set_cache: Mutex<BoundedEntryCache<u64, FontNameSet>>,
+    font_name_set_cache: Mutex<BoundedEntryCache<FontSetKey<u64>, FontNameSet>>,
     /// Per-font identity cache keyed by the full SHA-256 digest of the font's
     /// resolved object graph (`font_identity_digest`), so only a font with the
     /// same content can hit. Skips expensive `FontInfo::from_dict()` when an
@@ -1995,6 +2023,9 @@ pub struct PdfDocument {
     /// Keyed by the two fonts' addresses; each entry holds both, so neither
     /// address is reused while the entry lives.
     borrowed_cmap_fonts: Mutex<BoundedEntryCache<(usize, usize), BorrowedCmapFont>>,
+    /// The fonts read as if they had no `/ToUnicode`, by the address of the
+    /// font each was made from.
+    fonts_without_to_unicode: Mutex<BoundedEntryCache<usize, FontWithoutToUnicode>>,
     /// Per-font-object identity digest (`font_identity_digest`), memoized;
     /// `None` for a font too deep to digest. An object's content is fixed
     /// within a document, so each font object's graph is walked once for the
@@ -4298,6 +4329,11 @@ impl PdfDocument {
             // its own), and each entry holds three fonts outside the font
             // cache's byte budget: a small bound keeps that small.
             borrowed_cmap_fonts: Mutex::new(BoundedEntryCache::new(64)),
+            fonts_without_to_unicode: Mutex::new(BoundedEntryCache::with_byte_budget(
+                64,
+                FontWithoutToUnicode::MAX_KEPT_BYTES,
+                FontWithoutToUnicode::retained_bytes,
+            )),
             font_digest_cache: Mutex::new(HashMap::new()),
             font_skeleton_cache: Mutex::new(HashMap::new()),
             font_skeletons: Mutex::new(BoundedEntryCache::new(512)),
@@ -5434,6 +5470,7 @@ impl PdfDocument {
         self.font_name_set_cache.lock_or_recover().clear();
         self.font_identity_cache.lock_or_recover().clear();
         self.borrowed_cmap_fonts.lock_or_recover().clear();
+        self.fonts_without_to_unicode.lock_or_recover().clear();
         self.font_digest_cache.lock_or_reset().clear();
         self.font_skeleton_cache.lock_or_reset().clear();
         self.font_skeletons.lock_or_recover().clear();
@@ -26725,7 +26762,8 @@ impl PdfDocument {
             return;
         };
         chars.retain(|c| {
-            Self::rect_is_on_page(bounds, c.bbox.x, c.bbox.y, c.bbox.width, c.bbox.height)
+            let marks = c.marks();
+            Self::rect_is_on_page(bounds, marks.x, marks.y, marks.width, marks.height)
         });
     }
 
@@ -28323,7 +28361,9 @@ impl PdfDocument {
     /// Extraction reports what it could not do — an unreadable font, a page
     /// with no text layer, a dropped glyph — rather than writing it into the
     /// content. Reading is non-destructive, so calling this twice returns the
-    /// same warnings; use the taking form to drain them.
+    /// same warnings; use the taking form to drain them. At most 1,000 are
+    /// kept: a last entry says that further diagnostics were dropped, and
+    /// then a warning that is not listed may still have been raised.
     ///
     /// Warnings raised inside free functions (the parser, the content-stream
     /// lexer, font decoding) are first collected per thread, not per
@@ -39131,6 +39171,28 @@ impl PdfDocument {
         made
     }
 
+    /// `font`, which has a `/ToUnicode`, as it would be with none; the same
+    /// `Arc` for later pages, which find in it what it has decoded.
+    pub(crate) fn font_without_to_unicode(
+        &self,
+        font: &Arc<crate::fonts::FontInfo>,
+    ) -> FontWithoutToUnicode {
+        let key = Arc::as_ptr(font) as usize;
+        if let Some(kept) = self.fonts_without_to_unicode.lock_or_recover().get(&key) {
+            return kept.clone();
+        }
+        let mut made = crate::fonts::FontInfo::clone(font);
+        made.forget_to_unicode();
+        let entry = FontWithoutToUnicode {
+            source: Arc::clone(font),
+            made: Arc::new(made),
+        };
+        self.fonts_without_to_unicode
+            .lock_or_recover()
+            .insert(key, entry.clone());
+        entry
+    }
+
     /// The embedded font program the descriptor key `key` names in stream
     /// `program`, from the document's cache, or made by `decode` and kept.
     /// A program that cannot be read is not kept, so each font that names it
@@ -41405,7 +41467,7 @@ impl PdfDocument {
         let mut chars = if self.page_has_clipped_text(page_index) {
             // As for spans: the characters carry the text a clip hides.
             crate::extractors::text::with_clipped_text_kept(|| {
-                self.extract_chars_impl(page_index, HashSet::new(), HashSet::new())
+                self.extract_chars_impl(page_index, CharReadOptions::default())
             })?
         } else {
             (*visible).clone()
@@ -41489,11 +41551,8 @@ impl PdfDocument {
         if let Some(cached) = self.page_chars_cache.lock_or_recover().get(&page_index) {
             return Ok(std::sync::Arc::clone(cached));
         }
-        let chars = std::sync::Arc::new(self.extract_chars_impl(
-            page_index,
-            HashSet::new(),
-            HashSet::new(),
-        )?);
+        let chars =
+            std::sync::Arc::new(self.extract_chars_impl(page_index, CharReadOptions::default())?);
         self.check_source_not_found_changed()?;
         self.keep_in_budget(&self.page_chars_cache, page_index, std::sync::Arc::clone(&chars));
         Ok(chars)
@@ -41512,16 +41571,47 @@ impl PdfDocument {
         excluded_layers: HashSet<String>,
         excluded_inks: HashSet<String>,
     ) -> Result<Vec<crate::layout::TextChar>> {
-        let mut chars = self.extract_chars_impl(page_index, excluded_layers, excluded_inks)?;
+        let options = CharReadOptions {
+            excluded_layers,
+            excluded_inks,
+            ..CharReadOptions::default()
+        };
+        let mut chars = self.extract_chars_impl(page_index, options)?;
         self.chars_into_frame_of_spans(page_index, &mut chars)?;
         Ok(chars)
+    }
+
+    /// The characters of a page as [`Self::extract_visible_chars`] gives them,
+    /// read as `options` says.
+    ///
+    /// ```no_run
+    /// use pdf_oxide::page_read_options::CharReadOptions;
+    /// # fn main() -> pdf_oxide::Result<()> {
+    /// let doc = pdf_oxide::PdfDocument::open("letter.pdf")?;
+    /// let by_the_font = CharReadOptions::default().with_use_to_unicode(false);
+    /// let chars = doc.extract_chars_with_options(0, by_the_font)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn extract_chars_with_options(
+        &self,
+        page_index: usize,
+        options: CharReadOptions,
+    ) -> Result<Vec<crate::layout::TextChar>> {
+        if options == CharReadOptions::default() {
+            return self.extract_visible_chars(page_index);
+        }
+        self.unless_source_changed((|| {
+            let mut chars = self.extract_chars_impl(page_index, options)?;
+            self.chars_into_frame_of_spans(page_index, &mut chars)?;
+            Ok(chars)
+        })())
     }
 
     fn extract_chars_impl(
         &self,
         page_index: usize,
-        excluded_layers: HashSet<String>,
-        excluded_inks: HashSet<String>,
+        options: CharReadOptions,
     ) -> Result<Vec<crate::layout::TextChar>> {
         let _page = self.page_warning_scope(page_index);
         let _clipped = self.note_clipped_text(page_index);
@@ -41562,11 +41652,14 @@ impl PdfDocument {
         // would make the wrong call on any document whose pages differ in size.
         // Harmless before this change only because the clip never ran here.
         extractor.set_page_index(page_index as u32);
-        if !excluded_layers.is_empty() {
-            extractor.set_excluded_layers(excluded_layers);
+        if !options.excluded_layers.is_empty() {
+            extractor.set_excluded_layers(options.excluded_layers);
         }
-        if !excluded_inks.is_empty() {
-            extractor.set_excluded_inks(excluded_inks);
+        if !options.excluded_inks.is_empty() {
+            extractor.set_excluded_inks(options.excluded_inks);
+        }
+        if !options.use_to_unicode {
+            extractor.ignore_to_unicode();
         }
 
         if let Some(resources) = page_dict.get("Resources") {
@@ -45895,13 +45988,16 @@ impl PdfDocument {
                 font_obj
             };
 
+            // Part of the key of every set below (see `FontSetKey`).
+            let reading = extractor.ignores_to_unicode();
+
             // Layer 2: Check font set cache for the /Font dictionary.
             // Pages sharing the same /Font dict skip the entire per-font loop.
             if let Some(font_dict_ref) = font_dict_ref {
                 let cached_set_opt = self
                     .font_set_cache
                     .lock_or_recover()
-                    .get(&font_dict_ref)
+                    .get(&(font_dict_ref, reading))
                     .cloned();
                 if let Some(cached_set) = cached_set_opt {
                     extractor.add_font_slots(&cached_set)?;
@@ -45919,7 +46015,7 @@ impl PdfDocument {
                 let cached_fingerprint_opt = fingerprint.and_then(|fp| {
                     self.font_fingerprint_cache
                         .lock_or_recover()
-                        .get(&fp)
+                        .get(&(fp, reading))
                         .cloned()
                 });
                 if let Some(cached_set) = cached_fingerprint_opt {
@@ -45946,7 +46042,7 @@ impl PdfDocument {
                 let cached_name_set = self
                     .font_name_set_cache
                     .lock_or_recover()
-                    .get(&name_hash)
+                    .get(&(name_hash, reading))
                     .cloned();
                 // Sort font entries by name for deterministic processing order.
                 // HashMap iteration order is randomized per-process, which causes
@@ -46070,12 +46166,12 @@ impl PdfDocument {
                 if let Some(fdr) = font_dict_ref {
                     self.font_set_cache
                         .lock_or_recover()
-                        .insert(fdr, Arc::clone(&font_set));
+                        .insert((fdr, reading), Arc::clone(&font_set));
                 }
                 if let Some(fp) = fingerprint {
                     self.font_fingerprint_cache
                         .lock_or_recover()
-                        .insert(fp, Arc::clone(&font_set));
+                        .insert((fp, reading), Arc::clone(&font_set));
                 }
 
                 // Cache by font names for Layer 4. Store only the delta — fonts
@@ -46106,7 +46202,7 @@ impl PdfDocument {
                         .map(|(k, v)| ((*k).clone(), (*v).clone()))
                         .collect();
                     self.font_name_set_cache.lock_or_recover().insert(
-                        name_hash,
+                        (name_hash, reading),
                         FontNameSet {
                             fonts: Arc::new(l4_set),
                             skeleton_check: check,

@@ -484,7 +484,7 @@ fn test_to_html_with_options() {
 #[wasm_bindgen_test::wasm_bindgen_test]
 fn test_extract_chars_ok() {
     let mut doc = doc_from_text("ABC");
-    let result = doc.extract_chars(0, None, None);
+    let result = doc.extract_chars(0, None, None, None);
     assert!(result.is_ok());
 }
 
@@ -500,7 +500,7 @@ fn test_extract_spans_ok() {
 #[wasm_bindgen_test::wasm_bindgen_test]
 fn test_extract_chars_invalid_page() {
     let mut doc = doc_from_text("ABC");
-    let result = doc.extract_chars(999, None, None);
+    let result = doc.extract_chars(999, None, None, None);
     assert!(result.is_err());
 }
 

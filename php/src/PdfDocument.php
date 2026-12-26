@@ -937,16 +937,20 @@ final class PdfDocument
      * (`[r, g, b]`, null when the character does not record one) and
      * `render_mode` (text rendering mode `Tr`, 0..7; 3 is invisible, 7 is
      * clip only). `$readingOrder` is `top_to_bottom` or `content_stream`.
+     * With `$useToUnicode` false every font is read as one that has no
+     * `/ToUnicode`: by its encoding and by the tables of its own program. It
+     * is for a file whose `/ToUnicode` is known to be wrong; where the map is
+     * right, the text read without it is poorer.
      *
      * @return list<array<string, mixed>>
      */
-    public function chars(int $pageIndex, string $readingOrder = 'top_to_bottom'): array
+    public function chars(int $pageIndex, string $readingOrder = 'top_to_bottom', bool $useToUnicode = true): array
     {
         $order = self::readingOrder($readingOrder);
         if ($order === 1 || $order === 2) {
             throw new \InvalidArgumentException("characters have no {$readingOrder} order");
         }
-        return $this->bindings->pdfDocumentExtractCharsWithReadingOrder($this->requireHandle(), $pageIndex, $order);
+        return $this->bindings->pdfDocumentExtractCharsWithOptions($this->requireHandle(), $pageIndex, $order, $useToUnicode);
     }
 
     /**

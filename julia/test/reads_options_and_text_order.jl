@@ -103,3 +103,10 @@ end
     @test l.stroke_color === nothing || length(l.stroke_color) == 3
     @test l.render_mode <= 7
 end
+
+@testset "characters are read without /ToUnicode when asked" begin
+    doc = open_document(joinpath(dirname(READ_SURFACE), "to_unicode_one_letter_off.pdf"))
+    read(; options...) = join(Char(c.character) for c in extract_char_metrics(doc, 0; options...))
+    @test read() == "tbu"
+    @test read(use_to_unicode = false) == "sat"
+end

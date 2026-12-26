@@ -1239,6 +1239,19 @@ impl FontInfo {
         }
     }
 
+    /// Make this the font it would be with no `/ToUnicode`: the map goes, and
+    /// with it all that was decoded through it.
+    pub(crate) fn forget_to_unicode(&mut self) {
+        self.to_unicode = None;
+        self.byte_to_char_table = std::sync::OnceLock::new();
+        self.cid_unicode_guessed = std::sync::OnceLock::new();
+        self.cid_codes_are_glyph_ids = std::sync::OnceLock::new();
+        self.space_width_memo = std::sync::OnceLock::new();
+        self.glyph_tables.byte_chars = ByteChars::default();
+        self.glyph_tables.unicode = UnicodeTable::default();
+        self.glyph_tables.unicode_overflow = Arc::default();
+    }
+
     /// Check if a TrueType cmap is available (either already extracted or extractable).
     pub fn has_truetype_cmap(&self) -> bool {
         self.truetype_cmap().is_some()

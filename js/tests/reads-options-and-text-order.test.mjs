@@ -130,3 +130,18 @@ test('test_chars_carry_their_metrics_and_the_declared_font_metrics', () => {
     assert.ok(Number.isInteger(l.renderMode) && l.renderMode >= 0 && l.renderMode <= 7);
   });
 });
+
+test('test_chars_are_read_without_to_unicode_when_asked', () => {
+  const url = new URL('../../tests/fixtures/to_unicode_one_letter_off.pdf', import.meta.url);
+  const doc = PdfDocument.open(fileURLToPath(url));
+  try {
+    const read = (...options) =>
+      String.fromCodePoint(...doc.extractChars(0, ...options).map((c) => c.character));
+    assert.equal(read(), 'tbu');
+    assert.equal(read(undefined, false), 'sat');
+    assert.equal(read('content_stream', false), 'sat');
+    assert.equal(read('content_stream', true), 'tbu');
+  } finally {
+    doc.close();
+  }
+});

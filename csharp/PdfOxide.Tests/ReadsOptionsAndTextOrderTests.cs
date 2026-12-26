@@ -17,17 +17,17 @@ namespace PdfOxide.Tests
     /// </summary>
     public class ReadsOptionsAndTextOrderTests
     {
-        private static string Fixture()
+        private static string Fixture(string name = "read_surface.pdf")
         {
             var dir = AppContext.BaseDirectory;
             while (!string.IsNullOrEmpty(dir))
             {
-                var candidate = Path.Combine(dir, "tests", "fixtures", "read_surface.pdf");
+                var candidate = Path.Combine(dir, "tests", "fixtures", name);
                 if (File.Exists(candidate))
                     return candidate;
                 dir = Path.GetDirectoryName(dir);
             }
-            throw new FileNotFoundException("Could not locate fixture read_surface.pdf");
+            throw new FileNotFoundException($"Could not locate fixture {name}");
         }
 
         private static string Shape(JsonElement? v) => v is null ? "null" : v.Value.ValueKind switch
@@ -144,6 +144,17 @@ namespace PdfOxide.Tests
             Assert.True(l.StrokeColor is null || l.StrokeColor.Length == 3);
             Assert.InRange(l.RenderMode, (byte)0, (byte)7);
             Assert.Equal(l.RenderMode != 3 && l.RenderMode != 7, l.IsVisible);
+        }
+
+        [Fact]
+        public void CharsAreReadWithoutToUnicodeWhenAsked()
+        {
+            using var doc = PdfDocument.Open(Fixture("to_unicode_one_letter_off.pdf"));
+            string Read(bool useToUnicode) => string.Concat(
+                doc.ExtractCharRecords(0, ReadingOrder.TopToBottom, useToUnicode)
+                    .Select(c => char.ConvertFromUtf32(c.Codepoint)));
+            Assert.Equal("tbu", Read(true));
+            Assert.Equal("sat", Read(false));
         }
     }
 }

@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::cache::MutexExt;
+use crate::cache::{BoundedEntryCache, MutexExt};
 use crate::color::cmyk_to_rgb;
 use crate::config::ExtractionProfile;
 use crate::content::graphics_state::{GraphicsStateStack, Matrix};
@@ -2461,6 +2461,16 @@ fn run_axes(combined: &Matrix) -> Option<[f32; 4]> {
     ])
 }
 
+/// [`run_axes`] of the box a character is given: along the writing direction,
+/// and at right angles to it on the side the glyphs rise. A slant (an italic
+/// made by the text matrix) moves no origin and changes no advance (ISO
+/// 32000-1:2008 §9.4.4), so it does not widen the box over the next character.
+fn box_axes(combined: &Matrix) -> Option<[f32; 4]> {
+    let [ux, uy, ..] = run_axes(combined)?;
+    let side = if run_is_mirrored(combined) { -1.0 } else { 1.0 };
+    Some([ux, uy, -uy * side, ux * side])
+}
+
 /// Whether text under `combined` stands upright on the page, neither turned
 /// nor mirrored nor sheared.
 fn is_upright(combined: &Matrix) -> bool {
@@ -3584,6 +3594,11 @@ pub struct TextExtractor<'doc> {
     /// When a `cs` operator sets a Separation or DeviceN color space whose ink name(s)
     /// match one of these entries, subsequent text is suppressed until the color space changes.
     excluded_inks: HashSet<String>,
+    /// Whether every font is read as one with no `/ToUnicode`.
+    ignores_to_unicode: bool,
+    /// The fonts read so far as if they had no `/ToUnicode`, by the address
+    /// of the font each was made from: one that many forms name is made once.
+    fonts_without_to_unicode: BoundedEntryCache<usize, crate::document::FontWithoutToUnicode>,
     /// Whether the current fill color space is an excluded ink.
     ///
     /// Set when SetFillColorSpace resolves to a Separation or DeviceN color space
@@ -3904,6 +3919,8 @@ impl<'doc> TextExtractor<'doc> {
             bbox_judged: Vec::new(),
             bbox_reported: HashSet::new(),
             excluded_inks: HashSet::new(),
+            ignores_to_unicode: false,
+            fonts_without_to_unicode: BoundedEntryCache::new(512),
             inside_excluded_ink: false,
             tj_offset_history: Vec::with_capacity(1000), // Track TJ offsets for statistical analysis
             tj_sum: 0.0,
@@ -4177,6 +4194,18 @@ impl<'doc> TextExtractor<'doc> {
     /// the page does.
     pub(crate) fn leaves_content_out(&self) -> bool {
         self.has_emission_filter()
+    }
+
+    /// Read every font as one with no `/ToUnicode`: by the other methods of
+    /// ISO 32000-1:2008 §9.10.2 and the font program's own tables.
+    pub(crate) fn ignore_to_unicode(&mut self) {
+        self.ignores_to_unicode = true;
+    }
+
+    /// Whether [`Self::ignore_to_unicode`] was asked for: the fonts here are
+    /// then not the ones the document keeps for its other reads.
+    pub(crate) fn ignores_to_unicode(&self) -> bool {
+        self.ignores_to_unicode
     }
 
     /// Set layer names (Optional Content Groups) to exclude from extraction.
@@ -5349,6 +5378,7 @@ impl<'doc> TextExtractor<'doc> {
             }
         }
         let mut load_failure: Option<String> = None;
+        let ignores_to_unicode = self.ignores_to_unicode;
         let info = self
             .ext_gstate_fonts
             .entry(font_ref)
@@ -5357,7 +5387,12 @@ impl<'doc> TextExtractor<'doc> {
                     .load_object(font_ref)
                     .and_then(|f| FontInfo::from_dict(&f, doc))
                 {
-                    Ok(info) => Some(Arc::new(info)),
+                    Ok(mut info) => {
+                        if ignores_to_unicode {
+                            info.forget_to_unicode();
+                        }
+                        Some(Arc::new(info))
+                    },
                     Err(e) => {
                         log::warn!("ExtGState /Font {font_ref}: {e}");
                         load_failure = Some(e.to_string());
@@ -5415,7 +5450,10 @@ impl<'doc> TextExtractor<'doc> {
     /// extractor.add_font("F1".to_string(), font);
     /// # }
     /// ```
-    pub fn add_font(&mut self, name: String, font: FontInfo) {
+    pub fn add_font(&mut self, name: String, mut font: FontInfo) {
+        if self.ignores_to_unicode {
+            font.forget_to_unicode();
+        }
         self.set_font(name, Arc::new(font));
     }
 
@@ -5424,10 +5462,32 @@ impl<'doc> TextExtractor<'doc> {
         self.set_font(name, font);
     }
 
+    /// `font`, which has a `/ToUnicode`, as it would be with none.
+    fn font_without_to_unicode(&mut self, font: &Arc<FontInfo>) -> Arc<FontInfo> {
+        let key = Arc::as_ptr(font) as usize;
+        if let Some(kept) = self.fonts_without_to_unicode.get(&key) {
+            return Arc::clone(&kept.made);
+        }
+        let Some(doc) = self.document else {
+            let mut made = FontInfo::clone(font);
+            made.forget_to_unicode();
+            return Arc::new(made);
+        };
+        let entry = doc.font_without_to_unicode(font);
+        let made = Arc::clone(&entry.made);
+        self.fonts_without_to_unicode.insert(key, entry);
+        made
+    }
+
     /// Every change to the font table goes through here or
     /// [`note_font_change`](Self::note_font_change), so that a form's changes
     /// are undone when it ends.
     fn set_font(&mut self, name: String, font: Arc<FontInfo>) {
+        let font = if self.ignores_to_unicode && font.to_unicode.is_some() {
+            self.font_without_to_unicode(&font)
+        } else {
+            font
+        };
         self.note_font_change(&name);
         if self.pending_fonts.remove(&name).is_some() {
             self.pending_version += 1;
@@ -5574,8 +5634,8 @@ impl<'doc> TextExtractor<'doc> {
         };
         // Noted before the named entry goes: a font of the page's built while
         // a form runs is put back as the page's when the form ends.
-        self.set_font(name.to_string(), Arc::clone(&font));
-        Ok(Some(font))
+        self.set_font(name.to_string(), font);
+        Ok(self.fonts.get(name).cloned())
     }
 
     /// Build every font the extractor names and has not built, for a caller
@@ -12051,7 +12111,7 @@ impl<'doc> TextExtractor<'doc> {
                                     if is_upright(&combined) {
                                         gap.normalize()
                                     } else {
-                                        run_extent(&gap, run_axes(&combined)).normalize()
+                                        run_extent(&gap, box_axes(&combined)).normalize()
                                     }
                                 } else {
                                     let em = font_size * horizontal_scaling / 100.0;
@@ -16401,47 +16461,29 @@ impl<'doc> TextExtractor<'doc> {
                     // A text matrix other than upright (§9.4.4: the
                     // displacement runs along the matrix's writing
                     // direction) carries the advance along that direction
-                    // and the height along the matrix's other axis. The box
-                    // is the glyph's, the baseline up by the font size,
-                    // mapped to the page: at ±90° the advance runs down or up
-                    // the page, at 180° leftward and the height downward.
+                    // and the height across it. The box is the glyph's, the
+                    // baseline up by the font size, mapped to the page: at
+                    // ±90° the advance runs down or up the page, at 180°
+                    // leftward and the height downward.
                     // Upright runs keep the box above, as they were.
                     let upright = is_upright(&combined_char);
-                    let across_len = combined_char.c.hypot(combined_char.d);
-                    if wmode == 0 && !upright && across_len > 1e-6 {
-                        // Along the matrix's first column, the height along
-                        // its second: turned, upside down, mirrored or
-                        // sheared alike.
-                        let along = combined_char.a.hypot(combined_char.b);
-                        let (ux, uy) = (combined_char.a / along, combined_char.b / along);
-                        let (vx, vy) = (combined_char.c / across_len, combined_char.d / across_len);
-                        let advance = char_width_user * along;
+                    // Where the glyph's marks are, for the clip: the box, but
+                    // for a slanted glyph, whose top stands beside it.
+                    let mut marks = bbox;
+                    let axes = run_axes(&combined_char).filter(|_| wmode == 0 && !upright);
+                    if let Some([ux, uy, ..]) = axes {
+                        let advance = char_width_user * combined_char.a.hypot(combined_char.b);
                         let offset = char_index as f32 * advance;
                         char_origin_x = pos.x + offset * ux;
                         char_origin_y = pos.y + offset * uy;
-                        let corners = [
-                            (char_origin_x, char_origin_y),
-                            (char_origin_x + advance * ux, char_origin_y + advance * uy),
-                            (
-                                char_origin_x + height_device_space * vx,
-                                char_origin_y + height_device_space * vy,
-                            ),
-                            (
-                                char_origin_x + advance * ux + height_device_space * vx,
-                                char_origin_y + advance * uy + height_device_space * vy,
-                            ),
-                        ];
-                        let (lo_x, hi_x) = corners
-                            .iter()
-                            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), c| {
-                                (lo.min(c.0), hi.max(c.0))
-                            });
-                        let (lo_y, hi_y) = corners
-                            .iter()
-                            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), c| {
-                                (lo.min(c.1), hi.max(c.1))
-                            });
-                        bbox = Rect::new(lo_x, lo_y, hi_x - lo_x, hi_y - lo_y);
+                        let level = Rect {
+                            x: char_origin_x,
+                            y: char_origin_y,
+                            width: advance,
+                            height: height_device_space,
+                        };
+                        bbox = run_extent(&level, box_axes(&combined_char));
+                        marks = run_extent(&level, axes);
                     }
 
                     let mut text_char = TextChar {
@@ -16480,8 +16522,7 @@ impl<'doc> TextExtractor<'doc> {
                         clipped: false,
                     };
 
-                    text_char.clipped =
-                        !text_char.char.is_whitespace() && self.is_clipped(&text_char.bbox);
+                    text_char.clipped = !text_char.char.is_whitespace() && self.is_clipped(&marks);
                     if !self.is_content_suppressed() {
                         self.chars.push(text_char);
                     }

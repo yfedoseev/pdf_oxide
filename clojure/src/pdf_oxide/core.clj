@@ -268,9 +268,11 @@
     :content-stream fyi.oxide.pdf.text.ReadingOrder/CONTENT_STREAM))
 (defn chars-json
   "A page's characters with their metrics, sequence and declared font metrics
-  as JSON text, in order :top-to-bottom or :content-stream."
-  [^PdfDocument doc page order]
-  (.charsJson (.page doc (int page)) (reading-order order)))
+  as JSON text, in order :top-to-bottom or :content-stream. With
+  use-to-unicode? false they are read as chars reads them so."
+  ([doc page order] (chars-json doc page order true))
+  ([^PdfDocument doc page order use-to-unicode?]
+   (.charsJson (.page doc (int page)) (reading-order order) (boolean use-to-unicode?))))
 (defn spans-json
   "A page's text spans with their sequence as JSON text, in order
   :top-to-bottom, :column-aware, :structure or :content-stream."
@@ -309,7 +311,13 @@
 ;; ── Page element extraction (List -> vector) ─────────────────────────────────
 (defn words [^PdfPage page] (vec (.words page)))
 (defn lines [^PdfPage page] (vec (.lines page)))
-(defn chars [^PdfPage page] (vec (.chars page)))
+(defn chars
+  "The page's characters. With use-to-unicode? false every font is read as one
+  that has no /ToUnicode: by its encoding and by the tables of its own program.
+  It is for a file whose /ToUnicode is known to be wrong; where the map is
+  right, the text read without it is poorer."
+  ([page] (chars page true))
+  ([^PdfPage page use-to-unicode?] (vec (.chars page (boolean use-to-unicode?)))))
 (defn tables [^PdfPage page] (vec (.tables page)))
 (defn images [^PdfPage page] (vec (.images page)))
 (defn image-handles
@@ -326,7 +334,10 @@
    :confidence (.confidence c) :synthetic (.synthetic c)})
 (defn word-maps "The page's words as maps." [^PdfPage page] (mapv word->map (.words page)))
 (defn line-maps "The page's lines as maps." [^PdfPage page] (mapv line->map (.lines page)))
-(defn char-maps "The page's characters as maps." [^PdfPage page] (mapv char->map (.chars page)))
+(defn char-maps
+  "The page's characters, read as chars reads them, as maps."
+  ([page] (char-maps page true))
+  ([page use-to-unicode?] (mapv char->map (chars page use-to-unicode?))))
 (defn page-text
   ([^PdfPage page] (.text page))
   ([^PdfPage page region] (.text page region)))

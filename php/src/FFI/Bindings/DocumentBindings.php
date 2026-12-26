@@ -203,15 +203,16 @@ trait DocumentBindings
 
     /**
      * The characters of a page in a reading order, each with its box, font,
-     * metrics, sequence and declared font metrics.
+     * metrics, sequence and declared font metrics; read without the fonts'
+     * `/ToUnicode` when `$useToUnicode` is false.
      *
      * @return list<array<string, mixed>>
      */
-    public function pdfDocumentExtractCharsWithReadingOrder(CData $handle, int $pageIndex, int $readingOrder): array
+    public function pdfDocumentExtractCharsWithOptions(CData $handle, int $pageIndex, int $readingOrder, bool $useToUnicode): array
     {
         $errorCode = $this->ffi->new('int');
-        $list = $this->ffi->pdf_document_extract_chars_with_reading_order($handle, $pageIndex, $readingOrder, FFI::addr($errorCode));
-        ErrorHandler::check($errorCode->cdata, 'pdf_document_extract_chars_with_reading_order', ['page' => $pageIndex]);
+        $list = $this->ffi->pdf_document_extract_chars_with_options($handle, $pageIndex, $readingOrder, $useToUnicode, FFI::addr($errorCode));
+        ErrorHandler::check($errorCode->cdata, 'pdf_document_extract_chars_with_options', ['page' => $pageIndex]);
         try {
             // One native call for the whole list; the font names are
             // borrowed from it until it is freed.

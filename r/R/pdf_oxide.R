@@ -169,6 +169,10 @@ pdf_authenticate <- function(doc, password) {
 #' @param page 0-based page index (required).
 #' @param reading_order `"top_to_bottom"` (default) or `"content_stream"`
 #'   (sorted by `sequence`); another order is an error.
+#' @param use_to_unicode `TRUE` (default), or `FALSE` to read every font as one
+#'   that has no `/ToUnicode`: by its encoding and by the tables of its own
+#'   program. It is for a file whose `/ToUnicode` is known to be wrong; where
+#'   the map is right, the text read without it is poorer.
 #' @return A list of `Char` records, each `list(character=, bbox=, font_name=,
 #'   font_size=, synthetic=, ascent=, descent=, rendered_advance=, matrix=,
 #'   sequence=, font_ascent=, font_descent=, color=, stroke_color=,
@@ -180,12 +184,16 @@ pdf_authenticate <- function(doc, password) {
 #'   character does not record one) and `render_mode` the text rendering
 #'   mode `Tr` as an integer 0..7 (3 is invisible, 7 is clip only).
 #' @export
-pdf_extract_chars <- function(doc, page, reading_order = "top_to_bottom") {
+pdf_extract_chars <- function(doc, page, reading_order = "top_to_bottom",
+                              use_to_unicode = TRUE) {
   order <- .reading_order(reading_order)
   if (order %in% c(1L, 2L)) {
     stop(sprintf("characters have no %s order", reading_order), call. = FALSE)
   }
-  .Call(C_r_doc_extract_chars_ordered, doc, .page_index(page), order)
+  if (!isTRUE(use_to_unicode) && !isFALSE(use_to_unicode)) {
+    stop("use_to_unicode is TRUE or FALSE", call. = FALSE)
+  }
+  .Call(C_r_doc_extract_chars_with_options, doc, .page_index(page), order, use_to_unicode)
 }
 
 .reading_order <- function(order) {

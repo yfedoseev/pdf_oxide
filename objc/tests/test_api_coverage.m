@@ -1522,6 +1522,30 @@ int main(void) {
             [sd close];
         }
 
+        // ── Characters without the font's /ToUnicode ─────────────────────────
+        g_phase = "characters read without /ToUnicode";
+        {
+            NSString* here = [NSString stringWithUTF8String:__FILE__];
+            NSString* root = [[[here stringByDeletingLastPathComponent]
+                stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+            NSString* name = @"tests/fixtures/to_unicode_one_letter_off.pdf";
+            NSString* path = [root stringByAppendingPathComponent:name];
+            if (![[NSFileManager defaultManager] fileExistsAtPath:path])
+                path = [@"../" stringByAppendingString:name];
+            NSError* oe = nil;
+            POXDocument* off = [POXDocument open:path error:&oe];
+            for (NSNumber* use in @[ @YES, @NO ]) {
+                NSMutableString* text = [NSMutableString string];
+                for (POXChar* c in [off extractChars:0
+                                        readingOrder:POXReadingOrderTopToBottom
+                                        useToUnicode:use.boolValue
+                                               error:&oe])
+                    [text appendFormat:@"%c", (char)c.character];
+                CHECK([text isEqualToString:(use.boolValue ? @"tbu" : @"sat")]);
+            }
+            [off close];
+        }
+
         // ── Document and page reads, options, text order ─────────────────────
         g_phase = "reads, conversion options and text order";
         {

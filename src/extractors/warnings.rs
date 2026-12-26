@@ -334,8 +334,9 @@ fn record(to: RaisedTo, warning: &Warning) {
 }
 
 /// Run `f`, and return with its result every warning a sink kept on this
-/// thread while it ran, each with the kind of sink it went to, in order:
-/// what the sinks' repeat and size rules left out is not recorded either.
+/// thread while it ran, each with the kind of sink it went to, in order.
+/// What a sink left out as a repeat is not recorded; what a document's sink
+/// left out because it was full is, for the sink may be empty again by then.
 /// A result kept and served again (a page's layout) raises these again, as
 /// computing it did. Bounded like a sink (`record`).
 pub(crate) fn recording_warnings<R>(f: impl FnOnce() -> R) -> (R, Vec<(RaisedTo, Warning)>) {
@@ -476,6 +477,26 @@ pub(crate) fn restore_global_warnings(mut warnings: Vec<Warning>) {
     });
 }
 
+/// Whether a document's sink takes another entry. The first one refused leaves
+/// an entry in its place that says so.
+fn has_room(kept: &mut Vec<Warning>) -> bool {
+    if kept.len() < MAX_SINK_ENTRIES {
+        return true;
+    }
+    if kept.len() == MAX_SINK_ENTRIES {
+        let marker = Warning {
+            category: WarningCategory::SpecViolation,
+            page: None,
+            message: format!(
+                "further diagnostics were dropped after the {MAX_SINK_ENTRIES}-entry cap"
+            ),
+            spec_section: None,
+        };
+        kept.push(marker);
+    }
+    false
+}
+
 impl WarningSink {
     /// Create an empty sink.
     pub fn new() -> Self {
@@ -485,6 +506,11 @@ impl WarningSink {
     /// Push a new warning. Inexpensive — no `log` macro fired here; the
     /// existing `log::warn!` sites continue to fire on their own. Use
     /// `push_with_log` from the migrated call sites to emit both.
+    ///
+    /// Bounded like the thread sink: past `MAX_SINK_ENTRIES` entries one
+    /// final entry says that further diagnostics were dropped, and nothing
+    /// more is kept, so a document read again and again cannot grow the sink
+    /// without limit.
     pub fn push(&self, warning: Warning) {
         count_one(&RAISED);
         if let Ok(mut v) = self.warnings.lock() {
@@ -499,7 +525,9 @@ impl WarningSink {
             });
             if !repeat {
                 record(RaisedTo::Document, &warning);
-                v.push(warning);
+                if has_room(&mut v) {
+                    v.push(warning);
+                }
             }
         }
         // If the mutex was poisoned, silently drop — better than panic.
@@ -511,36 +539,18 @@ impl WarningSink {
     /// same document, which the repeat rule of [`Self::push`] (the last
     /// sixteen only) would report again and again.
     ///
-    /// Bounded like the thread sink: past `MAX_SINK_ENTRIES` entries one
-    /// final entry says that further diagnostics were dropped, and nothing
-    /// more is kept, so a document that raises a distinct warning for every
-    /// name it uses cannot grow the sink without limit.
+    /// Bounded as [`Self::push`] is.
     pub fn push_once(&self, warning: Warning) {
         let key = (warning.category.as_str().to_string(), warning.page, warning.message.clone());
         let (Ok(mut v), Ok(mut once)) = (self.warnings.lock(), self.once.lock()) else {
             return;
         };
-        if v.len() > MAX_SINK_ENTRIES {
+        if once.contains(&key) {
             return;
         }
-        if v.len() == MAX_SINK_ENTRIES {
-            if once.contains(&key) {
-                return;
-            }
-            let marker = Warning {
-                category: WarningCategory::SpecViolation,
-                page: None,
-                message: format!(
-                    "further diagnostics were dropped after the {MAX_SINK_ENTRIES}-entry cap"
-                ),
-                spec_section: None,
-            };
-            record(RaisedTo::Document, &marker);
-            v.push(marker);
-            return;
-        }
-        if once.insert(key) {
-            record(RaisedTo::DocumentOnce, &warning);
+        record(RaisedTo::DocumentOnce, &warning);
+        if has_room(&mut v) {
+            once.insert(key);
             v.push(warning);
         }
     }
@@ -574,10 +584,16 @@ impl WarningSink {
 
     /// Push multiple warnings at once. Used by callers that merge a
     /// drained external sink (e.g. the process-wide global sink) into
-    /// the per-document sink under a single lock acquisition.
+    /// the per-document sink under a single lock acquisition. Bounded as
+    /// [`Self::push`] is.
     pub fn extend(&self, warnings: impl IntoIterator<Item = Warning>) {
         if let Ok(mut v) = self.warnings.lock() {
-            v.extend(warnings);
+            for warning in warnings {
+                if !has_room(&mut v) {
+                    break;
+                }
+                v.push(warning);
+            }
         }
     }
 

@@ -79,4 +79,13 @@ RSpec.describe PdfOxide::PdfDocument do
       expect(l[:render_mode]).to be_between(0, 7)
     end
   end
+
+  it 'reads the characters without /ToUnicode when asked' do
+    PdfOxide::PdfDocument.open(fixture('to_unicode_one_letter_off.pdf')) do |doc|
+      read = ->(**options) { doc.extract_chars(0, **options).map { |c| [c[:character]].pack('U') }.join }
+      expect(read.call).to eq('tbu')
+      expect(read.call(use_to_unicode: false)).to eq('sat')
+      expect { read.call(use_to_unicode: nil) }.to raise_error(PdfOxide::ArgumentError)
+    end
+  end
 end

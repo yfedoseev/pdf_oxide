@@ -140,6 +140,13 @@ class ApiCoverageSpec extends AnyFunSuite:
       val chars = doc.page(0).charsJson(fyi.oxide.pdf.text.ReadingOrder.TOP_TO_BOTTOM)
       assert(chars.contains("\"font_ascent\":0.8"))
 
+  test("characters are read without /ToUnicode when asked"):
+    val path = java.nio.file.Paths.get("../tests/fixtures/to_unicode_one_letter_off.pdf")
+    Using.resource(PdfDocument.open(path)): doc =>
+      val page = doc.page(0)
+      assert(page.charsSeq.map(_.asString).mkString == "tbu")
+      assert(page.charsSeq(useToUnicode = false).map(_.asString).mkString == "sat")
+
   test("FormField Option extensions"):
     val withValue = FormField("f", FormFieldType.TEXT, "v", BBox(0.0, 0.0, 1.0, 1.0), 0)
     assert(withValue.valueOption.contains("v"))

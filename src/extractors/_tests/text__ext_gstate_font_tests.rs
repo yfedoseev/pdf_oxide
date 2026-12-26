@@ -38,3 +38,37 @@ fn test_ext_gstate_font_is_parsed_once() {
     assert_eq!(first, second);
     assert!(Arc::ptr_eq(&held, &extractor.fonts[&second]), "parsed once, then shared");
 }
+
+/// A form drawn many times puts its fonts in place at every draw. Read without
+/// their `/ToUnicode` each is made once, however many the form names: more
+/// here than the document keeps for its later pages.
+#[test]
+fn test_a_font_read_without_to_unicode_is_made_once() {
+    let map = crate::fonts::LazyCMap::new(b"1 beginbfchar <41> <0042> endbfchar".to_vec());
+    let doc = crate::api::Pdf::from_text("page").unwrap().into_bytes();
+    let doc = crate::document::PdfDocument::from_bytes(doc).unwrap();
+    let helvetica = Object::Dictionary(HashMap::from([
+        ("Subtype".to_string(), Object::Name("Type1".to_string())),
+        ("BaseFont".to_string(), Object::Name("Helvetica".to_string())),
+    ]));
+    let mut font = FontInfo::from_dict(&helvetica, &doc).unwrap();
+    font.to_unicode = Some(map);
+    let named: Vec<(String, Arc<FontInfo>)> = (0..100)
+        .map(|i| (format!("F{i}"), Arc::new(font.clone())))
+        .collect();
+    let mut extractor = TextExtractor::new();
+    extractor.set_document(&doc);
+    extractor.ignore_to_unicode();
+    let mut draw = || -> Vec<Arc<FontInfo>> {
+        for (name, font) in &named {
+            extractor.add_font_shared(name.clone(), Arc::clone(font));
+        }
+        named
+            .iter()
+            .map(|(name, _)| Arc::clone(&extractor.fonts[name]))
+            .collect()
+    };
+    let (first, second) = (draw(), draw());
+    assert!(first.iter().all(|font| font.to_unicode.is_none()));
+    assert!(first.iter().zip(&second).all(|(a, b)| Arc::ptr_eq(a, b)));
+}

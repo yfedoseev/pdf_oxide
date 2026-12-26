@@ -347,6 +347,12 @@ pub(crate) struct BoundedEntryCache<K: Eq + std::hash::Hash + Copy, V> {
     shared: Option<Arc<SharedByteBudget>>,
 }
 
+impl<K: Eq + std::hash::Hash + Copy, V> std::fmt::Debug for BoundedEntryCache<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundedEntryCache").finish_non_exhaustive()
+    }
+}
+
 impl<K: Eq + std::hash::Hash + Copy, V> BoundedEntryCache<K, V> {
     pub(crate) fn new(max_entries: usize) -> Self {
         Self {

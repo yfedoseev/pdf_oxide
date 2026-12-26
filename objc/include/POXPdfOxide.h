@@ -395,6 +395,14 @@ typedef NS_ENUM(int32_t, POXReadingOrder) {
 - (nullable NSArray<POXChar*>*)extractChars:(NSInteger)page
                                readingOrder:(POXReadingOrder)order
                                       error:(NSError**)error;
+/// The characters of a page in `order`. With `useToUnicode` NO every font is
+/// read as one that has no `/ToUnicode`: by its encoding and by the tables of
+/// its own program. It is for a file whose `/ToUnicode` is known to be wrong;
+/// where the map is right, the text read without it is poorer.
+- (nullable NSArray<POXChar*>*)extractChars:(NSInteger)page
+                               readingOrder:(POXReadingOrder)order
+                               useToUnicode:(BOOL)useToUnicode
+                                      error:(NSError**)error;
 /// Markdown, HTML and plain text with `options`, the ConversionOptions fields
 /// by their Rust names (e.g. @{@"include_artifacts" : @NO}); an unknown key
 /// fails.

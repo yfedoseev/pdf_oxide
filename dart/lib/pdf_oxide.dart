@@ -3504,6 +3504,10 @@ typedef _ReadJsonD =
       Pointer<Utf8>,
       Pointer<Int32>,
     );
+typedef _CharsC =
+    Pointer<Void> Function(Pointer<Void>, Int32, Int32, Bool, Pointer<Int32>);
+typedef _CharsD =
+    Pointer<Void> Function(Pointer<Void>, int, int, bool, Pointer<Int32>);
 typedef _OptsPageC =
     Pointer<Utf8> Function(Pointer<Void>, Int32, Pointer<Utf8>, Pointer<Int32>);
 typedef _OptsPageD =
@@ -3517,8 +3521,8 @@ typedef _OptsAllD =
 /// options, and characters and spans in a reading order.
 class _ReadNative {
   _ReadNative(DynamicLibrary lib)
-    : extractCharsWithOrder = lib.lookupFunction<_OrderedListC, _OrderedListD>(
-        'pdf_document_extract_chars_with_reading_order',
+    : extractCharsWithOptions = lib.lookupFunction<_CharsC, _CharsD>(
+        'pdf_document_extract_chars_with_options',
       ),
       pageGetElementsWithOrder = lib
           .lookupFunction<_OrderedListC, _OrderedListD>(
@@ -4574,9 +4578,15 @@ class PdfDocument implements Finalizable {
   /// Extract individual glyphs from 0-based [page], in [readingOrder]:
   /// [ReadingOrder.topToBottom] or [ReadingOrder.contentStream] (sorted by
   /// [Char.sequence]); another order throws.
+  ///
+  /// With [useToUnicode] false every font is read as one that has no
+  /// `/ToUnicode`: by its encoding and by the tables of its own program. It is
+  /// for a file whose `/ToUnicode` is known to be wrong; where the map is
+  /// right, the text read without it is poorer.
   List<Char> extractChars(
     int page, {
     ReadingOrder readingOrder = ReadingOrder.topToBottom,
+    bool useToUnicode = true,
   }) {
     if (readingOrder == ReadingOrder.columnAware ||
         readingOrder == ReadingOrder.structure) {
@@ -4590,10 +4600,11 @@ class PdfDocument implements Finalizable {
     final opened = calloc<Int32>();
     final Pointer<Void> list;
     try {
-      list = _w.extractCharsWithOrder(
+      list = _w.extractCharsWithOptions(
         _handle,
         page,
         readingOrder.index,
+        useToUnicode,
         opened,
       );
       if (list == nullptr) throw PdfOxideError(opened.value, 'extractChars');

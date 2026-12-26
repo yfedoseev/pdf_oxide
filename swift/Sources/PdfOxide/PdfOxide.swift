@@ -740,13 +740,18 @@ public final class Document {
     /// Extract individual characters from a (0-based) page, in `readingOrder`:
     /// `.topToBottom` (default) or `.contentStream` (sorted by `sequence`);
     /// another order throws.
-    public func extractChars(_ pageIndex: Int, readingOrder: ReadingOrder = .topToBottom) throws
-        -> [Char]
-    {
+    ///
+    /// With `useToUnicode` false every font is read as one that has no
+    /// `/ToUnicode`: by its encoding and by the tables of its own program. It
+    /// is for a file whose `/ToUnicode` is known to be wrong; where the map is
+    /// right, the text read without it is poorer.
+    public func extractChars(
+        _ pageIndex: Int, readingOrder: ReadingOrder = .topToBottom, useToUnicode: Bool = true
+    ) throws -> [Char] {
         var code: Int32 = 0
         guard
-            let list = pdf_document_extract_chars_with_reading_order(
-                try ptr(), Int32(pageIndex), readingOrder.rawValue, &code)
+            let list = pdf_document_extract_chars_with_options(
+                try ptr(), Int32(pageIndex), readingOrder.rawValue, useToUnicode, &code)
         else {
             throw PdfOxideError(code: code, op: "extractChars")
         }

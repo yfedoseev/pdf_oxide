@@ -698,17 +698,20 @@ static ERL_NIF_TERM doc_extract_chars(ErlNifEnv *env, int argc, const ERL_NIF_TE
     return chars_term(env, list, false);
 }
 
-/* Chars in a reading order with their metrics: each an 18-tuple {cp, x, y,
+/* Chars in a reading order with their metrics, read without the fonts'
+ * /ToUnicode when the fourth argument is false: each an 18-tuple {cp, x, y,
  * w, h, font, size, synthetic, ascent, descent, advance, matrix | nil,
  * sequence, font_ascent | nil, font_descent | nil, color, stroke_color | nil,
  * render_mode}. */
-static ERL_NIF_TERM doc_extract_chars_ordered(ErlNifEnv *env, int argc, const ERL_NIF_TERM a[]) {
+static ERL_NIF_TERM doc_extract_chars_with_options(ErlNifEnv *env, int argc, const ERL_NIF_TERM a[]) {
     (void)argc;
     GET_DOC_PAGE
     int order = 0;
     if (!enif_get_int(env, a[2], &order)) return enif_make_badarg(env);
+    bool use_to_unicode = enif_is_identical(a[3], enif_make_atom(env, "true"));
     int32_t code = 0;
-    FfiCharList *list = pdf_document_extract_chars_with_reading_order(r->h, page, order, &code);
+    FfiCharList *list =
+        pdf_document_extract_chars_with_options(r->h, page, order, use_to_unicode, &code);
     if (!list) return err_tuple(env, code);
     return chars_term(env, list, true);
 }
@@ -5154,7 +5157,7 @@ GUARDED(doc_page_inks_json)
 GUARDED(doc_layers_json)
 GUARDED(library_version)
 GUARDED(doc_extract_chars)
-GUARDED(doc_extract_chars_ordered)
+GUARDED(doc_extract_chars_with_options)
 GUARDED(doc_spans_json)
 GUARDED(doc_read_json)
 GUARDED(doc_convert_with_options)
@@ -5519,7 +5522,7 @@ static ErlNifFunc funcs[] = {
     {"doc_layers_json", 1, doc_layers_json_guarded, DIRTY},
     {"library_version", 0, library_version_guarded, 0},
     {"doc_extract_chars", 2, doc_extract_chars_guarded, DIRTY},
-    {"doc_extract_chars_ordered", 3, doc_extract_chars_ordered_guarded, DIRTY},
+    {"doc_extract_chars_with_options", 4, doc_extract_chars_with_options_guarded, DIRTY},
     {"doc_spans_json", 3, doc_spans_json_guarded, DIRTY},
     {"doc_read_json", 4, doc_read_json_guarded, DIRTY},
     {"doc_convert_with_options", 5, doc_convert_with_options_guarded, DIRTY},
