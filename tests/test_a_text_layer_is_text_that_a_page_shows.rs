@@ -26,6 +26,8 @@ fn test_a_page_that_shows_nothing_has_no_text_layer() {
         "BT /F1 12 Tf 100 700 Td () Tj ET",
         "BT /F1 12 Tf 100 700 Td [() -500 ()] TJ ET",
         "BT /F1 12 Tf 100 700 Td (   ) Tj ET",
+        "0 0 10 10 re f % (a comment\n",
+        "q 0 0 10 10 re f Q \0\n",
         // Text that extraction leaves out: under a clip, and off the page.
         "0 0 10 10 re W n BT /F1 12 Tf 100 700 Td (ab) Tj ET",
         "BT /F1 12 Tf 100 1700 Td (ab) Tj ET",
@@ -97,6 +99,55 @@ fn test_a_page_that_is_not_read_whole_may_have_a_text_layer() {
         assert!(doc.has_text_layer(0).expect("first"));
         assert!(doc.has_text_layer(0).expect("second"));
     }
+}
+
+/// Of a long page only the places that may show text are read, from the line of
+/// the marked content they stand in.
+#[test]
+fn test_a_long_page_that_shows_nothing_has_no_text_layer() {
+    for properties in [
+        "/Type /Pagination\n/BBox [0 0 1 1]",
+        "/Alt (A chart\nof sales)",
+    ] {
+        let content = "0 0 10 10 re f\n".repeat(20_000)
+            + &format!("/Artifact <<{properties}>> BDC BT ET EMC");
+        assert!(!page_has_text_layer(&content), "{properties}");
+    }
+}
+
+/// Bytes of the page that are no instruction may have been the text it shows.
+#[test]
+fn test_a_page_with_instructions_that_cannot_be_read_may_have_a_text_layer() {
+    for content in [
+        "BT /F1 12 Tf 100 700 Td (never closed Tj ET",
+        "BT /F1 12 Tf 100 700 Td <6162) Tj ET",
+        "BT ET (never closed Tj",
+        "BT ET BI /W 1 /H 1 /BPC 8 ID x BT /F1 12 Tf (ab) Tj ET",
+        "BT ET ) (ab) Tj",
+        "0 0 10 10 re f ( BT /F1 12 Tf 100 700 Td (ab) Tj ET",
+        "0 0 10 10 re f < BT /F1 12 Tf 100 700 Td (ab) Tj ET",
+        "0 0 10 10 re f [ BT /F1 12 Tf 100 700 Td (ab) Tj ET",
+    ] {
+        assert!(page_has_text_layer(content), "{content}");
+    }
+}
+
+/// A damaged image is no text, whether it was decoded before or not.
+#[test]
+fn test_a_damaged_image_is_no_text_layer() {
+    let image = stream_body(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 \
+         /ColorSpace /DeviceGray /Filter /ASCIIHexDecode",
+        b"00FF!",
+    );
+    let resources = "/Resources << /Font << /F1 5 0 R >> /XObject << /Im 6 0 R >> >>";
+    let content = "BT ET /Im Do /Im Do";
+    let bodies = one_page_bodies(resources, content, HELVETICA, vec![image]);
+    let doc = PdfDocument::from_bytes(raw_pdf(&bodies, 0)).expect("open");
+    assert!(!doc.has_text_layer(0).expect("before"));
+    // Whether the image can be shown is not asked here.
+    let _ = doc.extract_images(0);
+    assert!(!doc.has_text_layer(0).expect("after"));
 }
 
 /// The digits of `instructions` as an `ASCIIHexDecode` stream that breaks off.

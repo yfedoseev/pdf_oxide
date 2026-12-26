@@ -4877,14 +4877,12 @@ impl PdfDocument {
         decoded
     }
 
-    /// Notes that content was left unread when `stream` was decoded only in
-    /// part, now or earlier: the data kept of it do not say so.
-    pub(crate) fn note_if_read_in_part(&self, stream: ObjectRef) {
-        if self
-            .streams_read_in_part
-            .lock_or_recover()
-            .contains(&stream)
-        {
+    /// Notes that content was left unread when the form `form` was decoded only
+    /// in part, now or earlier: the data kept of it do not say so. An image is no
+    /// content that could show text.
+    pub(crate) fn note_if_read_in_part(&self, form: ObjectRef) {
+        let in_part = self.streams_read_in_part.lock_or_recover().contains(&form);
+        if in_part && self.is_form_xobject(form) {
             crate::extractors::warnings::note_content_left_unread();
         }
     }

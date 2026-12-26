@@ -15,6 +15,7 @@
 
 use crate::content::operators::{Operator, TextElement};
 use crate::error::Result;
+use crate::extractors::warnings::note_content_left_unread;
 use crate::object::Object;
 use crate::parser::parse_object;
 use nom::bytes::complete::take_while1;
@@ -85,12 +86,16 @@ pub(crate) fn effective_max_operators() -> usize {
 /// turn, quadratic in its length, 55 s on one 425 KB file. The
 /// callers stop at the end of the data instead.
 fn operands_ran_to_end(e: &nom::Err<nom::error::Error<&[u8]>>) -> bool {
-    match e {
+    let ran_out = match e {
         nom::Err::Error(err) | nom::Err::Failure(err) => {
             err.code == nom::error::ErrorKind::Eof && err.input.is_empty()
         },
         nom::Err::Incomplete(_) => false,
+    };
+    if ran_out {
+        note_content_left_unread();
     }
+    ran_out
 }
 
 /// Skip the run of bytes at the start of `input` that no operand or operator
@@ -146,6 +151,7 @@ fn resume_after_failed_parse<'a>(
     input: &'a [u8],
     failure: &nom::Err<nom::error::Error<&'a [u8]>>,
 ) -> &'a [u8] {
+    note_content_left_unread();
     if let nom::Err::Error(err) = failure {
         if err.code == OPERANDS_WITHOUT_OPERATOR && err.input.len() < input.len() {
             // The operands before the unreadable one were read once; reading
@@ -174,7 +180,7 @@ fn push_operator_cap_warning() {
     let cap = effective_max_operators();
     let msg = format!("Content stream exceeded {cap} operators, truncating");
     log::warn!("{msg}");
-    crate::extractors::warnings::note_content_left_unread();
+    note_content_left_unread();
     crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
         category: crate::extractors::warnings::WarningCategory::OperatorCapExceeded,
         page: None,
@@ -3200,7 +3206,10 @@ where
                         op_count += 1;
                         input = rest2;
                     },
-                    Err(_) => input = after_op,
+                    Err(_) => {
+                        note_content_left_unread();
+                        input = after_op;
+                    },
                 },
                 ScanResult::DeferredThenText {
                     deferred_start,
@@ -3307,9 +3316,15 @@ where
     let mut input = data;
     let mut inside_text = false;
     let mut op_count: usize = 0;
+    // The region may begin inside an operand that is whole; what is read of that
+    // one is no loss.
+    let has_begun = std::cell::Cell::new(false);
     let mut mc_depth: u32 = 0;
     let mut q_depth: u32 = 0;
     let mut call = |op: Operator, handler: &mut F| -> Result<()> {
+        if !matches!(op, Operator::Other { .. }) {
+            has_begun.set(true);
+        }
         match &op {
             Operator::BeginMarkedContent { .. } | Operator::BeginMarkedContentDict { .. } => {
                 mc_depth += 1;
@@ -3402,7 +3417,12 @@ where
                         op_count += 1;
                         input = rest2;
                     },
-                    Err(_) => input = after_op,
+                    Err(_) => {
+                        if has_begun.get() {
+                            note_content_left_unread();
+                        }
+                        input = after_op;
+                    },
                 },
                 ScanResult::DeferredThenText {
                     deferred_start,
@@ -4763,6 +4783,7 @@ fn inline_image_extent(
         // readers take it, and it is reported. Failing the parse instead sent
         // reading on to the next `BI`, which searched the rest of the stream
         // again for an `EI` that is not there — once per inline image.
+        note_content_left_unread();
         let message = "inline image (BI … ID) with no EI; the rest of the content stream is \
                        taken as its data"
             .to_string();
@@ -6414,6 +6435,11 @@ fn scan_graphics_region<'a>(data: &'a [u8]) -> ScanResult<'a> {
             i += 1;
         }
         if i >= len {
+            // Operands that no operator takes, such as a string that is never
+            // closed, hold what was meant to be the rest of the content.
+            if !skip_ws_and_comments(&data[operand_start.min(len)..]).is_empty() {
+                note_content_left_unread();
+            }
             return ScanResult::EndOfData;
         }
 
