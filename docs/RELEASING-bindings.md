@@ -125,7 +125,7 @@ is *no* API token to store. One-time setup by a maintainer:
 Do not make the tag or the release page by hand. On `main`, once its CI is green:
 
 1. Actions → **Release** → **Run workflow**, branch `main`.
-2. Enter the tag's name (`v0.3.82`), tick **publish**, and run it.
+2. Enter the tag's name (`v` and the version of `Cargo.toml`), tick **publish**, and run it.
 
 The run first makes sure that CI, Bindings CI and Quality checks have passed for this commit, and stops there if one has not: some packages, PHP and Kotlin among them, are tested only by them. Then it builds and checks every package, the FIPS variant included. Only when all of them passed does it make the tag and the GitHub release, and then all registries start at the same time. If anything fails before that, nothing is published and there is no tag.
 

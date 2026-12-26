@@ -4,7 +4,7 @@ defmodule PdfOxide.MixProject do
   def project do
     [
       app: :pdf_oxide,
-      version: "0.3.82",
+      version: "0.3.83",
       elixir: "~> 1.16",
       compilers: [:elixir_make | Mix.compilers()],
       make_targets: ["all"],

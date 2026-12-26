@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pdf_oxide"
-version = "0.3.82"
+version = "0.3.83"
 description = "The fastest Python PDF library — median 0.8 ms per document and 5× faster than the industry leaders on 3,830 conformance and regression PDFs, all of which pass. Text extraction, Markdown/HTML conversion, PDF creation and editing."
 readme = "python/README.md"
 requires-python = ">=3.11"

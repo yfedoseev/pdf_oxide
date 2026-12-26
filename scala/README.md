@@ -21,7 +21,7 @@ sbt's `%%` (which resolves the `_3` suffix → `pdf-oxide-scala_3`):
 
 ```scala
 // build.sbt
-libraryDependencies += "fyi.oxide" %% "pdf-oxide-scala" % "0.3.82"
+libraryDependencies += "fyi.oxide" %% "pdf-oxide-scala" % "0.3.83"
 ```
 
 The JNI native library (`libpdf_oxide_jni`) comes through the Java artifact.

@@ -17,7 +17,7 @@ import 'package:crypto/crypto.dart';
 
 /// This package's version. Kept in sync with pubspec.yaml by
 /// scripts/sync_version.py.
-const String packageVersion = '0.3.82';
+const String packageVersion = '0.3.83';
 
 const String _defaultBaseUrl =
     'https://github.com/yfedoseev/pdf_oxide/releases/download';

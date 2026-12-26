@@ -47,7 +47,7 @@ RSpec.describe 'core parity (Ruby)' do
     expect(PdfOxide.native_version).to eq(PdfOxide::VERSION)
   end
 
-  it 'exposes version 0.3.82' do
-    expect(PdfOxide::VERSION).to eq('0.3.82')
+  it 'exposes version 0.3.83' do
+    expect(PdfOxide::VERSION).to eq('0.3.83')
   end
 end
