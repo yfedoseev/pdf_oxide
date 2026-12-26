@@ -525,7 +525,7 @@ impl FormFieldWrapper {
         &self.name
     }
 
-    /// Get the page index where this field appears.
+    /// The page this field appears on, by its index in the opened file.
     pub fn page_index(&self) -> usize {
         self.page_index
     }

@@ -7041,10 +7041,12 @@ impl DocumentEditor {
                             .map(|&i| i as usize)
                             .filter(|i| !dropped_slots.contains(i))
                             .collect();
-                        let source_page_count = source_indices.len();
 
-                        let mut page_index = 0;
-                        for kid in kids {
+                        // The merged pages stand after these in `/Kids` and are
+                        // written below: no edit is kept under their position.
+                        for (page_index, (kid, source_page_index)) in
+                            kids.iter().zip(source_indices).enumerate()
+                        {
                             if let Some(page_ref) = kid.as_reference() {
                                 // A staged page (a sanitize pass) wins over the
                                 // source, as it does in the sweep below: the
@@ -7058,14 +7060,6 @@ impl DocumentEditor {
                                         self.attach_page_to_root(page_obj, leaf, pages_ref)?
                                     },
                                     None => page_obj,
-                                };
-
-                                // Resolve the original source page index for all HashMap lookups.
-                                // Merged pages (appended after source pages) use the loop counter.
-                                let source_page_index = if page_index < source_page_count {
-                                    source_indices[page_index]
-                                } else {
-                                    page_index
                                 };
 
                                 // Check if we have erase overlays for this page
@@ -9013,8 +9007,6 @@ impl DocumentEditor {
                                 )?;
                                 writer.write_all(&bytes)?;
                                 xref_entries.push((page_ref.id, offset, 0, true));
-
-                                page_index += 1;
                             }
                         }
                     }
@@ -11130,6 +11122,18 @@ impl DocumentEditor {
         Ok(false)
     }
 
+    /// The source page of page `page`, on which a new field goes: the save
+    /// finds the new fields of a page by it.
+    fn page_of_new_field(&mut self, page: usize) -> Result<usize> {
+        let page_count = self.page_count()?;
+        if page >= page_count {
+            return Err(Error::InvalidPdf(format!(
+                "Page index {page} out of bounds (document has {page_count} pages)"
+            )));
+        }
+        self.source_page_of(page)
+    }
+
     /// Add a new form field to a page.
     ///
     /// Creates a new form field and widget annotation on the specified page.
@@ -11168,14 +11172,7 @@ impl DocumentEditor {
         page: usize,
         widget: W,
     ) -> Result<String> {
-        // Validate page index
-        let page_count = self.page_count()?;
-        if page >= page_count {
-            return Err(Error::InvalidPdf(format!(
-                "Page index {} out of bounds (document has {} pages)",
-                page, page_count
-            )));
-        }
+        let source_page = self.page_of_new_field(page)?;
 
         // Make name unique if it already exists
         let mut name = widget.field_name().to_string();
@@ -11186,7 +11183,7 @@ impl DocumentEditor {
         }
 
         // Create wrapper from widget
-        let mut wrapper = FormFieldWrapper::from_widget(&widget, page);
+        let mut wrapper = FormFieldWrapper::from_widget(&widget, source_page);
 
         // Override name if it was modified for uniqueness
         if name != widget.field_name() {
@@ -11306,14 +11303,7 @@ impl DocumentEditor {
         page: usize,
         widget: W,
     ) -> Result<String> {
-        // Validate page index
-        let page_count = self.page_count()?;
-        if page >= page_count {
-            return Err(Error::InvalidPdf(format!(
-                "Page index {} out of bounds (document has {} pages)",
-                page, page_count
-            )));
-        }
+        let source_page = self.page_of_new_field(page)?;
 
         // Verify parent exists
         if !self.has_form_field(parent_name)? {
@@ -11321,7 +11311,7 @@ impl DocumentEditor {
         }
 
         // Create wrapper with parent reference
-        let wrapper = FormFieldWrapper::from_widget_with_parent(&widget, page, parent_name);
+        let wrapper = FormFieldWrapper::from_widget_with_parent(&widget, source_page, parent_name);
         let name = wrapper.name.clone();
 
         // Check for duplicate name
@@ -11393,6 +11383,9 @@ impl DocumentEditor {
         if !full_name.contains('.') {
             return self.add_form_field(page, widget);
         }
+
+        // Before a parent is made that a refused field would leave behind.
+        self.page_of_new_field(page)?;
 
         // Parse the hierarchy path
         let parts: Vec<&str> = full_name.split('.').collect();

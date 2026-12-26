@@ -21,6 +21,8 @@ All notable changes to PDFOxide are documented here.
 - **A document keeps at most 1,000 warnings.** Read again and again, a damaged page added its warnings to `structured_warnings` each time, without end. One last entry now says that further ones were dropped.
 - **Node.js: `FormFieldManager` makes no answer up.** It reported edits it never made, called every field valid and exported nothing. It now reads the fields of the document, changes values and flattens through a `DocumentEditor`, exports FDF and XFDF, and throws `UnsupportedFeatureException` for what the package cannot do. Asking whether an unknown field is read-only or required is an error, `getBatchValues` leaves unknown names out, and a failed read rejects instead of emitting `error` (#3517).
 - **A logger that waits for another thread does not stop the reading of documents.** The locks of the `/ToUnicode` maps were held while the logger was called.
+- **A document is saved when a page was edited, an earlier page removed and another file merged.** The save looked for the edits of the merged page and failed with "Page is not a dictionary". A merged page is also written once, where it was written twice under one object number (#3521).
+- **A form field added after a page was removed or moved is on the page that was named.** It went to the page that had this index in the opened file. A field for a merged page, which has no such index, is refused (#3521).
 
 ### Changed
 
