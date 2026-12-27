@@ -15293,6 +15293,7 @@ pub(crate) fn degenerate_clip_path(builder: &PathBuilder) -> Option<tiny_skia::P
 /// tiny_skia's built-in `encode_png`, which defaults to flate2 level 6 and is
 /// 3–5× slower on typical page images.
 fn encode_png(pixmap: &Pixmap) -> Result<Vec<u8>> {
+    crate::work::add(crate::work::Work::PngsEncoded, 1);
     let w = pixmap.width();
     let h = pixmap.height();
 

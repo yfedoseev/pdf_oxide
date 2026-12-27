@@ -466,7 +466,9 @@ fn paint_glyph_outline_direct(
             dash,
         }
     });
-    note_inked_rows(path, stroke.as_ref(), transform);
+    if !note_inked_rows(path, stroke.as_ref(), transform, pixmap) {
+        return;
+    }
     if matches!(gs.render_mode, 0 | 2 | 4 | 6) {
         // §11.7.4.4: modes 2 and 6 fill and stroke the glyph as one object;
         // under transparency the stroke knocks out the fill beneath it.
@@ -521,21 +523,33 @@ pub(crate) fn rows_inked_by(draw: impl FnOnce()) -> (f32, f32) {
     INKED_ROWS.replace(outer)
 }
 
+/// Note the rows of `canvas` the glyph `path` can touch, for
+/// [`rows_inked_by`]. False when it lies wholly outside the canvas and there
+/// is nothing to paint.
 fn note_inked_rows(
     path: &tiny_skia::Path,
     stroke: Option<&tiny_skia::Stroke>,
     transform: Transform,
-) {
+    canvas: &Pixmap,
+) -> bool {
     let reach = stroke.map_or(0.0, |stroke| {
         stroke.width.abs()
             * crate::rendering::device_stretch(transform)
             * stroke.miter_limit.max(1.0)
     });
     // Two pixels more for anti-aliasing and the thinnest line.
-    let (_, top, _, bottom) = crate::rendering::device_box(path.bounds(), transform, 2.0 + reach)
-        .unwrap_or((0.0, f32::NEG_INFINITY, 0.0, f32::INFINITY));
+    let (left, top, right, bottom) = crate::rendering::device_box(
+        path.bounds(),
+        transform,
+        2.0 + reach,
+    )
+    .unwrap_or((0.0, f32::NEG_INFINITY, 0.0, f32::INFINITY));
+    if right < 0.0 || bottom < 0.0 || left > canvas.width() as f32 || top > canvas.height() as f32 {
+        return false;
+    }
     let (first, last) = INKED_ROWS.get();
     INKED_ROWS.set((first.min(top), last.max(bottom)));
+    true
 }
 
 /// The page-sized stroke coverage and fill mask a fill-and-stroke glyph
@@ -1154,6 +1168,55 @@ struct CachedFace {
     ttf_face: ttf_parser::Face<'static>,
     pub units_per_em: f32,
     outlines: OutlineCache,
+    plans: ShapePlans,
+}
+
+/// The shaping plans of one face, each made the first time a run of its
+/// script is shaped and used for every later one. Choosing a face's lookups
+/// takes longer than shaping a short string with them.
+///
+/// Every run of the renderer asks for the same features, so there is a plan
+/// for each script and language; one past [`ShapePlans::MOST`] is made for its
+/// run and not kept.
+#[derive(Default)]
+struct ShapePlans(std::sync::RwLock<Vec<Arc<harfrust::ShapePlan>>>);
+
+impl ShapePlans {
+    const MOST: usize = 16;
+
+    /// The plan to shape `buffer` in `font` with `features`.
+    fn plan(
+        &self,
+        font: &harfrust::Font,
+        buffer: &harfrust::Buffer,
+        features: &[harfrust::Feature],
+    ) -> Arc<harfrust::ShapePlan> {
+        let key = harfrust::ShapePlanKey::new(font, buffer.script(), buffer.direction())
+            .language(buffer.language())
+            .features(features);
+        let find = |plans: &[Arc<harfrust::ShapePlan>]| {
+            plans.iter().find(|plan| key.matches(plan)).map(Arc::clone)
+        };
+        if let Some(plan) = find(&self.0.read().unwrap_or_else(|e| e.into_inner())) {
+            return plan;
+        }
+        let made = Arc::new(shape_plan(font, buffer, features));
+        let mut plans = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if plans.len() < Self::MOST && find(&plans).is_none() {
+            plans.push(Arc::clone(&made));
+        }
+        made
+    }
+}
+
+/// A new plan to shape `buffer` in `font` with `features`.
+fn shape_plan(
+    font: &harfrust::Font,
+    buffer: &harfrust::Buffer,
+    features: &[harfrust::Feature],
+) -> harfrust::ShapePlan {
+    crate::work::add(crate::work::Work::ShapePlansBuilt, 1);
+    harfrust::ShapePlan::new(font, buffer.direction(), buffer.script(), buffer.language(), features)
 }
 
 /// The outline of each glyph of one face in font units, built the first
@@ -1251,6 +1314,7 @@ struct EmbeddedFace {
     has_unicode: bool,
     font: std::sync::OnceLock<Option<harfrust::Font>>,
     outlines: OutlineCache,
+    plans: ShapePlans,
     _data: Arc<Vec<u8>>,
 }
 
@@ -1276,6 +1340,7 @@ impl EmbeddedFace {
             has_unicode,
             font: std::sync::OnceLock::new(),
             outlines: OutlineCache::default(),
+            plans: ShapePlans::default(),
             _data: data,
         })
     }
@@ -1330,6 +1395,7 @@ impl CachedFace {
             ttf_face,
             units_per_em,
             outlines: OutlineCache::default(),
+            plans: ShapePlans::default(),
         })
     }
 }
@@ -2580,6 +2646,10 @@ impl TextRasterizer {
             .as_deref()
             .map(|c| &c.outlines)
             .or(embedded_arc.as_deref().map(|e| &e.outlines));
+        let kept_plans: Option<&ShapePlans> = cached_arc
+            .as_deref()
+            .map(|c| &c.plans)
+            .or(embedded_arc.as_deref().map(|e| &e.plans));
 
         // Storage for locally-created faces when there is no cache entry
         // (embedded fonts, first-ever render of a system font).
@@ -2722,12 +2792,18 @@ impl TextRasterizer {
             .map(|t| harfrust::Feature::new(harfrust::Tag::new(t), 0, ..))
             .collect();
         let shaper = harfrust::ShaperFont::new(font_ref);
+        let plan = match kept_plans {
+            Some(plans) => plans.plan(font_ref, &buffer, &features),
+            None => Arc::new(shape_plan(font_ref, &buffer, &features)),
+        };
+        let options = harfrust::ShapeOptions::new()
+            .features(&features)
+            .plan(Some(&plan));
         // The direction is set above, the one input shaping refuses to run
         // without; any other refusal is reported, not drawn around.
-        harfrust::shape(&shaper, &mut buffer, harfrust::ShapeOptions::new().features(&features))
-            .map_err(|e| {
-                Error::InvalidPdf(format!("text of '{pdf_font_name}' could not be shaped: {e:?}"))
-            })?;
+        harfrust::shape(&shaper, &mut buffer, options).map_err(|e| {
+            Error::InvalidPdf(format!("text of '{pdf_font_name}' could not be shaped: {e:?}"))
+        })?;
         let info = buffer.glyph_infos();
         let pos = buffer.glyph_positions();
 
@@ -2784,14 +2860,9 @@ impl TextRasterizer {
             matches!(char_origins.get(char_idx), Some(o) if o.code == 32 && o.width == 1)
         };
 
-        // Build mapping from Unicode byte offset → character index for correct CID lookup.
-        // Rustybuzz clusters are byte offsets into the Unicode string, but we need
-        // the character index to map to the corresponding CID.
-        let cluster_to_char_idx: HashMap<usize, usize> = text
-            .char_indices()
-            .enumerate()
-            .map(|(char_idx, (byte_offset, _))| (byte_offset, char_idx))
-            .collect();
+        // The shaper's clusters are byte offsets into `text`; what belongs to a
+        // character is found by its index, its place among these offsets.
+        let char_starts: Vec<usize> = text.char_indices().map(|(start, _)| start).collect();
 
         // §9.4.4 displaces the text position once per character code,
         // `tx = (w0 * Tfs + Tc + Tw) * Th`, with w0 the code's own width
@@ -2819,7 +2890,7 @@ impl TextRasterizer {
                     next_other_cluster = next.cluster as usize;
                 }
             }
-            let first = cluster_to_char_idx.get(&cluster).copied().unwrap_or(0);
+            let first = char_starts.binary_search(&cluster).unwrap_or(0);
             let count = match text.get(cluster..next_other_cluster) {
                 Some(span) if next_other_cluster > cluster => span.chars().count().max(1),
                 _ => 1,
@@ -3385,14 +3456,13 @@ impl TextRasterizer {
             // a regression: a code the extractor reads as whitespace that also
             // maps to GID 0 must keep painting nothing, or a font missing its
             // space glyph turns every space into a .notdef box.
-            let paint_notdef = !char_at_pos.is_whitespace();
-            if gid == 0 && !paint_notdef {
-                dropped.record("no glyph id", char_code, gid);
-            }
-            if gid != 0 || paint_notdef {
+            let is_space = char_at_pos.is_whitespace();
+            if gid != 0 || !is_space {
                 {
                     let (outlined, path) = glyph_outline(outline_cache, ttf_face, gid);
-                    if !outlined {
+                    // A space draws nothing and leaves no gap that the text
+                    // does not have.
+                    if !outlined && !is_space {
                         dropped.record("no outline", char_code, gid);
                     }
                     if outlined {

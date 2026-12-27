@@ -661,7 +661,8 @@ impl PdfUaValidator {
         // or predefined CMap that maps it (the same requirement as ISO
         // 19005-2 §6.2.11.7.2).
         let mut pdfa = ValidationResult::new(PdfALevel::A2u);
-        super::validators::validate_fonts(document, PdfALevel::A2u, &mut pdfa)?;
+        let walk = super::resources::walk_resources(document);
+        super::validators::validate_fonts(document, &walk, PdfALevel::A2u, &mut pdfa)?;
         for e in &pdfa.errors {
             let (code, clause) = match e.code {
                 ErrorCode::FontNotEmbedded => (UaErrorCode::FontNotEmbedded, None),
@@ -681,7 +682,6 @@ impl PdfUaValidator {
         }
         // A ToUnicode CMap maps a code to a value that is no character:
         // U+0000, or the byte-order marks U+FEFF and U+FFFE (§7.21.7).
-        let walk = super::resources::walk_resources(document);
         let (fonts, _) = super::object_rules::fonts(document, &walk);
         for f in fonts.iter().filter(|f| f.parent.is_none()) {
             let Some(tu) = f.font.get("ToUnicode") else {
@@ -1648,7 +1648,7 @@ const RENDITION_BUDGET: usize = 1024;
 /// (`/S /MR`) or a selector (`/S /SR`) of renditions.
 fn validate_media_clips(document: &PdfDocument, result: &mut UaValidationResult) {
     let (annots, _) = crate::compliance::object_rules::annotations(document);
-    let load = |r| document.load_object(r).ok();
+    let load = |r| document.load_object_shared(r).ok();
     let dict_of = |o: &Object| match o {
         Object::Reference(r) => document
             .load_object(*r)
@@ -1950,10 +1950,10 @@ fn check_field_names(
         return;
     }
     let resolved = match field {
-        Object::Reference(r) => document.load_object(*r).ok(),
-        other => Some(other.clone()),
+        Object::Reference(r) => document.load_object_shared(*r).ok(),
+        other => Some(std::sync::Arc::new(other.clone())),
     };
-    let Some(Object::Dictionary(dict)) = resolved else {
+    let Some(Object::Dictionary(dict)) = resolved.as_deref() else {
         return;
     };
     let partial = dict
@@ -1974,13 +1974,13 @@ fn check_field_names(
     }
     .into_iter()
     .filter(|kid| {
-        let kid = match kid {
-            Object::Reference(r) => document.load_object(*r).ok(),
-            other => Some(other.clone()),
-        };
-        kid.as_ref()
-            .and_then(|k| k.as_dict())
-            .is_some_and(|k| k.contains_key("T"))
+        let names_itself = |kid: &Object| kid.as_dict().is_some_and(|k| k.contains_key("T"));
+        match kid {
+            Object::Reference(r) => document
+                .load_object_shared(*r)
+                .is_ok_and(|kid| names_itself(&kid)),
+            direct => names_itself(direct),
+        }
     })
     .collect();
     if !kid_fields.is_empty() {

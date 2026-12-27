@@ -47,23 +47,18 @@ pub(crate) struct XObjectUse {
 /// walk read no content (then every named XObject counts as drawn). One set
 /// for the whole walk: a form or appearance without `/Resources` paints
 /// from its page's, so a name drawn in one scope may be resolved in another.
-fn drawn_names(walk: &ResourceWalk) -> Option<HashSet<String>> {
-    use crate::content::operators::Operator;
+fn drawn_names(walk: &ResourceWalk) -> Option<HashSet<&str>> {
     if walk.scopes.iter().all(|s| s.content.is_empty()) {
         return None;
     }
     let mut names = HashSet::new();
-    for data in walk.scopes.iter().flat_map(|s| &s.content) {
-        // A stream that does not parse is reported by `operator_uses`; then
+    for content in walk.scopes.iter().flat_map(|s| &s.content) {
+        // Content that does not parse is reported by `postscript_uses`; then
         // every XObject counts as drawn.
-        let Ok(ops) = crate::content::parser::parse_content_stream(data) else {
+        if content.unparsed.is_some() {
             return None;
-        };
-        for op in ops {
-            if let Operator::Do { name } = op {
-                names.insert(name);
-            }
         }
+        names.extend(content.drawn_names());
     }
     Some(names)
 }
@@ -78,7 +73,7 @@ pub(crate) fn xobjects(doc: &PdfDocument, walk: &ResourceWalk) -> Vec<XObjectUse
     let drawn = drawn_names(walk);
     for scope in &walk.scopes {
         for (name, obj) in category(doc, &scope.resources, "XObject") {
-            if drawn.as_ref().is_some_and(|d| !d.contains(&name)) {
+            if drawn.as_ref().is_some_and(|d| !d.contains(name.as_str())) {
                 continue;
             }
             if let Object::Reference(r) = obj {
@@ -469,48 +464,32 @@ fn font_use(doc: &PdfDocument, location: String, font: Dict, parent: Option<Dict
     }
 }
 
-/// Every place in the walk's content streams where operator `name` is used,
-/// once per content stream, and the places whose content could not be
-/// parsed.
-pub(crate) fn operator_uses(walk: &ResourceWalk, name: &str) -> (Vec<String>, Vec<String>) {
-    use crate::content::operators::Operator;
+/// Every place in the walk's content where the `PS` operator is used, once
+/// per content stream, and the places whose content could not be parsed.
+pub(crate) fn postscript_uses(walk: &ResourceWalk) -> (Vec<&str>, Vec<String>) {
     let (mut found, mut unreadable) = (Vec::new(), Vec::new());
     for scope in &walk.scopes {
-        for data in &scope.content {
-            match crate::content::parser::parse_content_stream(data) {
-                Ok(ops) => {
-                    if ops
-                        .iter()
-                        .any(|op| matches!(op, Operator::Other { name: n, .. } if n == name))
-                    {
-                        found.push(scope.location.clone());
-                    }
-                },
-                Err(e) => unreadable.push(format!("{} content ({e})", scope.location)),
+        for content in &scope.content {
+            if let Some(why) = &content.unparsed {
+                unreadable.push(format!("{} content ({why})", scope.location));
+            } else if content.has_postscript {
+                found.push(&*scope.location);
             }
         }
     }
     (found, unreadable)
 }
 
-/// The dictionary of every inline image (`BI ... ID ... EI`) in the walk's
-/// content, with where it was found.
-pub(crate) fn inline_images(walk: &ResourceWalk) -> Vec<(String, Dict)> {
-    use crate::content::operators::Operator;
-    let mut out = Vec::new();
-    for scope in &walk.scopes {
-        for data in &scope.content {
-            let Ok(ops) = crate::content::parser::parse_content_stream(data) else {
-                continue;
-            };
-            for op in ops {
-                if let Operator::InlineImage { dict, .. } = op {
-                    out.push((scope.location.clone(), (*dict).clone()));
-                }
-            }
-        }
-    }
-    out
+/// The inline images (`BI ... ID ... EI`) of the walk's content, one of each
+/// kind a content stream draws, with where it was found.
+pub(crate) fn inline_images(walk: &ResourceWalk) -> impl Iterator<Item = (&str, &Dict)> {
+    walk.scopes.iter().flat_map(|scope| {
+        scope
+            .content
+            .iter()
+            .flat_map(|content| content.inline_images())
+            .map(|dict| (&*scope.location, dict))
+    })
 }
 
 /// Every annotation dictionary of every page, with its page index; an

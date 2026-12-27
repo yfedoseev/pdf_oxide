@@ -10,11 +10,15 @@
 //! every form, appearance, pattern and Type 3 glyph, which the resource walk
 //! reaches.
 
-use crate::content::operators::Operator;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use crate::document::PdfDocument;
 use crate::object::Object;
 
-use super::resources::{resolve_dict, walk_resources_with};
+use super::content_use::ContentStep;
+use super::resources::{resolve_dict, ResourceWalk};
 
 /// The family of a colour space, as far as colour restrictions care.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,20 +53,20 @@ impl Family {
 #[derive(Debug, Clone)]
 pub(crate) struct ColourUse {
     /// Where, e.g. "page 2 / Form XObject Fm1".
-    pub location: String,
+    pub location: Arc<str>,
     /// How, e.g. "rg operator", "image Im1", "colour space CS0".
-    pub how: String,
+    pub how: Cow<'static, str>,
     pub family: Family,
 }
 
-/// Every colour use in the document, and every place that could not be read.
-pub(crate) fn colour_uses(doc: &PdfDocument) -> (Vec<ColourUse>, Vec<String>) {
-    let walk = walk_resources_with(doc, true);
-    let mut unreadable = walk.unreadable;
+/// Every colour use in `walk`, which read the document's content, and every
+/// place that could not be read.
+pub(crate) fn colour_uses(doc: &PdfDocument, walk: &ResourceWalk) -> (Vec<ColourUse>, Vec<String>) {
+    let mut unreadable: Vec<String> = walk.unreadable().map(str::to_string).collect();
     let mut uses = Vec::new();
     for scope in &walk.scopes {
         let resources = &scope.resources;
-        let mut add = |how: String, family: Family| {
+        let mut add = |how: Cow<'static, str>, family: Family| {
             uses.push(ColourUse {
                 location: scope.location.clone(),
                 how,
@@ -90,57 +94,43 @@ pub(crate) fn colour_uses(doc: &PdfDocument) -> (Vec<ColourUse>, Vec<String>) {
                     d
                 };
                 if let Some(cs) = shading.get("ColorSpace") {
-                    add(format!("shading {name}"), family(doc, cs, resources));
+                    add(format!("shading {name}").into(), family(doc, cs, resources));
                 }
             }
         }
-        for data in &scope.content {
-            let ops = match crate::content::parser::parse_content_stream(data) {
-                Ok(ops) => ops,
-                Err(e) => {
-                    unreadable.push(format!("{} content ({e})", scope.location));
-                    continue;
-                },
-            };
-            for op in ops {
-                match op {
-                    Operator::SetFillRgb { .. } => add("rg operator".into(), Family::DeviceRgb),
-                    Operator::SetStrokeRgb { .. } => add("RG operator".into(), Family::DeviceRgb),
-                    Operator::SetFillCmyk { .. } => add("k operator".into(), Family::DeviceCmyk),
-                    Operator::SetStrokeCmyk { .. } => add("K operator".into(), Family::DeviceCmyk),
-                    Operator::SetFillGray { .. } => add("g operator".into(), Family::DeviceGray),
-                    Operator::SetStrokeGray { .. } => add("G operator".into(), Family::DeviceGray),
-                    Operator::SetFillColorSpace { name }
-                    | Operator::SetStrokeColorSpace { name } => {
-                        let f = family(doc, &Object::Name(name.clone()), resources);
-                        add(format!("colour space {name}"), f);
+        // Content sets the same few spaces and paints the same images again and
+        // again; each is looked up once in a scope.
+        let mut spaces: HashMap<&str, Family> = HashMap::new();
+        let mut images: HashMap<&str, Option<Family>> = HashMap::new();
+        for content in &scope.content {
+            if let Some(why) = &content.unparsed {
+                unreadable.push(format!("{} content ({why})", scope.location));
+            }
+            for step in &content.steps {
+                match step {
+                    ContentStep::DeviceColour(operator, family) => {
+                        add(Cow::Borrowed(operator), *family);
                     },
-                    Operator::Do { name } => {
-                        let image = resources
-                            .get("XObject")
-                            .and_then(|x| resolve_dict(doc, x))
-                            .and_then(|x| x.get(&name).and_then(|i| resolve_dict(doc, i)));
-                        if let Some(image) = image {
-                            if image.get("Subtype").and_then(Object::as_name) == Some("Image") {
-                                if let Some(cs) = image.get("ColorSpace") {
-                                    add(format!("image {name}"), family(doc, cs, resources));
-                                }
-                            }
+                    ContentStep::ColourSpace(name) => {
+                        let family = *spaces
+                            .entry(name)
+                            .or_insert_with(|| family(doc, &Object::Name(name.clone()), resources));
+                        add(format!("colour space {name}").into(), family);
+                    },
+                    ContentStep::XObject(name) => {
+                        let family = *images
+                            .entry(name)
+                            .or_insert_with(|| image_family(doc, name, resources));
+                        if let Some(family) = family {
+                            add(format!("image {name}").into(), family);
                         }
                     },
-                    Operator::InlineImage { dict, .. } => {
+                    ContentStep::InlineImage(dict) => {
                         if let Some(cs) = dict.get("CS").or_else(|| dict.get("ColorSpace")) {
-                            // §8.9.7 Table 94: inline abbreviations for the device spaces.
-                            let cs = match cs.as_name() {
-                                Some("G") => Object::Name("DeviceGray".into()),
-                                Some("RGB") => Object::Name("DeviceRGB".into()),
-                                Some("CMYK") => Object::Name("DeviceCMYK".into()),
-                                _ => cs.clone(),
-                            };
-                            add("inline image".into(), family(doc, &cs, resources));
+                            // `family` knows the abbreviations of Table 94.
+                            add("inline image".into(), family(doc, cs, resources));
                         }
                     },
-                    _ => {},
                 }
             }
         }
@@ -148,21 +138,32 @@ pub(crate) fn colour_uses(doc: &PdfDocument) -> (Vec<ColourUse>, Vec<String>) {
     (uses, unreadable)
 }
 
+/// The family of the colour space of the image `name`, or `None` where the
+/// XObject is no image or states no colour space.
+fn image_family(
+    doc: &PdfDocument,
+    name: &str,
+    resources: &HashMap<String, Object>,
+) -> Option<Family> {
+    let xobjects = resolve_dict(doc, resources.get("XObject")?)?;
+    let image = resolve_dict(doc, xobjects.get(name)?)?;
+    if image.get("Subtype").and_then(Object::as_name) != Some("Image") {
+        return None;
+    }
+    Some(family(doc, image.get("ColorSpace")?, resources))
+}
+
 /// The family of the colour space `cs`: a name of a family, a name in the
 /// resources' `/ColorSpace`, an array, or a reference to one. An Indexed
 /// space is its base's family.
-fn family(
-    doc: &PdfDocument,
-    cs: &Object,
-    resources: &std::collections::HashMap<String, Object>,
-) -> Family {
+fn family(doc: &PdfDocument, cs: &Object, resources: &HashMap<String, Object>) -> Family {
     family_depth(doc, cs, resources, 0)
 }
 
 fn family_depth(
     doc: &PdfDocument,
     cs: &Object,
-    resources: &std::collections::HashMap<String, Object>,
+    resources: &HashMap<String, Object>,
     depth: u8,
 ) -> Family {
     if depth > 8 {

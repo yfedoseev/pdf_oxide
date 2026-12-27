@@ -54,6 +54,10 @@ pub(crate) fn is_leader_glyph(c: char) -> bool {
     matches!(c, '.' | '•' | '․' | '‥' | '…' | '·' | '⋯')
 }
 
+/// How many leader glyphs make a leader where no number stands beside them;
+/// fewer may be an ellipsis.
+pub(crate) const LEADER_GLYPHS: usize = 5;
+
 /// Whether `text` is a run of dot leaders: at least three leader glyphs and
 /// nothing else but whitespace. Bullets are not counted: a column of `•••`
 /// marks is a rating, not the fill between an entry and its page number.

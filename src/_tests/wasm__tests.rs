@@ -2000,3 +2000,24 @@ fn test_a_checkbox_is_set_to_its_own_on_state() {
     assert_eq!(state(JsValue::from_str("1")), [on.clone(), on]);
     assert_eq!(state(JsValue::FALSE), [off.clone(), off]);
 }
+
+/// Edits leave the reader to be read again once, by the next read, however
+/// many there were: an edit that read the document again itself would make
+/// merging many files cost the square of their number.
+#[test]
+fn test_edits_are_read_again_once_by_the_next_read() {
+    let mut doc = doc_from_text("first");
+    let source = make_text_pdf("merged");
+    let generation_read = |doc: &WasmPdfDocument| doc.state.seen_generation.get();
+    doc.reader().unwrap().extract_text(0).unwrap();
+    let before = generation_read(&doc);
+    for _ in 0..3 {
+        assert_eq!(doc.merge_from(&source).unwrap(), 1);
+        assert_eq!(generation_read(&doc), before);
+    }
+    assert_eq!(doc.reader().unwrap().extract_text(3).unwrap().trim(), "merged");
+    let after = generation_read(&doc);
+    assert_ne!(after, before);
+    doc.reader().unwrap().extract_text(1).unwrap();
+    assert_eq!(generation_read(&doc), after);
+}

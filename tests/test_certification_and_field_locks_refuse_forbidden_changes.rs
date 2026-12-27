@@ -110,6 +110,33 @@ fn test_fill_in_only_certification_refuses_a_new_text_field() {
     assert_refused_by_certification(editor.save_to_bytes(), "P 2 does not permit adding a field");
 }
 
+/// Whether the certification permits a change is asked without the fields: a
+/// form whose fields cannot be read does not hide what it says.
+#[test]
+fn test_a_certification_that_permits_nothing_is_named_though_the_fields_are_unreadable() {
+    let mut file = form("/Perms << /DocMDP 10 0 R >>", "");
+    for (from, to) in [
+        (
+            &b"/Fields [5 0 R 6 0 R 7 0 R 9 0 R]"[..],
+            &b"/Fields /None                    "[..],
+        ),
+        (b"/P 2 /V", b"/P 1 /V"),
+    ] {
+        let at = file
+            .windows(from.len())
+            .position(|part| part == from)
+            .expect("in the file");
+        file[at..at + from.len()].copy_from_slice(to);
+    }
+    let mut editor = DocumentEditor::from_bytes(file).expect("open");
+    assert_eq!(
+        fill(&mut editor, "free")
+            .expect_err("P 1 permits nothing")
+            .to_string(),
+        "Invalid operation: the document's DocMDP certification (P 1) permits no changes"
+    );
+}
+
 /// The save failed, and for the certification, not for another reason.
 fn assert_refused_by_certification(saved: pdf_oxide::Result<Vec<u8>>, why: &str) {
     let err = saved.expect_err(why);

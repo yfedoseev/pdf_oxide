@@ -2,6 +2,7 @@
 //!
 //! This module contains the validation logic for different aspects of PDF/A compliance.
 
+use super::resources::ResourceWalk;
 use super::types::{
     ComplianceError, ComplianceWarning, ErrorCode, PdfALevel, ValidationResult, WarningCode,
 };
@@ -156,13 +157,13 @@ pub fn validate_xmp_metadata(
 /// mapping (ISO 19005-2 §6.2.11.7.2), over every font any resource
 /// dictionary the pages use holds — the page's own or inherited ones, and
 /// those of forms, Type 3 fonts, patterns and annotation appearances.
-pub fn validate_fonts(
+pub(crate) fn validate_fonts(
     document: &PdfDocument,
+    walk: &ResourceWalk,
     level: PdfALevel,
     result: &mut ValidationResult,
 ) -> Result<()> {
-    let walk = super::resources::walk_resources(document);
-    for place in &walk.unreadable {
+    for place in walk.unreadable_resources() {
         result.add_error(unreadable(format!(
             "{place} could not be read; its fonts were not checked"
         )));
@@ -500,8 +501,9 @@ fn font_program(
 }
 
 /// Validate color space requirements.
-pub fn validate_colors(
+pub(crate) fn validate_colors(
     document: &PdfDocument,
+    walk: &ResourceWalk,
     _level: PdfALevel,
     result: &mut ValidationResult,
 ) -> Result<()> {
@@ -538,7 +540,7 @@ pub fn validate_colors(
     // A device colour space needs an output intent (ISO 19005-2 §6.2.4.3):
     // every use of one — by operator, name, image, inline image or shading,
     // on a page or inside a form, appearance, pattern or Type 3 glyph.
-    let (uses, unreadable_places) = super::colour_use::colour_uses(document);
+    let (uses, unreadable_places) = super::colour_use::colour_uses(document, walk);
     result.stats.color_spaces_checked = uses.len();
     for place in unreadable_places {
         result.add_error(unreadable(format!(
@@ -854,9 +856,9 @@ pub fn validate_javascript(
     // A JavaScript action wherever one is attached: every owner of an
     // action, and every action its /Next chain reaches (§12.6).
     let page_refs = document.all_page_refs().unwrap_or_default();
-    let load = |r| document.load_object(r).ok();
+    let load = |r| document.load_object_shared(r).ok();
     for owner in crate::actions::action_owners(&catalog_dict, &page_refs, &load) {
-        for trigger in crate::actions::triggers_reaching(&owner.dict, "JavaScript", &load) {
+        for trigger in crate::actions::triggers_reaching(owner.dict(), "JavaScript", &load) {
             result.add_error(
                 ComplianceError::new(
                     ErrorCode::JavaScriptNotAllowed,

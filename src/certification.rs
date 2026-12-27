@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 
-use crate::document::PdfDocument;
+use crate::document::{PdfDocument, Resolved};
 use crate::object::Object;
 
 /// Which fields a FieldMDP lock covers (Table 256 `/Action`).
@@ -165,7 +165,7 @@ impl PdfDocument {
         let mut seen = HashSet::new();
         if let Some(fields) = fields.as_ref().and_then(Object::as_array) {
             for field in fields {
-                collect_locks(field, None, &resolve, &mut seen, &mut locks, 0);
+                collect_locks(self, field, None, &resolve, &mut seen, &mut locks, 0);
             }
         }
         Certification { doc_mdp, locks }
@@ -173,6 +173,13 @@ impl PdfDocument {
 }
 
 impl PdfDocument {
+    /// `object` with a reference resolved, without a copy; the reference
+    /// itself when it does not load.
+    fn resolved_or_itself<'a>(&self, object: &'a Object) -> Resolved<'a> {
+        self.resolve_shared(object)
+            .unwrap_or(Resolved::Borrowed(object))
+    }
+
     /// The usage-rights signatures of the catalog's `/Perms` (`/UR3`, and the
     /// older `/UR`; ISO 32000-1 §12.8.2.3, Table 258) that carry a
     /// `/ByteRange`: signatures that enable features of a viewer rather than
@@ -247,7 +254,8 @@ impl PdfDocument {
                         return;
                     }
                 }
-                if resolve(v)
+                if self
+                    .resolved_or_itself(v)
                     .as_dict()
                     .is_some_and(|v| v.contains_key("ByteRange"))
                 {
@@ -287,7 +295,7 @@ impl PdfDocument {
                     continue;
                 }
             }
-            let field = resolve(&field);
+            let field = self.resolved_or_itself(&field);
             let Some(d) = field.as_dict() else {
                 continue;
             };
@@ -301,7 +309,7 @@ impl PdfDocument {
                     count_signature(v, &mut signatures, &mut count);
                 }
             }
-            if let Some(kids) = d.get("Kids").map(resolve) {
+            if let Some(kids) = d.get("Kids").map(|kids| self.resolved_or_itself(kids)) {
                 for kid in kids.as_array().map(Vec::as_slice).unwrap_or_default() {
                     pending.push((kid.clone(), ft.clone(), depth + 1));
                 }
@@ -356,6 +364,7 @@ fn lock_of(params: &Object, resolve: &dyn Fn(&Object) -> Object) -> Option<Locke
 
 /// Walk a field and its kids for signed signature fields' locks.
 fn collect_locks(
+    doc: &PdfDocument,
     field: &Object,
     inherited_ft: Option<String>,
     resolve: &dyn Fn(&Object) -> Object,
@@ -371,7 +380,7 @@ fn collect_locks(
             return;
         }
     }
-    let field = resolve(field);
+    let field = doc.resolved_or_itself(field);
     let Some(d) = field.as_dict() else {
         return;
     };
@@ -400,9 +409,9 @@ fn collect_locks(
             }
         }
     }
-    if let Some(kids) = d.get("Kids").map(resolve) {
+    if let Some(kids) = d.get("Kids").map(|kids| doc.resolved_or_itself(kids)) {
         for kid in kids.as_array().map(Vec::as_slice).unwrap_or_default() {
-            collect_locks(kid, ft.clone(), resolve, seen, locks, depth + 1);
+            collect_locks(doc, kid, ft.clone(), resolve, seen, locks, depth + 1);
         }
     }
 }

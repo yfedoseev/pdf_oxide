@@ -55,6 +55,21 @@ pub(crate) fn combining_form(c: char, monospace: bool) -> Option<char> {
     })
 }
 
+/// The most, in ems, a spacing accent's origin may stand before the letter it
+/// is drawn over: TeX's accents leave up to about 0.17 em, an accent set beside
+/// its letter at least 0.22 em.
+const ACCENT_OVER_LETTER_EM: f32 = 0.2;
+
+/// Whether the accent at `at` in `run` is drawn over the character after it,
+/// not beside it, by the origins of the two: false where the run has no such
+/// origins.
+pub(crate) fn is_over_the_next_letter(run: &TextSpan, at: usize) -> bool {
+    match run.char_x_offsets.get(at..at + 2) {
+        Some(&[accent, letter]) => letter - accent < ACCENT_OVER_LETTER_EM * run.font_size.max(1.0),
+        _ => false,
+    }
+}
+
 /// Text render modes 3 and 7 paint nothing (§9.3.6): an OCR layer's boxes
 /// are a recogniser's estimates, and a lone glyph overlapping a word there is
 /// no accent drawn over it.

@@ -3,9 +3,10 @@
 //! Extracts form fields from PDF documents that use AcroForms (Interactive Forms).
 //! See ISO 32000-1:2008, Section 12.7 - Interactive Forms.
 
-use crate::document::PdfDocument;
+use crate::document::{PdfDocument, Resolved};
 use crate::error::{Error, Result};
 use crate::object::{Object, ObjectRef};
+use std::sync::Arc;
 
 /// A form field extracted from a PDF AcroForm.
 #[derive(Debug, Clone)]
@@ -262,17 +263,20 @@ const MAX_FIELD_NODES: usize = 1 << 20;
 /// own.
 #[derive(Clone, Default)]
 struct Inherited {
-    values: Vec<(&'static str, Object)>,
+    values: Vec<(&'static str, Arc<Object>)>,
 }
 
 impl Inherited {
     const KEYS: [&'static str; 7] = ["FT", "Ff", "V", "DV", "DA", "Q", "MaxLen"];
 
     fn get(&self, key: &str) -> Option<&Object> {
-        self.values.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+        self.values
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| &**v)
     }
 
-    fn set(&mut self, key: &str, value: Object) {
+    fn set(&mut self, key: &str, value: Arc<Object>) {
         let Some(&key) = Self::KEYS.iter().find(|k| **k == key) else {
             return;
         };
@@ -284,15 +288,16 @@ impl Inherited {
 }
 
 impl FormExtractor {
-    /// Helper function to resolve an Object (handles indirect references).
-    ///
-    /// If the object is an indirect reference, loads it. Otherwise returns clone.
-    fn resolve_object(doc: &PdfDocument, obj: &Object) -> Result<Object> {
-        if let Some(ref_val) = obj.as_reference() {
-            doc.load_object(ref_val)
-        } else {
-            Ok(obj.clone())
-        }
+    /// `obj` with a reference resolved, read where it is: a field is copied
+    /// for none of its entries.
+    fn resolve_object<'a>(doc: &PdfDocument, obj: &'a Object) -> Result<Resolved<'a>> {
+        doc.resolve_shared(obj)
+    }
+
+    /// The text of the text string `obj` is or names.
+    fn text_of(doc: &PdfDocument, obj: &Object) -> Option<String> {
+        let string = Self::resolve_object(doc, obj).ok()?;
+        Self::decode_text_string(string.as_string()?)
     }
 
     /// Decode a text string (§7.9.2.2) with the crate's one decoder.
@@ -375,7 +380,7 @@ impl FormExtractor {
         let mut defaults = Inherited::default();
         for key in ["DA", "Q"] {
             if let Some(value) = acroform_dict.get(key) {
-                defaults.set(key, Self::resolve_object(doc, value)?);
+                defaults.set(key, Self::resolve_object(doc, value)?.into_shared());
             }
         }
 
@@ -391,9 +396,9 @@ impl FormExtractor {
                 .and_then(|o| o.as_dict().map(|d| d.contains_key("Parent")))
                 .unwrap_or(false)
         };
-        let mut ordered: Vec<&Object> = fields_array.iter().filter(|f| !has_parent(f)).collect();
-        ordered.extend(fields_array.iter().filter(|f| has_parent(f)));
-        for field_ref in ordered {
+        let (kids, roots): (Vec<&Object>, Vec<&Object>) =
+            fields_array.iter().partition(|field| has_parent(field));
+        for field_ref in roots.into_iter().chain(kids) {
             Self::extract_field_recursive(
                 doc,
                 field_ref,
@@ -471,16 +476,14 @@ impl FormExtractor {
         let mut inherited = parent.clone();
         for key in Inherited::KEYS {
             if let Some(value) = field_dict.get(key) {
-                inherited.set(key, Self::resolve_object(doc, value)?);
+                inherited.set(key, Self::resolve_object(doc, value)?.into_shared());
             }
         }
 
         // Get field name from /T (partial name)
         let partial_name = field_dict
             .get("T")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .and_then(|obj| obj.as_string().map(|s| s.to_vec()))
-            .and_then(|bytes| Self::decode_text_string(&bytes))
+            .and_then(|obj| Self::text_of(doc, obj))
             .unwrap_or_default();
 
         // Build full qualified name
@@ -505,7 +508,7 @@ impl FormExtractor {
             // read below.
             let walked_before = kids_ref.as_reference().is_some_and(|r| !visited.insert(r));
             let kids = if walked_before {
-                Object::Null
+                Resolved::Borrowed(&Object::Null)
             } else {
                 Self::resolve_object(doc, kids_ref)?
             };
@@ -536,7 +539,7 @@ impl FormExtractor {
             field_dict
                 .get("FT")
                 .and_then(|obj| Self::resolve_object(doc, obj).ok())
-                .as_ref(),
+                .as_deref(),
         );
         let field_type = field_type_of(inherited.get("FT"));
 
@@ -572,39 +575,39 @@ impl FormExtractor {
         };
 
         // Extract tooltip
-        let tooltip = field_dict
-            .get("TU")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .and_then(|obj| obj.as_string().map(|s| s.to_vec()))
-            .and_then(|bytes| Self::decode_text_string(&bytes));
+        let tooltip = field_dict.get("TU").and_then(|obj| Self::text_of(doc, obj));
 
         // §12.7.3.1: /Rect, /BS and /MK are widget entries. A field that is
         // not its own widget takes them from its first widget kid.
-        let kid_widget: Option<std::collections::HashMap<String, Object>> =
-            if field_dict.contains_key("Rect") {
-                None
-            } else {
-                field_dict
-                    .get("Kids")
-                    .and_then(|k| Self::resolve_object(doc, k).ok())
-                    .and_then(|k| k.as_array().cloned())
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|k| Self::resolve_object(doc, k).ok())
-                    .filter_map(|k| k.as_dict().cloned())
-                    .find(|k| k.get("Subtype").and_then(Object::as_name) == Some("Widget"))
-            };
-        let widget_dict = kid_widget.as_ref().unwrap_or(field_dict);
+        let kids = match field_dict.get("Kids") {
+            Some(kids) if !field_dict.contains_key("Rect") => Self::resolve_object(doc, kids).ok(),
+            _ => None,
+        };
+        let is_widget = |kid: &Resolved<'_>| {
+            let subtype = kid.as_dict().and_then(|dict| dict.get("Subtype"));
+            subtype.and_then(Object::as_name) == Some("Widget")
+        };
+        let kid_widget = kids
+            .as_deref()
+            .and_then(Object::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|kid| Self::resolve_object(doc, kid).ok())
+            .find(is_widget);
+        let widget_dict = kid_widget
+            .as_deref()
+            .and_then(Object::as_dict)
+            .unwrap_or(field_dict);
 
         // Extract field bounds from /Rect [x1, y1, x2, y2]
         let bounds = widget_dict
             .get("Rect")
             .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .and_then(|obj| obj.as_array().cloned())
-            .and_then(|arr| {
+            .and_then(|obj| {
+                let arr = obj.as_array()?;
                 if arr.len() == 4 {
                     let mut coords = Vec::with_capacity(4);
-                    for item in &arr {
+                    for item in arr {
                         let val = match item {
                             Object::Integer(i) => Some(*i as f64),
                             Object::Real(f) => Some(*f),
@@ -648,8 +651,8 @@ impl FormExtractor {
         // Extract default appearance /DA
         let default_appearance = inherited
             .get("DA")
-            .and_then(|obj| obj.as_string().map(|s| s.to_vec()))
-            .and_then(|bytes| Self::decode_text_string(&bytes));
+            .and_then(Object::as_string)
+            .and_then(Self::decode_text_string);
 
         // Extract border style /BS
         let border_style = widget_dict
@@ -664,29 +667,24 @@ impl FormExtractor {
             .and_then(|obj| Self::parse_appearance_characteristics(doc, &obj));
 
         // Table 231: /Opt holds text strings or [export display] pairs.
-        let text = |o: &Object| {
-            Self::resolve_object(doc, o)
-                .ok()
-                .and_then(|o| o.as_string().map(|s| s.to_vec()))
-                .and_then(|b| Self::decode_text_string(&b))
-        };
+        let text = |o: &Object| Self::text_of(doc, o);
         let options: Vec<ChoiceOption> = field_dict
             .get("Opt")
             .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .and_then(|obj| obj.as_array().cloned())
-            .map(|opts| {
-                opts.iter()
-                    .filter_map(|opt| match Self::resolve_object(doc, opt).ok()? {
+            .and_then(|opts| {
+                let options = opts.as_array()?.iter();
+                let options =
+                    options.filter_map(|opt| match &*Self::resolve_object(doc, opt).ok()? {
                         Object::Array(pair) if pair.len() == 2 => Some(ChoiceOption {
                             export: text(&pair[0])?,
                             display: text(&pair[1])?,
                         }),
-                        other => text(&other).map(|t| ChoiceOption {
+                        other => text(other).map(|t| ChoiceOption {
                             export: t.clone(),
                             display: t,
                         }),
-                    })
-                    .collect()
+                    });
+                Some(options.collect())
             })
             .unwrap_or_default();
         let index = |o: &Object| match o {
@@ -700,15 +698,14 @@ impl FormExtractor {
         let selected_indices = field_dict
             .get("I")
             .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .and_then(|obj| obj.as_array().cloned())
-            .map(|a| a.iter().filter_map(index).collect())
+            .and_then(|obj| Some(obj.as_array()?.iter().filter_map(index).collect()))
             .unwrap_or_default();
         let mapping_name = field_dict.get("TM").and_then(text);
         // §12.7.3.4: /RV is a text string or a stream of text.
         let rich_value =
             field_dict
                 .get("RV")
-                .and_then(|obj| match Self::resolve_object(doc, obj).ok()? {
+                .and_then(|obj| match &*Self::resolve_object(doc, obj).ok()? {
                     stream @ Object::Stream { .. } => {
                         let bytes = stream.decode_stream_data().ok()?;
                         Some(
@@ -716,7 +713,7 @@ impl FormExtractor {
                                 .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()),
                         )
                     },
-                    other => text(&other),
+                    other => text(other),
                 });
         let default_style = field_dict.get("DS").and_then(text);
 
@@ -838,13 +835,14 @@ impl FormExtractor {
             .map(str::to_string);
         let kids = field_dict
             .get("Kids")
-            .and_then(|k| Self::resolve_object(doc, k).ok())
-            .and_then(|k| k.as_array().cloned())
-            .unwrap_or_default();
-        let states = own.into_iter().chain(kids.iter().filter_map(|kid| {
-            let kid = Self::resolve_object(doc, kid).ok()?;
-            kid.as_dict()?.get("AS")?.as_name().map(str::to_string)
-        }));
+            .and_then(|k| Self::resolve_object(doc, k).ok());
+        let kids = kids.as_deref().and_then(Object::as_array);
+        let states = own
+            .into_iter()
+            .chain(kids.into_iter().flatten().filter_map(|kid| {
+                let kid = Self::resolve_object(doc, kid).ok()?;
+                kid.as_dict()?.get("AS")?.as_name().map(str::to_string)
+            }));
         let mut seen_off = false;
         for state in states {
             if state != "Off" {
@@ -930,32 +928,18 @@ impl FormExtractor {
         let background_color = dict
             .get("BG")
             .and_then(|o| Self::resolve_object(doc, o).ok())
-            .and_then(|o| o.as_array().cloned())
-            .and_then(|arr| parse_color(&arr));
+            .and_then(|o| parse_color(o.as_array()?));
 
         let border_color = dict
             .get("BC")
             .and_then(|o| Self::resolve_object(doc, o).ok())
-            .and_then(|o| o.as_array().cloned())
-            .and_then(|arr| parse_color(&arr));
+            .and_then(|o| parse_color(o.as_array()?));
 
-        let caption = dict
-            .get("CA")
-            .and_then(|o| Self::resolve_object(doc, o).ok())
-            .and_then(|o| o.as_string().map(|s| s.to_vec()))
-            .and_then(|bytes| Self::decode_text_string(&bytes));
+        let caption = dict.get("CA").and_then(|o| Self::text_of(doc, o));
 
-        let rollover_caption = dict
-            .get("RC")
-            .and_then(|o| Self::resolve_object(doc, o).ok())
-            .and_then(|o| o.as_string().map(|s| s.to_vec()))
-            .and_then(|bytes| Self::decode_text_string(&bytes));
+        let rollover_caption = dict.get("RC").and_then(|o| Self::text_of(doc, o));
 
-        let alternate_caption = dict
-            .get("AC")
-            .and_then(|o| Self::resolve_object(doc, o).ok())
-            .and_then(|o| o.as_string().map(|s| s.to_vec()))
-            .and_then(|bytes| Self::decode_text_string(&bytes));
+        let alternate_caption = dict.get("AC").and_then(|o| Self::text_of(doc, o));
 
         let rotation = dict.get("R").and_then(|o| match o {
             Object::Integer(i) => Some(*i as u32),

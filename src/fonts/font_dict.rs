@@ -452,6 +452,8 @@ pub struct GlyphTables {
     byte_chars: ByteChars,
     /// [`FontInfo::embedded_program_has_glyph_names`], answered once.
     has_glyph_names: std::sync::OnceLock<bool>,
+    /// [`FontInfo::embedded_glyph_codes`], read from the program once.
+    glyph_codes: std::sync::OnceLock<Option<Box<[bool; 256]>>>,
     /// [`FontInfo::embedded_render_face`], made when first asked. Charged in
     /// [`FontInfo::retained_bytes`] at its largest.
     #[cfg(feature = "rendering")]
@@ -462,6 +464,9 @@ pub struct GlyphTables {
     /// ([`FontInfo::simple_truetype_gid`]), read with one parse of the
     /// program; `None` without a program that parses.
     symbolic_gids: std::sync::OnceLock<Option<Box<[Option<u16>; 256]>>>,
+    /// [`FontInfo::read_ligatures`], read from the program when a glyph first
+    /// has no other text. At most [`MAX_LIGATURES`].
+    ligatures: std::sync::OnceLock<super::int_hash::IntMap<u16, Box<str>>>,
     /// [`FontInfo::char_to_unicode`] of each code below 65,536, decoded when
     /// first asked: read without a lock or a hash.
     unicode: UnicodeTable,
@@ -508,6 +513,13 @@ thread_local! {
 
 /// Codes one font's [`FontInfo::type0_unicode_memo`] keeps.
 const TYPE0_UNICODE_MEMO_MAX: usize = 4096;
+
+/// The most ligatures one font program is read for; a text face has some tens.
+const MAX_LIGATURES: usize = 1024;
+
+/// Unicode's Spacing Modifier Letters. They count as letters, but one beside a
+/// letter is its accent (`ď` is drawn as `d` and an apostrophe).
+const SPACING_MODIFIERS: std::ops::RangeInclusive<char> = '\u{02B0}'..='\u{02FF}';
 
 /// A code's decode: its text and its report flags, set once.
 type DecodedCode = std::sync::OnceLock<(Option<Box<str>>, u8)>;
@@ -967,13 +979,14 @@ impl VerticalMetrics {
 /// declare vertical writing (`/WMode 1`). Every other name implies
 /// horizontal writing (`/WMode 0`).
 ///
+/// The name is enough: each table the reader supplies declares the mode its
+/// name implies, and unpacking the tables for every font that names an
+/// encoding cost more than reading a short page.
+///
 /// This function is the canonical name-to-wmode decision used by both
 /// `FontInfo::resolve_encoding_writing_mode` and the encoding-name fallback
 /// inside `FontInfo::from_dict`.
 pub(crate) fn wmode_from_predefined_cmap_name(name: &str) -> u8 {
-    if let Some(wmode) = super::predefined_cmap::wmode_of(name) {
-        return wmode;
-    }
     if name == "V" || name.ends_with("-V") {
         1
     } else {
@@ -987,13 +1000,70 @@ pub(crate) fn wmode_from_predefined_cmap_name(name: &str) -> u8 {
 /// font dictionary without `/Widths`. `None` when `base_font` is not one of
 /// the fourteen, or the face has no metric for the code.
 pub(crate) fn standard14_width(base_font: &str, code: u8) -> Option<f32> {
+    /// The names that have such metrics: [`STANDARD_14`] and the name Symbol
+    /// goes by in files written on Windows.
+    const NAMES: usize = STANDARD_14.len() + 1;
+    static WIDTHS: [std::sync::OnceLock<Box<[Option<f32>; 256]>>; NAMES] =
+        [const { std::sync::OnceLock::new() }; NAMES];
+
     // The Windows core faces borrow these metrics when they give no widths;
     // they are not standard fonts the reader supplies.
     if core_truetype_family(super::unicode_decode::strip_subset_tag(base_font)).is_some() {
         return None;
     }
-    let font = FontInfo {
-        base_font: base_font.to_string(),
+    // Symbol and ZapfDingbats are told by what follows the last `+` of the
+    // name, the Latin faces by what follows the first.
+    let last = base_font.rsplit('+').next().unwrap_or(base_font);
+    let name = if matches!(last, "Symbol" | "SymbolMT" | "ZapfDingbats") {
+        last
+    } else {
+        standard14_name(base_font)
+    };
+    let index = STANDARD_14
+        .iter()
+        .chain(&["SymbolMT"])
+        .position(|known| *known == name)?;
+    WIDTHS[index].get_or_init(|| {
+        let font = standard14_font(name);
+        Box::new(std::array::from_fn(|code| font.get_standard_font_width(code as u16)))
+    })[usize::from(code)]
+}
+
+/// The Standard-14 font names of ISO 32000-1 Annex D, with `HelveticaOblique`
+/// beside `Helvetica-Oblique`, the name nearly every file writes.
+const STANDARD_14: &[&str] = &[
+    "Courier",
+    "Courier-Bold",
+    "Courier-BoldOblique",
+    "Courier-Oblique",
+    "Helvetica",
+    "Helvetica-Bold",
+    "Helvetica-BoldOblique",
+    "Helvetica-Oblique",
+    "HelveticaOblique",
+    "Times-Roman",
+    "Times-Bold",
+    "Times-BoldItalic",
+    "Times-Italic",
+    "Symbol",
+    "ZapfDingbats",
+];
+
+/// `base_font` without its subset tag: what follows the first `+`, if anything
+/// does.
+fn standard14_name(base_font: &str) -> &str {
+    match base_font.split_once('+') {
+        Some((_, name)) if !name.is_empty() => name,
+        _ => base_font,
+    }
+}
+
+/// The font a dictionary naming the standard font `name` and nothing else
+/// describes, in WinAnsiEncoding.
+fn standard14_font(name: &str) -> FontInfo {
+    crate::work::add(crate::work::Work::StandardFontSetups, 1);
+    FontInfo {
+        base_font: name.to_string(),
         subtype: "Type1".to_string(),
         encoding: Encoding::Standard("WinAnsiEncoding".to_string()),
         to_unicode: None,
@@ -1045,8 +1115,7 @@ pub(crate) fn standard14_width(base_font: &str, code: u8) -> Option<f32> {
         cid_default_vertical_metrics: VerticalMetrics::SPEC_DEFAULT,
         cjk_substitution: None,
         missing_width: None,
-    };
-    font.get_standard_font_width(u16::from(code))
+    }
 }
 
 /// The glyph names an embedded sfnt program gives, in the order
@@ -1806,7 +1875,14 @@ impl FontInfo {
     /// encoding, by name in a Type 1 or CFF program, through the `cmap` in a
     /// TrueType one, §9.6.6.4). `None` when the font embeds no program, or one
     /// this cannot read, so the question cannot be answered from the program.
-    pub(crate) fn embedded_glyph_codes(&self) -> Option<Box<[bool; 256]>> {
+    pub(crate) fn embedded_glyph_codes(&self) -> Option<&[bool; 256]> {
+        self.glyph_tables
+            .glyph_codes
+            .get_or_init(|| self.read_embedded_glyph_codes())
+            .as_deref()
+    }
+
+    fn read_embedded_glyph_codes(&self) -> Option<Box<[bool; 256]>> {
         if self.subtype == "Type0" || self.subtype == "Type3" {
             return None;
         }
@@ -2050,6 +2126,7 @@ impl FontInfo {
     /// # }
     /// ```
     pub fn from_dict(dict: &Object, doc: &PdfDocument) -> Result<Self> {
+        crate::work::add(crate::work::Work::FontDictReads, 1);
         #[cfg(test)]
         if dict.as_dict().is_none() {
             NON_DICTIONARY_PARSES.with(|c| c.set(c.get() + 1));
@@ -4872,7 +4949,11 @@ impl FontInfo {
                 self.cff_gid_map.as_ref().map_or(0, |m| m.len() * 8)
             }
             + self.multi_char_map.len() * 32
-            + self.diff_glyph_names.len() * 32;
+            + self.diff_glyph_names.len() * 32
+            // One flag a code, once a caller asks which codes have a glyph.
+            + self.embedded_font_data.as_ref().map_or(0, |_| 256)
+            // The letters of its ligatures, charged at their most.
+            + if program > 0 && self.subtype == "Type0" { MAX_LIGATURES * 32 } else { 0 };
         // What drawing keeps of the program, charged at its largest so the
         // charge does not grow once the font is cached: its parsed form (a
         // decrypted Type 1 program, or a face and its shaping tables, each
@@ -4957,6 +5038,90 @@ impl FontInfo {
             .map(|(ordering, _)| ordering.to_string())
             .or_else(|| self.cid_system_info.as_ref().map(|c| c.ordering.clone()))?;
         super::predefined_cidfont::CharacterCollection::from_ordering(&ordering)?.cid_to_text(cid)
+    }
+
+    /// The letters a ligature glyph of an embedded TrueType program is made
+    /// of, for a CID that no method of ISO 32000-1:2008 §9.10.2 gives a
+    /// character: the program sets the glyphs of the letters side by side, and
+    /// its `cmap` names each of them. A glyph with a part that is no letter
+    /// there gives nothing.
+    ///
+    /// Where the program has a character or a name for the whole glyph, that is
+    /// its text: a letter can be drawn from the parts of others, as `ы` is. A
+    /// control or a private-use character tells no text, and the letters stand.
+    fn ligature_letters_for_cid(&self, cid: u16) -> Option<String> {
+        if self.subtype != "Type0" {
+            return None;
+        }
+        let gid = match &self.cid_to_gid_map {
+            Some(map) => map.get_gid(cid),
+            None => cid,
+        };
+        // Read first: it logs, and what it logs must not come from within the
+        // reading of the ligatures, which a log handler may ask for.
+        self.truetype_cmap()?;
+        let mut cut = false;
+        let ligatures = self.glyph_tables.ligatures.get_or_init(|| {
+            let (ligatures, more) = self.read_ligatures();
+            cut = more;
+            ligatures
+        });
+        // Not from within either, for the same reason.
+        if cut {
+            log::warn!(
+                "Font '{}': more than {MAX_LIGATURES} glyphs set letters side by side; \
+                 no glyph past them is read as a ligature",
+                self.base_font
+            );
+        }
+        let letters = ligatures.get(&gid)?;
+        let is_text = |c: char| {
+            !c.is_control()
+                && !matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{10FFFF}')
+                && c != char::REPLACEMENT_CHARACTER
+        };
+        self.truetype_cmap()
+            .and_then(|cmap| cmap.get_unicode(gid))
+            .map(String::from)
+            .filter(|own| own.chars().all(is_text))
+            .or_else(|| {
+                self.embedded_name_text_for_cid(cid)
+                    .filter(|own| own.chars().all(is_text))
+            })
+            .or_else(|| Some(letters.to_string()))
+    }
+
+    /// The letters of each glyph of the embedded program that sets glyphs of
+    /// letters side by side. Letters written from right to left are left out:
+    /// where they stand is not the order they are read in. At most
+    /// [`MAX_LIGATURES`], with whether the program has more.
+    fn read_ligatures(&self) -> (super::int_hash::IntMap<u16, Box<str>>, bool) {
+        let mut ligatures = super::int_hash::IntMap::default();
+        let (Some(cmap), Some(data)) = (self.truetype_cmap(), &self.embedded_font_data) else {
+            return (ligatures, false);
+        };
+        let Ok(face) = counted_face_parse(data, 0) else {
+            return (ligatures, false);
+        };
+        let letter = |part: u16| {
+            cmap.get_unicode(part).filter(|&c| {
+                c.is_alphabetic()
+                    && !SPACING_MODIFIERS.contains(&c)
+                    && !crate::text::rtl_detector::is_rtl_text(c as u32)
+            })
+        };
+        for gid in 0..face.number_of_glyphs() {
+            let Some(letters) = super::outline_cost::glyphs_set_side_by_side(&face, gid)
+                .and_then(|parts| parts.into_iter().map(letter).collect::<Option<String>>())
+            else {
+                continue;
+            };
+            if ligatures.len() == MAX_LIGATURES {
+                return (ligatures, true);
+            }
+            ligatures.insert(gid, letters.into_boxed_str());
+        }
+        (ligatures, false)
     }
 
     /// The text the embedded program's own name for the glyph of CID `cid`
@@ -5388,42 +5553,8 @@ impl FontInfo {
         if matches!(self.subtype.as_str(), "Type3" | "Type0") {
             return None;
         }
-        // F13 fix: use exact match against the canonical 14 standard PDF font names
-        // after stripping any SUBSET+ prefix (e.g. "ABCDEF+Helvetica" → "Helvetica").
-        // `contains` would incorrectly match "HelveticaCorp-Custom" as Helvetica.
-        let raw_name = &self.base_font;
-        let name: &str = if let Some(idx) = raw_name.find('+') {
-            // Strip subset prefix: the part after '+' is the actual font name
-            let suffix = &raw_name[idx + 1..];
-            if suffix.is_empty() {
-                raw_name
-            } else {
-                suffix
-            }
-        } else {
-            raw_name
-        };
-        // Canonical Standard-14 font names per ISO 32000-1 Annex D.
-        // "Helvetica-Oblique" is the name used by virtually all real-world PDFs;
-        // the spec's canonical PostScript name is "HelveticaOblique" (no hyphen).
-        // Both are accepted.
-        const STANDARD_14: &[&str] = &[
-            "Courier",
-            "Courier-Bold",
-            "Courier-BoldOblique",
-            "Courier-Oblique",
-            "Helvetica",
-            "Helvetica-Bold",
-            "Helvetica-BoldOblique",
-            "Helvetica-Oblique",
-            "HelveticaOblique",
-            "Times-Roman",
-            "Times-Bold",
-            "Times-BoldItalic",
-            "Times-Italic",
-            "Symbol",
-            "ZapfDingbats",
-        ];
+        // The whole name must match: `HelveticaCorp-Custom` is not Helvetica.
+        let name = standard14_name(&self.base_font);
         // The Windows core faces are drawn to the metrics of the standard
         // ones, so one of them without `/Widths` is measured as its
         // counterpart, as other readers do. The whole name must be one of
@@ -6663,6 +6794,12 @@ impl FontInfo {
                     if (unicode.as_ref() == "\u{FFFD}" || is_c0_control) && names_space() {
                         return Some("\u{200B}".to_string());
                     }
+                    if unicode.as_ref() == "\u{FFFD}" || is_c0_control {
+                        if let Some(letters) = self.ligature_letters_for_cid(self.cid_of(char_code))
+                        {
+                            return Some(letters);
+                        }
+                    }
                     if unicode.as_ref() == "\u{FFFD}" {
                         log::debug!(
                             "ToUnicode CMap has U+FFFD for code 0x{:02X} in font '{}' - returning U+FFFD",
@@ -6737,7 +6874,8 @@ impl FontInfo {
                     if self.subtype == "Type0" && !matches!(self.encoding, Encoding::Identity) {
                         let text = self
                             .collection_text(char_code)
-                            .or_else(|| self.embedded_name_text_for_cid(self.cid_of(char_code)));
+                            .or_else(|| self.embedded_name_text_for_cid(self.cid_of(char_code)))
+                            .or_else(|| self.ligature_letters_for_cid(self.cid_of(char_code)));
                         log::debug!(
                             "Type0 font '{}': code 0x{:04X} not in its ToUnicode; collection gives {:?}",
                             self.base_font, char_code, text
@@ -7335,6 +7473,9 @@ impl FontInfo {
                                     glyph_name,
                                 );
                             }
+                        }
+                        if let Some(letters) = self.ligature_letters_for_cid(char_code as u16) {
+                            return Some(letters);
                         }
                     }
 
@@ -8189,10 +8330,12 @@ impl FontInfo {
         if self.subtype == "Type3" {
             return false;
         }
-        let name = self.base_font.as_str();
-        bases
-            .iter()
-            .any(|&base| name == base || name.split('+').next_back() == Some(base))
+        // `base` is all of the name, or what follows its last `+`.
+        bases.iter().any(|&base| {
+            self.base_font
+                .strip_suffix(base)
+                .is_some_and(|tag| tag.is_empty() || tag.ends_with('+'))
+        })
     }
 
     /// The character collection a composite font's CIDs belong to — the

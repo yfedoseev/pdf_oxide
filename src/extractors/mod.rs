@@ -19,6 +19,7 @@ pub mod structured;
 pub mod synthetic_structure;
 pub mod text;
 pub(crate) mod text_color;
+mod trailing_spacing;
 pub mod warnings;
 pub mod xmp;
 

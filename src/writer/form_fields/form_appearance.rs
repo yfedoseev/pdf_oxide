@@ -618,13 +618,8 @@ pub(crate) fn winansi_operand(text: &str) -> Option<String> {
 
 /// The advance of `c` in the base-14 font `base`, in thousandths of an em.
 pub(crate) fn font_advance(base: &'static str) -> impl Fn(char) -> f32 {
-    use std::sync::OnceLock;
-    static MANAGER: OnceLock<crate::writer::font_manager::FontManager> = OnceLock::new();
-    move |c| {
-        MANAGER
-            .get_or_init(crate::writer::font_manager::FontManager::new)
-            .char_width(c, base, 1000.0)
-    }
+    let fonts = crate::writer::font_manager::FontManager::base14();
+    move |c| fonts.char_width(c, base, 1000.0)
 }
 
 impl FormAppearanceGenerator {

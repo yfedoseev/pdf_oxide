@@ -506,6 +506,7 @@ pub fn parse_content_stream(data: &[u8]) -> Result<Vec<Operator>> {
 /// recovers from such bytes on paths of its own, so only a stream read
 /// cleanly is known to give both parsers the same operators.
 pub(crate) fn parse_content_stream_noting_recovery(data: &[u8]) -> Result<(Vec<Operator>, bool)> {
+    crate::work::add(crate::work::Work::ContentStreamParses, 1);
     let estimated_capacity = data.len() / 20;
     let mut operators = Vec::with_capacity(estimated_capacity.min(100_000));
     let clean = each_operator(data, |op| {

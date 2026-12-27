@@ -210,14 +210,12 @@ fn encodable(font: &FontInfo, width: CodeWidth, seen: &BTreeSet<u16>) -> BTreeMa
             seen,
         );
         for &code in seen {
-            let drawn = present
-                .as_ref()
-                .is_none_or(|p| p.get(usize::from(code)).copied().unwrap_or(false));
+            let drawn = present.is_none_or(|p| p.get(usize::from(code)).copied().unwrap_or(false));
             if drawn {
                 offer(u32::from(code), n);
             }
         }
-        if let Some(present) = &present {
+        if let Some(present) = present {
             for code in 0..=255u32 {
                 if present[code as usize] {
                     offer(code, 1);
@@ -241,10 +239,10 @@ fn encodable(font: &FontInfo, width: CodeWidth, seen: &BTreeSet<u16>) -> BTreeMa
 /// reading that finds none of `seen` among the program's glyphs is a program
 /// read wrongly (a symbolic font whose glyphs are reached by another route),
 /// and the codes the page shows are trusted instead.
-fn trusted_glyph_codes(
-    present: Option<Box<[bool; 256]>>,
+fn trusted_glyph_codes<'a>(
+    present: Option<&'a [bool; 256]>,
     seen: &BTreeSet<u16>,
-) -> Option<Box<[bool; 256]>> {
+) -> Option<&'a [bool; 256]> {
     present.filter(|p| {
         seen.is_empty()
             || seen

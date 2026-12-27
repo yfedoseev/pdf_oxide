@@ -19,6 +19,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::io::{Seek, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 /// The page attributes a page inherits from its ancestors (§7.7.3.4,
 /// Table 30): the reader's page carries them when the page itself does not.
@@ -470,7 +471,9 @@ fn da_font_coverage(
                 let code = cmap
                     .lowest_code_for(c)
                     .and_then(|code| u16::try_from(code).ok())
-                    .filter(|&code| single_char(font.char_to_unicode(u32::from(code))) == Some(c));
+                    .filter(|&code| {
+                        single_char(font.char_to_unicode_str(u32::from(code))) == Some(c)
+                    });
                 if let Some(code) = code {
                     codes.insert(c, code);
                 }
@@ -500,7 +503,12 @@ fn da_font_coverage(
                 && font.embedded_font_data.is_none()
                 && crate::fonts::font_dict::standard14_width(&font.base_font, b'A').is_some();
             for code in 0..=255u16 {
-                let usable = match &program {
+                let Some(c) = single_char(font.char_to_unicode_str(u32::from(code)))
+                    .filter(|c| needed.binary_search(c).is_ok())
+                else {
+                    continue;
+                };
+                let usable = match program {
                     Some(present) => present[usize::from(code)],
                     None if declared => {
                         font.get_glyph_width(code) > 0.0
@@ -512,13 +520,8 @@ fn da_font_coverage(
                     },
                     None => true,
                 };
-                if !usable {
-                    continue;
-                }
-                if let Some(c) = single_char(font.char_to_unicode(u32::from(code))) {
-                    if needed.binary_search(&c).is_ok() {
-                        codes.entry(c).or_insert(code);
-                    }
+                if usable {
+                    codes.entry(c).or_insert(code);
                 }
             }
             false
@@ -527,8 +530,35 @@ fn da_font_coverage(
     Ok((DaFontCodes { codes, two_byte }, needed))
 }
 
+/// The form's default resources (`/DR`, §12.7.2) while a save draws its
+/// fields' values. Most fields of a form name the same font, so each font is
+/// read once for all of them.
+#[derive(Default)]
+struct DefaultResources {
+    dictionary: std::cell::OnceCell<Option<Object>>,
+    fonts: HashMap<String, Option<crate::fonts::FontInfo>>,
+}
+
+impl DefaultResources {
+    fn dictionary(&self, editor: &DocumentEditor) -> Option<&Object> {
+        self.dictionary
+            .get_or_init(|| editor.acroform_default_resources())
+            .as_ref()
+    }
+
+    fn font(&mut self, name: &str, editor: &DocumentEditor) -> Option<&crate::fonts::FontInfo> {
+        if !self.fonts.contains_key(name) {
+            let font = self
+                .dictionary(editor)
+                .and_then(|dr| editor.default_resource_font(dr, name));
+            self.fonts.insert(name.to_string(), font);
+        }
+        self.fonts[name].as_ref()
+    }
+}
+
 /// The one character `s` holds, if it holds exactly one.
-fn single_char(s: Option<String>) -> Option<char> {
+fn single_char(s: Option<std::borrow::Cow<'_, str>>) -> Option<char> {
     let s = s?;
     let mut chars = s.chars();
     let c = chars.next()?;
@@ -863,6 +893,39 @@ pub struct FormDataImport {
     pub unmatched: Vec<String>,
 }
 
+/// What a source document says about its form fields: the changes its
+/// signatures permit to them and, once one is looked for, the fields.
+struct SourceForm {
+    certification: crate::certification::Certification,
+    fields: Option<SourceFields>,
+    /// Whether the document's password had been given when they were read: a
+    /// locked document's fields read otherwise once it is open.
+    authenticated: bool,
+}
+
+/// The fields of a source document, found by name.
+struct SourceFields {
+    fields: Vec<crate::extractors::forms::FormField>,
+    /// The first field of each full name.
+    by_name: HashMap<String, usize>,
+}
+
+impl SourceFields {
+    fn read(source: &PdfDocument) -> Result<Self> {
+        let fields = crate::extractors::forms::FormExtractor::extract_fields(source)?;
+        let mut by_name = HashMap::with_capacity(fields.len());
+        for (index, field) in fields.iter().enumerate() {
+            by_name.entry(field.full_name.clone()).or_insert(index);
+        }
+        Ok(Self { fields, by_name })
+    }
+
+    /// The first field with the full name `name`.
+    fn named(&self, name: &str) -> Option<&crate::extractors::forms::FormField> {
+        self.by_name.get(name).map(|&index| &self.fields[index])
+    }
+}
+
 /// PDF document editor.
 ///
 /// Provides a high-level interface for modifying PDF documents.
@@ -871,6 +934,8 @@ pub struct FormDataImport {
 pub struct DocumentEditor {
     /// Source document (for reading)
     source: PdfDocument,
+    /// The form of `source`, read at the first question about it.
+    source_form: Option<SourceForm>,
     /// Path to the source file
     source_path: String,
     /// Modified objects (object ID -> new object)
@@ -1271,6 +1336,7 @@ impl DocumentEditor {
 
         Ok(Self {
             source,
+            source_form: None,
             source_path: path_str,
             modified_objects: HashMap::new(),
             new_objects: Vec::new(),
@@ -1376,6 +1442,7 @@ impl DocumentEditor {
 
         Ok(Self {
             source,
+            source_form: None,
             source_path: String::new(),
             modified_objects: HashMap::new(),
             new_objects: Vec::new(),
@@ -1443,6 +1510,7 @@ impl DocumentEditor {
 
         Ok(Self {
             source,
+            source_form: None,
             source_path: String::new(),
             modified_objects: HashMap::new(),
             new_objects: Vec::new(),
@@ -1651,6 +1719,14 @@ impl DocumentEditor {
         }
     }
 
+    /// [`Self::current_object`], shared: a source object is not copied.
+    pub(crate) fn current_object_shared(&self, r: ObjectRef) -> Option<Arc<Object>> {
+        match self.modified_objects.get(&r.id) {
+            Some(staged) => Some(Arc::new(staged.clone())),
+            None => self.source.load_object_shared(r).ok(),
+        }
+    }
+
     /// Remove `triggers` from the action owner at `site` (see
     /// [`crate::actions`]), staging the edit, and return the actions removed.
     ///
@@ -1663,9 +1739,9 @@ impl DocumentEditor {
     ) -> Result<Vec<Object>> {
         use crate::actions::{self, AnnotsSite, OwnerSite};
         let not_dict = |what: &str| Error::InvalidPdf(format!("{what} is not a dictionary"));
-        let removed_from = |owner: &HashMap<String, Object>,
-                            load: &dyn Fn(ObjectRef) -> Option<Object>| {
-            actions::triggers(owner, load)
+        let shared = |r: ObjectRef| self.current_object_shared(r);
+        let removed_from = |owner: &HashMap<String, Object>| {
+            actions::triggers(owner, &shared)
                 .into_iter()
                 .filter(|(t, _)| triggers.contains(t))
                 .map(|(_, action)| action)
@@ -1689,8 +1765,8 @@ impl DocumentEditor {
                 let Some(Object::Dictionary(owner)) = load(r) else {
                     return Err(not_dict("an action owner"));
                 };
-                let removed = removed_from(&owner, &load);
-                let edited = actions::without_triggers(&owner, triggers, &load);
+                let removed = removed_from(&owner);
+                let edited = actions::without_triggers(&owner, triggers, &shared);
                 self.insert_modified(r.id, Object::Dictionary(edited));
                 Ok(removed)
             },
@@ -1712,9 +1788,9 @@ impl DocumentEditor {
                 let Some(Object::Dictionary(annot)) = array.get(index) else {
                     return Err(not_dict("an inline annotation"));
                 };
-                let removed = removed_from(annot, &load);
+                let removed = removed_from(annot);
                 array[index] =
-                    Object::Dictionary(actions::without_triggers(annot, triggers, &load));
+                    Object::Dictionary(actions::without_triggers(annot, triggers, &shared));
                 let replacement = match annots {
                     AnnotsSite::InPage(page) => {
                         let Some(Object::Dictionary(mut d)) = load(page) else {
@@ -1739,6 +1815,7 @@ impl DocumentEditor {
         }
         let new_bytes = self.snapshot_bytes()?;
         self.source = PdfDocument::from_bytes(new_bytes)?;
+        self.source_form = None;
         self.modified_objects.clear();
         self.new_objects.clear();
         self.next_object_id = Self::next_free_object_id(&self.source);
@@ -1810,6 +1887,7 @@ impl DocumentEditor {
     /// Clears all staged modifications so subsequent fixes operate on the new document.
     pub(crate) fn replace_source_bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
         self.source = PdfDocument::from_bytes(bytes)?;
+        self.source_form = None;
         self.modified_objects.clear();
         self.new_objects.clear();
         self.next_object_id = Self::next_free_object_id(&self.source);
@@ -1998,11 +2076,11 @@ impl DocumentEditor {
     }
 
     /// Refuse a field change a FieldMDP lock or the DocMDP level forbids.
-    fn check_field_change(&self, name: &str) -> Result<()> {
+    fn check_field_change(&mut self, name: &str) -> Result<()> {
         if self.certification_override {
             return Ok(());
         }
-        let mdp = self.source.certification();
+        let mdp = &self.source_form().certification;
         if mdp.doc_mdp == Some(1) {
             return Err(Error::InvalidOperation(
                 "the document's DocMDP certification (P 1) permits no changes".to_string(),
@@ -2189,6 +2267,7 @@ impl DocumentEditor {
     ///
     /// This provides access to PdfDocument methods for extraction and conversion.
     pub fn source_mut(&mut self) -> &mut PdfDocument {
+        self.source_form = None;
         &mut self.source
     }
 
@@ -2650,8 +2729,7 @@ impl DocumentEditor {
     /// ```
     #[cfg(not(target_arch = "wasm32"))]
     pub fn merge_from(&mut self, source_path: impl AsRef<Path>) -> Result<usize> {
-        let data = std::fs::read(source_path.as_ref())?;
-        self.merge_from_bytes(&data)
+        self.merge_from_vec(std::fs::read(source_path.as_ref())?)
     }
 
     /// Merge another PDF (from raw bytes) into this document.
@@ -2666,7 +2744,12 @@ impl DocumentEditor {
     ///
     /// Number of pages merged from the source PDF.
     pub fn merge_from_bytes(&mut self, data: &[u8]) -> Result<usize> {
-        let mut source_doc = PdfDocument::from_bytes(data.to_vec())?;
+        self.merge_from_vec(data.to_vec())
+    }
+
+    /// [`Self::merge_from_bytes`] for a caller that has no more use for the bytes.
+    pub(crate) fn merge_from_vec(&mut self, data: Vec<u8>) -> Result<usize> {
+        let mut source_doc = PdfDocument::from_bytes(data)?;
         self.merge_from_document(&mut source_doc)
     }
 
@@ -3713,6 +3796,7 @@ impl DocumentEditor {
         widget: &std::collections::HashMap<String, Object>,
         value: &Object,
         field: Option<&crate::extractors::forms::FormField>,
+        defaults: &mut DefaultResources,
     ) -> Result<Option<Object>> {
         let text = match value {
             Object::String(bytes) => crate::text_string::decode_text_string(bytes),
@@ -3818,8 +3902,8 @@ impl DocumentEditor {
         } else {
             text.clone()
         };
-        let font = self.default_resource_font(&font_name);
-        let codes = da_font_codes(font.as_ref(), &shown).map_err(|reason| {
+        let font = defaults.font(&font_name, self);
+        let codes = da_font_codes(font, &shown).map_err(|reason| {
             Error::InvalidOperation(format!(
                 "form field {:?}: the value cannot be drawn in its /DA font {font_name}: \
                  {reason}",
@@ -3827,7 +3911,7 @@ impl DocumentEditor {
             ))
         })?;
         let advance = |c: char| -> f32 {
-            match (&font, codes.code(c)) {
+            match (font, codes.code(c)) {
                 (Some(font), Some(code)) => font.get_glyph_width(code),
                 (None, Some(code)) => stand_in_font_width(code),
                 _ => 500.0,
@@ -3896,8 +3980,8 @@ impl DocumentEditor {
         // The appearance names a font, so it needs the resource. Point it at
         // the AcroForm's /DR, which §12.7.3.3 says is where /DA's names are
         // resolved from, so the two cannot disagree.
-        if let Some(dr) = self.acroform_default_resources() {
-            dict.insert("Resources".to_string(), dr);
+        if let Some(dr) = defaults.dictionary(self) {
+            dict.insert("Resources".to_string(), dr.clone());
         }
         dict.insert("Length".to_string(), Object::Integer(body.len() as i64));
         Ok(Some(Object::Stream {
@@ -3945,8 +4029,7 @@ impl DocumentEditor {
     }
 
     /// The font `/DA` names (`/Helv`), read from the AcroForm's `/DR`.
-    fn default_resource_font(&self, name: &str) -> Option<crate::fonts::FontInfo> {
-        let dr = self.acroform_default_resources()?;
+    fn default_resource_font(&self, dr: &Object, name: &str) -> Option<crate::fonts::FontInfo> {
         let fonts = self.resolve_obj(dr.as_dict()?.get("Font")?);
         let font = self.resolve_obj(fonts.as_dict()?.get(name.trim_start_matches('/'))?);
         crate::fonts::FontInfo::from_dict(&font, &self.source).ok()
@@ -4314,6 +4397,7 @@ impl DocumentEditor {
 
         // Whether some changed field is left without an appearance.
         let mut reader_builds_appearances = false;
+        let mut defaults = DefaultResources::default();
 
         // Now load and update each field object
         for (obj_ref, new_value, is_button, field, wrapper) in &fields_to_flush {
@@ -4437,7 +4521,12 @@ impl DocumentEditor {
             let changed = drawn_value.is_some();
             if let (false, Some(value)) = (*is_button, drawn_value) {
                 if kids.is_empty() {
-                    match self.build_text_field_appearance(&new_dict, &value, field.as_ref()) {
+                    match self.build_text_field_appearance(
+                        &new_dict,
+                        &value,
+                        field.as_ref(),
+                        &mut defaults,
+                    ) {
                         Ok(Some(ap)) => {
                             let ap_ref = self.add_appearance_object(ap);
                             new_dict.insert("AP".to_string(), ap_ref);
@@ -4460,7 +4549,12 @@ impl DocumentEditor {
                     let Some(mut kid) = kid.as_dict().cloned() else {
                         continue;
                     };
-                    match self.build_text_field_appearance(&kid, &value, field.as_ref()) {
+                    match self.build_text_field_appearance(
+                        &kid,
+                        &value,
+                        field.as_ref(),
+                        &mut defaults,
+                    ) {
                         Ok(Some(ap)) => {
                             let ap_ref = self.add_appearance_object(ap);
                             kid.insert("AP".to_string(), ap_ref);
@@ -5631,7 +5725,7 @@ impl DocumentEditor {
             if !seen.insert(id) {
                 continue;
             }
-            if let Ok(obj) = self.source.load_object(ObjectRef { id, gen: 0 }) {
+            if let Ok(obj) = self.source.load_object_shared(ObjectRef { id, gen: 0 }) {
                 traverse(&obj, upward, &mut queue);
             }
         }
@@ -5740,13 +5834,10 @@ impl DocumentEditor {
             if blocked.contains(&id) || !reachable.insert(id) {
                 continue;
             }
-            let obj = if let Some(m) = self.modified_objects.get(&id) {
-                Some(m.clone())
-            } else {
-                self.source.load_object(ObjectRef { id, gen: 0 }).ok()
-            };
-            if let Some(obj) = obj {
-                traverse(&obj, &mut queue);
+            if let Some(staged) = self.modified_objects.get(&id) {
+                traverse(staged, &mut queue);
+            } else if let Ok(object) = self.source.load_object_shared(ObjectRef { id, gen: 0 }) {
+                traverse(&object, &mut queue);
             }
         }
 
@@ -6025,7 +6116,7 @@ impl DocumentEditor {
         options: &SaveOptions,
     ) -> Result<()> {
         use crate::encryption::EncryptionWriteHandler;
-        use flate2::{write::ZlibEncoder, Compression};
+        use crate::writer::stream_compressor::StreamCompressor;
 
         // Fail closed rather than silently copying unreadable ciphertext
         //every stream object read from `self.source` below goes
@@ -6039,7 +6130,7 @@ impl DocumentEditor {
         }
 
         /// Compress a stream object with FlateDecode if it has no filter yet.
-        fn compress_stream_if_raw(obj: Object) -> Object {
+        fn compress_stream_if_raw(obj: Object, compressor: &mut StreamCompressor) -> Object {
             match obj {
                 Object::Stream { mut dict, data } => {
                     // An XMP metadata stream stays as it is: PDF/A forbids a
@@ -6050,11 +6141,7 @@ impl DocumentEditor {
                     if dict.contains_key("Filter") || metadata {
                         return Object::Stream { dict, data };
                     }
-                    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-                    if std::io::Write::write_all(&mut enc, &data).is_err() {
-                        return Object::Stream { dict, data };
-                    }
-                    match enc.finish() {
+                    match compressor.compress(&data) {
                         Ok(compressed) => {
                             dict.insert(
                                 "Filter".to_string(),
@@ -6075,6 +6162,8 @@ impl DocumentEditor {
                 other => other,
             }
         }
+
+        let mut compressor = StreamCompressor::new();
 
         // Write PDF header
         let (major, minor) = self.output_version.unwrap_or_else(|| self.version());
@@ -9275,7 +9364,7 @@ impl DocumentEditor {
                 },
                 Ok(obj) => {
                     let obj = if options.compress {
-                        compress_stream_if_raw(obj)
+                        compress_stream_if_raw(obj, &mut compressor)
                     } else {
                         obj
                     };
@@ -11053,7 +11142,6 @@ impl DocumentEditor {
         name: &str,
     ) -> Result<Option<crate::editor::form_fields::FormFieldValue>> {
         use crate::editor::form_fields::FormFieldValue;
-        use crate::extractors::forms::FormExtractor;
 
         // Check if deleted
         if self.deleted_form_fields.contains(name) {
@@ -11066,15 +11154,35 @@ impl DocumentEditor {
         }
 
         // Look up in original document
-        let source_fields = FormExtractor::extract_fields(&self.source)?;
+        Ok(self.source_field(name)?.map(FormFieldValue::of_field))
+    }
 
-        for field in source_fields {
-            if field.full_name == name {
-                return Ok(Some(FormFieldValue::of_field(&field)));
-            }
+    /// The form of the source document. The source is not edited, so its form
+    /// is read once, not at every question about a field.
+    fn source_form(&mut self) -> &mut SourceForm {
+        let authenticated = self.source.is_authenticated();
+        let form = match self.source_form.take() {
+            Some(form) if form.authenticated == authenticated => form,
+            _ => SourceForm {
+                certification: self.source.certification(),
+                fields: None,
+                authenticated,
+            },
+        };
+        self.source_form.insert(form)
+    }
+
+    /// The first field of the source document with the full name `name`.
+    fn source_field(&mut self, name: &str) -> Result<Option<&crate::extractors::forms::FormField>> {
+        if self.source_form().fields.is_none() {
+            let fields = SourceFields::read(&self.source)?;
+            self.source_form().fields = Some(fields);
         }
-
-        Ok(None)
+        Ok(self
+            .source_form()
+            .fields
+            .as_ref()
+            .and_then(|fields| fields.named(name)))
     }
 
     /// Check if a form field with the given name exists.
@@ -11098,8 +11206,6 @@ impl DocumentEditor {
     /// }
     /// ```
     pub fn has_form_field(&mut self, name: &str) -> Result<bool> {
-        use crate::extractors::forms::FormExtractor;
-
         // Check if deleted
         if self.deleted_form_fields.contains(name) {
             return Ok(false);
@@ -11111,15 +11217,7 @@ impl DocumentEditor {
         }
 
         // Look up in original document
-        let source_fields = FormExtractor::extract_fields(&self.source)?;
-
-        for field in source_fields {
-            if field.full_name == name {
-                return Ok(true);
-            }
-        }
-
-        Ok(false)
+        Ok(self.source_field(name)?.is_some())
     }
 
     /// The source page of page `page`, on which a new field goes: the save
@@ -11449,7 +11547,7 @@ impl DocumentEditor {
         name: &str,
         value: crate::editor::form_fields::FormFieldValue,
     ) -> Result<()> {
-        self.set_form_field_value_with(name, value, &mut None, false)
+        self.set_form_field_value_with(name, value, false)
     }
 
     /// [`set_form_field_value`](Self::set_form_field_value), refusing a field
@@ -11460,20 +11558,17 @@ impl DocumentEditor {
         name: &str,
         value: crate::editor::form_fields::FormFieldValue,
     ) -> Result<()> {
-        self.set_form_field_value_with(name, value, &mut None, true)
+        self.set_form_field_value_with(name, value, true)
     }
 
-    /// [`set_form_field_value`](Self::set_form_field_value) reading the source
-    /// document's fields into `source_fields` at most once, so a caller that sets
-    /// many fields walks the form once, not once per field.
+    /// [`set_form_field_value`](Self::set_form_field_value), refusing a
+    /// read-only field when `honour_read_only` is set.
     fn set_form_field_value_with(
         &mut self,
         name: &str,
         value: crate::editor::form_fields::FormFieldValue,
-        source_fields: &mut Option<Vec<crate::extractors::forms::FormField>>,
         honour_read_only: bool,
     ) -> Result<()> {
-        use crate::extractors::forms::FormExtractor;
         // Table 221: a ReadOnly field is one "the user may not change the
         // value of". A program's fill and imported data (`honour_read_only`
         // false) are what such a field's value is made of, and set it; a
@@ -11506,15 +11601,7 @@ impl DocumentEditor {
         }
 
         // Look up in original document and create wrapper
-        if source_fields.is_none() {
-            *source_fields = Some(FormExtractor::extract_fields(&self.source)?);
-        }
-        let found = source_fields
-            .as_ref()
-            .and_then(|fields| fields.iter().find(|f| f.full_name == name))
-            .cloned();
-
-        if let Some(field) = found {
+        if let Some(field) = self.source_field(name)?.cloned() {
             if honour_read_only
                 && field.flags.unwrap_or(0) & crate::extractors::forms::field_flags::READ_ONLY != 0
             {
@@ -11594,11 +11681,7 @@ impl DocumentEditor {
         // widgets off their pages now, in `modified_objects`, so the full
         // and the incremental save both carry the removal.
         if !was_new {
-            use crate::extractors::forms::FormExtractor;
-            let field_ref = FormExtractor::extract_fields(&self.source)?
-                .into_iter()
-                .find(|f| f.full_name == name)
-                .and_then(|f| f.object_ref);
+            let field_ref = self.source_field(name)?.and_then(|f| f.object_ref);
             match field_ref {
                 Some(field_ref) => self.stage_field_removal(field_ref)?,
                 None => {
@@ -11793,8 +11876,6 @@ impl DocumentEditor {
     where
         F: FnOnce(&mut FormFieldWrapper),
     {
-        use crate::extractors::forms::FormExtractor;
-
         // Check if deleted
         if self.deleted_form_fields.contains(name) {
             return Err(Error::InvalidPdf(format!("Cannot modify deleted field: {}", name)));
@@ -11809,25 +11890,17 @@ impl DocumentEditor {
         }
 
         // Look up in original document and create wrapper
-        let source_fields = FormExtractor::extract_fields(&self.source)?;
+        let Some(field) = self.source_field(name)?.cloned() else {
+            return Err(Error::InvalidPdf(format!("Form field not found: {}", name)));
+        };
+        let object_ref = field.object_ref;
+        let mut wrapper = FormFieldWrapper::from_read(field, 0, object_ref);
+        modify_fn(&mut wrapper);
 
-        for field in source_fields {
-            if field.full_name == name {
-                // Get object ref from the field
-                let object_ref = field.object_ref;
-
-                // Create wrapper
-                let mut wrapper = FormFieldWrapper::from_read(field, 0, object_ref);
-                modify_fn(&mut wrapper);
-
-                self.modified_form_fields.insert(name.to_string(), wrapper);
-                self.mark_modified();
-                self.acroform_modified = true;
-                return Ok(());
-            }
-        }
-
-        Err(Error::InvalidPdf(format!("Form field not found: {}", name)))
+        self.modified_form_fields.insert(name.to_string(), wrapper);
+        self.mark_modified();
+        self.acroform_modified = true;
+        Ok(())
     }
 
     // ========== Form Data Export APIs ==========
@@ -11914,21 +11987,8 @@ impl DocumentEditor {
         use crate::editor::form_fields::FormFieldValue;
         use crate::fdf::FdfValue;
         let mut report = FormDataImport::default();
-        // The source document's fields are read once for the whole import.
-        let mut source_fields = None;
         for entry in entries {
-            let known = !self.deleted_form_fields.contains(&entry.name)
-                && (self.modified_form_fields.contains_key(&entry.name) || {
-                    if source_fields.is_none() {
-                        source_fields = Some(
-                            crate::extractors::forms::FormExtractor::extract_fields(&self.source)?,
-                        );
-                    }
-                    source_fields
-                        .as_ref()
-                        .is_some_and(|fields| fields.iter().any(|f| f.full_name == entry.name))
-                });
-            if !known {
+            if !self.has_form_field(&entry.name)? {
                 report.unmatched.push(entry.name);
                 continue;
             }
@@ -11939,7 +11999,7 @@ impl DocumentEditor {
                 FdfValue::Array(items) => FormFieldValue::MultiChoice(items),
                 FdfValue::None => continue,
             };
-            self.set_form_field_value_with(&entry.name, value, &mut source_fields, false)?;
+            self.set_form_field_value_with(&entry.name, value, false)?;
             report.applied += 1;
         }
         Ok(report)
@@ -15279,18 +15339,16 @@ impl DocumentEditor {
         // the catalog's, and survived a catalog-only pass.
         for page_ref in self.get_page_refs()? {
             let page = match self.modified_objects.get(&page_ref.id) {
-                Some(obj) => obj.clone(),
-                None => self.source.load_object(page_ref)?,
+                Some(obj) => Arc::new(obj.clone()),
+                None => self.source.load_object_shared(page_ref)?,
             };
             let Some(page_dict) = page.as_dict() else {
                 continue;
             };
-            let page_scrub = crate::redaction::sanitize_page(page_dict, &opts, |id| {
-                self.modified_objects
-                    .get(&id)
-                    .cloned()
-                    .or_else(|| self.source.load_object(ObjectRef { id, gen: 0 }).ok())
-            });
+            let page_scrub =
+                crate::redaction::sanitize::sanitize_page_of(page_dict, &opts, &|id| {
+                    self.current_object_shared(ObjectRef { id, gen: 0 })
+                });
             if !page_scrub.changed {
                 continue;
             }
@@ -15310,13 +15368,14 @@ impl DocumentEditor {
             let Some(page_dict) = self.merged_pages[slot].page_object.as_dict() else {
                 continue;
             };
-            let page_scrub = crate::redaction::sanitize_page(page_dict, &opts, |id| {
-                self.merged_objects
+            let page_scrub =
+                crate::redaction::sanitize::sanitize_page_of(page_dict, &opts, &|id| match self
+                    .merged_objects
                     .get(&id)
-                    .or_else(|| self.modified_objects.get(&id))
-                    .cloned()
-                    .or_else(|| self.source.load_object(ObjectRef { id, gen: 0 }).ok())
-            });
+                {
+                    Some(imported) => Some(Arc::new(imported.clone())),
+                    None => self.current_object_shared(ObjectRef { id, gen: 0 }),
+                });
             if !page_scrub.changed {
                 continue;
             }
@@ -15343,12 +15402,12 @@ impl DocumentEditor {
                 .ok_or_else(|| Error::InvalidPdf("Catalog is not a dictionary".to_string()))?;
             let page_refs = self.get_page_refs()?;
             let found: Vec<_> = {
-                let load = |r: ObjectRef| self.current_object(r);
+                let load = |r: ObjectRef| self.current_object_shared(r);
                 crate::actions::action_owners(&catalog, &page_refs, &load)
                     .into_iter()
                     .filter_map(|owner| {
                         let triggers =
-                            crate::actions::triggers_reaching(&owner.dict, "JavaScript", &load);
+                            crate::actions::triggers_reaching(owner.dict(), "JavaScript", &load);
                         (!triggers.is_empty()).then_some((owner.site, triggers))
                     })
                     .collect()
@@ -15366,8 +15425,8 @@ impl DocumentEditor {
             let load = |r: ObjectRef| {
                 self.merged_objects
                     .get(&r.id)
-                    .cloned()
-                    .or_else(|| self.current_object(r))
+                    .map(|imported| Arc::new(imported.clone()))
+                    .or_else(|| self.current_object_shared(r))
             };
             let mut edited = Vec::new();
             for (id, object) in self.merged_objects_in_use() {
@@ -15407,28 +15466,39 @@ impl DocumentEditor {
             let mut ids: Vec<u32> = self.collect_reachable_ids().into_iter().collect();
             ids.sort_unstable();
             for id in ids {
-                let staged = self.modified_objects.get(&id).cloned();
-                let Some(mut obj) =
-                    staged.or_else(|| self.load_source_object(ObjectRef { id, gen: 0 }).ok())
-                else {
+                let resolve = |id| self.current_object_shared(ObjectRef { id, gen: 0 });
+                // An object is copied, its stream made whole, only to be changed.
+                let to_change = |object: &Object| {
+                    crate::redaction::sanitize::has_something_to_remove(object, &opts, &resolve)
+                };
+                let object = match self.modified_objects.get(&id) {
+                    Some(staged) => to_change(staged).then(|| staged.clone()),
+                    None => {
+                        let r = ObjectRef::new(id, self.source.object_generation(id));
+                        let shared = self.source.load_object_shared(r);
+                        match shared.is_ok_and(|object| to_change(&object)) {
+                            true => self.load_source_object(r).ok(),
+                            false => None,
+                        }
+                    },
+                };
+                let Some(mut object) = object else {
                     continue;
                 };
-                let changed = crate::redaction::sanitize::sanitize_object(
-                    &mut obj,
+                crate::redaction::sanitize::sanitize_object(
+                    &mut object,
                     &opts,
-                    &|id| self.current_object(ObjectRef { id, gen: 0 }),
+                    &resolve,
                     &mut removed_roots,
                     &mut counts,
                 );
-                if changed {
-                    self.modified_objects.insert(id, obj);
-                }
+                self.modified_objects.insert(id, object);
             }
             let mut merged = std::mem::take(&mut self.merged_objects);
-            let imported: HashMap<u32, Object> = merged
+            let imported: HashMap<u32, Arc<Object>> = merged
                 .iter()
                 .filter(|(_, o)| matches!(o, Object::Dictionary(_) | Object::Stream { .. }))
-                .map(|(id, o)| (*id, o.clone()))
+                .map(|(id, o)| (*id, Arc::new(o.clone())))
                 .collect();
             let mut ids: Vec<u32> = merged.keys().copied().collect();
             ids.sort_unstable();
@@ -15439,11 +15509,9 @@ impl DocumentEditor {
                 crate::redaction::sanitize::sanitize_object(
                     obj,
                     &opts,
-                    &|id| {
-                        imported
-                            .get(&id)
-                            .cloned()
-                            .or_else(|| self.current_object(ObjectRef { id, gen: 0 }))
+                    &|id| match imported.get(&id) {
+                        Some(imported) => Some(Arc::clone(imported)),
+                        None => self.current_object_shared(ObjectRef { id, gen: 0 }),
                     },
                     &mut Vec::new(),
                     &mut counts,
@@ -15471,7 +15539,7 @@ impl DocumentEditor {
             if id == 0 || reachable.contains(&id) || !to_drop.insert(id) {
                 continue;
             }
-            if let Ok(obj) = self.source.load_object(ObjectRef { id, gen: 0 }) {
+            if let Ok(obj) = self.source.load_object_shared(ObjectRef { id, gen: 0 }) {
                 account(&obj, &mut bytes_removed);
                 fn walk(o: &Object, q: &mut VecDeque<u32>) {
                     match o {

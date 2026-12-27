@@ -10811,3 +10811,54 @@ fn test_the_index_of_a_moved_script_goes_with_it() {
     let drawn = extractor.spans[3].bbox.y + extractor.spans[3].snap_shift;
     assert!((drawn - 224.9).abs() < 0.01);
 }
+
+/// A run whose last width is trimmed before each merge sums the widths before
+/// it once, not again for every piece.
+#[test]
+fn test_a_trimmed_width_keeps_the_sum_of_those_before_it() {
+    let mut run = GrowingRun::of("");
+    let mut widths = Vec::new();
+    let before = crate::work::count(crate::work::Work::MergeChars);
+    for _ in 0..100 {
+        widths.push(2.0f32);
+        assert_eq!(run.sum_widths(&widths, widths.len()), widths.iter().sum::<f32>());
+        *widths.last_mut().unwrap() -= 1.0;
+        run.last_width_changed(widths.len());
+        assert_eq!(run.sum_widths(&widths, widths.len()), widths.iter().sum::<f32>());
+    }
+    let summed = crate::work::count(crate::work::Work::MergeChars) - before;
+    assert_eq!(summed, 299);
+}
+
+/// The gap before a run is judged by its first letter only where an accent is
+/// drawn over that letter.
+#[test]
+fn test_a_run_is_judged_from_the_letter_its_accent_is_drawn_over() {
+    // Ten points high, the first character at 0 and the next ones `step` after
+    // it and after each other.
+    let run = |text: &str, step: f32| {
+        let origins = (0..text.chars().count()).map(|i| step * i as f32);
+        TextSpan {
+            char_x_offsets: origins.collect(),
+            ..run_at(text, 100.0, 30.0)
+        }
+    };
+    let without_origins = run_at("\u{a8}od", 100.0, 30.0);
+    let cases = [
+        (run("\u{a8}od", 0.5), ("od", 0.5)),
+        (run("\u{a8}od", -0.5), ("od", -0.5)),
+        (without_origins, ("od", 0.0)),
+        // Beside the letter: a quotation mark.
+        (run("\u{b4}od", 3.0), ("\u{b4}od", 0.0)),
+        (run("`od", 0.5), ("`od", 0.0)),
+        // A combining mark goes on the letter before the run.
+        (run("\u{301}od", 0.5), ("\u{301}od", 0.0)),
+        (run("\u{a8}", 0.5), ("\u{a8}", 0.0)),
+        (run("\u{a8}1", 0.5), ("\u{a8}1", 0.0)),
+        (run("od", 5.0), ("od", 0.0)),
+        (run("", 0.0), ("", 0.0)),
+    ];
+    for (run, judged) in &cases {
+        assert_eq!(from_the_accented_letter(run), *judged, "{:?}", run.text);
+    }
+}

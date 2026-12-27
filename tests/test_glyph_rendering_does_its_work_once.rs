@@ -9,7 +9,7 @@
 mod common;
 
 use pdf_oxide::fonts::type1_program::synth::{build_pfa, num};
-use pdf_oxide::rendering::{render_page, RenderOptions};
+use pdf_oxide::rendering::{render_page, render_page_region, RenderOptions};
 use pdf_oxide::work::{self, Work};
 use pdf_oxide::PdfDocument;
 
@@ -265,6 +265,36 @@ fn test_an_embedded_truetype_face_and_its_shaper_are_made_once_for_its_runs() {
     assert_eq!(faces, 1, "one embedded face drawn in 50 runs was parsed {faces} times");
     assert_eq!(shapers, 1, "one embedded face drawn in 50 runs built {shapers} shaper fonts");
     assert_eq!(outlines, 4, "four distinct glyphs in 50 runs had {outlines} outlines built");
+}
+
+/// Choosing the lookups to shape a script with takes longer than shaping a
+/// line of it, and every run did it again.
+#[test]
+fn test_the_runs_of_an_embedded_face_are_shaped_with_one_plan() {
+    let page = runs("F2", "(Hello)", 25);
+    let doc = document(&[page.clone(), page], "<< /Font << /F2 20 0 R >> >>", truetype_font());
+    let (plans, image) = work_of_renders(&doc, &[0, 1], Work::ShapePlansBuilt);
+    assert!(has_ink(&image), "the embedded face was drawn");
+    assert_eq!(plans, 1, "50 runs of one script made {plans} shaping plans");
+}
+
+/// A region of a page is drawn from the whole page's content, and the glyphs
+/// that are not in it are not rasterised. The region's pixels are those the
+/// page has there.
+#[test]
+fn test_a_region_fills_only_the_glyphs_that_reach_it() {
+    // Lines 12 points apart, the first at 760; the region holds the third.
+    let content = runs("F2", "(HHHHH)", 40);
+    let doc = document(&[content], "<< /Font << /F2 20 0 R >> >>", truetype_font());
+    work::reset();
+    let region = render_page_region(&doc, 0, (0.0, 736.0, 612.0, 8.0), &raw()).expect("region");
+    assert_eq!(work::count(Work::GlyphFills), 5, "glyphs filled for one line of five");
+
+    let page = render_page(&doc, 0, &raw()).expect("page");
+    let row = 4 * page.width as usize;
+    let top = (792 - 744) * row;
+    assert_eq!((region.width, region.height), (612, 8));
+    assert!(region.data == page.data[top..top + 8 * row], "the region is a part of the page");
 }
 
 #[test]

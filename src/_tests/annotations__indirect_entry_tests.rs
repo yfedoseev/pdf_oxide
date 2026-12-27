@@ -39,7 +39,7 @@ fn resolve(
     dict: &std::collections::HashMap<String, Object>,
 ) -> std::collections::HashMap<String, Object> {
     let scope = ResolveScope::enter(TEST_BUDGET);
-    let resolved = doc.resolve_annotation_entries(dict);
+    let resolved = doc.resolve_annotation_entries(dict).into_owned();
     doc.report_resolve_refused(None, &scope.finish());
     resolved
 }
@@ -314,16 +314,14 @@ fn test_an_oversized_subtype_name_is_refused() {
     let doc = document_from(&[(4, &huge), (5, "/Highlight")]);
     let reference = |n| Object::Reference(crate::object::ObjectRef::new(n, 0));
     let scope = ResolveScope::enter(TEST_BUDGET);
-    let refused = doc.resolve_annotation_entries(
-        &[("Subtype".to_string(), reference(4))]
-            .into_iter()
-            .collect(),
-    );
-    let normal = doc.resolve_annotation_entries(
-        &[("Subtype".to_string(), reference(5))]
-            .into_iter()
-            .collect(),
-    );
+    let refused_entries = [("Subtype".to_string(), reference(4))]
+        .into_iter()
+        .collect();
+    let refused = doc.resolve_annotation_entries(&refused_entries);
+    let normal_entries = [("Subtype".to_string(), reference(5))]
+        .into_iter()
+        .collect();
+    let normal = doc.resolve_annotation_entries(&normal_entries);
     doc.report_resolve_refused(None, &scope.finish());
     assert!(matches!(refused["Subtype"], Object::Reference(_)), "the huge name is refused");
     assert_eq!(normal["Subtype"], Object::Name("Highlight".into()));

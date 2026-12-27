@@ -348,8 +348,8 @@ impl PageTableCursor {
         // dictionary holds its slot (§7.7.3.2); a root that is not a node
         // names none.
         crate::work::add(crate::work::Work::PageTreeNodeLoads, 1);
-        let node = doc.load_object(node_ref).ok();
-        let Some(node_dict) = node.as_ref().and_then(Object::as_dict) else {
+        let node = doc.load_object_shared(node_ref).ok();
+        let Some(node_dict) = node.as_deref().and_then(Object::as_dict) else {
             if node_ref != self.root {
                 self.number(node_ref, parent, end);
             } else {
@@ -612,7 +612,7 @@ pub(crate) enum Resolved<'a> {
 
 impl Resolved<'_> {
     /// The object to keep: the cached one, or a copy of one written in place.
-    fn into_shared(self) -> std::sync::Arc<Object> {
+    pub(crate) fn into_shared(self) -> std::sync::Arc<Object> {
         match self {
             Resolved::Borrowed(object) => std::sync::Arc::new(object.clone()),
             Resolved::Shared(object) => object,
@@ -7052,7 +7052,7 @@ impl PdfDocument {
         }
         let r = dict.get("Kids")?.as_reference()?;
         let kids = self
-            .load_object(r)
+            .load_object_shared(r)
             .ok()
             .filter(|o| o.as_dict().is_some())
             .map(|_| vec![Object::Reference(r)])?;
@@ -7153,7 +7153,7 @@ impl PdfDocument {
         out: &mut Vec<ObjectRef>,
         walk: &mut PageTreeWalk,
     ) -> Result<()> {
-        let node = self.load_object(node_ref)?;
+        let node = self.load_object_shared(node_ref)?;
         let dict = match node.as_dict() {
             Some(d) => d,
             // A kid that does not load still holds its slot, as the fast path
@@ -7185,7 +7185,7 @@ impl PdfDocument {
         if count >= 0 && (count as usize) == kids.len() {
             for kid in kids {
                 if let Some(kid_ref) = kid.as_reference() {
-                    let loaded = self.load_object(kid_ref).ok();
+                    let loaded = self.load_object_shared(kid_ref).ok();
                     let kid_dict = loaded.as_ref().and_then(|k| k.as_dict());
                     let is_node = kid_dict.is_some_and(|d| self.page_tree_kids(d).is_some());
                     if is_node {
@@ -7518,8 +7518,11 @@ impl PdfDocument {
         // The caller's own copy, made here at the boundary: the cache keeps
         // the object shared, and an object too large to cache is handed over
         // without a copy.
-        self.load_object_shared(obj_ref)
-            .map(std::sync::Arc::unwrap_or_clone)
+        let shared = self.load_object_shared(obj_ref)?;
+        Ok(std::sync::Arc::try_unwrap(shared).unwrap_or_else(|shared| {
+            crate::work::add(crate::work::Work::ObjectCopies, 1);
+            Object::clone(&shared)
+        }))
     }
 
     /// [`load_object`](Self::load_object) without a copy: the cached object
@@ -10628,14 +10631,14 @@ impl PdfDocument {
             .ok_or_else(|| Error::InvalidPdf("/Pages is not a reference".to_string()))?;
 
         // Load page tree root
-        let pages_obj = self.load_object(pages_ref)?;
+        let pages_obj = self.load_object_shared(pages_ref)?;
         let pages_dict = match pages_obj.as_dict() {
             Some(d) => d,
             None => {
                 // If the page tree root resolved to Null it usually means the
                 // PDF is encrypted and the page tree could not be decrypted.
                 // Surface the real error instead of silently reporting 0 pages.
-                if matches!(pages_obj, crate::object::Object::Null) && self.is_encrypted() {
+                if matches!(*pages_obj, crate::object::Object::Null) && self.is_encrypted() {
                     return Err(Error::EncryptedPdf);
                 }
                 log::warn!(
@@ -10685,7 +10688,9 @@ impl PdfDocument {
             for kid in kids {
                 // A kid that does not resolve still holds its page's slot.
                 crate::work::add(crate::work::Work::PageTreeNodeLoads, 1);
-                let node = kid.as_reference().and_then(|r| self.load_object(r).ok());
+                let node = kid
+                    .as_reference()
+                    .and_then(|r| self.load_object_shared(r).ok());
                 let n = match node.as_ref().and_then(|k| k.as_dict()) {
                     Some(d) if self.page_tree_kids(d).is_some() => {
                         self.entry(d, "Count").and_then(|c| c.as_integer())
@@ -27473,12 +27478,6 @@ impl PdfDocument {
         let _ = attached;
     }
 
-    /// The most, in ems, a spacing accent's origin may stand before the
-    /// letter it is drawn over (see `apply_combining_mark_composition`): TeX's
-    /// accents leave up to about 0.17 em, an accent set beside its letter at
-    /// least 0.22 em.
-    const ACCENT_OVER_LETTER_EM: f32 = 0.2;
-
     /// Fold a one-char spacing-diacritic span into the following
     /// span's first character when they overlap in X (the typical
     /// LaTeX `\'E` → `(´)(E)` shape). Substitutes the relevant
@@ -27562,12 +27561,9 @@ impl PdfDocument {
                 // more (`dell´asta`, `patient´s`, `solar˙model`, `[ˆa]`, a run
                 // opening `` `pip3 `` in code) and stays as drawn. Without
                 // glyph origins the run is read as before.
-                let drawn_over = |at: usize| -> bool {
-                    if !placed {
-                        return true;
-                    }
-                    let step = span.char_x_offsets[at + 1] - span.char_x_offsets[at];
-                    step < Self::ACCENT_OVER_LETTER_EM * span.font_size.max(1.0)
+                let drawn_over = |at: usize| {
+                    !placed
+                        || crate::extractors::separate_accents::is_over_the_next_letter(span, at)
                 };
                 if let (Some(combining), Some(&base)) = (combining_for(d), chars.get(i + 1)) {
                     if base.is_alphabetic() && (leading || !ascii_accent) && drawn_over(i) {
@@ -40584,13 +40580,19 @@ impl PdfDocument {
     ) -> Result<crate::structured::StructuredPage> {
         // In the row frame the structure groups lines by (see
         // `Self::visible_spans_in_rows`).
-        let page_text = self.page_text_in_rows(page_index, ReadingOrder::default())?;
+        let spans = self.spans_filtered_with_reading_order_in_rows(
+            page_index,
+            ReadingOrder::default(),
+            HashSet::new(),
+            HashSet::new(),
+        )?;
+        let media_box = self.get_page_media_box(page_index)?;
         let struct_info = self.structured_mcid_info(page_index);
         Ok(crate::structured::build_structured_page_full(
             page_index,
-            page_text.page_width,
-            page_text.page_height,
-            page_text.spans,
+            media_box.2,
+            media_box.3,
+            spans,
             column_mode,
             &struct_info,
         ))
@@ -40663,34 +40665,10 @@ impl PdfDocument {
     ) -> Result<crate::layout::PageText> {
         // Get spans with the requested reading order
         let spans = self.extract_spans_with_reading_order(page_index, reading_order)?;
-        self.page_text_of(page_index, spans)
-    }
-
-    /// [`Self::extract_page_text_with_options`] in the row frame the reading
-    /// groups by, for readers inside the library that group lines by y.
-    pub(crate) fn page_text_in_rows(
-        &self,
-        page_index: usize,
-        reading_order: ReadingOrder,
-    ) -> Result<crate::layout::PageText> {
-        let spans = self.spans_filtered_with_reading_order_in_rows(
-            page_index,
-            reading_order,
-            HashSet::new(),
-            HashSet::new(),
-        )?;
-        self.page_text_of(page_index, spans)
-    }
-
-    /// A page's text from its spans: the spans, their glyphs, and the page's
-    /// size.
-    fn page_text_of(
-        &self,
-        page_index: usize,
-        spans: Vec<crate::layout::TextSpan>,
-    ) -> Result<crate::layout::PageText> {
         // Derive chars from spans (uses char_widths for accurate positioning)
-        let chars: Vec<crate::layout::TextChar> = spans.iter().flat_map(|s| s.to_chars()).collect();
+        let count = spans.iter().map(|span| span.text.chars().count()).sum();
+        let mut chars: Vec<crate::layout::TextChar> = Vec::with_capacity(count);
+        chars.extend(spans.iter().flat_map(|span| span.to_chars()));
 
         // Get page dimensions from MediaBox
         let media_box = self.get_page_media_box(page_index)?;

@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod cost;
+pub mod form_pages;
 pub mod news_page;
 pub mod oracles;
 pub mod press_profiles;

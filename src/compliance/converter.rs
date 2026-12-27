@@ -707,7 +707,10 @@ impl PdfAConverter {
                 // sRGB intent would describe its device colours wrongly.
                 if self.config.icc_profile.is_none() {
                     use crate::compliance::colour_use::{colour_uses, Family};
-                    let (uses, _) = colour_uses(editor.source());
+                    use crate::compliance::content_use::ContentRead;
+                    use crate::compliance::resources::walk_resources_with;
+                    let walk = walk_resources_with(editor.source(), ContentRead::Drawing);
+                    let (uses, _) = colour_uses(editor.source(), &walk);
                     let cmyk = uses.iter().any(|u| u.family == Family::DeviceCmyk);
                     let rgb = uses.iter().any(|u| u.family == Family::DeviceRgb);
                     if cmyk && !rgb {
@@ -815,11 +818,11 @@ impl PdfAConverter {
         let catalog = load_catalog_for_edit(editor)?;
         let page_refs = editor.source().all_page_refs().unwrap_or_default();
         let found: Vec<(OwnerSite, Vec<Trigger>)> = {
-            let load = |r: ObjectRef| editor.current_object(r);
+            let load = |r: ObjectRef| editor.current_object_shared(r);
             actions::action_owners(&catalog, &page_refs, &load)
                 .into_iter()
                 .filter_map(|owner| {
-                    let triggers = actions::triggers_reaching(&owner.dict, "JavaScript", &load);
+                    let triggers = actions::triggers_reaching(owner.dict(), "JavaScript", &load);
                     (!triggers.is_empty()).then_some((owner.site, triggers))
                 })
                 .collect()
@@ -1013,7 +1016,7 @@ impl PdfAConverter {
         _error: &ComplianceError,
         result: &mut ConversionResult,
     ) -> Result<()> {
-        use crate::rendering::{render_page_region, RenderOptions};
+        use crate::rendering::{render_page_region, ImageFormat, RenderOptions};
 
         let page_count = editor.source_mut().page_count()?;
         let mut fixed = 0usize;
@@ -1096,17 +1099,21 @@ impl PdfAConverter {
                 }
 
                 // Render the annotation region.
-                let opts = RenderOptions::with_dpi(144);
+                // On the opaque white of the default background every pixel is
+                // opaque, so its colour is not multiplied by an alpha.
+                let mut opts = RenderOptions::with_dpi(144);
+                opts.format = ImageFormat::RawRgba8;
                 let rendered =
                     match render_page_region(editor.source(), page_idx, (x, y, w, h), &opts) {
                         Ok(r) => r,
                         Err(_) => continue,
                     };
 
-                // Decode PNG to raw RGB bytes so we can embed as a /ColorSpace /DeviceRGB image.
-                let img = match image::load_from_memory(&rendered.data) {
-                    Ok(i) => i,
-                    Err(_) => continue,
+                let Some(img) =
+                    image::RgbaImage::from_raw(rendered.width, rendered.height, rendered.data)
+                        .map(image::DynamicImage::ImageRgba8)
+                else {
+                    continue;
                 };
                 // The region comes back as the page is shown, turned by its
                 // /Rotate (Table 30); the appearance is drawn in user space,

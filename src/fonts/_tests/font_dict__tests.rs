@@ -7899,3 +7899,37 @@ fn test_the_code_memo_keeps_a_bounded_number_of_codes() {
     let last = first + 4999;
     assert_eq!(font.char_to_unicode(last), font.decode_char_fresh(last).0);
 }
+
+/// The built-in metrics of the standard fonts (Annex D) are found by the
+/// font's name, with or without a subset tag, and by no other name.
+#[test]
+fn test_the_standard_fonts_have_their_built_in_widths() {
+    let known = [
+        ("Helvetica", b'A', 667.0),
+        ("Helvetica-Bold", b'A', 722.0),
+        ("ABCDEF+Helvetica", b'A', 667.0),
+        ("Times-Roman", b'A', 722.0),
+        ("Times-BoldItalic", b'A', 667.0),
+        ("Courier", b'i', 600.0),
+        ("Courier-Oblique", b'W', 600.0),
+        ("Symbol", b'a', 631.0),
+        ("ABCDEF+SymbolMT", b'a', 631.0),
+        ("ZapfDingbats", 0x21, 974.0),
+    ];
+    // Twice: the second reading is of the table the first one made.
+    for _ in 0..2 {
+        for (name, code, width) in known {
+            assert_eq!(standard14_width(name, code), Some(width), "{name} {code}");
+        }
+    }
+    for name in [
+        "Arial",
+        "ABCDEF+TimesNewRoman",
+        "CourierNew",
+        "Garamond",
+        "",
+        "+",
+    ] {
+        assert_eq!(standard14_width(name, b'A'), None, "{name}");
+    }
+}

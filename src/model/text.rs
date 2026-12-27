@@ -765,6 +765,8 @@ impl TextSpan {
             return Vec::new();
         }
 
+        crate::work::add(crate::work::Work::SpanCharsBuilt, char_count);
+
         // Measured origins and advances when the span has them
         // ([`Self::glyph_advances`]); otherwise uniform division of the box
         // (backward compatible).

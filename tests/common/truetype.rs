@@ -104,10 +104,43 @@ fn format4(map: &[(u16, u16)]) -> Vec<u8> {
     sub
 }
 
+/// A glyph made of others: its index, and each part's glyph index and
+/// horizontal offset.
+pub type Composite<'a> = (usize, &'a [(u16, i16)]);
+
+fn composite_outline(parts: &[(u16, i16)]) -> Vec<u8> {
+    let mut g = Vec::new();
+    g.extend((-1i16).to_be_bytes()); // numberOfContours: a composite
+    g.extend([0u8; 4]); // xMin, yMin
+    g.extend(be16(1000)); // xMax
+    g.extend(be16(700)); // yMax
+    for (k, &(glyph, x)) in parts.iter().enumerate() {
+        // ARG_1_AND_2_ARE_WORDS | ARGS_ARE_XY_VALUES, then MORE_COMPONENTS.
+        let more = if k + 1 < parts.len() { 0x0020 } else { 0 };
+        g.extend(be16(0x0003 | more));
+        g.extend(be16(glyph));
+        g.extend(x.to_be_bytes());
+        g.extend(be16(0));
+    }
+    g
+}
+
 /// The font: glyph 0 should be `.notdef`.
 pub fn font(glyphs: &[Glyph], subtables: &[Subtable]) -> Vec<u8> {
+    font_with_composites(glyphs, subtables, &[])
+}
+
+/// [`font`] with the outlines of some glyphs made of others.
+pub fn font_with_composites(
+    glyphs: &[Glyph],
+    subtables: &[Subtable],
+    composites: &[Composite<'_>],
+) -> Vec<u8> {
     let n = glyphs.len() as u16;
-    let outlines: Vec<Vec<u8>> = glyphs.iter().map(|g| box_outline(g.ink)).collect();
+    let mut outlines: Vec<Vec<u8>> = glyphs.iter().map(|g| box_outline(g.ink)).collect();
+    for &(glyph, parts) in composites {
+        outlines[glyph] = composite_outline(parts);
+    }
     let mut glyf = Vec::new();
     let mut loca = Vec::new();
     for o in &outlines {

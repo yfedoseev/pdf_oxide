@@ -36,11 +36,11 @@ fn test_widget_entries_from_a_kid_widget() {
 #[test]
 fn test_inherited_entries_overlay_by_key() {
     let mut parent = Inherited::default();
-    parent.set("FT", Object::Name("Tx".to_string()));
-    parent.set("Q", Object::Integer(1));
+    parent.set("FT", Object::Name("Tx".to_string()).into());
+    parent.set("Q", Object::Integer(1).into());
     let mut child = parent.clone();
-    child.set("Q", Object::Integer(2));
-    child.set("Opt", Object::Integer(9));
+    child.set("Q", Object::Integer(2).into());
+    child.set("Opt", Object::Integer(9).into());
     assert_eq!(child.get("FT"), Some(&Object::Name("Tx".to_string())));
     assert_eq!(child.get("Q"), Some(&Object::Integer(2)));
     assert_eq!(parent.get("Q"), Some(&Object::Integer(1)));

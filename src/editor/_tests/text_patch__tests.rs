@@ -277,13 +277,13 @@ fn test_a_malformed_string_fails_only_an_edit_that_is_about_it() {
 #[test]
 fn test_a_glyph_reading_with_none_of_the_shown_codes_is_not_trusted() {
     let seen: BTreeSet<u16> = [65u16, 66].into_iter().collect();
-    let mut none = Box::new([false; 256]);
+    let mut none = [false; 256];
     none[90] = true;
-    assert!(trusted_glyph_codes(Some(none), &seen).is_none());
-    let mut some = Box::new([false; 256]);
+    assert!(trusted_glyph_codes(Some(&none), &seen).is_none());
+    let mut some = [false; 256];
     some[65] = true;
-    assert!(trusted_glyph_codes(Some(some), &seen).is_some());
+    assert!(trusted_glyph_codes(Some(&some), &seen).is_some());
     assert!(trusted_glyph_codes(None, &seen).is_none());
     let empty = BTreeSet::new();
-    assert!(trusted_glyph_codes(Some(Box::new([false; 256])), &empty).is_some());
+    assert!(trusted_glyph_codes(Some(&[false; 256]), &empty).is_some());
 }

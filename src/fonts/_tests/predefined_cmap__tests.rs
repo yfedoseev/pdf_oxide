@@ -20,8 +20,18 @@ fn test_table_118_is_complete() {
     }
     assert!(predefined_cmap("Identity-H").is_none());
     assert!(predefined_cmap("UniJIS-UTF32-H").is_none());
-    assert_eq!(wmode_of("90ms-RKSJ-V"), Some(1));
-    assert_eq!(wmode_of("90ms-RKSJ-H"), Some(0));
+}
+
+/// The writing mode is read off a CMap's name without unpacking the tables,
+/// so every table must declare the mode its name implies.
+#[test]
+fn test_each_name_implies_the_writing_mode_its_table_declares() {
+    let implied: Vec<_> = directory()
+        .iter()
+        .map(|e| (e.name, crate::fonts::font_dict::wmode_from_predefined_cmap_name(e.name)))
+        .collect();
+    let declared: Vec<_> = directory().iter().map(|e| (e.name, e.wmode)).collect();
+    assert_eq!(implied, declared);
 }
 
 /// Values read from Adobe's files: GBK-EUC-H `<20>` is CID 7716 and

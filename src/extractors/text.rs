@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+use super::separate_accents::{combining_form, is_over_the_next_letter};
+use super::trailing_spacing::TrailingSpacing;
 use crate::cache::{BoundedEntryCache, MutexExt};
 use crate::color::cmyk_to_rgb;
 use crate::config::ExtractionProfile;
@@ -1642,6 +1644,31 @@ impl InkIndex {
     }
 }
 
+/// The text of `run` from its first letter on, and how far that letter stands
+/// after the run's start, where the letter carries an accent drawn before it as
+/// a glyph of its own; the whole text and 0 otherwise. The two are composed once
+/// the runs are joined, so the gap before the run is the one before the letter.
+fn from_the_accented_letter(run: &TextSpan) -> (&str, f32) {
+    let whole = (run.text.as_str(), 0.0);
+    let mut chars = run.text.chars();
+    // Read as in a monospaced font: a backtick before a word is a quotation mark
+    // more often than an accent. A combining mark, its own combining form, goes
+    // on the letter before the run.
+    let is_accent = |c| combining_form(c, true).is_some_and(|mark| mark != c);
+    if !chars.next().is_some_and(is_accent) || !chars.as_str().starts_with(char::is_alphabetic) {
+        return whole;
+    }
+    if run.char_x_offsets.len() != run.text.chars().count() {
+        return (chars.as_str(), 0.0);
+    }
+    match run.char_x_offsets[..] {
+        [accent, letter, ..] if is_over_the_next_letter(run, 0) => {
+            (chars.as_str(), letter - accent)
+        },
+        _ => whole,
+    }
+}
+
 /// How much wider than a letter-spaced line's tracking a gap must be to be
 /// a word gap: poppler's factor for a line of one-character words.
 const LETTER_SPACED_WORD_GAP_RATIO: f32 = 1.3;
@@ -2447,6 +2474,34 @@ fn run_is_mirrored(combined: &Matrix) -> bool {
     combined.a * combined.d - combined.b * combined.c < 0.0
 }
 
+/// The widest gap inside a run that takes no space, where the font's space
+/// glyph advances by `space`: half of it, and at least a quarter em.
+fn widest_seam(space: f32, font_size: f32) -> f32 {
+    (space * 0.5).max(font_size * 0.25)
+}
+
+/// The narrowest space glyph that is a word space, in ems: a condensed face's
+/// is about a fifth. A font that declares less gives its words no measure.
+const NARROWEST_WORD_SPACE_EM: f32 = 0.2;
+
+/// The least slant that reads as italic: the distance a glyph's top leans
+/// forward for each unit of its height. The obliques of the standard fonts
+/// lean 0.21 (Helvetica, Courier: 12°), and a word processor's made-up italic
+/// about a third; less than a tenth (6°) is a skewed scan or rounding.
+const ITALIC_SLANT: f32 = 0.1;
+
+/// Whether `combined` (`T_m × CTM`) leans glyphs forward as an italic face
+/// does: its `(c, d)` row, the direction glyphs rise in, tilts towards the
+/// `(a, b)` row they advance along (ISO 32000-1:2008 §8.3.3 calls it a skew).
+/// Turning and scaling lean nothing.
+fn leans_as_italic(combined: &Matrix) -> bool {
+    let along = combined.a.hypot(combined.b);
+    let forward = (combined.a * combined.c + combined.b * combined.d) / along;
+    let rise = (combined.a * combined.d - combined.b * combined.c).abs() / along;
+    // A degenerate matrix compares false.
+    rise > 0.0 && forward >= ITALIC_SLANT * rise
+}
+
 /// The directions a run of glyphs drawn under `combined` (`T_m × CTM`)
 /// advances along and rises along on the page, each of unit length:
 /// `[ux, uy, vx, vy]`. A turned, skewed or mirrored matrix turns, skews or
@@ -2608,7 +2663,8 @@ impl TjBuffer {
             Some(f) if f.is_bold() => FontWeight::Bold,
             _ => FontWeight::Normal,
         };
-        let is_italic = cached_font.as_ref().map(|f| f.is_italic()).unwrap_or(false);
+        let is_italic =
+            cached_font.as_ref().is_some_and(|f| f.is_italic()) || leans_as_italic(&combined);
         // Invisible text (Tr 3/7, ISO 32000-1 §9.3.6) is never real visible
         // monospace content — it's an OCR text-sandwich layer sitting under
         // a scanned page image, or deliberately hidden text. Such layers
@@ -2830,6 +2886,42 @@ impl TjBuffer {
             let per_char = w_sum / chars.max(1) as f32;
             self.widths_spread = true;
             self.char_widths.extend((0..chars).map(|_| per_char));
+        }
+    }
+
+    /// The advance of the font's space glyph at `font_size`; half an em where
+    /// the run has no font or the font no such advance.
+    fn space_advance(&self, font_size: f32) -> f32 {
+        self.cached_font
+            .as_ref()
+            .map(|font| font.get_space_glyph_width() / 1000.0 * font_size)
+            .filter(|w| *w > 0.0)
+            .unwrap_or(font_size * 0.5)
+    }
+
+    /// The spacing after the run's last glyph, in text space.
+    fn trailing_spacing(&self, font_size: f32) -> TrailingSpacing {
+        if self.char_extras.len() == self.char_widths.len() {
+            TrailingSpacing::of(&self.unicode, &self.char_extras, font_size)
+        } else {
+            TrailingSpacing::default()
+        }
+    }
+
+    /// End the run at its last glyph where the next is placed `along` it, back
+    /// inside the spacing after that glyph.
+    fn end_at_the_last_glyph(&mut self, along: f32, font_size: f32) {
+        let spacing = self.trailing_spacing(font_size);
+        let gap = along - self.accumulated_width;
+        if self.wmode != 0 || spacing.gap_from_the_glyph(gap, font_size).is_none() {
+            return;
+        }
+        if let (Some(width), Some(extra)) =
+            (self.char_widths.last_mut(), self.char_extras.last_mut())
+        {
+            *width -= spacing.after_last;
+            *extra = 0.0;
+            self.accumulated_width -= spacing.after_last;
         }
     }
 
@@ -3642,6 +3734,11 @@ pub struct TextExtractor<'doc> {
     /// The spacing in the advances of the page's runs, per run that has any:
     /// read by `cut_spread_runs_at_other_glyphs` once every run exists.
     spacing_records: Vec<SpacingRecord>,
+
+    /// The spacing after the last glyph of each run that ends in some, by the
+    /// run's `TextSpan::sequence`, with the run's character count: read by the
+    /// merge, once every pass that may cut a run is done.
+    trailing_spacing: HashMap<usize, (usize, TrailingSpacing)>,
     /// History of TJ array offsets for statistical analysis
     ///
     /// Tracks TJ offset values to detect justified vs. normal text through
@@ -3765,6 +3862,12 @@ impl GrowingRun {
         self.strong_rtl = self.strong_rtl || added.chars().any(crate::text::bidi::is_strong_rtl);
     }
 
+    /// The last of the run's `count` widths is another one now: a sum of
+    /// widths before it still holds.
+    fn last_width_changed(&mut self, count: usize) {
+        self.width_prefix = self.width_prefix.filter(|&(summed, _)| summed < count);
+    }
+
     /// `widths[..end].iter().sum()` for `end >= 1`, adding only the widths
     /// past those summed last time, and the last one afresh.
     fn sum_widths(&mut self, widths: &[f32], end: usize) -> f32 {
@@ -3788,6 +3891,10 @@ impl GrowingRun {
 /// as one black — while text set apart by colour (red, blue, a mid grey
 /// against black) differs by a quarter of the range or more.
 const INK_TOLERANCE: f32 = 0.2;
+
+/// How many characters at the end of a run are looked through for the letter
+/// that tells its direction: a number or a date after a word is shorter.
+const NEUTRALS_LOOKED_THROUGH: usize = 32;
 
 /// Whether two fill colours (RGB, 0–1) are one ink for splitting runs: no
 /// channel differs by more than [`INK_TOLERANCE`]. Layout heuristic.
@@ -3900,6 +4007,7 @@ impl<'doc> TextExtractor<'doc> {
             tj_span_buffer: None, // No buffer initially
             actual_text_run_depth: None,
             spacing_records: Vec::new(),
+            trailing_spacing: HashMap::new(),
             span_sequence_counter: 0, // Initialize sequence counter
             span_fonts: Vec::new(),
             glued_span_fonts: HashMap::new(),
@@ -6134,7 +6242,12 @@ impl<'doc> TextExtractor<'doc> {
         // into a real neighbour and become impossible to separate later.
         self.drop_subresolution_spans();
 
+        self.note_trailing_spacing();
         if self.keep_stream_order {
+            let trailing = std::mem::take(&mut self.trailing_spacing);
+            for span in &mut self.spans {
+                Self::spacing_after(&trailing, span).trim_finished(span);
+            }
             self.spans.sort_by_key(|s| s.sequence);
             self.resolve_span_fonts();
             return Ok(std::mem::take(&mut self.spans));
@@ -8653,8 +8766,46 @@ impl<'doc> TextExtractor<'doc> {
         crate::layout::overdrawn::of_page(&pieces)
     }
 
+    /// Fill `trailing_spacing` from the page's spacing records.
+    fn note_trailing_spacing(&mut self) {
+        self.trailing_spacing.clear();
+        // Few runs end in spacing, and most pages have none.
+        let ending_in_spacing: HashMap<usize, &[f32]> = self
+            .spacing_records
+            .iter()
+            .filter(|r| r.extras.last().is_some_and(|&e| e > 0.0))
+            .map(|r| (r.sequence, r.extras.as_slice()))
+            .collect();
+        if ending_in_spacing.is_empty() {
+            return;
+        }
+        for span in &self.spans {
+            let Some(&extras) = ending_in_spacing.get(&span.sequence) else {
+                continue;
+            };
+            let trailing = TrailingSpacing::of(&span.text, extras, span.font_size);
+            if extras.len() == span.char_widths.len() && !trailing.is_none() {
+                self.trailing_spacing
+                    .insert(span.sequence, (extras.len(), trailing));
+            }
+        }
+    }
+
+    /// The spacing `noted` for the run `span` was made of. A piece of a run
+    /// that was cut has other characters than the run, and no note.
+    fn spacing_after(
+        noted: &HashMap<usize, (usize, TrailingSpacing)>,
+        span: &TextSpan,
+    ) -> TrailingSpacing {
+        match noted.get(&span.sequence) {
+            Some(&(chars, spacing)) if chars == span.char_widths.len() => spacing,
+            _ => TrailingSpacing::default(),
+        }
+    }
+
     /// This matches the behavior of industry-standard PDF tools.
     fn merge_adjacent_spans(&mut self) {
+        let trailing_spacing = std::mem::take(&mut self.trailing_spacing);
         // The page's direction: a right-to-left line holding a word of
         // another direction is put in reading order only on a page that
         // reads right to left.
@@ -8722,6 +8873,8 @@ impl<'doc> TextExtractor<'doc> {
         // The content-stream order of the run iterated last: the last part
         // of the current run.
         let mut previous_sequence: Option<usize> = None;
+        // The spacing after the current run's last glyph.
+        let mut trailing = TrailingSpacing::default();
         // For each span, where the next inked span after it starts: a blank's
         // box is a quarter em plus the word spacing wide, not the `TJ` move
         // it stands for, so its extent is cut short where the next ink begins
@@ -8740,6 +8893,8 @@ impl<'doc> TextExtractor<'doc> {
             let drawn_next =
                 previous_sequence.is_none_or(|p| span.sequence >= p && span.sequence - p <= 1);
             previous_sequence = Some(span.sequence);
+            let current_trailing =
+                std::mem::replace(&mut trailing, Self::spacing_after(&trailing_spacing, &span));
             if current_span.is_none() {
                 // First span — move, no clone needed
                 pieces.clear();
@@ -8810,8 +8965,19 @@ impl<'doc> TextExtractor<'doc> {
                 && !parted.get(span_idx).copied().unwrap_or(false);
 
             // Gap between end of current span and start of next span
-            let current_end_x = current.bbox.x + current.bbox.width;
-            let gap = span.bbox.x - current_end_x;
+            let mut current_end_x = current.bbox.x + current.bbox.width;
+            let mut gap = span.bbox.x - current_end_x;
+            // A run set back inside the spacing after the last glyph is as far
+            // from that glyph as it was placed; one drawn elsewhere, or on
+            // another line, leaves a run that ends at its last glyph.
+            let from_glyph = current_trailing.gap_from_the_glyph(gap, current.font_size);
+            let at_the_pen = same_line && TrailingSpacing::is_at_the_pen(gap, current.font_size);
+            if same_line && from_glyph.is_some() {
+                current_trailing.trim(&mut current);
+                run.last_width_changed(current.char_widths.len());
+                current_end_x = current.bbox.x + current.bbox.width;
+                gap = span.bbox.x - current_end_x;
+            }
             // Fallback-width correction: When the previous
             // span's font has no explicit `/Widths` array, every glyph in
             // that span reports the 500/550/600-thousandths-of-em fallback
@@ -9193,10 +9359,11 @@ impl<'doc> TextExtractor<'doc> {
                     current.text.push_str(&span.text);
                 } else {
                     let tj_offset_triggered_override = has_split_boundary;
+                    let (opening, to_its_letter) = from_the_accented_letter(&span);
                     let mut space_decision = should_insert_space_with_digit_bar(
                         &current.text,
-                        &span.text,
-                        space_gap,
+                        opening,
+                        space_gap + to_its_letter,
                         current.font_size,
                         &current.font_name,
                         &self.fonts,
@@ -9649,6 +9816,9 @@ impl<'doc> TextExtractor<'doc> {
                         );
                     }
                 }
+                if !at_the_pen && !(same_line && from_glyph.is_some()) {
+                    current_trailing.trim_finished(&mut current);
+                }
                 Self::rejoin_rtl_pieces(&mut current, &pieces, page_rtl);
                 merged.push(current);
                 pieces.clear();
@@ -9664,6 +9834,7 @@ impl<'doc> TextExtractor<'doc> {
 
         // Don't forget the last span
         if let Some(mut last) = current_span {
+            trailing.trim_finished(&mut last);
             Self::rejoin_rtl_pieces(&mut last, &pieces, page_rtl);
             merged.push(last);
         }
@@ -10093,6 +10264,11 @@ impl<'doc> TextExtractor<'doc> {
                                 {
                                     false
                                 },
+                                Some(along)
+                                    if Self::skips_a_word_gap(buffer, along, cur_font_size) =>
+                                {
+                                    false
+                                },
                                 // Same line, same transform, forward along the
                                 // run → carry the visual extent forward.
                                 Some(along) => {
@@ -10125,14 +10301,7 @@ impl<'doc> TextExtractor<'doc> {
                                         + buffer.start_matrix.b * buffer.start_matrix.b)
                                         .sqrt()
                                         .max(1e-6);
-                                    let space_pt = buffer
-                                        .cached_font
-                                        .as_ref()
-                                        .map(|font| {
-                                            font.get_space_glyph_width() / 1000.0 * cur_font_size
-                                        })
-                                        .filter(|w| *w > 0.0)
-                                        .unwrap_or(cur_font_size * 0.5);
+                                    let space_pt = buffer.space_advance(cur_font_size);
                                     // Floored at a quarter em, the same
                                     // conservative bar `should_insert_space`
                                     // falls back to when it has no font. A
@@ -10152,8 +10321,7 @@ impl<'doc> TextExtractor<'doc> {
                                     // space glyph at all, and there a quarter
                                     // em is the floor that leaves such seams
                                     // alone.
-                                    let word_space =
-                                        (space_pt * 0.5).max(cur_font_size * 0.25) * axis;
+                                    let word_space = widest_seam(space_pt, cur_font_size) * axis;
                                     // Horizontal runs only. ISO 32000-1:2008
                                     // §9.7.4.3 gives vertical writing mode an
                                     // axis convention the `(a, b)` row does not
@@ -10182,6 +10350,7 @@ impl<'doc> TextExtractor<'doc> {
                                     // `fo r`. Assigning `along` back into
                                     // `accumulated_width` then mixed the
                                     // units for every later glyph too.
+                                    buffer.end_at_the_last_glyph(along / axis, cur_font_size);
                                     let skipped = along - buffer.accumulated_width * axis;
                                     if buffer.wmode == 0
                                         && skipped > word_space
@@ -12082,8 +12251,8 @@ impl<'doc> TextExtractor<'doc> {
                                 let is_italic_space = font_name
                                     .as_ref()
                                     .and_then(|name| self.fonts.get(name))
-                                    .map(|font| font.is_italic())
-                                    .unwrap_or(false);
+                                    .is_some_and(|font| font.is_italic())
+                                    || leans_as_italic(&text_matrix.multiply(&ctm));
                                 // The font's name (§9.6.2 `/BaseFont`), as the
                                 // characters drawn in it report, not the page's
                                 // resource key for it.
@@ -12640,6 +12809,8 @@ impl<'doc> TextExtractor<'doc> {
                         break;
                     }
                 }
+                // The cut has settled where the pieces end.
+                self.trailing_spacing.remove(&s.sequence);
                 cut.push((i, cut_span_at(s, &record.extras, &cuts, trim_tail)));
             }
         }
@@ -14347,6 +14518,16 @@ impl<'doc> TextExtractor<'doc> {
                             self.current_mcid,
                             self.cached_current_font.clone(),
                         );
+                    } else if self.offset_leaves_the_run(&buffer, *offset) {
+                        // The next string is placed as a `Tm` or `Td` there
+                        // would place it, and is a run of its own.
+                        self.flush_tj_buffer(buffer)?;
+                        self.advance_position_for_offset(*offset)?;
+                        buffer = TjBuffer::new(
+                            self.state_stack.current(),
+                            self.current_mcid,
+                            self.cached_current_font.clone(),
+                        );
                     } else {
                         // Sub-threshold offset: matrix advances but the
                         // current buffer keeps accumulating, so apply
@@ -14651,8 +14832,8 @@ impl<'doc> TextExtractor<'doc> {
             .font_name
             .as_ref()
             .and_then(|name| self.fonts.get(name))
-            .map(|font| font.is_italic())
-            .unwrap_or(false);
+            .is_some_and(|font| font.is_italic())
+            || leans_as_italic(&state.text_matrix.multiply(&state.ctm));
 
         // Step 5: Create TextSpan with primary_detected flag
         let axes = run_axes(&state.text_matrix.multiply(&state.ctm));
@@ -15632,7 +15813,8 @@ impl<'doc> TextExtractor<'doc> {
             .font_name
             .as_ref()
             .and_then(|name| self.fonts.get(name));
-        let is_italic_space = space_font.map(|font| font.is_italic()).unwrap_or(false);
+        let is_italic_space = space_font.is_some_and(|font| font.is_italic())
+            || leans_as_italic(&state.text_matrix.multiply(&state.ctm));
         let font_weight_space = match space_font {
             Some(font) if font.is_bold() => FontWeight::Bold,
             _ => FontWeight::Normal,
@@ -15753,20 +15935,66 @@ impl<'doc> TextExtractor<'doc> {
     ///
     /// Returns the displacement, in text space.
     fn advance_position_for_offset(&mut self, offset: f32) -> Result<f32> {
-        let state = self.state_stack.current();
-        let font_size = state.font_size;
-        let horizontal_scaling = state.horizontal_scaling;
-        let wmode = state.text_wmode;
-
-        let tx = if wmode == 0 {
-            -offset / 1000.0 * font_size * horizontal_scaling / 100.0
-        } else {
-            -offset / 1000.0 * font_size
-        };
+        let tx = self.offset_advance(offset);
 
         self.state_stack.current_mut().advance_text_matrix(tx);
 
         Ok(tx)
+    }
+
+    /// The displacement of a `TJ` number along the writing axis, in text
+    /// space (ISO 32000-1:2008 §9.4.4).
+    fn offset_advance(&self, offset: f32) -> f32 {
+        let state = self.state_stack.current();
+        let advance = -offset / 1000.0 * state.font_size;
+        if state.text_wmode == 0 {
+            advance * state.horizontal_scaling / 100.0
+        } else {
+            advance
+        }
+    }
+
+    /// Whether the `TJ` number `offset` carries the pen back out of the run
+    /// `buffer` holds: to before the run's start, or to that start, where the
+    /// next string is drawn over the run (`redraws_from_start`).
+    ///
+    /// §9.4.4 makes the number a move of the pen like any other, so what it
+    /// moves to is no part of a run whose glyphs follow one another. Text
+    /// written right to left is set so, each glyph before the one drawn
+    /// last, and stays one run. So does an accent centred over a letter
+    /// narrower than it, which starts up to a quarter em before the letter.
+    fn offset_leaves_the_run(&self, buffer: &TjBuffer, offset: f32) -> bool {
+        // Horizontal writing goes right and vertical writing down, unless the
+        // font size turns it round.
+        let size = self.state_stack.current().font_size;
+        let forward = if buffer.wmode == 0 {
+            size.signum()
+        } else {
+            -size.signum()
+        };
+        let em = size.abs();
+        let extent = buffer.accumulated_width * forward;
+        let moved = self.offset_advance(offset) * forward;
+        let along = extent + moved;
+        // A pen that already stands before the start got there by kerns, or by
+        // a `Tc` that sets each glyph before the last: from there only a move
+        // of more than an em is one to another place.
+        let leaves = if extent > 0.0 {
+            moved < 0.0
+                && (along < -0.25 * em
+                    || (along >= 0.0 && Self::redraws_from_start(along, extent, em)))
+        } else {
+            moved < -em && along < -0.25 * em
+        };
+        // Digits and punctuation have no direction of their own.
+        leaves
+            && !buffer
+                .unicode
+                .chars()
+                .rev()
+                .take(NEUTRALS_LOOKED_THROUGH)
+                .find(|c| c.is_alphabetic())
+                .is_some_and(|c| crate::text::rtl_detector::is_rtl_text(c as u32))
     }
 
     /// Fold a sub-threshold TJ offset into the active buffer's advance record
@@ -15783,12 +16011,7 @@ impl<'doc> TextExtractor<'doc> {
         let Some(last) = buffer.char_widths.last_mut() else {
             return;
         };
-        let state = self.state_stack.current();
-        let adv = if state.text_wmode == 0 {
-            -offset / 1000.0 * state.font_size * state.horizontal_scaling / 100.0
-        } else {
-            -offset / 1000.0 * state.font_size
-        };
+        let adv = self.offset_advance(offset);
         *last += adv;
         buffer.accumulated_width += adv;
         let index = buffer.char_widths.len() - 1;
@@ -15812,6 +16035,40 @@ impl<'doc> TextExtractor<'doc> {
             (e - start.e).abs() <= ((font_size * start.a).abs() * 0.5).max(0.5)
                 && start.f - f > (font_size * start.d).abs() * 0.25
         }
+    }
+
+    /// Whether a `Tm` that lands `along` the run from its start leaves a gap
+    /// the span merge would judge a word space, short of the one the run takes
+    /// a space for by itself. It ends the run, so that the merge does judge
+    /// it: a `Td` to the same place ends it, and ISO 32000-1:2008 Table 108
+    /// gives the two operators one effect.
+    ///
+    /// Under a space glyph much narrower than a word space the merge's bar is
+    /// as narrow as the seams inside words, and the run goes on.
+    fn skips_a_word_gap(buffer: &TjBuffer, along: f32, font_size: f32) -> bool {
+        let space = buffer.space_advance(font_size);
+        if buffer.wmode != 0
+            || space < NARROWEST_WORD_SPACE_EM * font_size
+            || buffer.unicode.ends_with(char::is_whitespace)
+        {
+            return false;
+        }
+        let axis = buffer.start_matrix.a.hypot(buffer.start_matrix.b).max(1e-6);
+        let skipped = along / axis - buffer.accumulated_width;
+        let from_glyph = buffer
+            .trailing_spacing(font_size)
+            .gap_from_the_glyph(skipped, font_size);
+        let gap = from_glyph.unwrap_or(skipped);
+        // The caller measured the gap from the pen, which stands past the
+        // spacing after the last glyph.
+        let past_the_run = from_glyph.is_some_and(|gap| gap > Self::widest_gap_in_a_run(font_size));
+        past_the_run || (gap > space * 0.5 && gap <= widest_seam(space, font_size))
+    }
+
+    /// The widest gap a run goes on after, in text space: beyond it two pieces
+    /// of text belong to different columns.
+    fn widest_gap_in_a_run(font_size: f32) -> f32 {
+        (font_size * 3.0).max(30.0)
     }
 
     /// Whether a new text position `along` the run from its start (text
@@ -15928,7 +16185,7 @@ impl<'doc> TextExtractor<'doc> {
         // to decide that two pieces of text belong to different columns; a
         // displacement that wide is the same judgement made one level earlier,
         // so the two agree by construction rather than by coincidence.
-        let limit = ((font_size * 3.0).max(30.0) * axis.max(1e-6)).abs();
+        let limit = (Self::widest_gap_in_a_run(font_size) * axis.max(1e-6)).abs();
         (along - accumulated <= limit).then_some(along)
     }
 
@@ -16208,6 +16465,7 @@ impl<'doc> TextExtractor<'doc> {
             ),
             None => (FontWeight::Normal, false),
         };
+        let is_italic = is_italic || leans_as_italic(&combined);
         let (r, g, b) = fill_color_rgb;
         let color = Color::new(r, g, b);
 
@@ -16387,6 +16645,7 @@ impl<'doc> TextExtractor<'doc> {
 
             // Compose CTM and text_matrix for full transformation
             let final_matrix = text_matrix.multiply(&ctm);
+            let is_italic_char = is_italic_char || leans_as_italic(&final_matrix);
             let rotation_degrees = final_matrix.rotation_degrees();
 
             // Guard against malformed fonts

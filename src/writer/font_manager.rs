@@ -12,6 +12,7 @@
 //! - ToUnicode CMap for text extraction
 //! - Font subsetting for reduced file size
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -31,6 +32,12 @@ pub struct FontManager {
 impl FontManager {
     /// Create a new font manager with Base-14 fonts.
     pub fn new() -> Self {
+        Self::base14().clone()
+    }
+
+    /// [`Self::new`], from the tables.
+    fn build() -> Self {
+        crate::work::add(crate::work::Work::StandardFontSetups, 1);
         let mut manager = Self {
             fonts: HashMap::new(),
             next_font_id: 1,
@@ -129,7 +136,7 @@ impl FontManager {
     /// The metrics of the standard fonts, built once for the process: a
     /// measurement must not cost the tables of fourteen fonts.
     pub(crate) fn base14() -> &'static Self {
-        static BASE_14: LazyLock<FontManager> = LazyLock::new(FontManager::new);
+        static BASE_14: LazyLock<FontManager> = LazyLock::new(FontManager::build);
         &BASE_14
     }
 
@@ -403,21 +410,22 @@ fn get_base14_widths(name: &str) -> Box<[f32; 256]> {
 /// Text layout helper for calculating text positioning.
 #[derive(Debug)]
 pub struct TextLayout {
-    /// Font manager reference
-    font_manager: FontManager,
+    font_manager: Cow<'static, FontManager>,
 }
 
 impl TextLayout {
     /// Create a new text layout helper.
     pub fn new() -> Self {
         Self {
-            font_manager: FontManager::new(),
+            font_manager: Cow::Borrowed(FontManager::base14()),
         }
     }
 
     /// Create with a specific font manager.
     pub fn with_font_manager(font_manager: FontManager) -> Self {
-        Self { font_manager }
+        Self {
+            font_manager: Cow::Owned(font_manager),
+        }
     }
 
     /// Calculate wrapped lines for text within a given width.
