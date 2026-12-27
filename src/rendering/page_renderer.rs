@@ -6348,24 +6348,7 @@ impl PageRenderer {
         );
 
         if let Some(shader) = gradient {
-            let mut paint = tiny_skia::Paint::default();
-            paint.shader = shader;
-            paint.anti_alias = true;
-            // §11.3.5: `sh` composites with the current blend mode.
-            paint.blend_mode = crate::rendering::pdf_blend_mode_to_skia(&gs.blend_mode);
-
-            // Fill entire pixmap with gradient (clipped by clip_mask)
-            let rect =
-                tiny_skia::Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32)
-                    .unwrap();
-            let path = PathBuilder::from_rect(rect);
-            pixmap.fill_path(
-                &path,
-                &paint,
-                tiny_skia::FillRule::Winding,
-                Transform::identity(),
-                effective_clip,
-            );
+            paint_gradient(pixmap, shader, &gs.blend_mode, effective_clip);
             log::debug!(
                 "Rendered axial gradient from ({:.1},{:.1}) to ({:.1},{:.1}) in shading space",
                 p0.x,
@@ -6511,22 +6494,7 @@ impl PageRenderer {
         );
 
         if let Some(shader) = gradient {
-            let mut paint = tiny_skia::Paint::default();
-            paint.shader = shader;
-            paint.anti_alias = true;
-            // §11.3.5: `sh` composites with the current blend mode.
-            paint.blend_mode = crate::rendering::pdf_blend_mode_to_skia(&gs.blend_mode);
-            let rect =
-                tiny_skia::Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32)
-                    .unwrap();
-            let path = PathBuilder::from_rect(rect);
-            pixmap.fill_path(
-                &path,
-                &paint,
-                tiny_skia::FillRule::Winding,
-                Transform::identity(),
-                clip_mask,
-            );
+            paint_gradient(pixmap, shader, &gs.blend_mode, clip_mask);
             log::debug!(
                 "Rendered radial gradient from ({:.1},{:.1}) r={:.1} to ({:.1},{:.1}) r={:.1}",
                 center0.x,
@@ -14325,21 +14293,17 @@ enum PatternShape<'a> {
 /// `(x0, y0, x1, y1)` with the maxima exclusive. `None` when nothing is
 /// covered at all.
 fn mask_coverage_bounds(mask: &tiny_skia::Mask, width: u32) -> Option<(f32, f32, f32, f32)> {
-    let data = mask.data();
-    if width == 0 {
-        return None;
-    }
-    let w = width as usize;
-    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
-    for (i, &v) in data.iter().enumerate() {
-        if v == 0 {
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+    let rows = mask.data().chunks_exact((width as usize).max(1));
+    for (y, row) in rows.enumerate() {
+        let Some(first) = row.iter().position(|&v| v != 0) else {
             continue;
-        }
-        let (x, y) = (i % w, i / w);
-        x0 = x0.min(x);
+        };
+        let last = row.iter().rposition(|&v| v != 0).unwrap_or(first);
+        x0 = x0.min(first);
+        x1 = x1.max(last + 1);
         y0 = y0.min(y);
-        x1 = x1.max(x + 1);
-        y1 = y1.max(y + 1);
+        y1 = y + 1;
     }
     if x0 == usize::MAX {
         return None;
@@ -14469,11 +14433,23 @@ fn shading_gradient_stops(
 }
 
 /// The resolved `(position, RGBA)` stops. A single stop is the colour at every
-/// point, and is spread over the whole domain; none gives None.
+/// point, and is spread over the whole domain; none gives None. Table 80: "If
+/// the value returned by the function for a given colour component is out of
+/// range, it shall be adjusted to the nearest valid value", and a value that
+/// is no number is 0.
 fn shading_ramp(
     resolved: Option<Vec<(f32, (f32, f32, f32, f32))>>,
 ) -> Option<Vec<(f32, (f32, f32, f32, f32))>> {
     let mut stops = resolved?;
+    for (_, (r, g, b, a)) in &mut stops {
+        for component in [r, g, b, a] {
+            *component = if component.is_nan() {
+                0.0
+            } else {
+                component.clamp(0.0, 1.0)
+            };
+        }
+    }
     if let [(_, colour)] = stops.as_slice() {
         let colour = *colour;
         stops = vec![(0.0, colour), (1.0, colour)];
@@ -14498,9 +14474,97 @@ fn shading_unpainted_reason(
     }
 }
 
+/// Paint `pixmap` with a gradient (§11.3.5: in the current blend mode) where
+/// `clip` lets it through. The shader works out every pixel it is given, so
+/// it is given the clip's own extent and not the page.
+fn paint_gradient(
+    pixmap: &mut Pixmap,
+    shader: tiny_skia::Shader<'_>,
+    blend_mode: &str,
+    clip: Option<&tiny_skia::Mask>,
+) {
+    let extent = match clip {
+        Some(clip) => mask_coverage_bounds(clip, pixmap.width()),
+        None => Some((0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32)),
+    };
+    let Some(rect) = extent.and_then(|(x0, y0, x1, y1)| tiny_skia::Rect::from_ltrb(x0, y0, x1, y1))
+    else {
+        return;
+    };
+    crate::work::add(crate::work::Work::GradientPixels, (rect.width() * rect.height()) as usize);
+    let paint = tiny_skia::Paint {
+        shader,
+        anti_alias: true,
+        blend_mode: crate::rendering::pdf_blend_mode_to_skia(blend_mode),
+        ..Default::default()
+    };
+    pixmap.fill_path(
+        &PathBuilder::from_rect(rect),
+        &paint,
+        tiny_skia::FillRule::Winding,
+        Transform::identity(),
+        clip,
+    );
+}
+
+/// How far a colour of a ramp may lie from the straight line between the
+/// stops kept around it: an eighth of a step of an 8-bit colour component.
+const STOP_TOLERANCE: f32 = 1.0 / 2048.0;
+
+/// The stops of `ramp` that a gradient needs: a stop on the straight line
+/// between its neighbours says nothing the shader would not work out, and the
+/// shader looks through all the stops at every pixel. Two stops at one place,
+/// a hard edge, are both kept.
+fn needed_stops(ramp: Vec<(f32, (f32, f32, f32, f32))>) -> Vec<(f32, (f32, f32, f32, f32))> {
+    let components = |(r, g, b, a): (f32, f32, f32, f32)| [r, g, b, a];
+    let any_slope = [(f32::NEG_INFINITY, f32::INFINITY); 4];
+    let Some(&first) = ramp.first() else {
+        return ramp;
+    };
+    let mut needed = vec![first];
+    // The line runs from `start`, and to `end` once it has met a stop.
+    // `slopes` are, for each component, those that pass every stop met within
+    // tolerance.
+    let (mut start, mut end, mut slopes) = (first, None, any_slope);
+    for &stop in &ramp[1..] {
+        loop {
+            let run = stop.0 - start.0;
+            let (from, to) = (components(start.1), components(stop.1));
+            let is_on_the_line = run > 0.0
+                && (0..4).all(|k| {
+                    let slope = (to[k] - from[k]) / run;
+                    slopes[k].0 <= slope && slope <= slopes[k].1
+                });
+            if is_on_the_line {
+                for (k, (least, most)) in slopes.iter_mut().enumerate() {
+                    *least = least.max((to[k] - STOP_TOLERANCE - from[k]) / run);
+                    *most = most.min((to[k] + STOP_TOLERANCE - from[k]) / run);
+                }
+                end = Some(stop);
+                break;
+            }
+            // The next line starts where this one ends, and is tried for
+            // `stop` in turn. One that has met no stop is given up: `stop`
+            // stands where it starts.
+            let met = end.take();
+            start = met.unwrap_or(stop);
+            slopes = any_slope;
+            needed.push(start);
+            if met.is_none() {
+                break;
+            }
+        }
+    }
+    needed.extend(end);
+    needed
+}
+
 /// `ramp` as tiny-skia gradient stops.
 fn shading_stops(ramp: Vec<(f32, (f32, f32, f32, f32))>) -> Vec<tiny_skia::GradientStop> {
-    ramp.into_iter()
+    let needed = needed_stops(ramp);
+    crate::work::add(crate::work::Work::GradientStops, needed.len());
+    needed
+        .into_iter()
         .map(|(t, (r, g, b, a))| {
             tiny_skia::GradientStop::new(
                 t,

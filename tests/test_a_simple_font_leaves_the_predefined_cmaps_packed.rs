@@ -1,15 +1,16 @@
 //! Only a font that maps its codes through a predefined CMap unpacks the
 //! tables of the predefined CMaps (ISO 32000-1:2008 §9.7.5.2).
 //!
-//! The writing mode of every font's encoding was looked up in them, so the
-//! first page of a process paid for tables most documents never use. The test
+//! The writing mode of every font's encoding was looked up in them, and so was
+//! `Identity-H`, which has no table, so the first page of a process paid for
+//! tables most documents never use. The test
 //! is alone in its file: the tables are unpacked once in a process.
 
 #![cfg(feature = "test-support")]
 
 mod common;
 
-use common::raw_pdf::{one_page, HELVETICA};
+use common::raw_pdf::{one_page, stream_body, HELVETICA};
 use pdf_oxide::work::{count, reset, Work};
 use pdf_oxide::PdfDocument;
 
@@ -34,6 +35,13 @@ fn test_the_tables_are_unpacked_for_the_first_font_that_uses_them() {
         "<< /Type /Font /Subtype /TrueType /BaseFont /Arial /Encoding /WinAnsiEncoding >>";
     assert_eq!(read("(Hello)", HELVETICA, vec![]), ("Hello".to_string(), 0));
     assert_eq!(read("(Hello)", win_ansi, vec![]), ("Hello".to_string(), 0));
+
+    let identity = "<< /Type /Font /Subtype /Type0 /BaseFont /Song /Encoding /Identity-H \
+                    /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>";
+    let own = b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Song \
+                /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>";
+    let to_unicode = stream_body("", b"1 beginbfchar <0041> <0042> endbfchar");
+    assert_eq!(read("<0041>", identity, vec![own.to_vec(), to_unicode]), ("B".to_string(), 0));
 
     let composite = "<< /Type /Font /Subtype /Type0 /BaseFont /Song /Encoding /GBK-EUC-H \
                      /DescendantFonts [6 0 R] >>";

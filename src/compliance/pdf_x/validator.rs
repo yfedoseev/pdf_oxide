@@ -781,12 +781,11 @@ impl PdfXValidator {
         }
         let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
         for scope in &walk.scopes {
-            let fonts = match scope.resources.get("Font") {
-                Some(Object::Reference(r)) => document.load_object(*r).ok(),
-                Some(other) => Some(other.clone()),
-                None => None,
+            let Some(fonts) = scope.resources.get("Font") else {
+                continue;
             };
-            let Some(Object::Dictionary(fonts)) = fonts else {
+            let fonts = document.resolve_shared(fonts).ok();
+            let Some(Object::Dictionary(fonts)) = fonts.as_deref() else {
                 continue;
             };
             // Sorted by resource name so the emitted error order is stable.
@@ -859,26 +858,19 @@ impl PdfXValidator {
     ) -> Result<()> {
         let page_count = document.page_count()?;
         for page_num in 0..page_count {
-            if let Ok(page_dict) = self.get_page_dict(document, page_num) {
-                let annots = match page_dict.get("Annots") {
-                    Some(Object::Array(arr)) => arr.clone(),
-                    Some(Object::Reference(r)) => match document.load_object(*r)? {
-                        Object::Array(arr) => arr,
-                        _ => continue,
-                    },
-                    _ => continue,
+            let page = document.page_object(page_num).ok();
+            if let Some(Object::Dictionary(page_dict)) = page.as_deref() {
+                let Some(annots) = page_dict.get("Annots") else {
+                    continue;
                 };
+                let annots = document.resolve_shared(annots)?;
 
-                for annot_obj in annots {
+                for annot_obj in annots.as_array().into_iter().flatten() {
                     result.stats.annotations_checked += 1;
 
-                    let annot = match annot_obj {
-                        Object::Dictionary(d) => d,
-                        Object::Reference(r) => match document.load_object(r)? {
-                            Object::Dictionary(d) => d,
-                            _ => continue,
-                        },
-                        _ => continue,
+                    let annot = document.resolve_shared(annot_obj)?;
+                    let Object::Dictionary(annot) = &*annot else {
+                        continue;
                     };
 
                     // Check annotation subtype

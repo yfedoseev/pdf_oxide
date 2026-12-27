@@ -609,7 +609,27 @@ pub fn redact_content_stream(
     opts: &RedactionOptions,
     fonts: &dyn FontMetrics,
 ) -> Result<(Vec<u8>, RedactionReport)> {
-    redact_content_stream_with_marks(content, regions, opts, fonts).map(|(b, r, _)| (b, r))
+    let redacted = redact_content(content, regions, opts, fonts)?;
+    Ok((covered(&redacted.content, &redacted.covers), redacted.report))
+}
+
+/// The content stream that shows `content` with `covers` drawn over it.
+///
+/// Content may leave a changed coordinate system behind, such as one turned
+/// upside down by a `cm` that no `Q` ends. The covers are placed on the page as
+/// it was at the start of the stream, which the pair of `q` and `Q` restores.
+pub(crate) fn covered(content: &[u8], covers: &[u8]) -> Vec<u8> {
+    [&b"q\n"[..], content, b"Q\n", covers].concat()
+}
+
+/// A content stream with its redacted regions wiped.
+pub(crate) struct RedactedContent {
+    /// The operators that are left, each on lines of its own.
+    pub content: Vec<u8>,
+    /// The operators that fill the regions, to join by [`covered`].
+    pub covers: Vec<u8>,
+    pub report: RedactionReport,
+    pub marks: TouchedMarks,
 }
 
 /// The marked content a redaction reached, for the caller to scrub outside
@@ -625,13 +645,14 @@ pub(crate) struct TouchedMarks {
     pub objects: Vec<u32>,
 }
 
-/// As [`redact_content_stream`], also returning the marked content it reached.
-pub(crate) fn redact_content_stream_with_marks(
+/// As [`redact_content_stream`], with what covers the regions apart, and the
+/// marked content it reached.
+pub(crate) fn redact_content(
     content: &[u8],
     regions: &RegionSet,
     opts: &RedactionOptions,
     fonts: &dyn FontMetrics,
-) -> Result<(Vec<u8>, RedactionReport, TouchedMarks)> {
+) -> Result<RedactedContent> {
     refuse_unreadable(content)?;
     let mut ops = parse_content_stream(content)?;
     if ops.len() >= effective_max_operators() {
@@ -669,26 +690,16 @@ pub(crate) fn redact_content_stream_with_marks(
         return Err(Error::Unsupported(unwiped.describe()));
     }
 
-    // Wrap the pruned body in its own outer q/Q. A content stream is under
-    // no obligation to leave the CTM at identity at end-of-stream (a
-    // trailing, unmatched `cm` — e.g. a Y-flip with no closing `Q` — is
-    // legal and common). Without this wrapper the overlay ops below, which
-    // draw in the region's absolute page-space coordinates, would inherit
-    // whatever CTM the pruned content left active and land in the wrong
-    // place. `q` at the very start of the stream saves the stream's
-    // original (identity) CTM; the matching `Q` restores it before any
-    // overlay is drawn, regardless of what the pruned operators did to the
-    // CTM in between. Same fix shape qpdf uses for the identical hazard.
     let mut body = Vec::with_capacity(content.len());
-    body.extend_from_slice(b"q\n");
     for op in &te.operators {
         serialize_operator(&mut body, op);
     }
-    body.extend_from_slice(b"Q\n");
 
-    for region in &regions.regions {
-        body.extend_from_slice(&region_overlay_ops(region, opts));
-    }
+    let covers = regions
+        .regions
+        .iter()
+        .flat_map(|region| region_overlay_ops(region, opts))
+        .collect();
 
     let report = RedactionReport {
         regions: regions.len(),
@@ -706,7 +717,12 @@ pub(crate) fn redact_content_stream_with_marks(
         property_names: te.touched_property_names,
         objects: Vec::new(),
     };
-    Ok((body, report, marks))
+    Ok(RedactedContent {
+        content: body,
+        covers,
+        report,
+        marks,
+    })
 }
 
 /// Refuse content that cannot be read without a guess (§7.8.2). The parser goes

@@ -54,7 +54,8 @@ pub enum Work {
     /// Obstacles the column search reads to pivot a candidate and to split
     /// it.
     CoverObstacleReads,
-    /// Candidates the column search examines.
+    /// Boxes the column search examines: with an index, not one whose answer
+    /// it still has.
     CoverCandidates,
     /// Path points transformed to page space to bound a possible clip.
     ClipPointTransforms,
@@ -212,10 +213,20 @@ pub enum Work {
     ContentStreamParses,
     /// Drawn pages encoded as PNG.
     PngsEncoded,
+    /// Searches of a page for the separators of its columns.
+    SeparatorSearches,
+    /// Pairs of blocks asked whether one is the strip of labels, or of
+    /// notes, of the other.
+    StripPairs,
+    /// Pixels a gradient shader is asked to work out.
+    GradientPixels,
+    /// Stops given to a gradient shader, which looks through them at every
+    /// pixel.
+    GradientStops,
 }
 
 #[cfg(any(test, feature = "test-support"))]
-const KINDS: usize = 84;
+const KINDS: usize = 88;
 
 #[cfg(any(test, feature = "test-support"))]
 fn slot(w: Work) -> usize {

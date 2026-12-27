@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::types::{PdfXLevel, XComplianceError, XErrorCode, XValidationResult};
 use crate::compliance::object_rules;
-use crate::compliance::resources::{resolve_dict, ResourceWalk};
+use crate::compliance::resources::{resolve_dict, ResourceWalk, SharedDict};
 use crate::document::PdfDocument;
 use crate::error::Result;
 use crate::object::{Object, ObjectRef};
@@ -669,7 +669,8 @@ fn check_external_streams(document: &PdfDocument, result: &mut XValidationResult
     // the trailer's /Size, which the file states and may inflate.
     let mut external = Vec::new();
     for id in document.every_object_id() {
-        if let Ok(Object::Stream { dict, .. }) = document.load_object(ObjectRef::new(id, 0)) {
+        let object = document.load_object_shared(ObjectRef::new(id, 0));
+        if let Ok(Object::Stream { dict, .. }) = object.as_deref() {
             if ["F", "FFilter", "FDecodeParms"]
                 .iter()
                 .any(|k| dict.contains_key(*k))
@@ -742,7 +743,8 @@ fn check_pages_and_annotations(
     result: &mut XValidationResult,
 ) -> Result<()> {
     for page in 0..document.page_count()? {
-        let Ok(Object::Dictionary(dict)) = document.get_page(page) else {
+        let page_object = document.page_object(page);
+        let Ok(Object::Dictionary(dict)) = page_object.as_deref() else {
             continue;
         };
         if dict.contains_key("SeparationInfo") {
@@ -758,7 +760,7 @@ fn check_pages_and_annotations(
         else {
             continue;
         };
-        let resolved: Vec<Dict> = annots
+        let resolved: Vec<SharedDict> = annots
             .iter()
             .filter_map(|a| resolve_dict(document, a))
             .collect();

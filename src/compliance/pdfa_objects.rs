@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::object_rules::{self, FontUse};
-use super::resources::{resolve_dict, ResourceWalk};
+use super::resources::{resolve_dict, ResourceWalk, SharedDict};
 use super::types::{ComplianceError, ErrorCode, PdfALevel, PdfAPart, ValidationResult};
 use crate::document::PdfDocument;
 use crate::error::Result;
@@ -145,7 +145,7 @@ fn check_tables(font: &FontUse, level: PdfALevel, result: &mut ValidationResult)
     let Some((key, stream)) = &font.program else {
         return;
     };
-    let subtype3 = match stream {
+    let subtype3 = match &**stream {
         Object::Stream { dict, .. } => dict.get("Subtype").and_then(Object::as_name),
         _ => None,
     };
@@ -723,7 +723,7 @@ fn check_image(x: &object_rules::XObjectUse, level: PdfALevel, result: &mut Vali
     }
     if jpx && !part1(level) {
         // The stream's own data, undecoded: JPXDecode is the data's format.
-        let Object::Stream { data, .. } = &x.stream else {
+        let Object::Stream { data, .. } = &*x.stream else {
             return;
         };
         // Data whose JP2 header this reader cannot take (a bare codestream,
@@ -1013,7 +1013,8 @@ pub fn validate_af_relationships(
         }
     }
     // The /AF arrays.
-    let mut owners: Vec<(String, Dict)> = vec![("the catalog".to_string(), catalog.clone())];
+    let mut owners: Vec<(String, SharedDict)> =
+        vec![("the catalog".to_string(), catalog.clone().into())];
     for (i, r) in document
         .all_page_refs()
         .unwrap_or_default()

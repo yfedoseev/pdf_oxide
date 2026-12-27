@@ -829,7 +829,7 @@ fn test_resolve_object_direct() {
         PdfDocument::from_bytes(pdf).unwrap()
     };
     let result = resolve_object(&doc, &obj).unwrap();
-    assert_eq!(result, Object::Integer(42));
+    assert_eq!(*result, Object::Integer(42));
 }
 
 fn minimal_test_doc() -> PdfDocument {

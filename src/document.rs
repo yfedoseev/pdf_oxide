@@ -7207,6 +7207,21 @@ impl PdfDocument {
         Ok(())
     }
 
+    /// Whether an update of the file deleted the object `obj_ref` names.
+    ///
+    /// A free entry holds the generation the number takes next (§7.5.4). When a
+    /// later revision freed an object an earlier one had in use, and that next
+    /// generation is past the one referenced, a reference to it is a reference
+    /// to the null object (§7.3.10): its body left in the earlier revision is
+    /// not to be read back.
+    fn was_deleted(&self, obj_ref: ObjectRef) -> bool {
+        self.xref.freed_by_update(obj_ref.id)
+            && self
+                .xref
+                .get(obj_ref.id)
+                .is_some_and(|entry| !entry.in_use && entry.generation > obj_ref.gen)
+    }
+
     /// Whether `obj_ref`, which could not be loaded, names an object the file
     /// does not hold, which makes it null (§7.3.10): the table has no place
     /// for it, or offset 0, where the file header stands, and no object of
@@ -7404,6 +7419,15 @@ impl PdfDocument {
                             .entry(obj_num)
                             .or_insert((*stream_obj_num, *offset));
                     },
+                    // One an update deleted stays null. The object of a stream
+                    // has generation 0, so its free entry has 1 (§7.5.4). A
+                    // table that has 65535 is taken for one that wrongly marks
+                    // live objects free, and the object is read.
+                    _ if self.was_deleted(ObjectRef::new(obj_num, 0))
+                        && self
+                            .xref
+                            .get(obj_num)
+                            .is_some_and(|entry| entry.generation != u16::MAX) => {},
                     Some(Object::Null) | None => {
                         // Pinned when the table does not list it: such an
                         // object lives only here, so an eviction would turn
@@ -7674,15 +7698,19 @@ impl PdfDocument {
 
         // Check if object is in use
         if !entry.in_use {
-            // A free entry holds the generation the number takes next
-            // (§7.5.4). When a later revision freed an object an earlier one
-            // had in use, and that next generation is past the one
-            // referenced, the object is deleted, and a reference to it is a
-            // reference to the null object (§7.3.10) — its body left in the
-            // earlier revision is not to be read back. A free entry with no
-            // in-use one behind it may be a corrupt table's — some mark live
-            // objects `65535 f` — and is recovered below.
-            if entry.generation > obj_ref.gen && self.xref.freed_by_update(obj_ref.id) {
+            // A free entry with no in-use one behind it may be a corrupt
+            // table's — some mark live objects `65535 f` — and is recovered
+            // below.
+            if self.was_deleted(obj_ref) {
+                // Of an object of a stream, 65535 may be a faulty table's too:
+                // the search of the object streams takes it for that, and what
+                // a reference reads must not depend on who had them searched.
+                if entry.generation == u16::MAX {
+                    self.recover_from_object_streams();
+                    if let Some(object) = self.object_cache.lock_or_recover().get(&obj_ref) {
+                        return Ok(std::sync::Arc::clone(object));
+                    }
+                }
                 log::debug!(
                     "Object {} {} was freed (next generation {}); reading it as null",
                     obj_ref.id,
@@ -13846,6 +13874,7 @@ impl PdfDocument {
                 }
             })
         };
+        let obstacles = crate::layout::whitespace_cover::PageObstacles::new(&drawn);
         // Struct-tree-scope `/ActualText` is applied per branch below
         // — the structure-order assembler handles it natively via the
         // per-page action map, and the geometric branch applies the
@@ -14563,10 +14592,11 @@ impl PdfDocument {
                     spans.iter().chain(table_owned.iter()).cloned().collect()
                 })
             };
-            let topological = Self::block_order_and_regions_with(&spans, &drawn)
+            let topological = Self::block_order_and_regions_with(&spans, &obstacles)
                 .map(|(order, _)| order)
                 .filter(|_| {
-                    table_owned.is_empty() || Self::block_order_decides(page_with_tables(), &drawn)
+                    table_owned.is_empty()
+                        || Self::block_order_decides(page_with_tables(), &obstacles)
                 });
             // Whether the page's column signal is its tables' own — asked by
             // the gutter search and again by the single-column branch, of the
@@ -34627,18 +34657,21 @@ impl PdfDocument {
         spans: &[crate::layout::TextSpan],
         drawn: &[crate::layout::whitespace_cover::Bx],
     ) -> Option<(Vec<crate::layout::TextSpan>, bool)> {
-        Self::block_order_and_regions_with(spans, &|| drawn)
+        Self::block_order_and_regions_with(
+            spans,
+            &crate::layout::whitespace_cover::PageObstacles::new(&|| drawn),
+        )
     }
 
     /// [`Self::block_order_and_regions`] for a caller that has not measured the
-    /// page's rules and figures: `drawn` is asked for only once the runs are
+    /// page's rules and figures: `obstacles` asks for them only once the runs are
     /// found to be worth ordering by regions, so a page of a few runs, or a
     /// table of figures, is not set against its drawing at all.
-    fn block_order_and_regions_with<'d>(
+    fn block_order_and_regions_with(
         spans: &[crate::layout::TextSpan],
-        drawn: &dyn Fn() -> &'d [crate::layout::whitespace_cover::Bx],
+        obstacles: &crate::layout::whitespace_cover::PageObstacles<'_, '_>,
     ) -> Option<(Vec<crate::layout::TextSpan>, bool)> {
-        Self::block_order_in_mode(spans, drawn, BlockOrderMode::Full)
+        Self::block_order_in_mode(spans, obstacles, BlockOrderMode::Full)
     }
 
     /// Whether [`Self::block_order_and_regions_with`] would give an order:
@@ -34646,19 +34679,19 @@ impl PdfDocument {
     /// side-by-side gate the order always holds every run (its blocks are a
     /// partition of them, and a block a cycle leaves unreleased is appended
     /// in seed order), so the answer is the gate's.
-    fn block_order_decides<'d>(
+    fn block_order_decides(
         spans: &[crate::layout::TextSpan],
-        drawn: &dyn Fn() -> &'d [crate::layout::whitespace_cover::Bx],
+        obstacles: &crate::layout::whitespace_cover::PageObstacles<'_, '_>,
     ) -> bool {
-        Self::block_order_in_mode(spans, drawn, BlockOrderMode::Decide).is_some()
+        Self::block_order_in_mode(spans, obstacles, BlockOrderMode::Decide).is_some()
     }
 
     /// The block order of `spans`, or in `Decide` mode only whether there is
     /// one: the stamp lift and the ink measure as for the order, and the
     /// order not built past the side-by-side gate.
-    fn block_order_in_mode<'d>(
+    fn block_order_in_mode(
         spans: &[crate::layout::TextSpan],
-        drawn: &dyn Fn() -> &'d [crate::layout::whitespace_cover::Bx],
+        obstacles: &crate::layout::whitespace_cover::PageObstacles<'_, '_>,
         mode: BlockOrderMode,
     ) -> Option<(Vec<crate::layout::TextSpan>, bool)> {
         // A stamp up the margin is read after the page, as on the text
@@ -34667,7 +34700,7 @@ impl PdfDocument {
             let mut upright = spans.to_vec();
             let stamps = Self::lift_rotated_margin_runs(&mut upright);
             if !stamps.is_empty() {
-                let (mut order, regions) = Self::block_order_in_mode(&upright, drawn, mode)?;
+                let (mut order, regions) = Self::block_order_in_mode(&upright, obstacles, mode)?;
                 if mode == BlockOrderMode::Full {
                     order.extend(stamps);
                 }
@@ -34682,9 +34715,9 @@ impl PdfDocument {
         // are read out as they were. A run of spaces alone has no last glyph
         // and keeps its box.
         if let Some(inked) = Self::runs_measured_to_their_ink(spans) {
-            return Self::block_order_and_regions_of(&inked, spans, drawn, mode);
+            return Self::block_order_and_regions_of(&inked, spans, obstacles, mode);
         }
-        Self::block_order_and_regions_of(spans, spans, drawn, mode)
+        Self::block_order_and_regions_of(spans, spans, obstacles, mode)
     }
 
     /// The runs as the block order measures them: a run ending on a
@@ -34715,15 +34748,16 @@ impl PdfDocument {
     /// out first, as `block_order_in_mode` does), else measured and taken up
     /// to the side-by-side gate, to be finished on the same runs or dropped
     /// for an order of changed ones.
-    fn block_order_early<'a, 'd: 'a>(
+    fn block_order_early<'a>(
         spans: &[crate::layout::TextSpan],
-        drawn: &'a dyn Fn() -> &'d [crate::layout::whitespace_cover::Bx],
+        obstacles: &'a crate::layout::whitespace_cover::PageObstacles<'_, '_>,
     ) -> EarlyBlockOrder<'a> {
         if spans.iter().any(|s| s.rotation_degrees != 0.0) {
-            return EarlyBlockOrder::Built(Self::block_order_and_regions_with(spans, drawn));
+            return EarlyBlockOrder::Built(Self::block_order_and_regions_with(spans, obstacles));
         }
         let inked = Self::runs_measured_to_their_ink(spans);
-        let staged = Self::block_order_staged_with(inked.as_deref().unwrap_or(spans), drawn, true);
+        let staged =
+            Self::block_order_staged_with(inked.as_deref().unwrap_or(spans), obstacles, true);
         EarlyBlockOrder::Staged { inked, staged }
     }
 
@@ -34792,17 +34826,17 @@ impl PdfDocument {
     /// [`Self::block_order_and_regions_with`] on runs whose boxes are
     /// measured as the order needs them, reading out `originals`, the runs
     /// as they were, one for one.
-    fn block_order_and_regions_of<'d>(
+    fn block_order_and_regions_of(
         spans: &[crate::layout::TextSpan],
         originals: &[crate::layout::TextSpan],
-        drawn: &dyn Fn() -> &'d [crate::layout::whitespace_cover::Bx],
+        obstacles: &crate::layout::whitespace_cover::PageObstacles<'_, '_>,
         mode: BlockOrderMode,
     ) -> Option<(Vec<crate::layout::TextSpan>, bool)> {
         // Asked with the page's tables in (`Decide`), the runs have passed
         // the table-of-figures gate without them: the tables' own figures
         // are read as tables, and do not make the page one.
         let (_, finish) =
-            Self::block_order_staged_with(spans, drawn, mode == BlockOrderMode::Full)?;
+            Self::block_order_staged_with(spans, obstacles, mode == BlockOrderMode::Full)?;
         match mode {
             // Past the gate the order holds every run (`finish`): the answer.
             BlockOrderMode::Decide => Some((Vec::new(), false)),
@@ -34997,7 +35031,18 @@ impl PdfDocument {
             }
             recurring
         };
+        // What the block says of itself, asked once and not for every block
+        // it may stand beside: it has the lines of a strip, each as short as
+        // a label.
+        let may_be_strip = |li: usize| -> bool {
+            let l = &shapes[li];
+            (l.lines.len() >= MIN_STRIP_LINES || recurring_key[li])
+                && l.lines
+                    .iter()
+                    .all(|&(_, a, b, em)| b - a <= LABEL_MAX_EM * em)
+        };
         let strip_of = |li: usize, ri: usize| -> bool {
+            crate::work::add(crate::work::Work::StripPairs, 1);
             let (l, r) = (&shapes[li], &shapes[ri]);
             // Where the labelled lines start. A list's wider keys (`10.` under
             // `9.`) may stand in the block of their entries, which then starts
@@ -35014,11 +35059,7 @@ impl PdfDocument {
             let gap = start - l.x1;
             if !(gap >= 0.0
                 && gap <= STRIP_GAP_MAX_EM * l.em
-                && ((l.x1 - l.x0) * 2.0 <= r.x1 - r.x0 || paired_at_one_gap(l, r))
-                && (l.lines.len() >= MIN_STRIP_LINES || recurring_key[li])
-                && l.lines
-                    .iter()
-                    .all(|&(_, a, b, em)| b - a <= LABEL_MAX_EM * em))
+                && ((l.x1 - l.x0) * 2.0 <= r.x1 - r.x0 || paired_at_one_gap(l, r)))
             {
                 return false;
             }
@@ -35064,6 +35105,9 @@ impl PdfDocument {
         // The nearest block to its right that a block labels.
         let mut into: Vec<Option<usize>> = (0..blocks.len())
             .map(|li| {
+                if !may_be_strip(li) {
+                    return None;
+                }
                 (0..blocks.len())
                     .filter(|&ri| ri != li && strip_of(li, ri))
                     .min_by(|&a, &b| safe_float_cmp(shapes[a].x0, shapes[b].x0))
@@ -35133,18 +35177,9 @@ impl PdfDocument {
                 && (middle(&mut fill) <= RAGGED_MAX_FILL || least >= 2.0 * NOTE_CLEAR_MIN_EM)
         };
         let notes_of = |ai: usize, hi: usize| -> bool {
+            crate::work::add(crate::work::Work::StripPairs, 1);
             let (a, h) = (&shapes[ai], &shapes[hi]);
-            if !(a.x0 > h.x1
-                && a.lines.len() >= MIN_STRIP_LINES
-                && ragged_of[hi]
-                && past_its_lines(a, h))
-            {
-                return false;
-            }
-            let starts = a.lines.iter().map(|l| l.1);
-            let spread = starts.clone().fold(f32::NEG_INFINITY, f32::max)
-                - starts.fold(f32::INFINITY, f32::min);
-            if spread > 0.5 * a.em {
+            if !(a.x0 > h.x1 && ragged_of[hi] && past_its_lines(a, h)) {
                 return false;
             }
             let (top, bottom) = (a.lines[0].0, a.lines[a.lines.len() - 1].0);
@@ -35163,9 +35198,17 @@ impl PdfDocument {
                     spans, blocks[hi], blocks[ai],
                 )
         };
+        // A strip of notes starts on one edge.
+        let may_be_notes = |ai: usize| -> bool {
+            let a = &shapes[ai];
+            let starts = a.lines.iter().map(|l| l.1);
+            let spread = starts.clone().fold(f32::NEG_INFINITY, f32::max)
+                - starts.fold(f32::INFINITY, f32::min);
+            a.lines.len() >= MIN_STRIP_LINES && spread <= 0.5 * a.em
+        };
         let notes: Vec<Option<usize>> = (0..blocks.len())
             .map(|ai| {
-                if into[ai].is_some() || into.contains(&Some(ai)) {
+                if !may_be_notes(ai) || into[ai].is_some() || into.contains(&Some(ai)) {
                     return None;
                 }
                 (0..blocks.len())
@@ -35197,9 +35240,9 @@ impl PdfDocument {
     /// page's measures are kept, so a caller that asks first and orders later
     /// measures it once.
     #[allow(clippy::type_complexity)]
-    fn block_order_staged_with<'a, 'd: 'a>(
+    fn block_order_staged_with<'a>(
         spans: &[crate::layout::TextSpan],
-        drawn: &'a dyn Fn() -> &'d [crate::layout::whitespace_cover::Bx],
+        obstacles: &'a crate::layout::whitespace_cover::PageObstacles<'_, '_>,
         grid_gate: bool,
     ) -> Option<(bool, BlockOrderFinish<'a>)> {
         use crate::utils::safe_float_cmp;
@@ -35252,7 +35295,7 @@ impl PdfDocument {
         // sidebar and its body, or between columns that start partway down
         // the page, which a corridor down the whole page does not see.
         let separators = {
-            use crate::layout::whitespace_cover::{column_separators, could_have_separators, Bx};
+            use crate::layout::whitespace_cover::Bx;
             let boxes: Vec<(Bx, f32)> = spans
                 .iter()
                 .filter(|s| !s.text.trim().is_empty())
@@ -35263,11 +35306,7 @@ impl PdfDocument {
                     )
                 })
                 .collect();
-            if could_have_separators(&boxes) {
-                column_separators(&boxes, drawn())
-            } else {
-                Vec::new()
-            }
+            obstacles.separators_of(boxes)
         };
 
         struct Block {
@@ -36174,7 +36213,7 @@ impl PdfDocument {
             let alongside =
                 |lo: f32, hi: f32, b: &Block| hi.min(b.y_hi) - lo.max(b.y_lo) > med_h * 0.5;
             let mut regions = Vec::new();
-            for g in &separators {
+            for g in separators.iter() {
                 let against = |lo: f32, hi: f32, left: bool| -> Vec<usize> {
                     (0..blocks.len())
                         .filter(|&i| {
@@ -36352,7 +36391,8 @@ impl PdfDocument {
                     } else {
                         (left_x0, g.x0, top_of(&left, l_y1))
                     };
-                    let first_top = drawn()
+                    let first_top = obstacles
+                        .drawn()
                         .iter()
                         .filter(|d| {
                             d.height() >= 2.0 * med_h
@@ -48476,6 +48516,7 @@ impl PdfDocument {
                 }
             })
         };
+        let obstacles = crate::layout::whitespace_cover::PageObstacles::new(&drawn);
 
         // Two-column prose is content-balance-gated to reject real
         // tables, so when it fires suppress the TEXT-ONLY spatial table
@@ -48499,7 +48540,7 @@ impl PdfDocument {
         // Taken up to its gate here: finished below on the same runs, or
         // dropped for one order of the changed runs.
         let early_block_order = if gutter.is_none() {
-            Some(Self::block_order_early(&base_spans, &drawn))
+            Some(Self::block_order_early(&base_spans, &obstacles))
         } else {
             None
         };
@@ -48612,7 +48653,7 @@ impl PdfDocument {
             Some(EarlyBlockOrder::Staged { inked, staged }) if spans_unchanged => {
                 staged.and_then(|(_, finish)| finish(inked.as_deref().unwrap_or(&spans), &spans))
             },
-            _ => Self::block_order_and_regions_with(&spans, &drawn),
+            _ => Self::block_order_and_regions_with(&spans, &obstacles),
         };
         let (region_order, topo_order) = match block_order {
             Some((order, true)) => (Some(order), None),
@@ -62190,18 +62231,19 @@ mod tests {
             }
         }
         let drawn = || -> &[crate::layout::whitespace_cover::Bx] { &[] };
+        let obstacles = crate::layout::whitespace_cover::PageObstacles::new(&drawn);
         assert!(
-            PdfDocument::block_order_and_regions_with(&spans, &drawn).is_some(),
+            PdfDocument::block_order_and_regions_with(&spans, &obstacles).is_some(),
             "the prose alone"
         );
         let mut with_table = spans.clone();
         with_table.extend(grid.iter().cloned());
         assert!(
-            PdfDocument::block_order_decides(&with_table, &drawn),
+            PdfDocument::block_order_decides(&with_table, &obstacles),
             "the page with its table put back keeps its block order"
         );
         assert!(
-            PdfDocument::block_order_and_regions_with(&grid, &drawn).is_none(),
+            PdfDocument::block_order_and_regions_with(&grid, &obstacles).is_none(),
             "a table of figures alone has none"
         );
     }
@@ -64348,6 +64390,7 @@ mod tests {
         pages.push(side);
         let none: Vec<crate::layout::whitespace_cover::Bx> = Vec::new();
         let drawn = || none.as_slice();
+        let obstacles = crate::layout::whitespace_cover::PageObstacles::new(&drawn);
         let shown = |o: &Option<(Vec<crate::layout::TextSpan>, bool)>| {
             o.as_ref().map(|(order, regions)| {
                 let runs: Vec<String> = order
@@ -64362,8 +64405,8 @@ mod tests {
             let doc = PdfDocument::from_bytes(build_minimal_pdf_with_font(content.as_bytes()))
                 .expect("open");
             let spans = doc.extract_spans(0).expect("runs");
-            let full = PdfDocument::block_order_and_regions_with(&spans, &drawn);
-            let early = PdfDocument::block_order_early(&spans, &drawn);
+            let full = PdfDocument::block_order_and_regions_with(&spans, &obstacles);
+            let early = PdfDocument::block_order_early(&spans, &obstacles);
             assert_eq!(
                 early.by_regions(),
                 full.as_ref().is_some_and(|(_, regions)| *regions),
@@ -64689,8 +64732,15 @@ mod tests {
             }
             stretched_pages += usize::from(spans.iter().any(|s| s.trailing_space_advance() > 0.0));
             let drawn: Vec<crate::layout::whitespace_cover::Bx> = Vec::new();
-            let full = PdfDocument::block_order_and_regions_with(&spans, &|| &drawn[..]).is_some();
-            let decided = PdfDocument::block_order_decides(&spans, &|| &drawn[..]);
+            let full = PdfDocument::block_order_and_regions_with(
+                &spans,
+                &crate::layout::whitespace_cover::PageObstacles::new(&|| &drawn[..]),
+            )
+            .is_some();
+            let decided = PdfDocument::block_order_decides(
+                &spans,
+                &crate::layout::whitespace_cover::PageObstacles::new(&|| &drawn[..]),
+            );
             assert_eq!(decided, full, "{} runs in {columns} columns", spans.len());
             agreed_some += usize::from(full);
         }
@@ -77254,8 +77304,11 @@ mod tests {
             s.sequence = k;
         }
         let none: Vec<crate::layout::whitespace_cover::Bx> = Vec::new();
-        let (order, _) = PdfDocument::block_order_and_regions_with(&spans, &|| none.as_slice())
-            .expect("the columns are blocks side by side");
+        let (order, _) = PdfDocument::block_order_and_regions_with(
+            &spans,
+            &crate::layout::whitespace_cover::PageObstacles::new(&|| none.as_slice()),
+        )
+        .expect("the columns are blocks side by side");
         let columns: String = order
             .iter()
             .filter_map(|s| s.text.chars().next())

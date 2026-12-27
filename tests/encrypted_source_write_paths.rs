@@ -22,8 +22,12 @@
 //! `tests/extraction_api_regression.rs`.
 #![cfg(not(feature = "fips"))]
 
+use pdf_oxide::associated_files::AfOwner;
 use pdf_oxide::editor::{DocumentEditor, EncryptionAlgorithm, EncryptionConfig, SaveOptions};
-use pdf_oxide::writer::{DocumentBuilder, DocumentMetadata, PageSize};
+use pdf_oxide::object::ObjectRef;
+use pdf_oxide::writer::{
+    AFRelationship, DocumentBuilder, DocumentMetadata, EmbeddedFile, PageSize,
+};
 use pdf_oxide::PdfDocument;
 
 const SECRET_TEXT: &str = "HELLO-FROM-PAGE-ONE";
@@ -125,6 +129,34 @@ fn remove_page_then_save_decrypts_remaining_pages() {
     DocumentEditor::remove_page(&mut editor, 0).expect("remove first page");
     let output = editor.save_to_bytes().expect("save after remove_page");
     assert_output_is_readable_plaintext(&output);
+}
+
+/// A file associated with a stream changes the stream's dictionary: the stream
+/// is saved with it, and decrypted like the rest.
+#[test]
+fn test_a_stream_given_an_associated_file_is_decrypted() {
+    let mut editor = open_authenticated_editor();
+    let source = editor.source();
+    let contents = source
+        .all_object_ids()
+        .into_iter()
+        .filter_map(|id| source.load_object(ObjectRef::new(id, 0)).ok())
+        .find_map(|object| object.as_dict()?.get("Contents")?.as_reference())
+        .expect("a page with one content stream");
+    let file = EmbeddedFile::new("data.txt", b"data".to_vec())
+        .with_af_relationship(AFRelationship::Source);
+    editor
+        .associate_file_with_object(contents, file)
+        .expect("associate the file");
+
+    let output = editor.save_to_bytes().expect("save");
+    let saved = PdfDocument::from_bytes(output).expect("open the saved file");
+    assert_eq!(saved.extract_text(0).expect("text").trim(), SECRET_TEXT);
+    let files = saved
+        .associated_files(AfOwner::Object(contents))
+        .expect("associated files");
+    let names: Vec<_> = files.iter().map(|file| file.name.as_str()).collect();
+    assert_eq!(names, ["data.txt"]);
 }
 
 /// An incremental save appends objects encrypted under the source's own key

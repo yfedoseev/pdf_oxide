@@ -17,8 +17,12 @@
 //! report the same space twice. This is the classic formulation of layout
 //! analysis by whitespace (Baird; Breuel); the code here is this crate's own.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
+use std::num::NonZeroU32;
+use std::ops::Range;
+use std::rc::Rc;
 
 /// An axis-aligned box, `x0 <= x1`, `y0 <= y1`, in page space (y up).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -326,18 +330,16 @@ fn kept(o: &Bx, bound: &Bx) -> bool {
         && o.overlaps(bound)
 }
 
-/// A candidate's obstacles held as a list once they are few, as the scan
-/// holds them: the obstacles overlapping its box among those there were when
-/// its parent was examined, in ascending order.
+/// A box's obstacles are held as a list once there are this few of them, as
+/// the scan holds them; the obstacles of a box with more are found through
+/// the index when it is examined.
 const LISTED_AT_MOST: usize = 64;
 
-/// A candidate of the indexed search: its box, its quality, and its
-/// obstacles as a list when they are few ([`LISTED_AT_MOST`]), else none
-/// (found through the index when it is examined).
+/// A candidate of the indexed search: its quality and its box's place among
+/// the search's boxes.
 struct IndexedCandidate {
     quality: f32,
-    bx: Bx,
-    listed: Option<Vec<u32>>,
+    region: u32,
 }
 
 impl PartialEq for IndexedCandidate {
@@ -360,20 +362,306 @@ impl Ord for IndexedCandidate {
     }
 }
 
-/// [`search_by_scan`] with the obstacles of a large candidate found through
-/// an index of the page's obstacles, not a list of them.
+/// A box the indexed search has come to, once for all the candidates that
+/// have it: cutting off the left and then the top of a box leaves the same
+/// piece as cutting off the top and then the left, so on a page of many small
+/// boxes most candidates are a box seen before.
+///
+/// A hostile page makes hundreds of thousands of them, all kept until the
+/// search ends, so places and counts are 32 bits wide.
+struct Region {
+    bx: Bx,
+    quality: f32,
+    /// Its obstacles among those there were when it was first made, as a
+    /// range of the search's lists; `None` where there were too many to list.
+    listed: Option<Range<u32>>,
+    /// How many rectangles had been found when it was first made.
+    seen: u32,
+    split: Option<Split>,
+}
+
+/// What examining a box gave. It holds until a rectangle is found that
+/// overlaps the box: the box and the obstacles overlapping it decide it.
+#[derive(Clone, Copy)]
+struct Split {
+    /// The pieces worth searching, in the order they become candidates. The
+    /// first region is the whole bound, which is no piece.
+    pieces: [Option<NonZeroU32>; 4],
+    /// How many obstacles the pieces hold between them.
+    held: u32,
+    /// How many rectangles had been found.
+    seen: u32,
+}
+
+/// Why there is an index to ask about a box with no list.
+const WHY_INDEXED: &str = "a box is unlisted only where the bound held too many obstacles to list";
+
+/// The state of an indexed search.
+struct IndexedSearch<'q> {
+    quality: &'q dyn Fn(&Bx) -> f32,
+    min_quality: f32,
+    /// The page's obstacles; a rectangle found is the obstacle after them.
+    obstacles: Vec<Bx>,
+    /// Built only for a bound holding more than a list's worth: a smaller one
+    /// is searched by lists from the start.
+    index: Option<ObstacleIndex>,
+    found: Vec<Bx>,
+    regions: Vec<Region>,
+    /// The place in `regions` of each box, by its sides.
+    places: HashMap<[u32; 4], u32>,
+    /// The obstacles of every listed box, one list after another.
+    lists: Vec<u32>,
+    /// The obstacles of the box being examined, and of its pieces.
+    inside: Vec<u32>,
+    reached: [Vec<u32>; 4],
+}
+
+impl<'q> IndexedSearch<'q> {
+    fn new(obstacles: Vec<Bx>, quality: &'q dyn Fn(&Bx) -> f32, min_quality: f32) -> Self {
+        let index = (obstacles.len() > LISTED_AT_MOST).then(|| ObstacleIndex::new(&obstacles));
+        Self {
+            quality,
+            min_quality,
+            obstacles,
+            index,
+            found: Vec::new(),
+            regions: Vec::new(),
+            places: HashMap::new(),
+            lists: Vec::new(),
+            inside: Vec::new(),
+            reached: Default::default(),
+        }
+    }
+
+    /// The quality of `b`, where it is worth searching.
+    fn worth(&self, b: &Bx) -> Option<f32> {
+        let quality = (self.quality)(b);
+        (quality > 0.0 && quality >= self.min_quality).then_some(quality)
+    }
+
+    fn obstacle(&self, id: u32) -> Bx {
+        let id = id as usize;
+        self.obstacles
+            .get(id)
+            .copied()
+            .unwrap_or_else(|| self.found[id - self.obstacles.len()])
+    }
+
+    /// The rectangles found after the first `seen` that overlap `b`, as
+    /// obstacles.
+    fn found_since(&self, seen: u32, b: Bx) -> impl Iterator<Item = u32> + '_ {
+        let first = self.obstacles.len();
+        (seen as usize..self.found.len())
+            .filter(move |&k| self.found[k].overlaps(&b))
+            .map(move |k| (first + k) as u32)
+    }
+
+    /// The candidate of the whole bound, where it is worth searching.
+    fn start(&mut self, bound: Bx) -> Option<u32> {
+        let quality = self.worth(&bound)?;
+        let count = self.obstacles.len() as u32;
+        let listed = (self.obstacles.len() <= LISTED_AT_MOST).then(|| {
+            self.lists.extend(0..count);
+            0..count
+        });
+        Some(self.add_region(bound, quality, listed))
+    }
+
+    fn add_region(&mut self, bx: Bx, quality: f32, listed: Option<Range<u32>>) -> u32 {
+        let region = self.regions.len() as u32;
+        self.places.insert(sides(&bx), region);
+        self.regions.push(Region {
+            bx,
+            quality,
+            listed,
+            seen: self.found.len() as u32,
+            split: None,
+        });
+        region
+    }
+
+    fn region(&self, region: u32) -> &Region {
+        &self.regions[region as usize]
+    }
+
+    /// Examine the box `region`: report it where no obstacle overlaps it,
+    /// else split it around the obstacle nearest its centre.
+    fn examine(&mut self, region: u32) -> Split {
+        let bx = self.region(region).bx;
+        if let Some(split) = self.region(region).split {
+            if self.found_since(split.seen, bx).next().is_none() {
+                return split;
+            }
+        }
+        crate::work::add(crate::work::Work::CoverCandidates, 1);
+        let (pieces, held) = match self.pivot(region) {
+            Some(pivot) => self.split(region, self.obstacle(pivot)),
+            None => {
+                self.found.push(bx);
+                ([None; 4], 0)
+            },
+        };
+        let split = Split {
+            pieces,
+            held,
+            seen: self.found.len() as u32,
+        };
+        self.regions[region as usize].split = Some(split);
+        split
+    }
+
+    /// The obstacle nearest the centre of the box `region`, the first of
+    /// equals. A listed box's obstacles are left in `inside`.
+    fn pivot(&mut self, region: u32) -> Option<u32> {
+        let Region {
+            bx,
+            ref listed,
+            seen,
+            ..
+        } = self.regions[region as usize];
+        let mut nearest: Option<(u32, f32)> = None;
+        let mut nearer = |id: u32, distance: f32| {
+            count_obstacle_read();
+            if nearest.is_none_or(|(_, least)| distance.total_cmp(&least).is_lt()) {
+                nearest = Some((id, distance));
+            }
+        };
+        if let Some(listed) = listed {
+            let mut inside = std::mem::take(&mut self.inside);
+            inside.clear();
+            inside.extend_from_slice(&self.lists[listed.start as usize..listed.end as usize]);
+            inside.extend(self.found_since(seen, bx));
+            count_candidate_obstacles(inside.len());
+            for &id in &inside {
+                nearer(id, self.obstacle(id).centre_distance(&bx));
+            }
+            self.inside = inside;
+        } else {
+            let index = self.index.as_ref().expect(WHY_INDEXED);
+            #[cfg(test)]
+            count_candidate_obstacles(
+                index.count_overlapping(&bx) + self.found_since(0, bx).count(),
+            );
+            if let Some((id, distance)) = index.nearest_overlapping(&self.obstacles, &bx) {
+                nearer(id, distance);
+            }
+            for id in self.found_since(0, bx) {
+                nearer(id, self.obstacle(id).centre_distance(&bx));
+            }
+        }
+        nearest.map(|(id, _)| id)
+    }
+
+    /// The pieces of the box `region` left of, right of, below and above
+    /// `pivot` that are worth searching, and how many obstacles they hold.
+    fn split(&mut self, region: u32, pivot: Bx) -> ([Option<NonZeroU32>; 4], u32) {
+        let b = self.region(region).bx;
+        let pieces = [
+            Bx::new(b.x0, b.y0, pivot.x0.max(b.x0), b.y1),
+            Bx::new(pivot.x1.min(b.x1), b.y0, b.x1, b.y1),
+            Bx::new(b.x0, b.y0, b.x1, pivot.y0.max(b.y0)),
+            Bx::new(b.x0, pivot.y1.min(b.y1), b.x1, b.y1),
+        ];
+        let worth = pieces.map(|piece| {
+            (piece.width() > 0.0 && piece.height() > 0.0)
+                .then(|| self.worth(&piece))
+                .flatten()
+        });
+        let mut places = [None; 4];
+        if worth.iter().all(Option::is_none) {
+            return (places, 0);
+        }
+        let is_listed = self.region(region).listed.is_some();
+        if is_listed {
+            self.share_out(&pieces, &worth);
+        }
+        let mut held_by_all = 0;
+        for (k, (piece, quality)) in pieces.into_iter().zip(worth).enumerate() {
+            let Some(quality) = quality else { continue };
+            let held = if is_listed {
+                self.reached[k].len()
+            } else {
+                self.count_overlapping(piece)
+            };
+            held_by_all += held as u32;
+            places[k] = NonZeroU32::new(match self.places.get(&sides(&piece)) {
+                Some(&known) => known,
+                None => {
+                    if !is_listed && held <= LISTED_AT_MOST {
+                        self.reached[k] = self.overlapping(piece);
+                    }
+                    let listed = (is_listed || held <= LISTED_AT_MOST).then(|| {
+                        let start = self.lists.len() as u32;
+                        self.lists.extend_from_slice(&self.reached[k]);
+                        start..self.lists.len() as u32
+                    });
+                    self.add_region(piece, quality, listed)
+                },
+            });
+        }
+        (places, held_by_all)
+    }
+
+    /// Give each piece worth searching the obstacles `inside` its parent that
+    /// overlap it, in one pass. Every one of them overlaps the parent, and a
+    /// piece shares three of the parent's sides, so an obstacle overlaps a
+    /// piece exactly when it reaches past the side the pivot cut.
+    fn share_out(&mut self, pieces: &[Bx; 4], worth: &[Option<f32>; 4]) {
+        let mut reached = std::mem::take(&mut self.reached);
+        reached.iter_mut().for_each(Vec::clear);
+        let [left, right, below, above] = &mut reached;
+        for &id in &self.inside {
+            count_obstacle_read();
+            let o = self.obstacle(id);
+            if worth[0].is_some() && o.x0 < pieces[0].x1 {
+                left.push(id);
+            }
+            if worth[1].is_some() && pieces[1].x0 < o.x1 {
+                right.push(id);
+            }
+            if worth[2].is_some() && o.y0 < pieces[2].y1 {
+                below.push(id);
+            }
+            if worth[3].is_some() && pieces[3].y0 < o.y1 {
+                above.push(id);
+            }
+        }
+        self.reached = reached;
+    }
+
+    fn count_overlapping(&self, b: Bx) -> usize {
+        let index = self.index.as_ref().expect(WHY_INDEXED);
+        index.count_overlapping(&b) + self.found_since(0, b).count()
+    }
+
+    fn overlapping(&self, b: Bx) -> Vec<u32> {
+        let index = self.index.as_ref().expect(WHY_INDEXED);
+        let mut ids = index.overlapping(&self.obstacles, &b);
+        ids.extend(self.found_since(0, b));
+        ids
+    }
+}
+
+/// The sides of `b`, to look it up by.
+fn sides(b: &Bx) -> [u32; 4] {
+    [b.x0, b.y0, b.x1, b.y1].map(f32::to_bits)
+}
+
+/// [`search_by_scan`] with each box examined once, and the obstacles of a
+/// large one found through an index of the page's obstacles, not a list.
 ///
 /// The scan's list for a candidate is exactly the obstacles overlapping its
 /// box among those there were when it is examined, in ascending order (the
 /// page's, then the rectangles found since): the bound's list holds them all,
 /// and a piece shares three sides with its parent, so the cut test that fills
-/// its list is the overlap test. The index answers the same questions: the
-/// obstacle nearest the box's centre (first of equals in that order) through
-/// a tree of the obstacles' centres, and how many obstacles a piece holds
-/// (its share of the budget) by counting the obstacles wholly to one side of
-/// it. A piece holding few is given its list, and from then on is searched
-/// as the scan searches it. The candidates, their order, the rectangles found
-/// and the budgets spent are the scan's.
+/// its list is the overlap test. So a box and what overlaps it decide what
+/// examining it gives, and a candidate whose box was examined before, with no
+/// rectangle found in it since, is given that answer ([`Split`]). The index
+/// answers the same questions as a list: the obstacle nearest the box's
+/// centre (first of equals in that order) through a tree of the obstacles'
+/// centres, and how many obstacles a piece holds (its share of the budget) by
+/// counting the obstacles wholly to one side of it. The candidates, their
+/// order, the rectangles found and the budgets spent are the scan's.
 fn search_indexed(
     bound: Bx,
     obstacles: &[Bx],
@@ -382,171 +670,38 @@ fn search_indexed(
     min_quality: f32,
     (max_candidates, max_refs): (usize, usize),
 ) -> (Vec<Bx>, usize, usize) {
-    let obs: Vec<Bx> = obstacles
+    let obstacles: Vec<Bx> = obstacles
         .iter()
         .copied()
         .filter(|o| kept(o, &bound))
         .collect();
-    let n = obs.len();
-    // Built only for a bound holding more than a list's worth: a smaller one
-    // is searched by lists from the start.
-    let index = (n > LISTED_AT_MOST).then(|| ObstacleIndex::new(&obs));
-    let mut found: Vec<Bx> = Vec::new();
+    let mut refs = obstacles.len();
+    let mut examined = 0;
+    let mut search = IndexedSearch::new(obstacles, quality, min_quality);
     let mut heap = BinaryHeap::new();
-    let q = quality(&bound);
-    if q > 0.0 && q >= min_quality {
-        let listed = (n <= LISTED_AT_MOST).then(|| (0..n as u32).collect());
+    if let Some(region) = search.start(bound) {
         heap.push(IndexedCandidate {
-            quality: q,
-            bx: bound,
-            listed,
+            quality: search.region(region).quality,
+            region,
         });
     }
-    let mut examined = 0;
-    let mut refs = n;
-    let at = |i: u32, found: &[Bx]| -> Bx {
-        let i = i as usize;
-        if i < n {
-            obs[i]
-        } else {
-            found[i - n]
-        }
-    };
-    while let Some(c) = heap.pop() {
-        if found.len() >= max_results || examined >= max_candidates || refs > max_refs {
+    while let Some(candidate) = heap.pop() {
+        if search.found.len() >= max_results || examined >= max_candidates || refs > max_refs {
             break;
         }
         examined += 1;
-        crate::work::add(crate::work::Work::CoverCandidates, 1);
-        let b = c.bx;
-        // The candidate's obstacles: its list, with the rectangles found
-        // since its parent was examined that overlap it; or, unlisted, every
-        // obstacle overlapping it.
-        let listed: Option<Vec<u32>> = c.listed.map(|mut list| {
-            let from = list
-                .iter()
-                .rev()
-                .find(|&&i| i as usize >= n)
-                .map_or(n, |&i| i as usize + 1);
-            for k in from.max(n)..n + found.len() {
-                if found[k - n].overlaps(&b) {
-                    list.push(k as u32);
-                }
-            }
-            list
-        });
-        let pivot: Option<u32> = match &listed {
-            Some(list) => {
-                count_candidate_obstacles(list.len());
-                let mut pivot: Option<(u32, f32)> = None;
-                for &i in list {
-                    count_obstacle_read();
-                    let d = at(i, &found).centre_distance(&b);
-                    if pivot.is_none_or(|(_, best)| d.total_cmp(&best) == Ordering::Less) {
-                        pivot = Some((i, d));
-                    }
-                }
-                pivot.map(|(i, _)| i)
-            },
-            None => {
-                let index = index.as_ref().expect("an unlisted candidate has an index");
-                #[cfg(test)]
-                count_candidate_obstacles(
-                    index.count_overlapping(&b) + found.iter().filter(|f| f.overlaps(&b)).count(),
-                );
-                let mut pivot = index.nearest_overlapping(&obs, &b);
-                for (k, f) in found.iter().enumerate() {
-                    if f.overlaps(&b) {
-                        count_obstacle_read();
-                        let d = f.centre_distance(&b);
-                        if pivot.is_none_or(|(_, best)| d.total_cmp(&best) == Ordering::Less) {
-                            pivot = Some(((n + k) as u32, d));
-                        }
-                    }
-                }
-                pivot.map(|(i, _)| i)
-            },
-        };
-        let Some(pivot) = pivot else {
-            found.push(b);
-            continue;
-        };
-        let p = at(pivot, &found);
-        let pieces = [
-            Bx::new(b.x0, b.y0, p.x0.max(b.x0), b.y1),
-            Bx::new(p.x1.min(b.x1), b.y0, b.x1, b.y1),
-            Bx::new(b.x0, b.y0, b.x1, p.y0.max(b.y0)),
-            Bx::new(b.x0, p.y1.min(b.y1), b.x1, b.y1),
-        ];
-        let kept_q: [Option<f32>; 4] = pieces.map(|piece| {
-            if piece.width() <= 0.0 || piece.height() <= 0.0 {
-                return None;
-            }
-            let q = quality(&piece);
-            (q > 0.0 && q >= min_quality).then_some(q)
-        });
-        if kept_q.iter().all(Option::is_none) {
-            continue;
-        }
-        // A listed candidate's pieces take their lists in one pass over its
-        // list, as the scan splits it: every obstacle here overlaps `b`, and
-        // each piece shares three of `b`'s sides, so an obstacle overlaps a
-        // piece exactly when it reaches past the side the pivot cut.
-        let mut piece_lists: [Vec<u32>; 4] = Default::default();
-        if let Some(list) = &listed {
-            let (cut_x0, cut_x1, cut_y0, cut_y1) =
-                (pieces[0].x1, pieces[1].x0, pieces[2].y1, pieces[3].y0);
-            let [left, right, below, above] = &mut piece_lists;
-            for &i in list {
-                count_obstacle_read();
-                let o = at(i, &found);
-                if kept_q[0].is_some() && o.x0 < cut_x0 {
-                    left.push(i);
-                }
-                if kept_q[1].is_some() && cut_x1 < o.x1 {
-                    right.push(i);
-                }
-                if kept_q[2].is_some() && o.y0 < cut_y0 {
-                    below.push(i);
-                }
-                if kept_q[3].is_some() && cut_y1 < o.y1 {
-                    above.push(i);
-                }
-            }
-        }
-        for (k, (piece, q)) in pieces.into_iter().zip(kept_q).enumerate() {
-            let Some(q) = q else { continue };
-            let child: Option<Vec<u32>> = match &listed {
-                Some(_) => Some(std::mem::take(&mut piece_lists[k])),
-                None => {
-                    let index = index.as_ref().expect("an unlisted candidate has an index");
-                    let held = index.count_overlapping(&piece)
-                        + found.iter().filter(|f| f.overlaps(&piece)).count();
-                    if held <= LISTED_AT_MOST {
-                        let mut list = index.overlapping(&obs, &piece);
-                        list.extend(
-                            (0..found.len())
-                                .filter(|&k| found[k].overlaps(&piece))
-                                .map(|k| (n + k) as u32),
-                        );
-                        Some(list)
-                    } else {
-                        refs += held;
-                        None
-                    }
-                },
-            };
-            if let Some(list) = &child {
-                refs += list.len();
-            }
+        let split = search.examine(candidate.region);
+        refs += split.held as usize;
+        // One at a time, as the scan adds them: `extend` may rebuild the heap,
+        // which orders candidates of one quality otherwise.
+        for region in split.pieces.into_iter().flatten().map(NonZeroU32::get) {
             heap.push(IndexedCandidate {
-                quality: q,
-                bx: piece,
-                listed: child,
+                quality: search.region(region).quality,
+                region,
             });
         }
     }
-    (found, examined, refs)
+    (search.found, examined, refs)
 }
 
 /// The page's obstacles indexed for [`search_indexed`]: a tree of their
@@ -1070,6 +1225,55 @@ pub(crate) fn column_separators(boxes: &[(Bx, f32)], drawn: &[Bx]) -> Vec<Bx> {
                     .any(|b| alongside(b, s) && b.x0 >= s.x1 - 0.01 && b.x0 <= s.x1 + reach)
         })
         .collect()
+}
+
+/// What a page draws that bounds its regions, and its separators as last
+/// found: a page's order is asked about more than once, often of the same
+/// boxes, and the search is most of the work of an answer.
+pub(crate) struct PageObstacles<'f, 'd> {
+    drawn: &'f dyn Fn() -> &'d [Bx],
+    separators: RefCell<Option<FoundSeparators>>,
+}
+
+/// The separators of the text boxes they were found for.
+struct FoundSeparators {
+    boxes: Vec<(Bx, f32)>,
+    separators: Rc<[Bx]>,
+}
+
+impl<'f, 'd> PageObstacles<'f, 'd> {
+    /// `drawn` gives the page's rules and figures. It is asked for them only
+    /// once a page's text is found to be worth ordering by regions.
+    pub(crate) fn new(drawn: &'f dyn Fn() -> &'d [Bx]) -> Self {
+        Self {
+            drawn,
+            separators: RefCell::new(None),
+        }
+    }
+
+    /// The page's rules and figures.
+    pub(crate) fn drawn(&self) -> &'d [Bx] {
+        (self.drawn)()
+    }
+
+    /// The separators of `boxes` ([`column_separators`]) on this page.
+    pub(crate) fn separators_of(&self, boxes: Vec<(Bx, f32)>) -> Rc<[Bx]> {
+        let known = self.separators.borrow();
+        if let Some(last) = known.as_ref().filter(|last| last.boxes == boxes) {
+            return Rc::clone(&last.separators);
+        }
+        drop(known);
+        if !could_have_separators(&boxes) {
+            return Rc::from([]);
+        }
+        crate::work::add(crate::work::Work::SeparatorSearches, 1);
+        let separators: Rc<[Bx]> = column_separators(&boxes, self.drawn()).into();
+        *self.separators.borrow_mut() = Some(FoundSeparators {
+            boxes,
+            separators: Rc::clone(&separators),
+        });
+        separators
+    }
 }
 
 #[cfg(test)]

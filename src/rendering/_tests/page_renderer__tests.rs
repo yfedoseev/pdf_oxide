@@ -2967,3 +2967,94 @@ fn test_an_image_is_not_enlarged_past_the_limit_for_its_mask() {
     assert_eq!(base.dimensions(), (1, 40_000));
     assert!(base.pixels().all(|pixel| pixel.0 == [9, 9, 9, 100]));
 }
+
+mod gradient_stops {
+    use super::super::{needed_stops, shading_ramp};
+
+    const RED: (f32, f32, f32, f32) = (1.0, 0.0, 0.0, 1.0);
+    const BLUE: (f32, f32, f32, f32) = (0.0, 0.0, 1.0, 1.0);
+
+    /// `count` stops from red to blue over `from..=to`.
+    fn straight(from: f32, to: f32, count: u16) -> Vec<(f32, (f32, f32, f32, f32))> {
+        (0..=count)
+            .map(|k| {
+                let t = f32::from(k) / f32::from(count);
+                (from + (to - from) * t, (1.0 - t, 0.0, t, 1.0))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_a_straight_ramp_needs_its_ends() {
+        assert_eq!(needed_stops(straight(0.0, 1.0, 64)), [(0.0, RED), (1.0, BLUE)]);
+    }
+
+    #[test]
+    fn test_a_hard_edge_keeps_both_its_stops() {
+        let mut ramp = straight(0.0, 0.5, 32);
+        ramp.extend(straight(0.5, 1.0, 32));
+        let needed = [(0.0, RED), (0.5, BLUE), (0.5, RED), (1.0, BLUE)];
+        assert_eq!(needed_stops(ramp), needed);
+    }
+
+    #[test]
+    fn test_short_ramps_stay_as_they_are() {
+        for ramp in [vec![], vec![(0.5, RED)], vec![(0.0, RED), (1.0, BLUE)]] {
+            assert_eq!(needed_stops(ramp.clone()), ramp);
+        }
+    }
+
+    /// Table 80: a component out of range is adjusted to the nearest valid
+    /// value. The ramp is full red up to the middle and falls from there.
+    #[test]
+    fn test_a_ramp_that_starts_past_full_colour_is_cut_at_full_colour() {
+        let ramp = (0..=4u8).map(|k| {
+            let t = f32::from(k) / 4.0;
+            (t, (2.0 - 2.0 * t, -1.0, 0.0, 1.0))
+        });
+        let ramp = shading_ramp(Some(ramp.collect())).expect("a ramp");
+        assert_eq!(needed_stops(ramp), [(0.0, RED), (0.5, RED), (1.0, (0.0, 0.0, 0.0, 1.0))]);
+    }
+
+    /// A function may give what is no number, as a root of a negative one.
+    #[test]
+    fn test_a_colour_that_is_no_number_ends_the_line() {
+        let nan = f32::NAN;
+        for bad in 0..=4usize {
+            let mut ramp = straight(0.0, 1.0, 4);
+            ramp[bad].1 = (nan, f32::INFINITY, f32::NEG_INFINITY, nan);
+            assert!(needed_stops(ramp.clone()).len() <= ramp.len() + 1);
+            let ramp = shading_ramp(Some(ramp)).expect("a ramp");
+            assert_eq!(ramp[bad].1, (0.0, 1.0, 0.0, 0.0));
+            assert!(needed_stops(ramp).contains(&(bad as f32 / 4.0, (0.0, 1.0, 0.0, 0.0))));
+        }
+    }
+
+    /// Every stop left out lies within an eighth of a colour step of the line
+    /// between the stops kept around it.
+    #[test]
+    fn test_a_curve_is_followed() {
+        let ramp: Vec<_> = (0..=1024u16)
+            .map(|k| {
+                let t = f32::from(k) / 1024.0;
+                (t, (t * t, (t * 9.0).sin().abs(), 0.25, 1.0))
+            })
+            .collect();
+        let needed = needed_stops(ramp.clone());
+        assert!(needed.len() < 200, "{} stops", needed.len());
+        for (t, colour) in ramp {
+            let after = needed.iter().position(|stop| stop.0 >= t).expect("a stop");
+            let (b, a) = (needed[after], needed[after.saturating_sub(1)]);
+            let share = if b.0 > a.0 {
+                (t - a.0) / (b.0 - a.0)
+            } else {
+                1.0
+            };
+            let between = |x: f32, y: f32| x + (y - x) * share;
+            let [red, green] = [between(a.1 .0, b.1 .0), between(a.1 .1, b.1 .1)];
+            for (drawn, wanted) in [(red, colour.0), (green, colour.1)] {
+                assert!((drawn - wanted).abs() <= 1.0 / 2000.0, "{drawn} for {wanted} at {t}");
+            }
+        }
+    }
+}

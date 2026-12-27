@@ -127,7 +127,13 @@ impl Reader {
     }
 }
 
+/// Where the table holds CMap `name`. `Identity-H` and `Identity-V`, which most
+/// composite fonts name, map a code to the CID of the same number and have no
+/// table (§9.7.5.2), so they do not unpack the others.
 fn index_of(name: &str) -> Option<usize> {
+    if matches!(name, "Identity-H" | "Identity-V") {
+        return None;
+    }
     directory().iter().position(|e| e.name == name)
 }
 

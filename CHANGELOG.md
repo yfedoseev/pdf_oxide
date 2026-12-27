@@ -27,17 +27,30 @@ All notable changes to PDFOxide are documented here.
 - **Filling a form takes time in proportion to its fields.** Each value read the whole form of the document again, once to find the field and once to ask whether a signature locks it. Every binding that fills forms gains from it (#3522).
 - **What had become slower since 0.3.78 is fast again.** Every function was timed against that version:
   - Building a page read the metrics of the standard fonts again for each font of each document (#3523).
-  - Reading any text unpacked the tables of all predefined CMaps, about 12 MB, also where no font names one (#3524, #3530).
+  - Reading any text unpacked the tables of all predefined CMaps, about 12 MB, also where no font names one, or only `Identity-H` (#3524, #3530).
   - Saving a filled form read its font again for each field and set up a compressor for each stream (#3525).
   - The PDF/A, PDF/UA and PDF/X checks read each content stream once for every rule. They now read it once, and inline images of one page with the same fault give one error. The conversion to PDF/A drew and compressed more than the part of the page a field covers (#3526).
   - Counting pages, opening an editor, signing and sanitizing copied the objects they looked at (#3527, #3528), and so did listing the annotations of a page and the fields of a form (#3529).
   - Writing a new document copied each of its objects first (#3523).
   - A structured page placed each character of the page and used none.
+  - The order of a page of many small boxes, as a tax form, was searched for twice, and most of what the search looked at it had looked at before. Markdown and HTML of such a page take about half the time (#3522).
+  - A gradient was worked out for the whole page, and from as many as a thousand colours and more at each pixel, also where it fills a thin line.
+  - A full save gathered the numbers of all objects written so far anew at each page with a font, a cost that grew with the square of the pages (#3525).
+  - The compliance checks copied each annotation, field and element of the structure tree they looked at (#3526).
 - **Character spacing after the last glyph of a run is no part of the run,** where it is wider than a twentieth of the font size. `Tc` is added after every glyph, the last one too, so the box of a run ran on over the gap that followed it and the space there was lost. This holds for upright horizontal text written from left to right; the dots that lead to a number keep the spacing after the last one. Reported by @Tsafaras (#3502).
 - **A word gap is read alike whether `Td`, `TJ` or `Tm` leaves it.** Before a `Tm` in one text object the gap had to be twice as wide, so "Page No" read "PageNo". Reported by @ankursri494 (#3519).
 - **A `TJ` number that moves back past the start of a run begins another run.** Texts drawn from right to left by one array were joined into one, as "N:ORTHWIND". Reported by @ankursri494 (#3518).
 - **A ligature with no Unicode value reads as its letters** where the glyph in the embedded font is made of the glyphs of those letters side by side: "Profile", not "Pro�le". A glyph the font itself gives a character or a name is read as that, unless it is a private-use character. Reported by @ankursri494 (#3516).
 - **Text slanted by its matrix is italic.** `is_italic` looked at the font alone. Markdown and HTML now mark such text as emphasised too. Reported by @Tsafaras (#3520).
+- **A gradient whose function leaves the range of its colours is painted in the nearest ones.** The places where a component was out of range, or no number, were black.
+- **A full save leaves out what a redaction or `sanitize_document` took out also where the resources of a page name it.** The old content of a redacted page was saved where it was listed as a form too, and resources or a content stream that are objects of their own were saved as they had been.
+- **An object that an update of the file deleted stays deleted.** A full save could find it in an older object stream and write it again. An object of an object stream that is marked free with generation 65535 is still read: faulty writers do that.
+- **Pages that are not selected are not saved.** After `select_pages`, after a page was removed and another moved, and in the files `extract_pages` writes, the pages left out were still in the file, though not in its page tree. They are gone as after `remove_page`, with the bookmarks, named destinations and form fields that lead to them.
+- **A page the page tree lists twice is redacted in both places.** Where only one of them was marked, the page could be saved as it had been. The text of a redacted page is edited in both places too.
+- **A further redaction starts from what the last one left.** `apply_redactions_destructive` redacts every page again that was redacted before, also when it is called for another page. It began from the page as it was opened, so a text edit made in between was lost. The glyphs and bytes in its report are those the call itself removed.
+- **A field that a removed page and a remaining one both show stays in the form.**
+- **A file associated with a stream of an encrypted document leaves the stream readable.** The stream was saved without being decrypted.
+- **A save without garbage collection leaves out the object streams of the opened file.** Each object is saved on its own, so they held everything a second time, also what had been removed or redacted.
 - **A space that draws nothing is not reported as a glyph that was lost.** Rendering warned "painted nothing" for each space of an embedded font. Reported by @Tsafaras (#3503).
 
 ### Changed

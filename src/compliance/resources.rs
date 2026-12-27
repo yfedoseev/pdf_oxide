@@ -31,7 +31,7 @@ const MAX_SCOPES: usize = 100_000;
 pub(crate) struct ResourceScope {
     /// e.g. "page 3", "page 3 / Form XObject Fm1", "page 3 annotation 2 appearance".
     pub location: Arc<str>,
-    pub resources: Dict,
+    pub resources: SharedDict,
     pub content: Vec<Arc<ContentUse>>,
 }
 
@@ -103,19 +103,53 @@ impl Contents {
     }
 }
 
-fn resolve(doc: &PdfDocument, obj: &Object) -> Option<Object> {
+/// The object `obj` is or refers to, as the document holds it: not a copy,
+/// except of an object written in place. `None` if it cannot be read.
+pub(crate) fn resolve(doc: &PdfDocument, obj: &Object) -> Option<Arc<Object>> {
     match obj {
-        Object::Reference(r) => doc.load_object(*r).ok(),
-        other => Some(other.clone()),
+        Object::Reference(r) => doc.load_object_shared(*r).ok(),
+        direct => Some(Arc::new(direct.clone())),
     }
 }
 
-pub(crate) fn resolve_dict(doc: &PdfDocument, obj: &Object) -> Option<Dict> {
-    match resolve(doc, obj)? {
-        Object::Dictionary(d) => Some(d),
-        Object::Stream { dict, .. } => Some(dict),
-        _ => None,
+/// A dictionary of the document, or a stream's, read where the object that
+/// holds it lies.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedDict(Arc<Object>);
+
+impl SharedDict {
+    /// `None` if `object` is neither a dictionary nor a stream.
+    pub(crate) fn of(object: Arc<Object>) -> Option<Self> {
+        matches!(*object, Object::Dictionary(_) | Object::Stream { .. }).then_some(Self(object))
     }
+}
+
+impl std::ops::Deref for SharedDict {
+    type Target = Dict;
+
+    fn deref(&self) -> &Dict {
+        match &*self.0 {
+            Object::Dictionary(dict) | Object::Stream { dict, .. } => dict,
+            _ => unreachable!("SharedDict::of takes no other object"),
+        }
+    }
+}
+
+impl From<Dict> for SharedDict {
+    fn from(dict: Dict) -> Self {
+        Self(Arc::new(Object::Dictionary(dict)))
+    }
+}
+
+impl Default for SharedDict {
+    fn default() -> Self {
+        Self::from(Dict::new())
+    }
+}
+
+/// The dictionary `obj` is or refers to, a stream's own included ([`resolve`]).
+pub(crate) fn resolve_dict(doc: &PdfDocument, obj: &Object) -> Option<SharedDict> {
+    SharedDict::of(resolve(doc, obj)?)
 }
 
 /// What to visit: a resource dictionary with the content that draws with it —
@@ -153,20 +187,20 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, read: ContentRead) -> Resou
     // Queued in reverse so that popping visits page 1 first.
     for (index, page_ref) in pages.iter().enumerate().rev() {
         let where_ = format!("page {}", index + 1);
-        let page = match doc.load_object(*page_ref) {
-            Ok(Object::Dictionary(d)) => d,
-            Ok(_) => {
-                walk.resource_unread(format!("{where_} (not a dictionary)"));
-                continue;
-            },
+        let page = match doc.load_object_shared(*page_ref) {
+            Ok(page) => page,
             Err(e) => {
                 walk.resource_unread(format!("{where_} ({e})"));
                 continue;
             },
         };
+        let Object::Dictionary(page) = &*page else {
+            walk.resource_unread(format!("{where_} (not a dictionary)"));
+            continue;
+        };
         // Annotation appearance streams are forms with resources of their own.
         let annots = page.get("Annots").and_then(|a| resolve(doc, a));
-        if let Some(Object::Array(annots)) = annots {
+        if let Some(annots) = annots.as_ref().and_then(|a| a.as_array()) {
             for (i, annot) in annots.iter().enumerate() {
                 let Some(annot) = resolve_dict(doc, annot) else {
                     continue;
@@ -177,7 +211,7 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, read: ContentRead) -> Resou
                 for key in ["N", "R", "D"] {
                     let Some(entry) = ap.get(key) else { continue };
                     // A stream, or a dictionary of streams by appearance state.
-                    let streams: Vec<Object> = match resolve(doc, entry) {
+                    let streams: Vec<Object> = match resolve(doc, entry).as_deref() {
                         Some(Object::Dictionary(states)) => states.values().cloned().collect(),
                         Some(_) => vec![entry.clone()],
                         None => {
@@ -196,8 +230,8 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, read: ContentRead) -> Resou
             }
         }
         // A page with no resources, its own or inherited, uses none.
-        let resources = inherited(doc, &page, "Resources");
-        let contents = Contents::of(&page);
+        let resources = inherited(doc, page, "Resources");
+        let contents = Contents::of(page);
         queue.push((
             where_,
             Pending::Page {
@@ -239,9 +273,9 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, read: ContentRead) -> Resou
                     Some(Some(d)) => d,
                     Some(None) => {
                         walk.resource_unread(format!("{where_} /Resources"));
-                        Dict::new()
+                        SharedDict::default()
                     },
-                    None => Dict::new(),
+                    None => SharedDict::default(),
                 }
             },
             Pending::Stream(obj) => {
@@ -251,7 +285,7 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, read: ContentRead) -> Resou
                     }
                 }
                 let stream = match resolve(doc, &obj) {
-                    Some(s @ Object::Stream { .. }) => s,
+                    Some(stream) if matches!(*stream, Object::Stream { .. }) => stream,
                     _ => {
                         walk.resource_unread(where_);
                         continue;
@@ -263,15 +297,12 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, read: ContentRead) -> Resou
                         Err(e) => walk.content_unread(format!("{where_} content ({e})")),
                     }
                 }
-                let Object::Stream { dict, .. } = stream else {
-                    unreachable!("matched a stream above")
-                };
-                match dict.get("Resources") {
+                match stream.as_dict().and_then(|dict| dict.get("Resources")) {
                     Some(r) => resolve_dict(doc, r).unwrap_or_else(|| {
                         walk.resource_unread(format!("{where_} /Resources"));
-                        Dict::new()
+                        SharedDict::default()
                     }),
-                    None => Dict::new(),
+                    None => SharedDict::default(),
                 }
             },
             Pending::Type3(obj) => {
@@ -286,11 +317,11 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, read: ContentRead) -> Resou
                 };
                 if read != ContentRead::Nothing {
                     let procs = font.get("CharProcs").and_then(|c| resolve_dict(doc, c));
-                    let mut procs: Vec<(String, Object)> =
-                        procs.unwrap_or_default().into_iter().collect();
-                    procs.sort_by(|a, b| a.0.cmp(&b.0));
+                    let procs = procs.unwrap_or_default();
+                    let mut procs: Vec<(&String, &Object)> = procs.iter().collect();
+                    procs.sort_by_key(|(glyph, _)| *glyph);
                     for (glyph, proc_) in procs {
-                        match resolve(doc, &proc_).map(|s| s.decode_stream_data()) {
+                        match resolve(doc, proc_).map(|s| s.decode_stream_data()) {
                             Some(Ok(data)) => content.push(Arc::new(ContentUse::read(&data, read))),
                             _ => walk.content_unread(format!("{where_} glyph {glyph}")),
                         }
@@ -309,7 +340,8 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, read: ContentRead) -> Resou
                 .get(category)
                 .and_then(|c| resolve_dict(doc, c))
                 .map(|m| {
-                    let mut v: Vec<(String, Object)> = m.into_iter().collect();
+                    let mut v: Vec<(String, Object)> =
+                        m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                     v.sort_by(|a, b| b.0.cmp(&a.0));
                     v
                 })

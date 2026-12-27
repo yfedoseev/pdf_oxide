@@ -14,6 +14,8 @@ use crate::content::operators::Operator;
 use crate::document::PdfDocument;
 use crate::object::Object;
 
+use super::resources::{resolve_dict, SharedDict};
+
 /// One page whose content is not all tagged: where, and the first operator
 /// found outside any MCID sequence or artifact.
 #[derive(Debug, Clone)]
@@ -59,18 +61,11 @@ pub(crate) fn untagged_content(doc: &PdfDocument) -> (Vec<Untagged>, Vec<String>
 
 /// The page's `/Resources /Properties`, which a `BDC` may name instead of
 /// writing its properties inline.
-fn page_properties(doc: &PdfDocument, page: usize) -> HashMap<String, Object> {
-    let resolve = |o: &Object| match o {
-        Object::Reference(r) => doc.load_object(*r).ok(),
-        other => Some(other.clone()),
-    };
-    doc.get_page(page)
+fn page_properties(doc: &PdfDocument, page: usize) -> SharedDict {
+    doc.page_object(page)
         .ok()
-        .and_then(|p| p.as_dict().and_then(|d| d.get("Resources").cloned()))
-        .and_then(|r| resolve(&r))
-        .and_then(|r| r.as_dict().and_then(|d| d.get("Properties").cloned()))
-        .and_then(|p| resolve(&p))
-        .and_then(|p| p.as_dict().cloned())
+        .and_then(|p| resolve_dict(doc, p.as_dict()?.get("Resources")?))
+        .and_then(|r| resolve_dict(doc, r.get("Properties")?))
         .unwrap_or_default()
 }
 
