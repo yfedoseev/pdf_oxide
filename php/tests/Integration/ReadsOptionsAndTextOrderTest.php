@@ -140,8 +140,8 @@ final class ReadsOptionsAndTextOrderTest extends IntegrationTestCase
     {
         $doc = PdfDocument::open($this->fixture('to_unicode_one_letter_off.pdf'));
         try {
-            $read = static fn (bool $useToUnicode): string => implode('', array_map(
-                static fn (array $c): string => mb_chr($c['char']),
+            $read = static fn(bool $useToUnicode): string => implode('', array_map(
+                static fn(array $c): string => mb_chr($c['char']),
                 $doc->chars(0, useToUnicode: $useToUnicode),
             ));
             $this->assertSame('tbu', $read(true));
