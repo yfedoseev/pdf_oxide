@@ -7165,13 +7165,16 @@ impl PageRenderer {
         // constant 255 (which premultiplying leaves as it is), so the pixels
         // are those of expanding first; a unit test holds the two equal. The
         // device spaces convert to RGB per component (§8.6.4.2, §8.6.4.3).
+        let page = self
+            .footprint_cap
+            .unwrap_or((pixmap.width(), pixmap.height()));
         let pre_scaled = if mask_obj.is_none()
             && smask_obj.is_none()
             && gs.transfer.is_none()
             && pdf_image.jpx_alpha().is_none()
         {
             let (w, h) = (dynamic_image.width(), dynamic_image.height());
-            downscaled_size(transform, w, h).and_then(|(dst_w, dst_h, fast)| {
+            downscaled_size(transform, (w, h), page).and_then(|(dst_w, dst_h, fast)| {
                 resize_opaque_to_rgba(dynamic_image, dst_w, dst_h)
                     .map(|px| (dst_w, dst_h, px, fast))
             })
@@ -7386,7 +7389,7 @@ impl PageRenderer {
         // significantly lower than that of the output device". Gating this on
         // the flag made a bilevel CCITT scan point-sampled and unreadable —
         // caught by `tests/test_scanned_page_multiply_overlay.rs`.
-        let use_fast = upright_downscale(image_transform);
+        let upright_size = upright_downscaled_size(image_transform, (src_w, src_h), page);
 
         // `tiny_skia::Pixmap` stores **premultiplied** RGBA and
         // `Pixmap::from_vec` takes the bytes verbatim, while the `image` crate
@@ -7417,9 +7420,7 @@ impl PageRenderer {
         } else {
             let mut rgba_raw = rgba_image.into_raw();
             premultiply_rgba_in_place(&mut rgba_raw);
-            if use_fast {
-                let dst_w = ((image_transform.sx * src_w as f32).round() as u32).max(1);
-                let dst_h = ((image_transform.sy * src_h as f32).round() as u32).max(1);
+            if let Some((dst_w, dst_h)) = upright_size {
                 let resized = resize_rgba(&rgba_raw, src_w, src_h, dst_w, dst_h);
                 if let Some(pixels) = resized {
                     // SIMD pre-resize produced the exact output dimensions —
@@ -15245,14 +15246,35 @@ fn upright_downscale(image_transform: Transform) -> bool {
         && (image_transform.sx < 0.9 || image_transform.sy < 0.9)
 }
 
+/// The size an image is scaled to is bounded by this many times the pixels of
+/// the page, or by the samples of the image where it has more.
+const MAX_PAGES_OF_AN_IMAGE: u64 = 4;
+
+/// The size on the page of a `w`×`h` image drawn under `image_transform` (see
+/// [`upright_downscale`]), if it is scaled to exactly that before the blit.
+/// `page` is the size of the page.
+fn upright_downscaled_size(
+    image_transform: Transform,
+    (w, h): (u32, u32),
+    page: (u32, u32),
+) -> Option<(u32, u32)> {
+    let side = |scale: f32, samples: u32| ((scale * samples as f32).round() as u32).max(1);
+    let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+    let size = (side(image_transform.sx, w), side(image_transform.sy, h));
+    let most = area((w, h)).max(MAX_PAGES_OF_AN_IMAGE * area(page));
+    (upright_downscale(image_transform) && area(size) <= most).then_some(size)
+}
+
 /// The size a `w`×`h` image drawn under `transform` is scaled down to before
 /// it is blitted, and whether that is the upright case, or `None` where it
 /// is blitted at its own size: the choice the blit makes.
-fn downscaled_size(transform: Transform, w: u32, h: u32) -> Option<(u32, u32, bool)> {
+fn downscaled_size(
+    transform: Transform,
+    (w, h): (u32, u32),
+    page: (u32, u32),
+) -> Option<(u32, u32, bool)> {
     let image_transform = image_unit_square_transform(transform, w, h);
-    if upright_downscale(image_transform) {
-        let dst_w = ((image_transform.sx * w as f32).round() as u32).max(1);
-        let dst_h = ((image_transform.sy * h as f32).round() as u32).max(1);
+    if let Some((dst_w, dst_h)) = upright_downscaled_size(image_transform, (w, h), page) {
         return Some((dst_w, dst_h, true));
     }
     turned_downscale_target(transform, w, h).map(|(dst_w, dst_h)| (dst_w, dst_h, false))
@@ -15623,14 +15645,15 @@ thread_local! {
     static BLIT_SOURCE_PIXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The size a turned, sheared or mirrored image of `src_w` × `src_h` samples
-/// is averaged down to before its blit: per axis the device length of the
-/// unit square's edge under the paint's `transform` (§8.9.5.2: x along the
-/// image's width, y along its height, whichever way the page turns them),
-/// never more than the image has. The page does not cap it: a turned
-/// image's width may run down the page, and an image partly off the page
-/// keeps the detail of the part on it. `None` when neither axis shrinks by
-/// more than a tenth, where a second resample is not worth its cost.
+/// The size a turned, sheared or mirrored image of `src_w` × `src_h` samples,
+/// or an upright one enlarged far along one side, is averaged down to before
+/// its blit: per axis the device length of the unit square's edge under the
+/// paint's `transform` (§8.9.5.2: x along the image's width, y along its
+/// height, whichever way the page turns them), never more than the image has.
+/// The page does not cap it: a turned image's width may run down the page, and
+/// an image partly off the page keeps the detail of the part on it. `None` when
+/// neither axis shrinks by more than a tenth, where a second resample is not
+/// worth its cost.
 fn turned_downscale_target(transform: Transform, src_w: u32, src_h: u32) -> Option<(u32, u32)> {
     let edge = |a: f32, b: f32, src: u32| -> Option<u32> {
         let len = a.hypot(b);

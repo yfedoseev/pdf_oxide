@@ -18,7 +18,7 @@ fn test_a_partial_binding_match_is_the_same_every_run() {
                 .dataset_values
                 .insert(format!("form1.page{p}.name[0]"), format!("value {p}"));
         }
-        parser.apply_dataset_values();
+        parser.apply_dataset_values().expect("few values");
         parser.form.fields[0].value.clone()
     };
     let first = fill();
@@ -153,7 +153,7 @@ fn test_parse_datasets() {
 
     // Parse datasets and apply values
     parser.parse_datasets(datasets).unwrap();
-    parser.apply_dataset_values();
+    parser.apply_dataset_values().expect("few values");
 
     assert_eq!(parser.form.fields[0].value, Some("John".to_string()));
     assert_eq!(parser.form.fields[1].value, Some("Doe".to_string()));

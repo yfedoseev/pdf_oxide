@@ -51,6 +51,11 @@ All notable changes to PDFOxide are documented here.
 - **A field that a removed page and a remaining one both show stays in the form.**
 - **A file associated with a stream of an encrypted document leaves the stream readable.** The stream was saved without being decrypted.
 - **A save without garbage collection leaves out the object streams of the opened file.** Each object is saved on its own, so they held everything a second time, also what had been removed or redacted.
+- **A redaction keeps two numbers of a `TJ` array apart.** Written without a space between them, `100` and `200` read as other numbers, and the text after them moved (#3531).
+- **XFA forms are read whole.** The fields of every page are kept, where a form of several pages had given those of the last one; so are fields written as empty elements, and the defaults of fields, except where the data has the field without a value; its `value` is then empty, not `None`. Text with a reference in it, such as `Smith &amp; Sons`, is read to its end. A choice with separate lists for what is shown and what is saved has each option once, an element of the data that is named `data` is data, and a subform without a name takes nothing from the names of the fields after it. Converted fields without a position stand below each other and go on to a further page when one is full, where they had been put over each other or below its edge (#3532).
+- **Plain text: a value beside a table is a word of its own.** Text in the area of a table that is in none of its cells touched the word after it: `Value1Value2Footer` (#3533).
+- **An image drawn very long along one side is not scaled to that length.** The work is bounded by the samples of the image and the size of the page (#3534).
+- **Long runs of numbers in a content stream, and one line at very many places of a page, are searched in linear time.** Each took time that grew with its square (#3535).
 - **A space that draws nothing is not reported as a glyph that was lost.** Rendering warned "painted nothing" for each space of an embedded font. Reported by @Tsafaras (#3503).
 
 ### Changed

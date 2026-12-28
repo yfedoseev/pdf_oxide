@@ -1885,13 +1885,15 @@ const PRESCAN_MAX_SAVE_DEPTH: usize = 4096;
 
 /// If `data[i..]` is a run of numbers whose operator does not read the
 /// prescan's rolling buffer and does not change the CTM, text state, or
-/// fill colour, the index just past that operator. Otherwise `None`, and
-/// the caller parses the numbers the way it always has.
+/// fill colour, the index just past that operator. Otherwise the index where
+/// the run ends, as the error, and the caller parses the numbers up to there
+/// the way it always has: asked again at each of them, the run would be
+/// walked once for every number in it.
 ///
 /// The number grammar matches the scan below: an optional sign or a leading
 /// dot, then digits and dots only. An exponent is left for the caller, as
 /// is any comment, string, or name between the numbers and the operator.
-fn skip_inert_graphics_run(data: &[u8], mut i: usize) -> Option<usize> {
+fn skip_inert_graphics_run(data: &[u8], mut i: usize) -> std::result::Result<usize, usize> {
     let len = data.len();
     let start = i;
     loop {
@@ -1899,7 +1901,7 @@ fn skip_inert_graphics_run(data: &[u8], mut i: usize) -> Option<usize> {
             i += 1;
         }
         if i >= len {
-            return None;
+            return Err(len);
         }
         let b = data[i];
         let is_num = b.is_ascii_digit()
@@ -1909,21 +1911,16 @@ fn skip_inert_graphics_run(data: &[u8], mut i: usize) -> Option<usize> {
         if !is_num {
             break;
         }
+        crate::utils::work_count::note();
         i += 1;
         while i < len && (data[i].is_ascii_digit() || data[i] == b'.') {
             i += 1;
         }
     }
-    if i == start {
-        return None;
-    }
-    while i < len && data[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= len || !data[i].is_ascii_alphabetic() {
-        return None;
-    }
     let op_start = i;
+    if i == start || !data[i].is_ascii_alphabetic() {
+        return Err(op_start);
+    }
     i += 1;
     while i < len && (data[i].is_ascii_alphabetic() || data[i] == b'*') {
         i += 1;
@@ -1966,7 +1963,11 @@ fn skip_inert_graphics_run(data: &[u8], mut i: usize) -> Option<usize> {
             | b"ri"
             | b"sh"
     );
-    inert.then_some(i)
+    if inert {
+        Ok(i)
+    } else {
+        Err(op_start)
+    }
 }
 
 fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<PrescanState>> {
@@ -2013,6 +2014,9 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
 
     let len = data.len();
     let mut i = 0;
+    // Up to here each number is read: what follows them is no operator that
+    // is skipped with its operands.
+    let mut end_of_operands = 0;
 
     while i < len {
         // Record state at any text positions we've passed
@@ -2050,10 +2054,15 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
             || b == b'+'
             || (b == b'.' && i + 1 < len && data[i + 1].is_ascii_digit())
         {
-            if let Some(end) = skip_inert_graphics_run(data, i) {
-                i = end;
-                num_count = 0;
-                continue;
+            if i >= end_of_operands {
+                match skip_inert_graphics_run(data, i) {
+                    Ok(end) => {
+                        i = end;
+                        num_count = 0;
+                        continue;
+                    },
+                    Err(end) => end_of_operands = end,
+                }
             }
             let start = i;
             i += 1;
@@ -8111,6 +8120,38 @@ mod tests {
             Operator::SetDash { ref array, phase }
                 if phase == 0.0 && array.as_slice() == [3.0, 2.0]
         ));
+    }
+
+    /// A long run of numbers before an operator that the scan follows, or
+    /// before none, is walked once to find that operator, not once for each
+    /// of its numbers.
+    #[test]
+    fn test_forward_scan_walks_a_run_of_numbers_once() {
+        for tail in ["2 0 0 3 10 20 cm BT", "(text) BT"] {
+            let count = 20_000;
+            let mut data = "1 ".repeat(count).into_bytes();
+            data.extend_from_slice(tail.as_bytes());
+            let bt = data.len() - 2;
+            crate::utils::work_count::reset();
+            let states = forward_scan_ctm(&data, &[bt]).unwrap();
+            let steps = crate::utils::work_count::steps();
+            let ctm = if tail.contains("cm") {
+                (2.0, 0.0, 0.0, 3.0, 10.0, 20.0)
+            } else {
+                (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+            };
+            assert_eq!(states[0].ctm, ctm);
+            assert!(steps <= count + 6, "{steps} numbers walked over before {tail:?}");
+        }
+    }
+
+    /// The scan for the operator begins anew at each run of numbers.
+    #[test]
+    fn test_forward_scan_reads_each_run_of_numbers() {
+        let data = b"1 2 (a) 0.5 g 3 4 /N 7 8 m 2 0 0 2 1 1 cm 5 6 l BT";
+        let states = forward_scan_ctm(data, &[data.len() - 2]).unwrap();
+        assert_eq!(states[0].ctm, (2.0, 0.0, 0.0, 2.0, 1.0, 1.0));
+        assert_eq!(states[0].text.fill, Some(PrescanFill::Gray(0.5)));
     }
 
     /// Curve and paint numbers between a fill colour and a `cm` do not

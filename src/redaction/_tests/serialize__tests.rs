@@ -1,4 +1,5 @@
 use super::*;
+use crate::content::parser::parse_content_stream;
 use crate::object::Object;
 
 fn s(v: &[u8]) -> String {
@@ -154,4 +155,16 @@ fn inline_image_dictionary_serializes_in_sorted_key_order() {
         },
     );
     assert_eq!(s(&out), "BI\n/BPC 8\n/H 1\n/W 2\nID ab\nEI\n");
+}
+
+/// Without a space between them, `100.000000` and `200.000000` read as other
+/// numbers, and what follows them moves.
+#[test]
+fn test_numbers_next_to_each_other_in_a_text_array_are_kept_apart() {
+    let source = b"[(A) 100 200 (B) -30.5 -40]TJ";
+    let ops = parse_content_stream(source).unwrap();
+    let mut out = Vec::new();
+    serialize_operator(&mut out, &ops[0]);
+    assert_eq!(s(&out), "[(A)100.000000 200.000000(B)-30.500000 -40.000000] TJ\n");
+    assert_eq!(parse_content_stream(&out).unwrap(), ops);
 }

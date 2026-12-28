@@ -599,6 +599,10 @@ const RUNNING_ARTIFACT_BAND_FRACTION: f32 = 0.12;
 /// rather than genuine content that happens to repeat.
 const ARTIFACT_POS_TOL_X: f32 = 40.0;
 const ARTIFACT_POS_TOL_Y: f32 = 24.0;
+/// How many places of one line are told apart that begin in one cell of a grid
+/// as wide and high as the tolerance above. No running head makes so many
+/// places on one spot.
+const PLACES_IN_A_CELL: usize = 64;
 
 // Re-export BoundedEntryCache from cache module for local use and backward compatibility
 pub(crate) use crate::cache::BoundedEntryCache;
@@ -38602,28 +38606,53 @@ impl PdfDocument {
     /// occurrence patterns this distinguishes — tight repetition vs.
     /// scattered one-offs — are far enough apart in practice not to need
     /// an optimal clustering algorithm here.
+    ///
+    /// A page can hold one text at any number of places, so an occurrence is
+    /// compared only with the clusters begun in the cells around its own (see
+    /// [`PLACES_IN_A_CELL`]), which are all it can join. One at no finite place
+    /// is in no cluster.
     fn cluster_by_position(positions: &[(usize, crate::geometry::Rect)]) -> Vec<Vec<usize>> {
         let mut clusters: Vec<(f32, f32, f32, f32, Vec<usize>)> = Vec::new();
+        let mut begun_in: std::collections::HashMap<(i64, i64), Vec<usize>> =
+            std::collections::HashMap::new();
         for (idx, &(_page, bbox)) in positions.iter().enumerate() {
-            let mut joined = false;
-            for (min_x, max_x, min_y, max_y, indices) in clusters.iter_mut() {
-                let new_min_x = min_x.min(bbox.x);
-                let new_max_x = max_x.max(bbox.x);
-                let new_min_y = min_y.min(bbox.y);
-                let new_max_y = max_y.max(bbox.y);
-                if (new_max_x - new_min_x) <= ARTIFACT_POS_TOL_X
-                    && (new_max_y - new_min_y) <= ARTIFACT_POS_TOL_Y
-                {
-                    *min_x = new_min_x;
-                    *max_x = new_max_x;
-                    *min_y = new_min_y;
-                    *max_y = new_max_y;
-                    indices.push(idx);
-                    joined = true;
-                    break;
+            if !(bbox.x.is_finite() && bbox.y.is_finite()) {
+                continue;
+            }
+            let cell_x = (bbox.x / ARTIFACT_POS_TOL_X).floor() as i64;
+            let cell_y = (bbox.y / ARTIFACT_POS_TOL_Y).floor() as i64;
+            let mut first: Option<(usize, [f32; 4])> = None;
+            for (dx, dy) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (dx, dy))) {
+                let cell = (cell_x.saturating_add(dx), cell_y.saturating_add(dy));
+                for &at in begun_in.get(&cell).into_iter().flatten() {
+                    if first.is_some_and(|(first, _)| first <= at) {
+                        break;
+                    }
+                    crate::utils::work_count::note();
+                    let (min_x, max_x, min_y, max_y, _) = &clusters[at];
+                    let grown = [
+                        min_x.min(bbox.x),
+                        max_x.max(bbox.x),
+                        min_y.min(bbox.y),
+                        max_y.max(bbox.y),
+                    ];
+                    if grown[1] - grown[0] <= ARTIFACT_POS_TOL_X
+                        && grown[3] - grown[2] <= ARTIFACT_POS_TOL_Y
+                    {
+                        first = Some((at, grown));
+                        break;
+                    }
                 }
             }
-            if !joined {
+            if let Some((at, [min_x, max_x, min_y, max_y])) = first {
+                let cluster = &mut clusters[at];
+                (cluster.0, cluster.1, cluster.2, cluster.3) = (min_x, max_x, min_y, max_y);
+                cluster.4.push(idx);
+                continue;
+            }
+            let begun = begun_in.entry((cell_x, cell_y)).or_default();
+            if begun.len() < PLACES_IN_A_CELL {
+                begun.push(clusters.len());
                 clusters.push((bbox.x, bbox.x, bbox.y, bbox.y, vec![idx]));
             }
         }
@@ -68723,6 +68752,68 @@ mod tests {
         // At most 2.4 times the work for twice the input: linear or
         // n log n growth stays under it, n^1.5 (2.83 times) does not.
         assert!(5 * large <= 12 * small.max(1), "20k: {small} comparisons, 40k: {large}");
+    }
+
+    /// The place of the text at `(x, y)` on page 0.
+    fn place_of_line(x: f32, y: f32) -> (usize, crate::geometry::Rect) {
+        (0, crate::geometry::Rect::new(x, y, 20.0, 10.0))
+    }
+
+    #[test]
+    fn test_a_line_belongs_to_the_first_place_it_fits() {
+        let at = place_of_line;
+        let positions = [
+            at(0.0, 0.0),
+            at(41.0, 0.0),
+            // Within the tolerance of both.
+            at(39.0, 0.0),
+            // The first place is from 0 to 39 now, and cannot take it.
+            at(40.5, 23.0),
+            at(-1.0, 0.0),
+            // Too high for either.
+            at(20.0, 24.5),
+        ];
+        let expected = vec![vec![0, 2, 4], vec![1, 3], vec![5]];
+        assert_eq!(PdfDocument::cluster_by_position(&positions), expected);
+        let nowhere = [at(f32::NAN, 0.0), at(0.0, f32::INFINITY), at(5.0, 5.0)];
+        assert_eq!(PdfDocument::cluster_by_position(&nowhere), vec![vec![2]]);
+    }
+
+    /// One text can stand at any number of places, also outside the page.
+    #[test]
+    fn test_finding_the_places_of_a_line_grows_with_its_places() {
+        let count = 20_000;
+        let positions: Vec<_> = (0..count)
+            .map(|at| place_of_line((at % 100) as f32 * 45.0, (at / 100) as f32 * 30.0))
+            .collect();
+        crate::utils::work_count::reset();
+        let places = PdfDocument::cluster_by_position(&positions).len();
+        let steps = crate::utils::work_count::steps();
+        assert_eq!(places, count, "each is a place of its own");
+        assert!(steps <= 9 * count, "{steps} comparisons for {count} places");
+    }
+
+    /// Each first line of three begins a place, and the other two make it as
+    /// large as the tolerance, so that no other one fits.
+    #[test]
+    fn test_the_places_begun_on_one_spot_are_bounded() {
+        let count = 4_000;
+        let positions: Vec<_> = (0..count)
+            .flat_map(|at| {
+                let (x, y) = (at as f32 / 1024.0, at as f32 / 2048.0);
+                [
+                    place_of_line(x, 0.0),
+                    place_of_line(x - ARTIFACT_POS_TOL_X, -y),
+                    place_of_line(x, ARTIFACT_POS_TOL_Y - y),
+                ]
+            })
+            .collect();
+        crate::utils::work_count::reset();
+        let places = PdfDocument::cluster_by_position(&positions).len();
+        let steps = crate::utils::work_count::steps();
+        assert!(places <= 9 * PLACES_IN_A_CELL, "{places} places");
+        let most = 3 * count * 9 * PLACES_IN_A_CELL;
+        assert!(steps <= most, "{steps} comparisons for {} lines", 3 * count);
     }
 
     #[test]
