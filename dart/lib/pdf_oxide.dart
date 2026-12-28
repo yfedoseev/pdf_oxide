@@ -3553,7 +3553,8 @@ class _ReadNative {
         'pdf_document_to_plain_text_all_with_options',
       );
 
-  final _OrderedListD extractCharsWithOrder, pageGetElementsWithOrder;
+  final _CharsD extractCharsWithOptions;
+  final _OrderedListD pageGetElementsWithOrder;
   final _ListI64D elementGetSequence;
   final _ReadJsonD readJson;
   final _OptsPageD toMdOpts, toHtmlOpts, toPlainOpts;
