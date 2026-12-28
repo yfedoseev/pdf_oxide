@@ -47,28 +47,33 @@ def _heavy_page_pdf() -> bytes:
     return bytes(out)
 
 
-def _many_page_pdf(pages: int) -> bytes:
-    """`pages` pages that share one heavy content stream: the work scales with
-    the page count, the file stays small."""
+def _many_page_pdf(pages: int, streams: int = 1) -> bytes:
+    """`pages` pages that take turns with `streams` heavy content streams.
+
+    With one stream the file stays small, which is enough for a call that reads
+    every page. A call that reads a shared stream once needs a stream a page.
+    """
     ops = []
     for row in range(150):
         for col in range(40):
             ops.append(f"BT /F1 4 Tf {10 + col * 15} {780 - row * 5} Td (w{row}x{col}) Tj ET")
     content = "\n".join(ops).encode()
-    font, stream = 3, 4
-    first_page = 5
+    font, first_stream = 3, 4
+    first_page = first_stream + streams
     kids = " ".join(f"{first_page + i} 0 R" for i in range(pages))
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         f"<< /Type /Pages /Kids [{kids}] /Count {pages} >>".encode(),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-        b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",
-    ] + [
+    ]
+    objects += [b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream"] * streams
+    objects += [
         (
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            f"/Resources << /Font << /F1 {font} 0 R >> >> /Contents {stream} 0 R >>"
+            f"/Resources << /Font << /F1 {font} 0 R >> >> "
+            f"/Contents {first_stream + i % streams} 0 R >>"
         ).encode()
-        for _ in range(pages)
+        for i in range(pages)
     ]
     out = bytearray(b"%PDF-1.7\n")
     offsets = []
@@ -188,6 +193,9 @@ def test_building_the_search_index_lets_other_threads_run():
 
 
 def test_a_conversion_to_pdf_a_lets_other_threads_run():
+    # A stream that pages share is read once, so each page has its own.
     _assert_other_threads_run(
-        "convert_to_pdf_a", _many_page_pdf(40), lambda doc: doc.convert_to_pdf_a("2b")
+        "convert_to_pdf_a",
+        _many_page_pdf(16, streams=16),
+        lambda doc: doc.convert_to_pdf_a("2b"),
     )
