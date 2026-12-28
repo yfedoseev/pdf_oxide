@@ -1533,7 +1533,7 @@ int main(void) {
             if (![[NSFileManager defaultManager] fileExistsAtPath:path])
                 path = [@"../" stringByAppendingString:name];
             NSError* oe = nil;
-            POXDocument* off = [POXDocument open:path error:&oe];
+            POXDocument* off = [POXDocument openPath:path error:&oe];
             for (NSNumber* use in @[ @YES, @NO ]) {
                 NSMutableString* text = [NSMutableString string];
                 for (POXChar* c in [off extractChars:0
