@@ -234,3 +234,108 @@ fn test_a_kern_after_a_brace_piece_takes_no_letter_from_its_line() {
     let document = PdfDocument::from_bytes(page).unwrap();
     assert_eq!(document.extract_text(0).unwrap(), "⎪dg , a < 1\n⎧\nw = ⎨");
 }
+
+/// The words of the page.
+fn words(document: &PdfDocument) -> Vec<String> {
+    let words = document.extract_words(0).unwrap();
+    words.into_iter().map(|w| w.text).collect()
+}
+
+/// An equation editor draws the brackets of `(x) + (y) >` as one string, the
+/// signs as another and the letters as a third, each spread to its places. The
+/// string of the brackets is cut at the letters, and its last bracket ends at
+/// its glyph where the sign is placed in its spacing, though the string of the
+/// sign starts far before.
+#[test]
+fn test_the_last_piece_of_a_cut_run_ends_at_its_glyph() {
+    // At 10 pt a bracket is 3.33 wide, a letter 5 and a sign 5.84; `>` stands
+    // 3.2 after the last bracket, whose spacing is 5.2.
+    let page = document(
+        "BT /F1 10 Tf 5.2 Tc 1 0 0 1 100 700 Tm [(\\(\\)) -900 (\\(\\))] TJ \
+         18.4 Tc 1 0 0 1 116.86 700 Tm (+>) Tj \
+         21.06 Tc 1 0 0 1 103.4 700 Tm (xy) Tj ET",
+    );
+    assert_eq!(page.extract_text(0).unwrap().trim_end(), "(x) + (y) >");
+    assert_eq!(words(&page), ["(x)", "+", "(y)", ">"]);
+    let inked: Vec<_> = spans(&page)
+        .into_iter()
+        .filter(|(text, ..)| !text.trim().is_empty())
+        .collect();
+    assert_eq!(
+        inked,
+        [
+            ("(x)".to_string(), 100.0, 11.9),
+            ("+".to_string(), 116.9, 5.8),
+            ("(y)".to_string(), 126.1, 11.9),
+            // Nothing is placed in the spacing after the sign: it keeps it.
+            (">".to_string(), 141.1, 24.2),
+        ]
+    );
+}
+
+/// Two glyphs in one string, spread wider than words are: the run after them,
+/// set back by more than a kern to half an em from the glyph, has that gap.
+#[test]
+fn test_a_run_placed_well_short_of_the_pen_keeps_its_gap_after_two_glyphs() {
+    let page = document(
+        "BT /F1 15 Tf 10.29 Tc 1 0 0 1 299.35 690 Tm (\\(\\)) Tj \
+         0 Tc 1 0 0 1 327.13 690 Tm (>) Tj ET",
+    );
+    assert_eq!(page.extract_text(0).unwrap().trim_end(), "() >");
+    assert_eq!(words(&page), ["()", ">"]);
+}
+
+/// A part of a tracked word set back from the pen, near or far, by a `Tm`
+/// continues the word: letters a word space apart at most are one word.
+#[test]
+fn test_a_tracked_word_continued_well_short_of_the_pen_is_one_word() {
+    // The pen stands at 149.336, the ink of `D` ends at 145.336.
+    for x in [143.336, 145.336, 145.836, 146.836, 147.536, 148.336] {
+        let page = document(&format!(
+            "BT /F1 12 Tf 4 Tc 1 0 0 1 100 720 Tm (HEAD) Tj 1 0 0 1 {x} 720 Tm (ING) Tj ET"
+        ));
+        assert_eq!(page.extract_text(0).unwrap().trim_end(), "HEADING", "at {x}");
+    }
+}
+
+/// The number after a leader, set back inside the spacing after its last dot,
+/// leaves the dots whole, however wide they are spread.
+#[test]
+fn test_a_number_set_back_into_a_leader_leaves_its_dots_whole() {
+    for (tc, set_back) in [(3.858, 2.0), (3.858, 3.0), (8.0, 2.0), (8.0, 3.0)] {
+        let x = 100.0 + 8.0 * (2.78 + tc) - set_back;
+        let page = document(&format!(
+            "BT /F1 10 Tf {tc} Tc 1 0 0 1 100 700 Tm (........) Tj \
+             0 Tc 1 0 0 1 {x} 700 Tm (5) Tj ET"
+        ));
+        assert_eq!(
+            page.extract_text(0).unwrap().trim_end(),
+            "........5",
+            "Tc {tc}, set back {set_back}"
+        );
+    }
+}
+
+/// The same with the size in the text matrix and the letters loosely set. The
+/// spaces in the brackets are only what the letter's place reads as today.
+#[test]
+fn test_a_sign_after_a_cut_run_keeps_its_gap_at_a_size_set_by_the_matrix() {
+    let page = document(
+        "BT /F1 1 Tf 0.686 Tc 15 0 0 15 224.38 690 Tm \
+         [(A) 92.6 (\\(\\)) -485.1 (B) 138.4 (\\(\\))] TJ \
+         3.357 Tc 15 0 0 15 268.12 690 Tm (+>) Tj 15 0 0 15 248.69 690 Tm (gg) Tj ET",
+    );
+    assert_eq!(page.extract_text(0).unwrap().trim_end(), "A(g) + B( g ) >");
+    assert_eq!(words(&page), ["A(g)", "+", "B(", "g)", ">"]);
+}
+
+/// A leader drawn two dots at a time keeps the spacing after its last dot too.
+#[test]
+fn test_a_number_set_back_into_a_leader_in_pieces_stands_at_its_dots() {
+    let page = document(&format!(
+        "BT /F1 10 Tf 8 Tc 1 0 0 1 100 700 Tm (..) Tj {} \
+         0 Tc 1 0 0 1 270.48 700 Tm (5) Tj ET",
+        "21.56 0 Td (..) Tj ".repeat(7)
+    ));
+    assert_eq!(page.extract_text(0).unwrap().trim_end(), "................5");
+}

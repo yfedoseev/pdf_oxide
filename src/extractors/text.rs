@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use super::separate_accents::{combining_form, is_over_the_next_letter};
-use super::trailing_spacing::TrailingSpacing;
+use super::trailing_spacing::{NotedSpacing, TrailingSpacing};
 use crate::cache::{BoundedEntryCache, MutexExt};
 use crate::color::cmyk_to_rgb;
 use crate::config::ExtractionProfile;
@@ -3736,9 +3736,9 @@ pub struct TextExtractor<'doc> {
     spacing_records: Vec<SpacingRecord>,
 
     /// The spacing after the last glyph of each run that ends in some, by the
-    /// run's `TextSpan::sequence`, with the run's character count: read by the
-    /// merge, once every pass that may cut a run is done.
-    trailing_spacing: HashMap<usize, (usize, TrailingSpacing)>,
+    /// run's `TextSpan::sequence`; of a run that was cut, of its last piece.
+    /// Read by the merge, once every pass that may cut a run is done.
+    trailing_spacing: HashMap<usize, NotedSpacing>,
     /// History of TJ array offsets for statistical analysis
     ///
     /// Tracks TJ offset values to detect justified vs. normal text through
@@ -8786,21 +8786,18 @@ impl<'doc> TextExtractor<'doc> {
             let trailing = TrailingSpacing::of(&span.text, extras, span.font_size);
             if extras.len() == span.char_widths.len() && !trailing.is_none() {
                 self.trailing_spacing
-                    .insert(span.sequence, (extras.len(), trailing));
+                    .insert(span.sequence, NotedSpacing::of_a_run(extras.len(), trailing));
             }
         }
     }
 
-    /// The spacing `noted` for the run `span` was made of. A piece of a run
-    /// that was cut has other characters than the run, and no note.
-    fn spacing_after(
-        noted: &HashMap<usize, (usize, TrailingSpacing)>,
-        span: &TextSpan,
-    ) -> TrailingSpacing {
-        match noted.get(&span.sequence) {
-            Some(&(chars, spacing)) if chars == span.char_widths.len() => spacing,
-            _ => TrailingSpacing::default(),
-        }
+    /// The spacing `noted` for the run `span` was made of. Of the pieces of a
+    /// run that was cut only the last has a note, that of its own characters.
+    fn spacing_after(noted: &HashMap<usize, NotedSpacing>, span: &TextSpan) -> TrailingSpacing {
+        noted
+            .get(&span.sequence)
+            .map(|note| note.after(span))
+            .unwrap_or_default()
     }
 
     /// This matches the behavior of industry-standard PDF tools.
@@ -12785,8 +12782,8 @@ impl<'doc> TextExtractor<'doc> {
             if !cuts.is_empty() {
                 // The spacing after the run's last glyph is trimmed from its
                 // last piece only where it reaches over the box of another
-                // run drawn on its line: elsewhere it overlaps nothing, and
-                // the run's extent stays what its advances make it.
+                // run drawn on its line; elsewhere the merge decides, by the
+                // note below.
                 let n = s.char_widths.len();
                 let ink_end = starts[n - 1] + s.char_widths[n - 1] - record.extras[n - 1];
                 let run_end = s.bbox.x + s.bbox.width;
@@ -12809,9 +12806,22 @@ impl<'doc> TextExtractor<'doc> {
                         break;
                     }
                 }
-                // The cut has settled where the pieces end.
+                let pieces = cut_span_at(s, &record.extras, &cuts, trim_tail);
+                // The cut has settled where the pieces end, but for a last one
+                // that keeps the spacing after its glyph: a run may still be
+                // placed inside that, as one that starts before it and has a
+                // glyph there.
                 self.trailing_spacing.remove(&s.sequence);
-                cut.push((i, cut_span_at(s, &record.extras, &cuts, trim_tail)));
+                let ends_open = !trim_tail && cuts.last().is_some_and(|c| c.next.is_some());
+                if let Some(last) = pieces.last().filter(|_| ends_open) {
+                    let extras = &record.extras[n - last.char_widths.len()..];
+                    let trailing = TrailingSpacing::of(&last.text, extras, last.font_size);
+                    if !trailing.is_none() {
+                        self.trailing_spacing
+                            .insert(s.sequence, NotedSpacing::of_a_last_piece(last, trailing));
+                    }
+                }
+                cut.push((i, pieces));
             }
         }
         if budget.spent() {
@@ -17206,8 +17216,8 @@ fn offsets_follow_widths(s: &TextSpan) -> bool {
 /// is the distance between the pieces, as a gap between two runs is. A cut
 /// after the last glyph only trims the run's trailing spacing. The last piece
 /// of a run cut inside keeps the spacing after its last glyph unless
-/// `trim_tail`: the caller trims it where it reaches over the box of a run
-/// drawn after it.
+/// `trim_tail`: the caller trims it here where it reaches over the box of a
+/// run drawn after it, and else notes it for the merge.
 fn cut_span_at(
     span: &TextSpan,
     extras: &[f32],
