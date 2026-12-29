@@ -255,3 +255,54 @@ fn test_a_turned_label_over_the_columns_does_not_stop_them() {
     ];
     assert_eq!(read(&spans, &[]), want);
 }
+
+/// Lines beside a picture at the column's left are short, and end at its right
+/// edge: the column is prose by its other lines. The same lines set from the
+/// left edge are counted.
+#[test]
+fn test_a_column_set_around_a_picture_is_read_to_its_end() {
+    let page = |to_the_edge: bool| {
+        let mut spans = woven(&[230.0; 12], &[230.0; 5]);
+        for (k, width) in [90.0, 80.0, 70.0, 60.0, 70.0, 80.0, 90.0]
+            .into_iter()
+            .enumerate()
+        {
+            let x = if to_the_edge { 530.0 - width } else { 300.0 };
+            let line = run(&format!("b{}", k + 5), x, 440.0 - 12.0 * k as f32, width);
+            spans.insert(11 + 2 * k, line);
+        }
+        spans
+    };
+    let want: Vec<String> = ["a", "b"]
+        .iter()
+        .flat_map(|c| (0..12).map(move |k| format!("{c}{k}")))
+        .collect();
+    assert_eq!(read(&page(true), &[]), want);
+    assert_unchanged(page(false));
+}
+
+/// Cells set to the right edge are read by their rows, short and long: in a
+/// right-to-left script, beside prose, and as the labels of it.
+#[test]
+fn test_cells_set_to_the_right_edge_keep_their_rows() {
+    let to_the_edge = |mut spans: Vec<TextSpan>, columns: &[(char, f32)]| {
+        for s in &mut spans {
+            let column = columns.iter().find(|c| s.text.starts_with(c.0));
+            if let Some((_, edge)) = column {
+                s.bbox.x = edge - s.bbox.width;
+            }
+        }
+        spans
+    };
+    let cells = [230.0, 110.0, 190.0, 125.0, 140.0, 60.0];
+    let labels = [200.0, 125.0, 130.0, 115.0, 90.0, 60.0];
+    let others = [210.0, 105.0, 180.0, 120.0, 90.0, 150.0];
+
+    let mut hebrew = to_the_edge(woven(&cells, &others), &[('a', 280.0), ('b', 530.0)]);
+    for s in &mut hebrew {
+        s.text = s.text.replace('a', "\u{05D0}").replace('b', "\u{05D1}");
+    }
+    assert_unchanged(hebrew);
+    assert_unchanged(to_the_edge(woven(&labels, &[230.0; 6]), &[('a', 250.0)]));
+    assert_unchanged(to_the_edge(woven(&[230.0; 6], &labels), &[('b', 530.0)]));
+}
