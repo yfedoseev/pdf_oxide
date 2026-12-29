@@ -5495,7 +5495,9 @@ fn line_labels(spans: &[TextSpan]) -> Vec<(usize, usize)> {
             // precedes it: the symbol before a subscript overlaps the
             // subscript though their centres differ by half a line.
             let lo = ys.partition_point(|&y| y <= cy - lh * 1.5);
-            let hi = ys.partition_point(|&y| y < cy + lh * 1.5);
+            // Far up a page a line's height is lost in its place's rounding:
+            // both ends are then the place itself, and hold nothing.
+            let hi = ys.partition_point(|&y| y < cy + lh * 1.5).max(lo);
             let mut partner: Option<(usize, f32)> = None;
             // The nearest thing to its right on the line, text or not.
             let mut nearest: Option<(usize, f32)> = None;
