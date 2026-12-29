@@ -28646,6 +28646,36 @@ impl PdfDocument {
         Some(gutter_x)
     }
 
+    /// The places from `lo` to `hi`, a `step` apart. The sweep is bounded: a
+    /// cap on the places, and a step too small to move `x` (a page placed far
+    /// from the origin) end it. The callers ask for steps of at least half a
+    /// point over a band of the content width, so only content hundreds of
+    /// thousands of points wide reaches the cap.
+    fn sweep(lo: f32, hi: f32, step: f32) -> Vec<f32> {
+        const MAX_SAMPLES: usize = 400_000;
+        let mut samples: Vec<f32> = Vec::new();
+        let mut x = lo;
+        while x <= hi && samples.len() < MAX_SAMPLES {
+            samples.push(x);
+            let next = x + step;
+            if next <= x {
+                break;
+            }
+            x = next;
+        }
+        samples
+    }
+
+    /// [`Self::sweep`], or `None` where its bounds end it before `hi`: what
+    /// stands beyond is not seen, and no gutter is to be found.
+    fn whole_sweep(lo: f32, hi: f32, step: f32) -> Option<Vec<f32>> {
+        let samples = Self::sweep(lo, hi, step);
+        samples
+            .last()
+            .is_none_or(|&x| x + step > hi)
+            .then_some(samples)
+    }
+
     /// The near-empty vertical corridors of a set of column boxes: the
     /// `[start, end)` x-intervals in `lo..=hi`, sampled every `step`, that at
     /// most `empty_max` boxes straddle (by more than 2 pt on each side) and
@@ -28664,21 +28694,7 @@ impl PdfDocument {
         // straddles the points between its two trimmed edges, which are a
         // run of the ascending samples, so counts come from a difference
         // array rather than a pass over every box at every sample.
-        // The sweep is bounded: a cap on the samples, and a step too small to
-        // move `x` (a page placed far from the origin) ends it. The callers
-        // ask for steps of at least half a point over a band of the content
-        // width, so the cap is far above anything they admit.
-        const MAX_SAMPLES: usize = 400_000;
-        let mut samples: Vec<f32> = Vec::new();
-        let mut x = lo;
-        while x <= hi && samples.len() < MAX_SAMPLES {
-            samples.push(x);
-            let next = x + step;
-            if next <= x {
-                break;
-            }
-            x = next;
-        }
+        let samples = Self::sweep(lo, hi, step);
         let mut delta = vec![0i64; samples.len() + 1];
         for (l, r) in cols {
             let first = samples.partition_point(|&s| {
@@ -29631,7 +29647,7 @@ impl PdfDocument {
                     .saturating_sub(closes.partition_point(|&c| c <= x))
             };
             let step = (content_w / 400.0).clamp(0.5, 3.0);
-            let (mut x, mut run_start, mut in_run) = (cmin, cmin, false);
+            let (mut run_start, mut in_run) = (cmin, false);
             let mut second_gutter = false;
             let mut close_run = |from: f32, to: f32| {
                 let (w, mid) = (to - from, (from + to) * 0.5);
@@ -29639,7 +29655,7 @@ impl PdfDocument {
                     second_gutter = true;
                 }
             };
-            while x <= cmax {
+            for x in Self::whole_sweep(cmin, cmax, step)? {
                 if straddle_at(x) <= empty_max {
                     if !in_run {
                         run_start = x;
@@ -29649,7 +29665,6 @@ impl PdfDocument {
                     close_run(run_start, x);
                     in_run = false;
                 }
-                x += step;
             }
             if in_run {
                 close_run(run_start, cmax);
@@ -29978,8 +29993,7 @@ impl PdfDocument {
         // Every corridor, not just the winner: the three-column test below needs
         // to know whether a second one stands a column away.
         let mut corridors: Vec<(f32, f32)> = Vec::new();
-        let mut x = lo;
-        while x <= hi {
+        for x in Self::whole_sweep(lo, hi, step)? {
             if straddle_at(x) <= empty_max {
                 if !in_run {
                     run_start = x;
@@ -29989,7 +30003,6 @@ impl PdfDocument {
                 corridors.push((x - run_start, (run_start + x) * 0.5));
                 in_run = false;
             }
-            x += step;
         }
         if in_run {
             corridors.push((hi - run_start, (run_start + hi) * 0.5));
@@ -30365,7 +30378,7 @@ impl PdfDocument {
                 return None;
             }
             let mut further = false;
-            let (mut x, mut run_start, mut in_run) = (cmin, cmin, false);
+            let (mut run_start, mut in_run) = (cmin, false);
             let mut close_run = |from: f32, to: f32| {
                 let (w, mid) = (to - from, (from + to) * 0.5);
                 if w >= (0.4 * best_w).max(6.0)
@@ -30378,7 +30391,7 @@ impl PdfDocument {
                     further = true;
                 }
             };
-            while x <= cmax {
+            for x in Self::whole_sweep(cmin, cmax, step)? {
                 if straddle_at(x) <= empty_max {
                     if !in_run {
                         run_start = x;
@@ -30388,7 +30401,6 @@ impl PdfDocument {
                     close_run(run_start, x);
                     in_run = false;
                 }
-                x += step;
             }
             if in_run {
                 close_run(run_start, cmax);
@@ -30488,8 +30500,11 @@ impl PdfDocument {
                             }))
                         .then_some(mid)
                     };
-                    let (mut x, mut run_start, mut in_run) = (cmin, cmin, false);
-                    while x <= cmax && second_gutter.is_none() {
+                    let (mut run_start, mut in_run) = (cmin, false);
+                    for x in Self::whole_sweep(cmin, cmax, step)? {
+                        if second_gutter.is_some() {
+                            break;
+                        }
                         if straddle_in_rows(x) <= empty_max {
                             if !in_run {
                                 run_start = x;
@@ -30499,7 +30514,6 @@ impl PdfDocument {
                             second_gutter = hidden(run_start, x);
                             in_run = false;
                         }
-                        x += step;
                     }
                     if in_run && second_gutter.is_none() {
                         second_gutter = hidden(run_start, cmax);
