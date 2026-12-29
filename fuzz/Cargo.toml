@@ -8,7 +8,7 @@
 # root workspace) so the nightly + sanitizer toolchain cargo-fuzz needs never
 # affects the normal `cargo build`/`cargo test` matrix.
 #
-# Run locally:  cargo +nightly fuzz run fuzz_parse -- -max_total_time=300
+# Run locally:  cargo +nightly-2026-12-28 fuzz run fuzz_parse -- -max_total_time=300
 [package]
 name = "pdf-oxide-fuzz"
 version = "0.0.0"

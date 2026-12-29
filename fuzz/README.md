@@ -36,12 +36,13 @@ with MD5 and RC4) and FIPS (`--no-default-features --features fips`, which
 installs the AWS-LC provider in each target's `init` and refuses R2-R4). The
 nightly workflow runs both.
 
-Run a target locally:
+Run a target locally, with the nightly named in `tools/run_fuzz.py`
+(`rustup toolchain install nightly-2026-12-28`):
 
     tools/run_fuzz.py --replay
-    cargo +nightly fuzz run fuzz_render fuzz/corpus/fuzz_render fuzz/seeds -- -max_total_time=300
-    cargo +nightly fuzz run fuzz_encryption fuzz/corpus/fuzz_encryption fuzz/seeds_raw/fuzz_encryption
-    cargo +nightly fuzz run --no-default-features --features fips fuzz_encryption
+    cargo +nightly-2026-12-28 fuzz run fuzz_render fuzz/corpus/fuzz_render fuzz/seeds -- -max_total_time=300
+    cargo +nightly-2026-12-28 fuzz run fuzz_encryption fuzz/corpus/fuzz_encryption fuzz/seeds_raw/fuzz_encryption
+    cargo +nightly-2026-12-28 fuzz run --no-default-features --features fips fuzz_encryption
 
 ## What a red fuzz job means
 
