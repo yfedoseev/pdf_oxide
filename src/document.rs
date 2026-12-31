@@ -22750,11 +22750,6 @@ impl PdfDocument {
         // SIMD-accelerated pre-check using memchr to find candidate positions
         // for BT (Begin Text) and Do (XObject invocation) operators.
         // ~50x faster than byte-by-byte scanning for large graphics-heavy pages.
-        fn is_boundary(b: u8) -> bool {
-            b.is_ascii_whitespace()
-                || matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
-        }
-
         // Search for 'B' (BT) and 'D' (Do) candidates using SIMD memchr
         let len = data.len();
         let mut offset = 0;
@@ -22768,20 +22763,12 @@ impl PdfDocument {
                         break;
                     }
                     // Check for BT operator
-                    if data[i] == b'B' && data[i + 1] == b'T' {
-                        let before_ok = i == 0 || is_boundary(data[i - 1]);
-                        let after_ok = i + 2 >= len || is_boundary(data[i + 2]);
-                        if before_ok && after_ok {
-                            return true;
-                        }
+                    if data[i] == b'B' && data[i + 1] == b'T' && Self::is_operator(data, i, i + 2) {
+                        return true;
                     }
                     // Check for Do operator
-                    if data[i] == b'D' && data[i + 1] == b'o' {
-                        let before_ok = i == 0 || is_boundary(data[i - 1]);
-                        let after_ok = i + 2 >= len || is_boundary(data[i + 2]);
-                        if before_ok && after_ok {
-                            return true;
-                        }
+                    if data[i] == b'D' && data[i + 1] == b'o' && Self::is_operator(data, i, i + 2) {
+                        return true;
                     }
                     offset = i + 1;
                 },
@@ -22834,33 +22821,27 @@ impl PdfDocument {
     /// (`Tj`, `TJ`, `'` or `"`, §9.4.3) as a token of its own. Bytes inside a
     /// string can match too; that only costs the caller a parse.
     pub(crate) fn has_text_showing_operator(data: &[u8]) -> bool {
-        fn is_boundary(b: u8) -> bool {
-            b.is_ascii_whitespace()
-                || matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
-        }
-        let len = data.len();
-        let before_ok = |i: usize| i == 0 || is_boundary(data[i - 1]);
-        let after_ok = |end: usize| end >= len || is_boundary(data[end]);
-        for i in memchr::memchr3_iter(b'T', b'\'', b'"', data) {
-            let shows = match data[i] {
-                b'T' => i + 1 < len && matches!(data[i + 1], b'j' | b'J') && after_ok(i + 2),
-                b'\'' | b'"' => after_ok(i + 1),
-                _ => false,
-            };
-            if shows && before_ok(i) {
-                return true;
-            }
-        }
-        false
+        memchr::memchr3_iter(b'T', b'\'', b'"', data).any(|i| match data[i] {
+            b'T' => {
+                matches!(data.get(i + 1), Some(b'j' | b'J')) && Self::is_operator(data, i, i + 2)
+            },
+            _ => Self::is_operator(data, i, i + 1),
+        })
+    }
+
+    /// Whether `data[start..end]` is an operator of its own, as the content
+    /// parser reads one: a run of letters, digits, `*`, `'` and `"`. White
+    /// space, NUL too, and delimiters end it (§7.2.2). So does any other byte:
+    /// strictly it belongs to the token, but the parser reads the operator
+    /// before the stray bytes of a damaged stream, and the two must agree.
+    fn is_operator(data: &[u8], start: usize, end: usize) -> bool {
+        let is_part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'*' | b'\'' | b'"');
+        !data[..start].last().is_some_and(is_part) && !data.get(end).is_some_and(is_part)
     }
 
     /// Whether decoded content stream data contains a `BT` operator — a text
     /// object (§9.4.1), where text shall be shown.
     pub(crate) fn has_text_object(data: &[u8]) -> bool {
-        fn is_boundary(b: u8) -> bool {
-            b.is_ascii_whitespace()
-                || matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
-        }
         let len = data.len();
         let mut offset = 0;
         while offset + 1 < len {
@@ -22868,12 +22849,8 @@ impl PdfDocument {
                 return false;
             };
             let i = offset + pos;
-            if i + 1 < len && data[i + 1] == b'T' {
-                let before_ok = i == 0 || is_boundary(data[i - 1]);
-                let after_ok = i + 2 >= len || is_boundary(data[i + 2]);
-                if before_ok && after_ok {
-                    return true;
-                }
+            if i + 1 < len && data[i + 1] == b'T' && Self::is_operator(data, i, i + 2) {
+                return true;
             }
             offset = i + 1;
         }
@@ -64517,6 +64494,8 @@ mod tests {
             b"(next line)'",
             b"1 2 (spaced) \"",
             b"Tj",
+            b"(stray bytes) Tj\xFF\xFF",
+            b"(stray bytes) \xFFTJ",
         ] {
             assert!(
                 PdfDocument::has_text_showing_operator(shows),
@@ -64529,6 +64508,8 @@ mod tests {
             b"/Tjx Do",
             b"0 0 m 5 5 l S",
             b"XTj Do",
+            b"Tj2 Do",
+            b"T*' Do",
             b"",
         ] {
             assert!(

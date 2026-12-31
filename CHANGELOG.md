@@ -65,6 +65,7 @@ All notable changes to PDFOxide are documented here.
 - **An image drawn very long along one side is not scaled to that length.** The work is bounded by the samples of the image and the size of the page (#3534).
 - **Long runs of numbers in a content stream, and one line at very many places of a page, are searched in linear time.** Each took time that grew with its square (#3535).
 - **A space that draws nothing is not reported as a glyph that was lost.** Rendering warned "painted nothing" for each space of an embedded font. Reported by @Tsafaras (#3503).
+- **Text before a NUL or stray bytes is read on a page without fonts.** Such a page is only parsed where its content shows text, and that look missed `Tj` before a NUL, which is white space, and before the stray bytes of a damaged stream, where the parser reads it. `extract_text` gave nothing where `extract_chars` gave the text (#3551).
 
 ### Changed
 
