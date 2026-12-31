@@ -60,9 +60,11 @@ impl StreamDecoder for Jbig2Decoder {
 /// as they are well formed. A region must fit the budget every other image
 /// buffer is held to, and may not be far larger than the page it is drawn on.
 /// Encoders do round a region up to a byte or a strip, so it is refused only
-/// past both [`REGION_FREE_AREA`] and four times the page. The same goes for
-/// the grid of a halftone region (§7.4.5.1.2) and for the bitmap a pattern
-/// dictionary (§7.4.4.1) holds its patterns in, side by side.
+/// past both [`REGION_FREE_AREA`] and four times the page. Until the page gives
+/// its size it is the image of `image_area` pixels that counts; `None` is data
+/// that several images share. The same goes for the grid of a halftone region
+/// (§7.4.5.1.2) and for the bitmap a pattern dictionary (§7.4.4.1) holds its
+/// patterns in, side by side.
 ///
 /// A region that does not fit ends the stream there, and the regions before it
 /// are kept, as for any region that fails to decode; with none before it there
@@ -71,22 +73,30 @@ impl StreamDecoder for Jbig2Decoder {
 /// ISO 32000-1:2008 §7.4.7 and ITU-T T.88 §7.2 (segment header), §7.4.1
 /// (region segment information field).
 #[cfg_attr(not(feature = "rendering"), allow(dead_code))]
-pub(crate) fn decodable_part(data: &[u8]) -> Result<&[u8]> {
+pub(crate) fn decodable_part(data: &[u8], image_area: Option<u64>) -> Result<&[u8]> {
     let be32 = |at: usize| -> Option<u32> {
         data.get(at..at.checked_add(4)?)
             .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     };
     let mut at = 0usize;
-    let mut page_area: Option<u64> = None;
+    let of_image = image_area.map(|area| (area, "image"));
+    // The area a region may not be far larger than, and whose it is.
+    let mut of_page: Option<(u64, &str)> = None;
     let mut drawn = false;
     let mut total = 0u64;
     // A segment that  cannot be read is left to the decoder to report.
     while let Some((kind, body, length)) = segment_header(data, at) {
         // The page information segment (§7.4.8) gives the page bitmap's size;
-        // a height of 0xFFFFFFFF is a page of unknown height (striped).
+        // a height of 0xFFFFFFFF is a page of unknown height (striped), which
+        // counts as the image. The data holds one page; where it names more,
+        // the smallest counts.
         if kind == 48 {
             if let (Some(w), Some(h)) = (be32(body), be32(body + 4)) {
-                page_area = (h != u32::MAX).then(|| u64::from(w) * u64::from(h));
+                let stated = match h {
+                    u32::MAX => of_image,
+                    _ => Some((u64::from(w) * u64::from(h), "page")),
+                };
+                of_page = of_page.into_iter().chain(stated).min();
             }
         }
         // An unknown length (immediate generic region, §7.2.7) ends at a
@@ -115,7 +125,7 @@ pub(crate) fn decodable_part(data: &[u8]) -> Result<&[u8]> {
             for (w, h) in region.into_iter().chain(inner) {
                 total += u64::from(w) * u64::from(h);
                 if let Err(refused) =
-                    check_region(w, h, page_area).and_then(|()| check_total(total))
+                    check_region(w, h, of_page.or(of_image)).and_then(|()| check_total(total))
                 {
                     if !drawn {
                         return Err(refused);
@@ -150,13 +160,35 @@ fn pattern_bitmap(data: &[u8], body: usize) -> Option<(u32, u32)> {
 /// is decoded whatever its page: it costs a fraction of a second.
 const REGION_FREE_AREA: u64 = 1 << 22;
 
-fn check_region(w: u32, h: u32, page_area: Option<u64>) -> Result<()> {
+/// The most pixels of a region on a page, or of a page in an image, of `area`.
+fn most_beside(area: u64) -> u64 {
+    REGION_FREE_AREA.max(area.saturating_mul(4))
+}
+
+/// Refuses a page of `page` pixels, width and height, that is far larger than
+/// the image of `image_area` it is the data of. The decoder fills all of it.
+///
+/// ISO 32000-1:2008 §7.4.7: the data of an image holds the one page that the
+/// image represents, so the two have one size. Rounding up is let pass, as for
+/// a region.
+#[cfg(feature = "rendering")]
+pub(crate) fn check_page(page: (u32, u32), image_area: u64) -> Result<()> {
+    let (w, h) = page;
+    if u64::from(w) * u64::from(h) <= most_beside(image_area) {
+        return Ok(());
+    }
+    Err(Error::Decode(format!(
+        "JBIG2 page of {w}x{h} pixels is far larger than its {image_area}-pixel image"
+    )))
+}
+
+fn check_region(w: u32, h: u32, bound: Option<(u64, &str)>) -> Result<()> {
     crate::limits::sample_buffer_len(w, h, 1, "JBIG2 region")?;
     let area = u64::from(w) * u64::from(h);
-    match page_area {
-        Some(page) if area > REGION_FREE_AREA.max(page.saturating_mul(4)) => Err(Error::Decode(
-            format!("JBIG2 region of {w}x{h} pixels is far larger than its {page}-pixel page"),
-        )),
+    match bound {
+        Some((most, whose)) if area > most_beside(most) => Err(Error::Decode(format!(
+            "JBIG2 region of {w}x{h} pixels is far larger than its {most}-pixel {whose}"
+        ))),
         _ => Ok(()),
     }
 }
