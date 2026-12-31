@@ -3764,6 +3764,7 @@ fn render_type3_to_plates(
         }
         return Ok(());
     }
+    let font_dict = &*crate::fonts::font_dict::type3_with_numbers_in_place(font_dict, doc);
     let font_matrix = super::page_renderer::type3_font_matrix(font_dict);
     let font_resources = font_dict
         .get("Resources")

@@ -16,8 +16,14 @@ use pdf_oxide::writer::form_fields::TextFieldWidget;
 /// signed signature field (9) whose signature is object 10. `perms` goes in
 /// the catalog, `lock` in the signature field.
 fn form(perms: &str, lock: &str) -> Vec<u8> {
+    form_with(perms, lock, "/Widget", "(locked)")
+}
+
+/// [`form`] with the subtype and the name of the field `locked`; object 11 is the name `/Widget`
+/// and object 12 the string `(locked)`.
+fn form_with(perms: &str, lock: &str, subtype: &str, name: &str) -> Vec<u8> {
     let mut buf = b"%PDF-1.7\n".to_vec();
-    let mut off = vec![0usize; 11];
+    let mut off = vec![0usize; 13];
     obj(
         &mut buf,
         &mut off,
@@ -36,15 +42,15 @@ fn form(perms: &str, lock: &str) -> Vec<u8> {
          /Annots [5 0 R 6 0 R 8 0 R 9 0 R] >>",
     );
     stream(&mut buf, &mut off, 4, b"");
-    let text = |t: &str, y: u32| {
+    let text = |subtype: &str, name: &str, y: u32| {
         format!(
-            "<< /Type /Annot /Subtype /Widget /FT /Tx /T ({t}) /P 3 0 R \
+            "<< /Type /Annot /Subtype {subtype} /FT /Tx /T {name} /P 3 0 R \
              /Rect [100 {y} 300 {}] /DA (/Helv 12 Tf 0 g) >>",
             y + 20
         )
     };
-    obj(&mut buf, &mut off, 5, &text("free", 700));
-    obj(&mut buf, &mut off, 6, &text("locked", 650));
+    obj(&mut buf, &mut off, 5, &text("/Widget", "(free)", 700));
+    obj(&mut buf, &mut off, 6, &text(subtype, name, 650));
     obj(&mut buf, &mut off, 7, "<< /FT /Tx /T (grp) /Kids [8 0 R] >>");
     obj(
         &mut buf,
@@ -71,6 +77,8 @@ fn form(perms: &str, lock: &str) -> Vec<u8> {
          /Reference [<< /Type /SigRef /TransformMethod /DocMDP \
          /TransformParams << /Type /TransformParams /P 2 /V /1.2 >> >>] >>",
     );
+    obj(&mut buf, &mut off, 11, "/Widget");
+    obj(&mut buf, &mut off, 12, "(locked)");
     write_xref(&mut buf, &off);
     buf
 }
@@ -79,12 +87,10 @@ fn certified() -> DocumentEditor {
     DocumentEditor::from_bytes(form("/Perms << /DocMDP 10 0 R >>", "")).expect("open")
 }
 
+const LOCK: &str = "/Lock << /Type /SigFieldLock /Action /Include /Fields [(locked) (grp)] >>";
+
 fn field_locked() -> DocumentEditor {
-    DocumentEditor::from_bytes(form(
-        "",
-        "/Lock << /Type /SigFieldLock /Action /Include /Fields [(locked) (grp)] >>",
-    ))
-    .expect("open")
+    DocumentEditor::from_bytes(form("", LOCK)).expect("open")
 }
 
 fn fill(editor: &mut DocumentEditor, name: &str) -> pdf_oxide::Result<()> {
@@ -189,7 +195,20 @@ fn test_field_lock_refuses_removing_the_locked_field() {
 
 #[test]
 fn test_field_lock_refuses_flattening_the_locked_field() {
-    let mut editor = field_locked();
-    editor.flatten_forms().expect("staged");
-    assert!(editor.save_to_bytes().is_err(), "flattening a locked field changes it");
+    // Any value may be an object of its own (§7.3.10).
+    for (subtype, name) in [
+        ("/Widget", "(locked)"),
+        ("11 0 R", "(locked)"),
+        ("/Widget", "12 0 R"),
+    ] {
+        let file = form_with("", LOCK, subtype, name);
+        let mut editor = DocumentEditor::from_bytes(file).expect("open");
+        editor.flatten_forms().expect("staged");
+        let refused = editor.save_to_bytes().expect_err("a locked field changes");
+        assert_eq!(
+            refused.to_string(),
+            "Invalid operation: flattening page 1 would change field 'locked', which a signed \
+             field's FieldMDP lock covers"
+        );
+    }
 }

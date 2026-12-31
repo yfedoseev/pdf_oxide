@@ -2178,18 +2178,14 @@ impl FontInfo {
             reason: "Font object is not a dictionary".to_string(),
         })?;
 
-        // Extract Subtype (required)
-        let subtype = font_dict
-            .get("Subtype")
-            .and_then(|obj| obj.as_name())
-            .unwrap_or("Unknown")
-            .to_string();
+        // Extract Subtype (required). Any entry may be an object of its own (§7.3.10).
+        let subtype = doc
+            .entry_name(font_dict, "Subtype")
+            .unwrap_or_else(|| "Unknown".to_string());
 
         // Extract BaseFont (required, but for a Type 3 font, which has none)
-        let base_font = font_dict
-            .get("BaseFont")
-            .and_then(|obj| obj.as_name())
-            .map(str::to_string)
+        let base_font = doc
+            .entry_name(font_dict, "BaseFont")
             .or_else(|| {
                 (subtype == "Type3")
                     .then(|| Self::type3_font_name(font_dict, doc))
@@ -2225,13 +2221,14 @@ impl FontInfo {
         // Standard Type 1 FontMatrix is [0.001 0 0 0.001 0 0], so widths are in 1/1000 em.
         // Type 3 fonts can use an identity FontMatrix [1 0 0 1 0 0], meaning widths are
         // in text-space units directly (no 1/1000 scaling needed).
+        let type3 = type3_with_numbers_in_place(font_dict, doc);
         let font_matrix_a = if subtype == "Type3" {
-            type3_font_matrix_a(font_dict)
+            type3_font_matrix_a(&type3)
         } else {
             0.001
         };
         let type3_em = if subtype == "Type3" {
-            type3_glyph_height(font_dict)
+            type3_glyph_height(&type3)
         } else {
             None
         };
@@ -2512,8 +2509,11 @@ impl FontInfo {
 
             // Inspect for `-V` predefined name or embedded `/WMode 1 def`
             // before parse_encoding flattens the variant.
-            let (_enc_name, wm) =
-                Self::resolve_encoding_writing_mode(&resolved_enc_obj, encoding_program.as_deref());
+            let (_enc_name, wm) = Self::resolve_encoding_writing_mode(
+                &resolved_enc_obj,
+                encoding_program.as_deref(),
+                doc,
+            );
             encoding_wmode = wm;
 
             if is_symbolic_font(flags) {
@@ -2854,10 +2854,7 @@ impl FontInfo {
         // Table 122: the width of a code outside FirstChar..LastChar.
         let missing_width = font_dict
             .get("FontDescriptor")
-            .and_then(|d| match d {
-                Object::Reference(r) => doc.load_object(*r).ok(),
-                other => Some(other.clone()),
-            })
+            .and_then(|slot| Self::resolve_descriptor(slot, doc))
             .and_then(|d| {
                 let w = d.as_dict()?.get("MissingWidth")?;
                 w.as_real()
@@ -3469,14 +3466,15 @@ impl FontInfo {
         };
 
         // Get CIDFont subtype (required: CIDFontType0 or CIDFontType2)
-        let cid_font_type = cidfont_dict
-            .get("Subtype")
-            .and_then(|obj| obj.as_name())
-            .ok_or_else(|| Error::ParseError {
-                offset: 0,
-                reason: format!("Type0 font '{}': CIDFont missing required /Subtype", base_font),
-            })?
-            .to_string();
+        let cid_font_type =
+            doc.entry_name(cidfont_dict, "Subtype")
+                .ok_or_else(|| Error::ParseError {
+                    offset: 0,
+                    reason: format!(
+                        "Type0 font '{}': CIDFont missing required /Subtype",
+                        base_font
+                    ),
+                })?;
 
         // Validate subtype
         if cid_font_type != "CIDFontType0" && cid_font_type != "CIDFontType2" {
@@ -3770,12 +3768,34 @@ impl FontInfo {
     }
 
     /// The object a `/FontDescriptor` entry stands for: loaded when it is a
-    /// reference, taken as it is when it is a dictionary, None otherwise.
+    /// reference, taken as it is when it is a dictionary, None otherwise. The
+    /// numbers its readers take from it are put in place, as each may be an
+    /// object of its own (§7.3.10); one that cannot be read is left out.
     fn resolve_descriptor(slot: &Object, doc: &PdfDocument) -> Option<Object> {
-        match slot.as_reference() {
-            Some(r) => doc.load_object(r).ok(),
-            None => slot.as_dict().map(|_| slot.clone()),
+        const NUMBERS: [&str; 6] = [
+            "FontWeight",
+            "Flags",
+            "StemV",
+            "Ascent",
+            "Descent",
+            "MissingWidth",
+        ];
+        let mut descriptor = match slot.as_reference() {
+            Some(r) => doc.load_object(r).ok()?,
+            None => slot.as_dict().map(|_| slot.clone())?,
+        };
+        if let Object::Dictionary(entries) = &mut descriptor {
+            for key in NUMBERS {
+                let Some(value) = entries.get(key).filter(|v| v.as_reference().is_some()) else {
+                    continue;
+                };
+                match number_of(value, doc) {
+                    Some(number) => entries.insert(key.to_string(), number),
+                    None => entries.remove(key),
+                };
+            }
         }
+        Some(descriptor)
     }
 
     /// Read raw /Ascent and /Descent from a font dictionary's /FontDescriptor.
@@ -3785,19 +3805,10 @@ impl FontInfo {
         font_dict: &HashMap<String, Object>,
         doc: &PdfDocument,
     ) -> (Option<f32>, Option<f32>) {
-        let desc_obj = match font_dict.get("FontDescriptor") {
-            Some(obj) => obj,
-            None => return (None, None),
-        };
-        let desc = if let Some(r) = desc_obj.as_reference() {
-            match doc.load_object(r) {
-                Ok(obj) => obj,
-                Err(_) => return (None, None),
-            }
-        } else {
-            desc_obj.clone()
-        };
-        let desc_dict = match desc.as_dict() {
+        let descriptor = font_dict
+            .get("FontDescriptor")
+            .and_then(|slot| Self::resolve_descriptor(slot, doc));
+        let desc_dict = match descriptor.as_ref().and_then(Object::as_dict) {
             Some(d) => d,
             None => return (None, None),
         };
@@ -4158,6 +4169,7 @@ impl FontInfo {
     fn resolve_encoding_writing_mode(
         enc_obj: &Object,
         program: Option<&[u8]>,
+        doc: &PdfDocument,
     ) -> (Option<String>, u8) {
         // Case 1: /Encoding is a /Name atom — predefined CMap name.
         if let Some(name) = enc_obj.as_name() {
@@ -4186,8 +4198,7 @@ impl FontInfo {
         // Table 120: the stream dictionary's /WMode "shall be" the program's.
         // A program that omits it leaves the dictionary's as the statement.
         let dict_wmode = dict
-            .and_then(|d| d.get("WMode"))
-            .and_then(|w| w.as_integer())
+            .and_then(|d| doc.entry_integer(d, "WMode"))
             .and_then(|w| u8::try_from(w).ok())
             .filter(|w| *w <= 1);
         let wmode = stream_wmode.or(dict_wmode).unwrap_or(name_wmode);
@@ -10624,6 +10635,60 @@ fn names_a_regular_face(face: &str) -> bool {
     ];
     (STYLE.iter().any(|w| face.contains(w)) || TEX_REGULAR.iter().any(|p| face.starts_with(p)))
         && !face.contains("bold")
+}
+
+/// The number that `value` is or refers to (§7.3.10).
+fn number_of(value: &Object, doc: &PdfDocument) -> Option<Object> {
+    let is_number = |value: &Object| matches!(value, Object::Integer(_) | Object::Real(_));
+    match value.as_reference() {
+        Some(reference) => {
+            let value = doc.load_object_shared(reference).ok()?;
+            is_number(&value).then(|| Object::clone(&value))
+        },
+        None => is_number(value).then(|| value.clone()),
+    }
+}
+
+/// The dictionary of a Type 3 font with the numbers of its `/FontMatrix` and `/FontBBox` in place.
+/// Each array and each number in it may be an object of its own (§7.3.10); an array with one that
+/// is no number or cannot be read is left out, as none of its other numbers can be told by place.
+pub(crate) fn type3_with_numbers_in_place<'a>(
+    font_dict: &'a HashMap<String, Object>,
+    doc: &PdfDocument,
+) -> std::borrow::Cow<'a, HashMap<String, Object>> {
+    let is_reference = |object: &Object| object.as_reference().is_some();
+    let holds_references = |key: &&str| {
+        font_dict.get(*key).is_some_and(|value| {
+            let items = value.as_array();
+            is_reference(value) || items.is_some_and(|items| items.iter().any(is_reference))
+        })
+    };
+    let mut font = std::borrow::Cow::Borrowed(font_dict);
+    for key in ["FontMatrix", "FontBBox"]
+        .into_iter()
+        .filter(holds_references)
+    {
+        // The longer of the two has six numbers.
+        let array = font_dict[key].as_reference().map_or_else(
+            || Some(Arc::new(font_dict[key].clone())),
+            |r| doc.load_object_shared(r).ok(),
+        );
+        let numbers = array.and_then(|array| {
+            let numbers = array
+                .as_array()?
+                .iter()
+                .take(7)
+                .map(|item| number_of(item, doc));
+            numbers.collect::<Option<Vec<Object>>>()
+        });
+        match numbers {
+            Some(numbers) => font
+                .to_mut()
+                .insert(key.to_string(), Object::Array(numbers)),
+            None => font.to_mut().remove(key),
+        };
+    }
+    font
 }
 
 /// A Type 3 font's `/FontMatrix` element `a`: the horizontal component a

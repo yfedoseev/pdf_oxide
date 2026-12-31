@@ -2225,14 +2225,15 @@ impl DocumentEditor {
             let Some(widget) = widget.as_dict() else {
                 continue;
             };
-            if widget.get("Subtype").and_then(Object::as_name) != Some("Widget") {
+            if self.source.entry_name(widget, "Subtype").as_deref() != Some("Widget") {
                 continue;
             }
             let mut parts: Vec<String> = Vec::new();
             let mut node = Some(widget.clone());
             let mut seen = HashSet::new();
             while let Some(dict) = node {
-                if let Some(t) = dict.get("T").and_then(Object::as_string) {
+                let name = dict.get("T").and_then(|t| self.current_resolved(t));
+                if let Some(t) = name.as_ref().and_then(Object::as_string) {
                     parts.push(crate::text_string::decode_text_string(t));
                 }
                 node = dict
@@ -2964,8 +2965,12 @@ impl DocumentEditor {
                 .get(&r.id)
                 .and_then(|&i| collected[i].1.as_dict().cloned())
         };
-        let is_widget = |d: &HashMap<String, Object>| {
-            d.get("Subtype").and_then(Object::as_name) == Some("Widget")
+        let is_widget = |collected: &[(u32, Object)], d: &HashMap<String, Object>| {
+            let subtype = match d.get("Subtype") {
+                Some(Object::Reference(r)) => index.get(&r.id).map(|&i| &collected[i].1),
+                direct => direct,
+            };
+            subtype.and_then(Object::as_name) == Some("Widget")
         };
 
         // Kid widgets left behind on pages that were not imported.
@@ -2979,7 +2984,9 @@ impl DocumentEditor {
                 .filter(|k| {
                     !k.as_reference()
                         .and_then(|r| dict_of(collected, r))
-                        .is_some_and(|d| is_widget(&d) && matches!(d.get("P"), Some(Object::Null)))
+                        .is_some_and(|d| {
+                            is_widget(collected, &d) && matches!(d.get("P"), Some(Object::Null))
+                        })
                 })
                 .cloned()
                 .collect();
@@ -3004,7 +3011,7 @@ impl DocumentEditor {
             let Some(d) = dict_of(collected, annot) else {
                 continue;
             };
-            if !is_widget(&d) {
+            if !is_widget(collected, &d) {
                 continue;
             }
             let mut current = annot;
@@ -5775,7 +5782,7 @@ impl DocumentEditor {
                 let Some(entries) = annotation.as_dict() else {
                     continue;
                 };
-                if entries.get("Subtype").and_then(Object::as_name) == Some("Widget") {
+                if self.source.entry_name(entries, "Subtype").as_deref() == Some("Widget") {
                     // A widget with a /T of its own is a field, still listed in
                     // its parent's /Kids (§12.7.3.1).
                     widgets.push((widget, entries.get("Parent").and_then(Object::as_reference)));
@@ -13906,7 +13913,7 @@ impl DocumentEditor {
                 else {
                     continue;
                 };
-                if dict.get("Subtype").and_then(Object::as_name) == Some("Widget") {
+                if self.source.entry_name(&dict, "Subtype").as_deref() == Some("Widget") {
                     widgets.push((removed, dict.get("Parent").and_then(Object::as_reference)));
                 }
                 if tagged && dict.contains_key("StructParent") {
@@ -14418,8 +14425,8 @@ impl DocumentEditor {
     ///
     /// # Errors
     /// - [`Error::Unsupported`] if a redacted page shows text in a
-    ///   composite/Type0/unknown font (refused rather than risk a silent
-    ///   under-redaction — fail closed).
+    ///   font that does not tell where it stands (refused rather than risk a
+    ///   silent under-redaction — fail closed).
     /// - [`Error::InvalidPdf`]/[`Error::ParseError`] on an unreadable
     ///   page or content stream.
     pub fn apply_redactions_destructive(
@@ -14562,7 +14569,7 @@ impl DocumentEditor {
                 Some((r, d))
             })
             // Widgets go with their fields.
-            .filter(|(_, d)| d.get("Subtype").and_then(|s| s.as_name()) != Some("Widget"))
+            .filter(|(_, d)| self.source.entry_name(d, "Subtype").as_deref() != Some("Widget"))
             .collect();
         // A redaction annotation goes once it is applied (§12.5.6.23),
         // wherever it lies: its `/Contents` can quote what it marked.
@@ -14802,7 +14809,7 @@ impl DocumentEditor {
         let mut shown: Vec<u32> = Vec::new();
         for entry in &annots {
             let under = |d: &HashMap<String, Object>| {
-                d.get("Subtype").and_then(|s| s.as_name()) == Some("Widget")
+                self.source.entry_name(d, "Subtype").as_deref() == Some("Widget")
                     && annotation_rect(&self.source, d)
                         .is_some_and(|rect| regions.any_intersects(&rect, padding))
             };
@@ -20453,12 +20460,10 @@ mod tests {
                     .collect(),
             )
         };
-        let widget = |parent, page: Object| {
-            dict(vec![
-                ("Subtype", Object::Name("Widget".into())),
-                ("Parent", r(parent)),
-                ("P", page),
-            ])
+        // The second widget has a subtype that is an object of its own (§7.3.10).
+        let name = || Object::Name("Widget".into());
+        let widget = |subtype, parent, page: Object| {
+            dict(vec![("Subtype", subtype), ("Parent", r(parent)), ("P", page)])
         };
         let mut collected = vec![
             (
@@ -20472,16 +20477,21 @@ mod tests {
                 11,
                 dict(vec![
                     ("Parent", r(10)),
-                    ("Kids", Object::Array(vec![r(12), r(13)])),
+                    ("Kids", Object::Array(vec![r(12), r(13), r(14), r(15)])),
                 ]),
             ),
-            (12, widget(11, r(1))),
+            (12, widget(name(), 11, r(1))),
             // Its page was not imported.
-            (13, widget(11, Object::Null)),
+            (13, widget(name(), 11, Object::Null)),
+            (14, widget(r(16), 11, r(1))),
+            (15, widget(r(16), 11, Object::Null)),
+            (16, name()),
+            // A field that is its widget.
+            (17, dict(vec![("Subtype", r(16)), ("P", r(1))])),
         ];
-        let page = dict(vec![("Annots", Object::Array(vec![r(12)]))]);
+        let page = dict(vec![("Annots", Object::Array(vec![r(12), r(14), r(17)]))]);
         let roots = DocumentEditor::merged_page_fields(&page, &mut collected);
-        assert_eq!(roots, vec![ObjectRef::new(10, 0)]);
+        assert_eq!(roots, vec![ObjectRef::new(10, 0), ObjectRef::new(17, 0)]);
         let kids = collected[1]
             .1
             .as_dict()
@@ -20489,7 +20499,7 @@ mod tests {
             .get("Kids")
             .unwrap()
             .clone();
-        assert_eq!(kids, Object::Array(vec![r(12)]));
+        assert_eq!(kids, Object::Array(vec![r(12), r(14)]));
     }
 
     #[test]

@@ -9,7 +9,8 @@
 use pdf_oxide::editor::DocumentEditor;
 use pdf_oxide::object::{Object, ObjectRef};
 
-fn fixture() -> Vec<u8> {
+/// The field of page 1 has the subtype `subtype`; object 9 is the name `/Widget`.
+fn fixture(subtype: &str) -> Vec<u8> {
     let first = "BT /F1 12 Tf 72 720 Td (ALPHA-DELETED-TEXT) Tj ET";
     let second = "BT /F1 12 Tf 72 720 Td (BETA-KEPT-TEXT) Tj ET";
     let objects = [
@@ -23,10 +24,12 @@ fn fixture() -> Vec<u8> {
             .to_string(),
         format!("<< /Length {} >>\nstream\n{first}\nendstream", first.len()),
         format!("<< /Length {} >>\nstream\n{second}\nendstream", second.len()),
-        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (tf) /V (FIELD-ON-DELETED-PAGE) \
-         /Rect [72 600 300 620] /P 3 0 R >>"
-            .to_string(),
+        format!(
+            "<< /Type /Annot /Subtype {subtype} /FT /Tx /T (tf) /V (FIELD-ON-DELETED-PAGE) \
+             /Rect [72 600 300 620] /P 3 0 R >>"
+        ),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "/Widget".to_string(),
     ];
     let mut pdf = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
@@ -80,12 +83,22 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 
 #[test]
 fn test_the_removed_page_and_its_field_are_not_saved() {
-    let mut editor = DocumentEditor::from_bytes(fixture()).expect("fixture opens");
+    assert_saved_without_its_first_page("/Widget");
+}
+
+/// The subtype of a widget may be an object of its own (ISO 32000-1:2008 §7.3.10).
+#[test]
+fn test_the_field_of_a_removed_page_is_not_saved_where_its_subtype_is_an_object_of_its_own() {
+    assert_saved_without_its_first_page("9 0 R");
+}
+
+fn assert_saved_without_its_first_page(subtype: &str) {
+    let mut editor = DocumentEditor::from_bytes(fixture(subtype)).expect("fixture opens");
     editor.remove_page(0).expect("remove");
     let removed = editor.save_to_bytes().expect("save");
     editor.move_page(0, 0).expect("move");
     let moved = editor.save_to_bytes().expect("save");
-    let mut editor = DocumentEditor::from_bytes(fixture()).expect("fixture opens");
+    let mut editor = DocumentEditor::from_bytes(fixture(subtype)).expect("fixture opens");
     let extracted = editor.extract_pages_to_bytes(&[1]).expect("extract");
     editor.select_pages(&[1]).expect("select");
     let selected = editor.save_to_bytes().expect("save");

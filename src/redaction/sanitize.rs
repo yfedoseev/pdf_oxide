@@ -281,8 +281,8 @@ pub(crate) fn sanitize_page_of(
                 kept.push(entry.clone());
                 continue;
             };
-            let subtype = dict.get("Subtype").and_then(|s| s.as_name()).unwrap_or("");
-            if opts.remove_embedded_files && is_embedded_media_subtype(subtype) {
+            let subtype = name_in(dict, "Subtype", resolve).unwrap_or_default();
+            if opts.remove_embedded_files && is_embedded_media_subtype(&subtype) {
                 match id {
                     Some(id) => roots.push(id),
                     None => collect_ref_ids(entry, &mut roots),
@@ -417,6 +417,15 @@ pub(crate) fn has_something_to_remove(
             .any(|value| has_something_to_remove(value, opts, resolve))
 }
 
+/// The name `dict` has under `key`, which may be an object of its own (§7.3.10).
+fn name_in(dict: &HashMap<String, Object>, key: &str, resolve: Resolve<'_>) -> Option<String> {
+    let name = |object: &Object| object.as_name().map(str::to_string);
+    match dict.get(key)? {
+        Object::Reference(r) => name(&*resolve(r.id)?),
+        direct => name(direct),
+    }
+}
+
 /// The keys [`sanitize_object`] removes from `dict` itself, the dictionary of
 /// a stream when `stream`.
 fn removable_keys(
@@ -433,12 +442,12 @@ fn removable_keys(
     };
     let is_metadata = |o: &Object| {
         matches!(o, Object::Stream { dict, .. }
-            if dict.get("Type").and_then(|t| t.as_name()) == Some("Metadata"))
+            if name_in(dict, "Type", resolve).as_deref() == Some("Metadata"))
     };
     let is_file = |o: &Object| {
         o.as_dict().is_some_and(|d| {
             d.contains_key("EF")
-                || matches!(d.get("Type").and_then(|t| t.as_name()), Some("Filespec" | "F"))
+                || matches!(name_in(d, "Type", resolve).as_deref(), Some("Filespec" | "F"))
         })
     };
     let mut gone = Vec::new();
@@ -464,7 +473,7 @@ fn removable_keys(
         let specification = ["F", "UF", "DOS", "Mac", "Unix"]
             .iter()
             .any(|k| dict.contains_key(*k))
-            || matches!(dict.get("Type").and_then(|t| t.as_name()), Some("Filespec" | "F"));
+            || matches!(name_in(dict, "Type", resolve).as_deref(), Some("Filespec" | "F"));
         if specification {
             gone.extend(["EF", "RF"].into_iter().filter(|k| dict.contains_key(*k)));
         }

@@ -2750,8 +2750,8 @@ impl PyPdfDocument {
     /// Destructively apply all queued redactions (true content removal,
     /// ISO 32000-1:2008 §12.5.6.23) and return a report dict.
     ///
-    /// Raises ``RuntimeError`` if content uses a composite/Type0 font
-    /// (refused rather than risk a silent under-redaction).
+    /// Raises ``RuntimeError`` where the font of some text does not tell where
+    /// it stands (refused rather than risk a silent under-redaction).
     #[pyo3(signature = (scrub_metadata=true, remove_javascript=true, remove_embedded_files=true, fill=(0.0, 0.0, 0.0)))]
     fn apply_redactions_destructive(
         &mut self,

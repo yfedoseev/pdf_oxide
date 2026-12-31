@@ -19,22 +19,32 @@ const SECRET_VALUE: &str = "SECRET-FIELD-VALUE";
 const SECRET_APPEARANCE: &str = "SECRET-FIELD-APPEARANCE";
 const KEPT_VALUE: &str = "KEPT-FIELD-VALUE";
 
-fn fixture() -> Vec<u8> {
+/// `subtype` is the `/Subtype` of the widget under the redaction, which is its field too or, with
+/// `is_apart`, object 9; object 8 is the name `/Widget`.
+fn fixture(subtype: &str, is_apart: bool) -> Vec<u8> {
+    let widget = format!(
+        "/Type /Annot /Subtype {subtype} /Rect [72 700 300 720] /P 3 0 R /AP << /N 6 0 R >>"
+    );
+    let field = format!("/FT /Tx /T (secret) /V ({SECRET_VALUE})");
+    let (field, widget) = if is_apart {
+        (format!("<< {field} /Kids [9 0 R] >>"), format!("<< {widget} /Parent 5 0 R >>"))
+    } else {
+        (format!("<< {field} {widget} >>"), "null".to_string())
+    };
+    let shown = if is_apart { 9 } else { 5 };
     let content = "BT /F1 12 Tf 72 400 Td (page) Tj ET";
     let ap = format!("BT /Helv 10 Tf 2 4 Td ({SECRET_APPEARANCE}) Tj ET");
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 7 0 R] >> >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
-         /Annots [5 0 R 7 0 R] \
-         /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>"
-            .to_string(),
-        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
-        // 5: the field under the redaction, merged with its widget
         format!(
-            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (secret) /V ({SECRET_VALUE}) \
-             /Rect [72 700 300 720] /P 3 0 R /AP << /N 6 0 R >> >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+             /Annots [{shown} 0 R 7 0 R] /Resources << /Font << /F1 << /Type /Font \
+             /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>"
         ),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        // 5: the field under the redaction
+        field,
         format!(
             "<< /Type /XObject /Subtype /Form /BBox [0 0 228 20] /Length {} >>\nstream\n{ap}\nendstream",
             ap.len()
@@ -44,6 +54,8 @@ fn fixture() -> Vec<u8> {
             "<< /Type /Annot /Subtype /Widget /FT /Tx /T (kept) /V ({KEPT_VALUE}) \
              /Rect [72 100 300 120] /P 3 0 R >>"
         ),
+        "/Widget".to_string(),
+        widget,
     ];
     let mut pdf = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
@@ -97,9 +109,9 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
         .any(|w| w == needle.as_bytes())
 }
 
-#[test]
-fn test_a_field_under_the_region_leaves_the_form() {
-    let mut editor = DocumentEditor::from_bytes(fixture()).expect("fixture opens");
+/// Which of the texts of the fixture the file saved after the redaction still has.
+fn texts_left(file: Vec<u8>) -> [bool; 3] {
+    let mut editor = DocumentEditor::from_bytes(file).expect("fixture opens");
     editor
         .add_redaction(0, [60.0, 690.0, 320.0, 730.0], None)
         .expect("region");
@@ -107,7 +119,18 @@ fn test_a_field_under_the_region_leaves_the_form() {
         .apply_redactions_destructive(RedactionOptions::default())
         .expect("redaction");
     let everything = every_object_decoded(editor.save_to_bytes().expect("save"));
-    assert!(!contains(&everything, SECRET_VALUE), "the field's value survived");
-    assert!(!contains(&everything, SECRET_APPEARANCE), "the field's appearance survived");
-    assert!(contains(&everything, KEPT_VALUE), "a field elsewhere keeps its value");
+    [SECRET_VALUE, SECRET_APPEARANCE, KEPT_VALUE].map(|text| contains(&everything, text))
+}
+
+#[test]
+fn test_a_field_under_the_region_leaves_the_form() {
+    assert_eq!(texts_left(fixture("/Widget", false)), [false, false, true]);
+    assert_eq!(texts_left(fixture("/Widget", true)), [false, false, true]);
+}
+
+/// Any value may be an object of its own (§7.3.10), the `/Subtype` of a widget too.
+#[test]
+fn test_a_field_whose_subtype_is_an_object_of_its_own_leaves_the_form() {
+    assert_eq!(texts_left(fixture("8 0 R", false)), [false, false, true]);
+    assert_eq!(texts_left(fixture("8 0 R", true)), [false, false, true]);
 }

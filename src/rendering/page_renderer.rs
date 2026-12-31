@@ -5040,6 +5040,7 @@ impl PageRenderer {
             Some(d) => d,
             None => return Ok(string_advance),
         };
+        let font_dict = &*crate::fonts::font_dict::type3_with_numbers_in_place(font_dict, doc);
 
         // Glyph-space → text-space FontMatrix (default 1/1000 em, Type 1-like).
         let font_matrix = type3_font_matrix(font_dict);

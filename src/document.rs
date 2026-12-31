@@ -45643,8 +45643,9 @@ impl PdfDocument {
         };
 
         // Type 3 fonts reference this document's resources via their CharProcs,
-        // so a cached FontInfo cannot cross PdfDocument boundaries.
-        if dict.get("Subtype").and_then(|s| s.as_name()) == Some("Type3") {
+        // so a cached FontInfo cannot cross PdfDocument boundaries. A subtype
+        // that is an object of its own (§7.3.10) may say that it is one.
+        if !matches!(dict.get("Subtype"), Some(Object::Name(subtype)) if subtype != "Type3") {
             return true;
         }
 

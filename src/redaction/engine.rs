@@ -128,7 +128,8 @@ impl PaintResources {
         }
         for (name, font) in entries("Font") {
             let Some(d) = dict_of(&font) else { continue };
-            if d.get("Subtype").and_then(|s| s.as_name()) == Some("Type3") {
+            let subtype = d.get("Subtype").and_then(resolve);
+            if subtype.as_ref().and_then(Object::as_name) == Some("Type3") {
                 out.type3_boxes.insert(name, Type3Boxes::read(&d, &resolve));
             }
         }
@@ -254,6 +255,8 @@ impl Type3Boxes {
             _ => false,
         };
         out.unbounded |= named_elsewhere && out.font.is_none();
+        // Nor is it known what a code draws whose name cannot be read.
+        let mut is_unread = differences.as_ref().and_then(Object::as_array).is_none();
         let mut names: std::collections::BTreeMap<u32, String> = Default::default();
         let mut code = 0u32;
         for item in differences
@@ -270,8 +273,12 @@ impl Type3Boxes {
                     }
                     code = code.saturating_add(1);
                 },
-                _ => {},
+                _ => is_unread = true,
             }
+        }
+        if is_unread {
+            out.unbounded |= out.font.is_none();
+            return out;
         }
         for (code, name) in names {
             let Some(description) = procs.get(&name) else {
@@ -421,7 +428,11 @@ impl FontInfoMetrics {
     /// reconstructable here), so those stay fail-closed.
     fn is_identity_h(&self, font: &str) -> bool {
         self.fonts.get(font).is_some_and(|fi| {
-            fi.subtype == "Type0" && matches!(fi.encoding, Encoding::Identity) && fi.wmode == 0
+            // The widths are the descendant font's, which has no type where it was not read.
+            fi.subtype == "Type0"
+                && fi.cid_font_type.is_some()
+                && matches!(fi.encoding, Encoding::Identity)
+                && fi.wmode == 0
         })
     }
 }
@@ -540,7 +551,7 @@ impl FontMetrics for FontInfoMetrics {
                 .type3_boxes
                 .get(font)
                 .is_some_and(|b| b.unbounded),
-            Some(fi) => fi.subtype != "Type0",
+            Some(fi) => matches!(fi.subtype.as_str(), "Type1" | "MMType1" | "TrueType"),
             None => false,
         }
     }
@@ -694,8 +705,10 @@ pub(crate) fn redact_content(
 
     if te.unsupported_font {
         return Err(Error::Unsupported(
-            "destructive text redaction of composite/Type0 font content is not yet \
-             supported; refusing rather than risk leaving recoverable text"
+            "some text is in a font from which its place cannot be told: a composite font that is \
+             not read by Identity-H or whose descendant font cannot be read, a font that is \
+             missing or of an unknown type, or a Type 3 font that does not say how far its \
+             glyphs reach; redaction is refused rather than risk leaving text"
                 .to_string(),
         ));
     }
