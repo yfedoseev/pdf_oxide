@@ -64,7 +64,16 @@ TARGETS = {
 def build(tree, features):
     """Build every target of the checkout at `tree`."""
     command = ["cargo", f"+{TOOLCHAIN}", "fuzz", "build", *features]
-    subprocess.run(command, cwd=tree, check=True)
+    options = {}
+    if "fips" in features:
+        # `cc` passes the address sanitizer of the Rust code on to C code, and
+        # the FIPS module cannot be built with it.
+        flags = {
+            name: f"{os.environ.get(name, '')} -fno-sanitize=address".strip()
+            for name in ("CFLAGS", "CXXFLAGS")
+        }
+        options["env"] = {**os.environ, **flags}
+    subprocess.run(command, cwd=tree, check=True, **options)
 
 
 def binary(tree, target):

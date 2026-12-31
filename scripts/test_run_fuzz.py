@@ -56,6 +56,21 @@ class Toolchain(unittest.TestCase):
         command = ["cargo", f"+{fuzz.TOOLCHAIN}", "fuzz", "build", "--features", "x"]
         self.assertEqual(run.call_args_list, [mock.call(command, cwd="tree", check=True)])
 
+    def test_the_c_code_of_a_fips_build_goes_without_the_sanitizer(self):
+        features = ["--no-default-features", "--features", "fips"]
+        with (
+            mock.patch.dict(fuzz.os.environ, {"CFLAGS": "-O1", "PATH": "/bin"}, clear=True),
+            mock.patch.object(fuzz.subprocess, "run") as run,
+        ):
+            fuzz.build("tree", features)
+        command = ["cargo", f"+{fuzz.TOOLCHAIN}", "fuzz", "build", *features]
+        env = {
+            "CFLAGS": "-O1 -fno-sanitize=address",
+            "CXXFLAGS": "-fno-sanitize=address",
+            "PATH": "/bin",
+        }
+        self.assertEqual(run.call_args_list, [mock.call(command, cwd="tree", check=True, env=env)])
+
 
 class Verdicts(unittest.TestCase):
     def test_an_input_that_runs_quickly_passes(self):

@@ -42,7 +42,11 @@ Run a target locally, with the nightly named in `tools/run_fuzz.py`
     tools/run_fuzz.py --replay
     cargo +nightly-2026-12-28 fuzz run fuzz_render fuzz/corpus/fuzz_render fuzz/seeds -- -max_total_time=300
     cargo +nightly-2026-12-28 fuzz run fuzz_encryption fuzz/corpus/fuzz_encryption fuzz/seeds_raw/fuzz_encryption
-    cargo +nightly-2026-12-28 fuzz run --no-default-features --features fips fuzz_encryption
+    CFLAGS=-fno-sanitize=address CXXFLAGS=-fno-sanitize=address \
+      cargo +nightly-2026-12-28 fuzz run --no-default-features --features fips fuzz_encryption
+
+The FIPS module cannot be built with the address sanitizer, which `cc` passes
+on to C code; the Rust code keeps it. `tools/run_fuzz.py` sets these flags.
 
 ## What a red fuzz job means
 
