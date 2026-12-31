@@ -1022,34 +1022,31 @@ fn test_a_spread_run_is_cut_only_where_another_runs_glyph_stands_in_its_gap() {
 /// between its ends.
 #[test]
 fn test_a_gap_query_over_a_tall_band_looks_only_at_filled_rows() {
-    let centres: Vec<(i64, f32, f32, u32)> = (0..8)
-        .map(|k| {
-            let y = 700.0 - 40.0 * k as f32;
-            (GlyphCentres::row(y), 100.0 + k as f32, y, k)
-        })
+    let centres: Vec<GlyphPoint> = (0..8)
+        .map(|k| GlyphPoint::centre(100.0 + k as f32, 700.0 - 40.0 * k as f32, k))
         .collect();
-    let index = GlyphCentres::new(centres);
+    let index = GlyphPoints::new(centres);
     let budget = WorkBudget::new(u64::MAX);
     let bound = 4 * 8 + 4;
     for reach in [1.0e9f32, 1.0e30, f32::MAX, f32::INFINITY] {
         spread_cut_probe::take_steps();
-        let found = index.any_between(200.0, 300.0, -reach, reach, &[99], &budget);
-        assert_eq!(found, Some(false));
+        let found = index.run_between(200.0, 300.0, -reach, reach, &[99], &budget);
+        assert_eq!(found, Some(None));
         let steps = spread_cut_probe::take_steps();
         assert!(steps <= bound, "{steps} steps for a band of ±{reach}");
-        let found = index.any_between(99.0, 102.0, -reach, reach, &[99], &budget);
-        assert_eq!(found, Some(true));
+        let found = index.run_between(99.0, 102.0, -reach, reach, &[99], &budget);
+        assert_eq!(found, Some(Some(1)));
         let steps = spread_cut_probe::take_steps();
         assert!(steps <= bound, "{steps} steps for a band of ±{reach}");
     }
     spread_cut_probe::take_steps();
     let nan = f32::NAN;
-    assert_eq!(index.any_between(nan, 300.0, 0.0, 800.0, &[99], &budget), Some(false));
-    assert_eq!(index.any_between(99.0, 300.0, nan, nan, &[99], &budget), Some(false));
+    assert_eq!(index.run_between(nan, 300.0, 0.0, 800.0, &[99], &budget), Some(None));
+    assert_eq!(index.run_between(99.0, 300.0, nan, nan, &[99], &budget), Some(None));
     assert!(spread_cut_probe::take_steps() <= bound);
     // A spent budget stops the query rather than answering it.
     let none = WorkBudget::new(0);
-    assert_eq!(index.any_between(99.0, 102.0, 0.0, 800.0, &[99], &none), None);
+    assert_eq!(index.run_between(99.0, 102.0, 0.0, 800.0, &[99], &none), None);
 }
 
 /// The work of the whole pass over a page stays in proportion to the

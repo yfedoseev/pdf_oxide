@@ -12521,6 +12521,10 @@ impl<'doc> TextExtractor<'doc> {
     /// were drawn. Uniform tracking with nothing between its glyphs, a
     /// letter-spaced heading, is cut nowhere.
     ///
+    /// The scripts of several letters can be one such string, set smaller and
+    /// lower than the letters between its glyphs. The centre of a letter is then
+    /// over the string's box, and its foot is in it: see [`foot_of`].
+    ///
     /// A gap is judged only where the spacing in it is at least the word bar
     /// of the run's font, so the pass does no work on a page none of whose
     /// runs has such a gap. Runs after it are pieces of their run with its
@@ -12588,8 +12592,8 @@ impl<'doc> TextExtractor<'doc> {
                     && record_of(i).is_some_and(|r| r.candidate)
             })
             .collect();
-        // A glyph in a candidate's gap has its centre inside the candidate's
-        // box, so only a run whose box overlaps a candidate's can hold one,
+        // A glyph in a candidate's gap has its centre, or its foot, inside the
+        // candidate's box, so only a run whose box overlaps a candidate's can hold one,
         // and only a candidate that such a run overlaps can be cut: a page set
         // a word at a time judges its skips here and files nothing, and runs
         // overlapping each other away from any candidate are not filed.
@@ -12597,7 +12601,9 @@ impl<'doc> TextExtractor<'doc> {
             .iter()
             .map(|&i| self.spans[i].bbox.height)
             .fold(1.0f32, f32::max);
-        let Some(by_candidate) = RunBands::new(&self.spans, &candidates, reach) else {
+        let whole = |&i: &usize| (i, spans[i].bbox);
+        let Some(by_candidate) = RunBands::new(spans.len(), candidates.iter().map(whole), reach)
+        else {
             return;
         };
         // The extent the candidates' boxes cover, their centres widened by
@@ -12616,20 +12622,34 @@ impl<'doc> TextExtractor<'doc> {
             let cy = b.y + b.height / 2.0;
             b.x < right && b.x + b.width > left && cy >= low && cy <= high
         };
+        // A run taller than any candidate is also placed by its lower part, as
+        // tall as they are: a script stands beside that, and may be far under
+        // the centre of the whole.
+        let lower_part = |b: &Rect| {
+            (b.height > reach).then_some(Rect {
+                height: reach,
+                ..*b
+            })
+        };
+        let meets_candidate = |b: &Rect, i: usize| within(b) && by_candidate.overlaps_other(b, i);
         let near: Vec<usize> = (0..self.spans.len())
             .filter(|&i| {
-                within(&spans[i].bbox)
-                    && !is_invisible_mode(spans[i].render_mode)
+                !is_invisible_mode(spans[i].render_mode)
                     && horizontal(&spans[i])
-                    && by_candidate.overlaps_other(spans, i)
+                    && (meets_candidate(&spans[i].bbox, i)
+                        || lower_part(&spans[i].bbox).is_some_and(|b| meets_candidate(&b, i)))
                     && eligible(i)
                     && spans[i].text.chars().any(|c| !c.is_whitespace())
             })
             .collect();
-        let Some(by_near) = RunBands::new(&self.spans, &near, reach) else {
+        let placed = near.iter().map(whole).chain(
+            near.iter()
+                .filter_map(|&i| Some((i, lower_part(&spans[i].bbox)?))),
+        );
+        let Some(by_near) = RunBands::new(spans.len(), placed, reach) else {
             return;
         };
-        candidates.retain(|&i| by_near.overlaps_other(&self.spans, i));
+        candidates.retain(|&i| by_near.overlaps_other(&spans[i].bbox, i));
         if candidates.is_empty() {
             return;
         }
@@ -12639,7 +12659,7 @@ impl<'doc> TextExtractor<'doc> {
         }
         #[cfg(test)]
         spread_cut_probe::indexed();
-        // The candidates' gaps, as the cut judges them: a glyph centre that
+        // The candidates' gaps, as the cut judges them: a glyph point that
         // stands in none of them is in no query's reach and is not filed.
         let mut gap_spans: Vec<(f32, f32, f32)> = Vec::new();
         for &i in &candidates {
@@ -12666,6 +12686,10 @@ impl<'doc> TextExtractor<'doc> {
         let Some(in_gaps) = GapBands::new(gap_spans, reach) else {
             return;
         };
+        let smallest = candidates
+            .iter()
+            .map(|&i| spans[i].bbox.height)
+            .fold(f32::INFINITY, f32::min);
         let mut visible = Vec::new();
         let mut examined = 0u64;
         for (i, s) in self.spans.iter().enumerate() {
@@ -12673,7 +12697,7 @@ impl<'doc> TextExtractor<'doc> {
                 continue;
             }
             let y = s.bbox.y + s.bbox.height / 2.0;
-            let row = GlyphCentres::row(y);
+            let foot = foot_of(&s.bbox).filter(|foot| foot.of_runs_under > smallest);
             let record = record_of(i);
             let mut x = s.bbox.x;
             for (j, (c, &w)) in s.text.chars().zip(&s.char_widths).enumerate() {
@@ -12682,7 +12706,14 @@ impl<'doc> TextExtractor<'doc> {
                     let cx = x + (w - extra).max(0.0) / 2.0;
                     examined += 1;
                     if cx.is_finite() && y.is_finite() && in_gaps.covers(cx, y) {
-                        visible.push((row, cx, y, i as u32));
+                        visible.push(GlyphPoint::centre(cx, y, i as u32));
+                    }
+                    if let Some(foot) = foot.filter(|foot| in_gaps.covers(cx, foot.y)) {
+                        visible.push(GlyphPoint {
+                            x: cx,
+                            run: i as u32,
+                            ..foot
+                        });
                     }
                 }
                 x += w;
@@ -12693,12 +12724,12 @@ impl<'doc> TextExtractor<'doc> {
         // The budget is set by the glyphs looked at, not the few filed, so
         // the copies' search below has the room it had.
         let budget = WorkBudget::new(examined.saturating_mul(16).saturating_add(64));
-        let visible = GlyphCentres::new(visible);
+        let visible = GlyphPoints::new(visible);
         // The overlapping runs of each text by row, along x: a copy of a run
         // drawn a little apart — a shadow, an overprinted bold — is the same
         // run, and its glyphs stand in no gap of it. A copy stands within a
         // row of its run, so its run looks in its own row and the two beside.
-        let centre_row = |s: &TextSpan| GlyphCentres::row(s.bbox.y + s.bbox.height / 2.0);
+        let centre_row = |s: &TextSpan| GlyphPoints::row(s.bbox.y + s.bbox.height / 2.0);
         let mut along_x: Vec<usize> = (0..self.spans.len()).filter(|&i| overlapped[i]).collect();
         along_x.sort_by(|&a, &b| self.spans[a].bbox.x.total_cmp(&self.spans[b].bbox.x));
         let mut same_text: HashMap<(&str, i64), Vec<usize>> = HashMap::new();
@@ -12726,7 +12757,7 @@ impl<'doc> TextExtractor<'doc> {
             let mut skip = vec![i as u32];
             let cy = s.bbox.y + s.bbox.height / 2.0;
             let row = centre_row(s);
-            let near = (s.bbox.height / 2.0).min(GlyphCentres::ROW);
+            let near = (s.bbox.height / 2.0).min(GlyphPoints::ROW);
             for list in [row.saturating_sub(1), row, row.saturating_add(1)]
                 .iter()
                 .filter_map(|&r| same_text.get(&(s.text.as_str(), r)))
@@ -12762,14 +12793,21 @@ impl<'doc> TextExtractor<'doc> {
             let (y0, y1) = (s.bbox.y, s.bbox.y + s.bbox.height);
             let index = &visible;
             let mut spent = false;
+            let mut of_scripts = false;
             let cuts = spread_cuts(
                 &gaps,
                 &starts,
                 &s.char_widths,
                 &record.extras,
                 s.bbox.x + s.bbox.width,
-                |from, to| match index.any_between(from, to, y0, y1, &skip, &budget) {
-                    Some(hit) => hit,
+                |from, to| match index.run_between(from, to, y0, y1, &skip, &budget) {
+                    Some(hit) => {
+                        of_scripts |= hit.is_some_and(|run| {
+                            foot_of(&spans[run as usize].bbox)
+                                .is_some_and(|foot| foot.of_runs_under > y1 - y0)
+                        });
+                        hit.is_some()
+                    },
                     None => {
                         spent = true;
                         false
@@ -12782,8 +12820,9 @@ impl<'doc> TextExtractor<'doc> {
             if !cuts.is_empty() {
                 // The spacing after the run's last glyph is trimmed from its
                 // last piece only where it reaches over the box of another
-                // run drawn on its line; elsewhere the merge decides, by the
-                // note below.
+                // run drawn on its line, or where the pieces are scripts of the
+                // taller letters between them, which begin and end at their
+                // glyphs; elsewhere the merge decides, by the note below.
                 let n = s.char_widths.len();
                 let ink_end = starts[n - 1] + s.char_widths[n - 1] - record.extras[n - 1];
                 let run_end = s.bbox.x + s.bbox.width;
@@ -12791,7 +12830,7 @@ impl<'doc> TextExtractor<'doc> {
                 // Each run looked at costs a step of the page's budget, as the
                 // glyph queries do.
                 let from = near_by_x.partition_point(|&j| self.spans[j].bbox.x < ink_end);
-                let mut trim_tail = false;
+                let mut trim_tail = of_scripts;
                 for &j in near_by_x[from..]
                     .iter()
                     .take_while(|&&j| self.spans[j].bbox.x < run_end)
@@ -17329,25 +17368,27 @@ struct RunBands {
 impl RunBands {
     const OFFSETS: [f64; 2] = [0.0, 0.5];
 
-    /// The runs `members` of `spans`, on bands `2 × reach` across; `None`
-    /// when `reach` is no finite positive size.
-    fn new(spans: &[TextSpan], members: &[usize], reach: f32) -> Option<Self> {
+    /// The runs `members`, each with the box it is filed by, of a page of
+    /// `runs`, on bands `2 × reach` across; `None` when `reach` is no finite
+    /// positive size.
+    fn new(
+        runs: usize,
+        members: impl Iterator<Item = (usize, Rect)> + Clone,
+        reach: f32,
+    ) -> Option<Self> {
         if !(reach.is_finite() && reach > 0.0) {
             return None;
         }
         let side = f64::from(reach) * 2.0;
         let grids = Self::OFFSETS.map(|offset| {
-            let mut runs: Vec<(i64, f32, f32, usize)> = members
-                .iter()
-                .map(|&i| {
-                    let b = &spans[i].bbox;
-                    (Self::band(b, side, offset), b.x, b.x + b.width, i)
-                })
+            let mut filed: Vec<(i64, f32, f32, usize)> = members
+                .clone()
+                .map(|(i, b)| (Self::band(&b, side, offset), b.x, b.x + b.width, i))
                 .collect();
-            runs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-            let mut furthest = Vec::with_capacity(runs.len());
+            filed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            let mut furthest = Vec::with_capacity(filed.len());
             let mut end: Option<(i64, f32)> = None;
-            for &(band, _, x1, _) in &runs {
+            for &(band, _, x1, _) in &filed {
                 let e = match end {
                     Some((b, e)) if b == band => e.max(x1),
                     _ => x1,
@@ -17355,11 +17396,11 @@ impl RunBands {
                 end = Some((band, e));
                 furthest.push(e);
             }
-            let mut place = vec![u32::MAX; spans.len()];
-            for (k, r) in runs.iter().enumerate() {
+            let mut place = vec![u32::MAX; runs];
+            for (k, r) in filed.iter().enumerate() {
                 place[r.3] = u32::try_from(k).unwrap_or(u32::MAX);
             }
-            (runs, furthest, place)
+            (filed, furthest, place)
         });
         Some(Self { grids, side })
     }
@@ -17371,10 +17412,9 @@ impl RunBands {
             .clamp(i64::MIN as f64, i64::MAX as f64) as i64
     }
 
-    /// Whether the box of `run` overlaps along x the box of a filed run
+    /// Whether the box `b` of `run` overlaps along x the box of a filed run
     /// other than itself whose centre shares a band with its own.
-    fn overlaps_other(&self, spans: &[TextSpan], run: usize) -> bool {
-        let b = &spans[run].bbox;
+    fn overlaps_other(&self, b: &Rect, run: usize) -> bool {
         let (x0, x1) = (b.x, b.x + b.width);
         self.grids
             .iter()
@@ -17458,15 +17498,54 @@ impl GapBands {
     }
 }
 
-/// The glyph centres of a page's horizontal runs, filed by the row of 32 pt
-/// cells their centre falls in and sorted along x within it, so the test for
-/// a centre in a gap reads only the centres beside that gap.
-struct GlyphCentres {
-    /// (row cell, x, y, run), sorted by row cell then x.
-    centres: Vec<(i64, f32, f32, u32)>,
+/// A point of a glyph that tells whether the glyph stands in a run's gap.
+#[derive(Clone, Copy, Debug)]
+struct GlyphPoint {
+    x: f32,
+    y: f32,
+    run: u32,
+    /// The point counts for runs less tall than this.
+    of_runs_under: f32,
 }
 
-impl GlyphCentres {
+impl GlyphPoint {
+    /// The centre of a glyph, which counts for every run.
+    fn centre(x: f32, y: f32, run: u32) -> Self {
+        Self {
+            x,
+            y,
+            run,
+            of_runs_under: f32::INFINITY,
+        }
+    }
+}
+
+/// Where the glyphs of a run with this box stand on their line, a fifth of the
+/// box up, for the smaller runs beside them; the caller gives `x` and the run.
+///
+/// A subscript is lowered by up to a third of its letter's size, so that it
+/// reaches up to the foot of the letter and not to its centre. A line of text
+/// below reaches neither: it is set at least its own height lower. `None` where
+/// the box is of no finite size.
+fn foot_of(b: &Rect) -> Option<GlyphPoint> {
+    let y = b.y + b.height * 0.2;
+    (y.is_finite() && b.height.is_finite()).then_some(GlyphPoint {
+        x: 0.0,
+        y,
+        run: u32::MAX,
+        of_runs_under: b.height * 0.9,
+    })
+}
+
+/// Points of the glyphs of a page's horizontal runs, filed by the row of 32 pt
+/// cells they fall in and sorted along x within it, so the test for a glyph in
+/// a gap reads only the glyphs beside that gap.
+struct GlyphPoints {
+    /// By row cell then x.
+    points: Vec<(i64, GlyphPoint)>,
+}
+
+impl GlyphPoints {
     const ROW: f32 = 32.0;
 
     /// The row of `y`; a coordinate past the `i64` range saturates, as the
@@ -17475,20 +17554,23 @@ impl GlyphCentres {
         (y / Self::ROW).floor() as i64
     }
 
-    fn new(mut centres: Vec<(i64, f32, f32, u32)>) -> Self {
-        centres.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        Self { centres }
+    fn new(points: Vec<GlyphPoint>) -> Self {
+        let mut points: Vec<(i64, GlyphPoint)> =
+            points.into_iter().map(|p| (Self::row(p.y), p)).collect();
+        points.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.x.total_cmp(&b.1.x)));
+        Self { points }
     }
 
-    /// Whether a glyph centre of a run not in `skip` lies strictly inside
-    /// `x0..x1` and within `y0..=y1`, or `None` once `budget` is spent.
+    /// The run, not one in `skip`, of a glyph that stands strictly inside
+    /// `x0..x1` and within `y0..=y1`, the height of the run asked for, if there
+    /// is one; `None` once `budget` is spent.
     ///
     /// The query walks the rows that hold centres, not the row numbers
     /// between the band's ends: the band comes from page geometry and may
     /// reach any height. Each filled row costs a step and each centre read a
     /// step, charged to the page's budget, so the work of all the queries of
     /// a page is bounded by the centres filed.
-    fn any_between(
+    fn run_between(
         &self,
         x0: f32,
         x1: f32,
@@ -17496,35 +17578,38 @@ impl GlyphCentres {
         y1: f32,
         skip: &[u32],
         budget: &WorkBudget,
-    ) -> Option<bool> {
+    ) -> Option<Option<u32>> {
         if x0.is_nan() || x1.is_nan() || y0.is_nan() || y1.is_nan() || y0 > y1 {
-            return Some(false);
+            return Some(None);
         }
         let (first, last) = (Self::row(y0), Self::row(y1));
-        let mut at = self.centres.partition_point(|c| c.0 < first);
-        while let Some(&(row, ..)) = self.centres.get(at) {
+        let mut at = self.points.partition_point(|c| c.0 < first);
+        while let Some(&(row, ..)) = self.points.get(at) {
             if row > last {
                 break;
             }
             if !budget.spend(1) {
                 return None;
             }
-            let row_end = at + self.centres[at..].partition_point(|c| c.0 == row);
-            let start = at + self.centres[at..row_end].partition_point(|c| c.1 <= x0);
-            for c in &self.centres[start..row_end] {
+            let row_end = at + self.points[at..].partition_point(|c| c.0 == row);
+            let start = at + self.points[at..row_end].partition_point(|(_, p)| p.x <= x0);
+            for (_, p) in &self.points[start..row_end] {
                 if !budget.spend(1) {
                     return None;
                 }
-                if c.1 >= x1 {
+                if p.x >= x1 {
                     break;
                 }
-                if c.2 >= y0 && c.2 <= y1 && skip.binary_search(&c.3).is_err() {
-                    return Some(true);
+                if (y0..=y1).contains(&p.y)
+                    && (p.of_runs_under.is_infinite() || p.of_runs_under > y1 - y0)
+                    && skip.binary_search(&p.run).is_err()
+                {
+                    return Some(Some(p.run));
                 }
             }
             at = row_end;
         }
-        Some(false)
+        Some(None)
     }
 }
 
