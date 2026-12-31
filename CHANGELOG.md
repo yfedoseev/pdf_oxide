@@ -70,6 +70,10 @@ All notable changes to PDFOxide are documented here.
 
 - **The development packages of the PHP binding install on any PHP 8.3** (#3511).
 
+### Dependencies
+
+- Every dependency of the library and of its bindings is at its newest release of 31 December that supports Rust 1.92 and Java 11, among them flate2 1.2, wasm-bindgen 0.2.131, p12-keystore 0.4.4, JUnit 5.14.5 and sbt 1.13.2. As before, quick-xml stays at the one office_oxide uses, ureq below 3.6, and PHPUnit at the last version for PHP 8.3; smallvec 2 needs a newer Rust.
+
 ## [0.3.82] - 2026-12-25
 
 > Rendering memory, separation plates, the simple converters, and limits for damaged files; every dependency updated
