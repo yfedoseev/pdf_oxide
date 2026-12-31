@@ -38,8 +38,9 @@ jobs:
   #
   # It leans on the test-commit-before-fix-commit ordering CONTRIBUTING.md
   # already mandates: check out the commit that introduces the test, run only
-  # the tests it adds, and require them to fail. No revert heuristics are
-  # needed, because the contributor has already separated the two.
+  # the tests it adds, and require them to fail. A commit that holds the fix
+  # beside its tests has the fix taken out first: its other Rust files go back
+  # to what they were before it.
   #
   # Scoped to `fix(...)` deliberately. A `feat(...)` test may legitimately fail
   # to *compile* before its API exists, which is not the same thing as a test
@@ -47,7 +48,8 @@ jobs:
   revert-check:
     if: ${{ github.triggering_actor != 'dependabot[bot]' }}
     name: New test fails without the fix
-    timeout-minutes: 10
+    # A build of the library and of one test binary.
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -93,7 +95,11 @@ jobs:
           # First commit in the PR that introduces a test attribute.
           TEST_COMMIT=""
           for sha in $(git rev-list --reverse "$BASE..$HEAD"); do
-            if git show "$sha" -- '*.rs' | grep -qE '^\+\s*#\[(tokio::)?(test|rstest)\b'; then
+            # Not `grep -q`: it stops at the first match, `git show` dies of
+            # the closed pipe, and pipefail then reads a match as none.
+            ADDED=$(git show "$sha" -- '*.rs' \
+              | grep -cE '^\+\s*#\[(tokio::)?(test|rstest)\b' || true)
+            if [ "$ADDED" -gt 0 ]; then
               TEST_COMMIT="$sha"
               break
             fi
@@ -136,13 +142,29 @@ jobs:
         env:
           TEST_COMMIT: ${{ steps.find.outputs.test_commit }}
           NAMES: ${{ steps.find.outputs.names }}
+          # The errors of cargo are looked for at the start of a line.
+          CARGO_TERM_COLOR: never
         run: |
           set -uo pipefail
           git checkout --quiet "$TEST_COMMIT"
 
           # The files the test commit touches; a test's feature tiers are read
           # from the file that defines it.
-          FILES=$(git show --name-only --pretty=format: "$TEST_COMMIT" -- '*.rs' | sort -u)
+          FILES=$(git show --name-only --no-renames --pretty=format: "$TEST_COMMIT" -- '*.rs' | sort -u)
+
+          # Take the fix out of a commit that holds it beside its tests. Files
+          # of tests stay as they are, and so does one that defines a new test.
+          for f in $FILES; do
+            case "$f" in tests/*|*/tests/*|*/_tests/*) continue ;; esac
+            if [ -f "$f" ] && grep -qwF "$(printf 'fn %s\n' $NAMES)" "$f"; then
+              echo "$f defines a new test, so what else the commit changed in it stays."
+              continue
+            fi
+            if git cat-file -e "$TEST_COMMIT~1:$f" 2>/dev/null; then
+              echo "Without the fix: $f"
+              git checkout --quiet "$TEST_COMMIT~1" -- "$f"
+            fi
+          done
 
           PASSED=""
           NOCOMPILE=""
@@ -156,13 +178,20 @@ jobs:
             # compile to nothing, print no `test ... ok` line, and this gate
             # used to pass on them without running anything.
             FEATS=""
+            TARGET=""
             for f in $FILES; do
               [ -f "$f" ] || continue
               if grep -qE "fn $name\b" "$f"; then
-                FEATS="$FEATS $(grep -oE 'cfg\(feature = "[A-Za-z0-9_-]+"\)' "$f" | grep -oE '"[A-Za-z0-9_-]+"' | tr -d '"')"
+                # Only the binaries that hold the test: there are thousands.
+                case "$f" in
+                  tests/*/*) ;;
+                  tests/*) TARGET="$TARGET --test $(basename "$f" .rs)" ;;
+                  src/*) [[ "$TARGET" == *--lib* ]] || TARGET="$TARGET --lib" ;;
+                esac
+                FEATS="$FEATS $(grep -oE 'cfg\(feature = "[A-Za-z0-9_-]+"\)' "$f" | grep -oE '"[A-Za-z0-9_-]+"' | tr -d '"' || true)"
               fi
             done
-            FEATS=$(echo $FEATS | tr ' ' '\n' | grep -v '^$' | sort -u | paste -sd, -)
+            FEATS=$(echo $FEATS | tr ' ' '\n' | sed '/^$/d' | sort -u | paste -sd, -)
             FEATURE_FLAG=""
             [ -n "$FEATS" ] && FEATURE_FLAG="--features $FEATS"
 
@@ -173,7 +202,7 @@ jobs:
             # out"). That would make this gate pass every such PR without ever
             # running the test. Filter by substring, then confirm the exact test
             # below by matching its printed line.
-            OUT=$(cargo test --no-fail-fast $FEATURE_FLAG "$name" 2>&1) || true
+            OUT=$(cargo test --no-fail-fast $TARGET $FEATURE_FLAG "$name" 2>&1 < /dev/null) || true
             echo "$OUT"
             echo "::endgroup::"
 
@@ -181,13 +210,13 @@ jobs:
             # It is its own outcome, reported and failing: split the change so
             # the test compiles against the API before the fix, or waive the
             # gate in writing.
-            if echo "$OUT" | grep -qE '^(error(\[E[0-9]+\])?|error: could not compile)'; then
+            if grep -qE '^error(\[E[0-9]+\]|: could not compile)' <<< "$OUT"; then
               NOCOMPILE="$NOCOMPILE $name"
               continue
             fi
             # Anchor on the whole printed line and allow an optional module path,
             # so `foo` is not credited when only `foo_bar` ran.
-            if echo "$OUT" | grep -qE "^test ([A-Za-z0-9_]+::)*$name \.\.\. ok$"; then
+            if grep -qE "^test ([A-Za-z0-9_]+::)*$name \.\.\. ok$" <<< "$OUT"; then
               PASSED="$PASSED $name"
               continue
             fi
@@ -196,7 +225,7 @@ jobs:
             # did not derive, a suite that compiled to nothing. That is the
             # failure class this gate was already fixed for once (the
             # `--exact` filter), and it must not pass silently again.
-            if ! echo "$OUT" | grep -qE "^test ([A-Za-z0-9_]+::)*$name \.\.\. FAILED$"; then
+            if ! grep -qE "^test ([A-Za-z0-9_]+::)*$name \.\.\. FAILED$" <<< "$OUT"; then
               NOTRUN="$NOTRUN $name"
             fi
           done <<< "$NAMES"
@@ -238,4 +267,4 @@ jobs:
             exit 1
           fi
 
-          echo "All newly added tests ran at the test commit and failed, as required."
+          echo "The tests that $TEST_COMMIT adds ran without the fix and failed, as required."

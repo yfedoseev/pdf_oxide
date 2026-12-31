@@ -459,7 +459,7 @@ Windows per-user application-data root; the default caches are under it.
 Executable search path: the PHP loader searches it for `pdf_oxide.dll` on Windows; tests look oracle tools up on it.
 
 - Default: set by the OS
-- Read by: `php/src/FFI/NativeLibrary.php`, `scripts/test_check_r_windows_linker.py`, `tests/common/oracles.rs`
+- Read by: `php/src/FFI/NativeLibrary.php`, `scripts/test_check_r_windows_linker.py`, `scripts/test_revert_check.py`, `tests/common/oracles.rs`
 
 ### `SCRIPT_FILENAME`
 

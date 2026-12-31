@@ -542,7 +542,7 @@ jobs:
         run: |
           python3 -m unittest scripts/test_check_workflow_triggers.py scripts/test_workflow_cancellation.py scripts/test_run_fuzz.py \
             scripts/test_run_mutants.py scripts/test_rerun_dropped_jobs.py scripts/test_passed_earlier.py \
-            scripts/test_dependabot_approval.py
+            scripts/test_dependabot_approval.py scripts/test_revert_check.py
           python3 scripts/check_workflow_triggers.py
 
       - name: Release builds use features that exist, and pull requests build them
