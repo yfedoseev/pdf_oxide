@@ -2964,6 +2964,7 @@ impl TextRasterizer {
         let by_code = match own_truetype {
             Some(f) => glyphs_by_code(info, &glyph_spans, text, char_origins, |code| {
                 f.simple_truetype_gid(ttf_face_ref, code)
+                    .or_else(|| f.bullet_gid_for_unused(ttf_face_ref, code))
             }),
             None => vec![ByCode::AsShaped; info.len()],
         };
@@ -3377,7 +3378,8 @@ impl TextRasterizer {
                 };
                 font_info
                     .simple_truetype_gid(ttf_face, code)
-                    .or_else(|| cmap_byte_to_gid(ttf_face, code))
+                    .or_else(|| cmap_byte_to_gid(ttf_face, code).filter(|&gid| gid != 0))
+                    .or_else(|| font_info.bullet_gid_for_unused(ttf_face, code))
                     .unwrap_or(0)
             } else {
                 match &font_info.cid_to_gid_map {

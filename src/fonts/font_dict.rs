@@ -444,6 +444,10 @@ pub struct GlyphTables {
     /// Whether the font's CFF glyph map is built on first read: a simple
     /// font with an embedded program, as `from_dict` makes it.
     cff_gid_lazy: bool,
+    /// Whether `/Encoding` is the name WinAnsiEncoding, also where the
+    /// embedded program's own encoding was laid over it
+    /// ([`FontInfo::encoding`] is then no longer that name).
+    names_win_ansi: bool,
     /// `cid_widths` indexed by CID.
     cid_widths: std::sync::OnceLock<CidWidthTable>,
     /// How a code of a composite font finds the CIDs `/W` is keyed by.
@@ -1486,7 +1490,8 @@ impl FontInfo {
             return None;
         };
         let name = match encoding.as_str() {
-            "WinAnsiEncoding" => super::annex_d_names::win_ansi(byte)?,
+            "WinAnsiEncoding" => super::annex_d_names::win_ansi(byte)
+                .or_else(|| is_unused_in_win_ansi(byte).then_some("bullet"))?,
             "StandardEncoding" => super::annex_d_names::standard(byte)?,
             "MacRomanEncoding" => super::annex_d_names::mac_roman(byte)?,
             _ => return None,
@@ -1800,6 +1805,66 @@ impl FontInfo {
         named
             .or_else(|| standard_encoding_byte_to_name(code).map(str::to_string))
             .or_else(|| Self::gid_to_standard_glyph_name(u16::from(code)).map(str::to_string))
+            .or_else(|| {
+                self.shows_bullet_for_unused(code)
+                    .then(|| "bullet".to_string())
+            })
+    }
+
+    /// Whether `code` shows a bullet because WinAnsiEncoding, the font's base
+    /// encoding, leaves it unused (ISO 32000-1:2008 Annex D.2, note 3) and
+    /// `/Differences` says nothing of it. The codes of a font of symbols are
+    /// of its own encoding (§9.6.6.1), and so are those of a symbolic TrueType
+    /// font, whatever its `/Encoding` (§9.6.6.4).
+    pub(crate) fn shows_bullet_for_unused(&self, code: u8) -> bool {
+        let is_base = match &self.encoding {
+            Encoding::Standard(name) => name == "WinAnsiEncoding",
+            Encoding::Custom(map) if self.glyph_tables.names_win_ansi => !map.contains_key(&code),
+            Encoding::Custom(_) | Encoding::Identity => {
+                self.base_encoding.as_deref() == Some("WinAnsiEncoding")
+            },
+        };
+        is_base
+            && self.subtype != "Type0"
+            && is_unused_in_win_ansi(code)
+            && !(self.subtype == "TrueType" && self.is_symbolic())
+            && !self.diff_glyph_names.contains_key(&code)
+            && !self.is_symbol_or_zapf_dingbats()
+            && self.wingdings_character('\u{80}').is_none()
+    }
+
+    /// The encoding, with the bullet at each code that shows it
+    /// ([`Self::shows_bullet_for_unused`]).
+    fn encoding_with_its_bullets(&self) -> std::borrow::Cow<'_, Encoding> {
+        let Encoding::Custom(map) = &self.encoding else {
+            return std::borrow::Cow::Borrowed(&self.encoding);
+        };
+        let mut codes = (0..=255)
+            .filter(|&code| self.shows_bullet_for_unused(code))
+            .peekable();
+        if codes.peek().is_none() {
+            return std::borrow::Cow::Borrowed(&self.encoding);
+        }
+        let mut map = map.clone();
+        map.extend(codes.map(|code| (code, '\u{2022}')));
+        std::borrow::Cow::Owned(Encoding::Custom(map))
+    }
+
+    /// The bullet of a TrueType program, for a code that shows it
+    /// ([`Self::shows_bullet_for_unused`]). It is asked for last: a subset
+    /// whose own `cmap` has the code keeps the glyph there.
+    pub(crate) fn bullet_gid_for_unused(
+        &self,
+        face: &ttf_parser::Face<'_>,
+        code: u8,
+    ) -> Option<u16> {
+        if !self.shows_bullet_for_unused(code) {
+            return None;
+        }
+        face.glyph_index('\u{2022}')
+            .map(|glyph| glyph.0)
+            .filter(|&glyph| glyph != 0)
+            .or_else(|| truetype_gid_of_name(face, "bullet"))
     }
 
     /// The glyph name a code selects in a simple TrueType font
@@ -1835,39 +1900,14 @@ impl FontInfo {
     /// that name in the program. `None` when none of these finds a glyph.
     pub(crate) fn simple_truetype_gid(&self, face: &ttf_parser::Face, code: u8) -> Option<u16> {
         use ttf_parser::PlatformId;
-        let subtables: Vec<_> = face
-            .tables()
-            .cmap
-            .map(|c| c.subtables.into_iter().collect())
-            .unwrap_or_default();
-        let lookup = |platform: PlatformId, encoding: u16, cp: u32| {
-            subtables
-                .iter()
-                .filter(|s| s.platform_id == platform && s.encoding_id == encoding)
-                .find_map(|s| s.glyph_index(cp))
-                .map(|g| g.0)
-                .filter(|&g| g != 0)
-        };
         let c = u32::from(code);
         if self.is_symbolic() {
             return [0, 0xF000, 0xF100, 0xF200]
                 .into_iter()
-                .find_map(|base| lookup(PlatformId::Windows, 0, base + c))
-                .or_else(|| lookup(PlatformId::Macintosh, 0, c));
+                .find_map(|base| gid_in_subtable(face, PlatformId::Windows, 0, base + c))
+                .or_else(|| gid_in_subtable(face, PlatformId::Macintosh, 0, c));
         }
-        let name = self.truetype_glyph_name(code)?;
-        glyph_name_to_unicode(&name)
-            .and_then(|u| lookup(PlatformId::Windows, 1, u32::from(u)))
-            .or_else(|| {
-                (0..=255u8)
-                    .find(|&m| super::annex_d_names::mac_roman(m) == Some(name.as_str()))
-                    .and_then(|m| lookup(PlatformId::Macintosh, 0, u32::from(m)))
-            })
-            .or_else(|| {
-                face.glyph_index_by_name(&name)
-                    .map(|g| g.0)
-                    .filter(|&g| g != 0)
-            })
+        truetype_gid_of_name(face, &self.truetype_glyph_name(code)?)
     }
 
     /// For each one-byte code of a simple font, whether its embedded program
@@ -1942,6 +1982,7 @@ impl FontInfo {
             let gid = if truetype {
                 self.simple_truetype_gid(&face, code)
                     .or_else(|| by_code(code))
+                    .or_else(|| self.bullet_gid_for_unused(&face, code))
             } else if let Some(map) = self.cff_gid_map() {
                 map.get(&code).copied().filter(|&g| g != 0)
             } else {
@@ -2635,18 +2676,20 @@ impl FontInfo {
 
         // The base encoding the dictionary names, which `Encoding::Custom`
         // does not keep.
-        let base_encoding = font_dict
+        let encoding_entry = font_dict
             .get("Encoding")
             .and_then(|o| match o.as_reference() {
                 Some(r) => doc.load_object(r).ok(),
                 None => Some(o.clone()),
-            })
-            .and_then(|o| {
-                o.as_dict()
-                    .and_then(|d| d.get("BaseEncoding"))
-                    .and_then(Object::as_name)
-                    .map(str::to_string)
             });
+        let names_win_ansi =
+            encoding_entry.as_ref().and_then(Object::as_name) == Some("WinAnsiEncoding");
+        let base_encoding = encoding_entry.as_ref().and_then(|o| {
+            o.as_dict()
+                .and_then(|d| d.get("BaseEncoding"))
+                .and_then(Object::as_name)
+                .map(str::to_string)
+        });
         // The glyph-name lookups below know these three; any other name
         // (MacExpertEncoding included) gets no base, which is said here
         // rather than left to read as StandardEncoding silently.
@@ -3213,6 +3256,7 @@ impl FontInfo {
             byte_to_char_table: std::sync::OnceLock::new(),
             glyph_tables: GlyphTables {
                 cff_gid_lazy,
+                names_win_ansi,
                 ..Default::default()
             },
             type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(
@@ -4905,7 +4949,7 @@ impl FontInfo {
                 let data = self.embedded_font_data.as_ref()?;
                 super::cff_encoding::parse_cff_gid_mapping_with_pdf_encoding(
                     data,
-                    &self.encoding,
+                    &self.encoding_with_its_bullets(),
                     &self.diff_glyph_names,
                 )
                 .inspect(|map| {
@@ -5359,6 +5403,9 @@ impl FontInfo {
         let code = self.std14_metric_code(char_code);
         if let Some(w) = self.winansi_punctuation_width(std14, is_times, is_bold, code) {
             return Some(w);
+        }
+        if u8::try_from(char_code).is_ok_and(|code| self.shows_bullet_for_unused(code)) {
+            return Some(350.0);
         }
         self.std14_width(std14, is_times, is_bold, code)
     }
@@ -6649,20 +6696,30 @@ impl FontInfo {
         if is_a_picture && !has_entry() {
             return None;
         }
-        let name = super::unicode_decode::strip_subset_tag(&self.base_font);
-        let named = |known: &[&str]| {
-            name.split([',', '-', ' ', '_'])
-                .any(|part| known.iter().any(|k| part.eq_ignore_ascii_case(k)))
-        };
-        if let Some(shown) = super::symbol_font_codes::wingdings_character(name, c) {
+        if let Some(shown) = self.wingdings_character(c) {
             return Some(shown);
         }
-        let unused = u8::try_from(u32::from(c))
-            .is_ok_and(|code| super::annex_d_names::win_ansi(code).is_none());
-        let of_symbols =
-            named(&["Symbol", "SymbolMT"]) || Self::base_font_name_is_zapf_dingbats(name);
-        (!of_symbols && !(unused && unread_name.is_some()))
+        let unused = u8::try_from(u32::from(c)).is_ok_and(is_unused_in_win_ansi);
+        (!self.is_symbol_or_zapf_dingbats() && !(unused && unread_name.is_some()))
             .then(|| super::unicode_decode::win_ansi_for_c1(c))
+    }
+
+    /// What this font shows for a C1 control, if it is one of the Wingdings
+    /// fonts or Webdings.
+    fn wingdings_character(&self, c: char) -> Option<char> {
+        let name = super::unicode_decode::strip_subset_tag(&self.base_font);
+        super::symbol_font_codes::wingdings_character(name, c)
+    }
+
+    /// Whether a whole part of the font's name is that of Symbol or
+    /// ZapfDingbats.
+    fn is_symbol_or_zapf_dingbats(&self) -> bool {
+        let name = super::unicode_decode::strip_subset_tag(&self.base_font);
+        let is_symbol = |part: &str| {
+            part.eq_ignore_ascii_case("Symbol") || part.eq_ignore_ascii_case("SymbolMT")
+        };
+        name.split([',', '-', ' ', '_']).any(is_symbol)
+            || Self::base_font_name_is_zapf_dingbats(name)
     }
 
     /// The text of a code this font maps to no character
@@ -6673,6 +6730,9 @@ impl FontInfo {
                 .meaning_of_c1(code, c)
                 .unwrap_or('\u{FFFD}')
                 .to_string(),
+            None if u8::try_from(code).is_ok_and(|code| self.shows_bullet_for_unused(code)) => {
+                "\u{2022}".to_string()
+            },
             None => super::unicode_decode::unmapped_code_text(code),
         }
     }
@@ -10041,6 +10101,48 @@ fn mac_expert_lookup(code: u8) -> Option<String> {
         },
         Some(_) => ch.map(|c| c.to_string()),
     }
+}
+
+/// The glyph a `cmap` subtable of this platform and encoding gives `code`.
+fn gid_in_subtable(
+    face: &ttf_parser::Face<'_>,
+    platform: ttf_parser::PlatformId,
+    encoding: u16,
+    code: u32,
+) -> Option<u16> {
+    let subtables = face.tables().cmap?.subtables;
+    subtables
+        .into_iter()
+        .filter(|s| s.platform_id == platform && s.encoding_id == encoding)
+        .find_map(|s| s.glyph_index(code))
+        .map(|glyph| glyph.0)
+        .filter(|&glyph| glyph != 0)
+}
+
+/// The glyph of a name in a TrueType program (ISO 32000-1:2008 §9.6.6.4): by
+/// its character in (3,1), by its Mac OS Roman code in (1,0), then by the name
+/// itself in `post`.
+fn truetype_gid_of_name(face: &ttf_parser::Face<'_>, name: &str) -> Option<u16> {
+    use ttf_parser::PlatformId;
+    glyph_name_to_unicode(name)
+        .and_then(|c| gid_in_subtable(face, PlatformId::Windows, 1, u32::from(c)))
+        .or_else(|| {
+            (0..=255)
+                .find(|&code| super::annex_d_names::mac_roman(code) == Some(name))
+                .and_then(|code| gid_in_subtable(face, PlatformId::Macintosh, 0, u32::from(code)))
+        })
+        .or_else(|| {
+            face.glyph_index_by_name(name)
+                .map(|glyph| glyph.0)
+                .filter(|&glyph| glyph != 0)
+        })
+}
+
+/// Whether WinAnsiEncoding leaves `code` unused and so maps it to its bullet:
+/// "all unused codes greater than 40" octal (ISO 32000-1:2008 Annex D.2,
+/// note 3).
+pub(crate) fn is_unused_in_win_ansi(code: u8) -> bool {
+    code > 0o40 && super::annex_d_names::win_ansi(code).is_none()
 }
 
 /// The Unicode string for this character, or None if not in the encoding.

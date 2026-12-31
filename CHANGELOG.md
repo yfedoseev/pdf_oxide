@@ -13,6 +13,7 @@ All notable changes to PDFOxide are documented here.
 
 ### Fixed
 
+- **A code that WinAnsiEncoding leaves unused is its bullet.** Code 127, which some producers put before each item of a list, was no character: nothing was read or drawn for it, and the text after it stood too far to the right. An embedded font that has a bullet draws it for such a code too, where it has no glyph of its own there. Reported by @longlho (#3547).
 - **A character of slanted text has the box of its advance.** Where the text matrix leans the letters, as an italic made of an upright font does, the lean was added to the width, so each box ran over the next character. Reported by @Tsafaras (#3514).
 - **The space put in at a word gap has the width of the gap.** Where the size of the text is set in the text matrix its box was too narrow, and in turned text it lay across the line. Reported by @Tsafaras (#3504).
 - **`has_text_layer` (Rust and Python) is false for a page whose text objects show nothing.** An empty text object, an empty string or only spaces counted, so such a scan was not sent to OCR. It now reads the page's text, so text in a hidden layer, under a clip, off the page or in a font without Unicode does not count either, and an encrypted document that was not opened with its password is an error. Where part of a page with fonts or forms could not be read, or is past a limit, it is true, as that part may have held text. Reported by @Tsafaras (#3508).

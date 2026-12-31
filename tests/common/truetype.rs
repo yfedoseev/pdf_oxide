@@ -17,7 +17,8 @@ pub struct Glyph {
 }
 
 /// A cmap subtable: (platform, encoding) and its code → glyph-index pairs.
-/// (1,0) is written in format 0 (codes below 256), the others in format 4.
+/// (1,0) is written in format 0 (codes below 256), or in format 6 where a pair
+/// has glyph 0, a gap of the trimmed table; the others in format 4.
 #[derive(Clone, Debug)]
 pub struct Subtable {
     pub platform: u16,
@@ -67,6 +68,23 @@ fn format0(map: &[(u16, u16)]) -> Vec<u8> {
     sub.extend(be16(0)); // language
     sub.extend_from_slice(&ids);
     sub
+}
+
+/// Format 6, the codes from the first to the last of `map`, each with its glyph
+/// or 0.
+fn format6(map: &[(u16, u16)]) -> Vec<u8> {
+    let codes = || map.iter().map(|&(code, _)| code);
+    let (first, last) = (codes().min().unwrap(), codes().max().unwrap());
+    let count = last - first + 1;
+    let mut ids = vec![0; usize::from(count)];
+    for &(code, gid) in map {
+        ids[usize::from(code - first)] = gid;
+    }
+    [6, 10 + 2 * count, 0, first, count]
+        .into_iter()
+        .chain(ids)
+        .flat_map(be16)
+        .collect()
 }
 
 /// Format 4 with one segment per code (idDelta = gid − code) and the final
@@ -212,7 +230,9 @@ pub fn font_with_composites(
     let bodies: Vec<Vec<u8>> = subtables
         .iter()
         .map(|s| {
-            if (s.platform, s.encoding) == (1, 0) {
+            if (s.platform, s.encoding) == (1, 0) && s.map.iter().any(|m| m.1 == 0) {
+                format6(&s.map)
+            } else if (s.platform, s.encoding) == (1, 0) {
                 format0(&s.map)
             } else {
                 format4(&s.map)
