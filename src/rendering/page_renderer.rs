@@ -18457,3 +18457,7 @@ mod knockout_pass_tests;
 #[cfg(test)]
 #[path = "_tests/page_renderer__axial_slab_tests.rs"]
 mod axial_slab_tests;
+
+#[cfg(test)]
+#[path = "_tests/page_renderer__no_installed_font_tests.rs"]
+mod no_installed_font_tests;

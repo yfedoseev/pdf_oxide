@@ -4,7 +4,7 @@ All notable changes to PDFOxide are documented here.
 
 ## [0.3.83] - 2027-01-01
 
-> Python edits and forms that took too long, Python methods that never returned, word gaps, pages without text, and characters read without `/ToUnicode`
+> Python edits and forms that took too long, Python methods that never returned, word gaps, pages without text, text outside a text object, bullets and subscripts, letters on a host without fonts, and characters read without `/ToUnicode`
 
 ### Added
 
@@ -16,6 +16,7 @@ All notable changes to PDFOxide are documented here.
 - **A code that WinAnsiEncoding leaves unused is its bullet.** Code 127, which some producers put before each item of a list, was no character: nothing was read or drawn for it, and the text after it stood too far to the right. An embedded font that has a bullet draws it for such a code too, where it has no glyph of its own there. Reported by @longlho (#3547).
 - **Text shown outside a text object is read and drawn.** A file that leaves out `BT` and `ET` is in error, but its text is on the page. Pages and forms with no `BT` read as empty, as did such text between the text objects of a long page, and no image of a page showed it. Reported by @longlho (#3546).
 - **The subscripts of several letters each go to their letter** where they are shown one after another, or by one string that is spread by its character spacing. Those of `A` and `B` were read as one piece of text, `2 2`, after the `A`. Reported by @Tsafaras (#3537).
+- **Text in a font that is neither embedded nor installed is drawn as letters.** On a host with no fonts, such as a small container, a page in Helvetica, Times or Courier was drawn as one box for each character. It is now drawn in the DejaVu Sans that the library holds, regular or bold, each letter no wider than the document says. An installed font is still taken first. A redaction takes out a letter of such a font where the letter of either font meets the region. Reported by @longlho (#3549).
 - **Separation plates: a Type 3 glyph that holds a text object leaves the clip of the text around it.** What was painted after such text covered the whole page on the plates, where the page showed it inside the letters.
 - **A character of slanted text has the box of its advance.** Where the text matrix leans the letters, as an italic made of an upright font does, the lean was added to the width, so each box ran over the next character. Reported by @Tsafaras (#3514).
 - **The space put in at a word gap has the width of the gap.** Where the size of the text is set in the text matrix its box was too narrow, and in turned text it lay across the line. Reported by @Tsafaras (#3504).

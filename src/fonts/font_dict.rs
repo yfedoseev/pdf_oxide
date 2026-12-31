@@ -1505,12 +1505,13 @@ impl FontInfo {
         let (_, low, high) = table[i];
         // A font the file does not embed is drawn by the reader's own face
         // for that name, whose ink differs from the metrics' by a few
-        // hundredths of an em: the box is widened by that margin, so the
-        // ink of any such face stays inside it.
-        Some((
-            f32::from(low) / 1000.0 - SUBSTITUTE_FACE_INK_MARGIN_EM,
-            f32::from(high) / 1000.0 + SUBSTITUTE_FACE_INK_MARGIN_EM,
-        ))
+        // hundredths of an em: the box is widened by that margin. Where no
+        // such face is installed the built-in sans serif is drawn, whose
+        // letters are taller than those of a serif or fixed-pitch font.
+        let low = f32::from(low) / 1000.0 - SUBSTITUTE_FACE_INK_MARGIN_EM;
+        let high = f32::from(high) / 1000.0 + SUBSTITUTE_FACE_INK_MARGIN_EM;
+        let built_in = stand_in_ink_extents(name);
+        Some(built_in.fold((low, high), |(low, high), (l, h)| (low.min(l), high.max(h))))
     }
 
     /// [`Self::ink_extent`] from the embedded program: the lowest and
@@ -10101,6 +10102,25 @@ fn mac_expert_lookup(code: u8) -> Option<String> {
         },
         Some(_) => ch.map(|c| c.to_string()),
     }
+}
+
+/// The vertical extent, in ems, of the glyph of this name in each of the faces
+/// the renderer draws a font with that is neither embedded nor installed.
+fn stand_in_ink_extents(name: &str) -> impl Iterator<Item = (f32, f32)> {
+    use super::bundled::{DEJAVU_SANS, DEJAVU_SANS_BOLD};
+    static FACES: std::sync::LazyLock<Vec<ttf_parser::Face<'static>>> =
+        std::sync::LazyLock::new(|| {
+            let programs = [DEJAVU_SANS, DEJAVU_SANS_BOLD].into_iter();
+            programs
+                .filter_map(|program| counted_face_parse(program, 0).ok())
+                .collect()
+        });
+    let character = glyph_name_to_unicode(name);
+    FACES.iter().filter_map(move |face| {
+        let ink = face.glyph_bounding_box(face.glyph_index(character?)?)?;
+        let em = f32::from(face.units_per_em());
+        Some((f32::from(ink.y_min) / em, f32::from(ink.y_max) / em))
+    })
 }
 
 /// The glyph a `cmap` subtable of this platform and encoding gives `code`.

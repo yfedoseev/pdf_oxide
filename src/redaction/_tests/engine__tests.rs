@@ -717,6 +717,34 @@ fn test_a_standard_14_glyph_is_inked_within_its_afm_box() {
     assert_eq!(ink(re_encoded, u32::from(b'k')), None);
 }
 
+/// The built-in sans serif is what such a font is drawn with where none is
+/// installed: its ink is inside the extent, whatever the family.
+#[test]
+fn test_the_ink_of_the_built_in_face_is_inside_the_extent() {
+    use crate::fonts::bundled::{DEJAVU_SANS, DEJAVU_SANS_BOLD};
+    for (family, program) in [
+        ("Helvetica", DEJAVU_SANS),
+        ("Times-Roman", DEJAVU_SANS),
+        ("Courier", DEJAVU_SANS),
+        ("Times-Bold", DEJAVU_SANS_BOLD),
+        ("Courier-Bold", DEJAVU_SANS_BOLD),
+    ] {
+        let font = font_info_of(&format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /{family} /Encoding /WinAnsiEncoding >>"
+        ));
+        let metrics = FontInfoMetrics::new(HashMap::from([("F1".to_string(), font)]));
+        let face = ttf_parser::Face::parse(program, 0).unwrap();
+        for letter in '!'..='~' {
+            let ink = face
+                .glyph_bounding_box(face.glyph_index(letter).unwrap())
+                .unwrap();
+            let (low, high) = metrics.ink_extent("F1", u32::from(letter)).unwrap();
+            assert!(low <= f32::from(ink.y_min) / 2048.0, "{family} {letter}: {low}");
+            assert!(high >= f32::from(ink.y_max) / 2048.0, "{family} {letter}: {high}");
+        }
+    }
+}
+
 /// A standard 14 font whose descriptor names a program that does not
 /// load is drawn by that program, not by the AFM metrics, so its glyphs
 /// have no ink extent and keep the envelope.

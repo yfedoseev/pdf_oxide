@@ -1070,11 +1070,49 @@ fn serif_flag_from_flags(flags: Option<i32>) -> Option<bool> {
     ((f & NONSYMBOLIC_BIT) != 0).then_some(false)
 }
 
+/// The family name the built-in stand-ins have in a font database: not that of
+/// an installed font, so nothing asks for them but the search that found no
+/// other face.
+const STAND_IN_FAMILY: &str = "pdf_oxide stand-in";
+
+/// Adds the built-in sans serif to `db`, regular and bold. The standard 14
+/// fonts or suitable substitutes for them shall be available to a reader
+/// (ISO 32000-1:2008 §9.6.2.2), also on a host with no fonts installed.
+pub(crate) fn add_stand_ins(db: &mut fontdb::Database) {
+    use crate::fonts::bundled::{DEJAVU_SANS, DEJAVU_SANS_BOLD};
+    for (program, weight) in [
+        (DEJAVU_SANS, fontdb::Weight::NORMAL),
+        (DEJAVU_SANS_BOLD, fontdb::Weight::BOLD),
+    ] {
+        db.push_face_info(fontdb::FaceInfo {
+            id: fontdb::ID::dummy(),
+            source: fontdb::Source::Binary(std::sync::Arc::new(program)),
+            index: 0,
+            families: vec![(STAND_IN_FAMILY.to_string(), fontdb::Language::English_UnitedStates)],
+            post_script_name: String::new(),
+            style: fontdb::Style::Normal,
+            weight,
+            stretch: fontdb::Stretch::Normal,
+            monospaced: false,
+        });
+    }
+}
+
+/// Whether the face `id` of `db` is a built-in stand-in ([`add_stand_ins`]).
+fn is_stand_in(db: &fontdb::Database, id: fontdb::ID) -> bool {
+    db.face(id).is_some_and(|face| {
+        face.families
+            .iter()
+            .any(|(name, _)| name == STAND_IN_FAMILY)
+    })
+}
+
 fn system_fontdb() -> std::sync::Arc<fontdb::Database> {
     SYSTEM_FONTDB
         .get_or_init(|| {
             let mut db = fontdb::Database::new();
             db.load_system_fonts();
+            add_stand_ins(&mut db);
             // Guarantee a CJK-covering face exists no matter which fonts the
             // host has installed. Registered under its real family name
             // ("Droid Sans Fallback"), so the existing fallback resolver only
@@ -1779,7 +1817,8 @@ impl TextRasterizer {
 
     /// Construct with a caller-supplied font database. Bypasses the
     /// process-wide cache — useful for tests or callers that need to
-    /// pre-populate the database with non-system fonts.
+    /// pre-populate the database with non-system fonts. Text whose font it has
+    /// no face for is drawn as boxes, unless [`add_stand_ins`] was called on it.
     #[allow(dead_code)]
     pub fn with_fontdb(fontdb: std::sync::Arc<fontdb::Database>) -> Self {
         Self {
@@ -2571,7 +2610,8 @@ impl TextRasterizer {
         let candidates = variants
             .iter()
             .map(|v| fontdb::Family::Name(v))
-            .chain(generic.iter().copied());
+            .chain(generic.iter().copied())
+            .chain([fontdb::Family::Name(STAND_IN_FAMILY)]);
         for family in candidates {
             let families = [family];
             let query = fontdb::Query {
@@ -2590,6 +2630,13 @@ impl TextRasterizer {
                         index,
                         arc_data.len()
                     );
+                    if is_stand_in(self.font_db(), id) {
+                        log::warn!(
+                            "No installed font found for '{pdf_font_name}': it is drawn in the \
+                             built-in sans serif. Install common fonts (e.g., liberation-fonts, \
+                             dejavu-fonts, or noto-fonts) for a closer match."
+                        );
+                    }
                     return Some((id, arc_data, index));
                 }
             }
@@ -2969,6 +3016,9 @@ impl TextRasterizer {
             None => vec![ByCode::AsShaped; info.len()],
         };
 
+        let has_stand_in =
+            font_info.is_some() && font_id.is_some_and(|id| is_stand_in(self.font_db(), id));
+
         // 5. Iterate through shaped glyphs
         for i in 0..info.len() {
             let glyph_id = info[i].glyph_id;
@@ -3124,9 +3174,18 @@ impl TextRasterizer {
                     let (rise_x, rise_y) = (0.0, gs.text_rise);
                     let px = (x_cursor + x_offset + paint_origin_dx) * h_scale + rise_x;
                     let py = y_cursor + y_offset + paint_origin_dy + rise_y;
+                    // The one stand-in is wider than most fonts it is drawn
+                    // for: a glyph wider than the document's width for it
+                    // would run into the next.
+                    let natural_width = pos[i].x_advance as f32 / units_per_em * 1000.0;
+                    let fit = if has_stand_in && pdf_width > 0.0 && natural_width > pdf_width {
+                        pdf_width / natural_width
+                    } else {
+                        1.0
+                    };
                     let glyph_transform = combined_base
                         .pre_translate(px, py)
-                        .pre_scale(scale * h_scale, scale);
+                        .pre_scale(scale * h_scale * fit, scale);
 
                     paint_glyph_outline(pixmap, path, paint, gs, glyph_transform, scale, clip_mask);
                 }
