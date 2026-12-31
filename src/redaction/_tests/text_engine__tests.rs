@@ -506,3 +506,45 @@ fn no_other_code_is_a_word_space() {
     // A zero-width code cannot be a single-byte code at all.
     assert!(!PlainMetrics.is_word_space("F1", 32, 0));
 }
+
+/// Text shown outside a text object after a `Q` is where it was at the `q`, and
+/// it is written with that place: a reader need not know what `Q` brings back.
+#[test]
+fn test_text_after_q_is_judged_and_placed_where_it_was_before_it() {
+    let tm = |x: f32, y: f32| Operator::Tm {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: x,
+        f: y,
+    };
+    let show = |text: &[u8]| Operator::Tj {
+        text: text.to_vec(),
+    };
+    let font = Operator::Tf {
+        font: "F1".into(),
+        size: 10.0,
+    };
+    let moved = [
+        Operator::BeginText,
+        tm(100.0, 100.0),
+        show(b"AB"),
+        Operator::EndText,
+    ];
+    let mut ops = vec![font, tm(100.0, 700.0), Operator::SaveState];
+    ops.extend(moved.iter().cloned());
+    ops.extend([Operator::RestoreState, show(b"CD")]);
+    let redacted = |region: RegionSet| {
+        let out = redact_text_stream(&ops, &region, DEFAULT_EDGE_PADDING, &Stub);
+        (out.glyphs_removed, format!("{:?}", out.operators))
+    };
+    let kept = |after: &[Operator]| {
+        let mut kept = ops[..ops.len() - 1].to_vec();
+        kept.extend(after.iter().cloned());
+        format!("{kept:?}")
+    };
+    let elsewhere = regions(400.0, 400.0, 500.0, 500.0);
+    assert_eq!(redacted(elsewhere), (0, kept(&[tm(100.0, 700.0), show(b"CD")])));
+    assert_eq!(redacted(regions(90.0, 690.0, 200.0, 720.0)), (2, kept(&[])));
+}

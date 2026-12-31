@@ -524,8 +524,11 @@ pub fn redact_text_stream(
     // The text state is part of the graphics state (§8.4.1, Table 52), saved
     // by `q` and restored by `Q`: the font and its size, the spacings, the
     // scale, the leading, the rise and the render mode. The text matrices are
-    // not (§9.4.1).
-    let mut saved_text_states: Vec<TextState> = Vec::new();
+    // no part of it (§9.4.1), and `q` and `Q` shall not stand in a text object;
+    // where text is shown outside one all the same, `Q` brings its place back
+    // too, as it does where the text is extracted and drawn. With each state
+    // stands where a reader of `out` is then (`line_moved`, `text_moved`).
+    let mut saved_text_states: Vec<(TextState, bool, bool)> = Vec::new();
 
     // Where a reader of `out` is: `emit_runs` places each run with a `Tm`, which
     // moves the text line too (§9.4.2). After it, what is placed by the line
@@ -538,11 +541,19 @@ pub fn redact_text_stream(
         match op {
             Operator::SaveState | Operator::RestoreState | Operator::Cm { .. } => {
                 match op {
-                    Operator::SaveState => saved_text_states.push(ts.clone()),
+                    Operator::SaveState => {
+                        saved_text_states.push((ts.clone(), line_moved, text_moved));
+                    },
                     Operator::RestoreState => {
-                        if let Some(saved) = saved_text_states.pop() {
-                            let (tm, tlm) = (ts.tm, ts.tlm);
-                            ts = TextState { tm, tlm, ..saved };
+                        if let Some((saved, line, text)) = saved_text_states.pop() {
+                            // A reader that keeps the place across `Q` would
+                            // show the text elsewhere: it is placed anew.
+                            let place_changed = ts.tm != saved.tm
+                                || ts.tlm != saved.tlm
+                                || (line_moved, text_moved) != (line, text);
+                            ts = saved;
+                            (line_moved, text_moved) =
+                                (line || place_changed, text || place_changed);
                         }
                     },
                     _ => {},

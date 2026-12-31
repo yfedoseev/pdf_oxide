@@ -1882,7 +1882,7 @@ fn masked_band_pdf_with(backdrop: &str, mask_form: &[u8]) -> Vec<u8> {
 }
 
 /// Lay `objs` out as objects 1..=n of a PDF whose catalog is object 1.
-fn assemble_pdf(objs: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn assemble_pdf(objs: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"%PDF-1.4\n".to_vec();
     let mut offs = Vec::new();
     for (i, body) in objs.iter().enumerate() {

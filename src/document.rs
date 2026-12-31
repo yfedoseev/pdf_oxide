@@ -22740,13 +22740,12 @@ impl PdfDocument {
 
     /// Check if decoded content stream data may contain text.
     ///
-    /// Returns true if the stream contains either:
+    /// Returns true if the stream contains one of:
     /// - A BT (Begin Text) operator (text is directly in the page stream)
     /// - A Do operator (Form XObject invocation that may contain text)
-    ///
-    /// Per §9.4.3, text-showing operators shall only appear within BT...ET text
-    /// objects. However, a page may contain text only inside Form XObjects
-    /// referenced via `Do` operators, so we must also check for those.
+    /// - A text-showing operator. Per §9.4.3 it shall only appear within a text
+    ///   object; in a file that shows text outside, the text is still on the
+    ///   page.
     pub(crate) fn may_contain_text(data: &[u8]) -> bool {
         // SIMD-accelerated pre-check using memchr to find candidate positions
         // for BT (Begin Text) and Do (XObject invocation) operators.
@@ -22762,11 +22761,11 @@ impl PdfDocument {
         while offset + 1 < len {
             // Find next 'B' or 'D' byte
             match memchr::memchr2(b'B', b'D', &data[offset..]) {
-                None => return false,
+                None => break,
                 Some(pos) => {
                     let i = offset + pos;
                     if i + 1 >= len {
-                        return false;
+                        break;
                     }
                     // Check for BT operator
                     if data[i] == b'B' && data[i + 1] == b'T' {
@@ -22788,7 +22787,7 @@ impl PdfDocument {
                 },
             }
         }
-        false
+        Self::has_text_showing_operator(data)
     }
 
     /// Whether a page has no text to extract: its resources name no font and
@@ -22815,12 +22814,12 @@ impl PdfDocument {
         if !self.page_cannot_have_text(page_dict) {
             return false;
         }
-        // Only a text object counts here. `may_contain_text` also accepts a
-        // `Do`, because a form XObject may draw text — but the resource test
+        // A `Do` does not count here, as it does in `may_contain_text`,
+        // where a form XObject may draw text: the resource test
         // has just established there is no form XObject to invoke, so a `Do`
         // on this page is an image, and following it is exactly the load of
         // a huge image object the shortcut exists to avoid.
-        // A text-showing operator outside any `BT` is malformed (§9.4.1),
+        // A text-showing operator outside any `BT` is malformed (§9.4.3),
         // but the content parser still reads its string, so it is text this
         // shortcut must not write off unread either.
         match self.cached_page_content(page_index) {
@@ -22842,8 +22841,8 @@ impl PdfDocument {
         let len = data.len();
         let before_ok = |i: usize| i == 0 || is_boundary(data[i - 1]);
         let after_ok = |end: usize| end >= len || is_boundary(data[end]);
-        for (i, &b) in data.iter().enumerate() {
-            let shows = match b {
+        for i in memchr::memchr3_iter(b'T', b'\'', b'"', data) {
+            let shows = match data[i] {
                 b'T' => i + 1 < len && matches!(data[i + 1], b'j' | b'J') && after_ok(i + 2),
                 b'\'' | b'"' => after_ok(i + 1),
                 _ => false,
@@ -22856,7 +22855,7 @@ impl PdfDocument {
     }
 
     /// Whether decoded content stream data contains a `BT` operator — a text
-    /// object (§9.4.1), the only place a text-showing operator may appear.
+    /// object (§9.4.1), where text shall be shown.
     pub(crate) fn has_text_object(data: &[u8]) -> bool {
         fn is_boundary(b: u8) -> bool {
             b.is_ascii_whitespace()

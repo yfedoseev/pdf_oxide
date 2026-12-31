@@ -396,8 +396,9 @@ pub(crate) fn replace_text_in_stream_with(
 
     for (i, op) in ops.iter().enumerate() {
         match op {
-            Operator::BeginText => text_object.clear(),
-            Operator::EndText => {
+            // Text shown outside a text object, where it shall not be (§9.4.3),
+            // is looked through up to the next one.
+            Operator::BeginText | Operator::EndText => {
                 concatenated_matches += text_object.matches(find).count();
                 text_object.clear();
             },
@@ -588,6 +589,8 @@ pub(crate) fn replace_text_in_stream_with(
             _ => {},
         }
     }
+
+    concatenated_matches += text_object.matches(find).count();
 
     if replacements == 0 {
         if concatenated_matches > 0 {

@@ -2373,6 +2373,30 @@ impl PrescanResult {
     }
 }
 
+/// Whether a text-showing operator stands outside the text objects of `data`,
+/// where it shall not (ISO 32000-1:2008 §9.4.3). `text_positions` are those of
+/// `BT` and `Do`, `et_index` the ends of `ET` ([`et_ends`]).
+fn shows_text_outside_text_objects(
+    data: &[u8],
+    text_positions: &[usize],
+    et_index: &[usize],
+) -> bool {
+    let shows = |from: usize, to: usize| {
+        crate::document::PdfDocument::has_text_showing_operator(&data[from..to])
+    };
+    let mut after_last = 0;
+    for &position in text_positions {
+        if data[position] != b'B' || position < after_last {
+            continue;
+        }
+        if shows(after_last, position) {
+            return true;
+        }
+        after_last = next_et_end(et_index, position + 2).unwrap_or(data.len());
+    }
+    shows(after_last, data.len())
+}
+
 /// SIMD-accelerated pre-scan to identify text-bearing regions in a content stream.
 ///
 /// Finds BT/Do operators via memchr, then for each one determines the region
@@ -2387,8 +2411,8 @@ impl PrescanResult {
 ///
 /// # Returns
 ///
-/// Returns `None` if the forward scan fails, signaling the caller to fall back
-/// to full stream parsing.
+/// Returns `None` if the forward scan fails, or text is shown outside a text
+/// object, signaling the caller to fall back to full stream parsing.
 fn prescan_text_regions(data: &[u8]) -> Option<PrescanResult> {
     fn is_boundary(b: u8) -> bool {
         b.is_ascii_whitespace()
@@ -2429,6 +2453,11 @@ fn prescan_text_regions(data: &[u8]) -> Option<PrescanResult> {
         }
     }
 
+    let et_index = et_ends(data);
+    if shows_text_outside_text_objects(data, &text_positions, &et_index) {
+        return None;
+    }
+
     if text_positions.is_empty() {
         return Some(PrescanResult::Empty);
     }
@@ -2448,8 +2477,6 @@ fn prescan_text_regions(data: &[u8]) -> Option<PrescanResult> {
     if do_count > 50 && do_count > bt_count * 10 {
         return None;
     }
-
-    let et_index = et_ends(data);
 
     // For each text position, scan backwards to find the nearest unmatched 'q'
     // to capture CTM state (cm operators between q and BT/Do).

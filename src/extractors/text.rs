@@ -13756,6 +13756,11 @@ impl<'doc> TextExtractor<'doc> {
                 // Concatenate Form XObject /Matrix with CTM
                 let state = self.state_stack.current_mut();
                 state.ctm = form_matrix.multiply(&state.ctm);
+                // The place of the page's text is no part of the form's: a
+                // text object begins anew (§9.4.1), and so does text the form
+                // shows outside one.
+                state.text_matrix = Matrix::identity();
+                state.text_line_matrix = Matrix::identity();
 
                 // Effective form→page transform used for every span drawn inside
                 // the form; the /BBox clip below maps the BBox through this same
