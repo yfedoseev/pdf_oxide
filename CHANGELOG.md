@@ -66,6 +66,7 @@ All notable changes to PDFOxide are documented here.
 - **Long runs of numbers in a content stream, and one line at very many places of a page, are searched in linear time.** Each took time that grew with its square (#3535).
 - **A space that draws nothing is not reported as a glyph that was lost.** Rendering warned "painted nothing" for each space of an embedded font. Reported by @Tsafaras (#3503).
 - **Text before a NUL or stray bytes is read on a page without fonts.** Such a page is only parsed where its content shows text, and that look missed `Tj` before a NUL, which is white space, and before the stray bytes of a damaged stream, where the parser reads it. `extract_text` gave nothing where `extract_chars` gave the text (#3551).
+- **A document whose page tree root is itself its page is saved as one.** The page and the new root were written under one object number, so the tree named itself, and a `/Count` left on the page was read as a number of pages. A root named a page over other pages, which are not read, is refused (#3552).
 
 ### Changed
 

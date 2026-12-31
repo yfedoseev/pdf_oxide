@@ -2570,7 +2570,9 @@ impl DocumentEditor {
         let staged_pages: Option<(u32, Option<Object>)> = if let Some(pages_ref) = pages_ref {
             let pages_obj = self.source.load_object(pages_ref).ok();
             let pages_dict = pages_obj.as_ref().and_then(|p| p.as_dict()).cloned();
-            if let Some(mut new_pages_dict) = pages_dict {
+            // A root that is the page itself is no list of pages.
+            let is_page = all_refs.contains(&Some(pages_ref));
+            if let Some(mut new_pages_dict) = pages_dict.filter(|_| !is_page) {
                 let mut kids: Vec<Object> = Vec::with_capacity(new_order.len());
                 for &leaf in &new_order {
                     let place = usize::try_from(leaf).ok();
@@ -7210,6 +7212,15 @@ impl DocumentEditor {
         // After every other change to the catalog (a later step may re-adopt a
         // staged copy), so nothing puts the entries back.
         self.drop_usage_rights(&mut catalog_obj);
+        // A root that is itself the page keeps its number, by which other
+        // objects name the page; the tree gets a root of its own above it.
+        let root_as_page = self.page_tree_root_that_is_a_page()?;
+        if root_as_page.is_some() {
+            let root = ObjectRef::new(self.allocate_object_id(), 0);
+            if let Object::Dictionary(catalog) = &mut catalog_obj {
+                catalog.insert("Pages".to_string(), Object::Reference(root));
+            }
+        }
         let offset = writer.stream_position()?;
         let bytes =
             serialize_obj(&serializer, catalog_ref.id, 0, &catalog_obj, &encryption_handler)?;
@@ -7244,7 +7255,14 @@ impl DocumentEditor {
         // Get and write pages tree
         if let Some(catalog_dict) = catalog_obj.as_dict() {
             if let Some(pages_ref) = catalog_dict.get("Pages").and_then(|p| p.as_reference()) {
-                let pages_obj = self.load_source_object(pages_ref)?;
+                let pages_obj = if root_as_page.is_some() {
+                    Object::Dictionary(HashMap::from([(
+                        "Type".to_string(),
+                        Object::Name("Pages".to_string()),
+                    )]))
+                } else {
+                    self.load_source_object(pages_ref)?
+                };
 
                 // Rebuild Pages tree: filter by page_order, reorder, append merged pages
                 // Source indices the tree counts but holds no page for.
@@ -7447,6 +7465,23 @@ impl DocumentEditor {
                                         self.attach_page_to_root(page_obj, leaf, pages_ref)?
                                     },
                                     None => page_obj,
+                                };
+                                let page_obj = match page_obj {
+                                    // `/Kids` and `/Count` are a tree node's
+                                    // (Table 29); the reader numbers pages by
+                                    // the count.
+                                    Object::Dictionary(mut page)
+                                        if root_as_page == Some(page_ref) =>
+                                    {
+                                        page.remove("Kids");
+                                        page.remove("Count");
+                                        page.insert(
+                                            "Type".to_string(),
+                                            Object::Name("Page".to_string()),
+                                        );
+                                        Object::Dictionary(page)
+                                    },
+                                    other => other,
                                 };
 
                                 // Check if we have erase overlays for this page
@@ -13566,6 +13601,48 @@ impl DocumentEditor {
             }
         }
         nodes
+    }
+
+    /// The page tree root where it is no node (Table 29) but the document's
+    /// page: a dictionary of `/Type /Page`, or with neither `/Type` nor `/Kids`.
+    fn page_tree_root_that_is_a_page(&self) -> Result<Option<ObjectRef>> {
+        let catalog = self.source.catalog()?;
+        let Some(root) = catalog
+            .as_dict()
+            .and_then(|d| d.get("Pages"))
+            .and_then(Object::as_reference)
+        else {
+            return Ok(None);
+        };
+        // The walk over the pages is for a root that may be one.
+        let node = self.source.load_object(root)?;
+        let is_page = node
+            .as_dict()
+            .is_some_and(|d| self.source.page_tree_node_kind(d).as_deref() == Some("Page"))
+            && self.source.page_ref_slots()?.contains(&Some(root));
+        if !is_page {
+            return Ok(None);
+        }
+        if self.is_over_other_pages(root, &node) {
+            return Err(Error::InvalidPdf(format!(
+                "the page tree root {root} is a /Page over other pages, which are not read; the \
+                 page tree cannot be written"
+            )));
+        }
+        Ok(Some(root))
+    }
+
+    /// Whether `root`, a page by its `/Type`, has other pages for its `/Kids`.
+    fn is_over_other_pages(&self, root: ObjectRef, node: &Object) -> bool {
+        let kids = node.as_dict().and_then(|d| self.source.page_tree_kids(d));
+        kids.iter().flatten().any(|kid| match kid.as_reference() {
+            Some(kid) if kid == root => false,
+            Some(kid) => self
+                .source
+                .load_object(kid)
+                .is_ok_and(|kid| kid.as_dict().is_some()),
+            None => kid.as_dict().is_some(),
+        })
     }
 
     /// A source leaf page written under the root `/Pages` node: a page that
