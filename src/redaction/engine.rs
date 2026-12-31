@@ -21,13 +21,16 @@
 //! `DocumentEditor` step (T12); residual-object destruction (G6) is
 //! enforced there by the existing garbage-collected full rewrite.
 
+use std::collections::BTreeSet;
+
 use super::options::{RedactionOptions, RedactionReport};
 use super::overlay::region_overlay_ops;
 use super::painted_path::{Area, DevicePath, Pen};
 use super::region::{RegionSet, DEFAULT_EDGE_PADDING};
 use super::serialize::serialize_operator;
 use super::text_engine::{
-    redact_text_stream, FontMetrics, PenChange, GLYPH_ENVELOPE, MAX_DECLARED_EXTENT,
+    forget_replacement_text, redact_visible_text, FontMetrics, PenChange, VisibleTextResult,
+    GLYPH_ENVELOPE, MAX_DECLARED_EXTENT,
 };
 use crate::content::parser::{
     effective_max_operators, parse_content_stream, validate_content_stream,
@@ -637,8 +640,8 @@ pub(crate) struct RedactedContent {
 /// `/Properties` resources.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TouchedMarks {
-    pub mcids: Vec<i64>,
-    pub property_names: Vec<String>,
+    pub mcids: BTreeSet<i64>,
+    pub property_names: BTreeSet<String>,
     /// Object numbers of annotations the redaction leaves out: the
     /// structure elements that refer to them (`/OBJR`, §14.7.4.3) carry
     /// replacement text for what they showed.
@@ -654,7 +657,7 @@ pub(crate) fn redact_content(
     fonts: &dyn FontMetrics,
 ) -> Result<RedactedContent> {
     refuse_unreadable(content)?;
-    let mut ops = parse_content_stream(content)?;
+    let ops = parse_content_stream(content)?;
     if ops.len() >= effective_max_operators() {
         return Err(Error::Unsupported(format!(
             "the content stream has more than {} operators; the rest is not read, so \
@@ -662,11 +665,32 @@ pub(crate) fn redact_content(
             effective_max_operators()
         )));
     }
-    let mut hidden_removed = 0usize;
-    if opts.optional_content != crate::redaction::OcgPolicy::Keep {
-        (ops, hidden_removed) = strip_hidden_optional_content(ops, fonts);
+    let visible = if opts.optional_content == crate::redaction::OcgPolicy::Keep {
+        VisibleContent {
+            operators: ops,
+            ..VisibleContent::default()
+        }
+    } else {
+        strip_hidden_optional_content(ops, fonts)
+    };
+    let VisibleTextResult {
+        text: te,
+        lost_the_place,
+    } = redact_visible_text(
+        &visible.operators,
+        &visible.hidden_shows,
+        regions,
+        opts.edge_padding,
+        fonts,
+    );
+
+    if lost_the_place {
+        return Err(Error::Unsupported(
+            "text follows text of a hidden layer whose widths are not known, so where it stands \
+             cannot be told; redaction is refused rather than risk leaving text"
+                .to_string(),
+        ));
     }
-    let te = redact_text_stream(&ops, regions, opts.edge_padding, fonts);
 
     if te.unsupported_font {
         return Err(Error::Unsupported(
@@ -685,7 +709,7 @@ pub(crate) fn redact_content(
     }
 
     // Same reasoning, applied to the content the text path never looked at.
-    let unwiped = find_unwiped_content(&ops, regions, opts.edge_padding, fonts);
+    let unwiped = find_unwiped_content(&visible, regions, opts.edge_padding, fonts);
     if !unwiped.is_empty() {
         return Err(Error::Unsupported(unwiped.describe()));
     }
@@ -709,14 +733,9 @@ pub(crate) fn redact_content(
         bytes_removed: te.bytes_removed,
         ..RedactionReport::default()
     };
-    if hidden_removed > 0 {
-        log::debug!("redaction: {hidden_removed} hidden optional-content operator(s) removed");
-    }
-    let marks = TouchedMarks {
-        mcids: te.touched_mcids,
-        property_names: te.touched_property_names,
-        objects: Vec::new(),
-    };
+    let mut marks = visible.marks;
+    marks.mcids.extend(te.touched_mcids);
+    marks.property_names.extend(te.touched_property_names);
     Ok(RedactedContent {
         content: body,
         covers,
@@ -738,30 +757,38 @@ fn refuse_unreadable(content: &[u8]) -> Result<()> {
     })
 }
 
+/// Content without what the document hides by default.
+#[derive(Default)]
+struct VisibleContent {
+    operators: Vec<Operator>,
+    /// Where `operators` has a text show of a hidden layer, in order. Its text
+    /// is to be removed and still moves the text position.
+    hidden_shows: Vec<usize>,
+    /// Where `operators` ends a path that a hidden layer clips to, in order.
+    hidden_clips: Vec<usize>,
+    /// The marked content that hidden content was taken out of.
+    marks: TouchedMarks,
+}
+
 /// Remove the content a document hides by default: marked content tagged
 /// `/OC` whose property list is off, and `Do` of an XObject whose `/OC` is
 /// off (ISO 32000-1:2008 §8.11.3.2, §8.11.3.3). Hidden content is the classic
 /// redaction leak — invisible, and one layer toggle from visible — so the
-/// default policy removes it from every page a redaction rewrites. Returns
-/// the kept operators and the number removed.
+/// default policy removes it from every page a redaction rewrites.
+///
+/// What a hidden layer does to the graphics state stays: "graphics state
+/// parameters that persist past the end of a marked-content section shall be
+/// the same whether the optional content is visible or not" (§8.11.3.2). The
+/// text after it would otherwise be looked for, and left, in another place.
 fn strip_hidden_optional_content(
     ops: Vec<Operator>,
     resources: &dyn FontMetrics,
-) -> (Vec<Operator>, usize) {
-    let mut kept = Vec::with_capacity(ops.len());
-    let mut removed = 0usize;
-    // Depth of marked-content nesting inside a hidden span; 0 = not hiding.
-    let mut hiding = 0usize;
+) -> VisibleContent {
+    let count = ops.len();
+    let mut strip = LayerStrip::default();
     for op in ops {
-        if hiding > 0 {
-            match &op {
-                Operator::BeginMarkedContent { .. } | Operator::BeginMarkedContentDict { .. } => {
-                    hiding += 1
-                },
-                Operator::EndMarkedContent => hiding -= 1,
-                _ => {},
-            }
-            removed += 1;
+        if strip.layer.is_some() {
+            strip.add_hidden(op);
             continue;
         }
         match &op {
@@ -771,19 +798,257 @@ fn strip_hidden_optional_content(
                         .as_name()
                         .is_some_and(|n| resources.property_is_hidden(n)) =>
             {
-                hiding = 1;
-                removed += 1;
-                continue;
+                strip.layer = Some(HiddenLayer::default());
             },
-            Operator::Do { name } if resources.xobject_is_hidden(name) => {
-                removed += 1;
-                continue;
+            Operator::Do { name } if resources.xobject_is_hidden(name) => strip.touch_open_marks(),
+            _ => strip.add_visible(op),
+        }
+    }
+    let content = strip.finish();
+    let left_out = count - content.operators.len();
+    if left_out > 0 {
+        log::debug!("redaction: {left_out} operator(s) of hidden optional content left out");
+    }
+    content
+}
+
+/// What an operator is to [`LayerStrip`].
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Shown,
+    HiddenShow,
+    HiddenPath,
+    HiddenClip,
+    LeftOut,
+}
+
+/// A hidden marked-content sequence that is open.
+#[derive(Default)]
+struct HiddenLayer {
+    /// How many sequences are open in it.
+    depth: usize,
+    /// Where each `q` of the layer stands in the operators.
+    saves: Vec<usize>,
+}
+
+/// Takes the hidden layers out of a content stream.
+#[derive(Default)]
+struct LayerStrip {
+    operators: Vec<Operator>,
+    /// What each of `operators` is.
+    roles: Vec<Role>,
+    layer: Option<HiddenLayer>,
+    /// Where the path under construction stands in `operators`.
+    path: Vec<usize>,
+    /// How much of `path`, from its start, is known to have no hidden part.
+    shown_of_path: usize,
+    /// Where the visible sequences that are open begin in `operators`.
+    open_marks: Vec<usize>,
+    /// Those that lost content.
+    touched: BTreeSet<usize>,
+    marks: TouchedMarks,
+}
+
+impl LayerStrip {
+    fn keep(&mut self, op: Operator, role: Role) {
+        self.operators.push(op);
+        self.roles.push(role);
+    }
+
+    /// The text that stands in for the content of the open sequences stands
+    /// in for hidden content too.
+    fn touch_open_marks(&mut self) {
+        for &mark in self.open_marks.iter().rev() {
+            if !self.touched.insert(mark) {
+                break;
+            }
+        }
+    }
+
+    fn add_visible(&mut self, op: Operator) {
+        match op {
+            Operator::BeginMarkedContent { .. } | Operator::BeginMarkedContentDict { .. } => {
+                self.open_marks.push(self.operators.len());
             },
+            Operator::EndMarkedContent => {
+                self.open_marks.pop();
+            },
+            _ if builds_a_path(&op) => self.path.push(self.operators.len()),
+            _ if ends_a_path(&op) => return self.end_path(op, false),
             _ => {},
         }
-        kept.push(op);
+        self.keep(op, Role::Shown);
     }
-    (kept, removed)
+
+    /// Keep of `op`, which a hidden layer holds, what it does to the graphics
+    /// state.
+    fn add_hidden(&mut self, mut op: Operator) {
+        let Some(layer) = &mut self.layer else {
+            return;
+        };
+        match op {
+            Operator::BeginMarkedContent { .. } | Operator::BeginMarkedContentDict { .. } => {
+                layer.depth += 1;
+                forget_replacement_text(
+                    &mut op,
+                    &mut self.marks.mcids,
+                    &mut self.marks.property_names,
+                );
+            },
+            Operator::EndMarkedContent if layer.depth == 0 => self.layer = None,
+            Operator::EndMarkedContent => layer.depth -= 1,
+            Operator::SaveState => {
+                layer.saves.push(self.operators.len());
+                // `q` shall not stand in a path. What the layer built of one
+                // is dropped, as the `Q` can cut off the operator that ends it.
+                let added = self.path.split_off(self.shown_of_path);
+                self.leave_out(&added, false);
+                let shown = added
+                    .into_iter()
+                    .filter(|&at| self.roles[at] == Role::Shown);
+                self.path.extend(shown);
+                self.shown_of_path = self.path.len();
+                self.keep(op, Role::Shown);
+            },
+            Operator::RestoreState => match layer.saves.pop() {
+                // Nothing from `q` to its `Q` persists.
+                Some(save) => {
+                    self.operators.truncate(save);
+                    self.roles.truncate(save);
+                    let before = self.path.partition_point(|&at| at < save);
+                    self.path.truncate(before);
+                    self.shown_of_path = self.shown_of_path.min(before);
+                },
+                None => self.keep(op, Role::Shown),
+            },
+            Operator::Tj { .. }
+            | Operator::TJ { .. }
+            | Operator::Quote { .. }
+            | Operator::DoubleQuote { .. } => {
+                self.touch_open_marks();
+                self.keep(op, Role::HiddenShow);
+            },
+            Operator::Do { .. }
+            | Operator::PaintShading { .. }
+            | Operator::InlineImage { .. }
+            | Operator::MarkedContentPoint { .. }
+            | Operator::MarkedContentPointDict { .. }
+            | Operator::Other { .. } => self.touch_open_marks(),
+            _ if builds_a_path(&op) => {
+                self.path.push(self.operators.len());
+                self.keep(op, Role::HiddenPath);
+            },
+            _ if ends_a_path(&op) => self.end_path(op, true),
+            _ => self.keep(op, Role::Shown),
+        }
+    }
+
+    /// End the path with `op`. What a hidden layer adds to a path, or paints of
+    /// one, stays only where the path clips or is painted after the layer.
+    fn end_path(&mut self, op: Operator, is_hidden: bool) {
+        let mut path = std::mem::take(&mut self.path);
+        self.shown_of_path = 0;
+        // The `Q` of a layer cuts off `op`, but not what stands before its `q`:
+        // the next path would be drawn with it.
+        let save = self.layer.as_ref().and_then(|layer| layer.saves.last());
+        if let Some(&save) = save {
+            let inside = path.split_off(path.partition_point(|&at| at < save));
+            self.leave_out(&path, true);
+            path = inside;
+        }
+        let clips = path
+            .iter()
+            .any(|&at| matches!(self.operators[at], Operator::ClipNonZero | Operator::ClipEvenOdd));
+        let is_of_a_layer = |&at: &usize| self.roles[at] == Role::HiddenPath;
+        let has_hidden = is_hidden || path.iter().any(is_of_a_layer);
+        let paints = !matches!(op, Operator::EndPath);
+        if (is_hidden && paints) || (has_hidden && clips) {
+            self.touch_open_marks();
+        }
+        let is_painted = !is_hidden && paints;
+        if !clips && !is_painted {
+            self.leave_out(&path, is_hidden);
+        }
+        let role = if clips && has_hidden {
+            Role::HiddenClip
+        } else {
+            Role::Shown
+        };
+        if !is_hidden {
+            self.keep(op, role);
+        } else if clips {
+            self.keep(Operator::EndPath, role);
+        }
+    }
+
+    /// Leave out what hidden layers added to `path`, or `all` of it.
+    fn leave_out(&mut self, path: &[usize], all: bool) {
+        for &at in path {
+            if all || self.roles[at] == Role::HiddenPath {
+                self.roles[at] = Role::LeftOut;
+            }
+        }
+    }
+
+    fn finish(mut self) -> VisibleContent {
+        // A path that nothing ends is not painted.
+        let path = std::mem::take(&mut self.path);
+        self.leave_out(&path, false);
+        let mut marks = self.marks;
+        for &mark in &self.touched {
+            forget_replacement_text(
+                &mut self.operators[mark],
+                &mut marks.mcids,
+                &mut marks.property_names,
+            );
+        }
+        let mut content = VisibleContent {
+            operators: Vec::with_capacity(self.operators.len()),
+            marks,
+            ..VisibleContent::default()
+        };
+        for (op, role) in self.operators.into_iter().zip(self.roles) {
+            let at = content.operators.len();
+            match role {
+                Role::LeftOut => continue,
+                Role::HiddenShow => content.hidden_shows.push(at),
+                Role::HiddenClip => content.hidden_clips.push(at),
+                Role::Shown | Role::HiddenPath => {},
+            }
+            content.operators.push(op);
+        }
+        content
+    }
+}
+
+fn builds_a_path(op: &Operator) -> bool {
+    matches!(
+        op,
+        Operator::MoveTo { .. }
+            | Operator::LineTo { .. }
+            | Operator::CurveTo { .. }
+            | Operator::CurveToV { .. }
+            | Operator::CurveToY { .. }
+            | Operator::ClosePath
+            | Operator::Rectangle { .. }
+            | Operator::ClipNonZero
+            | Operator::ClipEvenOdd
+    )
+}
+
+fn ends_a_path(op: &Operator) -> bool {
+    matches!(
+        op,
+        Operator::Stroke
+            | Operator::Fill
+            | Operator::FillEvenOdd
+            | Operator::CloseAndStroke
+            | Operator::CloseFillStroke
+            | Operator::FillStroke
+            | Operator::FillStrokeEvenOdd
+            | Operator::CloseFillStrokeEvenOdd
+            | Operator::EndPath
+    )
 }
 
 /// What a redaction region covers that this engine cannot destructively remove.
@@ -817,11 +1082,18 @@ struct UnwipedContent {
     paths: usize,
     /// Shadings painted by `sh` over an area that meets a region.
     shadings: usize,
+    /// Clips that a hidden layer leaves in force, each with an outline in a
+    /// region that is not a box. It can be that of hidden letters.
+    hidden_clips: usize,
 }
 
 impl UnwipedContent {
     fn is_empty(&self) -> bool {
-        self.images.is_empty() && self.forms.is_empty() && self.paths == 0 && self.shadings == 0
+        self.images.is_empty()
+            && self.forms.is_empty()
+            && self.paths == 0
+            && self.shadings == 0
+            && self.hidden_clips == 0
     }
 
     /// The message the caller sees, naming what survived.
@@ -857,6 +1129,13 @@ impl UnwipedContent {
                 if self.shadings == 1 { "" } else { "s" }
             ));
         }
+        if self.hidden_clips > 0 {
+            parts.push(format!(
+                "{} clipping path{} of a hidden layer",
+                self.hidden_clips,
+                if self.hidden_clips == 1 { "" } else { "s" }
+            ));
+        }
         format!(
             "destructive redaction cannot remove {} inside the redaction \
              region; refusing rather than reporting success with the content \
@@ -869,7 +1148,7 @@ impl UnwipedContent {
 /// Walk the content stream tracking the CTM, and report anything a region
 /// covers that the engine will not remove.
 fn find_unwiped_content(
-    ops: &[Operator],
+    content: &VisibleContent,
     regions: &RegionSet,
     min_padding: f32,
     resources: &dyn FontMetrics,
@@ -905,7 +1184,14 @@ fn find_unwiped_content(
         (p.x, p.y)
     };
 
-    for op in ops {
+    for (index, op) in content.operators.iter().enumerate() {
+        if content.hidden_clips.binary_search(&index).is_ok()
+            && !path.is_empty()
+            && !path.is_upright_box()
+            && paints_in_a_region(Area::around(path.points()), None, regions, min_padding)
+        {
+            found.hidden_clips += 1;
+        }
         match op {
             Operator::SaveState => {
                 stack.push((ctm, fill_carries_content, soft_mask, clip, clip_has_shape, pen))
