@@ -300,7 +300,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 # XML parsing (for XMP metadata)
-quick-xml = "0.42"
+quick-xml = "0.43"
 
 # Python bindings (optional)
 # Using latest version to support Python 3.14+
