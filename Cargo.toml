@@ -175,7 +175,7 @@ bytes = "1.12"
 memchr = "2"      # SIMD-accelerated byte/substring search for content stream scanning
 byteorder = "1.5" # For binary parsing (TrueType cmap tables)
 bitflags = "2"    # For form field flags
-smallvec = "1.16" # Stack-allocated small vectors for content stream operands
+smallvec = "2.0" # Stack-allocated small vectors for content stream operands
 
 # Compression/Decompression
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
