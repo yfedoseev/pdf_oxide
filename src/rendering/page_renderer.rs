@@ -2700,6 +2700,7 @@ impl PageRenderer {
                             if !(stroke_by_pattern && self.lays_ink()) {
                                 self.mirror_spot_paint_into_sidecar_with_coverage(
                                     cmyk_coverage.as_ref(),
+                                    ink_snap.as_deref(),
                                     &gs_clone,
                                     false,
                                 );
@@ -2912,6 +2913,7 @@ impl PageRenderer {
                                 }
                                 self.mirror_spot_paint_into_sidecar_with_coverage(
                                     cmyk_coverage.as_ref(),
+                                    ink_snap.as_deref(),
                                     &gs_clone,
                                     true,
                                 );
@@ -3119,6 +3121,7 @@ impl PageRenderer {
                                 if fill_lays_spot {
                                     self.mirror_spot_paint_into_sidecar_with_coverage(
                                         fill_cmyk_coverage.as_ref(),
+                                        fill_ink_snap.as_deref(),
                                         &gs_clone,
                                         true,
                                     );
@@ -3186,6 +3189,7 @@ impl PageRenderer {
                             if stroke_lays_spot && !(stroke_by_pattern && self.lays_ink()) {
                                 self.mirror_spot_paint_into_sidecar_with_coverage(
                                     stroke_cmyk_coverage.as_ref(),
+                                    stroke_ink_snap.as_deref(),
                                     &gs_clone,
                                     false,
                                 );
@@ -3382,6 +3386,7 @@ impl PageRenderer {
                                 if fill_lays_spot {
                                     self.mirror_spot_paint_into_sidecar_with_coverage(
                                         fill_cmyk_coverage.as_ref(),
+                                        fill_ink_snap.as_deref(),
                                         &gs_clone,
                                         true,
                                     );
@@ -3451,6 +3456,7 @@ impl PageRenderer {
                                 if stroke_lays_spot && !(stroke_by_pattern && self.lays_ink()) {
                                     self.mirror_spot_paint_into_sidecar_with_coverage(
                                         stroke_cmyk_coverage.as_ref(),
+                                        stroke_ink_snap.as_deref(),
                                         &gs_clone,
                                         false,
                                     );
@@ -3758,6 +3764,7 @@ impl PageRenderer {
                         if lays_spot {
                             self.mirror_spot_paint_into_sidecar_with_coverage(
                                 text_coverage.as_ref(),
+                                ink_snap.as_deref(),
                                 &gs_for_apply,
                                 true,
                             );
@@ -3966,6 +3973,7 @@ impl PageRenderer {
                         if lays_spot {
                             self.mirror_spot_paint_into_sidecar_with_coverage(
                                 text_coverage.as_ref(),
+                                ink_snap.as_deref(),
                                 &gs_for_apply,
                                 true,
                             );
@@ -4171,6 +4179,7 @@ impl PageRenderer {
                         if lays_spot {
                             self.mirror_spot_paint_into_sidecar_with_coverage(
                                 text_coverage.as_ref(),
+                                ink_snap.as_deref(),
                                 &gs_for_apply,
                                 true,
                             );
@@ -4388,6 +4397,7 @@ impl PageRenderer {
                         if lays_spot {
                             self.mirror_spot_paint_into_sidecar_with_coverage(
                                 text_coverage.as_ref(),
+                                ink_snap.as_deref(),
                                 &gs_for_apply,
                                 true,
                             );
@@ -4575,6 +4585,7 @@ impl PageRenderer {
                         if lays_spot && !in_pattern {
                             self.mirror_spot_paint_into_sidecar_with_coverage(
                                 image_coverage.as_ref(),
+                                ink_snap.as_deref(),
                                 &gs_clone,
                                 true,
                             );
@@ -4651,6 +4662,7 @@ impl PageRenderer {
                                     );
                                     self.mirror_spot_paint_into_sidecar_with_coverage(
                                         coverage.as_ref(),
+                                        Some(snap),
                                         &gs_clone,
                                         true,
                                     );
@@ -4887,6 +4899,7 @@ impl PageRenderer {
                         if lays_spot {
                             self.mirror_spot_paint_into_sidecar_with_coverage(
                                 shading_coverage.as_ref(),
+                                ink_snap.as_deref(),
                                 &gs_clone,
                                 true,
                             );
@@ -5263,7 +5276,12 @@ impl PageRenderer {
             let fill_side = !matches!(gs.render_mode, 1 | 5);
             let coverage = Self::extract_alpha_as_coverage(&scratch);
             self.lay_process_ink(Some(&coverage), ink_snap.as_deref(), gs, doc, fill_side);
-            self.mirror_spot_paint_into_sidecar_with_coverage(Some(&coverage), gs, fill_side);
+            self.mirror_spot_paint_into_sidecar_with_coverage(
+                Some(&coverage),
+                ink_snap.as_deref(),
+                gs,
+                fill_side,
+            );
         }
         if let Some(scratch) = stencil_coverage {
             if scratch.data().iter().skip(3).step_by(4).any(|&a| a != 0) {
@@ -9109,7 +9127,12 @@ impl PageRenderer {
         if entry("PaintType").and_then(|kind| kind.as_integer()) == Some(2) {
             let coverage = Self::extract_alpha_as_coverage(&drawn);
             self.lay_process_ink(Some(&coverage), Some(&snap), gs, doc, fill_side);
-            self.mirror_spot_paint_into_sidecar_with_coverage(Some(&coverage), gs, fill_side);
+            self.mirror_spot_paint_into_sidecar_with_coverage(
+                Some(&coverage),
+                Some(&snap),
+                gs,
+                fill_side,
+            );
         } else {
             let holds_inks = pattern.as_ref().is_some_and(|(pattern, reference)| {
                 shading.is_none()
@@ -10479,7 +10502,7 @@ impl PageRenderer {
         if cmyk.is_none() && spots.is_empty() {
             self.warn_of_an_unread_output_profile(doc);
         }
-        self.lay_other_spots(every, coverage, gs, fill_side);
+        self.lay_other_spots(every, coverage, backdrop, gs, fill_side);
         self.lay_ink(ink, coverage, backdrop, gs, fill_side);
     }
 
@@ -10505,7 +10528,7 @@ impl PageRenderer {
         for (px, covered) in coverage.marked_pixels() {
             let plane = &mut process[px];
             let opacity = f32::from(covered) / 255.0 * alpha;
-            let under = backdrop.map_or(255, |shown| shown[px * 4 + 3]);
+            let under = alpha_at(backdrop, px);
             let mut source = [0.0; PROCESS_LANES];
             for ((source, tint), &below) in source.iter_mut().zip(ink).zip(&*plane) {
                 *source = tint.unwrap_or(f32::from(below) / 255.0);
@@ -10584,7 +10607,7 @@ impl PageRenderer {
         unnamed.fill_spot_inks.clear();
         unnamed.stroke_spot_inks.clear();
         let coverage = Self::extract_alpha_as_coverage(drawn);
-        self.lay_other_spots(None, &coverage, &unnamed, fill_side);
+        self.lay_other_spots(None, &coverage, Some(backdrop), &unnamed, fill_side);
     }
 
     /// Lay what a paint gives the spot inks its colour does not name: `every`
@@ -10594,10 +10617,10 @@ impl PageRenderer {
         &mut self,
         every: Option<f32>,
         coverage: &Coverage,
+        backdrop: Option<&[u8]>,
         gs: &GraphicsState,
         fill_side: bool,
     ) {
-        use crate::rendering::sidecar::{separable_blend, BlendModeClass, SpotBlendDispatch};
         let (named, alpha, is_overprinted) = if fill_side {
             (&gs.fill_spot_inks, gs.fill_alpha, gs.fill_overprint)
         } else {
@@ -10607,10 +10630,7 @@ impl PageRenderer {
             return;
         };
         let keeps_backdrop = is_overprinted && every.is_none();
-        let mode = match BlendModeClass::from_name(&gs.blend_mode).spot_dispatch() {
-            SpotBlendDispatch::UseRequested => gs.blend_mode.as_str(),
-            SpotBlendDispatch::SubstituteNormal => "Normal",
-        };
+        let mode = spot_blend_mode(&gs.blend_mode);
         if keeps_backdrop && mode == "Normal" {
             return;
         }
@@ -10625,10 +10645,8 @@ impl PageRenderer {
             for (px, covered) in coverage.marked_pixels() {
                 let under = f32::from(plane[px]) / 255.0;
                 let tint = every.unwrap_or(if keeps_backdrop { under } else { 0.0 });
-                let blended = 1.0 - separable_blend(mode, 1.0 - under, 1.0 - tint);
                 let opacity = f32::from(covered) / 255.0 * alpha;
-                let mixed = under + opacity * (blended - under);
-                plane[px] = (mixed.clamp(0.0, 1.0) * 255.0).round() as u8;
+                composite_spot(&mut plane[px], tint, opacity, mode, alpha_at(backdrop, px));
             }
         }
     }
@@ -10675,7 +10693,12 @@ impl PageRenderer {
         }
         for (coverage, fill_side) in [(&fill, true), (&stroke, false)] {
             self.lay_process_ink(coverage.as_ref(), backdrop, gs, doc, fill_side);
-            self.mirror_spot_paint_into_sidecar_with_coverage(coverage.as_ref(), gs, fill_side);
+            self.mirror_spot_paint_into_sidecar_with_coverage(
+                coverage.as_ref(),
+                backdrop,
+                gs,
+                fill_side,
+            );
         }
     }
 
@@ -10856,22 +10879,15 @@ impl PageRenderer {
             }
             composite_ink(plane, ink, opacity(covered), &gs.blend_mode, before[px * 4 + 3]);
         }
-        use crate::rendering::sidecar::{separable_blend, BlendModeClass, SpotBlendDispatch};
-        let mode = match BlendModeClass::from_name(&gs.blend_mode).spot_dispatch() {
-            SpotBlendDispatch::UseRequested => gs.blend_mode.as_str(),
-            SpotBlendDispatch::SubstituteNormal => "Normal",
-        };
+        let mode = spot_blend_mode(&gs.blend_mode);
         for lane in PROCESS_LANES..planes.len() {
             let Some(plane) = sidecar.spot_plane_mut(lane - PROCESS_LANES) else {
                 continue;
             };
             for (at, px, covered) in marks() {
-                let under = f32::from(plane[px]) / 255.0;
                 let unsourced = if is_overprinted { plane[px] } else { 0 };
                 let own = f32::from(tint(lane, at).unwrap_or(unsourced)) / 255.0;
-                let blended = 1.0 - separable_blend(mode, 1.0 - under, 1.0 - own);
-                let mixed = under + opacity(covered) * (blended - under);
-                plane[px] = (mixed.clamp(0.0, 1.0) * 255.0).round() as u8;
+                composite_spot(&mut plane[px], own, opacity(covered), mode, before[px * 4 + 3]);
             }
         }
     }
@@ -12094,20 +12110,9 @@ impl PageRenderer {
     /// 1. Classify the requested `gs.blend_mode` via
     ///    [`BlendModeClass::from_name`]. The §11.6.3 unknown-name
     ///    fallback keeps unrecognised modes on the /Normal path.
-    /// 2. Read the spot's per-lane dispatch
-    ///    ([`BlendModeClass::spot_dispatch`]) — for
-    ///    [`SpotBlendDispatch::SubstituteNormal`] the §11.7.4.2 rule
-    ///    forces /Normal on the spot lane regardless of the requested
-    ///    mode.
-    /// 3. Compose the new tint per pixel:
-    ///    `t_r = (1 - α') · t_b + α' · B(t_b, t_s)` where
-    ///    `α' = coverage · gs_alpha`, `t_b` is the backdrop tint,
-    ///    `t_s` is the source tint, and `B(·, ·)` is the dispatched
-    ///    blend function. §11.3.4: the formulas operate on additive
-    ///    components, so a subtractive tint is complemented before the
-    ///    function and the result complemented back (otherwise Multiply
-    ///    and Screen, Darken and Lighten, ColorDodge and ColorBurn trade
-    ///    places on ink).
+    /// 2. Take the mode of spot inks ([`spot_blend_mode`]).
+    /// 3. Compose the new tint per pixel ([`composite_spot`]) over what
+    ///    `backdrop` shows, the page before the paint.
     ///
     /// Spot inks active on the source but with no plane in the sidecar
     /// (device does not carry the colorant per §8.6.6.3) are silently
@@ -12120,6 +12125,7 @@ impl PageRenderer {
     fn mirror_spot_paint_into_sidecar_with_coverage(
         &mut self,
         coverage: Option<&Coverage>,
+        backdrop: Option<&[u8]>,
         gs: &GraphicsState,
         fill_side: bool,
     ) {
@@ -12138,17 +12144,7 @@ impl PageRenderer {
             gs.stroke_alpha
         };
 
-        // §11.7.4.2 dispatch: classify the requested BM once.
-        let class = crate::rendering::sidecar::BlendModeClass::from_name(&gs.blend_mode);
-        // Per §11.7.4.2 the spot lane either uses the requested BM
-        // unchanged, or substitutes /Normal. SubstituteNormal returns
-        // "Normal" so the separable_blend helper takes the c_s path
-        // identically.
-        let effective_bm: &str = match class.spot_dispatch() {
-            crate::rendering::sidecar::SpotBlendDispatch::UseRequested => gs.blend_mode.as_str(),
-            crate::rendering::sidecar::SpotBlendDispatch::SubstituteNormal => "Normal",
-        };
-
+        let mode = spot_blend_mode(&gs.blend_mode);
         let sidecar = match self.cmyk_sidecar.as_mut() {
             Some(s) => s,
             None => return,
@@ -12170,20 +12166,8 @@ impl PageRenderer {
             debug_assert_eq!(plane.len(), coverage.len());
 
             for (px, cov) in coverage.marked_pixels() {
-                // Effective coverage·alpha — §11.3.3's α_s.
-                let alpha = (cov as f32 / 255.0) * gs_alpha;
-                let alpha = alpha.clamp(0.0, 1.0);
-                let t_b = plane[px] as f32 / 255.0;
-                // §11.3.4: a subtractive component is complemented before
-                // the blend function and the result complemented back.
-                let blended = 1.0
-                    - crate::rendering::sidecar::separable_blend(
-                        effective_bm,
-                        1.0 - t_b,
-                        1.0 - c_s,
-                    );
-                let t_r = (1.0 - alpha) * t_b + alpha * blended;
-                plane[px] = (t_r.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let opacity = f32::from(cov) / 255.0 * gs_alpha;
+                composite_spot(&mut plane[px], c_s, opacity, mode, alpha_at(backdrop, px));
             }
         }
     }
@@ -18039,9 +18023,10 @@ pub(crate) fn fit_scale_to_budget(page_w: f32, page_h: f32, scale: f32, budget: 
 /// paints see it. The group's colour is already in its pixmap; where a paint
 /// left no ink in the group's sidecar (text, an image, a shading), the ink is
 /// the pixmap's colour separated ([`backdrop_ink`]). Spot lanes, which only
-/// ink paints write, are composited Normal or by a separable mode on their
-/// complements. With `is_ink_complete` every paint has laid its ink, and the
-/// sidecars are read as they are.
+/// ink paints write, are composited on their complements by a separable mode
+/// that preserves white, and Normal in place of any other (§11.7.4.2). With
+/// `is_ink_complete` every paint has laid its ink, and the sidecars are read as
+/// they are.
 #[allow(clippy::too_many_arguments)]
 fn fold_cmyk_group_ink(
     group: &CmykSidecar,
@@ -18067,7 +18052,7 @@ fn fold_cmyk_group_ink(
     let opacity = composite_alpha.clamp(0.0, 1.0);
     let n = (dims.0 as usize) * (dims.1 as usize);
     let (src_px, dst_px) = (group_pixmap.data(), parent_pixmap.data());
-    let separable = crate::rendering::pdf_blend_mode_is_nonseparable(blend_mode).is_none();
+    let spot_mode = spot_blend_mode(blend_mode);
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let ink_at = |ink: &[u8], shown: &[u8]| {
         if is_ink_complete {
@@ -18114,15 +18099,9 @@ fn fold_cmyk_group_ink(
                 continue;
             }
             let a_s = a_group as f32 / 255.0 * opacity;
-            // The group's tint as it shows, and the parent's under it.
+            // The group's tint as it shows.
             let s = (src[px] as f32 / a_group as f32).clamp(0.0, 1.0);
-            let d = dst[px] as f32 / 255.0;
-            let mixed = if separable {
-                1.0 - crate::rendering::sidecar::separable_blend(blend_mode, 1.0 - d, 1.0 - s)
-            } else {
-                s
-            };
-            dst[px] = q((1.0 - a_s) * d + a_s * mixed);
+            composite_spot(&mut dst[px], s, a_s, spot_mode, dst_px[px * 4 + 3]);
         }
     }
 }
@@ -18230,6 +18209,37 @@ fn composite_ink(plane: &mut [u8], ink: [f32; 4], opacity: f32, mode: &str, unde
         let mixed = opacity * source + (1.0 - opacity) * below;
         *tint = (mixed.clamp(0.0, 1.0) * 255.0).round() as u8;
     }
+}
+
+/// The mode by which spot inks are blended where `blend_mode` is asked for:
+/// itself if it is separable and preserves white, or else Normal (§11.7.4.2).
+fn spot_blend_mode(blend_mode: &str) -> &str {
+    use crate::rendering::sidecar::{BlendModeClass, SpotBlendDispatch};
+    match BlendModeClass::from_name(blend_mode).spot_dispatch() {
+        SpotBlendDispatch::UseRequested => blend_mode,
+        SpotBlendDispatch::SubstituteNormal => "Normal",
+    }
+}
+
+/// Composite the tint `ink` at `opacity` over `plane`, the spot ink of one
+/// pixel, as [`composite_ink`] does the process inks. Tints are complemented
+/// for the blend function (§11.3.4).
+fn composite_spot(plane: &mut u8, ink: f32, opacity: f32, mode: &str, under: u8) {
+    let below = f32::from(*plane) / 255.0;
+    let mut source = ink;
+    if mode != "Normal" && under > 0 {
+        let has_backdrop = f32::from(under) / 255.0;
+        let shown = (below / has_backdrop).min(1.0);
+        let blended = crate::rendering::sidecar::separable_blend(mode, 1.0 - shown, 1.0 - ink);
+        source += has_backdrop * (1.0 - blended - ink);
+    }
+    let mixed = opacity * source + (1.0 - opacity) * below;
+    *plane = (mixed.clamp(0.0, 1.0) * 255.0).round() as u8;
+}
+
+/// The alpha of the pixel `px` of `backdrop`; opaque where none was kept.
+fn alpha_at(backdrop: Option<&[u8]>, px: usize) -> u8 {
+    backdrop.map_or(255, |shown| shown[px * 4 + 3])
 }
 
 /// How much of each pixel of the page a paint covers, 0 to 255. Most paints

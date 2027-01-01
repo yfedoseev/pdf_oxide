@@ -777,6 +777,119 @@ fn round3_p9_composite_path_smask_spot_lane_byte_identity_holds() {
     );
 }
 
+/// ISO 32000-1 §11.7.4.2: only separable blend modes that preserve white apply
+/// to spot inks, and "the Normal blend mode shall be substituted" for the
+/// others. An opaque group that paints black alone leaves none of the ink
+/// under it with Normal; Multiply keeps it. Difference and Exclusion are
+/// separable and do not preserve white: with them the plate had 80% of the ink.
+#[test]
+fn test_a_group_blends_spot_inks_only_by_modes_that_preserve_white() {
+    let icc = build_constant_cmyk_icc(135);
+    let form = "6 0 obj\n\
+        << /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] \
+           /Resources << >> \
+           /Group << /Type /Group /S /Transparency /I true /CS /DeviceCMYK >> \
+           /Length 29 >>\n\
+        stream\n0 0 0 0.5 k\n0 0 100 100 re\nf\nendstream\nendobj\n";
+    let found = [
+        "Normal",
+        "Multiply",
+        "Difference",
+        "Exclusion",
+        "Luminosity",
+    ]
+    .map(|mode| {
+        let resources = format!(
+            "/XObject << /Form 6 0 R >> /ExtGState << /Blend << /BM /{mode} >> >> \
+             /ColorSpace << /CS_PMS [/Separation /InkA /DeviceCMYK \
+                << /FunctionType 2 /Domain [0 1] /Range [0 1 0 1 0 1 0 1] \
+                   /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >> ] >>"
+        );
+        let content = "/CS_PMS cs\n0.2 scn\n0 0 100 100 re\nf\n/Blend gs\n/Form Do\n";
+        let pdf = build_pdf_with_output_intent(content, &resources, &icc, &[form]);
+        let doc = PdfDocument::from_bytes(pdf).expect("parse");
+        let plates = render_separations(&doc, 0, 72).expect("render");
+        (mode, centre(plate(&plates, "InkA")))
+    });
+    let expected = [
+        ("Normal", 0),
+        ("Multiply", 51),
+        ("Difference", 0),
+        ("Exclusion", 0),
+        ("Luminosity", 0),
+    ];
+    assert_eq!(found, expected);
+}
+
+/// ISO 32000-1 §11.3.6: a blend function counts as far as there is a backdrop,
+/// so on the bare page every mode leaves the ink that is painted. Seven of
+/// them took the bare page for white paper and left none. The spot ink is half
+/// a tint, painted by itself, in a group and over 40% of the same ink.
+#[test]
+fn test_a_blend_mode_keeps_the_spot_ink_painted_on_the_bare_page() {
+    let icc = build_constant_cmyk_icc(135);
+    let ink = "[/Separation /InkA /DeviceCMYK \
+        << /FunctionType 2 /Domain [0 1] /Range [0 1 0 1 0 1 0 1] \
+           /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >> ]";
+    let form = format!(
+        "6 0 obj\n\
+        << /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] \
+           /Resources << /ColorSpace << /CS_PMS {ink} >> >> \
+           /Group << /Type /Group /S /Transparency /I true /CS /DeviceCMYK >> \
+           /Length 36 >>\n\
+        stream\n/CS_PMS cs\n0.5 scn\n0 0 100 100 re\nf\nendstream\nendobj\n"
+    );
+    let plate_of = |mode: &str, content: &str| {
+        let resources = format!(
+            "/XObject << /Form 6 0 R >> /ColorSpace << /CS_PMS {ink} >> \
+             /ExtGState << /Half << /ca 0.5 >> /Blend << /BM /{mode} /ca 1 >> >>"
+        );
+        let pdf = build_pdf_with_output_intent(content, &resources, &icc, &[&form]);
+        let doc = PdfDocument::from_bytes(pdf).expect("parse");
+        centre(plate(&render_separations(&doc, 0, 72).expect("render"), "InkA"))
+    };
+    let found = [
+        "Normal",
+        "Multiply",
+        "Screen",
+        "Overlay",
+        "Darken",
+        "Lighten",
+        "ColorDodge",
+        "ColorBurn",
+        "HardLight",
+        "SoftLight",
+    ]
+    .map(|mode| {
+        let painted = "/CS_PMS cs\n0.5 scn\n0 0 100 100 re\nf\n";
+        let under = "/CS_PMS cs\n0.4 scn\n0 0 100 100 re\nf\n";
+        let bare = plate_of(mode, &format!("/Blend gs\n{painted}"));
+        let group = plate_of(mode, "/Blend gs\n/Form Do\n");
+        let over_ink = plate_of(mode, &format!("{under}/Blend gs\n{painted}"));
+        (mode, [bare, group, over_ink])
+    });
+    let expected = [
+        ("Normal", [128, 128, 128]),
+        ("Multiply", [128, 128, 179]),
+        ("Screen", [128, 128, 51]),
+        ("Overlay", [128, 128, 102]),
+        ("Darken", [128, 128, 128]),
+        ("Lighten", [128, 128, 102]),
+        ("ColorDodge", [128, 128, 0]),
+        ("ColorBurn", [128, 128, 204]),
+        ("HardLight", [128, 128, 102]),
+        ("SoftLight", [128, 128, 102]),
+    ];
+    assert_eq!(found, expected);
+
+    // Over 60% of the ink at half opacity, which shows as 30%: half of the
+    // paint is over the page (50%), half over the 60%
+    // (Screen: 0.6 * 0.5 = 30%).
+    let half = "/Half gs\n/CS_PMS cs\n0.6 scn\n0 0 100 100 re\nf\n";
+    let over_half = format!("{half}/Blend gs\n/CS_PMS cs\n0.5 scn\n0 0 100 100 re\nf\n");
+    assert_eq!(plate_of("Screen", &over_half), 102);
+}
+
 // ===========================================================================
 // PROBE 10: hex-escaped spot ink name routes through render_separations.
 //
