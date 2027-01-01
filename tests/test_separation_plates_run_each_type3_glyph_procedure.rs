@@ -19,7 +19,11 @@ fn stream(content: &str) -> Vec<u8> {
 /// whose glyph `a` is a 0.3 x 0.5 rectangle with a 0.6 advance in a unit
 /// `/FontMatrix`: marks 4.2 pt wide, 8.4 pt apart, covering y 20..27.
 fn page(colour: &str, glyph: &str) -> PdfDocument {
-    let content = format!("BT {colour} /F3 14 Tf 10 20 Td (aaaa) Tj ET");
+    page_of(&format!("BT {colour} /F3 14 Tf 10 20 Td (aaaa) Tj ET"), glyph)
+}
+
+/// The same page with this content; its `/F1` is Helvetica.
+fn page_of(content: &str, glyph: &str) -> PdfDocument {
     PdfDocument::from_bytes(build_pdf_from_objects(&[
         (1, 0, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
         (2, 0, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
@@ -27,10 +31,10 @@ fn page(colour: &str, glyph: &str) -> PdfDocument {
             3,
             0,
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 50] /Contents 4 0 R \
-              /Resources << /Font << /F3 5 0 R >> >> >>"
+              /Resources << /Font << /F3 5 0 R /F1 7 0 R >> >> >>"
                 .to_vec(),
         ),
-        (4, 0, stream(&content)),
+        (4, 0, stream(content)),
         (
             5,
             0,
@@ -41,6 +45,7 @@ fn page(colour: &str, glyph: &str) -> PdfDocument {
                 .to_vec(),
         ),
         (6, 0, stream(glyph)),
+        (7, 0, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec()),
     ]))
     .unwrap()
 }
@@ -74,6 +79,23 @@ fn test_each_type3_glyph_of_a_run_is_inked_on_the_plates_at_its_own_place() {
             assert!(gap < 16, "{colour} on {ink}: the gap after glyph {i} is inked at {gap}");
         }
     }
+}
+
+/// A text object in a glyph's procedure is not the end of the text around it: what that text adds
+/// to the clip (§9.3.6) clips the paint after it, on the plates as on the page.
+#[test]
+fn test_a_text_object_in_a_glyph_leaves_the_clip_of_the_text_around_it() {
+    use pdf_oxide::rendering::{render_page, RenderOptions};
+    let inked = |glyph: &str| {
+        let content = "BT 7 Tr /F1 40 Tf 60 10 Td (I) Tj /F3 14 Tf (a) Tj ET 0 0 200 50 re f";
+        let doc = page_of(content, glyph);
+        let plate = render_separation(&doc, 0, "Black", 72).unwrap();
+        let image = render_page(&doc, 0, &RenderOptions::with_dpi(72).as_raw()).unwrap();
+        let corner = 45 * plate.width as usize + 180;
+        (plate.data[corner], image.data[corner * 4])
+    };
+    assert_eq!(inked(".6 0 d0"), (0, 255));
+    assert_eq!(inked(".6 0 d0 BT ET"), (0, 255));
 }
 
 /// A `d1` glyph is a mask for the text's colour: a colour the description sets

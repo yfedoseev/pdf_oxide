@@ -703,8 +703,14 @@ impl Judge<'_> {
         };
         let mut drawn = Vec::new();
         for c in chars.iter().filter(|c| !c.char.is_whitespace()) {
-            drawn.push((None, Drawn::At(c.bbox)));
-            drawn.extend(mirrored(&c.bbox).map(|b| (None, Drawn::At(b))));
+            // The top of a slanted letter stands beside its box.
+            let marks = if turned {
+                c.marks_either_way()
+            } else {
+                c.marks()
+            };
+            drawn.push((None, Drawn::At(marks)));
+            drawn.extend(mirrored(&marks).map(|b| (None, Drawn::At(b))));
         }
         drawn.extend(images.iter().map(|i| (None, Drawn::At(i.bbox))));
         for p in &paths {

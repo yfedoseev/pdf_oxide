@@ -132,4 +132,16 @@ void main() {
     expect(l.renderMode, inInclusiveRange(0, 7));
     expect(l.isVisible, l.renderMode != 3 && l.renderMode != 7);
   });
+
+  test('the characters are read without /ToUnicode when asked', () {
+    final doc = PdfDocument.open(
+      '../tests/fixtures/to_unicode_one_letter_off.pdf',
+    );
+    addTearDown(doc.close);
+    String read({required bool useToUnicode}) => String.fromCharCodes(
+      doc.extractChars(0, useToUnicode: useToUnicode).map((c) => c.character),
+    );
+    expect(read(useToUnicode: true), 'tbu');
+    expect(read(useToUnicode: false), 'sat');
+  });
 }

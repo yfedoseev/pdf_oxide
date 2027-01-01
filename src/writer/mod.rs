@@ -82,6 +82,7 @@ mod shape_annotations;
 mod sound;
 mod special_annotations;
 mod stamp;
+pub(crate) mod stream_compressor;
 mod streaming_table;
 mod table_renderer;
 mod text_annotations;

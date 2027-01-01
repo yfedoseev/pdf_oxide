@@ -29,7 +29,23 @@ fn page(runs: &[(&str, f32)]) -> Vec<u8> {
         c.push_str(&format!("1 0 0 1 {x} 700 Tm ({s}) Tj\n"));
     }
     c.push_str("ET\n");
-    let content = c.into_bytes();
+    page_of(c)
+}
+
+/// The same line, each string placed by a move from the one before it.
+fn page_by_td(runs: &[(&str, f32)]) -> Vec<u8> {
+    let mut c = String::from("BT /F1 12 Tf 0 700 Td\n");
+    let mut line = 0.0;
+    for (s, x) in runs {
+        c.push_str(&format!("{} 0 Td ({s}) Tj\n", x - line));
+        line = *x;
+    }
+    c.push_str("ET\n");
+    page_of(c)
+}
+
+fn page_of(content: String) -> Vec<u8> {
+    let content = content.into_bytes();
     let objects: Vec<Vec<u8>> = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
@@ -66,7 +82,15 @@ fn page(runs: &[(&str, f32)]) -> Vec<u8> {
 }
 
 fn text(runs: &[(&str, f32)]) -> String {
-    let doc = PdfDocument::from_bytes(page(runs)).expect("fixture parses");
+    text_of(page(runs))
+}
+
+fn text_by_td(runs: &[(&str, f32)]) -> String {
+    text_of(page_by_td(runs))
+}
+
+fn text_of(pdf: Vec<u8>) -> String {
+    let doc = PdfDocument::from_bytes(pdf).expect("fixture parses");
     doc.extract_text(0).expect("extracts").trim().to_string()
 }
 
@@ -88,6 +112,51 @@ fn test_circumflex_and_diaeresis_inside_words_compose() {
     assert_eq!(rhone, "Rhône");
     let schr = text(&[("Schr", 100.0), ("\\250", 126.7), ("odinger", 126.9)]);
     assert_eq!(schr, "Schrödinger");
+}
+
+/// The gap before a word that begins with an accented letter is judged as the
+/// one before the same word without the accent, `Td` and `Tm` alike (ISO
+/// 32000-1:2008 Table 108).
+#[test]
+fn test_the_gap_before_an_accented_letter_is_judged_by_the_letter() {
+    // The space of Helvetica is 3.3 pt wide here; `Schr` ends at 124.7. A gap
+    // of 2 pt is a seam before a small letter and a word gap before a capital.
+    for (letter, accented, x, gap) in [
+        ("o", "ö", 124.7, ""),
+        ("o", "ö", 126.7, ""),
+        ("o", "ö", 127.4, " "),
+        ("O", "Ö", 126.7, " "),
+    ] {
+        let word = format!("{letter}dinger");
+        let plain = [("Schr", 100.0), (word.as_str(), x)];
+        let drawn_over = [("Schr", 100.0), ("\\250", x), (word.as_str(), x + 0.2)];
+        let expected = [
+            format!("Schr{gap}{word}"),
+            format!("Schr{gap}{accented}dinger"),
+        ];
+        assert_eq!([text(&plain), text(&drawn_over)], expected, "Tm to {x}");
+        assert_eq!([text_by_td(&plain), text_by_td(&drawn_over)], expected, "Td to {x}");
+    }
+}
+
+/// An accent wider than its letter starts before it: the gap ends at the letter.
+#[test]
+fn test_the_gap_before_an_accent_wider_than_its_letter_ends_at_the_letter() {
+    let plain = [("Schr", 100.0), ("ile", 127.4)];
+    let drawn_over = [("Schr", 100.0), ("\\210", 126.7), ("ile", 127.4)];
+    let expected = ["Schr ile".to_string(), "Schr \u{ee}le".to_string()];
+    assert_eq!([text(&plain), text(&drawn_over)], expected);
+    assert_eq!([text_by_td(&plain), text_by_td(&drawn_over)], expected);
+}
+
+/// An acute accent set beside a word is an opening quotation mark, and the gap
+/// before it one between words.
+#[test]
+fn test_a_gap_before_an_accent_beside_its_letter_is_a_word_gap() {
+    // `word` ends at 126.0.
+    let quoted = [("word", 100.0), ("\\264quoted", 128.0)];
+    assert_eq!(text(&quoted), "word \u{b4}quoted");
+    assert_eq!(text_by_td(&quoted), "word \u{b4}quoted");
 }
 
 #[test]

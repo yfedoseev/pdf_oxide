@@ -350,6 +350,9 @@ struct TextState {
     render_mode: u8,
     /// What strokes the outlines in render modes 1, 2, 5 and 6.
     pen: Pen,
+    /// Whether `tm` is known. It is not after hidden text of a font whose
+    /// widths are not known, until an operator sets it anew.
+    is_placed: bool,
 }
 
 impl Default for TextState {
@@ -366,6 +369,7 @@ impl Default for TextState {
             font: String::new(),
             render_mode: 0,
             pen: Pen::default(),
+            is_placed: true,
         }
     }
 }
@@ -513,6 +517,28 @@ pub fn redact_text_stream(
     min_padding: f32,
     fonts: &dyn FontMetrics,
 ) -> TextEngineResult {
+    redact_visible_text(ops, &[], regions, min_padding, fonts).text
+}
+
+/// The text of a stream without that of its hidden layers.
+pub(crate) struct VisibleTextResult {
+    pub text: TextEngineResult,
+    /// Text is shown where hidden text of a font whose widths are not known
+    /// ends. The caller refuses, as it cannot be told whether to remove it.
+    pub lost_the_place: bool,
+}
+
+/// As [`redact_text_stream`], with the shows at `hidden` (indices in `ops`, in
+/// order) removed wherever they are. They are text of a hidden layer, which
+/// moves the text position all the same (§8.11.3.2), and are not counted.
+pub(crate) fn redact_visible_text(
+    ops: &[Operator],
+    hidden: &[usize],
+    regions: &RegionSet,
+    min_padding: f32,
+    fonts: &dyn FontMetrics,
+) -> VisibleTextResult {
+    let mut lost_the_place = false;
     let mut stack = GraphicsStateStack::new();
     let mut ts = TextState::default();
     let mut out: Vec<Operator> = Vec::with_capacity(ops.len());
@@ -524,8 +550,11 @@ pub fn redact_text_stream(
     // The text state is part of the graphics state (§8.4.1, Table 52), saved
     // by `q` and restored by `Q`: the font and its size, the spacings, the
     // scale, the leading, the rise and the render mode. The text matrices are
-    // not (§9.4.1).
-    let mut saved_text_states: Vec<TextState> = Vec::new();
+    // no part of it (§9.4.1), and `q` and `Q` shall not stand in a text object;
+    // where text is shown outside one all the same, `Q` brings its place back
+    // too, as it does where the text is extracted and drawn. With each state
+    // stands where a reader of `out` is then (`line_moved`, `text_moved`).
+    let mut saved_text_states: Vec<(TextState, bool, bool)> = Vec::new();
 
     // Where a reader of `out` is: `emit_runs` places each run with a `Tm`, which
     // moves the text line too (§9.4.2). After it, what is placed by the line
@@ -533,16 +562,25 @@ pub fn redact_text_stream(
     let mut line_moved = false;
     let mut text_moved = false;
 
-    for op in ops {
+    for (index, op) in ops.iter().enumerate() {
         let removed_before = result.glyphs_removed;
         match op {
             Operator::SaveState | Operator::RestoreState | Operator::Cm { .. } => {
                 match op {
-                    Operator::SaveState => saved_text_states.push(ts.clone()),
+                    Operator::SaveState => {
+                        saved_text_states.push((ts.clone(), line_moved, text_moved));
+                    },
                     Operator::RestoreState => {
-                        if let Some(saved) = saved_text_states.pop() {
-                            let (tm, tlm) = (ts.tm, ts.tlm);
-                            ts = TextState { tm, tlm, ..saved };
+                        if let Some((saved, line, text)) = saved_text_states.pop() {
+                            // A reader that keeps the place across `Q` would
+                            // show the text elsewhere: it is placed anew.
+                            let place_changed = !ts.is_placed
+                                || ts.tm != saved.tm
+                                || ts.tlm != saved.tlm
+                                || (line_moved, text_moved) != (line, text);
+                            ts = saved;
+                            (line_moved, text_moved) =
+                                (line || place_changed, text || place_changed);
                         }
                     },
                     _ => {},
@@ -570,6 +608,7 @@ pub fn redact_text_stream(
                 out.push(op.clone());
             },
             Operator::BeginText => {
+                ts.is_placed = true;
                 ts.tm = Matrix::identity();
                 ts.tlm = Matrix::identity();
                 (line_moved, text_moved) = (false, false);
@@ -602,6 +641,7 @@ pub fn redact_text_stream(
                 out.push(op.clone());
             },
             Operator::Td { tx, ty } => {
+                ts.is_placed = true;
                 ts.tlm = Matrix {
                     a: 1.0,
                     b: 0.0,
@@ -615,6 +655,7 @@ pub fn redact_text_stream(
                 next_line(&mut out, op, &ts, &mut line_moved, &mut text_moved);
             },
             Operator::TD { tx, ty } => {
+                ts.is_placed = true;
                 ts.leading = -*ty;
                 ts.tlm = Matrix {
                     a: 1.0,
@@ -639,10 +680,12 @@ pub fn redact_text_stream(
                 };
                 ts.tm = m;
                 ts.tlm = m;
+                ts.is_placed = true;
                 (line_moved, text_moved) = (false, false);
                 out.push(op.clone());
             },
             Operator::TStar => {
+                ts.is_placed = true;
                 ts.tlm = Matrix {
                     a: 1.0,
                     b: 0.0,
@@ -659,7 +702,10 @@ pub fn redact_text_stream(
             | Operator::TJ { .. }
             | Operator::Quote { .. }
             | Operator::DoubleQuote { .. } => {
-                if refuse_unsupported(fonts, &ts.font, regions, &mut result, &mut out, op) {
+                let is_hidden = hidden.binary_search(&index).is_ok();
+                if !is_hidden
+                    && refuse_unsupported(fonts, &ts.font, regions, &mut result, &mut out, op)
+                {
                     continue;
                 }
                 if let Operator::DoubleQuote {
@@ -684,6 +730,12 @@ pub fn redact_text_stream(
                     }
                     .multiply(&ts.tlm);
                     ts.tm = ts.tlm;
+                }
+                ts.is_placed |= new_line;
+                if !is_hidden && !ts.is_placed {
+                    lost_the_place = true;
+                    out.push(op.clone());
+                    continue;
                 }
                 let start = ts.tm;
                 let ctm = stack.current().ctm;
@@ -728,9 +780,13 @@ pub fn redact_text_stream(
                     | Operator::DoubleQuote { text, .. } => show(text, &mut ts),
                     _ => {},
                 }
-                account(&mut result, length, &shown);
+                if !is_hidden {
+                    account(&mut result, length, &shown);
+                } else if !can_measure(fonts, &ts.font, op) {
+                    ts.is_placed = false;
+                }
                 let placed = if new_line { line_moved } else { text_moved };
-                if shown.glyphs_removed == 0 && !placed {
+                if shown.glyphs_removed == 0 && !placed && !is_hidden {
                     // Nothing redacted in this show, or before it on its line —
                     // emit it byte-identical (perf + minimal diff; no side
                     // channel since nothing was removed).
@@ -751,7 +807,9 @@ pub fn redact_text_stream(
                             char_space: *char_space,
                         });
                     }
-                    if shown.glyphs_removed == 0 {
+                    if is_hidden {
+                        (line_moved, text_moved) = (line_moved || new_line, true);
+                    } else if shown.glyphs_removed == 0 {
                         out.push(text_matrix(&start));
                         out.push(match op {
                             Operator::TJ { array } => Operator::TJ {
@@ -793,25 +851,42 @@ pub fn redact_text_stream(
     // otherwise carry the redacted words through a property list re-emitted
     // byte for byte.
     for idx in touched_marks {
-        if let Some(Operator::BeginMarkedContentDict { properties, .. }) = out.get_mut(idx) {
-            match properties.as_mut() {
-                Object::Dictionary(d) => {
-                    for key in ["ActualText", "Alt", "E"] {
-                        d.remove(key);
-                    }
-                    if let Some(mcid) = d.get("MCID").and_then(|m| m.as_integer()) {
-                        result.touched_mcids.push(mcid);
-                    }
-                },
-                Object::Name(name) => result.touched_property_names.push(name.clone()),
-                _ => {},
-            }
-        }
+        forget_replacement_text(
+            &mut out[idx],
+            &mut result.touched_mcids,
+            &mut result.touched_property_names,
+        );
     }
 
     result.operators = out;
     result.state_overflowed = !regions.is_empty() && stack.overflowed();
-    result
+    VisibleTextResult {
+        text: result,
+        lost_the_place,
+    }
+}
+
+/// Take the text that stands in for the content of a marked-content sequence
+/// out of `begin`, the operator that opens it. Of a sequence that names its
+/// structure element or its property list, the `/MCID` or the name is noted.
+pub(crate) fn forget_replacement_text(
+    begin: &mut Operator,
+    mcids: &mut impl Extend<i64>,
+    property_names: &mut impl Extend<String>,
+) {
+    let Operator::BeginMarkedContentDict { properties, .. } = begin else {
+        return;
+    };
+    match properties.as_mut() {
+        Object::Dictionary(d) => {
+            for key in ["ActualText", "Alt", "E"] {
+                d.remove(key);
+            }
+            mcids.extend(d.get("MCID").and_then(|m| m.as_integer()));
+        },
+        Object::Name(name) => property_names.extend([name.clone()]),
+        _ => {},
+    }
 }
 
 /// Fail-closed guard: a show with a non-simple (composite/Type0/unknown)
@@ -831,19 +906,23 @@ fn refuse_unsupported(
     if regions.is_empty() {
         return false;
     }
-    // Refuse a font whose glyphs cannot be pruned reliably, OR a show whose
-    // bytes do not align to the font's code length (a malformed multi-byte
-    // string we must not risk mis-decoding). Either way emit the show
-    // unchanged and flag the hard refusal.
-    let aligned = show_strings(op)
-        .iter()
-        .all(|s| fonts.redaction_safe_show(font, s));
-    if !fonts.can_prune(font) || !aligned {
+    if !can_measure(fonts, font, op) {
         result.unsupported_font = true;
         out.push(op.clone());
         return true;
     }
     false
+}
+
+/// Whether the places of the glyphs `op` shows in `font` are known: not where
+/// the font's glyphs cannot be pruned reliably, nor where the bytes do not
+/// align to its code length (a malformed multi-byte string we must not risk
+/// mis-decoding).
+fn can_measure(fonts: &dyn FontMetrics, font: &str, op: &Operator) -> bool {
+    fonts.can_prune(font)
+        && show_strings(op)
+            .iter()
+            .all(|s| fonts.redaction_safe_show(font, s))
 }
 
 /// The raw show-string payload(s) carried by a text-showing operator, in

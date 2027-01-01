@@ -183,42 +183,33 @@ fn c1_c2_extractor_multi_tj_vertical_advances_along_y() {
 }
 
 /// Same property for TJ arrays: numeric offsets and string segments alike
-/// must advance along Y in vertical mode.
+/// must advance along Y in vertical mode. A number is subtracted from the
+/// vertical coordinate (§9.4.3): 250/1000 × 12 moves the second glyph 3 units
+/// further down, which is a word gap, and -250/1000 × 12 moves it 3 units back up.
 #[test]
 fn c2_c4_extractor_tj_array_vertical_advances_along_y() {
-    // [(<0001>) -250 (<0002>)] TJ — a 250/1000 × 12 = 3.0 unit positive Y
-    // shift in vertical mode (negative offset moves the cursor *forward*
-    // along the writing axis per §9.4.3). Vertical mode forward = -Y.
-    let content = b"BT /F1 12 Tf 100 700 Td [<0001> -250 <0002>] TJ ET";
-    let pdf = build_pdf("Identity-V", content, 1000, (880, -1000), None, None, None);
-    let doc = PdfDocument::from_bytes(pdf).expect("parse synthetic vertical PDF");
-    let spans = doc.extract_spans(0).expect("extract spans");
+    let glyphs = |content: &[u8]| -> Vec<(char, f32, f32)> {
+        let pdf = build_pdf("Identity-V", content, 1000, (880, -1000), None, None, None);
+        let doc = PdfDocument::from_bytes(pdf).expect("parse synthetic vertical PDF");
+        let chars = doc.extract_chars(0).expect("extract chars");
+        let drawn = chars.iter().filter(|c| c.char != ' ');
+        drawn.map(|c| (c.char, c.origin_x, c.origin_y)).collect()
+    };
+    let spans = |content: &[u8]| -> Vec<String> {
+        let pdf = build_pdf("Identity-V", content, 1000, (880, -1000), None, None, None);
+        let doc = PdfDocument::from_bytes(pdf).expect("parse synthetic vertical PDF");
+        let spans = doc.extract_spans(0).expect("extract spans");
+        spans.into_iter().map(|span| span.text).collect()
+    };
 
-    let mut s = spans.clone();
-    s.sort_by_key(|sp| sp.sequence);
+    let apart = b"BT /F1 12 Tf 100 700 Td [<0001> 250 <0002>] TJ ET";
+    let first = glyphs(apart)[0];
+    assert_eq!(glyphs(apart), [first, ('B', first.1, first.2 - 15.0)]);
+    assert_eq!(spans(apart).concat(), "A B");
 
-    let combined: String = s.iter().map(|sp| sp.text.as_str()).collect();
-    assert!(
-        combined.contains('A') && combined.contains('B'),
-        "expected A and B in TJ output; got {:?}",
-        combined
-    );
-
-    // X stays stable across the TJ-array operator boundary.
-    let xs: Vec<f32> = s.iter().map(|sp| sp.bbox.x).collect();
-    let x_min = xs.iter().cloned().fold(f32::INFINITY, f32::min);
-    let x_max = xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    assert!((x_max - x_min) < 1.0, "vertical TJ array must keep X stable; got xs={:?}", xs);
-
-    // Y must decrease across the operator: A is at the top, B follows below.
-    let a = s.iter().find(|sp| sp.text.contains('A')).unwrap();
-    let b = s.iter().find(|sp| sp.text.contains('B')).unwrap();
-    assert!(
-        a.bbox.y > b.bbox.y,
-        "vertical TJ: A should be above B; A.y={}, B.y={}",
-        a.bbox.y,
-        b.bbox.y
-    );
+    let together = b"BT /F1 12 Tf 100 700 Td [<0001> -250 <0002>] TJ ET";
+    assert_eq!(glyphs(together), [first, ('B', first.1, first.2 - 9.0)]);
+    assert_eq!(spans(together), ["AB"]);
 }
 
 // ---------------------------------------------------------------------------

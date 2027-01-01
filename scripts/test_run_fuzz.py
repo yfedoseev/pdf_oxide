@@ -4,8 +4,12 @@ python3 -m unittest scripts/test_run_fuzz.py
 """
 
 import importlib.util
+import re
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import yaml
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,6 +29,47 @@ def ran(milliseconds):
 def verdict(*results):
     results = iter(results)
     return fuzz.failure(lambda: next(results))
+
+
+class Toolchain(unittest.TestCase):
+    """The nightly of one named day, so that a new one fails no fuzz job."""
+
+    def test_the_fuzz_jobs_install_the_nightly_the_runner_builds_with(self):
+        self.assertRegex(fuzz.TOOLCHAIN, r"^nightly-\d{4}-\d{2}-\d{2}$")
+        path = ROOT / ".github/workflows/quality.yml"
+        jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
+        installed = {
+            name: [
+                step["with"].get("toolchain")
+                for step in job["steps"]
+                if "setup-rust-toolchain" in step.get("uses", "")
+            ]
+            for name, job in jobs.items()
+            if any("tools/run_fuzz.py" in step.get("run", "") for step in job.get("steps", []))
+        }
+        self.assertEqual(installed, {"fuzz": [fuzz.TOOLCHAIN], "fuzz-fips": [fuzz.TOOLCHAIN]})
+        for name in ("fuzz/README.md", "fuzz/Cargo.toml"):
+            named = set(re.findall(r"cargo \+(\S+)", (ROOT / name).read_text(encoding="utf-8")))
+            self.assertEqual(named, {fuzz.TOOLCHAIN}, name)
+        with mock.patch.object(fuzz.subprocess, "run") as run:
+            fuzz.build("tree", ["--features", "x"])
+        command = ["cargo", f"+{fuzz.TOOLCHAIN}", "fuzz", "build", "--features", "x"]
+        self.assertEqual(run.call_args_list, [mock.call(command, cwd="tree", check=True)])
+
+    def test_the_c_code_of_a_fips_build_goes_without_the_sanitizer(self):
+        features = ["--no-default-features", "--features", "fips"]
+        with (
+            mock.patch.dict(fuzz.os.environ, {"CFLAGS": "-O1", "PATH": "/bin"}, clear=True),
+            mock.patch.object(fuzz.subprocess, "run") as run,
+        ):
+            fuzz.build("tree", features)
+        command = ["cargo", f"+{fuzz.TOOLCHAIN}", "fuzz", "build", *features]
+        env = {
+            "CFLAGS": "-O1 -fno-sanitize=address",
+            "CXXFLAGS": "-fno-sanitize=address",
+            "PATH": "/bin",
+        }
+        self.assertEqual(run.call_args_list, [mock.call(command, cwd="tree", check=True, env=env)])
 
 
 class Verdicts(unittest.TestCase):

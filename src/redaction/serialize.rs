@@ -211,13 +211,19 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
         },
         Operator::TJ { array } => {
             output.push(b'[');
+            let mut after_number = false;
             for item in array {
                 match item {
                     TextElement::String(text) => write_pdf_string(output, text),
                     TextElement::Offset(offset) => {
+                        // Two numbers without a space between them read as others.
+                        if after_number {
+                            output.push(b' ');
+                        }
                         output.extend_from_slice(format!("{:.6}", offset).as_bytes());
                     },
                 }
+                after_number = matches!(item, TextElement::Offset(_));
             }
             output.extend_from_slice(b"] TJ\n");
         },

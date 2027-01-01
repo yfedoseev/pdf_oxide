@@ -652,27 +652,37 @@ impl PlainTextConverter {
                 insertions.push((insert_byte, *orphan_y, orphan_text));
             }
 
-            // Apply insertions from back to front so byte offsets stay valid.
-            // For the same byte position, insert lower-Y items first (they end
-            // up after higher-Y items, preserving top-to-bottom reading order).
+            // What goes to one place stands from top to bottom there.
             insertions.sort_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| crate::utils::safe_float_cmp(a.1, b.1))
+                a.0.cmp(&b.0)
+                    .then_with(|| crate::utils::safe_float_cmp(b.1, a.1))
             });
-            for (byte_pos, _y, text) in insertions {
-                // Determine the separator to use before the orphan text.
-                let before = if byte_pos > 0 {
-                    result.as_bytes().get(byte_pos - 1).copied()
+            let added: usize = insertions.iter().map(|(.., text)| text.len() + 2).sum();
+            let mut merged = String::with_capacity(result.len() + added);
+            let mut copied = 0;
+            for lines in insertions.chunk_by(|a, b| a.0 == b.0) {
+                let place = lines[0].0;
+                merged.push_str(&result[copied..place]);
+                copied = place;
+                // What was to begin a line begins one after them.
+                let end = if merged.is_empty() || merged.ends_with('\n') {
+                    '\n'
                 } else {
-                    None
+                    ' '
                 };
-                let mut to_insert = String::new();
-                if byte_pos > 0 && before != Some(b' ') && before != Some(b'\n') {
-                    to_insert.push(' ');
+                for (.., text) in lines {
+                    if !(merged.is_empty() || merged.ends_with([' ', '\n'])) {
+                        merged.push(' ');
+                    }
+                    merged.push_str(text);
                 }
-                to_insert.push_str(&text);
-                result.insert_str(byte_pos, &to_insert);
+                let rest = &result[place..];
+                if !(rest.is_empty() || rest.starts_with([' ', '\n']) || merged.ends_with(' ')) {
+                    merged.push(end);
+                }
             }
+            merged.push_str(&result[copied..]);
+            result = merged;
         }
 
         // Render any unmatched tables

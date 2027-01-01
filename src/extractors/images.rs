@@ -3861,10 +3861,11 @@ fn decode_jbig2_image(
     // decoded before it, as other readers show such an image (the decoder's
     // strict mode refuses the whole image instead). Only one past the memory
     // limit below is refused whole.
-    let jbig2_bytes = crate::decoders::jbig2::decodable_part(&jbig2_bytes)?;
+    let image_area = u64::from(width) * u64::from(height);
+    let jbig2_bytes = crate::decoders::jbig2::decodable_part(&jbig2_bytes, Some(image_area))?;
     let globals = globals
         .as_deref()
-        .map(crate::decoders::jbig2::decodable_part)
+        .map(|shared| crate::decoders::jbig2::decodable_part(shared, None))
         .transpose()?;
     let settings = hayro_jbig2::DecodeSettings {
         // The bitmaps the stream makes on the way (its symbols and regions)
@@ -3885,6 +3886,9 @@ fn decode_jbig2_image(
     // are written.
     crate::limits::sample_buffer_len(image.width(), image.height(), 1, "JBIG2 region")?;
     crate::limits::sample_buffer_len(width, height, 1, "JBIG2 samples")?;
+    // Here and not from the segments: the height of a striped page is known
+    // only once all its stripes are.
+    crate::decoders::jbig2::check_page((image.width(), image.height()), image_area)?;
     let pixels = image
         .decode()
         .map_err(|e| Error::Image(format!("JBIG2 pixel decode error: {e}")))?

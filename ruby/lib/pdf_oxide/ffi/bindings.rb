@@ -164,7 +164,7 @@ module PdfOxide
       attach_function :pdf_oxide_char_get_color, %i[pointer int32 pointer pointer], :bool
       attach_function :pdf_oxide_char_get_stroke_color, %i[pointer int32 pointer pointer], :bool
       attach_function :pdf_oxide_char_get_render_mode, %i[pointer int32 pointer], :uint8
-      attach_function :pdf_document_extract_chars_with_reading_order, %i[pointer int32 int32 pointer], :pointer
+      attach_function :pdf_document_extract_chars_with_options, %i[pointer int32 int32 bool pointer], :pointer
       attach_function :pdf_page_get_elements_with_reading_order, %i[pointer int32 int32 pointer], :pointer
       attach_function :pdf_oxide_elements_to_json, %i[pointer pointer], :pointer
       attach_function :pdf_oxide_elements_free, [:pointer], :void

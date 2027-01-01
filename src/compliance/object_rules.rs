@@ -7,20 +7,14 @@
 //! than pass.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::document::PdfDocument;
 use crate::object::{Object, ObjectRef};
 
-use super::resources::{resolve_dict, ResourceWalk};
+use super::resources::{resolve, resolve_dict, ResourceWalk, SharedDict};
 
 type Dict = HashMap<String, Object>;
-
-fn resolve(doc: &PdfDocument, obj: &Object) -> Option<Object> {
-    match obj {
-        Object::Reference(r) => doc.load_object(*r).ok(),
-        other => Some(other.clone()),
-    }
-}
 
 /// The entries of a resource category (`/XObject`, `/ExtGState`, ...) of a
 /// scope, sorted by name so findings come out in a stable order.
@@ -28,7 +22,7 @@ fn category(doc: &PdfDocument, resources: &Dict, key: &str) -> Vec<(String, Obje
     let mut v: Vec<(String, Object)> = resources
         .get(key)
         .and_then(|c| resolve_dict(doc, c))
-        .map(|m| m.into_iter().collect())
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
         .unwrap_or_default();
     v.sort_by(|a, b| a.0.cmp(&b.0));
     v
@@ -38,32 +32,27 @@ fn category(doc: &PdfDocument, resources: &Dict, key: &str) -> Vec<(String, Obje
 pub(crate) struct XObjectUse {
     /// e.g. "page 2 / XObject Im1".
     pub location: String,
-    pub dict: Dict,
+    pub dict: SharedDict,
     /// The stream, for a check that reads its data.
-    pub stream: Object,
+    pub stream: Arc<Object>,
 }
 
 /// The names any of the walk's content paints with `Do`, or `None` when the
 /// walk read no content (then every named XObject counts as drawn). One set
 /// for the whole walk: a form or appearance without `/Resources` paints
 /// from its page's, so a name drawn in one scope may be resolved in another.
-fn drawn_names(walk: &ResourceWalk) -> Option<HashSet<String>> {
-    use crate::content::operators::Operator;
+fn drawn_names(walk: &ResourceWalk) -> Option<HashSet<&str>> {
     if walk.scopes.iter().all(|s| s.content.is_empty()) {
         return None;
     }
     let mut names = HashSet::new();
-    for data in walk.scopes.iter().flat_map(|s| &s.content) {
-        // A stream that does not parse is reported by `operator_uses`; then
+    for content in walk.scopes.iter().flat_map(|s| &s.content) {
+        // Content that does not parse is reported by `postscript_uses`; then
         // every XObject counts as drawn.
-        let Ok(ops) = crate::content::parser::parse_content_stream(data) else {
+        if content.unparsed.is_some() {
             return None;
-        };
-        for op in ops {
-            if let Operator::Do { name } = op {
-                names.insert(name);
-            }
         }
+        names.extend(content.drawn_names());
     }
     Some(names)
 }
@@ -78,7 +67,7 @@ pub(crate) fn xobjects(doc: &PdfDocument, walk: &ResourceWalk) -> Vec<XObjectUse
     let drawn = drawn_names(walk);
     for scope in &walk.scopes {
         for (name, obj) in category(doc, &scope.resources, "XObject") {
-            if drawn.as_ref().is_some_and(|d| !d.contains(&name)) {
+            if drawn.as_ref().is_some_and(|d| !d.contains(name.as_str())) {
                 continue;
             }
             if let Object::Reference(r) = obj {
@@ -86,16 +75,19 @@ pub(crate) fn xobjects(doc: &PdfDocument, walk: &ResourceWalk) -> Vec<XObjectUse
                     continue;
                 }
             }
-            let Some(stream @ Object::Stream { .. }) = resolve(doc, &obj) else {
+            let Some(stream) = resolve(doc, &obj) else {
                 continue;
             };
-            let Object::Stream { dict, .. } = &stream else {
+            if !matches!(*stream, Object::Stream { .. }) {
+                continue;
+            }
+            let Some(dict) = SharedDict::of(Arc::clone(&stream)) else {
                 continue;
             };
             out.push(XObjectUse {
                 location: format!("{} / XObject {name}", scope.location),
-                dict: dict.clone(),
-                stream: stream.clone(),
+                dict,
+                stream,
             });
         }
     }
@@ -104,7 +96,7 @@ pub(crate) fn xobjects(doc: &PdfDocument, walk: &ResourceWalk) -> Vec<XObjectUse
 
 /// Every extended graphics state the walk's resource dictionaries name, each
 /// once, with where it was found.
-pub(crate) fn ext_gstates(doc: &PdfDocument, walk: &ResourceWalk) -> Vec<(String, Dict)> {
+pub(crate) fn ext_gstates(doc: &PdfDocument, walk: &ResourceWalk) -> Vec<(String, SharedDict)> {
     let mut seen: HashSet<ObjectRef> = HashSet::new();
     let mut out = Vec::new();
     for scope in &walk.scopes {
@@ -172,13 +164,14 @@ pub(crate) fn icc_profiles_of(
     doc: &PdfDocument,
     space: &Object,
     seen: &mut HashSet<ObjectRef>,
-    out: &mut Vec<Object>,
+    out: &mut Vec<Arc<Object>>,
     depth: usize,
 ) {
     if depth > 8 {
         return;
     }
-    let Some(Object::Array(parts)) = resolve(doc, space) else {
+    let space = resolve(doc, space);
+    let Some(parts) = space.as_ref().and_then(|s| s.as_array()) else {
         return;
     };
     match parts.first().and_then(Object::as_name) {
@@ -192,8 +185,8 @@ pub(crate) fn icc_profiles_of(
                 // A profile that does not load is passed on as Null, for the
                 // check to report rather than skip.
                 match resolve(doc, stream) {
-                    Some(s @ Object::Stream { .. }) => out.push(s),
-                    _ => out.push(Object::Null),
+                    Some(s) if matches!(*s, Object::Stream { .. }) => out.push(s),
+                    _ => out.push(Arc::new(Object::Null)),
                 }
             }
         },
@@ -375,12 +368,12 @@ pub(crate) fn jpx_header(data: &[u8]) -> Option<JpxHeader> {
 pub(crate) struct FontUse {
     /// e.g. "page 1 / font F1".
     pub location: String,
-    pub font: Dict,
+    pub font: SharedDict,
     /// The Type 0 font a CIDFont was reached through.
-    pub parent: Option<Dict>,
-    pub descriptor: Option<Dict>,
+    pub parent: Option<SharedDict>,
+    pub descriptor: Option<SharedDict>,
     /// The `/FontFile*` key and its stream.
-    pub program: Option<(&'static str, Object)>,
+    pub program: Option<(&'static str, Arc<Object>)>,
 }
 
 impl FontUse {
@@ -451,7 +444,12 @@ pub(crate) fn fonts(doc: &PdfDocument, walk: &ResourceWalk) -> (Vec<FontUse>, Ve
     (out, unreadable)
 }
 
-fn font_use(doc: &PdfDocument, location: String, font: Dict, parent: Option<Dict>) -> FontUse {
+fn font_use(
+    doc: &PdfDocument,
+    location: String,
+    font: SharedDict,
+    parent: Option<SharedDict>,
+) -> FontUse {
     let descriptor = font
         .get("FontDescriptor")
         .and_then(|d| resolve_dict(doc, d));
@@ -469,60 +467,44 @@ fn font_use(doc: &PdfDocument, location: String, font: Dict, parent: Option<Dict
     }
 }
 
-/// Every place in the walk's content streams where operator `name` is used,
-/// once per content stream, and the places whose content could not be
-/// parsed.
-pub(crate) fn operator_uses(walk: &ResourceWalk, name: &str) -> (Vec<String>, Vec<String>) {
-    use crate::content::operators::Operator;
+/// Every place in the walk's content where the `PS` operator is used, once
+/// per content stream, and the places whose content could not be parsed.
+pub(crate) fn postscript_uses(walk: &ResourceWalk) -> (Vec<&str>, Vec<String>) {
     let (mut found, mut unreadable) = (Vec::new(), Vec::new());
     for scope in &walk.scopes {
-        for data in &scope.content {
-            match crate::content::parser::parse_content_stream(data) {
-                Ok(ops) => {
-                    if ops
-                        .iter()
-                        .any(|op| matches!(op, Operator::Other { name: n, .. } if n == name))
-                    {
-                        found.push(scope.location.clone());
-                    }
-                },
-                Err(e) => unreadable.push(format!("{} content ({e})", scope.location)),
+        for content in &scope.content {
+            if let Some(why) = &content.unparsed {
+                unreadable.push(format!("{} content ({why})", scope.location));
+            } else if content.has_postscript {
+                found.push(&*scope.location);
             }
         }
     }
     (found, unreadable)
 }
 
-/// The dictionary of every inline image (`BI ... ID ... EI`) in the walk's
-/// content, with where it was found.
-pub(crate) fn inline_images(walk: &ResourceWalk) -> Vec<(String, Dict)> {
-    use crate::content::operators::Operator;
-    let mut out = Vec::new();
-    for scope in &walk.scopes {
-        for data in &scope.content {
-            let Ok(ops) = crate::content::parser::parse_content_stream(data) else {
-                continue;
-            };
-            for op in ops {
-                if let Operator::InlineImage { dict, .. } = op {
-                    out.push((scope.location.clone(), (*dict).clone()));
-                }
-            }
-        }
-    }
-    out
+/// The inline images (`BI ... ID ... EI`) of the walk's content, one of each
+/// kind a content stream draws, with where it was found.
+pub(crate) fn inline_images(walk: &ResourceWalk) -> impl Iterator<Item = (&str, &Dict)> {
+    walk.scopes.iter().flat_map(|scope| {
+        scope
+            .content
+            .iter()
+            .flat_map(|content| content.inline_images())
+            .map(|dict| (&*scope.location, dict))
+    })
 }
 
 /// Every annotation dictionary of every page, with its page index; an
 /// annotation that cannot be read is returned as a place.
-pub(crate) fn annotations(doc: &PdfDocument) -> (Vec<(usize, Dict)>, Vec<String>) {
+pub(crate) fn annotations(doc: &PdfDocument) -> (Vec<(usize, SharedDict)>, Vec<String>) {
     let (mut out, mut unreadable) = (Vec::new(), Vec::new());
     let count = match doc.page_count() {
         Ok(c) => c,
         Err(e) => return (out, vec![format!("the page tree ({e})")]),
     };
     for page in 0..count {
-        let page_obj = match doc.get_page(page) {
+        let page_obj = match doc.page_object(page) {
             Ok(p) => p,
             Err(e) => {
                 unreadable.push(format!("page {} ({e})", page + 1));
@@ -532,7 +514,8 @@ pub(crate) fn annotations(doc: &PdfDocument) -> (Vec<(usize, Dict)>, Vec<String>
         let Some(annots) = page_obj.as_dict().and_then(|d| d.get("Annots")) else {
             continue;
         };
-        let Some(Object::Array(annots)) = resolve(doc, annots) else {
+        let annots = resolve(doc, annots);
+        let Some(annots) = annots.as_ref().and_then(|a| a.as_array()) else {
             unreadable.push(format!("page {} /Annots", page + 1));
             continue;
         };

@@ -1,20 +1,16 @@
 //! A removed page leaves nothing of itself in the saved file.
 //!
-//! Removing a page took it out of the page tree the save writes, but the save
-//! decided what else to write by walking the *source* document: the source
-//! page tree still listed the removed page, and a save without garbage
-//! collection writes every source object anyway. The removed page's object,
-//! its content stream and its annotations went out whole — the deleted text
-//! one decompression away — and the catalog's `/AcroForm /Fields` still named
-//! its form field, which reopening the one-page document returned.
-//!
-//! What only the removed page reaches is now left out of the save, and its
-//! fields leave the form. What a surviving page shares — a font — stays.
+//! The source's page tree still lists the page, and a save without garbage
+//! collection writes every source object, so the save has to know which pages
+//! are not in its own tree, whether they were removed, or are not among those
+//! selected or extracted. What only such a page reaches is left out, and its
+//! fields leave the form. What a remaining page shares, a font, stays.
 
 use pdf_oxide::editor::DocumentEditor;
 use pdf_oxide::object::{Object, ObjectRef};
 
-fn fixture() -> Vec<u8> {
+/// The field of page 1 has the subtype `subtype`; object 9 is the name `/Widget`.
+fn fixture(subtype: &str) -> Vec<u8> {
     let first = "BT /F1 12 Tf 72 720 Td (ALPHA-DELETED-TEXT) Tj ET";
     let second = "BT /F1 12 Tf 72 720 Td (BETA-KEPT-TEXT) Tj ET";
     let objects = [
@@ -28,10 +24,12 @@ fn fixture() -> Vec<u8> {
             .to_string(),
         format!("<< /Length {} >>\nstream\n{first}\nendstream", first.len()),
         format!("<< /Length {} >>\nstream\n{second}\nendstream", second.len()),
-        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (tf) /V (FIELD-ON-DELETED-PAGE) \
-         /Rect [72 600 300 620] /P 3 0 R >>"
-            .to_string(),
+        format!(
+            "<< /Type /Annot /Subtype {subtype} /FT /Tx /T (tf) /V (FIELD-ON-DELETED-PAGE) \
+             /Rect [72 600 300 620] /P 3 0 R >>"
+        ),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "/Widget".to_string(),
     ];
     let mut pdf = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
@@ -85,9 +83,32 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 
 #[test]
 fn test_the_removed_page_and_its_field_are_not_saved() {
-    let mut editor = DocumentEditor::from_bytes(fixture()).expect("fixture opens");
+    assert_saved_without_its_first_page("/Widget");
+}
+
+/// The subtype of a widget may be an object of its own (ISO 32000-1:2008 §7.3.10).
+#[test]
+fn test_the_field_of_a_removed_page_is_not_saved_where_its_subtype_is_an_object_of_its_own() {
+    assert_saved_without_its_first_page("9 0 R");
+}
+
+fn assert_saved_without_its_first_page(subtype: &str) {
+    let mut editor = DocumentEditor::from_bytes(fixture(subtype)).expect("fixture opens");
     editor.remove_page(0).expect("remove");
-    let saved = editor.save_to_bytes().expect("save");
+    let removed = editor.save_to_bytes().expect("save");
+    editor.move_page(0, 0).expect("move");
+    let moved = editor.save_to_bytes().expect("save");
+    let mut editor = DocumentEditor::from_bytes(fixture(subtype)).expect("fixture opens");
+    let extracted = editor.extract_pages_to_bytes(&[1]).expect("extract");
+    editor.select_pages(&[1]).expect("select");
+    let selected = editor.save_to_bytes().expect("save");
+    for saved in [removed, moved, extracted, selected] {
+        is_without_its_first_page(saved);
+    }
+}
+
+/// The saved file has page 2 of the fixture and nothing that only page 1 has.
+fn is_without_its_first_page(saved: Vec<u8>) {
     let doc = pdf_oxide::PdfDocument::from_bytes(saved).expect("saved file reopens");
     assert_eq!(doc.page_count().unwrap(), 1);
     let everything = every_object_decoded(&doc);

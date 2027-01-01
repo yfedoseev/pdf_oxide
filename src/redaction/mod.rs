@@ -29,8 +29,8 @@ pub mod text_engine;
 pub mod text_prune;
 
 pub use classify::Classification;
+pub(crate) use engine::{covered, redact_content, RedactedContent, TouchedMarks};
 pub use engine::{redact_content_stream, FontInfoMetrics, PaintResources};
-pub(crate) use engine::{redact_content_stream_with_marks, TouchedMarks};
 pub use options::{OcgPolicy, RedactionOptions, RedactionReport};
 pub use region::{RedactionRegion, RegionSet, DEFAULT_EDGE_PADDING};
 pub use sanitize::{sanitize_catalog, sanitize_page, CatalogScrub, PageScrub, SanitizeCounts};

@@ -161,23 +161,6 @@ fn extract_text_gates_on_authentication() {
     );
 }
 
-/// `PdfDocument::has_text_layer(page)` predicate
-/// wraps the existing internal `page_cannot_have_text` helper +
-/// content-stream scan. Callers can now distinguish image-only pages
-/// from genuinely-empty pages and route to OCR.
-#[test]
-fn has_text_layer_predicate_present() {
-    let source = include_str!("../src/document.rs");
-    assert!(
-        source.contains("pub fn has_text_layer"),
-        "has_text_layer method must be defined on PdfDocument",
-    );
-    assert!(
-        source.contains("may_contain_text"),
-        "predicate must consult the content-stream probe (may_contain_text)",
-    );
-}
-
 /// `OrtBackend::from_bytes` wraps
 /// `Session::builder()` in `std::panic::catch_unwind`. The
 /// previously-uncatchable `PanicException` is now an
@@ -919,6 +902,7 @@ fn font_size_boundary_lowers_space_threshold() {
 /// `"Hello World"`-class content; it must report `true`.
 #[test]
 fn has_text_layer_returns_true_for_text_pdf() {
+    let _guard = GLOBAL_FLAG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let path = "tests/fixtures/1008.3918v2.pdf";
     let doc = pdf_oxide::document::PdfDocument::open(path).expect("open simple.pdf");
     assert!(
@@ -1148,6 +1132,7 @@ fn build_synthetic_pdf_with_text(text: &str) -> Vec<u8> {
 /// a hand-crafted PDF with text content stream.
 #[test]
 fn synthetic_pdf_with_text_has_text_layer() {
+    let _guard = GLOBAL_FLAG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let bytes = build_synthetic_pdf_with_text("Hello v0356");
     let doc =
         pdf_oxide::document::PdfDocument::from_bytes(bytes).expect("synthetic PDF must parse");

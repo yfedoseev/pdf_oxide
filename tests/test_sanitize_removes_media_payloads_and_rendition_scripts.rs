@@ -107,6 +107,33 @@ fn test_sanitize_removes_media_annotations_and_name_trees() {
     assert!(left.is_empty(), "media payloads survived: {left:?}");
 }
 
+/// The subtype of an annotation may be an object of its own (§7.3.10).
+#[test]
+fn test_sanitize_removes_media_whose_subtype_is_an_object_of_its_own() {
+    let is_left = |subtype: &str| {
+        let annotation =
+            format!("<< /Type /Annot /Subtype {subtype} /Rect [0 0 10 10] /Sound 5 0 R >>");
+        let extra = [annotation, stream("MARK_SOUND"), "/Sound".into()];
+        let bytes = pdf("", "/Annots [4 0 R]", &extra);
+        contains(&recoverable(&sanitize(bytes)), "MARK_SOUND")
+    };
+    assert_eq!(["/Sound", "6 0 R", "/Square"].map(is_left), [false, false, true]);
+}
+
+/// So may the type of a metadata stream.
+#[test]
+fn test_sanitize_removes_metadata_whose_type_is_an_object_of_its_own() {
+    let is_left = |kind: &str| {
+        let resources = "/Resources << /Font << /F1 4 0 R >> >>";
+        let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Metadata 5 0 R >>";
+        let metadata =
+            format!("<< /Type {kind} /Subtype /XML /Length 8 >>\nstream\nMARK_XMP\nendstream");
+        let bytes = pdf("", resources, &[font.into(), metadata, "/Metadata".into()]);
+        contains(&recoverable(&sanitize(bytes)), "MARK_XMP")
+    };
+    assert_eq!(["/Metadata", "6 0 R", "/Other"].map(is_left), [false, false, true]);
+}
+
 #[test]
 fn test_sanitize_removes_a_script_on_a_rendition_action_and_keeps_the_goto() {
     let bytes = pdf(

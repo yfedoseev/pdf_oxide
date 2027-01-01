@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import fyi.oxide.pdf.exception.PdfException;
 import fyi.oxide.pdf.text.ReadingOrder;
+import fyi.oxide.pdf.text.TextChar;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -12,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.json.JSONTokener;
@@ -156,5 +158,27 @@ class ReadsOptionsAndTextOrderTest {
             assertThat(found).isTrue();
             assertThatThrownBy(() -> page.charsJson(ReadingOrder.COLUMN_AWARE)).isInstanceOf(PdfException.class);
         }
+    }
+
+    @Test
+    void charsAreReadWithoutToUnicodeWhenAsked() {
+        try (PdfDocument doc = PdfDocument.open(FIXTURE.resolveSibling("to_unicode_one_letter_off.pdf"))) {
+            PdfPage page = doc.page(0);
+            assertThat(text(page.chars())).isEqualTo("tbu");
+            assertThat(text(page.chars(true))).isEqualTo("tbu");
+            assertThat(text(page.chars(false))).isEqualTo("sat");
+            assertThat(text(page.charsJson(ReadingOrder.CONTENT_STREAM))).isEqualTo("tbu");
+            assertThat(text(page.charsJson(ReadingOrder.CONTENT_STREAM, false))).isEqualTo("sat");
+        }
+    }
+
+    private static String text(List<TextChar> chars) {
+        return chars.stream().map(TextChar::asString).collect(Collectors.joining());
+    }
+
+    private static String text(String json) {
+        StringBuilder text = new StringBuilder();
+        for (Object c : new JSONArray(json)) text.append(((JSONObject) c).getString("char"));
+        return text.toString();
     }
 }

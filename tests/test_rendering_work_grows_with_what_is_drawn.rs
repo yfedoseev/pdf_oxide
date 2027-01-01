@@ -310,6 +310,21 @@ fn test_a_turned_image_drawn_small_is_scaled_before_it_is_expanded() {
     assert!(r < 200, "the turned image is drawn (red {r})");
 }
 
+/// An image can be drawn smaller along one side and longer than any page along the other.
+#[test]
+fn test_an_image_enlarged_without_limit_along_one_side_is_not_scaled_to_that_size() {
+    for height in [1_000_000, 100_000_000] {
+        let doc = document(
+            &[format!("10 0 0 {height} 100 -{} cm /Im1 Do", height / 2)],
+            "<< /XObject << /Im1 10 0 R >> >>",
+            vec![(10, image_xobject(100, 1, "/DeviceGray", 1, 8, 0x40))],
+        );
+        let (expanded, image) = work_of_render(&doc, 0, Work::RgbaSamplesExpanded);
+        assert_eq!(expanded, 10, "the image has 100 samples and is 10 pixels wide");
+        assert_eq!(pixel(&image, 105, 175), [0x40, 0x40, 0x40, 255], "the image is drawn");
+    }
+}
+
 #[test]
 fn test_an_image_with_a_soft_mask_is_expanded_at_its_own_size_before_it_is_masked() {
     // The mask is folded in at the image's own resolution, so the image keeps

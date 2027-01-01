@@ -18,7 +18,7 @@ lib_dir="$(abs "$1")"
 include_dir="$(abs "$2")"
 mkdir -p "$3"
 out_dir="$(abs "$3")"
-version="${4:-0.3.82}"
+version="${4:-0.3.83}"
 
 if [ ! -f "$include_dir/pdf_oxide_c/pdf_oxide.h" ]; then
   echo "error: $include_dir/pdf_oxide_c/pdf_oxide.h not found" >&2

@@ -18,3 +18,8 @@ func TestPurego_TextComesInContentStreamOrderWithMetrics(t *testing.T) {
 	requireLib(t)
 	checkTextOrderAndMetrics(t)
 }
+
+func TestPurego_CharsAreReadWithoutToUnicodeWhenAsked(t *testing.T) {
+	requireLib(t)
+	checkCharsWithoutToUnicode(t)
+}

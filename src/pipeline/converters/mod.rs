@@ -1393,7 +1393,7 @@ pub(crate) fn ends_with_a_leader(line: &str) -> bool {
             .take_while(|c| toc_detector::is_leader_glyph(*c) || c.is_whitespace())
             .filter(|c| toc_detector::is_leader_glyph(*c))
             .count()
-            >= 5
+            >= toc_detector::LEADER_GLYPHS
     {
         return true;
     }
@@ -1414,7 +1414,7 @@ pub(crate) fn ends_with_a_leader(line: &str) -> bool {
         .filter(|c| toc_detector::is_leader_glyph(*c))
         .count();
     // A short run is an ellipsis unless an entry number follows it.
-    leaders >= 5 || (leaders >= 3 && without_number.len() != t.len())
+    leaders >= toc_detector::LEADER_GLYPHS || (leaders >= 3 && without_number.len() != t.len())
 }
 
 /// Whether `word` is a well-formed roman numeral, all lower or all upper

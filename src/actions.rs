@@ -14,10 +14,15 @@
 //! validation and the PDF/A converter.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::object::{Object, ObjectRef};
 
 type Dict = HashMap<String, Object>;
+
+/// Reads an indirect object, shared rather than copied: a walk looks at every
+/// page, annotation and field of a document, and keeps next to nothing.
+pub(crate) type Load<'a> = &'a dyn Fn(ObjectRef) -> Option<Arc<Object>>;
 
 /// Owners and chained actions visited before a walk stops. A file cannot
 /// make a walk unbounded with a cycle (every reference is visited once), but
@@ -77,7 +82,23 @@ impl OwnerKind {
 pub(crate) struct ActionOwner {
     pub site: OwnerSite,
     pub kind: OwnerKind,
-    pub dict: Dict,
+    object: Arc<Object>,
+}
+
+impl ActionOwner {
+    /// The owner's entries.
+    pub(crate) fn dict(&self) -> &Dict {
+        entries(&self.object)
+    }
+}
+
+/// The entries of `object`, a dictionary; none of anything else.
+fn entries(object: &Object) -> &Dict {
+    static NO_ENTRIES: std::sync::LazyLock<Dict> = std::sync::LazyLock::new(Dict::new);
+    match object {
+        Object::Dictionary(dict) => dict,
+        _ => &NO_ENTRIES,
+    }
 }
 
 /// The entry of an owner that holds an action.
@@ -105,25 +126,22 @@ impl std::fmt::Display for Trigger {
 pub(crate) fn action_owners(
     catalog: &Dict,
     page_refs: &[ObjectRef],
-    load: &dyn Fn(ObjectRef) -> Option<Object>,
+    load: Load<'_>,
 ) -> Vec<ActionOwner> {
     let mut owners = vec![ActionOwner {
         site: OwnerSite::Catalog,
         kind: OwnerKind::Catalog,
-        dict: catalog.clone(),
+        object: Arc::new(Object::Dictionary(catalog.clone())),
     }];
     let mut seen: HashSet<ObjectRef> = HashSet::new();
-    let dict_of = |r: ObjectRef| match load(r) {
-        Some(Object::Dictionary(d)) => Some(d),
-        _ => None,
-    };
+    let dict_of = |r: ObjectRef| load(r).filter(|object| matches!(**object, Object::Dictionary(_)));
     let push_indirect = |owners: &mut Vec<ActionOwner>, seen: &mut HashSet<ObjectRef>, r, kind| {
         if owners.len() < MAX_NODES && seen.insert(r) {
-            if let Some(dict) = dict_of(r) {
+            if let Some(object) = dict_of(r) {
                 owners.push(ActionOwner {
                     site: OwnerSite::Indirect(r),
                     kind,
-                    dict,
+                    object,
                 });
                 return true;
             }
@@ -135,27 +153,30 @@ pub(crate) fn action_owners(
         if !push_indirect(&mut owners, &mut seen, page, OwnerKind::Page) {
             continue;
         }
-        let page_dict = owners.last().expect("just pushed").dict.clone();
-        let (annots, site) = match page_dict.get("Annots") {
-            Some(Object::Array(a)) => (a.clone(), AnnotsSite::InPage(page)),
-            Some(Object::Reference(r)) => match load(*r) {
-                Some(Object::Array(a)) => (a, AnnotsSite::Array(*r)),
-                _ => continue,
+        let page_object = Arc::clone(&owners.last().expect("just pushed").object);
+        let shared;
+        let (annots, site) = match entries(&page_object).get("Annots") {
+            Some(Object::Reference(r)) => {
+                shared = load(*r);
+                (shared.as_deref(), AnnotsSite::Array(*r))
             },
-            _ => continue,
+            direct => (direct, AnnotsSite::InPage(page)),
+        };
+        let Some(Object::Array(annots)) = annots else {
+            continue;
         };
         for (index, annot) in annots.iter().enumerate() {
             match annot {
                 Object::Reference(r) => {
                     push_indirect(&mut owners, &mut seen, *r, OwnerKind::Annotation);
                 },
-                Object::Dictionary(d) if owners.len() < MAX_NODES => owners.push(ActionOwner {
+                Object::Dictionary(_) if owners.len() < MAX_NODES => owners.push(ActionOwner {
                     site: OwnerSite::InlineAnnotation {
                         annots: site,
                         index,
                     },
                     kind: OwnerKind::Annotation,
-                    dict: d.clone(),
+                    object: Arc::new(annot.clone()),
                 }),
                 _ => {},
             }
@@ -163,14 +184,16 @@ pub(crate) fn action_owners(
     }
 
     // The field tree: /AcroForm /Fields, then each field's /Kids.
+    let shared;
     let acroform = match catalog.get("AcroForm") {
-        Some(Object::Dictionary(d)) => Some(d.clone()),
-        Some(Object::Reference(r)) => dict_of(*r),
-        _ => None,
+        Some(Object::Reference(r)) => {
+            shared = load(*r);
+            shared.as_deref()
+        },
+        direct => direct,
     };
     let mut fields: Vec<ObjectRef> = acroform
-        .as_ref()
-        .and_then(|a| a.get("Fields"))
+        .and_then(|form| entries(form).get("Fields"))
         .map(|f| refs_in(f, load))
         .unwrap_or_default();
     fields.reverse();
@@ -180,13 +203,16 @@ pub(crate) fn action_owners(
             continue;
         }
         // A widget already visited as an annotation may still have kids.
-        let kids = if already {
-            dict_of(r).and_then(|d| d.get("Kids").cloned())
+        let field = if already {
+            dict_of(r)
         } else {
-            owners.last().and_then(|o| o.dict.get("Kids").cloned())
+            owners.last().map(|owner| Arc::clone(&owner.object))
         };
+        let kids = field
+            .as_deref()
+            .and_then(|field| entries(field).get("Kids"));
         if let Some(kids) = kids {
-            let mut kids = refs_in(&kids, load);
+            let mut kids = refs_in(kids, load);
             kids.retain(|k| !seen.contains(k));
             kids.reverse();
             fields.extend(kids);
@@ -194,20 +220,24 @@ pub(crate) fn action_owners(
     }
 
     // The outline tree: /Outlines /First, then each item's /First and /Next.
+    let shared;
     let outlines = match catalog.get("Outlines") {
-        Some(Object::Reference(r)) => dict_of(*r),
-        Some(Object::Dictionary(d)) => Some(d.clone()),
-        _ => None,
+        Some(Object::Reference(r)) => {
+            shared = load(*r);
+            shared.as_deref()
+        },
+        direct => direct,
     };
     let mut items: Vec<ObjectRef> = outlines
-        .and_then(|o| o.get("First").and_then(Object::as_reference))
+        .and_then(|outlines| entries(outlines).get("First"))
+        .and_then(Object::as_reference)
         .into_iter()
         .collect();
     while let Some(r) = items.pop() {
         if !push_indirect(&mut owners, &mut seen, r, OwnerKind::OutlineItem) {
             continue;
         }
-        let item = &owners.last().expect("just pushed").dict;
+        let item = owners.last().expect("just pushed").dict();
         for key in ["Next", "First"] {
             if let Some(next) = item.get(key).and_then(Object::as_reference) {
                 items.push(next);
@@ -219,38 +249,35 @@ pub(crate) fn action_owners(
 }
 
 /// The references in `obj`, an array or a reference to one.
-fn refs_in(obj: &Object, load: &dyn Fn(ObjectRef) -> Option<Object>) -> Vec<ObjectRef> {
-    let array = match obj {
-        Object::Array(a) => a.clone(),
-        Object::Reference(r) => match load(*r) {
-            Some(Object::Array(a)) => a,
-            _ => return Vec::new(),
-        },
-        _ => return Vec::new(),
+fn refs_in(obj: &Object, load: Load<'_>) -> Vec<ObjectRef> {
+    let refs = |obj: &Object| {
+        obj.as_array()
+            .map(|array| array.iter().filter_map(Object::as_reference).collect())
+            .unwrap_or_default()
     };
-    array.iter().filter_map(Object::as_reference).collect()
+    match obj {
+        Object::Reference(r) => load(*r).as_deref().map(refs).unwrap_or_default(),
+        direct => refs(direct),
+    }
 }
 
 /// The owner's triggers, each with the action it holds.
-pub(crate) fn triggers(
-    owner: &Dict,
-    load: &dyn Fn(ObjectRef) -> Option<Object>,
-) -> Vec<(Trigger, Object)> {
+pub(crate) fn triggers(owner: &Dict, load: Load<'_>) -> Vec<(Trigger, Object)> {
     let mut out = Vec::new();
     for key in ["OpenAction", "A"] {
         if let Some(action) = owner.get(key) {
             out.push((Trigger::Entry(key), action.clone()));
         }
     }
+    let shared;
     let aa = match owner.get("AA") {
-        Some(Object::Dictionary(d)) => Some(d.clone()),
-        Some(Object::Reference(r)) => match load(*r) {
-            Some(Object::Dictionary(d)) => Some(d),
-            _ => None,
+        Some(Object::Reference(r)) => {
+            shared = load(*r);
+            shared.as_deref()
         },
-        _ => None,
+        direct => direct,
     };
-    if let Some(aa) = aa {
+    if let Some(Object::Dictionary(aa)) = aa {
         let mut keys: Vec<&String> = aa.keys().collect();
         keys.sort();
         for key in keys {
@@ -263,10 +290,7 @@ pub(crate) fn triggers(
 /// The `/S` type of every action `action` reaches, itself and its `/Next`
 /// chain; an action with a `/JS` entry also reaches `JavaScript`. An array at the top is a destination (an `/OpenAction` may be
 /// one), not an action, and reaches none.
-pub(crate) fn action_types(
-    action: &Object,
-    load: &dyn Fn(ObjectRef) -> Option<Object>,
-) -> Vec<String> {
+pub(crate) fn action_types(action: &Object, load: Load<'_>) -> Vec<String> {
     let mut types = Vec::new();
     if matches!(action, Object::Array(_)) {
         return types;
@@ -279,20 +303,20 @@ pub(crate) fn action_types(
         if visited > MAX_NODES {
             break;
         }
-        let dict = match node {
-            Object::Dictionary(d) => d,
-            Object::Stream { dict, .. } => dict,
+        let node = match node {
             Object::Reference(r) => {
                 if !seen.insert(r) {
                     continue;
                 }
                 match load(r) {
-                    Some(Object::Dictionary(d)) => d,
-                    Some(Object::Stream { dict, .. }) => dict,
-                    _ => continue,
+                    Some(object) => object,
+                    None => continue,
                 }
             },
-            _ => continue,
+            direct => Arc::new(direct),
+        };
+        let (Object::Dictionary(dict) | Object::Stream { dict, .. }) = &*node else {
+            continue;
         };
         let s = dict.get("S").and_then(Object::as_name);
         if let Some(s) = s {
@@ -313,11 +337,7 @@ pub(crate) fn action_types(
 }
 
 /// The triggers of `owner` whose actions reach an action of type `kind`.
-pub(crate) fn triggers_reaching(
-    owner: &Dict,
-    kind: &str,
-    load: &dyn Fn(ObjectRef) -> Option<Object>,
-) -> Vec<Trigger> {
+pub(crate) fn triggers_reaching(owner: &Dict, kind: &str, load: Load<'_>) -> Vec<Trigger> {
     triggers(owner, load)
         .into_iter()
         .filter(|(_, action)| action_types(action, load).iter().any(|t| t == kind))
@@ -328,11 +348,7 @@ pub(crate) fn triggers_reaching(
 /// `owner` without the given triggers. An `/AA` is rewritten inline with the
 /// entries gone, and dropped when none is left. A trigger is removed with its
 /// whole `/Next` chain.
-pub(crate) fn without_triggers(
-    owner: &Dict,
-    remove: &[Trigger],
-    load: &dyn Fn(ObjectRef) -> Option<Object>,
-) -> Dict {
+pub(crate) fn without_triggers(owner: &Dict, remove: &[Trigger], load: Load<'_>) -> Dict {
     let mut out = owner.clone();
     let mut aa_keys = Vec::new();
     for trigger in remove {
@@ -346,8 +362,8 @@ pub(crate) fn without_triggers(
     if !aa_keys.is_empty() {
         let aa = match out.get("AA") {
             Some(Object::Dictionary(d)) => Some(d.clone()),
-            Some(Object::Reference(r)) => match load(*r) {
-                Some(Object::Dictionary(d)) => Some(d),
+            Some(Object::Reference(r)) => match load(*r).as_deref() {
+                Some(Object::Dictionary(d)) => Some(d.clone()),
                 _ => None,
             },
             _ => None,

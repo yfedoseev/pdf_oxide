@@ -1436,10 +1436,21 @@ namespace PdfOxide.Core
         /// (sorted by <see cref="CharRecord.Sequence"/>); any other order throws, as
         /// characters have no column or structure order.
         /// </summary>
-        public CharRecord[] ExtractCharRecords(int pageIndex, ReadingOrder order)
+        public CharRecord[] ExtractCharRecords(int pageIndex, ReadingOrder order) =>
+            ExtractCharRecords(pageIndex, order, useToUnicode: true);
+
+        /// <summary>
+        /// Extracts a page's characters in <paramref name="order"/>, as
+        /// <see cref="ExtractCharRecords(int, ReadingOrder)"/> does. When
+        /// <paramref name="useToUnicode"/> is <c>false</c>, every font is read as one
+        /// that has no <c>/ToUnicode</c>: by its encoding and by the tables of its own
+        /// program. It is for a file whose <c>/ToUnicode</c> is known to be wrong; where
+        /// the map is right, the text read without it is poorer.
+        /// </summary>
+        public CharRecord[] ExtractCharRecords(int pageIndex, ReadingOrder order, bool useToUnicode)
         {
             using var scope = EnterRead();
-            var handle = NativeMethods.pdf_document_extract_chars_with_reading_order(_handle.Ptr, pageIndex, (int)order, out var errorCode);
+            var handle = NativeMethods.pdf_document_extract_chars_with_options(_handle.Ptr, pageIndex, (int)order, useToUnicode, out var errorCode);
             ExceptionMapper.ThrowIfError(errorCode);
             if (handle == IntPtr.Zero) return Array.Empty<CharRecord>();
             try

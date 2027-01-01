@@ -252,3 +252,29 @@ fn test_a_long_narrow_fax_coded_strip_is_decoded() {
     let image = images[0].to_dynamic_image().expect("the strip decodes");
     assert_eq!((image.width(), image.height()), (width, height));
 }
+
+/// Some seventy bytes that state a page of 117 million pixels, at once or by the
+/// end of its last stripe, for an image of 64: each size fits the budget of one
+/// image. The image is reported as left out, and one whose page is only rounded
+/// up is decoded.
+#[test]
+fn test_a_page_far_larger_than_the_image_it_is_the_data_of_is_not_decoded() {
+    let read = |width: u32, height: u32, last_row: Option<u32>| {
+        let page = [&be32(width)[..], &be32(height), &[0; 9], &[0x80, 0]].concat();
+        let region = [&be32(8)[..], &be32(8), &[0; 9], &[1], &mmr_8x8(4)].concat();
+        let mut all: Vec<(u32, u8, &[u8], Vec<u8>)> =
+            vec![(0, 48, &[], page), (1, 38, &[], region)];
+        all.extend(last_row.map(|row| (2, 50, &[][..], be32(row).to_vec())));
+        let pdf = page_of(8, 8, &segments(&all));
+        let doc = PdfDocument::from_bytes(pdf).expect("fixture parses");
+        let images = doc.extract_images(0).expect("page extracts").len();
+        let warnings = doc.structured_warnings().into_iter();
+        (images, warnings.map(|warning| warning.message).collect::<Vec<_>>())
+    };
+    let left_out = "image at 5 0 R was not extracted: Stream decoding error: JBIG2 page of \
+                    65544x1792 pixels is far larger than its 64-pixel image";
+    assert_eq!(read(16, 8, None), (1, vec![]));
+    assert_eq!(read(16, u32::MAX, Some(7)), (1, vec![]));
+    assert_eq!(read(65_544, 1_792, None), (0, vec![left_out.to_string()]));
+    assert_eq!(read(65_544, u32::MAX, Some(1_791)), (0, vec![left_out.to_string()]));
+}

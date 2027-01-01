@@ -17,7 +17,7 @@ Zig has no central registry — depend on a release tarball by URL + content has
 into your `build.zig.zon`:
 
 ```bash
-zig fetch --save https://github.com/yfedoseev/pdf_oxide/archive/refs/tags/v0.3.82.tar.gz
+zig fetch --save https://github.com/yfedoseev/pdf_oxide/archive/refs/tags/v0.3.83.tar.gz
 ```
 
 Then in `build.zig`:

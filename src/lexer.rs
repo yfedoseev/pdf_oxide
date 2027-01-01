@@ -444,6 +444,16 @@ pub fn decode_name_bytes(raw: &[u8]) -> String {
     out
 }
 
+/// Whether `byte` stands for itself in a name (§7.3.5): it is a regular
+/// character and not the `#` that begins an escape.
+pub(crate) fn is_plain_in_a_name(byte: u8) -> bool {
+    byte.is_ascii_graphic()
+        && !matches!(
+            byte,
+            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%' | b'#'
+        )
+}
+
 /// The name `name` as a token, `/` and its bytes (see [`name_to_bytes`]),
 /// the one writer of names: every byte that is not a regular character — a
 /// byte outside 0x21–0x7E, a delimiter `( ) < > [ ] { } / %`, or `#` itself —
@@ -454,12 +464,7 @@ pub fn name_token(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 1);
     out.push('/');
     for b in name_to_bytes(name) {
-        let regular = (0x21..=0x7E).contains(&b)
-            && !matches!(
-                b,
-                b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%' | b'#'
-            );
-        if regular {
+        if is_plain_in_a_name(b) {
             out.push(char::from(b));
         } else {
             out.push_str(&format!("#{b:02X}"));

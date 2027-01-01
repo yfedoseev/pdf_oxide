@@ -21,6 +21,7 @@ static COMPRESSED: &[u8] = include_bytes!("predefined_cmaps.bin.br");
 fn data() -> &'static [u8] {
     static DECOMPRESSED: OnceLock<Vec<u8>> = OnceLock::new();
     DECOMPRESSED.get_or_init(|| {
+        crate::work::add(crate::work::Work::PredefinedCmapUnpacks, 1);
         let mut out = Vec::new();
         std::io::Read::read_to_end(&mut brotli::Decompressor::new(COMPRESSED, 4096), &mut out)
             .expect("predefined_cmaps.bin.br: not valid Brotli data");
@@ -37,6 +38,12 @@ struct Entry {
     name: &'static str,
     ordering: &'static str,
     supplement: u8,
+    /// 0 horizontal, 1 vertical, as the CMap file declares it; its name says
+    /// the same (`wmode_from_predefined_cmap_name`).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "a test compares it with the names")
+    )]
     wmode: u8,
     parent: Option<usize>,
     codespaces: Vec<(u8, u32, u32)>,
@@ -120,7 +127,13 @@ impl Reader {
     }
 }
 
+/// Where the table holds CMap `name`. `Identity-H` and `Identity-V`, which most
+/// composite fonts name, map a code to the CID of the same number and have no
+/// table (§9.7.5.2), so they do not unpack the others.
 fn index_of(name: &str) -> Option<usize> {
+    if matches!(name, "Identity-H" | "Identity-V") {
+        return None;
+    }
     directory().iter().position(|e| e.name == name)
 }
 
@@ -129,11 +142,6 @@ fn index_of(name: &str) -> Option<usize> {
 pub(crate) fn collection_of(name: &str) -> Option<(&'static str, u8)> {
     let e = &directory()[index_of(name)?];
     Some((e.ordering, e.supplement))
-}
-
-/// The writing mode (0 horizontal, 1 vertical) of predefined CMap `name`.
-pub(crate) fn wmode_of(name: &str) -> Option<u8> {
-    Some(directory()[index_of(name)?].wmode)
 }
 
 /// Predefined CMap `name` as a [`CidCMap`], built once and shared.

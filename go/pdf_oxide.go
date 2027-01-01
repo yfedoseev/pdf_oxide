@@ -254,7 +254,7 @@ extern bool pdf_oxide_char_get_font_descent(const void* chars, int32_t index, fl
 extern bool pdf_oxide_char_get_color(const void* chars, int32_t index, float* out_rgb, int* error_code);
 extern bool pdf_oxide_char_get_stroke_color(const void* chars, int32_t index, float* out_rgb, int* error_code);
 extern uint8_t pdf_oxide_char_get_render_mode(const void* chars, int32_t index, int* error_code);
-extern void* pdf_document_extract_chars_with_reading_order(void* handle, int32_t page_index, int32_t reading_order, int* error_code);
+extern void* pdf_document_extract_chars_with_options(void* handle, int32_t page_index, int32_t reading_order, bool use_to_unicode, int* error_code);
 extern void* pdf_page_get_elements_with_reading_order(void* handle, int32_t page_index, int32_t reading_order, int* error_code);
 extern char* pdf_document_read_json(void* handle, const char* name, int32_t page_index, const char* arg, int* error_code);
 extern char* pdf_document_to_markdown_with_options(void* handle, int32_t page_index, const char* options_json, int* error_code);
@@ -3833,13 +3833,18 @@ func (doc *PdfDocument) ExtractChars(pageIndex int) ([]Char, error) {
 // ReadingOrderTopToBottom or ReadingOrderContentStream (sorted by Sequence).
 // Any other order is an error: characters have no column or structure order.
 func (doc *PdfDocument) ExtractCharsWithReadingOrder(pageIndex int, order ReadingOrder) ([]Char, error) {
+	return doc.ExtractCharsWithOptions(pageIndex, CharReadOptions{ReadingOrder: order})
+}
+
+// ExtractCharsWithOptions extracts a page's characters as options says.
+func (doc *PdfDocument) ExtractCharsWithOptions(pageIndex int, options CharReadOptions) ([]Char, error) {
 	defer lockOSThread()()
 	if err := doc.acquireRead(); err != nil {
 		return nil, err
 	}
 	defer doc.mu.RUnlock()
 	var errorCode C.int
-	handle := C.pdf_document_extract_chars_with_reading_order(doc.handle, C.int32_t(pageIndex), C.int32_t(order), &errorCode)
+	handle := C.pdf_document_extract_chars_with_options(doc.handle, C.int32_t(pageIndex), C.int32_t(options.ReadingOrder), C.bool(!options.IgnoreToUnicode), &errorCode)
 	if errorCode != 0 {
 		return nil, ffiError(errorCode)
 	}

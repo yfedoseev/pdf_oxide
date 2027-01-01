@@ -1,7 +1,7 @@
 <?php
 
 /*
- * Copyright 2025-2026 Yury Fedoseev and pdf_oxide contributors.
+ * Copyright 2025-2027 Yury Fedoseev and pdf_oxide contributors.
  * Licensed under MIT OR Apache-2.0.
  */
 

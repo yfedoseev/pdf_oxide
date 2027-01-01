@@ -15,6 +15,7 @@
 
 use crate::content::operators::{Operator, TextElement};
 use crate::error::Result;
+use crate::extractors::warnings::note_content_left_unread;
 use crate::object::Object;
 use crate::parser::parse_object;
 use nom::bytes::complete::take_while1;
@@ -85,12 +86,16 @@ pub(crate) fn effective_max_operators() -> usize {
 /// turn, quadratic in its length, 55 s on one 425 KB file. The
 /// callers stop at the end of the data instead.
 fn operands_ran_to_end(e: &nom::Err<nom::error::Error<&[u8]>>) -> bool {
-    match e {
+    let ran_out = match e {
         nom::Err::Error(err) | nom::Err::Failure(err) => {
             err.code == nom::error::ErrorKind::Eof && err.input.is_empty()
         },
         nom::Err::Incomplete(_) => false,
+    };
+    if ran_out {
+        note_content_left_unread();
     }
+    ran_out
 }
 
 /// Skip the run of bytes at the start of `input` that no operand or operator
@@ -146,6 +151,7 @@ fn resume_after_failed_parse<'a>(
     input: &'a [u8],
     failure: &nom::Err<nom::error::Error<&'a [u8]>>,
 ) -> &'a [u8] {
+    note_content_left_unread();
     if let nom::Err::Error(err) = failure {
         if err.code == OPERANDS_WITHOUT_OPERATOR && err.input.len() < input.len() {
             // The operands before the unreadable one were read once; reading
@@ -174,6 +180,7 @@ fn push_operator_cap_warning() {
     let cap = effective_max_operators();
     let msg = format!("Content stream exceeded {cap} operators, truncating");
     log::warn!("{msg}");
+    note_content_left_unread();
     crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
         category: crate::extractors::warnings::WarningCategory::OperatorCapExceeded,
         page: None,
@@ -499,6 +506,7 @@ pub fn parse_content_stream(data: &[u8]) -> Result<Vec<Operator>> {
 /// recovers from such bytes on paths of its own, so only a stream read
 /// cleanly is known to give both parsers the same operators.
 pub(crate) fn parse_content_stream_noting_recovery(data: &[u8]) -> Result<(Vec<Operator>, bool)> {
+    crate::work::add(crate::work::Work::ContentStreamParses, 1);
     let estimated_capacity = data.len() / 20;
     let mut operators = Vec::with_capacity(estimated_capacity.min(100_000));
     let clean = each_operator(data, |op| {
@@ -1877,13 +1885,15 @@ const PRESCAN_MAX_SAVE_DEPTH: usize = 4096;
 
 /// If `data[i..]` is a run of numbers whose operator does not read the
 /// prescan's rolling buffer and does not change the CTM, text state, or
-/// fill colour, the index just past that operator. Otherwise `None`, and
-/// the caller parses the numbers the way it always has.
+/// fill colour, the index just past that operator. Otherwise the index where
+/// the run ends, as the error, and the caller parses the numbers up to there
+/// the way it always has: asked again at each of them, the run would be
+/// walked once for every number in it.
 ///
 /// The number grammar matches the scan below: an optional sign or a leading
 /// dot, then digits and dots only. An exponent is left for the caller, as
 /// is any comment, string, or name between the numbers and the operator.
-fn skip_inert_graphics_run(data: &[u8], mut i: usize) -> Option<usize> {
+fn skip_inert_graphics_run(data: &[u8], mut i: usize) -> std::result::Result<usize, usize> {
     let len = data.len();
     let start = i;
     loop {
@@ -1891,7 +1901,7 @@ fn skip_inert_graphics_run(data: &[u8], mut i: usize) -> Option<usize> {
             i += 1;
         }
         if i >= len {
-            return None;
+            return Err(len);
         }
         let b = data[i];
         let is_num = b.is_ascii_digit()
@@ -1901,21 +1911,16 @@ fn skip_inert_graphics_run(data: &[u8], mut i: usize) -> Option<usize> {
         if !is_num {
             break;
         }
+        crate::utils::work_count::note();
         i += 1;
         while i < len && (data[i].is_ascii_digit() || data[i] == b'.') {
             i += 1;
         }
     }
-    if i == start {
-        return None;
-    }
-    while i < len && data[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= len || !data[i].is_ascii_alphabetic() {
-        return None;
-    }
     let op_start = i;
+    if i == start || !data[i].is_ascii_alphabetic() {
+        return Err(op_start);
+    }
     i += 1;
     while i < len && (data[i].is_ascii_alphabetic() || data[i] == b'*') {
         i += 1;
@@ -1958,7 +1963,11 @@ fn skip_inert_graphics_run(data: &[u8], mut i: usize) -> Option<usize> {
             | b"ri"
             | b"sh"
     );
-    inert.then_some(i)
+    if inert {
+        Ok(i)
+    } else {
+        Err(op_start)
+    }
 }
 
 fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<PrescanState>> {
@@ -2005,6 +2014,9 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
 
     let len = data.len();
     let mut i = 0;
+    // Up to here each number is read: what follows them is no operator that
+    // is skipped with its operands.
+    let mut end_of_operands = 0;
 
     while i < len {
         // Record state at any text positions we've passed
@@ -2042,10 +2054,15 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
             || b == b'+'
             || (b == b'.' && i + 1 < len && data[i + 1].is_ascii_digit())
         {
-            if let Some(end) = skip_inert_graphics_run(data, i) {
-                i = end;
-                num_count = 0;
-                continue;
+            if i >= end_of_operands {
+                match skip_inert_graphics_run(data, i) {
+                    Ok(end) => {
+                        i = end;
+                        num_count = 0;
+                        continue;
+                    },
+                    Err(end) => end_of_operands = end,
+                }
             }
             let start = i;
             i += 1;
@@ -2356,6 +2373,30 @@ impl PrescanResult {
     }
 }
 
+/// Whether a text-showing operator stands outside the text objects of `data`,
+/// where it shall not (ISO 32000-1:2008 §9.4.3). `text_positions` are those of
+/// `BT` and `Do`, `et_index` the ends of `ET` ([`et_ends`]).
+fn shows_text_outside_text_objects(
+    data: &[u8],
+    text_positions: &[usize],
+    et_index: &[usize],
+) -> bool {
+    let shows = |from: usize, to: usize| {
+        crate::document::PdfDocument::has_text_showing_operator(&data[from..to])
+    };
+    let mut after_last = 0;
+    for &position in text_positions {
+        if data[position] != b'B' || position < after_last {
+            continue;
+        }
+        if shows(after_last, position) {
+            return true;
+        }
+        after_last = next_et_end(et_index, position + 2).unwrap_or(data.len());
+    }
+    shows(after_last, data.len())
+}
+
 /// SIMD-accelerated pre-scan to identify text-bearing regions in a content stream.
 ///
 /// Finds BT/Do operators via memchr, then for each one determines the region
@@ -2370,8 +2411,8 @@ impl PrescanResult {
 ///
 /// # Returns
 ///
-/// Returns `None` if the forward scan fails, signaling the caller to fall back
-/// to full stream parsing.
+/// Returns `None` if the forward scan fails, or text is shown outside a text
+/// object, signaling the caller to fall back to full stream parsing.
 fn prescan_text_regions(data: &[u8]) -> Option<PrescanResult> {
     fn is_boundary(b: u8) -> bool {
         b.is_ascii_whitespace()
@@ -2412,6 +2453,11 @@ fn prescan_text_regions(data: &[u8]) -> Option<PrescanResult> {
         }
     }
 
+    let et_index = et_ends(data);
+    if shows_text_outside_text_objects(data, &text_positions, &et_index) {
+        return None;
+    }
+
     if text_positions.is_empty() {
         return Some(PrescanResult::Empty);
     }
@@ -2431,8 +2477,6 @@ fn prescan_text_regions(data: &[u8]) -> Option<PrescanResult> {
     if do_count > 50 && do_count > bt_count * 10 {
         return None;
     }
-
-    let et_index = et_ends(data);
 
     // For each text position, scan backwards to find the nearest unmatched 'q'
     // to capture CTM state (cm operators between q and BT/Do).
@@ -3199,7 +3243,10 @@ where
                         op_count += 1;
                         input = rest2;
                     },
-                    Err(_) => input = after_op,
+                    Err(_) => {
+                        note_content_left_unread();
+                        input = after_op;
+                    },
                 },
                 ScanResult::DeferredThenText {
                     deferred_start,
@@ -3306,9 +3353,15 @@ where
     let mut input = data;
     let mut inside_text = false;
     let mut op_count: usize = 0;
+    // The region may begin inside an operand that is whole; what is read of that
+    // one is no loss.
+    let has_begun = std::cell::Cell::new(false);
     let mut mc_depth: u32 = 0;
     let mut q_depth: u32 = 0;
     let mut call = |op: Operator, handler: &mut F| -> Result<()> {
+        if !matches!(op, Operator::Other { .. }) {
+            has_begun.set(true);
+        }
         match &op {
             Operator::BeginMarkedContent { .. } | Operator::BeginMarkedContentDict { .. } => {
                 mc_depth += 1;
@@ -3401,7 +3454,12 @@ where
                         op_count += 1;
                         input = rest2;
                     },
-                    Err(_) => input = after_op,
+                    Err(_) => {
+                        if has_begun.get() {
+                            note_content_left_unread();
+                        }
+                        input = after_op;
+                    },
                 },
                 ScanResult::DeferredThenText {
                     deferred_start,
@@ -4762,6 +4820,7 @@ fn inline_image_extent(
         // readers take it, and it is reported. Failing the parse instead sent
         // reading on to the next `BI`, which searched the rest of the stream
         // again for an `EI` that is not there — once per inline image.
+        note_content_left_unread();
         let message = "inline image (BI … ID) with no EI; the rest of the content stream is \
                        taken as its data"
             .to_string();
@@ -6413,6 +6472,11 @@ fn scan_graphics_region<'a>(data: &'a [u8]) -> ScanResult<'a> {
             i += 1;
         }
         if i >= len {
+            // Operands that no operator takes, such as a string that is never
+            // closed, hold what was meant to be the rest of the content.
+            if !skip_ws_and_comments(&data[operand_start.min(len)..]).is_empty() {
+                note_content_left_unread();
+            }
             return ScanResult::EndOfData;
         }
 
@@ -8083,6 +8147,38 @@ mod tests {
             Operator::SetDash { ref array, phase }
                 if phase == 0.0 && array.as_slice() == [3.0, 2.0]
         ));
+    }
+
+    /// A long run of numbers before an operator that the scan follows, or
+    /// before none, is walked once to find that operator, not once for each
+    /// of its numbers.
+    #[test]
+    fn test_forward_scan_walks_a_run_of_numbers_once() {
+        for tail in ["2 0 0 3 10 20 cm BT", "(text) BT"] {
+            let count = 20_000;
+            let mut data = "1 ".repeat(count).into_bytes();
+            data.extend_from_slice(tail.as_bytes());
+            let bt = data.len() - 2;
+            crate::utils::work_count::reset();
+            let states = forward_scan_ctm(&data, &[bt]).unwrap();
+            let steps = crate::utils::work_count::steps();
+            let ctm = if tail.contains("cm") {
+                (2.0, 0.0, 0.0, 3.0, 10.0, 20.0)
+            } else {
+                (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+            };
+            assert_eq!(states[0].ctm, ctm);
+            assert!(steps <= count + 6, "{steps} numbers walked over before {tail:?}");
+        }
+    }
+
+    /// The scan for the operator begins anew at each run of numbers.
+    #[test]
+    fn test_forward_scan_reads_each_run_of_numbers() {
+        let data = b"1 2 (a) 0.5 g 3 4 /N 7 8 m 2 0 0 2 1 1 cm 5 6 l BT";
+        let states = forward_scan_ctm(data, &[data.len() - 2]).unwrap();
+        assert_eq!(states[0].ctm, (2.0, 0.0, 0.0, 2.0, 1.0, 1.0));
+        assert_eq!(states[0].text.fill, Some(PrescanFill::Gray(0.5)));
     }
 
     /// Curve and paint numbers between a fill colour and a `cm` do not

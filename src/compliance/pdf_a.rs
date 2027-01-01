@@ -2,6 +2,10 @@
 //!
 //! This module provides the main validator that coordinates all PDF/A compliance checks.
 
+use std::cell::LazyCell;
+
+use super::content_use::ContentRead;
+use super::resources::{walk_resources, walk_resources_with};
 use super::types::{ComplianceStatus, PdfALevel, PdfAPart, ValidationResult};
 use super::validators;
 use crate::document::PdfDocument;
@@ -82,13 +86,20 @@ impl PdfAValidator {
                     return Ok(self.finalize_result(result));
                 }
             };
+            ($validator:expr, $walk:expr) => {
+                run_validator!(|document, level, result| $validator(document, $walk, level, result))
+            };
         }
+
+        // Walked once for all checks of resources and content, and not at all
+        // when an earlier check stops the validation.
+        let walk = LazyCell::new(|| walk_resources_with(document, ContentRead::Drawing));
 
         // Run all validators in order
         run_validator!(validators::validate_xmp_metadata);
-        run_validator!(validators::validate_fonts);
+        run_validator!(validators::validate_fonts, &walk);
         run_validator!(validators::validate_filters);
-        run_validator!(validators::validate_colors);
+        run_validator!(validators::validate_colors, &walk);
         run_validator!(validators::validate_encryption);
         run_validator!(validators::validate_transparency);
         run_validator!(validators::validate_structure);
@@ -97,9 +108,9 @@ impl PdfAValidator {
         run_validator!(validators::validate_embedded_files);
         run_validator!(validators::validate_optional_content);
         run_validator!(validators::validate_file_structure);
-        run_validator!(super::pdfa_objects::validate_font_programs);
-        run_validator!(super::pdfa_objects::validate_icc_profiles);
-        run_validator!(super::pdfa_objects::validate_xobjects);
+        run_validator!(super::pdfa_objects::validate_font_programs, &walk);
+        run_validator!(super::pdfa_objects::validate_icc_profiles, &walk);
+        run_validator!(super::pdfa_objects::validate_xobjects, &walk);
         run_validator!(super::pdfa_objects::validate_actions);
         run_validator!(super::pdfa_objects::validate_af_relationships);
 
@@ -119,7 +130,7 @@ impl PdfAValidator {
         level: PdfALevel,
     ) -> Result<ValidationResult> {
         let mut result = ValidationResult::new(level);
-        validators::validate_fonts(document, level, &mut result)?;
+        validators::validate_fonts(document, &walk_resources(document), level, &mut result)?;
         validators::validate_filters(document, level, &mut result)?;
         Ok(self.finalize_result(result))
     }
@@ -142,7 +153,8 @@ impl PdfAValidator {
         level: PdfALevel,
     ) -> Result<ValidationResult> {
         let mut result = ValidationResult::new(level);
-        validators::validate_colors(document, level, &mut result)?;
+        let walk = walk_resources_with(document, ContentRead::Drawing);
+        validators::validate_colors(document, &walk, level, &mut result)?;
         Ok(self.finalize_result(result))
     }
 

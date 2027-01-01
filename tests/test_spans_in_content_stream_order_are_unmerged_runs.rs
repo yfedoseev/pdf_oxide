@@ -292,3 +292,28 @@ fn test_the_top_to_bottom_order_is_the_order_of_the_call_without_one() {
         pdf_document_free(doc);
     }
 }
+
+/// The C call reads the fonts by their `/ToUnicode`, or without it.
+#[test]
+fn test_the_c_abi_reads_characters_with_and_without_to_unicode() {
+    let path = std::ffi::CString::new("tests/fixtures/to_unicode_one_letter_off.pdf").unwrap();
+    let mut err = 0;
+    let doc = pdf_document_open(path.as_ptr(), &mut err);
+    assert!(!doc.is_null(), "open: {err}");
+    for (use_to_unicode, expected) in [(true, "tbu"), (false, "sat")] {
+        let chars = pdf_document_extract_chars_with_options(
+            doc,
+            0,
+            PDF_READING_ORDER_CONTENT_STREAM,
+            use_to_unicode,
+            &mut err,
+        );
+        assert!(!chars.is_null(), "chars: {err}");
+        let text: String = (0..pdf_oxide_char_count(chars))
+            .map(|i| char::from_u32(pdf_oxide_char_get_char(chars, i, &mut 0)).unwrap())
+            .collect();
+        assert_eq!(text, expected);
+        pdf_oxide_char_list_free(chars);
+    }
+    pdf_document_free(doc);
+}

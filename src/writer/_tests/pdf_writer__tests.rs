@@ -35,7 +35,7 @@ fn test_object_streams_hold_at_most_the_group_size_and_cover_every_object() {
     // Ids 1..=count are the documents; the catalog and info are among them.
     write_with_object_streams(
         &mut output,
-        &emitted,
+        emitted,
         &mut next_obj_id,
         (1, 2),
         false,

@@ -37,11 +37,9 @@ runs:
         coverage: ${{ inputs.coverage == 'true' && 'pcov' || 'none' }}
         tools: composer:v2
       env:
-        # setup-php does not patch a pre-installed PHP by default. The
-        # runner image can lag the latest patch release, and
-        # roave/security-advisories (a dev requirement) conflicts with PHP
-        # builds that carry known vulnerabilities, so Composer would refuse
-        # to install on a stale image.
+        # setup-php does not patch a pre-installed PHP by default, and the
+        # one of the runner image can lag. The tests are to run on the patch
+        # release that users get.
         update: true
 
     - name: Validate composer.json

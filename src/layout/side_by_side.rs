@@ -13,6 +13,7 @@ use crate::geometry::Rect;
 use crate::layout::TextSpan;
 use crate::pipeline::converters::LINE_OF_TEXT_MIN_EM;
 use crate::utils::safe_float_cmp;
+use std::ops::Range;
 
 /// The fewest lines a column has, and the fewest of them that are lines of
 /// text (the rest are a paragraph's short last lines).
@@ -27,6 +28,8 @@ const PITCH_MAX_EM: f32 = 2.2;
 /// Prose is set to its measure; labels, and the cells of a table's column,
 /// end where they end.
 const MIN_FILL: f32 = 0.8;
+/// How near its column's right edge a line ends that is set to the edge, in em.
+const AT_THE_EDGE_EM: f32 = 0.3;
 /// How far a line may stand out of the lines above it, in em, and still be
 /// of their column.
 const OUTDENT_MAX_EM: f32 = 3.0;
@@ -60,20 +63,47 @@ struct Column {
     top: f32,
     last: f32,
     em: f32,
-    lines: Vec<(f32, f32)>,
+    /// Where each stands on the page, its width, and where it ends.
+    lines: Vec<(f32, f32, f32)>,
 }
 
 impl Column {
     fn is_prose(&self) -> bool {
-        let of_text = |w: f32| w >= LINE_OF_TEXT_MIN_EM * self.em;
-        if self.lines.len() < MIN_LINES
-            || self.lines.iter().filter(|l| of_text(l.1)).count() < MIN_TEXT_LINES
-        {
-            return false;
-        }
         let measure = MIN_FILL * (self.x1 - self.x0);
-        let full = self.lines.iter().filter(|l| l.1 >= measure).count();
-        2 * full > self.lines.len()
+        self.is_prose_without(0..0, measure)
+            || self.is_prose_without(self.beside_a_picture(measure), measure)
+    }
+
+    /// Whether the lines but those `set_apart` are prose, more than half of
+    /// them filling `measure`.
+    fn is_prose_without(&self, set_apart: Range<usize>, measure: f32) -> bool {
+        let (mut lines, mut text_lines, mut full) = (0, 0, 0);
+        for (k, l) in self.lines.iter().enumerate() {
+            if !set_apart.contains(&k) {
+                lines += 1;
+                text_lines += usize::from(l.1 >= LINE_OF_TEXT_MIN_EM * self.em);
+                full += usize::from(l.1 >= measure);
+            }
+        }
+        lines >= MIN_LINES && text_lines >= MIN_TEXT_LINES && 2 * full > lines
+    }
+
+    /// The lines set around a picture at the column's left, which say nothing
+    /// of its measure: one stretch without a full line in it, from the first
+    /// short line that ends at the right edge to the last. A layout heuristic:
+    /// cells set to the right edge mostly have the short among the full, and
+    /// make no such stretch, but cells in the order of their length do. A
+    /// column with a second such stretch, or one short line at its edge
+    /// elsewhere, has none.
+    fn beside_a_picture(&self, measure: f32) -> Range<usize> {
+        let to_the_edge =
+            |l: &(f32, f32, f32)| l.1 < measure && self.x1 - l.2 <= AT_THE_EDGE_EM * self.em;
+        let first = self.lines.iter().position(to_the_edge);
+        let last = self.lines.iter().rposition(to_the_edge);
+        match first.zip(last) {
+            Some((a, b)) if self.lines[a..=b].iter().all(|l| l.1 < measure) => a..b + 1,
+            _ => 0..0,
+        }
     }
 
     /// The median distance from line to line.
@@ -184,7 +214,7 @@ fn columns(pieces: &[Piece]) -> Vec<Column> {
                 c.x0 = c.x0.min(p.x0);
                 c.x1 = c.x1.max(p.x1);
                 c.last = p.y;
-                c.lines.push((p.y, p.x1 - p.x0));
+                c.lines.push((p.y, p.x1 - p.x0, p.x1));
             },
             None => open.push(Column {
                 x0: p.x0,
@@ -192,7 +222,7 @@ fn columns(pieces: &[Piece]) -> Vec<Column> {
                 top: p.y,
                 last: p.y,
                 em: p.em,
-                lines: vec![(p.y, p.x1 - p.x0)],
+                lines: vec![(p.y, p.x1 - p.x0, p.x1)],
             }),
         }
     }

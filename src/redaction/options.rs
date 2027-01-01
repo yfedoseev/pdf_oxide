@@ -18,6 +18,11 @@ pub enum OcgPolicy {
     /// Remove OFF-by-default groups and their `BDC … EMC` spans so a
     /// hidden layer cannot be toggled back on. The default — a hidden
     /// layer is the classic redaction leak.
+    ///
+    /// The font, the position and the clip that a hidden layer sets for what
+    /// follows it stay (§8.11.3.2). A clip that is no box and meets a region
+    /// is refused, as its outline can be that of hidden letters. Hidden text
+    /// in a clipping mode does not clip what follows, as in the page images.
     #[default]
     StripHidden,
     /// Flatten to the default-visible configuration and discard the rest

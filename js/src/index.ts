@@ -773,6 +773,14 @@ class PdfDocumentImpl {
     this.ensureOpen();
     return native.getFormFields(this._handle);
   }
+
+  /** The values of the form as an FDF (ISO 32000-1:2008, 12.7.7) or an XFDF file. */
+  exportFormData(format: 'fdf' | 'xfdf' = 'fdf'): Buffer {
+    this.ensureOpen();
+    const formatType = ['fdf', 'xfdf'].indexOf(format);
+    if (formatType < 0) throw new TypeError(`form data is 'fdf' or 'xfdf', not ${format}`);
+    return native.documentExportFormData(this._handle, formatType);
+  }
   getOutline(): any {
     this.ensureOpen();
     return native.getOutline(this._handle);
@@ -871,10 +879,19 @@ class PdfDocumentImpl {
   /** The characters of a page, each with its box, font, metrics, place in
    *  the content stream and whether the library inserted it (`synthetic`).
    *  `readingOrder` is `'top_to_bottom'` (default) or `'content_stream'`
-   *  (sorted by `sequence`); any other value throws. */
-  extractChars(pageIndex: number, readingOrder?: 'top_to_bottom' | 'content_stream'): Char[] {
+   *  (sorted by `sequence`); any other value throws. With `useToUnicode`
+   *  false every font is read as one that has no `/ToUnicode`: by its
+   *  encoding and by the tables of its own program. It is for a file whose
+   *  `/ToUnicode` is known to be wrong; where the map is right, the text read
+   *  without it is poorer. */
+  extractChars(
+    pageIndex: number,
+    readingOrder?: 'top_to_bottom' | 'content_stream',
+    useToUnicode = true
+  ): Char[] {
     this.ensureOpen();
-    return native.extractChars(this._handle, pageIndex, readingOrderCode(readingOrder, false));
+    const order = readingOrderCode(readingOrder, false);
+    return native.extractChars(this._handle, pageIndex, order, useToUnicode);
   }
 
   /** The text spans of a page in `readingOrder`: `'top_to_bottom'`

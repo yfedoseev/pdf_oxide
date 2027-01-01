@@ -40,7 +40,7 @@ defmodule PdfOxide.Native do
   def doc_layers_json(_doc), do: nif_error()
   def library_version, do: nif_error()
   def doc_extract_chars(_doc, _page), do: nif_error()
-  def doc_extract_chars_ordered(_doc, _page, _order), do: nif_error()
+  def doc_extract_chars_with_options(_doc, _page, _order, _use_to_unicode), do: nif_error()
   def doc_spans_json(_doc, _page, _order), do: nif_error()
   def doc_read_json(_doc, _name, _page, _arg), do: nif_error()
   def doc_convert_with_options(_doc, _kind, _page, _options, _all), do: nif_error()

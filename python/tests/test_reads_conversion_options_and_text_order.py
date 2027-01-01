@@ -120,3 +120,16 @@ def test_chars_give_their_paint(doc):
         assert c.stroke_color is None or len(c.stroke_color) == 3
         assert c.render_mode in range(8)
         assert c.is_visible == (c.render_mode not in (3, 7))
+
+
+def test_chars_are_read_without_to_unicode_when_asked():
+    one_letter_off = PdfDocument(os.path.join(FIXTURES, "to_unicode_one_letter_off.pdf"))
+
+    def read(**options):
+        return "".join(c.char for c in one_letter_off.extract_chars(0, **options))
+
+    assert read() == "tbu"
+    assert read(use_to_unicode=False) == "sat"
+    assert read(use_to_unicode=False, region=(0, 690, 612, 40)) == "sat"
+    assert read(use_to_unicode=False, region=(0, 0, 612, 40)) == ""
+    assert read(use_to_unicode=True) == "tbu"

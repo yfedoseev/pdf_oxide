@@ -91,6 +91,7 @@ pub mod dom;
 pub mod form_fields;
 pub mod resource_manager;
 mod text_patch;
+mod written_objects;
 pub use text_patch::TextEditLayout;
 mod xmp_sync;
 

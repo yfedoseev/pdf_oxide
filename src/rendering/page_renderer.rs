@@ -1628,7 +1628,6 @@ impl PageRenderer {
             gs.stroke_color_components.extend_from_slice(&[r, g, b]);
         }
 
-        let mut in_text_object = false;
         // §9.3.8 text knockout: the backdrop of the open text object, held
         // only where it can show — `/TK` true and a scope that declares
         // transparency (decided once per content stream).
@@ -2701,6 +2700,7 @@ impl PageRenderer {
                             if !(stroke_by_pattern && self.lays_ink()) {
                                 self.mirror_spot_paint_into_sidecar_with_coverage(
                                     cmyk_coverage.as_ref(),
+                                    ink_snap.as_deref(),
                                     &gs_clone,
                                     false,
                                 );
@@ -2913,6 +2913,7 @@ impl PageRenderer {
                                 }
                                 self.mirror_spot_paint_into_sidecar_with_coverage(
                                     cmyk_coverage.as_ref(),
+                                    ink_snap.as_deref(),
                                     &gs_clone,
                                     true,
                                 );
@@ -3120,6 +3121,7 @@ impl PageRenderer {
                                 if fill_lays_spot {
                                     self.mirror_spot_paint_into_sidecar_with_coverage(
                                         fill_cmyk_coverage.as_ref(),
+                                        fill_ink_snap.as_deref(),
                                         &gs_clone,
                                         true,
                                     );
@@ -3187,6 +3189,7 @@ impl PageRenderer {
                             if stroke_lays_spot && !(stroke_by_pattern && self.lays_ink()) {
                                 self.mirror_spot_paint_into_sidecar_with_coverage(
                                     stroke_cmyk_coverage.as_ref(),
+                                    stroke_ink_snap.as_deref(),
                                     &gs_clone,
                                     false,
                                 );
@@ -3383,6 +3386,7 @@ impl PageRenderer {
                                 if fill_lays_spot {
                                     self.mirror_spot_paint_into_sidecar_with_coverage(
                                         fill_cmyk_coverage.as_ref(),
+                                        fill_ink_snap.as_deref(),
                                         &gs_clone,
                                         true,
                                     );
@@ -3452,6 +3456,7 @@ impl PageRenderer {
                                 if stroke_lays_spot && !(stroke_by_pattern && self.lays_ink()) {
                                     self.mirror_spot_paint_into_sidecar_with_coverage(
                                         stroke_cmyk_coverage.as_ref(),
+                                        stroke_ink_snap.as_deref(),
                                         &gs_clone,
                                         false,
                                     );
@@ -3513,7 +3518,6 @@ impl PageRenderer {
 
                 // Text object operators
                 Operator::BeginText => {
-                    in_text_object = true;
                     let transparent = *scope_has_transparency.get_or_insert_with(|| {
                         super::sidecar::page_declares_transparency(doc, resources)
                     });
@@ -3522,7 +3526,8 @@ impl PageRenderer {
                     // Start each text object with a clean text-clip path
                     // (§9.4.1: the text clip path is reset at BT and applied
                     // at ET). Any leftover from a malformed/unterminated prior
-                    // block is discarded here.
+                    // block, or from text shown outside a text object, which no
+                    // ET ends, is discarded here.
                     text_clip_accum = None;
                     let gs = gs_stack.current_mut();
                     gs.text_matrix = Matrix::identity();
@@ -3530,7 +3535,6 @@ impl PageRenderer {
                     log::debug!("BT (BeginText)");
                 },
                 Operator::EndText => {
-                    in_text_object = false;
                     _text_knockout = None;
                     // WS1.5b — apply the accumulated text clip path (Tr 4–7).
                     // If no clip-mode text was shown the accumulator is None and
@@ -3588,863 +3592,848 @@ impl PageRenderer {
                 // Text showing — glyphs suppressed inside an excluded OCG layer,
                 // but the text matrix still advances so that subsequent visible
                 // text inside the same BT/ET paints at the correct X position.
+                // An operator outside a text object is an error in the file
+                // (§9.4.3), and its text is painted by the matrices in force.
                 Operator::Tj { text } => {
-                    if in_text_object {
-                        // Type 3 fonts have no outline program; each glyph is a
-                        // CharProcs content stream painted under FontMatrix ×
-                        // text-space × CTM (ISO 32000-1 §9.6.5). It is handled
-                        // here because it re-enters the content-stream renderer.
-                        if self.current_font_is_type3(gs_stack.current()) {
-                            let advance = if excluded_layer_depth == 0 {
-                                let gs_snap = gs_stack.current().clone();
-                                {
-                                    let outer = std::mem::replace(
-                                        &mut self.type3_clip,
-                                        clip_stack.last().cloned().flatten(),
-                                    );
-                                    let drawn = self.render_type3_text(
-                                        pixmap,
-                                        text,
-                                        base_transform,
-                                        &gs_snap,
-                                        doc,
-                                        page_num,
-                                        resources,
-                                    );
-                                    self.type3_clip = outer;
-                                    drawn?
-                                }
-                            } else {
-                                self.text_rasterizer.measure_text(
-                                    text,
-                                    gs_stack.current(),
-                                    &self.fonts,
-                                )
-                            };
-                            gs_stack.current_mut().advance_text_matrix(advance);
-                            continue;
-                        }
-                        let gs = gs_stack.current();
+                    // Type 3 fonts have no outline program; each glyph is a
+                    // CharProcs content stream painted under FontMatrix ×
+                    // text-space × CTM (ISO 32000-1 §9.6.5). It is handled
+                    // here because it re-enters the content-stream renderer.
+                    if self.current_font_is_type3(gs_stack.current()) {
                         let advance = if excluded_layer_depth == 0 {
-                            let clip = clip_stack.last().and_then(|c| c.as_deref());
-                            let transform = combine_transforms(base_transform, &gs.ctm);
-                            // WS1.5b — modes 4–7 add this show's glyph
-                            // outlines to the text clip path (applied at ET).
-                            // Gated here so modes 0–3 pay nothing.
-                            if gs.render_mode >= 4 {
-                                self.accumulate_text_clip_tj(
-                                    &mut text_clip_accum,
-                                    pixmap.width(),
-                                    pixmap.height(),
-                                    text,
-                                    transform,
-                                    gs,
-                                    resources,
-                                    doc,
+                            let gs_snap = gs_stack.current().clone();
+                            {
+                                let outer = std::mem::replace(
+                                    &mut self.type3_clip,
+                                    clip_stack.last().cloned().flatten(),
                                 );
+                                let drawn = self.render_type3_text(
+                                    pixmap,
+                                    text,
+                                    base_transform,
+                                    &gs_snap,
+                                    doc,
+                                    page_num,
+                                    resources,
+                                );
+                                self.type3_clip = outer;
+                                drawn?
                             }
-                            // Resolve the fill (and/or stroke per Tr mode)
-                            // once for the whole `Tj` call and hand the
-                            // resolved RGBA to the rasteriser. The rasteriser
-                            // already clones `gs` to advance `text_matrix`
-                            // per element, so it splices the override into
-                            // that clone — no operator-arm-side clone
-                            // needed.
-                            let colors = self.pipeline_resolve_text_colors(doc, gs);
-                            // §11.4.7 + §11.7.4 + §11.4 cycle: text-
-                            // showing is a fill-side paint (modulated by
-                            // Tr render mode for stroke). One snapshot
-                            // per Tj call brackets the whole string.
-                            let smask_snap = self.smask_snapshot(pixmap, gs);
-                            let smask_spot_snap = self.smask_spot_snapshot(gs);
-                            let overprint_snap = self.overprint_snapshot(pixmap, gs, true);
-                            let cmyk_compose_snap =
-                                self.cmyk_compose_snapshot(pixmap, gs, doc, true);
-                            let lays_spot = self.text_fill_lays_spot(gs);
-                            // §9.4 + §11.7.3 + §11.3.3: rasterise the
-                            // glyph-outline coverage in parallel with
-                            // the visible paint so the spot mirror has
-                            // a geometry-true per-pixel coverage mask.
-                            let ink_snap = self.blend_snapshot(pixmap, gs);
-                            let text_coverage = lays_spot
-                                .then(|| {
-                                    self.rasterise_text_coverage_render_text(
-                                        text, transform, gs, resources, doc, clip, false,
-                                    )
-                                })
-                                .flatten();
-                            // A shading pattern paints the glyphs through
-                            // their own coverage; the advance still has to come
-                            // from the font, or the text matrix stops moving.
-                            let pattern_painted = if self.text_takes_a_fill_pattern(gs) {
-                                match self.glyph_coverage_mask(
-                                    pixmap.width(),
-                                    pixmap.height(),
+                        } else {
+                            self.text_rasterizer
+                                .measure_text(text, gs_stack.current(), &self.fonts)
+                        };
+                        gs_stack.current_mut().advance_text_matrix(advance);
+                        continue;
+                    }
+                    let gs = gs_stack.current();
+                    let advance = if excluded_layer_depth == 0 {
+                        let clip = clip_stack.last().and_then(|c| c.as_deref());
+                        let transform = combine_transforms(base_transform, &gs.ctm);
+                        // WS1.5b — modes 4–7 add this show's glyph
+                        // outlines to the text clip path (applied at ET).
+                        // Gated here so modes 0–3 pay nothing.
+                        if gs.render_mode >= 4 {
+                            self.accumulate_text_clip_tj(
+                                &mut text_clip_accum,
+                                pixmap.width(),
+                                pixmap.height(),
+                                text,
+                                transform,
+                                gs,
+                                resources,
+                                doc,
+                            );
+                        }
+                        // Resolve the fill (and/or stroke per Tr mode)
+                        // once for the whole `Tj` call and hand the
+                        // resolved RGBA to the rasteriser. The rasteriser
+                        // already clones `gs` to advance `text_matrix`
+                        // per element, so it splices the override into
+                        // that clone — no operator-arm-side clone
+                        // needed.
+                        let colors = self.pipeline_resolve_text_colors(doc, gs);
+                        // §11.4.7 + §11.7.4 + §11.4 cycle: text-
+                        // showing is a fill-side paint (modulated by
+                        // Tr render mode for stroke). One snapshot
+                        // per Tj call brackets the whole string.
+                        let smask_snap = self.smask_snapshot(pixmap, gs);
+                        let smask_spot_snap = self.smask_spot_snapshot(gs);
+                        let overprint_snap = self.overprint_snapshot(pixmap, gs, true);
+                        let cmyk_compose_snap = self.cmyk_compose_snapshot(pixmap, gs, doc, true);
+                        let lays_spot = self.text_fill_lays_spot(gs);
+                        // §9.4 + §11.7.3 + §11.3.3: rasterise the
+                        // glyph-outline coverage in parallel with
+                        // the visible paint so the spot mirror has
+                        // a geometry-true per-pixel coverage mask.
+                        let ink_snap = self.blend_snapshot(pixmap, gs);
+                        let text_coverage = lays_spot
+                            .then(|| {
+                                self.rasterise_text_coverage_render_text(
+                                    text, transform, gs, resources, doc, clip, false,
+                                )
+                            })
+                            .flatten();
+                        // A shading pattern paints the glyphs through
+                        // their own coverage; the advance still has to come
+                        // from the font, or the text matrix stops moving.
+                        let pattern_painted = if self.text_takes_a_fill_pattern(gs) {
+                            match self.glyph_coverage_mask(
+                                pixmap.width(),
+                                pixmap.height(),
+                                gs,
+                                |r, scratch, cgs, fonts| {
+                                    let _ = r.render_text(
+                                        scratch, text, transform, cgs, None, resources, doc, clip,
+                                        fonts,
+                                    );
+                                },
+                            ) {
+                                Some(mask) => self.paint_pattern_through_mask_from_resources(
+                                    pixmap,
+                                    &mask,
+                                    base_transform,
                                     gs,
-                                    |r, scratch, cgs, fonts| {
-                                        let _ = r.render_text(
-                                            scratch, text, transform, cgs, None, resources, doc,
-                                            clip, fonts,
-                                        );
-                                    },
-                                ) {
-                                    Some(mask) => self.paint_pattern_through_mask_from_resources(
-                                        pixmap,
-                                        &mask,
-                                        base_transform,
-                                        gs,
-                                        PaintSide::Fill,
-                                        doc,
-                                        page_num,
-                                        resources,
-                                    )?,
-                                    None => false,
-                                }
-                            } else {
-                                false
-                            };
-                            let adv = if pattern_painted {
-                                // Table 106: modes 2 and 6 are "fill, THEN
-                                // stroke". The pattern has just painted the
-                                // fill through the glyph coverage; the stroke
-                                // side is an ordinary colour and still has to
-                                // be drawn. Re-show the same text with the mode
-                                // narrowed to stroke-only. Modes 0 and 4 do not
-                                // stroke and keep the measure-only path.
-                                if matches!(gs.render_mode, 2 | 6) {
-                                    let mut stroke_gs = gs.clone();
-                                    stroke_gs.render_mode = 1;
-                                    self.text_rasterizer.render_text(
-                                        pixmap,
-                                        text,
-                                        transform,
-                                        &stroke_gs,
-                                        colors.as_ref(),
-                                        resources,
-                                        doc,
-                                        clip,
-                                        &self.fonts,
-                                    )?
-                                } else {
-                                    self.text_rasterizer.measure_text(text, gs, &self.fonts)
-                                }
-                            } else {
+                                    PaintSide::Fill,
+                                    doc,
+                                    page_num,
+                                    resources,
+                                )?,
+                                None => false,
+                            }
+                        } else {
+                            false
+                        };
+                        let adv = if pattern_painted {
+                            // Table 106: modes 2 and 6 are "fill, THEN
+                            // stroke". The pattern has just painted the
+                            // fill through the glyph coverage; the stroke
+                            // side is an ordinary colour and still has to
+                            // be drawn. Re-show the same text with the mode
+                            // narrowed to stroke-only. Modes 0 and 4 do not
+                            // stroke and keep the measure-only path.
+                            if matches!(gs.render_mode, 2 | 6) {
+                                let mut stroke_gs = gs.clone();
+                                stroke_gs.render_mode = 1;
                                 self.text_rasterizer.render_text(
                                     pixmap,
                                     text,
                                     transform,
-                                    gs,
+                                    &stroke_gs,
                                     colors.as_ref(),
                                     resources,
                                     doc,
                                     clip,
                                     &self.fonts,
                                 )?
-                            };
-                            let gs_for_apply = gs_stack.current().clone();
-                            if let Some(snap) = cmyk_compose_snap {
-                                self.apply_cmyk_compose_after_paint(
-                                    pixmap,
-                                    &snap,
-                                    &gs_for_apply,
-                                    doc,
-                                    true,
-                                );
+                            } else {
+                                self.text_rasterizer.measure_text(text, gs, &self.fonts)
                             }
-                            if let Some(snap) = overprint_snap {
-                                self.apply_overprint_after_paint(
-                                    pixmap,
-                                    &snap,
-                                    &gs_for_apply,
-                                    doc,
-                                    true,
-                                );
-                            }
-                            if lays_spot {
-                                self.mirror_spot_paint_into_sidecar_with_coverage(
-                                    text_coverage.as_ref(),
-                                    &gs_for_apply,
-                                    true,
-                                );
-                            }
-                            self.lay_text_ink(
-                                ShownText::String(text),
+                        } else {
+                            self.text_rasterizer.render_text(
+                                pixmap,
+                                text,
                                 transform,
-                                &gs_for_apply,
-                                !pattern_painted,
-                                ink_snap.as_deref(),
+                                gs,
+                                colors.as_ref(),
                                 resources,
                                 doc,
                                 clip,
-                            );
-                            if let Some(snap) = smask_snap {
-                                self.apply_smask_after_paint(
-                                    pixmap,
-                                    &snap,
-                                    smask_spot_snap.as_deref(),
-                                    &gs_for_apply,
-                                    doc,
-                                    page_num,
-                                    resources,
-                                    base_transform,
-                                )?;
-                            }
-                            adv
-                        } else {
-                            self.text_rasterizer.measure_text(text, gs, &self.fonts)
+                                &self.fonts,
+                            )?
                         };
+                        let gs_for_apply = gs_stack.current().clone();
+                        if let Some(snap) = cmyk_compose_snap {
+                            self.apply_cmyk_compose_after_paint(
+                                pixmap,
+                                &snap,
+                                &gs_for_apply,
+                                doc,
+                                true,
+                            );
+                        }
+                        if let Some(snap) = overprint_snap {
+                            self.apply_overprint_after_paint(
+                                pixmap,
+                                &snap,
+                                &gs_for_apply,
+                                doc,
+                                true,
+                            );
+                        }
+                        if lays_spot {
+                            self.mirror_spot_paint_into_sidecar_with_coverage(
+                                text_coverage.as_ref(),
+                                ink_snap.as_deref(),
+                                &gs_for_apply,
+                                true,
+                            );
+                        }
+                        self.lay_text_ink(
+                            ShownText::String(text),
+                            transform,
+                            &gs_for_apply,
+                            !pattern_painted,
+                            ink_snap.as_deref(),
+                            resources,
+                            doc,
+                            clip,
+                        );
+                        if let Some(snap) = smask_snap {
+                            self.apply_smask_after_paint(
+                                pixmap,
+                                &snap,
+                                smask_spot_snap.as_deref(),
+                                &gs_for_apply,
+                                doc,
+                                page_num,
+                                resources,
+                                base_transform,
+                            )?;
+                        }
+                        adv
+                    } else {
+                        self.text_rasterizer.measure_text(text, gs, &self.fonts)
+                    };
 
-                        // The rasterizer returns a scalar magnitude along the
-                        // active writing axis. advance_text_matrix routes it
-                        // to x (WMode 0) or y (WMode 1), keeping the axis
-                        // swap in exactly one place.
-                        gs_stack.current_mut().advance_text_matrix(advance);
-                    }
+                    // The rasterizer returns a scalar magnitude along the
+                    // active writing axis. advance_text_matrix routes it
+                    // to x (WMode 0) or y (WMode 1), keeping the axis
+                    // swap in exactly one place.
+                    gs_stack.current_mut().advance_text_matrix(advance);
                 },
                 Operator::Quote { text } => {
-                    if in_text_object {
-                        // Quote (') is T* followed by Tj — always advance line
-                        let gs_mut = gs_stack.current_mut();
-                        let leading = gs_mut.leading;
-                        let translation = Matrix::translation(0.0, -leading);
-                        gs_mut.text_line_matrix = translation.multiply(&gs_mut.text_line_matrix);
-                        gs_mut.text_matrix = gs_mut.text_line_matrix;
+                    // Quote (') is T* followed by Tj — always advance line
+                    let gs_mut = gs_stack.current_mut();
+                    let leading = gs_mut.leading;
+                    let translation = Matrix::translation(0.0, -leading);
+                    gs_mut.text_line_matrix = translation.multiply(&gs_mut.text_line_matrix);
+                    gs_mut.text_matrix = gs_mut.text_line_matrix;
 
-                        // Type 3 glyphs are painted via the content-stream renderer.
-                        if self.current_font_is_type3(gs_stack.current()) {
-                            let advance = if excluded_layer_depth == 0 {
-                                let gs_snap = gs_stack.current().clone();
-                                {
-                                    let outer = std::mem::replace(
-                                        &mut self.type3_clip,
-                                        clip_stack.last().cloned().flatten(),
-                                    );
-                                    let drawn = self.render_type3_text(
-                                        pixmap,
-                                        text,
-                                        base_transform,
-                                        &gs_snap,
-                                        doc,
-                                        page_num,
-                                        resources,
-                                    );
-                                    self.type3_clip = outer;
-                                    drawn?
-                                }
-                            } else {
-                                self.text_rasterizer.measure_text(
-                                    text,
-                                    gs_stack.current(),
-                                    &self.fonts,
-                                )
-                            };
-                            gs_stack.current_mut().advance_text_matrix(advance);
-                            continue;
-                        }
-
-                        let gs = gs_stack.current();
+                    // Type 3 glyphs are painted via the content-stream renderer.
+                    if self.current_font_is_type3(gs_stack.current()) {
                         let advance = if excluded_layer_depth == 0 {
-                            let clip = clip_stack.last().and_then(|c| c.as_deref());
-                            let transform = combine_transforms(base_transform, &gs.ctm);
-                            log::debug!(
-                                "' (Quote): rendering text at Tm=[{}, {}, {}, {}, {}, {}]",
-                                gs.text_matrix.a,
-                                gs.text_matrix.b,
-                                gs.text_matrix.c,
-                                gs.text_matrix.d,
-                                gs.text_matrix.e,
-                                gs.text_matrix.f
-                            );
-                            // WS1.5b — accumulate clip-mode glyph outlines.
-                            if gs.render_mode >= 4 {
-                                self.accumulate_text_clip_tj(
-                                    &mut text_clip_accum,
-                                    pixmap.width(),
-                                    pixmap.height(),
-                                    text,
-                                    transform,
-                                    gs,
-                                    resources,
-                                    doc,
+                            let gs_snap = gs_stack.current().clone();
+                            {
+                                let outer = std::mem::replace(
+                                    &mut self.type3_clip,
+                                    clip_stack.last().cloned().flatten(),
                                 );
+                                let drawn = self.render_type3_text(
+                                    pixmap,
+                                    text,
+                                    base_transform,
+                                    &gs_snap,
+                                    doc,
+                                    page_num,
+                                    resources,
+                                );
+                                self.type3_clip = outer;
+                                drawn?
                             }
-                            // Same shape as `Tj`. `'` is `T* Tj` per
-                            // ISO 32000-1; the resolved colour depends only
-                            // on the prior colour-setting ops, so the resolve
-                            // happens here, not inside `T*`.
-                            let colors = self.pipeline_resolve_text_colors(doc, gs);
-                            let smask_snap = self.smask_snapshot(pixmap, gs);
-                            let smask_spot_snap = self.smask_spot_snapshot(gs);
-                            let overprint_snap = self.overprint_snapshot(pixmap, gs, true);
-                            let cmyk_compose_snap =
-                                self.cmyk_compose_snapshot(pixmap, gs, doc, true);
-                            let lays_spot = self.text_fill_lays_spot(gs);
-                            let ink_snap = self.blend_snapshot(pixmap, gs);
-                            let text_coverage = lays_spot
-                                .then(|| {
-                                    self.rasterise_text_coverage_render_text(
-                                        text, transform, gs, resources, doc, clip, false,
-                                    )
-                                })
-                                .flatten();
-                            // A shading pattern paints the glyphs through
-                            // their own coverage; the advance still has to come
-                            // from the font, or the text matrix stops moving.
-                            let pattern_painted = if self.text_takes_a_fill_pattern(gs) {
-                                match self.glyph_coverage_mask(
-                                    pixmap.width(),
-                                    pixmap.height(),
+                        } else {
+                            self.text_rasterizer
+                                .measure_text(text, gs_stack.current(), &self.fonts)
+                        };
+                        gs_stack.current_mut().advance_text_matrix(advance);
+                        continue;
+                    }
+
+                    let gs = gs_stack.current();
+                    let advance = if excluded_layer_depth == 0 {
+                        let clip = clip_stack.last().and_then(|c| c.as_deref());
+                        let transform = combine_transforms(base_transform, &gs.ctm);
+                        log::debug!(
+                            "' (Quote): rendering text at Tm=[{}, {}, {}, {}, {}, {}]",
+                            gs.text_matrix.a,
+                            gs.text_matrix.b,
+                            gs.text_matrix.c,
+                            gs.text_matrix.d,
+                            gs.text_matrix.e,
+                            gs.text_matrix.f
+                        );
+                        // WS1.5b — accumulate clip-mode glyph outlines.
+                        if gs.render_mode >= 4 {
+                            self.accumulate_text_clip_tj(
+                                &mut text_clip_accum,
+                                pixmap.width(),
+                                pixmap.height(),
+                                text,
+                                transform,
+                                gs,
+                                resources,
+                                doc,
+                            );
+                        }
+                        // Same shape as `Tj`. `'` is `T* Tj` per
+                        // ISO 32000-1; the resolved colour depends only
+                        // on the prior colour-setting ops, so the resolve
+                        // happens here, not inside `T*`.
+                        let colors = self.pipeline_resolve_text_colors(doc, gs);
+                        let smask_snap = self.smask_snapshot(pixmap, gs);
+                        let smask_spot_snap = self.smask_spot_snapshot(gs);
+                        let overprint_snap = self.overprint_snapshot(pixmap, gs, true);
+                        let cmyk_compose_snap = self.cmyk_compose_snapshot(pixmap, gs, doc, true);
+                        let lays_spot = self.text_fill_lays_spot(gs);
+                        let ink_snap = self.blend_snapshot(pixmap, gs);
+                        let text_coverage = lays_spot
+                            .then(|| {
+                                self.rasterise_text_coverage_render_text(
+                                    text, transform, gs, resources, doc, clip, false,
+                                )
+                            })
+                            .flatten();
+                        // A shading pattern paints the glyphs through
+                        // their own coverage; the advance still has to come
+                        // from the font, or the text matrix stops moving.
+                        let pattern_painted = if self.text_takes_a_fill_pattern(gs) {
+                            match self.glyph_coverage_mask(
+                                pixmap.width(),
+                                pixmap.height(),
+                                gs,
+                                |r, scratch, cgs, fonts| {
+                                    let _ = r.render_text(
+                                        scratch, text, transform, cgs, None, resources, doc, clip,
+                                        fonts,
+                                    );
+                                },
+                            ) {
+                                Some(mask) => self.paint_pattern_through_mask_from_resources(
+                                    pixmap,
+                                    &mask,
+                                    base_transform,
                                     gs,
-                                    |r, scratch, cgs, fonts| {
-                                        let _ = r.render_text(
-                                            scratch, text, transform, cgs, None, resources, doc,
-                                            clip, fonts,
-                                        );
-                                    },
-                                ) {
-                                    Some(mask) => self.paint_pattern_through_mask_from_resources(
-                                        pixmap,
-                                        &mask,
-                                        base_transform,
-                                        gs,
-                                        PaintSide::Fill,
-                                        doc,
-                                        page_num,
-                                        resources,
-                                    )?,
-                                    None => false,
-                                }
-                            } else {
-                                false
-                            };
-                            let adv = if pattern_painted {
-                                // Table 106: modes 2 and 6 are "fill, THEN
-                                // stroke". The pattern has just painted the
-                                // fill through the glyph coverage; the stroke
-                                // side is an ordinary colour and still has to
-                                // be drawn. Re-show the same text with the mode
-                                // narrowed to stroke-only. Modes 0 and 4 do not
-                                // stroke and keep the measure-only path.
-                                if matches!(gs.render_mode, 2 | 6) {
-                                    let mut stroke_gs = gs.clone();
-                                    stroke_gs.render_mode = 1;
-                                    self.text_rasterizer.render_text(
-                                        pixmap,
-                                        text,
-                                        transform,
-                                        &stroke_gs,
-                                        colors.as_ref(),
-                                        resources,
-                                        doc,
-                                        clip,
-                                        &self.fonts,
-                                    )?
-                                } else {
-                                    self.text_rasterizer.measure_text(text, gs, &self.fonts)
-                                }
-                            } else {
+                                    PaintSide::Fill,
+                                    doc,
+                                    page_num,
+                                    resources,
+                                )?,
+                                None => false,
+                            }
+                        } else {
+                            false
+                        };
+                        let adv = if pattern_painted {
+                            // Table 106: modes 2 and 6 are "fill, THEN
+                            // stroke". The pattern has just painted the
+                            // fill through the glyph coverage; the stroke
+                            // side is an ordinary colour and still has to
+                            // be drawn. Re-show the same text with the mode
+                            // narrowed to stroke-only. Modes 0 and 4 do not
+                            // stroke and keep the measure-only path.
+                            if matches!(gs.render_mode, 2 | 6) {
+                                let mut stroke_gs = gs.clone();
+                                stroke_gs.render_mode = 1;
                                 self.text_rasterizer.render_text(
                                     pixmap,
                                     text,
                                     transform,
-                                    gs,
+                                    &stroke_gs,
                                     colors.as_ref(),
                                     resources,
                                     doc,
                                     clip,
                                     &self.fonts,
                                 )?
-                            };
-                            let gs_for_apply = gs_stack.current().clone();
-                            if let Some(snap) = cmyk_compose_snap {
-                                self.apply_cmyk_compose_after_paint(
-                                    pixmap,
-                                    &snap,
-                                    &gs_for_apply,
-                                    doc,
-                                    true,
-                                );
+                            } else {
+                                self.text_rasterizer.measure_text(text, gs, &self.fonts)
                             }
-                            if let Some(snap) = overprint_snap {
-                                self.apply_overprint_after_paint(
-                                    pixmap,
-                                    &snap,
-                                    &gs_for_apply,
-                                    doc,
-                                    true,
-                                );
-                            }
-                            if lays_spot {
-                                self.mirror_spot_paint_into_sidecar_with_coverage(
-                                    text_coverage.as_ref(),
-                                    &gs_for_apply,
-                                    true,
-                                );
-                            }
-                            self.lay_text_ink(
-                                ShownText::String(text),
+                        } else {
+                            self.text_rasterizer.render_text(
+                                pixmap,
+                                text,
                                 transform,
-                                &gs_for_apply,
-                                !pattern_painted,
-                                ink_snap.as_deref(),
+                                gs,
+                                colors.as_ref(),
                                 resources,
                                 doc,
                                 clip,
+                                &self.fonts,
+                            )?
+                        };
+                        let gs_for_apply = gs_stack.current().clone();
+                        if let Some(snap) = cmyk_compose_snap {
+                            self.apply_cmyk_compose_after_paint(
+                                pixmap,
+                                &snap,
+                                &gs_for_apply,
+                                doc,
+                                true,
                             );
-                            if let Some(snap) = smask_snap {
-                                self.apply_smask_after_paint(
+                        }
+                        if let Some(snap) = overprint_snap {
+                            self.apply_overprint_after_paint(
+                                pixmap,
+                                &snap,
+                                &gs_for_apply,
+                                doc,
+                                true,
+                            );
+                        }
+                        if lays_spot {
+                            self.mirror_spot_paint_into_sidecar_with_coverage(
+                                text_coverage.as_ref(),
+                                ink_snap.as_deref(),
+                                &gs_for_apply,
+                                true,
+                            );
+                        }
+                        self.lay_text_ink(
+                            ShownText::String(text),
+                            transform,
+                            &gs_for_apply,
+                            !pattern_painted,
+                            ink_snap.as_deref(),
+                            resources,
+                            doc,
+                            clip,
+                        );
+                        if let Some(snap) = smask_snap {
+                            self.apply_smask_after_paint(
+                                pixmap,
+                                &snap,
+                                smask_spot_snap.as_deref(),
+                                &gs_for_apply,
+                                doc,
+                                page_num,
+                                resources,
+                                base_transform,
+                            )?;
+                        }
+                        adv
+                    } else {
+                        self.text_rasterizer.measure_text(text, gs, &self.fonts)
+                    };
+
+                    // The rasterizer returns a scalar magnitude along the
+                    // active writing axis. advance_text_matrix routes it
+                    // to x (WMode 0) or y (WMode 1), keeping the axis
+                    // swap in exactly one place.
+                    gs_stack.current_mut().advance_text_matrix(advance);
+                },
+                Operator::TJ { array } => {
+                    // Type 3 glyphs are painted via the content-stream renderer.
+                    if self.current_font_is_type3(gs_stack.current()) {
+                        let advance = if excluded_layer_depth == 0 {
+                            let gs_snap = gs_stack.current().clone();
+                            {
+                                let outer = std::mem::replace(
+                                    &mut self.type3_clip,
+                                    clip_stack.last().cloned().flatten(),
+                                );
+                                let drawn = self.render_type3_tj_array(
                                     pixmap,
-                                    &snap,
-                                    smask_spot_snap.as_deref(),
-                                    &gs_for_apply,
+                                    array,
+                                    base_transform,
+                                    &gs_snap,
                                     doc,
                                     page_num,
                                     resources,
-                                    base_transform,
-                                )?;
-                            }
-                            adv
-                        } else {
-                            self.text_rasterizer.measure_text(text, gs, &self.fonts)
-                        };
-
-                        // The rasterizer returns a scalar magnitude along the
-                        // active writing axis. advance_text_matrix routes it
-                        // to x (WMode 0) or y (WMode 1), keeping the axis
-                        // swap in exactly one place.
-                        gs_stack.current_mut().advance_text_matrix(advance);
-                    }
-                },
-                Operator::TJ { array } => {
-                    if in_text_object {
-                        // Type 3 glyphs are painted via the content-stream renderer.
-                        if self.current_font_is_type3(gs_stack.current()) {
-                            let advance = if excluded_layer_depth == 0 {
-                                let gs_snap = gs_stack.current().clone();
-                                {
-                                    let outer = std::mem::replace(
-                                        &mut self.type3_clip,
-                                        clip_stack.last().cloned().flatten(),
-                                    );
-                                    let drawn = self.render_type3_tj_array(
-                                        pixmap,
-                                        array,
-                                        base_transform,
-                                        &gs_snap,
-                                        doc,
-                                        page_num,
-                                        resources,
-                                    );
-                                    self.type3_clip = outer;
-                                    drawn?
-                                }
-                            } else {
-                                self.text_rasterizer.measure_tj_array(
-                                    array,
-                                    gs_stack.current(),
-                                    &self.fonts,
-                                )
-                            };
-                            gs_stack.current_mut().advance_text_matrix(advance);
-                            continue;
-                        }
-                        let gs = gs_stack.current();
-                        let advance = if excluded_layer_depth == 0 {
-                            let clip = clip_stack.last().and_then(|c| c.as_deref());
-                            let transform = combine_transforms(base_transform, &gs.ctm);
-                            log::debug!(
-                                "TJ: rendering array at Tm=[{}, {}, {}, {}, {}, {}]",
-                                gs.text_matrix.a,
-                                gs.text_matrix.b,
-                                gs.text_matrix.c,
-                                gs.text_matrix.d,
-                                gs.text_matrix.e,
-                                gs.text_matrix.f
-                            );
-                            // WS1.5b — accumulate clip-mode glyph outlines
-                            // (Tr 4–7) for the whole positioning array.
-                            if gs.render_mode >= 4 {
-                                self.accumulate_text_clip_tj_array(
-                                    &mut text_clip_accum,
-                                    pixmap.width(),
-                                    pixmap.height(),
-                                    array,
-                                    transform,
-                                    gs,
-                                    resources,
-                                    doc,
                                 );
+                                self.type3_clip = outer;
+                                drawn?
                             }
-                            // Resolve once for the whole `TJ` array — the
-                            // numeric offsets inside `array` only adjust
-                            // positioning; they cannot alter the active
-                            // colour mid-string. The rasteriser threads the
-                            // override into the per-element `render_text`
-                            // calls so the colour propagates without an
-                            // operator-arm-side clone of `gs`.
-                            let colors = self.pipeline_resolve_text_colors(doc, gs);
-                            let smask_snap = self.smask_snapshot(pixmap, gs);
-                            let smask_spot_snap = self.smask_spot_snapshot(gs);
-                            let overprint_snap = self.overprint_snapshot(pixmap, gs, true);
-                            let cmyk_compose_snap =
-                                self.cmyk_compose_snapshot(pixmap, gs, doc, true);
-                            let lays_spot = self.text_fill_lays_spot(gs);
-                            let ink_snap = self.blend_snapshot(pixmap, gs);
-                            let text_coverage = lays_spot
-                                .then(|| {
-                                    self.rasterise_text_coverage_render_tj_array(
-                                        array, transform, gs, resources, doc, clip, false,
-                                    )
-                                })
-                                .flatten();
-                            let pattern_painted = if self.text_takes_a_fill_pattern(gs) {
-                                match self.glyph_coverage_mask(
-                                    pixmap.width(),
-                                    pixmap.height(),
+                        } else {
+                            self.text_rasterizer.measure_tj_array(
+                                array,
+                                gs_stack.current(),
+                                &self.fonts,
+                            )
+                        };
+                        gs_stack.current_mut().advance_text_matrix(advance);
+                        continue;
+                    }
+                    let gs = gs_stack.current();
+                    let advance = if excluded_layer_depth == 0 {
+                        let clip = clip_stack.last().and_then(|c| c.as_deref());
+                        let transform = combine_transforms(base_transform, &gs.ctm);
+                        log::debug!(
+                            "TJ: rendering array at Tm=[{}, {}, {}, {}, {}, {}]",
+                            gs.text_matrix.a,
+                            gs.text_matrix.b,
+                            gs.text_matrix.c,
+                            gs.text_matrix.d,
+                            gs.text_matrix.e,
+                            gs.text_matrix.f
+                        );
+                        // WS1.5b — accumulate clip-mode glyph outlines
+                        // (Tr 4–7) for the whole positioning array.
+                        if gs.render_mode >= 4 {
+                            self.accumulate_text_clip_tj_array(
+                                &mut text_clip_accum,
+                                pixmap.width(),
+                                pixmap.height(),
+                                array,
+                                transform,
+                                gs,
+                                resources,
+                                doc,
+                            );
+                        }
+                        // Resolve once for the whole `TJ` array — the
+                        // numeric offsets inside `array` only adjust
+                        // positioning; they cannot alter the active
+                        // colour mid-string. The rasteriser threads the
+                        // override into the per-element `render_text`
+                        // calls so the colour propagates without an
+                        // operator-arm-side clone of `gs`.
+                        let colors = self.pipeline_resolve_text_colors(doc, gs);
+                        let smask_snap = self.smask_snapshot(pixmap, gs);
+                        let smask_spot_snap = self.smask_spot_snapshot(gs);
+                        let overprint_snap = self.overprint_snapshot(pixmap, gs, true);
+                        let cmyk_compose_snap = self.cmyk_compose_snapshot(pixmap, gs, doc, true);
+                        let lays_spot = self.text_fill_lays_spot(gs);
+                        let ink_snap = self.blend_snapshot(pixmap, gs);
+                        let text_coverage = lays_spot
+                            .then(|| {
+                                self.rasterise_text_coverage_render_tj_array(
+                                    array, transform, gs, resources, doc, clip, false,
+                                )
+                            })
+                            .flatten();
+                        let pattern_painted = if self.text_takes_a_fill_pattern(gs) {
+                            match self.glyph_coverage_mask(
+                                pixmap.width(),
+                                pixmap.height(),
+                                gs,
+                                |r, scratch, cgs, fonts| {
+                                    let _ = r.render_tj_array(
+                                        scratch, array, transform, cgs, None, resources, doc, clip,
+                                        fonts,
+                                    );
+                                },
+                            ) {
+                                Some(mask) => self.paint_pattern_through_mask_from_resources(
+                                    pixmap,
+                                    &mask,
+                                    base_transform,
                                     gs,
-                                    |r, scratch, cgs, fonts| {
-                                        let _ = r.render_tj_array(
-                                            scratch, array, transform, cgs, None, resources, doc,
-                                            clip, fonts,
-                                        );
-                                    },
-                                ) {
-                                    Some(mask) => self.paint_pattern_through_mask_from_resources(
-                                        pixmap,
-                                        &mask,
-                                        base_transform,
-                                        gs,
-                                        PaintSide::Fill,
-                                        doc,
-                                        page_num,
-                                        resources,
-                                    )?,
-                                    None => false,
-                                }
-                            } else {
-                                false
-                            };
-                            let adv = if pattern_painted {
-                                // Table 106: modes 2 and 6 are "fill, THEN
-                                // stroke". The pattern has just painted the
-                                // fill through the glyph coverage; the stroke
-                                // side is an ordinary colour and still has to
-                                // be drawn. Re-show the same text with the mode
-                                // narrowed to stroke-only. Modes 0 and 4 do not
-                                // stroke and keep the measure-only path.
-                                if matches!(gs.render_mode, 2 | 6) {
-                                    let mut stroke_gs = gs.clone();
-                                    stroke_gs.render_mode = 1;
-                                    self.text_rasterizer.render_tj_array(
-                                        pixmap,
-                                        array,
-                                        transform,
-                                        &stroke_gs,
-                                        colors.as_ref(),
-                                        resources,
-                                        doc,
-                                        clip,
-                                        &self.fonts,
-                                    )?
-                                } else {
-                                    self.text_rasterizer
-                                        .measure_tj_array(array, gs, &self.fonts)
-                                }
-                            } else {
+                                    PaintSide::Fill,
+                                    doc,
+                                    page_num,
+                                    resources,
+                                )?,
+                                None => false,
+                            }
+                        } else {
+                            false
+                        };
+                        let adv = if pattern_painted {
+                            // Table 106: modes 2 and 6 are "fill, THEN
+                            // stroke". The pattern has just painted the
+                            // fill through the glyph coverage; the stroke
+                            // side is an ordinary colour and still has to
+                            // be drawn. Re-show the same text with the mode
+                            // narrowed to stroke-only. Modes 0 and 4 do not
+                            // stroke and keep the measure-only path.
+                            if matches!(gs.render_mode, 2 | 6) {
+                                let mut stroke_gs = gs.clone();
+                                stroke_gs.render_mode = 1;
                                 self.text_rasterizer.render_tj_array(
                                     pixmap,
                                     array,
                                     transform,
-                                    gs,
+                                    &stroke_gs,
                                     colors.as_ref(),
                                     resources,
                                     doc,
                                     clip,
                                     &self.fonts,
                                 )?
-                            };
-                            let gs_for_apply = gs_stack.current().clone();
-                            if let Some(snap) = cmyk_compose_snap {
-                                self.apply_cmyk_compose_after_paint(
-                                    pixmap,
-                                    &snap,
-                                    &gs_for_apply,
-                                    doc,
-                                    true,
-                                );
+                            } else {
+                                self.text_rasterizer
+                                    .measure_tj_array(array, gs, &self.fonts)
                             }
-                            if let Some(snap) = overprint_snap {
-                                self.apply_overprint_after_paint(
-                                    pixmap,
-                                    &snap,
-                                    &gs_for_apply,
-                                    doc,
-                                    true,
-                                );
-                            }
-                            if lays_spot {
-                                self.mirror_spot_paint_into_sidecar_with_coverage(
-                                    text_coverage.as_ref(),
-                                    &gs_for_apply,
-                                    true,
-                                );
-                            }
-                            self.lay_text_ink(
-                                ShownText::Array(array),
+                        } else {
+                            self.text_rasterizer.render_tj_array(
+                                pixmap,
+                                array,
                                 transform,
-                                &gs_for_apply,
-                                !pattern_painted,
-                                ink_snap.as_deref(),
+                                gs,
+                                colors.as_ref(),
                                 resources,
                                 doc,
                                 clip,
-                            );
-                            if let Some(snap) = smask_snap {
-                                self.apply_smask_after_paint(
-                                    pixmap,
-                                    &snap,
-                                    smask_spot_snap.as_deref(),
-                                    &gs_for_apply,
-                                    doc,
-                                    page_num,
-                                    resources,
-                                    base_transform,
-                                )?;
-                            }
-                            adv
-                        } else {
-                            self.text_rasterizer
-                                .measure_tj_array(array, gs, &self.fonts)
+                                &self.fonts,
+                            )?
                         };
+                        let gs_for_apply = gs_stack.current().clone();
+                        if let Some(snap) = cmyk_compose_snap {
+                            self.apply_cmyk_compose_after_paint(
+                                pixmap,
+                                &snap,
+                                &gs_for_apply,
+                                doc,
+                                true,
+                            );
+                        }
+                        if let Some(snap) = overprint_snap {
+                            self.apply_overprint_after_paint(
+                                pixmap,
+                                &snap,
+                                &gs_for_apply,
+                                doc,
+                                true,
+                            );
+                        }
+                        if lays_spot {
+                            self.mirror_spot_paint_into_sidecar_with_coverage(
+                                text_coverage.as_ref(),
+                                ink_snap.as_deref(),
+                                &gs_for_apply,
+                                true,
+                            );
+                        }
+                        self.lay_text_ink(
+                            ShownText::Array(array),
+                            transform,
+                            &gs_for_apply,
+                            !pattern_painted,
+                            ink_snap.as_deref(),
+                            resources,
+                            doc,
+                            clip,
+                        );
+                        if let Some(snap) = smask_snap {
+                            self.apply_smask_after_paint(
+                                pixmap,
+                                &snap,
+                                smask_spot_snap.as_deref(),
+                                &gs_for_apply,
+                                doc,
+                                page_num,
+                                resources,
+                                base_transform,
+                            )?;
+                        }
+                        adv
+                    } else {
+                        self.text_rasterizer
+                            .measure_tj_array(array, gs, &self.fonts)
+                    };
 
-                        // The rasterizer returns a scalar magnitude along the
-                        // active writing axis. advance_text_matrix routes it
-                        // to x (WMode 0) or y (WMode 1), keeping the axis
-                        // swap in exactly one place.
-                        gs_stack.current_mut().advance_text_matrix(advance);
-                    }
+                    // The rasterizer returns a scalar magnitude along the
+                    // active writing axis. advance_text_matrix routes it
+                    // to x (WMode 0) or y (WMode 1), keeping the axis
+                    // swap in exactly one place.
+                    gs_stack.current_mut().advance_text_matrix(advance);
                 },
                 Operator::DoubleQuote {
                     word_space,
                     char_space,
                     text,
                 } => {
-                    if in_text_object {
-                        // Double Quote (") always updates state
-                        let gs_mut = gs_stack.current_mut();
-                        gs_mut.word_space = *word_space;
-                        gs_mut.char_space = *char_space;
+                    // Double Quote (") always updates state
+                    let gs_mut = gs_stack.current_mut();
+                    gs_mut.word_space = *word_space;
+                    gs_mut.char_space = *char_space;
 
-                        let leading = gs_mut.leading;
-                        let translation = Matrix::translation(0.0, -leading);
-                        gs_mut.text_line_matrix = translation.multiply(&gs_mut.text_line_matrix);
-                        gs_mut.text_matrix = gs_mut.text_line_matrix;
+                    let leading = gs_mut.leading;
+                    let translation = Matrix::translation(0.0, -leading);
+                    gs_mut.text_line_matrix = translation.multiply(&gs_mut.text_line_matrix);
+                    gs_mut.text_matrix = gs_mut.text_line_matrix;
 
-                        // Type 3 glyphs are painted via the content-stream renderer.
-                        if self.current_font_is_type3(gs_stack.current()) {
-                            let advance = if excluded_layer_depth == 0 {
-                                let gs_snap = gs_stack.current().clone();
-                                {
-                                    let outer = std::mem::replace(
-                                        &mut self.type3_clip,
-                                        clip_stack.last().cloned().flatten(),
-                                    );
-                                    let drawn = self.render_type3_text(
-                                        pixmap,
-                                        text,
-                                        base_transform,
-                                        &gs_snap,
-                                        doc,
-                                        page_num,
-                                        resources,
-                                    );
-                                    self.type3_clip = outer;
-                                    drawn?
-                                }
-                            } else {
-                                self.text_rasterizer.measure_text(
-                                    text,
-                                    gs_stack.current(),
-                                    &self.fonts,
-                                )
-                            };
-                            gs_stack.current_mut().advance_text_matrix(advance);
-                            continue;
-                        }
-
-                        let gs = gs_stack.current();
+                    // Type 3 glyphs are painted via the content-stream renderer.
+                    if self.current_font_is_type3(gs_stack.current()) {
                         let advance = if excluded_layer_depth == 0 {
-                            let clip = clip_stack.last().and_then(|c| c.as_deref());
-                            let transform = combine_transforms(base_transform, &gs.ctm);
-                            log::debug!(
-                                "\" (DoubleQuote): rendering text at Tm=[{}, {}, {}, {}, {}, {}]",
-                                gs.text_matrix.a,
-                                gs.text_matrix.b,
-                                gs.text_matrix.c,
-                                gs.text_matrix.d,
-                                gs.text_matrix.e,
-                                gs.text_matrix.f
-                            );
-                            // WS1.5b — accumulate clip-mode glyph outlines.
-                            if gs.render_mode >= 4 {
-                                self.accumulate_text_clip_tj(
-                                    &mut text_clip_accum,
-                                    pixmap.width(),
-                                    pixmap.height(),
-                                    text,
-                                    transform,
-                                    gs,
-                                    resources,
-                                    doc,
+                            let gs_snap = gs_stack.current().clone();
+                            {
+                                let outer = std::mem::replace(
+                                    &mut self.type3_clip,
+                                    clip_stack.last().cloned().flatten(),
                                 );
+                                let drawn = self.render_type3_text(
+                                    pixmap,
+                                    text,
+                                    base_transform,
+                                    &gs_snap,
+                                    doc,
+                                    page_num,
+                                    resources,
+                                );
+                                self.type3_clip = outer;
+                                drawn?
                             }
-                            // `"` is equivalent to setting Tw, Tc, then
-                            // `T* Tj`. Tw/Tc are state-only and don't
-                            // influence the resolved colour, so the resolve
-                            // happens immediately before painting just like
-                            // in `Tj` / `'`.
-                            let colors = self.pipeline_resolve_text_colors(doc, gs);
-                            let smask_snap = self.smask_snapshot(pixmap, gs);
-                            let smask_spot_snap = self.smask_spot_snapshot(gs);
-                            let overprint_snap = self.overprint_snapshot(pixmap, gs, true);
-                            let cmyk_compose_snap =
-                                self.cmyk_compose_snapshot(pixmap, gs, doc, true);
-                            let lays_spot = self.text_fill_lays_spot(gs);
-                            let ink_snap = self.blend_snapshot(pixmap, gs);
-                            let text_coverage = lays_spot
-                                .then(|| {
-                                    self.rasterise_text_coverage_render_text(
-                                        text, transform, gs, resources, doc, clip, false,
-                                    )
-                                })
-                                .flatten();
-                            // A shading pattern paints the glyphs through
-                            // their own coverage; the advance still has to come
-                            // from the font, or the text matrix stops moving.
-                            let pattern_painted = if self.text_takes_a_fill_pattern(gs) {
-                                match self.glyph_coverage_mask(
-                                    pixmap.width(),
-                                    pixmap.height(),
+                        } else {
+                            self.text_rasterizer
+                                .measure_text(text, gs_stack.current(), &self.fonts)
+                        };
+                        gs_stack.current_mut().advance_text_matrix(advance);
+                        continue;
+                    }
+
+                    let gs = gs_stack.current();
+                    let advance = if excluded_layer_depth == 0 {
+                        let clip = clip_stack.last().and_then(|c| c.as_deref());
+                        let transform = combine_transforms(base_transform, &gs.ctm);
+                        log::debug!(
+                            "\" (DoubleQuote): rendering text at Tm=[{}, {}, {}, {}, {}, {}]",
+                            gs.text_matrix.a,
+                            gs.text_matrix.b,
+                            gs.text_matrix.c,
+                            gs.text_matrix.d,
+                            gs.text_matrix.e,
+                            gs.text_matrix.f
+                        );
+                        // WS1.5b — accumulate clip-mode glyph outlines.
+                        if gs.render_mode >= 4 {
+                            self.accumulate_text_clip_tj(
+                                &mut text_clip_accum,
+                                pixmap.width(),
+                                pixmap.height(),
+                                text,
+                                transform,
+                                gs,
+                                resources,
+                                doc,
+                            );
+                        }
+                        // `"` is equivalent to setting Tw, Tc, then
+                        // `T* Tj`. Tw/Tc are state-only and don't
+                        // influence the resolved colour, so the resolve
+                        // happens immediately before painting just like
+                        // in `Tj` / `'`.
+                        let colors = self.pipeline_resolve_text_colors(doc, gs);
+                        let smask_snap = self.smask_snapshot(pixmap, gs);
+                        let smask_spot_snap = self.smask_spot_snapshot(gs);
+                        let overprint_snap = self.overprint_snapshot(pixmap, gs, true);
+                        let cmyk_compose_snap = self.cmyk_compose_snapshot(pixmap, gs, doc, true);
+                        let lays_spot = self.text_fill_lays_spot(gs);
+                        let ink_snap = self.blend_snapshot(pixmap, gs);
+                        let text_coverage = lays_spot
+                            .then(|| {
+                                self.rasterise_text_coverage_render_text(
+                                    text, transform, gs, resources, doc, clip, false,
+                                )
+                            })
+                            .flatten();
+                        // A shading pattern paints the glyphs through
+                        // their own coverage; the advance still has to come
+                        // from the font, or the text matrix stops moving.
+                        let pattern_painted = if self.text_takes_a_fill_pattern(gs) {
+                            match self.glyph_coverage_mask(
+                                pixmap.width(),
+                                pixmap.height(),
+                                gs,
+                                |r, scratch, cgs, fonts| {
+                                    let _ = r.render_text(
+                                        scratch, text, transform, cgs, None, resources, doc, clip,
+                                        fonts,
+                                    );
+                                },
+                            ) {
+                                Some(mask) => self.paint_pattern_through_mask_from_resources(
+                                    pixmap,
+                                    &mask,
+                                    base_transform,
                                     gs,
-                                    |r, scratch, cgs, fonts| {
-                                        let _ = r.render_text(
-                                            scratch, text, transform, cgs, None, resources, doc,
-                                            clip, fonts,
-                                        );
-                                    },
-                                ) {
-                                    Some(mask) => self.paint_pattern_through_mask_from_resources(
-                                        pixmap,
-                                        &mask,
-                                        base_transform,
-                                        gs,
-                                        PaintSide::Fill,
-                                        doc,
-                                        page_num,
-                                        resources,
-                                    )?,
-                                    None => false,
-                                }
-                            } else {
-                                false
-                            };
-                            let adv = if pattern_painted {
-                                // Table 106: modes 2 and 6 are "fill, THEN
-                                // stroke". The pattern has just painted the
-                                // fill through the glyph coverage; the stroke
-                                // side is an ordinary colour and still has to
-                                // be drawn. Re-show the same text with the mode
-                                // narrowed to stroke-only. Modes 0 and 4 do not
-                                // stroke and keep the measure-only path.
-                                if matches!(gs.render_mode, 2 | 6) {
-                                    let mut stroke_gs = gs.clone();
-                                    stroke_gs.render_mode = 1;
-                                    self.text_rasterizer.render_text(
-                                        pixmap,
-                                        text,
-                                        transform,
-                                        &stroke_gs,
-                                        colors.as_ref(),
-                                        resources,
-                                        doc,
-                                        clip,
-                                        &self.fonts,
-                                    )?
-                                } else {
-                                    self.text_rasterizer.measure_text(text, gs, &self.fonts)
-                                }
-                            } else {
+                                    PaintSide::Fill,
+                                    doc,
+                                    page_num,
+                                    resources,
+                                )?,
+                                None => false,
+                            }
+                        } else {
+                            false
+                        };
+                        let adv = if pattern_painted {
+                            // Table 106: modes 2 and 6 are "fill, THEN
+                            // stroke". The pattern has just painted the
+                            // fill through the glyph coverage; the stroke
+                            // side is an ordinary colour and still has to
+                            // be drawn. Re-show the same text with the mode
+                            // narrowed to stroke-only. Modes 0 and 4 do not
+                            // stroke and keep the measure-only path.
+                            if matches!(gs.render_mode, 2 | 6) {
+                                let mut stroke_gs = gs.clone();
+                                stroke_gs.render_mode = 1;
                                 self.text_rasterizer.render_text(
                                     pixmap,
                                     text,
                                     transform,
-                                    gs,
+                                    &stroke_gs,
                                     colors.as_ref(),
                                     resources,
                                     doc,
                                     clip,
                                     &self.fonts,
                                 )?
-                            };
-                            let gs_for_apply = gs_stack.current().clone();
-                            if let Some(snap) = cmyk_compose_snap {
-                                self.apply_cmyk_compose_after_paint(
-                                    pixmap,
-                                    &snap,
-                                    &gs_for_apply,
-                                    doc,
-                                    true,
-                                );
+                            } else {
+                                self.text_rasterizer.measure_text(text, gs, &self.fonts)
                             }
-                            if let Some(snap) = overprint_snap {
-                                self.apply_overprint_after_paint(
-                                    pixmap,
-                                    &snap,
-                                    &gs_for_apply,
-                                    doc,
-                                    true,
-                                );
-                            }
-                            if lays_spot {
-                                self.mirror_spot_paint_into_sidecar_with_coverage(
-                                    text_coverage.as_ref(),
-                                    &gs_for_apply,
-                                    true,
-                                );
-                            }
-                            self.lay_text_ink(
-                                ShownText::String(text),
+                        } else {
+                            self.text_rasterizer.render_text(
+                                pixmap,
+                                text,
                                 transform,
-                                &gs_for_apply,
-                                !pattern_painted,
-                                ink_snap.as_deref(),
+                                gs,
+                                colors.as_ref(),
                                 resources,
                                 doc,
                                 clip,
-                            );
-                            if let Some(snap) = smask_snap {
-                                self.apply_smask_after_paint(
-                                    pixmap,
-                                    &snap,
-                                    smask_spot_snap.as_deref(),
-                                    &gs_for_apply,
-                                    doc,
-                                    page_num,
-                                    resources,
-                                    base_transform,
-                                )?;
-                            }
-                            adv
-                        } else {
-                            self.text_rasterizer.measure_text(text, gs, &self.fonts)
+                                &self.fonts,
+                            )?
                         };
+                        let gs_for_apply = gs_stack.current().clone();
+                        if let Some(snap) = cmyk_compose_snap {
+                            self.apply_cmyk_compose_after_paint(
+                                pixmap,
+                                &snap,
+                                &gs_for_apply,
+                                doc,
+                                true,
+                            );
+                        }
+                        if let Some(snap) = overprint_snap {
+                            self.apply_overprint_after_paint(
+                                pixmap,
+                                &snap,
+                                &gs_for_apply,
+                                doc,
+                                true,
+                            );
+                        }
+                        if lays_spot {
+                            self.mirror_spot_paint_into_sidecar_with_coverage(
+                                text_coverage.as_ref(),
+                                ink_snap.as_deref(),
+                                &gs_for_apply,
+                                true,
+                            );
+                        }
+                        self.lay_text_ink(
+                            ShownText::String(text),
+                            transform,
+                            &gs_for_apply,
+                            !pattern_painted,
+                            ink_snap.as_deref(),
+                            resources,
+                            doc,
+                            clip,
+                        );
+                        if let Some(snap) = smask_snap {
+                            self.apply_smask_after_paint(
+                                pixmap,
+                                &snap,
+                                smask_spot_snap.as_deref(),
+                                &gs_for_apply,
+                                doc,
+                                page_num,
+                                resources,
+                                base_transform,
+                            )?;
+                        }
+                        adv
+                    } else {
+                        self.text_rasterizer.measure_text(text, gs, &self.fonts)
+                    };
 
-                        // The rasterizer returns a scalar magnitude along the
-                        // active writing axis. advance_text_matrix routes it
-                        // to x (WMode 0) or y (WMode 1), keeping the axis
-                        // swap in exactly one place.
-                        gs_stack.current_mut().advance_text_matrix(advance);
-                    }
+                    // The rasterizer returns a scalar magnitude along the
+                    // active writing axis. advance_text_matrix routes it
+                    // to x (WMode 0) or y (WMode 1), keeping the axis
+                    // swap in exactly one place.
+                    gs_stack.current_mut().advance_text_matrix(advance);
                 },
 
                 // XObject (images) — suppressed when inside an excluded OCG layer
@@ -4596,6 +4585,7 @@ impl PageRenderer {
                         if lays_spot && !in_pattern {
                             self.mirror_spot_paint_into_sidecar_with_coverage(
                                 image_coverage.as_ref(),
+                                ink_snap.as_deref(),
                                 &gs_clone,
                                 true,
                             );
@@ -4672,6 +4662,7 @@ impl PageRenderer {
                                     );
                                     self.mirror_spot_paint_into_sidecar_with_coverage(
                                         coverage.as_ref(),
+                                        Some(snap),
                                         &gs_clone,
                                         true,
                                     );
@@ -4715,57 +4706,49 @@ impl PageRenderer {
 
                 // Text positioning
                 Operator::Td { tx, ty } => {
-                    if in_text_object {
-                        let gs = gs_stack.current_mut();
-                        let translation = Matrix::translation(*tx, *ty);
-                        gs.text_line_matrix = translation.multiply(&gs.text_line_matrix);
-                        gs.text_matrix = gs.text_line_matrix;
-                        log::debug!("Td: [{}, {}], text_matrix now: {:?}", tx, ty, gs.text_matrix);
-                    }
+                    let gs = gs_stack.current_mut();
+                    let translation = Matrix::translation(*tx, *ty);
+                    gs.text_line_matrix = translation.multiply(&gs.text_line_matrix);
+                    gs.text_matrix = gs.text_line_matrix;
+                    log::debug!("Td: [{}, {}], text_matrix now: {:?}", tx, ty, gs.text_matrix);
                 },
                 Operator::TD { tx, ty } => {
-                    if in_text_object {
-                        let gs = gs_stack.current_mut();
-                        gs.leading = -(*ty);
-                        let translation = Matrix::translation(*tx, *ty);
-                        gs.text_line_matrix = translation.multiply(&gs.text_line_matrix);
-                        gs.text_matrix = gs.text_line_matrix;
-                        log::debug!("TD: [{}, {}], text_matrix now: {:?}", tx, ty, gs.text_matrix);
-                    }
+                    let gs = gs_stack.current_mut();
+                    gs.leading = -(*ty);
+                    let translation = Matrix::translation(*tx, *ty);
+                    gs.text_line_matrix = translation.multiply(&gs.text_line_matrix);
+                    gs.text_matrix = gs.text_line_matrix;
+                    log::debug!("TD: [{}, {}], text_matrix now: {:?}", tx, ty, gs.text_matrix);
                 },
                 Operator::Tm { a, b, c, d, e, f } => {
-                    if in_text_object {
-                        let gs = gs_stack.current_mut();
-                        gs.text_matrix = Matrix {
-                            a: *a,
-                            b: *b,
-                            c: *c,
-                            d: *d,
-                            e: *e,
-                            f: *f,
-                        };
-                        gs.text_line_matrix = gs.text_matrix;
-                        log::debug!(
-                            "Tm: [{}, {}, {}, {}, {}, {}], text_matrix now: {:?}",
-                            a,
-                            b,
-                            c,
-                            d,
-                            e,
-                            f,
-                            gs.text_matrix
-                        );
-                    }
+                    let gs = gs_stack.current_mut();
+                    gs.text_matrix = Matrix {
+                        a: *a,
+                        b: *b,
+                        c: *c,
+                        d: *d,
+                        e: *e,
+                        f: *f,
+                    };
+                    gs.text_line_matrix = gs.text_matrix;
+                    log::debug!(
+                        "Tm: [{}, {}, {}, {}, {}, {}], text_matrix now: {:?}",
+                        a,
+                        b,
+                        c,
+                        d,
+                        e,
+                        f,
+                        gs.text_matrix
+                    );
                 },
                 Operator::TStar => {
-                    if in_text_object {
-                        let gs = gs_stack.current_mut();
-                        let leading = gs.leading;
-                        let translation = Matrix::translation(0.0, -leading);
-                        gs.text_line_matrix = translation.multiply(&gs.text_line_matrix);
-                        gs.text_matrix = gs.text_line_matrix;
-                        log::debug!("T*: text_matrix now: {:?}", gs.text_matrix);
-                    }
+                    let gs = gs_stack.current_mut();
+                    let leading = gs.leading;
+                    let translation = Matrix::translation(0.0, -leading);
+                    gs.text_line_matrix = translation.multiply(&gs.text_line_matrix);
+                    gs.text_matrix = gs.text_line_matrix;
+                    log::debug!("T*: text_matrix now: {:?}", gs.text_matrix);
                 },
                 Operator::Tf { font, size } => {
                     // Cache the font's writing mode on the graphics state so
@@ -4916,6 +4899,7 @@ impl PageRenderer {
                         if lays_spot {
                             self.mirror_spot_paint_into_sidecar_with_coverage(
                                 shading_coverage.as_ref(),
+                                ink_snap.as_deref(),
                                 &gs_clone,
                                 true,
                             );
@@ -5069,6 +5053,7 @@ impl PageRenderer {
             Some(d) => d,
             None => return Ok(string_advance),
         };
+        let font_dict = &*crate::fonts::font_dict::type3_with_numbers_in_place(font_dict, doc);
 
         // Glyph-space → text-space FontMatrix (default 1/1000 em, Type 1-like).
         let font_matrix = type3_font_matrix(font_dict);
@@ -5291,7 +5276,12 @@ impl PageRenderer {
             let fill_side = !matches!(gs.render_mode, 1 | 5);
             let coverage = Self::extract_alpha_as_coverage(&scratch);
             self.lay_process_ink(Some(&coverage), ink_snap.as_deref(), gs, doc, fill_side);
-            self.mirror_spot_paint_into_sidecar_with_coverage(Some(&coverage), gs, fill_side);
+            self.mirror_spot_paint_into_sidecar_with_coverage(
+                Some(&coverage),
+                ink_snap.as_deref(),
+                gs,
+                fill_side,
+            );
         }
         if let Some(scratch) = stencil_coverage {
             if scratch.data().iter().skip(3).step_by(4).any(|&a| a != 0) {
@@ -6348,24 +6338,7 @@ impl PageRenderer {
         );
 
         if let Some(shader) = gradient {
-            let mut paint = tiny_skia::Paint::default();
-            paint.shader = shader;
-            paint.anti_alias = true;
-            // §11.3.5: `sh` composites with the current blend mode.
-            paint.blend_mode = crate::rendering::pdf_blend_mode_to_skia(&gs.blend_mode);
-
-            // Fill entire pixmap with gradient (clipped by clip_mask)
-            let rect =
-                tiny_skia::Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32)
-                    .unwrap();
-            let path = PathBuilder::from_rect(rect);
-            pixmap.fill_path(
-                &path,
-                &paint,
-                tiny_skia::FillRule::Winding,
-                Transform::identity(),
-                effective_clip,
-            );
+            paint_gradient(pixmap, shader, &gs.blend_mode, effective_clip);
             log::debug!(
                 "Rendered axial gradient from ({:.1},{:.1}) to ({:.1},{:.1}) in shading space",
                 p0.x,
@@ -6511,22 +6484,7 @@ impl PageRenderer {
         );
 
         if let Some(shader) = gradient {
-            let mut paint = tiny_skia::Paint::default();
-            paint.shader = shader;
-            paint.anti_alias = true;
-            // §11.3.5: `sh` composites with the current blend mode.
-            paint.blend_mode = crate::rendering::pdf_blend_mode_to_skia(&gs.blend_mode);
-            let rect =
-                tiny_skia::Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32)
-                    .unwrap();
-            let path = PathBuilder::from_rect(rect);
-            pixmap.fill_path(
-                &path,
-                &paint,
-                tiny_skia::FillRule::Winding,
-                Transform::identity(),
-                clip_mask,
-            );
+            paint_gradient(pixmap, shader, &gs.blend_mode, clip_mask);
             log::debug!(
                 "Rendered radial gradient from ({:.1},{:.1}) r={:.1} to ({:.1},{:.1}) r={:.1}",
                 center0.x,
@@ -7197,13 +7155,16 @@ impl PageRenderer {
         // constant 255 (which premultiplying leaves as it is), so the pixels
         // are those of expanding first; a unit test holds the two equal. The
         // device spaces convert to RGB per component (§8.6.4.2, §8.6.4.3).
+        let page = self
+            .footprint_cap
+            .unwrap_or((pixmap.width(), pixmap.height()));
         let pre_scaled = if mask_obj.is_none()
             && smask_obj.is_none()
             && gs.transfer.is_none()
             && pdf_image.jpx_alpha().is_none()
         {
             let (w, h) = (dynamic_image.width(), dynamic_image.height());
-            downscaled_size(transform, w, h).and_then(|(dst_w, dst_h, fast)| {
+            downscaled_size(transform, (w, h), page).and_then(|(dst_w, dst_h, fast)| {
                 resize_opaque_to_rgba(dynamic_image, dst_w, dst_h)
                     .map(|px| (dst_w, dst_h, px, fast))
             })
@@ -7418,7 +7379,7 @@ impl PageRenderer {
         // significantly lower than that of the output device". Gating this on
         // the flag made a bilevel CCITT scan point-sampled and unreadable —
         // caught by `tests/test_scanned_page_multiply_overlay.rs`.
-        let use_fast = upright_downscale(image_transform);
+        let upright_size = upright_downscaled_size(image_transform, (src_w, src_h), page);
 
         // `tiny_skia::Pixmap` stores **premultiplied** RGBA and
         // `Pixmap::from_vec` takes the bytes verbatim, while the `image` crate
@@ -7449,9 +7410,7 @@ impl PageRenderer {
         } else {
             let mut rgba_raw = rgba_image.into_raw();
             premultiply_rgba_in_place(&mut rgba_raw);
-            if use_fast {
-                let dst_w = ((image_transform.sx * src_w as f32).round() as u32).max(1);
-                let dst_h = ((image_transform.sy * src_h as f32).round() as u32).max(1);
+            if let Some((dst_w, dst_h)) = upright_size {
                 let resized = resize_rgba(&rgba_raw, src_w, src_h, dst_w, dst_h);
                 if let Some(pixels) = resized {
                     // SIMD pre-resize produced the exact output dimensions —
@@ -9168,7 +9127,12 @@ impl PageRenderer {
         if entry("PaintType").and_then(|kind| kind.as_integer()) == Some(2) {
             let coverage = Self::extract_alpha_as_coverage(&drawn);
             self.lay_process_ink(Some(&coverage), Some(&snap), gs, doc, fill_side);
-            self.mirror_spot_paint_into_sidecar_with_coverage(Some(&coverage), gs, fill_side);
+            self.mirror_spot_paint_into_sidecar_with_coverage(
+                Some(&coverage),
+                Some(&snap),
+                gs,
+                fill_side,
+            );
         } else {
             let holds_inks = pattern.as_ref().is_some_and(|(pattern, reference)| {
                 shading.is_none()
@@ -10359,12 +10323,12 @@ impl PageRenderer {
     /// outlines into the text-clip accumulator.
     ///
     /// `accum` is a page-sized scratch pixmap whose alpha channel holds the
-    /// accumulated glyph silhouette for the enclosing `BT`…`ET` block; it is
-    /// created lazily on the first clip-mode show so modes 0–3 never allocate
-    /// it. Glyphs are laid down with [`Self::coverage_only_gs`] (opaque black,
-    /// `SourceOver`), so each show's outlines union with the previous ones in
-    /// place — exactly the "add to the current clip path" semantics of ISO
-    /// 32000-1 §9.4.1. [`Self::coverage_only_gs`] forces fill mode 0 so the
+    /// accumulated glyph silhouette since `BT`; it is created lazily on the
+    /// first clip-mode show so modes 0–3 never allocate it. Glyphs are laid
+    /// down with [`Self::coverage_only_gs`] (opaque black, `SourceOver`), so
+    /// each show's outlines union with the previous ones in place — exactly
+    /// the "add to the current clip path" semantics of ISO 32000-1 §9.4.1.
+    /// [`Self::coverage_only_gs`] forces fill mode 0 so the
     /// glyph bodies rasterise opaquely even when the visible mode is 7
     /// (clip-only) or 3 (invisible), which the rasteriser paints transparent.
     /// The inherited clip is intentionally *not* applied here; the final `ET`
@@ -10538,7 +10502,7 @@ impl PageRenderer {
         if cmyk.is_none() && spots.is_empty() {
             self.warn_of_an_unread_output_profile(doc);
         }
-        self.lay_other_spots(every, coverage, gs, fill_side);
+        self.lay_other_spots(every, coverage, backdrop, gs, fill_side);
         self.lay_ink(ink, coverage, backdrop, gs, fill_side);
     }
 
@@ -10564,7 +10528,7 @@ impl PageRenderer {
         for (px, covered) in coverage.marked_pixels() {
             let plane = &mut process[px];
             let opacity = f32::from(covered) / 255.0 * alpha;
-            let under = backdrop.map_or(255, |shown| shown[px * 4 + 3]);
+            let under = alpha_at(backdrop, px);
             let mut source = [0.0; PROCESS_LANES];
             for ((source, tint), &below) in source.iter_mut().zip(ink).zip(&*plane) {
                 *source = tint.unwrap_or(f32::from(below) / 255.0);
@@ -10643,7 +10607,7 @@ impl PageRenderer {
         unnamed.fill_spot_inks.clear();
         unnamed.stroke_spot_inks.clear();
         let coverage = Self::extract_alpha_as_coverage(drawn);
-        self.lay_other_spots(None, &coverage, &unnamed, fill_side);
+        self.lay_other_spots(None, &coverage, Some(backdrop), &unnamed, fill_side);
     }
 
     /// Lay what a paint gives the spot inks its colour does not name: `every`
@@ -10653,10 +10617,10 @@ impl PageRenderer {
         &mut self,
         every: Option<f32>,
         coverage: &Coverage,
+        backdrop: Option<&[u8]>,
         gs: &GraphicsState,
         fill_side: bool,
     ) {
-        use crate::rendering::sidecar::{separable_blend, BlendModeClass, SpotBlendDispatch};
         let (named, alpha, is_overprinted) = if fill_side {
             (&gs.fill_spot_inks, gs.fill_alpha, gs.fill_overprint)
         } else {
@@ -10666,10 +10630,7 @@ impl PageRenderer {
             return;
         };
         let keeps_backdrop = is_overprinted && every.is_none();
-        let mode = match BlendModeClass::from_name(&gs.blend_mode).spot_dispatch() {
-            SpotBlendDispatch::UseRequested => gs.blend_mode.as_str(),
-            SpotBlendDispatch::SubstituteNormal => "Normal",
-        };
+        let mode = spot_blend_mode(&gs.blend_mode);
         if keeps_backdrop && mode == "Normal" {
             return;
         }
@@ -10684,10 +10645,8 @@ impl PageRenderer {
             for (px, covered) in coverage.marked_pixels() {
                 let under = f32::from(plane[px]) / 255.0;
                 let tint = every.unwrap_or(if keeps_backdrop { under } else { 0.0 });
-                let blended = 1.0 - separable_blend(mode, 1.0 - under, 1.0 - tint);
                 let opacity = f32::from(covered) / 255.0 * alpha;
-                let mixed = under + opacity * (blended - under);
-                plane[px] = (mixed.clamp(0.0, 1.0) * 255.0).round() as u8;
+                composite_spot(&mut plane[px], tint, opacity, mode, alpha_at(backdrop, px));
             }
         }
     }
@@ -10734,7 +10693,12 @@ impl PageRenderer {
         }
         for (coverage, fill_side) in [(&fill, true), (&stroke, false)] {
             self.lay_process_ink(coverage.as_ref(), backdrop, gs, doc, fill_side);
-            self.mirror_spot_paint_into_sidecar_with_coverage(coverage.as_ref(), gs, fill_side);
+            self.mirror_spot_paint_into_sidecar_with_coverage(
+                coverage.as_ref(),
+                backdrop,
+                gs,
+                fill_side,
+            );
         }
     }
 
@@ -10915,22 +10879,15 @@ impl PageRenderer {
             }
             composite_ink(plane, ink, opacity(covered), &gs.blend_mode, before[px * 4 + 3]);
         }
-        use crate::rendering::sidecar::{separable_blend, BlendModeClass, SpotBlendDispatch};
-        let mode = match BlendModeClass::from_name(&gs.blend_mode).spot_dispatch() {
-            SpotBlendDispatch::UseRequested => gs.blend_mode.as_str(),
-            SpotBlendDispatch::SubstituteNormal => "Normal",
-        };
+        let mode = spot_blend_mode(&gs.blend_mode);
         for lane in PROCESS_LANES..planes.len() {
             let Some(plane) = sidecar.spot_plane_mut(lane - PROCESS_LANES) else {
                 continue;
             };
             for (at, px, covered) in marks() {
-                let under = f32::from(plane[px]) / 255.0;
                 let unsourced = if is_overprinted { plane[px] } else { 0 };
                 let own = f32::from(tint(lane, at).unwrap_or(unsourced)) / 255.0;
-                let blended = 1.0 - separable_blend(mode, 1.0 - under, 1.0 - own);
-                let mixed = under + opacity(covered) * (blended - under);
-                plane[px] = (mixed.clamp(0.0, 1.0) * 255.0).round() as u8;
+                composite_spot(&mut plane[px], own, opacity(covered), mode, before[px * 4 + 3]);
             }
         }
     }
@@ -12153,20 +12110,9 @@ impl PageRenderer {
     /// 1. Classify the requested `gs.blend_mode` via
     ///    [`BlendModeClass::from_name`]. The §11.6.3 unknown-name
     ///    fallback keeps unrecognised modes on the /Normal path.
-    /// 2. Read the spot's per-lane dispatch
-    ///    ([`BlendModeClass::spot_dispatch`]) — for
-    ///    [`SpotBlendDispatch::SubstituteNormal`] the §11.7.4.2 rule
-    ///    forces /Normal on the spot lane regardless of the requested
-    ///    mode.
-    /// 3. Compose the new tint per pixel:
-    ///    `t_r = (1 - α') · t_b + α' · B(t_b, t_s)` where
-    ///    `α' = coverage · gs_alpha`, `t_b` is the backdrop tint,
-    ///    `t_s` is the source tint, and `B(·, ·)` is the dispatched
-    ///    blend function. §11.3.4: the formulas operate on additive
-    ///    components, so a subtractive tint is complemented before the
-    ///    function and the result complemented back (otherwise Multiply
-    ///    and Screen, Darken and Lighten, ColorDodge and ColorBurn trade
-    ///    places on ink).
+    /// 2. Take the mode of spot inks ([`spot_blend_mode`]).
+    /// 3. Compose the new tint per pixel ([`composite_spot`]) over what
+    ///    `backdrop` shows, the page before the paint.
     ///
     /// Spot inks active on the source but with no plane in the sidecar
     /// (device does not carry the colorant per §8.6.6.3) are silently
@@ -12179,6 +12125,7 @@ impl PageRenderer {
     fn mirror_spot_paint_into_sidecar_with_coverage(
         &mut self,
         coverage: Option<&Coverage>,
+        backdrop: Option<&[u8]>,
         gs: &GraphicsState,
         fill_side: bool,
     ) {
@@ -12197,17 +12144,7 @@ impl PageRenderer {
             gs.stroke_alpha
         };
 
-        // §11.7.4.2 dispatch: classify the requested BM once.
-        let class = crate::rendering::sidecar::BlendModeClass::from_name(&gs.blend_mode);
-        // Per §11.7.4.2 the spot lane either uses the requested BM
-        // unchanged, or substitutes /Normal. SubstituteNormal returns
-        // "Normal" so the separable_blend helper takes the c_s path
-        // identically.
-        let effective_bm: &str = match class.spot_dispatch() {
-            crate::rendering::sidecar::SpotBlendDispatch::UseRequested => gs.blend_mode.as_str(),
-            crate::rendering::sidecar::SpotBlendDispatch::SubstituteNormal => "Normal",
-        };
-
+        let mode = spot_blend_mode(&gs.blend_mode);
         let sidecar = match self.cmyk_sidecar.as_mut() {
             Some(s) => s,
             None => return,
@@ -12229,20 +12166,8 @@ impl PageRenderer {
             debug_assert_eq!(plane.len(), coverage.len());
 
             for (px, cov) in coverage.marked_pixels() {
-                // Effective coverage·alpha — §11.3.3's α_s.
-                let alpha = (cov as f32 / 255.0) * gs_alpha;
-                let alpha = alpha.clamp(0.0, 1.0);
-                let t_b = plane[px] as f32 / 255.0;
-                // §11.3.4: a subtractive component is complemented before
-                // the blend function and the result complemented back.
-                let blended = 1.0
-                    - crate::rendering::sidecar::separable_blend(
-                        effective_bm,
-                        1.0 - t_b,
-                        1.0 - c_s,
-                    );
-                let t_r = (1.0 - alpha) * t_b + alpha * blended;
-                plane[px] = (t_r.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let opacity = f32::from(cov) / 255.0 * gs_alpha;
+                composite_spot(&mut plane[px], c_s, opacity, mode, alpha_at(backdrop, px));
             }
         }
     }
@@ -14325,21 +14250,17 @@ enum PatternShape<'a> {
 /// `(x0, y0, x1, y1)` with the maxima exclusive. `None` when nothing is
 /// covered at all.
 fn mask_coverage_bounds(mask: &tiny_skia::Mask, width: u32) -> Option<(f32, f32, f32, f32)> {
-    let data = mask.data();
-    if width == 0 {
-        return None;
-    }
-    let w = width as usize;
-    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
-    for (i, &v) in data.iter().enumerate() {
-        if v == 0 {
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+    let rows = mask.data().chunks_exact((width as usize).max(1));
+    for (y, row) in rows.enumerate() {
+        let Some(first) = row.iter().position(|&v| v != 0) else {
             continue;
-        }
-        let (x, y) = (i % w, i / w);
-        x0 = x0.min(x);
+        };
+        let last = row.iter().rposition(|&v| v != 0).unwrap_or(first);
+        x0 = x0.min(first);
+        x1 = x1.max(last + 1);
         y0 = y0.min(y);
-        x1 = x1.max(x + 1);
-        y1 = y1.max(y + 1);
+        y1 = y + 1;
     }
     if x0 == usize::MAX {
         return None;
@@ -14469,11 +14390,23 @@ fn shading_gradient_stops(
 }
 
 /// The resolved `(position, RGBA)` stops. A single stop is the colour at every
-/// point, and is spread over the whole domain; none gives None.
+/// point, and is spread over the whole domain; none gives None. Table 80: "If
+/// the value returned by the function for a given colour component is out of
+/// range, it shall be adjusted to the nearest valid value", and a value that
+/// is no number is 0.
 fn shading_ramp(
     resolved: Option<Vec<(f32, (f32, f32, f32, f32))>>,
 ) -> Option<Vec<(f32, (f32, f32, f32, f32))>> {
     let mut stops = resolved?;
+    for (_, (r, g, b, a)) in &mut stops {
+        for component in [r, g, b, a] {
+            *component = if component.is_nan() {
+                0.0
+            } else {
+                component.clamp(0.0, 1.0)
+            };
+        }
+    }
     if let [(_, colour)] = stops.as_slice() {
         let colour = *colour;
         stops = vec![(0.0, colour), (1.0, colour)];
@@ -14498,9 +14431,97 @@ fn shading_unpainted_reason(
     }
 }
 
+/// Paint `pixmap` with a gradient (§11.3.5: in the current blend mode) where
+/// `clip` lets it through. The shader works out every pixel it is given, so
+/// it is given the clip's own extent and not the page.
+fn paint_gradient(
+    pixmap: &mut Pixmap,
+    shader: tiny_skia::Shader<'_>,
+    blend_mode: &str,
+    clip: Option<&tiny_skia::Mask>,
+) {
+    let extent = match clip {
+        Some(clip) => mask_coverage_bounds(clip, pixmap.width()),
+        None => Some((0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32)),
+    };
+    let Some(rect) = extent.and_then(|(x0, y0, x1, y1)| tiny_skia::Rect::from_ltrb(x0, y0, x1, y1))
+    else {
+        return;
+    };
+    crate::work::add(crate::work::Work::GradientPixels, (rect.width() * rect.height()) as usize);
+    let paint = tiny_skia::Paint {
+        shader,
+        anti_alias: true,
+        blend_mode: crate::rendering::pdf_blend_mode_to_skia(blend_mode),
+        ..Default::default()
+    };
+    pixmap.fill_path(
+        &PathBuilder::from_rect(rect),
+        &paint,
+        tiny_skia::FillRule::Winding,
+        Transform::identity(),
+        clip,
+    );
+}
+
+/// How far a colour of a ramp may lie from the straight line between the
+/// stops kept around it: an eighth of a step of an 8-bit colour component.
+const STOP_TOLERANCE: f32 = 1.0 / 2048.0;
+
+/// The stops of `ramp` that a gradient needs: a stop on the straight line
+/// between its neighbours says nothing the shader would not work out, and the
+/// shader looks through all the stops at every pixel. Two stops at one place,
+/// a hard edge, are both kept.
+fn needed_stops(ramp: Vec<(f32, (f32, f32, f32, f32))>) -> Vec<(f32, (f32, f32, f32, f32))> {
+    let components = |(r, g, b, a): (f32, f32, f32, f32)| [r, g, b, a];
+    let any_slope = [(f32::NEG_INFINITY, f32::INFINITY); 4];
+    let Some(&first) = ramp.first() else {
+        return ramp;
+    };
+    let mut needed = vec![first];
+    // The line runs from `start`, and to `end` once it has met a stop.
+    // `slopes` are, for each component, those that pass every stop met within
+    // tolerance.
+    let (mut start, mut end, mut slopes) = (first, None, any_slope);
+    for &stop in &ramp[1..] {
+        loop {
+            let run = stop.0 - start.0;
+            let (from, to) = (components(start.1), components(stop.1));
+            let is_on_the_line = run > 0.0
+                && (0..4).all(|k| {
+                    let slope = (to[k] - from[k]) / run;
+                    slopes[k].0 <= slope && slope <= slopes[k].1
+                });
+            if is_on_the_line {
+                for (k, (least, most)) in slopes.iter_mut().enumerate() {
+                    *least = least.max((to[k] - STOP_TOLERANCE - from[k]) / run);
+                    *most = most.min((to[k] + STOP_TOLERANCE - from[k]) / run);
+                }
+                end = Some(stop);
+                break;
+            }
+            // The next line starts where this one ends, and is tried for
+            // `stop` in turn. One that has met no stop is given up: `stop`
+            // stands where it starts.
+            let met = end.take();
+            start = met.unwrap_or(stop);
+            slopes = any_slope;
+            needed.push(start);
+            if met.is_none() {
+                break;
+            }
+        }
+    }
+    needed.extend(end);
+    needed
+}
+
 /// `ramp` as tiny-skia gradient stops.
 fn shading_stops(ramp: Vec<(f32, (f32, f32, f32, f32))>) -> Vec<tiny_skia::GradientStop> {
-    ramp.into_iter()
+    let needed = needed_stops(ramp);
+    crate::work::add(crate::work::Work::GradientStops, needed.len());
+    needed
+        .into_iter()
         .map(|(t, (r, g, b, a))| {
             tiny_skia::GradientStop::new(
                 t,
@@ -15181,14 +15202,35 @@ fn upright_downscale(image_transform: Transform) -> bool {
         && (image_transform.sx < 0.9 || image_transform.sy < 0.9)
 }
 
+/// The size an image is scaled to is bounded by this many times the pixels of
+/// the page, or by the samples of the image where it has more.
+const MAX_PAGES_OF_AN_IMAGE: u64 = 4;
+
+/// The size on the page of a `w`×`h` image drawn under `image_transform` (see
+/// [`upright_downscale`]), if it is scaled to exactly that before the blit.
+/// `page` is the size of the page.
+fn upright_downscaled_size(
+    image_transform: Transform,
+    (w, h): (u32, u32),
+    page: (u32, u32),
+) -> Option<(u32, u32)> {
+    let side = |scale: f32, samples: u32| ((scale * samples as f32).round() as u32).max(1);
+    let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+    let size = (side(image_transform.sx, w), side(image_transform.sy, h));
+    let most = area((w, h)).max(MAX_PAGES_OF_AN_IMAGE * area(page));
+    (upright_downscale(image_transform) && area(size) <= most).then_some(size)
+}
+
 /// The size a `w`×`h` image drawn under `transform` is scaled down to before
 /// it is blitted, and whether that is the upright case, or `None` where it
 /// is blitted at its own size: the choice the blit makes.
-fn downscaled_size(transform: Transform, w: u32, h: u32) -> Option<(u32, u32, bool)> {
+fn downscaled_size(
+    transform: Transform,
+    (w, h): (u32, u32),
+    page: (u32, u32),
+) -> Option<(u32, u32, bool)> {
     let image_transform = image_unit_square_transform(transform, w, h);
-    if upright_downscale(image_transform) {
-        let dst_w = ((image_transform.sx * w as f32).round() as u32).max(1);
-        let dst_h = ((image_transform.sy * h as f32).round() as u32).max(1);
+    if let Some((dst_w, dst_h)) = upright_downscaled_size(image_transform, (w, h), page) {
         return Some((dst_w, dst_h, true));
     }
     turned_downscale_target(transform, w, h).map(|(dst_w, dst_h)| (dst_w, dst_h, false))
@@ -15293,6 +15335,7 @@ pub(crate) fn degenerate_clip_path(builder: &PathBuilder) -> Option<tiny_skia::P
 /// tiny_skia's built-in `encode_png`, which defaults to flate2 level 6 and is
 /// 3–5× slower on typical page images.
 fn encode_png(pixmap: &Pixmap) -> Result<Vec<u8>> {
+    crate::work::add(crate::work::Work::PngsEncoded, 1);
     let w = pixmap.width();
     let h = pixmap.height();
 
@@ -15558,14 +15601,15 @@ thread_local! {
     static BLIT_SOURCE_PIXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The size a turned, sheared or mirrored image of `src_w` × `src_h` samples
-/// is averaged down to before its blit: per axis the device length of the
-/// unit square's edge under the paint's `transform` (§8.9.5.2: x along the
-/// image's width, y along its height, whichever way the page turns them),
-/// never more than the image has. The page does not cap it: a turned
-/// image's width may run down the page, and an image partly off the page
-/// keeps the detail of the part on it. `None` when neither axis shrinks by
-/// more than a tenth, where a second resample is not worth its cost.
+/// The size a turned, sheared or mirrored image of `src_w` × `src_h` samples,
+/// or an upright one enlarged far along one side, is averaged down to before
+/// its blit: per axis the device length of the unit square's edge under the
+/// paint's `transform` (§8.9.5.2: x along the image's width, y along its
+/// height, whichever way the page turns them), never more than the image has.
+/// The page does not cap it: a turned image's width may run down the page, and
+/// an image partly off the page keeps the detail of the part on it. `None` when
+/// neither axis shrinks by more than a tenth, where a second resample is not
+/// worth its cost.
 fn turned_downscale_target(transform: Transform, src_w: u32, src_h: u32) -> Option<(u32, u32)> {
     let edge = |a: f32, b: f32, src: u32| -> Option<u32> {
         let len = a.hypot(b);
@@ -17979,9 +18023,10 @@ pub(crate) fn fit_scale_to_budget(page_w: f32, page_h: f32, scale: f32, budget: 
 /// paints see it. The group's colour is already in its pixmap; where a paint
 /// left no ink in the group's sidecar (text, an image, a shading), the ink is
 /// the pixmap's colour separated ([`backdrop_ink`]). Spot lanes, which only
-/// ink paints write, are composited Normal or by a separable mode on their
-/// complements. With `is_ink_complete` every paint has laid its ink, and the
-/// sidecars are read as they are.
+/// ink paints write, are composited on their complements by a separable mode
+/// that preserves white, and Normal in place of any other (§11.7.4.2). With
+/// `is_ink_complete` every paint has laid its ink, and the sidecars are read as
+/// they are.
 #[allow(clippy::too_many_arguments)]
 fn fold_cmyk_group_ink(
     group: &CmykSidecar,
@@ -18007,7 +18052,7 @@ fn fold_cmyk_group_ink(
     let opacity = composite_alpha.clamp(0.0, 1.0);
     let n = (dims.0 as usize) * (dims.1 as usize);
     let (src_px, dst_px) = (group_pixmap.data(), parent_pixmap.data());
-    let separable = crate::rendering::pdf_blend_mode_is_nonseparable(blend_mode).is_none();
+    let spot_mode = spot_blend_mode(blend_mode);
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let ink_at = |ink: &[u8], shown: &[u8]| {
         if is_ink_complete {
@@ -18054,15 +18099,9 @@ fn fold_cmyk_group_ink(
                 continue;
             }
             let a_s = a_group as f32 / 255.0 * opacity;
-            // The group's tint as it shows, and the parent's under it.
+            // The group's tint as it shows.
             let s = (src[px] as f32 / a_group as f32).clamp(0.0, 1.0);
-            let d = dst[px] as f32 / 255.0;
-            let mixed = if separable {
-                1.0 - crate::rendering::sidecar::separable_blend(blend_mode, 1.0 - d, 1.0 - s)
-            } else {
-                s
-            };
-            dst[px] = q((1.0 - a_s) * d + a_s * mixed);
+            composite_spot(&mut dst[px], s, a_s, spot_mode, dst_px[px * 4 + 3]);
         }
     }
 }
@@ -18170,6 +18209,37 @@ fn composite_ink(plane: &mut [u8], ink: [f32; 4], opacity: f32, mode: &str, unde
         let mixed = opacity * source + (1.0 - opacity) * below;
         *tint = (mixed.clamp(0.0, 1.0) * 255.0).round() as u8;
     }
+}
+
+/// The mode by which spot inks are blended where `blend_mode` is asked for:
+/// itself if it is separable and preserves white, or else Normal (§11.7.4.2).
+fn spot_blend_mode(blend_mode: &str) -> &str {
+    use crate::rendering::sidecar::{BlendModeClass, SpotBlendDispatch};
+    match BlendModeClass::from_name(blend_mode).spot_dispatch() {
+        SpotBlendDispatch::UseRequested => blend_mode,
+        SpotBlendDispatch::SubstituteNormal => "Normal",
+    }
+}
+
+/// Composite the tint `ink` at `opacity` over `plane`, the spot ink of one
+/// pixel, as [`composite_ink`] does the process inks. Tints are complemented
+/// for the blend function (§11.3.4).
+fn composite_spot(plane: &mut u8, ink: f32, opacity: f32, mode: &str, under: u8) {
+    let below = f32::from(*plane) / 255.0;
+    let mut source = ink;
+    if mode != "Normal" && under > 0 {
+        let has_backdrop = f32::from(under) / 255.0;
+        let shown = (below / has_backdrop).min(1.0);
+        let blended = crate::rendering::sidecar::separable_blend(mode, 1.0 - shown, 1.0 - ink);
+        source += has_backdrop * (1.0 - blended - ink);
+    }
+    let mixed = opacity * source + (1.0 - opacity) * below;
+    *plane = (mixed.clamp(0.0, 1.0) * 255.0).round() as u8;
+}
+
+/// The alpha of the pixel `px` of `backdrop`; opaque where none was kept.
+fn alpha_at(backdrop: Option<&[u8]>, px: usize) -> u8 {
+    backdrop.map_or(255, |shown| shown[px * 4 + 3])
 }
 
 /// How much of each pixel of the page a paint covers, 0 to 255. Most paints
@@ -18398,3 +18468,7 @@ mod knockout_pass_tests;
 #[cfg(test)]
 #[path = "_tests/page_renderer__axial_slab_tests.rs"]
 mod axial_slab_tests;
+
+#[cfg(test)]
+#[path = "_tests/page_renderer__no_installed_font_tests.rs"]
+mod no_installed_font_tests;

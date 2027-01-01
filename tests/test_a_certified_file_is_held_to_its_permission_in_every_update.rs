@@ -568,4 +568,17 @@ fn test_a_signature_over_bars_a_value_or_a_turned_page_is_not_called_intact() {
         Verdict::Unknown,
         "over text the turn makes upright"
     );
+    // The top of a letter slanted so far stands beside its box, at 76 to 85.
+    let slanted = |slant: u8| format!("BT /F1 12 Tf 1 0 {slant} 1 40 100 Tm (H) Tj ET");
+    assert_eq!(verdict_of(&slanted(3), "", "[60 104 90 112]"), Verdict::Unknown, "over its top");
+    assert_eq!(verdict_of(&slanted(0), "", "[60 104 90 112]"), Verdict::Intact, "beside it");
+    // A letter of negative size hangs from its line, its top to the left.
+    let hanging = "BT /F1 -12 Tf 1 0 3 1 100 100 Tm (H) Tj ET";
+    assert_eq!(verdict_of(hanging, "", "[50 86 75 98]"), Verdict::Unknown, "over its top");
+    let turned = "BT /F1 12 Tf -1 0 -3 -1 150 100 Tm (H) Tj ET";
+    assert_eq!(
+        verdict_of(turned, "/Rotate 180", "[102 86 120 98]"),
+        Verdict::Unknown,
+        "over its top on a page read upside down"
+    );
 }

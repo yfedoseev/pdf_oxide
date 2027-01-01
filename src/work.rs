@@ -54,7 +54,8 @@ pub enum Work {
     /// Obstacles the column search reads to pivot a candidate and to split
     /// it.
     CoverObstacleReads,
-    /// Candidates the column search examines.
+    /// Boxes the column search examines: with an index, not one whose answer
+    /// it still has.
     CoverCandidates,
     /// Path points transformed to page space to bound a possible clip.
     ClipPointTransforms,
@@ -173,6 +174,10 @@ pub enum Work {
     RenderFaceParses,
     /// Shaper fonts built by the renderer to shape a run.
     ShaperFontsBuilt,
+    /// Shaping plans made for a face and script.
+    ShapePlansBuilt,
+    /// Characters made from the text of a span.
+    SpanCharsBuilt,
     /// Glyphs filled from their outline onto the page.
     GlyphFills,
     /// Page-sized buffers made to draw one glyph.
@@ -193,10 +198,35 @@ pub enum Work {
     /// Runs read to tell whether a strip of runs beside a gutter is a group
     /// of a table's figures (the strip's runs and the runs on its rows).
     StripRowRuns,
+    /// Standard-14 fonts set up to read their built-in metrics, and tables of
+    /// all fourteen built for a writer.
+    StandardFontSetups,
+    /// The predefined CMap tables decompressed.
+    PredefinedCmapUnpacks,
+    /// Font dictionaries read into a font.
+    FontDictReads,
+    /// Encoders set up to compress streams.
+    CompressorSetups,
+    /// Indirect objects copied for a caller that asked for one of its own.
+    ObjectCopies,
+    /// Content streams parsed into operators.
+    ContentStreamParses,
+    /// Drawn pages encoded as PNG.
+    PngsEncoded,
+    /// Searches of a page for the separators of its columns.
+    SeparatorSearches,
+    /// Pairs of blocks asked whether one is the strip of labels, or of
+    /// notes, of the other.
+    StripPairs,
+    /// Pixels a gradient shader is asked to work out.
+    GradientPixels,
+    /// Stops given to a gradient shader, which looks through them at every
+    /// pixel.
+    GradientStops,
 }
 
 #[cfg(any(test, feature = "test-support"))]
-const KINDS: usize = 75;
+const KINDS: usize = 88;
 
 #[cfg(any(test, feature = "test-support"))]
 fn slot(w: Work) -> usize {

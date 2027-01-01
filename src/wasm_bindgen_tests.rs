@@ -151,7 +151,7 @@ fn test_close_on_a_built_pdf_is_idempotent() {
 #[wasm_bindgen_test]
 fn test_extract_chars_returns_array() {
     let mut doc = doc_from_text("ABC");
-    let result = doc.extract_chars(0, None, None).unwrap();
+    let result = doc.extract_chars(0, None, None, None).unwrap();
     assert!(js_sys::Array::is_array(&result), "extract_chars should return an array");
     let arr = js_sys::Array::from(&result);
     assert!(arr.length() > 0, "should have at least one char");
@@ -165,7 +165,7 @@ fn test_extract_chars_returns_array() {
 #[wasm_bindgen_test]
 fn test_extract_chars_has_bbox() {
     let mut doc = doc_from_text("X");
-    let result = doc.extract_chars(0, None, None).unwrap();
+    let result = doc.extract_chars(0, None, None, None).unwrap();
     let arr = js_sys::Array::from(&result);
     let first = arr.get(0);
     let bbox = js_sys::Reflect::get(&first, &JsValue::from_str("bbox")).unwrap();
@@ -175,7 +175,7 @@ fn test_extract_chars_has_bbox() {
 #[wasm_bindgen_test]
 fn test_extract_chars_has_font_name() {
     let mut doc = doc_from_text("A");
-    let result = doc.extract_chars(0, None, None).unwrap();
+    let result = doc.extract_chars(0, None, None, None).unwrap();
     let arr = js_sys::Array::from(&result);
     let first = arr.get(0);
     let font = js_sys::Reflect::get(&first, &JsValue::from_str("fontName")).unwrap();
@@ -185,8 +185,27 @@ fn test_extract_chars_has_font_name() {
 #[wasm_bindgen_test]
 fn test_extract_chars_invalid_page() {
     let mut doc = doc_from_text("ABC");
-    let result = doc.extract_chars(999, None, None);
+    let result = doc.extract_chars(999, None, None, None);
     assert!(result.is_err());
+}
+
+#[wasm_bindgen_test]
+fn test_extract_chars_reads_with_or_without_to_unicode() {
+    let mut doc = WasmPdfDocument::new(
+        include_bytes!("../tests/fixtures/to_unicode_one_letter_off.pdf").to_vec(),
+        None,
+    )
+    .unwrap();
+    let mut read = |use_to_unicode| -> String {
+        js_sys::Array::from(&doc.extract_chars(0, None, None, use_to_unicode).unwrap())
+            .iter()
+            .map(|c| js_sys::Reflect::get(&c, &"char".into()).unwrap())
+            .filter_map(|c| c.as_string())
+            .collect()
+    };
+    assert_eq!(read(None), "tbu");
+    assert_eq!(read(Some(true)), "tbu");
+    assert_eq!(read(Some(false)), "sat");
 }
 
 #[wasm_bindgen_test]

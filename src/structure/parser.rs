@@ -3,7 +3,7 @@
 //! Parses StructTreeRoot and StructElem dictionaries according to PDF spec Section 14.7.
 
 use super::types::{StructChild, StructElem, StructObjectKind, StructTreeRoot, StructType};
-use crate::document::PdfDocument;
+use crate::document::{PdfDocument, Resolved};
 use crate::error::Error;
 use crate::object::{Object, ObjectRef};
 use std::collections::{HashMap, HashSet};
@@ -103,25 +103,10 @@ fn decode_pdf_text_string(bytes: &[u8]) -> String {
     crate::text_string::decode_text_string(bytes)
 }
 
-/// Helper function to resolve an object (handles both direct objects and references).
-fn resolve_object(document: &PdfDocument, obj: &Object) -> Result<Object, Error> {
-    match obj {
-        Object::Reference(obj_ref) => document.load_object(*obj_ref),
-        _ => Ok(obj.clone()),
-    }
-}
-
-/// [`resolve_object`] without a copy of an object that is already direct:
-/// a structure element's dictionary is read where it lies, in the `/K` array
-/// that holds it or as loaded once, never copied to be read.
-fn resolve_borrowed<'a>(
-    document: &PdfDocument,
-    obj: &'a Object,
-) -> Result<std::borrow::Cow<'a, Object>, Error> {
-    match obj {
-        Object::Reference(obj_ref) => document.load_object(*obj_ref).map(std::borrow::Cow::Owned),
-        _ => Ok(std::borrow::Cow::Borrowed(obj)),
-    }
+/// `obj` with a reference resolved, read where it lies: a structure tree holds
+/// thousands of small dictionaries, and none is copied to be read.
+fn resolve_object<'a>(document: &PdfDocument, obj: &'a Object) -> Result<Resolved<'a>, Error> {
+    document.resolve_shared(obj)
 }
 
 /// Build a mapping from page object IDs to page indices.
@@ -282,7 +267,7 @@ fn parse_structure_tree_inner(
     if let Some(k_obj) = struct_tree_dict.get("K") {
         let k_obj = resolve_object(document, k_obj)?;
 
-        match k_obj {
+        match &*k_obj {
             Object::Array(arr) => {
                 // Multiple root elements
                 for elem_obj in arr {
@@ -293,7 +278,7 @@ fn parse_structure_tree_inner(
                         return Ok(None);
                     }
                     let mut inherited = top.clone();
-                    if let (Some(scope), Object::Reference(r)) = (top.below.scope, &elem_obj) {
+                    if let (Some(scope), Object::Reference(r)) = (top.below.scope, elem_obj) {
                         match scope.below(r.id) {
                             Some(below) => inherited.below.scope = below,
                             None if scope.leaves_out(document, *r, &page_map) => continue,
@@ -302,7 +287,7 @@ fn parse_structure_tree_inner(
                     }
                     // Record root element IDs before descending so that a back-reference
                     // from any descendant to this root is detectable as a cycle.
-                    if let Object::Reference(obj_ref) = &elem_obj {
+                    if let Object::Reference(obj_ref) = elem_obj {
                         if !visited.insert(obj_ref.id) {
                             log::warn!(
                                 "Cycle in structure tree: root object {} already visited, skipping",
@@ -313,7 +298,7 @@ fn parse_structure_tree_inner(
                     }
                     if let Some(elem) = parse_struct_elem(
                         document,
-                        &elem_obj,
+                        elem_obj,
                         &parse_role_map,
                         &class_map,
                         &page_map,
@@ -424,7 +409,7 @@ impl ContentScope {
         page_map: &HashMap<u32, u32>,
     ) -> bool {
         document
-            .load_object(r)
+            .load_object_shared(r)
             .is_ok_and(|element| self.leaves_out_resolved(document, &element, page_map))
     }
 
@@ -442,18 +427,18 @@ impl ContentScope {
             return false;
         }
         let kids = match element.as_dict().and_then(|d| d.get("K")) {
-            Some(k) => match resolve_borrowed(document, k) {
-                Ok(k) => k.into_owned(),
+            Some(k) => match resolve_object(document, k) {
+                Ok(k) => k,
                 Err(_) => return false,
             },
             None => return true,
         };
-        let kids = match kids {
-            Object::Array(items) => items,
-            other => vec![other],
+        let kids = match &*kids {
+            Object::Array(items) => items.as_slice(),
+            other => std::slice::from_ref(other),
         };
         let mut noted = Vec::new();
-        for kid in &kids {
+        for kid in kids {
             let item = match kid {
                 Object::Reference(k) => {
                     if self.reach.contains(&k.id) {
@@ -508,10 +493,10 @@ fn number_tree_entries(
                 continue;
             }
         }
-        let node = resolve_borrowed(document, &node).ok()?;
+        let node = resolve_object(document, &node).ok()?;
         let node = node.as_dict()?;
         if let Some(nums) = node.get("Nums") {
-            let nums = resolve_borrowed(document, nums).ok()?;
+            let nums = resolve_object(document, nums).ok()?;
             let nums = nums.as_array()?;
             // Each entry held is charged, so a leaf of any length is bounded.
             *budget = budget.checked_sub(nums.len() / 2)?;
@@ -521,7 +506,7 @@ fn number_tree_entries(
             }
         }
         if let Some(kids) = node.get("Kids") {
-            let kids = resolve_borrowed(document, kids).ok()?;
+            let kids = resolve_object(document, kids).ok()?;
             let kids = kids.as_array()?;
             *budget = budget.checked_sub(kids.len())?;
             for kid in kids {
@@ -573,17 +558,13 @@ fn content_stream_keys(document: &PdfDocument, budget: &mut usize) -> Option<Has
 
         /// Open `entry` (a dictionary, or a reference to one), once for a
         /// reference: `None` when it was opened before or cannot be read.
-        fn open<'d>(
-            &mut self,
-            document: &PdfDocument,
-            entry: &'d Object,
-        ) -> Option<std::borrow::Cow<'d, Object>> {
+        fn open<'d>(&mut self, document: &PdfDocument, entry: &'d Object) -> Option<Resolved<'d>> {
             if let Object::Reference(r) = entry {
                 if !self.seen.insert(r.id) {
                     return None;
                 }
             }
-            resolve_borrowed(document, entry).ok()
+            resolve_object(document, entry).ok()
         }
 
         /// Put every value of the dictionary `entry` on the stack.
@@ -656,7 +637,7 @@ fn content_stream_keys(document: &PdfDocument, budget: &mut usize) -> Option<Has
         }
     }
     while let Some(object) = pending.stack.pop() {
-        let Ok(object) = resolve_borrowed(document, &object) else {
+        let Ok(object) = resolve_object(document, &object) else {
             continue;
         };
         let dict = match &*object {
@@ -710,11 +691,11 @@ fn content_scope(
         let page = document.page_object(index).ok()?;
         let page = page.as_dict()?;
         page_keys.extend(page.get("StructParents").and_then(Object::as_integer));
-        let annots = page.get("Annots").map(|a| resolve_borrowed(document, a));
+        let annots = page.get("Annots").map(|a| resolve_object(document, a));
         if let Some(Ok(annots)) = annots {
             for annot in annots.as_array().into_iter().flatten() {
                 budget = budget.checked_sub(1)?;
-                if let Ok(annot) = resolve_borrowed(document, annot) {
+                if let Ok(annot) = resolve_object(document, annot) {
                     page_keys.extend(
                         annot
                             .as_dict()
@@ -765,18 +746,21 @@ fn content_scope(
         // the parent tree's value names it by reference.
         let array = match value {
             Object::Null => continue,
-            Object::Array(items) => std::borrow::Cow::Borrowed(items),
-            Object::Reference(r) => match document.load_object(*r).ok()? {
-                Object::Array(items) => std::borrow::Cow::Owned(items),
-                Object::Null => continue,
-                _ => {
-                    owners.insert(r.id, *r);
-                    continue;
-                },
+            Object::Array(_) => Resolved::Borrowed(value),
+            Object::Reference(r) => {
+                let owner = document.load_object_shared(*r).ok()?;
+                match *owner {
+                    Object::Array(_) => Resolved::Shared(owner),
+                    Object::Null => continue,
+                    _ => {
+                        owners.insert(r.id, *r);
+                        continue;
+                    },
+                }
             },
             _ => return None,
         };
-        for item in array.iter() {
+        for item in array.as_array().into_iter().flatten() {
             match item {
                 Object::Reference(r) => {
                     owners.insert(r.id, *r);
@@ -857,11 +841,11 @@ fn text_in_document_language(
             }
         }
     }
-    let wanted = document
-        .catalog()
-        .ok()
-        .and_then(|c| c.as_dict().and_then(|d| d.get("Lang")).cloned())
-        .map(|l| resolve_object(document, &l))
+    let catalog = document.catalog_shared().ok();
+    let wanted = catalog
+        .as_ref()
+        .and_then(|c| c.as_dict()?.get("Lang"))
+        .map(|l| resolve_object(document, l))
         .transpose()?
         .and_then(|l| l.as_string().map(decode_pdf_text_string))
         .map(|l| l.to_ascii_lowercase());
@@ -1098,7 +1082,7 @@ fn parse_struct_elem(
     #[cfg(test)]
     STRUCT_ELEMS_READ.with(|n| n.set(n.get() + 1));
 
-    let obj = resolve_borrowed(document, obj)?;
+    let obj = resolve_object(document, obj)?;
 
     let dict = match obj.as_dict() {
         Some(d) => d,
@@ -1121,7 +1105,7 @@ fn parse_struct_elem(
                             );
                             return Ok(None);
                         }
-                        match document.load_object(obj_ref) {
+                        match document.load_object_shared(obj_ref) {
                             Ok(resolved) => {
                                 return parse_struct_elem(
                                     document,
@@ -1241,7 +1225,7 @@ fn parse_struct_elem(
     // Classes first, each once and no more than the bound, then /A.
     let mut class_names: Vec<String> = Vec::new();
     if let Some(c) = dict.get("C").and_then(|c| resolve_object(document, c).ok()) {
-        let named: Vec<&str> = match &c {
+        let named: Vec<&str> = match &*c {
             Object::Array(items) => items.iter().filter_map(|i| i.as_name()).collect(),
             other => other.as_name().into_iter().collect(),
         };
@@ -1279,15 +1263,15 @@ fn parse_struct_elem(
         }
     }
     if let Some(a) = dict.get("A").and_then(|a| resolve_object(document, a).ok()) {
-        let objects = match a {
-            Object::Array(items) => items,
-            other => vec![other],
+        let objects = match &*a {
+            Object::Array(items) => items.as_slice(),
+            other => std::slice::from_ref(other),
         };
         for object in objects {
             if matches!(object, Object::Integer(_)) {
                 continue;
             }
-            let Ok(object) = resolve_object(document, &object) else {
+            let Ok(object) = resolve_object(document, object) else {
                 continue;
             };
             if let Some(attrs) = object.as_dict() {
@@ -1320,8 +1304,9 @@ fn parse_struct_elem(
         .get("R")
         .map(|r| resolve_object(document, r))
         .transpose()?
+        .as_deref()
     {
-        Some(Object::Integer(r)) => u32::try_from(r).unwrap_or(0),
+        Some(Object::Integer(r)) => u32::try_from(*r).unwrap_or(0),
         _ => 0,
     };
 
@@ -1344,7 +1329,7 @@ fn parse_struct_elem(
         // Load it here while we still have the reference ID, insert into visited,
         // and short-circuit if it has already been visited.
         if let Object::Reference(r) = k_obj_raw {
-            let k_resolved = match document.load_object(*r) {
+            let k_resolved = match document.load_object_shared(*r) {
                 Ok(obj) => obj,
                 Err(e) => {
                     log::warn!("Failed to load /K reference {}: {}", r.id, e);
@@ -1388,7 +1373,7 @@ fn parse_struct_elem(
                 depth,
             )?;
         } else {
-            let k_obj = resolve_borrowed(document, k_obj_raw)?;
+            let k_obj = resolve_object(document, k_obj_raw)?;
             parse_k_children(
                 document,
                 &k_obj,
@@ -1473,7 +1458,7 @@ fn parse_k_children(
                     }
                 }
 
-                let child_obj = resolve_borrowed(document, child_obj)?;
+                let child_obj = resolve_object(document, child_obj)?;
 
                 match &*child_obj {
                     Object::Integer(_) if below.off_document => {},
@@ -1518,7 +1503,7 @@ fn parse_k_children(
                             continue;
                         }
                         // Resolve indirect reference and try to parse as StructElem
-                        match document.load_object(*obj_ref) {
+                        match document.load_object_shared(*obj_ref) {
                             Ok(resolved) => {
                                 add_dict_child(
                                     document,
@@ -1589,7 +1574,7 @@ fn parse_k_children(
                 return Ok(());
             }
             // Resolve indirect reference and try to parse as StructElem
-            match document.load_object(*obj_ref) {
+            match document.load_object_shared(*obj_ref) {
                 Ok(resolved) => {
                     add_dict_child(
                         document,
@@ -1650,7 +1635,7 @@ thread_local! {
 struct ClassMap<'a> {
     document: &'a PdfDocument,
     root: &'a std::collections::HashMap<String, Object>,
-    classes: std::cell::OnceCell<HashMap<String, Vec<Object>>>,
+    classes: std::cell::OnceCell<HashMap<String, Vec<std::sync::Arc<Object>>>>,
 }
 
 impl<'a> ClassMap<'a> {
@@ -1663,7 +1648,7 @@ impl<'a> ClassMap<'a> {
     }
 
     /// The attribute objects of the class `name`.
-    fn objects_of(&self, name: &str) -> Option<&Vec<Object>> {
+    fn objects_of(&self, name: &str) -> Option<&Vec<std::sync::Arc<Object>>> {
         self.classes
             .get_or_init(|| class_map_of(self.document, self.root))
             .get(name)
@@ -1676,7 +1661,7 @@ impl<'a> ClassMap<'a> {
 fn class_map_of(
     document: &PdfDocument,
     root: &std::collections::HashMap<String, Object>,
-) -> HashMap<String, Vec<Object>> {
+) -> HashMap<String, Vec<std::sync::Arc<Object>>> {
     #[cfg(test)]
     CLASS_MAP_RESOLVES.with(|n| n.set(n.get() + 1));
     let Some(map) = root
@@ -1690,14 +1675,16 @@ fn class_map_of(
     };
     map.iter()
         .filter_map(|(name, class)| {
-            let objects = match resolve_object(document, class).ok()? {
+            let class = resolve_object(document, class).ok()?;
+            let objects = match &*class {
                 Object::Array(items) => items
                     .iter()
                     .filter(|o| !matches!(o, Object::Integer(_)))
                     .take(MAX_CLASS_OBJECTS)
                     .filter_map(|o| resolve_object(document, o).ok())
+                    .map(Resolved::into_shared)
                     .collect(),
-                other => vec![other],
+                _ => vec![class.into_shared()],
             };
             Some((name.clone(), objects))
         })
@@ -1942,7 +1929,7 @@ fn marked_content_id(value: i64) -> Option<u32> {
 /// What the object an OBJR names is: its annotation subtype or XObject
 /// subtype (ISO 32000-1:2008 §12.5.2, §8.8).
 fn object_reference_kind(document: &PdfDocument, target: ObjectRef) -> StructObjectKind {
-    let Ok(obj) = document.load_object(target) else {
+    let Ok(obj) = document.load_object_shared(target) else {
         return StructObjectKind::Other;
     };
     let Some(dict) = obj.as_dict() else {
@@ -1969,7 +1956,7 @@ fn objr_target_other_than_struct_elem(document: &PdfDocument, obj: &Object) -> O
         return None;
     }
     let target = dict.get("Obj")?.as_reference()?;
-    let resolved = document.load_object(target).ok()?;
+    let resolved = document.load_object_shared(target).ok()?;
     let is_struct_elem = resolved.as_dict().is_some_and(|d| {
         d.get("S").is_some() && d.get("Type").and_then(Object::as_name) != Some("Annot")
     });
@@ -2094,7 +2081,7 @@ fn resolve_mcr_scope(
         },
     };
 
-    let stm_obj = match document.load_object(stm_ref) {
+    let stm_obj = match document.load_object_shared(stm_ref) {
         Ok(o) => o,
         Err(e) => {
             log::debug!(
@@ -2108,7 +2095,7 @@ fn resolve_mcr_scope(
     };
 
     // For both streams and dictionaries, locate the dict-half.
-    let stream_dict: &HashMap<String, Object> = match &stm_obj {
+    let stream_dict: &HashMap<String, Object> = match &*stm_obj {
         Object::Stream { dict, .. } => dict,
         Object::Dictionary(d) => d,
         _ => {

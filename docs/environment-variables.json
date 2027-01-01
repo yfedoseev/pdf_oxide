@@ -750,6 +750,7 @@
    "read_by": [
     "php/src/FFI/NativeLibrary.php",
     "scripts/test_check_r_windows_linker.py",
+    "scripts/test_revert_check.py",
     "tests/common/oracles.rs"
    ]
   },

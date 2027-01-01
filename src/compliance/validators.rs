@@ -2,10 +2,11 @@
 //!
 //! This module contains the validation logic for different aspects of PDF/A compliance.
 
+use super::resources::{resolve_dict, ResourceWalk, SharedDict};
 use super::types::{
     ComplianceError, ComplianceWarning, ErrorCode, PdfALevel, ValidationResult, WarningCode,
 };
-use crate::document::PdfDocument;
+use crate::document::{PdfDocument, Resolved};
 use crate::error::Result;
 use crate::object::{Object, ObjectRef};
 use std::collections::HashMap;
@@ -156,25 +157,24 @@ pub fn validate_xmp_metadata(
 /// mapping (ISO 19005-2 §6.2.11.7.2), over every font any resource
 /// dictionary the pages use holds — the page's own or inherited ones, and
 /// those of forms, Type 3 fonts, patterns and annotation appearances.
-pub fn validate_fonts(
+pub(crate) fn validate_fonts(
     document: &PdfDocument,
+    walk: &ResourceWalk,
     level: PdfALevel,
     result: &mut ValidationResult,
 ) -> Result<()> {
-    let walk = super::resources::walk_resources(document);
-    for place in &walk.unreadable {
+    for place in walk.unreadable_resources() {
         result.add_error(unreadable(format!(
             "{place} could not be read; its fonts were not checked"
         )));
     }
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for scope in &walk.scopes {
-        let fonts = match scope.resources.get("Font") {
-            Some(Object::Reference(r)) => document.load_object(*r).ok(),
-            Some(other) => Some(other.clone()),
-            None => None,
+        let Some(fonts) = scope.resources.get("Font") else {
+            continue;
         };
-        let Some(Object::Dictionary(fonts)) = fonts else {
+        let fonts = document.resolve_shared(fonts).ok();
+        let Some(Object::Dictionary(fonts)) = fonts.as_deref() else {
             continue;
         };
         // Sorted by resource name: the dictionary is a `HashMap`, and the
@@ -187,8 +187,8 @@ pub fn validate_fonts(
                     if !seen.insert(r.id) {
                         continue;
                     }
-                    match document.load_object(*r) {
-                        Ok(o) => o,
+                    match document.load_object_shared(*r) {
+                        Ok(font) => Resolved::Shared(font),
                         Err(e) => {
                             result.add_error(unreadable(format!(
                                 "font {name} ({} 0 R, {}) could not be read ({e}); it was not checked",
@@ -198,7 +198,7 @@ pub fn validate_fonts(
                         },
                     }
                 },
-                other => other.clone(),
+                direct => Resolved::Borrowed(direct),
             };
             check_font_embedding(&resolved, document, result, &mut seen)?;
             if level.requires_unicode() {
@@ -309,9 +309,8 @@ pub fn validate_filters(
     // the trailer's /Size, which the file states and may inflate.
     let (mut lzw, mut jpx, mut external) = (Vec::new(), Vec::new(), Vec::new());
     for id in document.every_object_id() {
-        let Ok(Object::Stream { dict, .. }) =
-            document.load_object(crate::object::ObjectRef::new(id, 0))
-        else {
+        let object = document.load_object_shared(crate::object::ObjectRef::new(id, 0));
+        let Ok(Object::Stream { dict, .. }) = object.as_deref() else {
             continue;
         };
         if dict.get("Subtype").and_then(Object::as_name) == Some("Image") {
@@ -500,8 +499,9 @@ fn font_program(
 }
 
 /// Validate color space requirements.
-pub fn validate_colors(
+pub(crate) fn validate_colors(
     document: &PdfDocument,
+    walk: &ResourceWalk,
     _level: PdfALevel,
     result: &mut ValidationResult,
 ) -> Result<()> {
@@ -538,7 +538,7 @@ pub fn validate_colors(
     // A device colour space needs an output intent (ISO 19005-2 §6.2.4.3):
     // every use of one — by operator, name, image, inline image or shading,
     // on a page or inside a form, appearance, pattern or Type 3 glyph.
-    let (uses, unreadable_places) = super::colour_use::colour_uses(document);
+    let (uses, unreadable_places) = super::colour_use::colour_uses(document, walk);
     result.stats.color_spaces_checked = uses.len();
     for place in unreadable_places {
         result.add_error(unreadable(format!(
@@ -854,9 +854,9 @@ pub fn validate_javascript(
     // A JavaScript action wherever one is attached: every owner of an
     // action, and every action its /Next chain reaches (§12.6).
     let page_refs = document.all_page_refs().unwrap_or_default();
-    let load = |r| document.load_object(r).ok();
+    let load = |r| document.load_object_shared(r).ok();
     for owner in crate::actions::action_owners(&catalog_dict, &page_refs, &load) {
-        for trigger in crate::actions::triggers_reaching(&owner.dict, "JavaScript", &load) {
+        for trigger in crate::actions::triggers_reaching(owner.dict(), "JavaScript", &load) {
             result.add_error(
                 ComplianceError::new(
                     ErrorCode::JavaScriptNotAllowed,
@@ -911,18 +911,18 @@ pub fn validate_embedded_files(
             // read here are the catalog's and the pages'.
             let mut anchored: std::collections::HashSet<ObjectRef> =
                 std::collections::HashSet::new();
-            let owners = std::iter::once(Object::Dictionary(catalog_dict.clone())).chain(
-                document
-                    .all_page_refs()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|r| document.load_object(r).ok()),
-            );
-            for owner in owners.collect::<Vec<_>>() {
-                if let Some(af) = owner.as_dict().and_then(|d| d.get("AF")) {
+            let mut anchor = |owner: Option<&HashMap<String, Object>>| -> Result<()> {
+                if let Some(af) = owner.and_then(|d| d.get("AF")) {
                     if let Object::Array(specs) = document.resolve_references(af, 1)? {
                         anchored.extend(specs.iter().filter_map(|s| s.as_reference()));
                     }
+                }
+                Ok(())
+            };
+            anchor(Some(&catalog_dict))?;
+            for page in document.all_page_refs().unwrap_or_default() {
+                if let Ok(page) = document.load_object_shared(page) {
+                    anchor(page.as_dict())?;
                 }
             }
 
@@ -1237,11 +1237,8 @@ pub fn validate_optional_content(
 }
 
 /// The annotation dictionaries of page `page`, each resolved.
-fn page_annotations(
-    document: &PdfDocument,
-    page: usize,
-) -> Result<Vec<std::collections::HashMap<String, Object>>> {
-    let page_obj = document.get_page(page)?;
+fn page_annotations(document: &PdfDocument, page: usize) -> Result<Vec<SharedDict>> {
+    let page_obj = document.page_object(page)?;
     let Some(annots) = page_obj.as_dict().and_then(|d| d.get("Annots")) else {
         return Ok(Vec::new());
     };
@@ -1250,11 +1247,7 @@ fn page_annotations(
     };
     Ok(annots
         .iter()
-        .filter_map(|a| match a {
-            Object::Reference(r) => document.load_object(*r).ok(),
-            other => Some(other.clone()),
-        })
-        .filter_map(|a| a.as_dict().cloned())
+        .filter_map(|annotation| resolve_dict(document, annotation))
         .collect())
 }
 

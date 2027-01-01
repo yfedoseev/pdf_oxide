@@ -183,18 +183,6 @@ fn pdf_minor_version(version: &str) -> Option<u8> {
     }
 }
 
-/// Compress data using Flate/Deflate compression.
-///
-/// Returns compressed bytes suitable for FlateDecode filter.
-fn compress_data(data: &[u8]) -> std::io::Result<Vec<u8>> {
-    use flate2::write::ZlibEncoder;
-    use flate2::Compression;
-
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(data)?;
-    encoder.finish()
-}
-
 /// A page being built.
 pub struct PageBuilder<'a> {
     writer: &'a mut PdfWriter,
@@ -2232,7 +2220,8 @@ impl PdfWriter {
             }
         }
 
-        for (i, page_data) in self.pages.iter().enumerate() {
+        let mut compressor = super::stream_compressor::StreamCompressor::new();
+        for (i, page_data) in self.pages.iter_mut().enumerate() {
             let (page_id, content_id) = page_ids[i];
             let page_ref = ObjectRef::new(page_id, 0);
 
@@ -2245,7 +2234,7 @@ impl PdfWriter {
 
             // Optionally compress the content stream
             let (content_bytes, is_compressed) = if self.config.compress {
-                match compress_data(&raw_content) {
+                match compressor.compress(&raw_content) {
                     Ok(compressed) => (compressed, true),
                     Err(_) => (raw_content, false), // Fall back to uncompressed on error
                 }
@@ -2404,13 +2393,14 @@ impl PdfWriter {
             }
 
             // Build form field objects for this page
-            for (j, field_entry) in page_data.form_fields.iter().enumerate() {
+            let form_fields = std::mem::take(&mut page_data.form_fields);
+            for (j, field_entry) in form_fields.into_iter().enumerate() {
                 let field_id = form_field_ids[i][j];
                 let field_ref = ObjectRef::new(field_id, 0);
                 all_field_refs.push(field_ref);
 
                 // Build merged field/widget dictionary
-                let mut field_dict = field_entry.field_dict.clone();
+                let mut field_dict = field_entry.field_dict;
 
                 // A non-widget parent field is not an annotation: it takes no
                 // `/P` and never enters `/Annots` (Table 30, `pdf.md:5786` —
@@ -2421,14 +2411,14 @@ impl PdfWriter {
                 // when a single widget's contents are merged into the field
                 // dictionary — cannot apply here: a radio group has two or more
                 // widgets by construction.
-                if let Some(kids) = kids_of.get(&j) {
-                    field_dict.insert("Kids".to_string(), Object::Array(kids.clone()));
+                if let Some(kids) = kids_of.remove(&j) {
+                    field_dict.insert("Kids".to_string(), Object::Array(kids));
                     form_field_objects.push((field_id, Object::Dictionary(field_dict)));
                     continue;
                 }
 
                 // Update widget dict with correct page reference
-                let mut widget_dict = field_entry.widget_dict.clone();
+                let mut widget_dict = field_entry.widget_dict;
                 widget_dict.insert("P".to_string(), Object::Reference(page_ref));
 
                 // A widget that is one of several children of a field carries
@@ -2441,15 +2431,15 @@ impl PdfWriter {
                 // `/AP /N` as a state subdictionary keyed by appearance state,
                 // the shape §12.7.4.2.3's EXAMPLE 1 (`pdf.md:29131`) spells out:
                 // `/AP << /N << /Yes 2 0 R /Off 3 0 R >> >>`.
-                if let Some(states) = ap_of.get(&j) {
+                if let Some(states) = ap_of.remove(&j) {
                     let mut ap = HashMap::new();
-                    ap.insert("N".to_string(), Object::Dictionary(states.clone()));
+                    ap.insert("N".to_string(), Object::Dictionary(states));
                     widget_dict.insert("AP".to_string(), Object::Dictionary(ap));
                 }
 
-                if let Some(stream) = single_ap_of.get(&j) {
+                if let Some(stream) = single_ap_of.remove(&j) {
                     let mut ap = HashMap::new();
-                    ap.insert("N".to_string(), stream.clone());
+                    ap.insert("N".to_string(), stream);
                     widget_dict.insert("AP".to_string(), Object::Dictionary(ap));
                 }
 
@@ -3036,13 +3026,14 @@ impl PdfWriter {
         info_entries.push(("Producer", ObjectSerializer::string(&producer_name())));
         let info_obj = ObjectSerializer::dict(info_entries);
 
-        // Every object of the file, in the order it is laid out.
+        // Every object of the file, in the order it is laid out. Each is
+        // moved here from where it was built.
         let mut emitted: Vec<(u32, Object)> = Vec::new();
         // Catalog
-        emitted.push((catalog_id, catalog_obj.clone()));
+        emitted.push((catalog_id, catalog_obj));
 
         // Pages
-        emitted.push((pages_id, pages_obj.clone()));
+        emitted.push((pages_id, pages_obj));
 
         // Font objects (Base-14), in id order: `fonts` is a HashMap by
         // name, and iterating it laid the fonts out differently on every
@@ -3050,8 +3041,8 @@ impl PdfWriter {
         let mut font_refs: Vec<ObjectRef> = self.fonts.values().copied().collect();
         font_refs.sort_unstable_by_key(|r| r.id);
         for font_ref in &font_refs {
-            if let Some(font_obj) = self.objects.get(&font_ref.id) {
-                emitted.push((font_ref.id, font_obj.clone()));
+            if let Some(font_obj) = self.objects.remove(&font_ref.id) {
+                emitted.push((font_ref.id, font_obj));
             }
         }
 
@@ -3059,20 +3050,20 @@ impl PdfWriter {
         // (Type 0, CIDFontType2, FontDescriptor, FontFile2 stream,
         // ToUnicode stream).
         for &id in &embedded_object_ids {
-            if let Some(obj) = self.objects.get(&id) {
-                emitted.push((id, obj.clone()));
+            if let Some(obj) = self.objects.remove(&id) {
+                emitted.push((id, obj));
             }
         }
 
         // Page and content objects
-        for (obj_id, obj, _) in &page_objects {
-            emitted.push((*obj_id, obj.clone()));
-        }
+        emitted.extend(page_objects.into_iter().map(|(id, object, _)| (id, object)));
 
         // Image XObject streams (from HTML <img> / add_element Image).
-        for (obj_id, obj, _) in &image_objects {
-            emitted.push((*obj_id, obj.clone()));
-        }
+        emitted.extend(
+            image_objects
+                .into_iter()
+                .map(|(id, object, _)| (id, object)),
+        );
 
         // Hoist any inline appearance streams (e.g. a watermark's `/AP /N`)
         // into their own indirect objects — a stream may not be a direct
@@ -3088,65 +3079,59 @@ impl PdfWriter {
         annotation_objects.extend(hoisted_ap_objects);
 
         // Annotation objects
-        for (annot_id, annot_obj) in &annotation_objects {
-            emitted.push((*annot_id, annot_obj.clone()));
-        }
+        emitted.extend(annotation_objects);
 
         // Form field objects
-        for (field_id, field_obj) in &form_field_objects {
-            emitted.push((*field_id, field_obj.clone()));
-        }
+        emitted.extend(form_field_objects);
 
         // Widget appearance streams
-        for (ap_id, ap_obj) in &appearance_objects {
-            emitted.push((*ap_id, ap_obj.clone()));
-        }
+        emitted.extend(appearance_objects);
 
         // AcroForm object (if present)
         if let Some(acroform_id) = acroform_id {
-            if let Some(acroform_obj) = self.objects.get(&acroform_id) {
-                emitted.push((acroform_id, acroform_obj.clone()));
+            if let Some(acroform_obj) = self.objects.remove(&acroform_id) {
+                emitted.push((acroform_id, acroform_obj));
             }
         }
 
         // Outline objects (root + every item). Bundle B-1.
         for &id in &outline_object_ids {
-            if let Some(obj) = self.objects.get(&id) {
-                emitted.push((id, obj.clone()));
+            if let Some(obj) = self.objects.remove(&id) {
+                emitted.push((id, obj));
             }
         }
 
         // Optional-content groups (layers).
         for &id in &ocg_ids {
-            if let Some(obj) = self.objects.get(&id) {
-                emitted.push((id, obj.clone()));
+            if let Some(obj) = self.objects.remove(&id) {
+                emitted.push((id, obj));
             }
         }
 
         // PageLabels number tree (if set). Bundle B-2.
         if let Some(id) = page_labels_id {
-            if let Some(obj) = self.objects.get(&id) {
-                emitted.push((id, obj.clone()));
+            if let Some(obj) = self.objects.remove(&id) {
+                emitted.push((id, obj));
             }
         }
 
         // F-1: StructTreeRoot + ParentTree + StructElem objects (tagged PDF).
         // Emit in insertion order (struct_tree_obj_ids preserves this).
         for &id in &struct_tree_obj_ids {
-            if let Some(obj) = self.objects.get(&id) {
-                emitted.push((id, obj.clone()));
+            if let Some(obj) = self.objects.remove(&id) {
+                emitted.push((id, obj));
             }
         }
 
         // ISO 14289-1 §6.7.11: XMP metadata stream (tagged PDF only).
         if let Some(xmp_id) = xmp_metadata_id {
-            if let Some(obj) = self.objects.get(&xmp_id) {
-                emitted.push((xmp_id, obj.clone()));
+            if let Some(obj) = self.objects.remove(&xmp_id) {
+                emitted.push((xmp_id, obj));
             }
         }
 
         // Info object
-        emitted.push((info_id, info_obj.clone()));
+        emitted.push((info_id, info_obj));
 
         // §7.5.4: a cross-reference entry is positional -- entry N describes
         // object N -- and the subsection header `0 n` promises n entries. An
@@ -3159,7 +3144,7 @@ impl PdfWriter {
         if self.object_streams {
             write_with_object_streams(
                 &mut output,
-                &emitted,
+                emitted,
                 &mut self.next_obj_id,
                 (catalog_id, info_id),
                 self.config.compress,
@@ -3169,9 +3154,8 @@ impl PdfWriter {
         }
         for (id, object) in &emitted {
             xref_offsets.push((*id, output.len()));
-            output.extend_from_slice(&serializer.try_serialize_indirect(*id, 0, object)?);
+            serializer.write_indirect(&mut output, *id, 0, object)?;
         }
-        xref_offsets.sort_by_key(|(id, _)| *id);
 
         // Write xref table
         let xref_start = output.len();
@@ -3234,7 +3218,7 @@ impl Default for PdfWriter {
 /// every id the document has.
 fn write_with_object_streams(
     output: &mut Vec<u8>,
-    emitted: &[(u32, Object)],
+    emitted: Vec<(u32, Object)>,
     next_obj_id: &mut u32,
     (catalog_id, info_id): (u32, u32),
     compress: bool,
@@ -3243,8 +3227,10 @@ fn write_with_object_streams(
     use super::object_streams::{
         add_free_entries, write_cross_reference_stream, write_objects_packed,
     };
-    let objects: Vec<(u32, u16, Object)> =
-        emitted.iter().map(|(id, o)| (*id, 0, o.clone())).collect();
+    let objects: Vec<(u32, u16, Object)> = emitted
+        .into_iter()
+        .map(|(id, object)| (id, 0, object))
+        .collect();
     let write_indirect = |id: u32, generation: u16, object: &Object| -> Result<Vec<u8>> {
         Ok(serializer.try_serialize_indirect(id, generation, object)?)
     };

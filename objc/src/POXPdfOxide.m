@@ -1042,11 +1042,18 @@ static NSArray<POXTable*>* _Nullable POXTablesFromList(FfiTableList* list, NSStr
 - (NSArray<POXChar*>*)extractChars:(NSInteger)page
                       readingOrder:(POXReadingOrder)order
                              error:(NSError**)error {
+    return [self extractChars:page readingOrder:order useToUnicode:YES error:error];
+}
+
+- (NSArray<POXChar*>*)extractChars:(NSInteger)page
+                      readingOrder:(POXReadingOrder)order
+                      useToUnicode:(BOOL)useToUnicode
+                             error:(NSError**)error {
     if (!POXCheckOpen(_handle, @"Document.extractChars", error))
         return nil;
     int32_t code = 0;
-    FfiCharList* list = pdf_document_extract_chars_with_reading_order(
-        _handle, (int32_t)page, order, &code);
+    FfiCharList* list = pdf_document_extract_chars_with_options(
+        _handle, (int32_t)page, order, useToUnicode ? true : false, &code);
     if (!list) {
         if (error)
             *error = POXMakeError(code, @"extractChars");

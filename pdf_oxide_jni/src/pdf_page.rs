@@ -11,6 +11,7 @@ use jni::errors::{Error as JniError, ThrowRuntimeExAndDefault};
 use jni::objects::{JClass, JObject};
 use jni::sys::{jboolean, jdoubleArray, jint, jlong, JNI_TRUE};
 use jni::EnvUnowned;
+use pdf_oxide::page_read_options::CharReadOptions;
 use pdf_oxide::PdfDocument;
 
 use crate::error::throw_pdf;
@@ -325,19 +326,26 @@ fn build_text_line_list<'local>(
     Ok(list)
 }
 
-/// `nativeChars` — extract characters for a page as a Java
+/// How the characters are read: with `use_to_unicode` false, without the
+/// fonts' `/ToUnicode`.
+fn char_options(use_to_unicode: jboolean) -> CharReadOptions {
+    CharReadOptions::default().with_use_to_unicode(use_to_unicode == JNI_TRUE)
+}
+
+/// `nativeCharsWithOptions` — extract characters for a page as a Java
 /// `ArrayList<TextChar>`. Each char is (codepoint, BBox, confidence, synthetic).
 #[no_mangle]
-pub extern "system" fn Java_fyi_oxide_pdf_PdfPage_nativeChars<'local>(
+pub extern "system" fn Java_fyi_oxide_pdf_PdfPage_nativeCharsWithOptions<'local>(
     mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     page_index: jint,
+    use_to_unicode: jboolean,
 ) -> JObject<'local> {
     env.with_env(|env| -> Result<JObject<'local>, JniError> {
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
         let doc = unsafe { doc_ref(handle) }?;
-        match doc.extract_visible_chars(page_index as usize) {
+        match doc.extract_chars_with_options(page_index as usize, char_options(use_to_unicode)) {
             Ok(chars) => build_text_char_list(env, &chars),
             Err(e) => {
                 throw_pdf(env, &e)?;
@@ -384,17 +392,18 @@ fn encoding_error(e: serde_json::Error) -> pdf_oxide::Error {
     pdf_oxide::Error::InvalidOperation(format!("JSON encoding failed: {e}"))
 }
 
-/// `nativeCharsJson` — the page's characters as the JSON of `TextChar`
+/// `nativeCharsJsonWithOptions` — the page's characters as the JSON of `TextChar`
 /// (box, font, metrics, `sequence`, `font_ascent`, `font_descent`, ...), in
 /// `order`: top to bottom (0) or content stream (3, sorted by `sequence`);
 /// another order is an error.
 #[no_mangle]
-pub extern "system" fn Java_fyi_oxide_pdf_PdfPage_nativeCharsJson<'local>(
+pub extern "system" fn Java_fyi_oxide_pdf_PdfPage_nativeCharsJsonWithOptions<'local>(
     mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     handle: jlong,
     page_index: jint,
     order: jint,
+    use_to_unicode: jboolean,
 ) -> jni::objects::JString<'local> {
     env.with_env(|env| -> Result<jni::objects::JString<'local>, JniError> {
         // SAFETY: handle checked by JNI panic-barrier; Java's AtomicLong checkHandle guarantees non-null + valid pointer.
@@ -409,7 +418,7 @@ pub extern "system" fn Java_fyi_oxide_pdf_PdfPage_nativeCharsJson<'local>(
                     )))
                 },
             };
-            let mut chars = doc.extract_visible_chars(page)?;
+            let mut chars = doc.extract_chars_with_options(page, char_options(use_to_unicode))?;
             if in_stream_order {
                 chars.sort_by_key(|c| c.sequence);
             }

@@ -19,8 +19,8 @@ static int g_failures = 0;
         }                                                                              \
     } while (0)
 
-static std::string fixture() {
-    std::string rel = "tests/fixtures/read_surface.pdf";
+static std::string fixture(const std::string& name = "read_surface.pdf") {
+    std::string rel = "tests/fixtures/" + name;
     std::string here = __FILE__; // .../cpp/tests/this.cpp when built by CMake
     for (int i = 0; i < 3 && here.find('/') != std::string::npos; ++i)
         here = here.substr(0, here.find_last_of('/'));
@@ -94,6 +94,21 @@ int main() {
         threw = true;
     }
     CHECK(threw);
+
+    // The characters read without the font's /ToUnicode, which is one letter off.
+    {
+        const auto off =
+            pdf_oxide::Document::open(fixture("to_unicode_one_letter_off.pdf"));
+        const auto read = [&](bool use_to_unicode) {
+            std::string text;
+            for (const auto& c : off.extract_chars(
+                     0, pdf_oxide::ReadingOrder::TopToBottom, use_to_unicode))
+                text += static_cast<char>(c.character);
+            return text;
+        };
+        CHECK(read(true) == "tbu");
+        CHECK(read(false) == "sat");
+    }
 
     // Spans and chars in content-stream order, with their metrics.
     const std::string spans = doc.spans_json(0, pdf_oxide::ReadingOrder::ContentStream);

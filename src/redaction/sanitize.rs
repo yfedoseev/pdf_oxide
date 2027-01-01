@@ -16,9 +16,13 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::options::RedactionOptions;
 use crate::object::Object;
+
+/// Reads the indirect object of a number, shared rather than copied.
+pub(crate) type Resolve<'a> = &'a dyn Fn(u32) -> Option<Arc<Object>>;
 
 /// Per-category counts of what the catalog scrub removed (feature-231
 /// §5.1 — surfaced so callers can assert the scrub did real work).
@@ -216,6 +220,16 @@ pub fn sanitize_page(
     opts: &RedactionOptions,
     resolve: impl Fn(u32) -> Option<Object>,
 ) -> PageScrub {
+    sanitize_page_of(page, opts, &|id| resolve(id).map(Arc::new))
+}
+
+/// [`sanitize_page`] with the objects shared rather than copied: most pages
+/// have nothing to remove.
+pub(crate) fn sanitize_page_of(
+    page: &HashMap<String, Object>,
+    opts: &RedactionOptions,
+    resolve: Resolve<'_>,
+) -> PageScrub {
     let mut out = page.clone();
     let mut roots = Vec::new();
     let mut counts = SanitizeCounts::default();
@@ -241,73 +255,80 @@ pub fn sanitize_page(
     }
 
     let mut replaced = Vec::new();
-    let annots = match out.get("Annots") {
-        Some(Object::Array(a)) => Some(a.clone()),
-        Some(Object::Reference(r)) => resolve(r.id).and_then(|o| o.as_array().cloned()),
-        _ => None,
+    let shared;
+    let annots = match page.get("Annots") {
+        Some(Object::Reference(r)) => {
+            shared = resolve(r.id);
+            shared.as_deref()
+        },
+        direct => direct,
     };
-    if let (Some(annots), true) = (annots, opts.remove_embedded_files || opts.remove_javascript) {
+    if let (Some(Object::Array(annots)), true) =
+        (annots, opts.remove_embedded_files || opts.remove_javascript)
+    {
         let mut kept = Vec::with_capacity(annots.len());
         let mut annots_changed = false;
         for entry in annots {
-            let (id, dict) = match &entry {
+            let shared;
+            let (id, annot) = match entry {
                 Object::Reference(r) => {
-                    (Some(r.id), resolve(r.id).and_then(|o| o.as_dict().cloned()))
+                    shared = resolve(r.id);
+                    (Some(r.id), shared.as_deref())
                 },
-                Object::Dictionary(d) => (None, Some(d.clone())),
-                _ => (None, None),
+                direct => (None, Some(direct)),
             };
-            let Some(mut dict) = dict else {
-                kept.push(entry);
+            let Some(Object::Dictionary(dict) | Object::Stream { dict, .. }) = annot else {
+                kept.push(entry.clone());
                 continue;
             };
-            let subtype = dict.get("Subtype").and_then(|s| s.as_name()).unwrap_or("");
-            if opts.remove_embedded_files && is_embedded_media_subtype(subtype) {
+            let subtype = name_in(dict, "Subtype", resolve).unwrap_or_default();
+            if opts.remove_embedded_files && is_embedded_media_subtype(&subtype) {
                 match id {
                     Some(id) => roots.push(id),
-                    None => collect_ref_ids(&entry, &mut roots),
+                    None => collect_ref_ids(entry, &mut roots),
                 }
                 counts.embedded_files += 1;
                 annots_changed = true;
                 continue;
             }
-            let mut annot_changed = false;
+            // The annotation without its scripts, once one is found.
+            let mut edited: Option<HashMap<String, Object>> = None;
             if opts.remove_javascript {
-                if let Some(o) = dict.remove("AA") {
-                    collect_ref_ids(&o, &mut roots);
+                if let Some(o) = dict.get("AA") {
+                    collect_ref_ids(o, &mut roots);
                     counts.javascript += 1;
-                    annot_changed = true;
+                    edited.get_or_insert_with(|| dict.clone()).remove("AA");
                 }
-                if let Some(a) = dict.get("A").cloned() {
+                if let Some(a) = dict.get("A") {
                     let mut walk = ActionWalk::new();
-                    match scrub_action(&a, &resolve, &mut roots, &mut walk, 0) {
+                    match scrub_action(a, resolve, &mut roots, &mut walk, 0) {
                         ActionScrub::Keep => {},
                         ActionScrub::Drop => {
-                            dict.remove("A");
+                            edited.get_or_insert_with(|| dict.clone()).remove("A");
                             counts.javascript += 1;
-                            annot_changed = true;
                         },
                         ActionScrub::Replace(clean) => {
-                            if let Object::Reference(r) = &a {
+                            if let Object::Reference(r) = a {
                                 roots.push(r.id);
                             }
-                            dict.insert("A".to_string(), clean);
+                            edited
+                                .get_or_insert_with(|| dict.clone())
+                                .insert("A".to_string(), clean);
                             counts.javascript += 1;
-                            annot_changed = true;
                         },
                     }
                 }
             }
-            match (annot_changed, id) {
-                (true, Some(id)) => {
-                    replaced.push((id, Object::Dictionary(dict)));
-                    kept.push(entry);
+            match (edited, id) {
+                (Some(edited), Some(id)) => {
+                    replaced.push((id, Object::Dictionary(edited)));
+                    kept.push(entry.clone());
                 },
-                (true, None) => {
-                    kept.push(Object::Dictionary(dict));
+                (Some(edited), None) => {
+                    kept.push(Object::Dictionary(edited));
                     annots_changed = true;
                 },
-                (false, _) => kept.push(entry),
+                (None, _) => kept.push(entry.clone()),
             }
         }
         if annots_changed {
@@ -342,7 +363,7 @@ pub fn sanitize_page(
 pub(crate) fn sanitize_object(
     obj: &mut Object,
     opts: &RedactionOptions,
-    resolve: &dyn Fn(u32) -> Option<Object>,
+    resolve: Resolve<'_>,
     roots: &mut Vec<u32>,
     counts: &mut SanitizeCounts,
 ) -> bool {
@@ -358,53 +379,7 @@ pub(crate) fn sanitize_object(
         Object::Stream { dict, .. } => (dict, true),
         _ => return false,
     };
-    let resolved = |o: &Object| match o {
-        Object::Reference(r) => resolve(r.id),
-        other => Some(other.clone()),
-    };
-    // A resource may be named like one of these keys (`/Font << /AF 5 0 R >>`):
-    // the value has to be what the key stands for.
-    let is_metadata = |o: &Object| {
-        matches!(resolved(o), Some(Object::Stream { dict, .. })
-            if dict.get("Type").and_then(|t| t.as_name()) == Some("Metadata"))
-    };
-    let is_file = |o: &Object| {
-        resolved(o).is_some_and(|o| {
-            o.as_dict().is_some_and(|d| {
-                d.contains_key("EF")
-                    || matches!(d.get("Type").and_then(|t| t.as_name()), Some("Filespec" | "F"))
-            })
-        })
-    };
-    let mut gone: Vec<&str> = Vec::new();
-    if opts.scrub_metadata {
-        if dict
-            .get("Metadata")
-            .is_some_and(|m| stream || is_metadata(m))
-        {
-            gone.push("Metadata");
-        }
-        if stream && dict.contains_key("PieceInfo") {
-            gone.push("PieceInfo");
-        }
-    }
-    if opts.remove_embedded_files {
-        let files = |o: &Object| match resolved(o) {
-            Some(Object::Array(a)) => a.iter().any(is_file),
-            Some(other) => is_file(&other),
-            None => false,
-        };
-        if dict.get("AF").is_some_and(|f| stream || files(f)) {
-            gone.push("AF");
-        }
-        let specification = ["F", "UF", "DOS", "Mac", "Unix"]
-            .iter()
-            .any(|k| dict.contains_key(*k))
-            || matches!(dict.get("Type").and_then(|t| t.as_name()), Some("Filespec" | "F"));
-        if specification {
-            gone.extend(["EF", "RF"].iter().filter(|k| dict.contains_key(**k)));
-        }
-    }
+    let gone = removable_keys(dict, stream, opts, resolve);
     let changed = !gone.is_empty();
     for key in gone {
         if let Some(o) = dict.remove(key) {
@@ -418,6 +393,92 @@ pub(crate) fn sanitize_object(
     dict.values_mut().fold(changed, |changed, value| {
         sanitize_object(value, opts, resolve, roots, counts) || changed
     })
+}
+
+/// Whether [`sanitize_object`] would remove anything from `obj`.
+pub(crate) fn has_something_to_remove(
+    obj: &Object,
+    opts: &RedactionOptions,
+    resolve: Resolve<'_>,
+) -> bool {
+    let (dict, stream) = match obj {
+        Object::Array(items) => {
+            return items
+                .iter()
+                .any(|item| has_something_to_remove(item, opts, resolve));
+        },
+        Object::Dictionary(d) => (d, false),
+        Object::Stream { dict, .. } => (dict, true),
+        _ => return false,
+    };
+    !removable_keys(dict, stream, opts, resolve).is_empty()
+        || dict
+            .values()
+            .any(|value| has_something_to_remove(value, opts, resolve))
+}
+
+/// The name `dict` has under `key`, which may be an object of its own (§7.3.10).
+fn name_in(dict: &HashMap<String, Object>, key: &str, resolve: Resolve<'_>) -> Option<String> {
+    let name = |object: &Object| object.as_name().map(str::to_string);
+    match dict.get(key)? {
+        Object::Reference(r) => name(&*resolve(r.id)?),
+        direct => name(direct),
+    }
+}
+
+/// The keys [`sanitize_object`] removes from `dict` itself, the dictionary of
+/// a stream when `stream`.
+fn removable_keys(
+    dict: &HashMap<String, Object>,
+    stream: bool,
+    opts: &RedactionOptions,
+    resolve: Resolve<'_>,
+) -> Vec<&'static str> {
+    // A resource may be named like one of these keys (`/Font << /AF 5 0 R >>`):
+    // the value has to be what the key stands for.
+    let holds = |o: &Object, wanted: &dyn Fn(&Object) -> bool| match o {
+        Object::Reference(r) => resolve(r.id).is_some_and(|object| wanted(&object)),
+        direct => wanted(direct),
+    };
+    let is_metadata = |o: &Object| {
+        matches!(o, Object::Stream { dict, .. }
+            if name_in(dict, "Type", resolve).as_deref() == Some("Metadata"))
+    };
+    let is_file = |o: &Object| {
+        o.as_dict().is_some_and(|d| {
+            d.contains_key("EF")
+                || matches!(name_in(d, "Type", resolve).as_deref(), Some("Filespec" | "F"))
+        })
+    };
+    let mut gone = Vec::new();
+    if opts.scrub_metadata {
+        if dict
+            .get("Metadata")
+            .is_some_and(|m| stream || holds(m, &is_metadata))
+        {
+            gone.push("Metadata");
+        }
+        if stream && dict.contains_key("PieceInfo") {
+            gone.push("PieceInfo");
+        }
+    }
+    if opts.remove_embedded_files {
+        let files = |o: &Object| match o {
+            Object::Array(a) => a.iter().any(|o| holds(o, &is_file)),
+            one => is_file(one),
+        };
+        if dict.get("AF").is_some_and(|f| stream || holds(f, &files)) {
+            gone.push("AF");
+        }
+        let specification = ["F", "UF", "DOS", "Mac", "Unix"]
+            .iter()
+            .any(|k| dict.contains_key(*k))
+            || matches!(name_in(dict, "Type", resolve).as_deref(), Some("Filespec" | "F"));
+        if specification {
+            gone.extend(["EF", "RF"].into_iter().filter(|k| dict.contains_key(*k)));
+        }
+    }
+    gone
 }
 
 /// Whether an XFA form (§12.7.8), the value of `/AcroForm /XFA`, carries a
@@ -508,7 +569,7 @@ impl ActionWalk {
 /// original reachable.
 fn scrub_action(
     action: &Object,
-    resolve: &impl Fn(u32) -> Option<Object>,
+    resolve: Resolve<'_>,
     roots: &mut Vec<u32>,
     walk: &mut ActionWalk,
     depth: usize,
@@ -518,8 +579,9 @@ fn scrub_action(
     }
     walk.budget -= 1;
     let mut id = None;
+    let shared;
     let dict = match action {
-        Object::Dictionary(d) => d.clone(),
+        Object::Dictionary(d) => d,
         Object::Reference(r) => {
             if let Some(verdict) = walk.verdicts.get(&r.id) {
                 return verdict.clone();
@@ -528,10 +590,10 @@ fn scrub_action(
                 return ActionScrub::Drop;
             }
             id = Some(r.id);
-            match resolve(r.id) {
-                Some(Object::Dictionary(d)) => d,
-                Some(Object::Stream { dict, .. }) => dict,
-                _ => return ActionScrub::Keep,
+            shared = resolve(r.id);
+            match shared.as_deref().and_then(Object::as_dict) {
+                Some(d) => d,
+                None => return ActionScrub::Keep,
             }
         },
         _ => return ActionScrub::Keep,
@@ -549,36 +611,36 @@ fn scrub_action(
 
 fn scrub_action_dict(
     action: &Object,
-    dict: HashMap<String, Object>,
-    resolve: &impl Fn(u32) -> Option<Object>,
+    dict: &HashMap<String, Object>,
+    resolve: Resolve<'_>,
     roots: &mut Vec<u32>,
     walk: &mut ActionWalk,
     depth: usize,
 ) -> ActionScrub {
-    if is_javascript_action(&dict) {
+    if is_javascript_action(dict) {
         collect_ref_ids(action, roots);
         return ActionScrub::Drop;
     }
-    let Some(next) = dict.get("Next").cloned() else {
+    let Some(next) = dict.get("Next") else {
         return ActionScrub::Keep;
     };
-    let entries: Vec<Object> = match &next {
-        Object::Array(a) => a.clone(),
-        other => vec![other.clone()],
+    let entries = match next {
+        Object::Array(a) => a.as_slice(),
+        one => std::slice::from_ref(one),
     };
     let mut kept = Vec::with_capacity(entries.len());
     let mut changed = false;
     for entry in entries {
-        match scrub_action(&entry, resolve, roots, walk, depth + 1) {
-            ActionScrub::Keep => kept.push(entry),
+        match scrub_action(entry, resolve, roots, walk, depth + 1) {
+            ActionScrub::Keep => kept.push(entry.clone()),
             ActionScrub::Drop => {
-                if let Object::Reference(r) = &entry {
+                if let Object::Reference(r) = entry {
                     roots.push(r.id);
                 }
                 changed = true;
             },
             ActionScrub::Replace(clean) => {
-                if let Object::Reference(r) = &entry {
+                if let Object::Reference(r) = entry {
                     roots.push(r.id);
                 }
                 kept.push(clean);
@@ -589,8 +651,8 @@ fn scrub_action_dict(
     if !changed {
         return ActionScrub::Keep;
     }
-    let mut clean = dict;
-    match (kept.len(), &next) {
+    let mut clean = dict.clone();
+    match (kept.len(), next) {
         (0, _) => {
             clean.remove("Next");
         },

@@ -392,13 +392,18 @@ module PdfOxide
     # metrics in em, nil when it declares none).
     # @param reading_order [Symbol] :top_to_bottom (default) or
     #   :content_stream (sorted by :sequence); another order raises.
-    def extract_chars(page_index, reading_order: :top_to_bottom)
+    # @param use_to_unicode [Boolean] true (default), or false to read every
+    #   font as one that has no /ToUnicode: by its encoding and by the tables
+    #   of its own program. It is for a file whose /ToUnicode is known to be
+    #   wrong; where the map is right, the text read without it is poorer.
+    def extract_chars(page_index, reading_order: :top_to_bottom, use_to_unicode: true)
       validate_page_index(page_index)
       order = reading_order_code(reading_order)
       raise ::PdfOxide::ArgumentError, "characters have no #{reading_order} order" if [1, 2].include?(order)
+      raise ::PdfOxide::ArgumentError, 'use_to_unicode is true or false' unless [true, false].include?(use_to_unicode)
 
       err = ::FFI::MemoryPointer.new(:int32)
-      list = Bindings.pdf_document_extract_chars_with_reading_order(handle, page_index, order, err)
+      list = Bindings.pdf_document_extract_chars_with_options(handle, page_index, order, use_to_unicode, err)
       raise_for_code(err.read_int32, 'extract_chars')
       return [] if list.nil? || list.null?
 

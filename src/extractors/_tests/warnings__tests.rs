@@ -1,3 +1,29 @@
+/// However its warnings arrive, a document keeps the cap and one entry that
+/// says the rest were dropped.
+#[test]
+fn test_a_document_keeps_a_bounded_number_of_warnings() {
+    let numbered = |k: usize| Warning {
+        category: WarningCategory::Font,
+        page: Some(k),
+        message: format!("warning {k}"),
+        spec_section: None,
+    };
+    let last = format!("further diagnostics were dropped after the {MAX_SINK_ENTRIES}-entry cap");
+    let ways: [fn(&WarningSink, Warning); 3] = [
+        WarningSink::push,
+        WarningSink::push_once,
+        |sink, warning| sink.extend([warning]),
+    ];
+    for add in ways {
+        let sink = WarningSink::new();
+        (0..MAX_SINK_ENTRIES + 20).for_each(|k| add(&sink, numbered(k)));
+        let kept = sink.snapshot();
+        assert_eq!(kept.len(), MAX_SINK_ENTRIES + 1);
+        assert_eq!(kept[MAX_SINK_ENTRIES - 1].message, numbered(MAX_SINK_ENTRIES - 1).message);
+        assert_eq!(kept[MAX_SINK_ENTRIES].message, last);
+    }
+}
+
 /// A recording is bounded as a sink is: a computation that raises far
 /// more distinct warnings than a sink keeps records the cap and one entry
 /// saying the rest were dropped.
@@ -177,4 +203,30 @@ fn sink_thread_safe() {
         h.join().unwrap();
     }
     assert_eq!(sink.len(), 10);
+}
+
+/// What is raised while the document's list is full is recorded, so a result
+/// that is kept and served after the list was emptied reports it.
+#[test]
+fn test_a_recording_holds_what_a_full_document_does_not_keep() {
+    let numbered = |k: usize| Warning {
+        category: WarningCategory::Font,
+        page: Some(k),
+        message: format!("warning {k}"),
+        spec_section: None,
+    };
+    let sink = WarningSink::new();
+    (0..MAX_SINK_ENTRIES).for_each(|k| sink.push(numbered(k)));
+    let ((), kept) = recording_warnings(|| {
+        sink.push(numbered(5000));
+        sink.push_once(numbered(5001));
+    });
+    let kept: Vec<_> = kept.into_iter().map(|(to, w)| (to, w.message)).collect();
+    assert_eq!(
+        kept,
+        [
+            (RaisedTo::Document, "warning 5000".to_string()),
+            (RaisedTo::DocumentOnce, "warning 5001".to_string()),
+        ]
+    );
 }

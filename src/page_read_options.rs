@@ -7,6 +7,7 @@
 //! whether a page read may run that pass, so a caller who wants one page
 //! can have that page and no other read.
 
+use std::collections::HashSet;
 use std::str::FromStr;
 
 /// When the running heads, running feet and overlay stamps a document
@@ -151,6 +152,56 @@ impl PageReadOptions {
     /// These options with `clipped_text`.
     pub fn with_clipped_text(mut self, clipped_text: ClippedText) -> Self {
         self.clipped_text = clipped_text;
+        self
+    }
+}
+
+/// How the characters of one page are read by
+/// [`crate::PdfDocument::extract_chars_with_options`]. The default leaves
+/// nothing out and reads the text by the methods of ISO 32000-1:2008 §9.10.2,
+/// a font's `/ToUnicode` first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CharReadOptions {
+    /// Names of the optional content groups (layers) to leave out.
+    pub excluded_layers: HashSet<String>,
+    /// Names of the Separation and DeviceN inks to leave out.
+    pub excluded_inks: HashSet<String>,
+    /// Whether a font's `/ToUnicode` is read. With `false` every font is read
+    /// as one that has none: by its encoding and by the tables of its own
+    /// program. It is for a file whose `/ToUnicode` is known to be wrong.
+    /// Where the map is right this reading is poorer: a code nothing else
+    /// explains is U+FFFD or a guess. What such a reading meets, a code
+    /// without text for one, is in `structured_warnings` as for any other.
+    pub use_to_unicode: bool,
+}
+
+impl Default for CharReadOptions {
+    fn default() -> Self {
+        Self {
+            excluded_layers: HashSet::new(),
+            excluded_inks: HashSet::new(),
+            use_to_unicode: true,
+        }
+    }
+}
+
+impl CharReadOptions {
+    /// These options with `excluded_layers`.
+    pub fn with_excluded_layers(mut self, excluded_layers: HashSet<String>) -> Self {
+        self.excluded_layers = excluded_layers;
+        self
+    }
+
+    /// These options with `excluded_inks`.
+    pub fn with_excluded_inks(mut self, excluded_inks: HashSet<String>) -> Self {
+        self.excluded_inks = excluded_inks;
+        self
+    }
+
+    /// These options with `use_to_unicode`.
+    pub fn with_use_to_unicode(mut self, use_to_unicode: bool) -> Self {
+        self.use_to_unicode = use_to_unicode;
         self
     }
 }

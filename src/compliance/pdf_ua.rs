@@ -42,7 +42,7 @@
 //! ```
 
 use super::types::{ComplianceWarning, WarningCode};
-use crate::document::PdfDocument;
+use crate::document::{PdfDocument, Resolved};
 use crate::error::Result;
 use crate::object::Object;
 use std::fmt;
@@ -661,7 +661,8 @@ impl PdfUaValidator {
         // or predefined CMap that maps it (the same requirement as ISO
         // 19005-2 §6.2.11.7.2).
         let mut pdfa = ValidationResult::new(PdfALevel::A2u);
-        super::validators::validate_fonts(document, PdfALevel::A2u, &mut pdfa)?;
+        let walk = super::resources::walk_resources(document);
+        super::validators::validate_fonts(document, &walk, PdfALevel::A2u, &mut pdfa)?;
         for e in &pdfa.errors {
             let (code, clause) = match e.code {
                 ErrorCode::FontNotEmbedded => (UaErrorCode::FontNotEmbedded, None),
@@ -681,15 +682,14 @@ impl PdfUaValidator {
         }
         // A ToUnicode CMap maps a code to a value that is no character:
         // U+0000, or the byte-order marks U+FEFF and U+FFFE (§7.21.7).
-        let walk = super::resources::walk_resources(document);
         let (fonts, _) = super::object_rules::fonts(document, &walk);
         for f in fonts.iter().filter(|f| f.parent.is_none()) {
             let Some(tu) = f.font.get("ToUnicode") else {
                 continue;
             };
             // A map that cannot be read maps nothing a reader can use.
-            let data = match document.resolve_object(tu) {
-                Ok(stream @ Object::Stream { .. }) => stream.decode_stream_data().ok(),
+            let data = match document.resolve_shared(tu) {
+                Ok(map) if matches!(*map, Object::Stream { .. }) => map.decode_stream_data().ok(),
                 _ => None,
             };
             let Some(data) = data else {
@@ -1354,25 +1354,18 @@ impl PdfUaValidator {
         // document is already reported as untagged.
         let structure = AnnotationTagging::of(document);
         for page_num in 0..document.page_count()? {
-            let Object::Dictionary(page) = document.get_page(page_num)? else {
+            let page = document.page_object(page_num)?;
+            let Object::Dictionary(page) = &*page else {
                 continue;
             };
             let annots = match page.get("Annots") {
-                Some(Object::Array(a)) => a.clone(),
-                Some(Object::Reference(r)) => match document.load_object(*r)? {
-                    Object::Array(a) => a,
-                    _ => continue,
-                },
-                _ => continue,
+                Some(annots) => document.resolve_shared(annots)?,
+                None => continue,
             };
-            for annot in annots {
-                let dict = match annot {
-                    Object::Dictionary(d) => d,
-                    Object::Reference(r) => match document.load_object(r)? {
-                        Object::Dictionary(d) => d,
-                        _ => continue,
-                    },
-                    _ => continue,
+            for annot in annots.as_array().into_iter().flatten() {
+                let annot = document.resolve_shared(annot)?;
+                let Object::Dictionary(dict) = &*annot else {
+                    continue;
                 };
                 result.stats.annotations_checked += 1;
                 let subtype = match dict.get("Subtype") {
@@ -1384,7 +1377,7 @@ impl PdfUaValidator {
                 // `/StructParent` that the parent tree maps to a structure
                 // element (§14.7.4.4). §7.18.4: a widget's element is a
                 // `Form`; §7.18.5: a link's is a `Link`.
-                let tagged_as = structure.as_ref().map(|s| s.role_of(document, &dict));
+                let tagged_as = structure.as_ref().map(|s| s.role_of(document, dict));
                 if !matches!(subtype, "Popup" | "PrinterMark" | "TrapNet") {
                     if let Some(role) = tagged_as {
                         let wanted = match subtype {
@@ -1648,7 +1641,7 @@ const RENDITION_BUDGET: usize = 1024;
 /// (`/S /MR`) or a selector (`/S /SR`) of renditions.
 fn validate_media_clips(document: &PdfDocument, result: &mut UaValidationResult) {
     let (annots, _) = crate::compliance::object_rules::annotations(document);
-    let load = |r| document.load_object(r).ok();
+    let load = |r| document.load_object_shared(r).ok();
     let dict_of = |o: &Object| match o {
         Object::Reference(r) => document
             .load_object(*r)
@@ -1694,10 +1687,9 @@ fn validate_media_clips(document: &PdfDocument, result: &mut UaValidationResult)
                 };
                 match r.get("S").and_then(Object::as_name) {
                     Some("SR") => {
-                        if let Some(Object::Array(rs)) =
-                            r.get("R").and_then(|v| document.resolve_object(v).ok())
-                        {
-                            stack.extend(rs.into_iter().map(|x| (x, depth + 1)));
+                        if let Some(rs) = r.get("R").and_then(|v| document.resolve_shared(v).ok()) {
+                            let rs = rs.as_array().into_iter().flatten();
+                            stack.extend(rs.map(|x| (x.clone(), depth + 1)));
                         }
                     },
                     Some("MR") => {
@@ -1711,7 +1703,7 @@ fn validate_media_clips(document: &PdfDocument, result: &mut UaValidationResult)
                         // (§14.9.2.2): it describes only if some text is not empty.
                         let alt_text = clip
                             .get("Alt")
-                            .and_then(|a| document.resolve_object(a).ok())
+                            .and_then(|a| document.resolve_shared(a).ok())
                             .and_then(|a| a.as_array().cloned())
                             .is_some_and(|a| {
                                 a.iter()
@@ -1746,7 +1738,7 @@ fn validate_media_clips(document: &PdfDocument, result: &mut UaValidationResult)
 /// The structure tree an annotation is tagged in: its parent tree and role
 /// map (§14.7.4.4, §14.7.2).
 struct AnnotationTagging {
-    parent_tree: Object,
+    parent_tree: std::sync::Arc<Object>,
     role_map: std::collections::HashMap<String, String>,
 }
 
@@ -1759,12 +1751,12 @@ impl AnnotationTagging {
             .ok()?;
         let root = root.as_dict()?;
         let parent_tree = match root.get("ParentTree") {
-            Some(tree) => document.resolve_object(tree).ok()?,
-            None => Object::Null,
+            Some(tree) => document.resolve_shared(tree).ok()?.into_shared(),
+            None => std::sync::Arc::new(Object::Null),
         };
         let role_map = root
             .get("RoleMap")
-            .and_then(|r| document.resolve_object(r).ok())
+            .and_then(|r| document.resolve_shared(r).ok())
             .and_then(|r| r.as_dict().cloned())
             .map(|d| {
                 d.into_iter()
@@ -1787,7 +1779,7 @@ impl AnnotationTagging {
         annotation: &std::collections::HashMap<String, Object>,
     ) -> Option<String> {
         let element = self.element_of(document, annotation)?;
-        let kind = document.resolve_object(element.get("S")?).ok()?;
+        let kind = document.resolve_shared(element.as_dict()?.get("S")?).ok()?;
         let mut role = kind.as_name()?.to_string();
         for _ in 0..16 {
             match self.role_map.get(&role) {
@@ -1806,14 +1798,14 @@ impl AnnotationTagging {
         &self,
         document: &PdfDocument,
         annotation: &std::collections::HashMap<String, Object>,
-    ) -> Option<std::collections::HashMap<String, Object>> {
+    ) -> Option<std::sync::Arc<Object>> {
         let key = document
             .resolve_object(annotation.get("StructParent")?)
             .ok()?
             .as_integer()?;
         let mut budget = NUMBER_TREE_NODE_BUDGET;
         let element = number_tree_lookup(document, &self.parent_tree, key, 0, &mut budget)?;
-        document.resolve_object(&element).ok()?.as_dict().cloned()
+        Some(document.resolve_shared(&element).ok()?.into_shared())
     }
 }
 
@@ -1836,31 +1828,31 @@ pub(crate) fn number_tree_lookup(
         return None;
     }
     *budget -= 1;
-    let node = document.resolve_object(node).ok()?;
+    let node = document.resolve_shared(node).ok()?;
     let node = node.as_dict()?;
     if let Some(nums) = node
         .get("Nums")
-        .and_then(|n| document.resolve_object(n).ok())
+        .and_then(|n| document.resolve_shared(n).ok())
     {
         for pair in nums.as_array().map(|a| a.chunks(2)).into_iter().flatten() {
             let [k, v] = pair else { continue };
-            if document.resolve_object(k).ok().and_then(|k| k.as_integer()) == Some(key) {
+            if document.resolve_shared(k).ok().and_then(|k| k.as_integer()) == Some(key) {
                 return Some(v.clone());
             }
         }
     }
     if let Some(kids) = node
         .get("Kids")
-        .and_then(|k| document.resolve_object(k).ok())
+        .and_then(|k| document.resolve_shared(k).ok())
     {
         for kid in kids.as_array().into_iter().flatten() {
-            let Ok(resolved) = document.resolve_object(kid) else {
+            let Ok(resolved) = document.resolve_shared(kid) else {
                 continue;
             };
             let limits: Vec<i64> = resolved
                 .as_dict()
                 .and_then(|d| d.get("Limits"))
-                .and_then(|l| document.resolve_object(l).ok())
+                .and_then(|l| document.resolve_shared(l).ok())
                 .and_then(|l| {
                     l.as_array()
                         .map(|a| a.iter().filter_map(Object::as_integer).collect())
@@ -1950,10 +1942,10 @@ fn check_field_names(
         return;
     }
     let resolved = match field {
-        Object::Reference(r) => document.load_object(*r).ok(),
-        other => Some(other.clone()),
+        Object::Reference(r) => document.load_object_shared(*r).ok(),
+        other => Some(std::sync::Arc::new(other.clone())),
     };
-    let Some(Object::Dictionary(dict)) = resolved else {
+    let Some(Object::Dictionary(dict)) = resolved.as_deref() else {
         return;
     };
     let partial = dict
@@ -1965,24 +1957,23 @@ fn check_field_names(
         (Some(t), false) => format!("{parent_name}.{t}"),
         (None, _) => parent_name.to_string(),
     };
-    let kid_fields: Vec<Object> = match dict.get("Kids") {
-        Some(kids) => match document.resolve_references(kids, 1) {
-            Ok(Object::Array(kids)) => kids,
-            _ => Vec::new(),
-        },
-        None => Vec::new(),
-    }
-    .into_iter()
-    .filter(|kid| {
-        let kid = match kid {
-            Object::Reference(r) => document.load_object(*r).ok(),
-            other => Some(other.clone()),
-        };
-        kid.as_ref()
-            .and_then(|k| k.as_dict())
-            .is_some_and(|k| k.contains_key("T"))
-    })
-    .collect();
+    let kids = dict
+        .get("Kids")
+        .and_then(|kids| document.resolve_shared(kids).ok());
+    let kid_fields: Vec<&Object> = kids
+        .iter()
+        .filter_map(|kids| kids.as_array())
+        .flatten()
+        .filter(|kid| {
+            let names_itself = |kid: &Object| kid.as_dict().is_some_and(|k| k.contains_key("T"));
+            match kid {
+                Object::Reference(r) => document
+                    .load_object_shared(*r)
+                    .is_ok_and(|kid| names_itself(&kid)),
+                direct => names_itself(direct),
+            }
+        })
+        .collect();
     if !kid_fields.is_empty() {
         for kid in &kid_fields {
             check_field_names(document, tagging, kid, &name, depth + 1, visited, result);
@@ -1992,31 +1983,31 @@ fn check_field_names(
     result.stats.form_fields_checked += 1;
     let tooltip = dict
         .get("TU")
-        .and_then(|t| document.resolve_object(t).ok())
+        .and_then(|t| document.resolve_shared(t).ok())
         .and_then(|t| t.as_string().map(|b| !b.is_empty()));
     if tooltip == Some(true) {
         return;
     }
     // ISO 14289-1 §7.18.1 (Matterhorn 28-005): without /TU a field is
     // described by the /Alt of the Form element its widget is tagged in.
-    let widgets: Vec<std::collections::HashMap<String, Object>> =
-        if dict.get("Subtype").and_then(Object::as_name) == Some("Widget") {
-            vec![dict.clone()]
-        } else {
-            match dict.get("Kids").map(|k| document.resolve_references(k, 1)) {
-                Some(Ok(Object::Array(kids))) => kids
-                    .iter()
-                    .filter_map(|k| document.resolve_object(k).ok())
-                    .filter_map(|k| k.as_dict().cloned())
-                    .collect(),
-                _ => Vec::new(),
-            }
-        };
+    let is_widget = dict.get("Subtype").and_then(Object::as_name) == Some("Widget");
+    let kids: Vec<Resolved<'_>> = kids
+        .iter()
+        .filter_map(|kids| kids.as_array())
+        .flatten()
+        .filter_map(|kid| document.resolve_shared(kid).ok())
+        .collect();
+    let widgets: Vec<&std::collections::HashMap<String, Object>> = if is_widget {
+        vec![dict]
+    } else {
+        kids.iter().filter_map(|kid| kid.as_dict()).collect()
+    };
     let described = tagging.is_some_and(|t| {
         widgets.iter().any(|w| {
             t.element_of(document, w).is_some_and(|e| {
-                e.get("Alt")
-                    .and_then(|a| document.resolve_object(a).ok())
+                e.as_dict()
+                    .and_then(|e| e.get("Alt"))
+                    .and_then(|a| document.resolve_shared(a).ok())
                     .and_then(|a| a.as_string().map(|b| !b.is_empty()))
                     .unwrap_or(false)
             })
@@ -2113,14 +2104,14 @@ fn widget_unseen(
     const HIDDEN: i64 = 1 << 1;
     let flags = widget
         .get("F")
-        .and_then(|f| document.resolve_object(f).ok())
+        .and_then(|f| document.resolve_shared(f).ok())
         .and_then(|f| f.as_integer())
         .unwrap_or(0);
     if flags & HIDDEN != 0 {
         return true;
     }
     let rect = |o: Option<&Object>| -> Option<[f64; 4]> {
-        let a = document.resolve_object(o?).ok()?;
+        let a = document.resolve_shared(o?).ok()?;
         let a = a.as_array()?;
         let n = |i: usize| match a.get(i)? {
             Object::Integer(v) => Some(*v as f64),
@@ -2135,9 +2126,10 @@ fn widget_unseen(
     };
     let page = widget
         .get("P")
-        .and_then(|p| document.resolve_object(p).ok())
-        .and_then(|p| p.as_dict().cloned());
-    let Some(page) = page else { return false };
+        .and_then(|p| document.resolve_shared(p).ok());
+    let Some(page) = page.as_ref().and_then(|p| p.as_dict()) else {
+        return false;
+    };
     let Some(b) = rect(page.get("CropBox")).or_else(|| rect(page.get("MediaBox"))) else {
         return false;
     };

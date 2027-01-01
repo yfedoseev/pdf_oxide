@@ -54,7 +54,7 @@ RSpec.describe 'list reads against the per-field getters' do
         bindings.pdf_oxide_line_list_free(ll)
 
         chars = doc.extract_chars(0)
-        cl = list(doc, :pdf_document_extract_chars_with_reading_order, 0, 0)
+        cl = list(doc, :pdf_document_extract_chars_with_options, 0, 0, true)
         expect(chars.size).to eq(bindings.pdf_oxide_char_count(cl))
         chars.each_with_index do |c, i|
           expect(c[:character]).to eq(bindings.pdf_oxide_char_get_char(cl, i, err))

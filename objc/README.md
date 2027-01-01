@@ -18,7 +18,7 @@ from your `Podfile` (no Trunk account required, works indefinitely):
 ```ruby
 # Podfile
 pod 'PdfOxide', :podspec =>
-  'https://github.com/yfedoseev/pdf_oxide/releases/download/v0.3.82/PdfOxide.podspec'
+  'https://github.com/yfedoseev/pdf_oxide/releases/download/v0.3.83/PdfOxide.podspec'
 ```
 
 The pod vendors a prebuilt `PdfOxide.xcframework` (the Rust native static lib),

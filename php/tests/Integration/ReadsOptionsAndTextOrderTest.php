@@ -1,7 +1,7 @@
 <?php
 
 /*
- * Copyright 2025-2026 Yury Fedoseev and pdf_oxide contributors.
+ * Copyright 2025-2027 Yury Fedoseev and pdf_oxide contributors.
  * Licensed under MIT OR Apache-2.0.
  */
 
@@ -134,5 +134,20 @@ final class ReadsOptionsAndTextOrderTest extends IntegrationTestCase
             $this->expectException(\InvalidArgumentException::class);
             $doc->chars(0, 'column_aware');
         });
+    }
+
+    public function testCharsAreReadWithoutToUnicodeWhenAsked(): void
+    {
+        $doc = PdfDocument::open($this->fixture('to_unicode_one_letter_off.pdf'));
+        try {
+            $read = static fn(bool $useToUnicode): string => implode('', array_map(
+                static fn(array $c): string => mb_chr($c['char']),
+                $doc->chars(0, useToUnicode: $useToUnicode),
+            ));
+            $this->assertSame('tbu', $read(true));
+            $this->assertSame('sat', $read(false));
+        } finally {
+            $doc->close();
+        }
     }
 }

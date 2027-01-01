@@ -1,7 +1,7 @@
 <?php
 
 /*
- * Copyright 2025-2026 Yury Fedoseev and pdf_oxide contributors.
+ * Copyright 2025-2027 Yury Fedoseev and pdf_oxide contributors.
  * Licensed under MIT OR Apache-2.0.
  */
 
@@ -152,7 +152,7 @@ final class Pdf
      * pdf_oxide library version. Kept in sync with `Cargo.toml` by the
      * release tooling (see `docs/releases/RELEASE_PROCESS.md`).
      */
-    public const VERSION = '0.3.82';
+    public const VERSION = '0.3.83';
 
     /** Whether OCR-model prefetch + cache are available on this build. */
     public static function prefetchAvailable(): bool

@@ -422,6 +422,21 @@ describe('document and page reads, conversion options, text order (WASM)', () =>
   const shape = (v) => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v);
   const read = () => new WasmPdfDocument(fixture('read_surface.pdf'));
 
+  it('the characters are read without /ToUnicode when asked', (t) => {
+    if (!available) return t.skip('wasm package not built');
+    const doc = new WasmPdfDocument(fixture('to_unicode_one_letter_off.pdf'));
+    const text = (...options) =>
+      doc
+        .extractChars(0, ...options)
+        .map((c) => c.char)
+        .join('');
+    assert.strictEqual(text(), 'tbu');
+    assert.strictEqual(text(undefined, undefined, false), 'sat');
+    assert.strictEqual(text([0, 690, 612, 40], undefined, false), 'sat');
+    assert.strictEqual(text([0, 0, 612, 40], undefined, false), '');
+    assert.strictEqual(text(undefined, undefined, true), 'tbu');
+  });
+
   it('every document and page read answers in its shape', (t) => {
     if (!available) return t.skip('wasm package not built');
     const doc = read();

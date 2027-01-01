@@ -592,58 +592,38 @@ impl LazyCMap {
     }
 
     /// Returns the parsed CMap, loading and caching it on first access.
+    ///
+    /// Nothing is read or logged under a lock: a logger may wait for one that
+    /// another reader of this font holds, as Python's does.
     pub fn get(&self) -> Option<Arc<CMap>> {
-        // Step 1: Check local cache
-        let mut parsed_guard = self.parsed.lock_or_recover();
-
-        if let Some(cached) = parsed_guard.as_ref() {
-            // Already parsed locally, return immediately
-            return Some(Arc::clone(cached));
+        if let Some(parsed) = self.get_if_parsed() {
+            return Some(parsed);
         }
+        let cmap = self.in_global_cache().or_else(|| self.parse())?;
+        // Of two threads that read it at once, both go on with the copy of the first.
+        Some(Arc::clone(self.parsed.lock_or_recover().get_or_insert(cmap)))
+    }
 
-        // Step 2: Check global cache
-        {
-            let mut global = CMAP_CACHE.lock_or_recover();
-            if let Some(cached) = global
-                .get(&self.cache_key)
-                .filter(|c| *c.source == *self.raw_stream)
-            {
-                let arc = Arc::clone(&cached.cmap);
-                // Update local cache for next access
-                *parsed_guard = Some(Arc::clone(&arc));
-                log::debug!("CMap cache hit (global) for stream hash {:?}", self.cache_key);
-                return Some(arc);
-            }
-        }
+    fn in_global_cache(&self) -> Option<Arc<CMap>> {
+        let mut cache = CMAP_CACHE.lock_or_recover();
+        let cached = cache.get(&self.cache_key)?;
+        (*cached.source == *self.raw_stream).then(|| Arc::clone(&cached.cmap))
+    }
 
-        // Step 3: Parse on miss
-        match parse_tounicode_cmap(&self.raw_stream) {
-            Ok(cmap) => {
-                let cmap_arc = Arc::new(cmap);
-
-                // Update local cache
-                *parsed_guard = Some(Arc::clone(&cmap_arc));
-
-                // Update global cache
-                {
-                    let mut global = CMAP_CACHE.lock_or_recover();
-                    global.insert(
-                        self.cache_key,
-                        CachedCMap {
-                            source: Arc::from(self.raw_stream.as_slice()),
-                            cmap: Arc::clone(&cmap_arc),
-                        },
-                    );
-                }
-
-                log::debug!("CMap parsed and cached (stream hash {:?})", self.cache_key);
-                Some(cmap_arc)
-            },
+    fn parse(&self) -> Option<Arc<CMap>> {
+        let cmap = match parse_tounicode_cmap(&self.raw_stream) {
+            Ok(cmap) => Arc::new(cmap),
             Err(e) => {
-                log::warn!("Failed to parse lazy CMap: {}", e);
-                None
+                log::warn!("Failed to parse lazy CMap: {e}");
+                return None;
             },
-        }
+        };
+        let entry = CachedCMap {
+            source: Arc::from(self.raw_stream.as_slice()),
+            cmap: Arc::clone(&cmap),
+        };
+        CMAP_CACHE.lock_or_recover().insert(self.cache_key, entry);
+        Some(cmap)
     }
 }
 

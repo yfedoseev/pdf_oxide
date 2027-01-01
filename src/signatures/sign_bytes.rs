@@ -576,8 +576,7 @@ fn signature_field_objects(
         Some(_) => return Err(Error::InvalidPdf("/AcroForm is not a dictionary".into())),
     };
 
-    // Its fields, and a name for the new one no top-level field already has
-    // (§12.7.3.2: a fully qualified field name must be unique).
+    // Its fields.
     let fields_ref = match form.get("Fields") {
         Some(Object::Reference(r)) => Some(*r),
         _ => None,
@@ -587,23 +586,6 @@ fn signature_field_objects(
         Some(other) => array_of(other, "/Fields")?,
         None => Vec::new(),
     };
-    let taken: std::collections::HashSet<Vec<u8>> = fields
-        .iter()
-        .filter_map(|f| match f {
-            Object::Reference(r) => doc.load_object(*r).ok(),
-            other => Some(other.clone()),
-        })
-        .filter_map(|f| {
-            f.as_dict()
-                .and_then(|d| d.get("T"))
-                .and_then(|t| t.as_string())
-                .map(<[u8]>::to_vec)
-        })
-        .collect();
-    let name = (1u32..=u32::MAX)
-        .map(|n| format!("Signature{n}"))
-        .find(|n| !taken.contains(n.as_bytes()))
-        .ok_or_else(|| Error::InvalidPdf("no free signature field name".into()))?;
 
     if let Some(existing) = &plan.field {
         // §12.7.4.5: signing an existing field fills in its /V.
@@ -611,6 +593,7 @@ fn signature_field_objects(
         filled.insert("V".to_string(), Object::Reference(ObjectRef::new(sig_id, 0)));
         out.push((existing.reference, Object::Dictionary(filled)));
     } else {
+        let name = free_signature_name(doc, &fields)?;
         out.push((
             field_ref,
             Object::Dictionary(HashMap::from([
@@ -694,6 +677,38 @@ fn signature_field_objects(
         },
     }
     Ok(out)
+}
+
+/// The first of `Signature1`, `Signature2`, … that no field of `fields`, the
+/// form's top level, has: a field's fully qualified name is its own
+/// (ISO 32000-1:2008 §12.7.3.2).
+fn free_signature_name(
+    doc: &crate::document::PdfDocument,
+    fields: &[crate::object::Object],
+) -> Result<String> {
+    const STEM: &str = "Signature";
+    let mut taken = std::collections::HashSet::new();
+    for field in fields {
+        // A field that cannot be read has no name a reader could show.
+        let Ok(field) = doc.resolve_shared(field) else {
+            continue;
+        };
+        let name = field
+            .as_dict()
+            .and_then(|d| d.get("T"))
+            .and_then(|name| doc.resolve_shared(name).ok());
+        let name = name
+            .as_ref()
+            .and_then(|name| name.as_string())
+            .map(crate::text_string::decode_text_string);
+        if let Some(name) = name.filter(|name| name.starts_with(STEM)) {
+            taken.insert(name);
+        }
+    }
+    (1u32..=u32::MAX)
+        .map(|n| format!("{STEM}{n}"))
+        .find(|name| !taken.contains(name))
+        .ok_or_else(|| Error::InvalidPdf("no free signature field name".into()))
 }
 
 /// Patch the `0000000000 0000000000 0000000000 0000000000` placeholder in the

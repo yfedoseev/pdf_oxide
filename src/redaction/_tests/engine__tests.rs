@@ -717,6 +717,34 @@ fn test_a_standard_14_glyph_is_inked_within_its_afm_box() {
     assert_eq!(ink(re_encoded, u32::from(b'k')), None);
 }
 
+/// The built-in sans serif is what such a font is drawn with where none is
+/// installed: its ink is inside the extent, whatever the family.
+#[test]
+fn test_the_ink_of_the_built_in_face_is_inside_the_extent() {
+    use crate::fonts::bundled::{DEJAVU_SANS, DEJAVU_SANS_BOLD};
+    for (family, program) in [
+        ("Helvetica", DEJAVU_SANS),
+        ("Times-Roman", DEJAVU_SANS),
+        ("Courier", DEJAVU_SANS),
+        ("Times-Bold", DEJAVU_SANS_BOLD),
+        ("Courier-Bold", DEJAVU_SANS_BOLD),
+    ] {
+        let font = font_info_of(&format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /{family} /Encoding /WinAnsiEncoding >>"
+        ));
+        let metrics = FontInfoMetrics::new(HashMap::from([("F1".to_string(), font)]));
+        let face = ttf_parser::Face::parse(program, 0).unwrap();
+        for letter in '!'..='~' {
+            let ink = face
+                .glyph_bounding_box(face.glyph_index(letter).unwrap())
+                .unwrap();
+            let (low, high) = metrics.ink_extent("F1", u32::from(letter)).unwrap();
+            assert!(low <= f32::from(ink.y_min) / 2048.0, "{family} {letter}: {low}");
+            assert!(high >= f32::from(ink.y_max) / 2048.0, "{family} {letter}: {high}");
+        }
+    }
+}
+
 /// A standard 14 font whose descriptor names a program that does not
 /// load is drawn by that program, not by the AFM metrics, so its glyphs
 /// have no ink extent and keep the envelope.
@@ -761,4 +789,52 @@ fn test_a_font_without_an_extent_keeps_the_envelope() {
     assert_eq!((a, d), (1.0, -0.30));
     let fonts = HashMap::new();
     assert_eq!(FontInfoMetrics::new(fonts).ascent_descent("F9"), (1.0, -0.30));
+}
+
+/// The encoding of a Type 3 font names the glyph of each code (Table 112). Where a name cannot be
+/// read, what the code draws is not known, and only the box of the font bounds it.
+#[test]
+fn test_a_type_3_font_with_an_encoding_that_cannot_be_read_is_not_bounded() {
+    let array = |values: &[i64]| -> Object {
+        Object::Array(values.iter().map(|&value| Object::Integer(value)).collect())
+    };
+    let differences = |names: Object| {
+        Some(Object::Dictionary(HashMap::from([("Differences".to_string(), names)])))
+    };
+    let resolve = |object: &Object| object.as_reference().is_none().then(|| object.clone());
+    // Whether the font is not bounded, and how many of its codes have a box of their own.
+    let read = |encoding: Option<Object>, font_box: Option<Object>| {
+        let glyph = Object::Stream {
+            dict: HashMap::new(),
+            data: b"10 0 1 2 3 4 d1 0 0 9 9 re f".to_vec().into(),
+        };
+        let procs = HashMap::from([("boxed".to_string(), glyph)]);
+        let mut font = HashMap::from([
+            ("FontMatrix".to_string(), array(&[1, 0, 0, 1, 0, 0])),
+            ("CharProcs".to_string(), Object::Dictionary(procs)),
+        ]);
+        font.extend(encoding.map(|encoding| ("Encoding".to_string(), encoding)));
+        font.extend(font_box.map(|corners| ("FontBBox".to_string(), corners)));
+        let boxes = Type3Boxes::read(&font, &resolve);
+        (boxes.unbounded, boxes.by_code.len())
+    };
+    let boxed = || Object::Name("boxed".to_string());
+    let damaged = || Object::Reference(crate::object::ObjectRef::new(99, 0));
+    let encodings = [
+        None,
+        Some(Object::Null),
+        Some(Object::Name("WinAnsiEncoding".to_string())),
+        Some(Object::Dictionary(HashMap::new())),
+        differences(damaged()),
+        differences(Object::Array(vec![Object::Integer(65), damaged(), boxed()])),
+        differences(Object::Array(vec![Object::Integer(65), Object::Null, boxed()])),
+        differences(Object::Array(vec![Object::Integer(65), boxed()])),
+    ];
+    let without_font_box = encodings.clone().map(|encoding| read(encoding, None));
+    let (is_read, is_unread) = ((false, 1), (true, 0));
+    assert_eq!(without_font_box[..7], [is_unread; 7]);
+    assert_eq!(without_font_box[7], is_read);
+    let with_font_box = encodings.map(|encoding| read(encoding, Some(array(&[0, 0, 5, 5]))));
+    assert_eq!(with_font_box[..7], [(false, 0); 7]);
+    assert_eq!(with_font_box[7], is_read);
 }

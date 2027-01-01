@@ -487,12 +487,34 @@ pub const Document = struct {
         page_index: i32,
         order: ReadingOrder,
     ) Error![]Char {
+        return self.extractCharsWithOptions(alloc, page_index, .{ .reading_order = order });
+    }
+
+    /// How `extractCharsWithOptions` reads a page's characters.
+    pub const CharReadOptions = struct {
+        /// `.topToBottom` or `.contentStream` (sorted by `sequence`).
+        reading_order: ReadingOrder = .topToBottom,
+        /// With `false` every font is read as one that has no `/ToUnicode`: by
+        /// its encoding and by the tables of its own program. It is for a file
+        /// whose `/ToUnicode` is known to be wrong; where the map is right, the
+        /// text read without it is poorer.
+        use_to_unicode: bool = true,
+    };
+
+    /// `extractChars` as `options` says. Free with `freeChars`.
+    pub fn extractCharsWithOptions(
+        self: Document,
+        alloc: std.mem.Allocator,
+        page_index: i32,
+        options: CharReadOptions,
+    ) Error![]Char {
         errdefer failedIn("extractChars");
         var code: i32 = 0;
-        const list = c.pdf_document_extract_chars_with_reading_order(
+        const list = c.pdf_document_extract_chars_with_options(
             self.handle,
             page_index,
-            @backingInt(order),
+            @backingInt(options.reading_order),
+            options.use_to_unicode,
             &code,
         ) orelse return fail(code);
         defer c.pdf_oxide_char_list_free(list);
@@ -6585,6 +6607,18 @@ test "a signature verdict that cannot be reached is an error, not -1" {
     last_error_code = 0;
     try std.testing.expectError(Error.PdfOxide, sig.verify());
     try std.testing.expect(lastErrorCode() != 0);
+}
+
+test "Document: characters are read without /ToUnicode when asked" {
+    const a = testing.allocator;
+    var doc = try Document.open("../tests/fixtures/to_unicode_one_letter_off.pdf");
+    defer doc.deinit();
+    inline for (.{ .{ true, "tbu" }, .{ false, "sat" } }) |case| {
+        const chars = try doc.extractCharsWithOptions(a, 0, .{ .use_to_unicode = case[0] });
+        defer Document.freeChars(a, chars);
+        try testing.expectEqual(case[1].len, chars.len);
+        for (case[1], chars) |want, ch| try testing.expectEqual(@as(u32, want), ch.character);
+    }
 }
 
 test "Document: reads, conversion options, content-stream order and char metrics" {

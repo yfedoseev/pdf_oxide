@@ -8886,6 +8886,25 @@ pub extern "C" fn pdf_document_extract_chars_with_reading_order(
     error_code: *mut i32,
 ) -> *mut FfiCharList {
     ffi_guard(error_code, ptr::null_mut(), || {
+        pdf_document_extract_chars_with_options(handle, page_index, reading_order, true, error_code)
+    })
+}
+
+/// The characters of page `page_index` in `reading_order`, as
+/// `pdf_document_extract_chars_with_reading_order` gives them. With
+/// `use_to_unicode` false every font is read as one that has no `/ToUnicode`:
+/// by its encoding and by the tables of its own program (ISO 32000-1:2008
+/// §9.10.2). It is for a file whose `/ToUnicode` is known to be wrong; where
+/// the map is right, the text read without it is poorer.
+#[no_mangle]
+pub extern "C" fn pdf_document_extract_chars_with_options(
+    handle: *mut PdfDocument,
+    page_index: i32,
+    reading_order: i32,
+    use_to_unicode: bool,
+    error_code: *mut i32,
+) -> *mut FfiCharList {
+    ffi_guard(error_code, ptr::null_mut(), || {
         let in_stream_order = match reading_order {
             PDF_READING_ORDER_TOP_TO_BOTTOM => false,
             PDF_READING_ORDER_CONTENT_STREAM => true,
@@ -8899,7 +8918,9 @@ pub extern "C" fn pdf_document_extract_chars_with_reading_order(
             return ptr::null_mut();
         }
         let doc = handle_ref(handle);
-        match doc.extract_visible_chars(page_index as usize) {
+        let options = crate::page_read_options::CharReadOptions::default()
+            .with_use_to_unicode(use_to_unicode);
+        match doc.extract_chars_with_options(page_index as usize, options) {
             Ok(mut chars) => {
                 if in_stream_order {
                     chars.sort_by_key(|c| c.sequence);

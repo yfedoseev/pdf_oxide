@@ -1504,7 +1504,7 @@ fn resolve_bytes_via_pdf_encoding(
     pdf_encoding: &crate::fonts::font_dict::Encoding,
     differences: &HashMap<u8, String>,
 ) -> HashMap<u8, u16> {
-    use crate::fonts::font_dict::{Encoding, FontInfo};
+    use crate::fonts::font_dict::{is_unused_in_win_ansi, Encoding, FontInfo};
 
     // Glyph name → GID (lowest GID wins on duplicate names — first occurrence
     // in the Charset reflects the subsetter's primary mapping).
@@ -1533,9 +1533,11 @@ fn resolve_bytes_via_pdf_encoding(
                 "MacRomanEncoding" => mac_roman_byte_to_name(byte),
                 "StandardEncoding" => standard_encoding_byte_to_name(byte),
                 "MacExpertEncoding" => crate::fonts::font_dict::mac_expert_byte_to_name(byte),
-                // WinAnsiEncoding, MacExpertEncoding, PDFDocEncoding, and any
-                // unrecognised string fall through to WinAnsi. Mac Expert is
-                // a non-text variant; PDF Doc Encoding overlaps WinAnsi.
+                // The codes it leaves unused are its bullet (Annex D.2, note 3).
+                "WinAnsiEncoding" => FontInfo::gid_to_standard_glyph_name(byte as u16)
+                    .or_else(|| is_unused_in_win_ansi(byte).then_some("bullet")),
+                // PDFDocEncoding, which overlaps WinAnsi, and any
+                // unrecognised string are read as WinAnsi.
                 _ => FontInfo::gid_to_standard_glyph_name(byte as u16),
             },
             Encoding::Custom(_) => FontInfo::gid_to_standard_glyph_name(byte as u16),

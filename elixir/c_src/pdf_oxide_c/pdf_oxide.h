@@ -3536,6 +3536,22 @@ FfiCharList *pdf_document_extract_chars_with_reading_order(PdfDocument *handle,
 #endif
 
 #if !defined(PDF_OXIDE_TARGET_WASM32)
+/**
+ * The characters of page `page_index` in `reading_order`, as
+ * `pdf_document_extract_chars_with_reading_order` gives them. With
+ * `use_to_unicode` false every font is read as one that has no `/ToUnicode`:
+ * by its encoding and by the tables of its own program (ISO 32000-1:2008
+ * §9.10.2). It is for a file whose `/ToUnicode` is known to be wrong; where
+ * the map is right, the text read without it is poorer.
+ */
+FfiCharList *pdf_document_extract_chars_with_options(PdfDocument *handle,
+                                                     int32_t page_index,
+                                                     int32_t reading_order,
+                                                     bool use_to_unicode,
+                                                     int32_t *error_code);
+#endif
+
+#if !defined(PDF_OXIDE_TARGET_WASM32)
 int32_t pdf_oxide_char_count(const FfiCharList *chars);
 #endif
 

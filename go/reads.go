@@ -31,6 +31,18 @@ const (
 	ReadingOrderContentStream ReadingOrder = 3
 )
 
+// CharReadOptions says how ExtractCharsWithOptions reads a page's characters.
+// The zero value reads them as ExtractChars does.
+type CharReadOptions struct {
+	// ReadingOrder is ReadingOrderTopToBottom or ReadingOrderContentStream.
+	ReadingOrder ReadingOrder
+	// IgnoreToUnicode reads every font as one that has no /ToUnicode: by its
+	// encoding and by the tables of its own program. It is for a file whose
+	// /ToUnicode is known to be wrong; where the map is right, the text read
+	// without it is poorer.
+	IgnoreToUnicode bool
+}
+
 // ConversionOptions are the Markdown, HTML and plain-text conversion
 // options by their Rust names: "preserve_layout", "detect_headings",
 // "extract_tables", "table_mode" ("full", "ruled-only", "off"),

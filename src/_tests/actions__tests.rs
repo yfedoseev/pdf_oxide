@@ -45,7 +45,7 @@ fn test_an_action_that_is_a_stream_is_seen() {
     let none = |_| None;
     assert_eq!(action_types(&direct, &none), ["Rendition", "JavaScript"]);
     let r = ObjectRef::new(4, 0);
-    let load = move |q: ObjectRef| (q == r).then(|| stream(d.clone()));
+    let load = move |q: ObjectRef| (q == r).then(|| Arc::new(stream(d.clone())));
     assert_eq!(action_types(&Object::Reference(r), &load), ["Rendition", "JavaScript"]);
 }
 
@@ -59,7 +59,8 @@ fn test_a_destination_array_is_not_an_action() {
 #[test]
 fn test_a_next_cycle_ends() {
     let r = ObjectRef::new(7, 0);
-    let load = move |q: ObjectRef| (q == r).then(|| action("GoTo", Some(Object::Reference(r))));
+    let load =
+        move |q: ObjectRef| (q == r).then(|| Arc::new(action("GoTo", Some(Object::Reference(r)))));
     assert_eq!(action_types(&Object::Reference(r), &load), ["GoTo"]);
 }
 

@@ -1638,12 +1638,18 @@ impl WasmPdfDocument {
     /// @param reading_order - Optional `"top_to_bottom"` (default) or
     ///   `"content_stream"`: the characters sorted by `sequence`, the order
     ///   the page draws them in. Any other value is an error.
+    /// @param use_to_unicode - Optional, `true` by default. With `false` every
+    ///   font is read as one that has no `/ToUnicode`: by its encoding and by
+    ///   the tables of its own program. It is for a file whose `/ToUnicode` is
+    ///   known to be wrong; where the map is right, the text read without it is
+    ///   poorer.
     #[wasm_bindgen(js_name = "extractChars")]
     pub fn extract_chars(
         &mut self,
         page_index: usize,
         region: Option<Vec<f32>>,
         reading_order: Option<String>,
+        use_to_unicode: Option<bool>,
     ) -> Result<JsValue, JsValue> {
         let _op = op_scope("extractChars");
         let in_stream_order = match reading_order.as_deref() {
@@ -1655,19 +1661,27 @@ impl WasmPdfDocument {
                 )));
             },
         };
+        let use_to_unicode = use_to_unicode.unwrap_or(true);
+        let options = crate::page_read_options::CharReadOptions::default()
+            .with_use_to_unicode(use_to_unicode);
         let inner = self.reader()?;
 
         let chars_result = if let Some(r) = region {
             if r.len() != 4 {
                 return Err(argument_error("Region must have exactly 4 elements [x, y, w, h]"));
             }
-            inner.extract_chars_in_rect(
-                page_index,
-                crate::geometry::Rect::new(r[0], r[1], r[2], r[3]),
-                crate::layout::RectFilterMode::Intersects,
-            )
+            let rect = crate::geometry::Rect::new(r[0], r[1], r[2], r[3]);
+            let mode = crate::layout::RectFilterMode::Intersects;
+            if use_to_unicode {
+                inner.extract_chars_in_rect(page_index, rect, mode)
+            } else {
+                use crate::layout::SpatialCollectionFiltering;
+                inner
+                    .extract_chars_with_options(page_index, options)
+                    .map(|chars| chars.filter_by_rect(&rect, mode))
+            }
         } else {
-            inner.extract_visible_chars(page_index)
+            inner.extract_chars_with_options(page_index, options)
         };
 
         let mut chars =
@@ -3066,6 +3080,7 @@ impl WasmPdfPageRegion {
                 self.region.width,
                 self.region.height,
             ]),
+            None,
             None,
         )
     }

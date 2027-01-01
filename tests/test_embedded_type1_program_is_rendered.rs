@@ -44,6 +44,18 @@ fn rect_charstring(sbx: i32, width: i32, x0: i32, w: i32, h: i32) -> Vec<u8> {
 /// A one-page PDF drawing `text` at 100 pt in the given Type 1 program, with
 /// or without a `/Widths` array.
 fn page_with_program(program: &[u8], text: &str, widths: Option<&str>) -> Vec<u8> {
+    page_with_font_entries(program, text, widths, 4, "")
+}
+
+/// [`page_with_program`] with these `/Flags` and more entries in the font
+/// dictionary.
+fn page_with_font_entries(
+    program: &[u8],
+    text: &str,
+    widths: Option<&str>,
+    flags: u32,
+    entries: &str,
+) -> Vec<u8> {
     let content = format!("BT /F1 100 Tf 50 100 Td ({text}) Tj ET\n");
     let widths_entry = widths
         .map(|w| format!("/FirstChar 65 /LastChar 66 /Widths {w} "))
@@ -79,16 +91,18 @@ fn page_with_program(program: &[u8], text: &str, widths: Option<&str>) -> Vec<u8
         5,
         &format!(
             "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+TestFont {widths_entry}\
-             /FontDescriptor 6 0 R >>"
+             /FontDescriptor 6 0 R {entries}>>"
         ),
         None,
     );
     obj(
         &mut pdf,
         6,
-        "<< /Type /FontDescriptor /FontName /ABCDEF+TestFont /Flags 4 \
-         /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 \
-         /CapHeight 700 /StemV 80 /FontFile 7 0 R >>",
+        &format!(
+            "<< /Type /FontDescriptor /FontName /ABCDEF+TestFont /Flags {flags} \
+             /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 \
+             /CapHeight 700 /StemV 80 /FontFile 7 0 R >>"
+        ),
         None,
     );
     // Object 7: the program, with the Type 1 stream lengths.
@@ -256,4 +270,35 @@ fn test_pdf_widths_position_the_next_glyph() {
     let bar_at_hsbw = ink_in(&png, 300.0, 122.0, 105.0, 138.0, 155.0);
     assert!(bar_at_widths > 0.95, "B sits where /Widths puts it; got {bar_at_widths:.3}");
     assert!(bar_at_hsbw < 0.02, "and not where hsbw would; got {bar_at_hsbw:.3}");
+}
+
+/// WinAnsiEncoding shows its bullet for the codes it leaves unused (Annex D.2,
+/// note 3), and the program has a glyph of that name.
+#[test]
+fn test_the_programs_bullet_is_painted_for_an_unused_win_ansi_code() {
+    let program = build_pfa(
+        &[
+            (".notdef", vec![13, 14]),
+            ("bullet", rect_charstring(0, 700, 0, 600, 600)),
+            ("A", rect_charstring(0, 700, 600, 100, 100)),
+        ],
+        &[(149, "bullet"), (129, "A")],
+    );
+    let square = |encoding: &str, code: &str| {
+        let entries = format!("/Encoding {encoding} ");
+        let page = page_with_font_entries(&program, code, None, 32, &entries);
+        let doc = PdfDocument::from_bytes(page).expect("open");
+        let png = render_page(&doc, 0, &RenderOptions::default())
+            .expect("render")
+            .data;
+        let text = doc.extract_text(0).expect("text").trim_end().to_string();
+        (text, ink_in(&png, 300.0, 55.0, 105.0, 105.0, 155.0))
+    };
+    let based = "<< /BaseEncoding /WinAnsiEncoding /Differences [65 /A] >>";
+    let bullet = ("\u{2022}".to_string(), 1.0);
+    assert_eq!(square("/WinAnsiEncoding", "\\177"), bullet);
+    assert_eq!(square(based, "\\235"), bullet);
+    // A code of the program's own encoding is no unused one.
+    assert_eq!(square("/WinAnsiEncoding", "\\201"), ("A".to_string(), 0.0));
+    assert_eq!(square("/MacRomanEncoding", "\\177"), (String::new(), 0.0));
 }

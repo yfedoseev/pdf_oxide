@@ -29,9 +29,9 @@ const CFF: &[u8] = &[
     0x16, 0xF8, 0x56, 0xF9, 0x50, 0xFC, 0x56, 0x06, 0x0E,
 ];
 
-/// A page showing byte `code` at 100 pt in a Type 1 font with that CFF
+/// A page showing byte `code` at 100 pt in a Type 1 font with this CFF
 /// program and `/Encoding` `encoding`.
-fn page(encoding: &str, code: u8) -> Vec<u8> {
+fn page(program: &[u8], encoding: &str, code: u8) -> Vec<u8> {
     let content = format!("BT /F1 100 Tf 0 20 Td <{code:02X}> Tj ET");
     let mut pdf = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::new();
@@ -66,8 +66,8 @@ fn page(encoding: &str, code: u8) -> Vec<u8> {
         b"<< /Type /FontDescriptor /FontName /SynthCFF /Flags 32 /FontBBox [0 0 1000 700] \
           /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 /FontFile3 7 0 R >>",
     );
-    let mut s = format!("<< /Subtype /Type1C /Length {} >>\nstream\n", CFF.len()).into_bytes();
-    s.extend_from_slice(CFF);
+    let mut s = format!("<< /Subtype /Type1C /Length {} >>\nstream\n", program.len()).into_bytes();
+    s.extend_from_slice(program);
     s.extend_from_slice(b"\nendstream");
     obj(&mut pdf, &s);
     let xref = pdf.len();
@@ -84,7 +84,11 @@ fn page(encoding: &str, code: u8) -> Vec<u8> {
 
 /// Whether the left and the right half of the glyph's em are inked.
 fn halves(encoding: &str, code: u8) -> (bool, bool) {
-    let doc = PdfDocument::from_bytes(page(encoding, code)).unwrap();
+    halves_of(CFF, encoding, code)
+}
+
+fn halves_of(program: &[u8], encoding: &str, code: u8) -> (bool, bool) {
+    let doc = PdfDocument::from_bytes(page(program, encoding, code)).unwrap();
     let img = render_page(&doc, 0, &RenderOptions::with_dpi(72).as_raw()).unwrap();
     let (w, h) = (img.width as usize, img.height as usize);
     let dark = |x: usize| img.data[((h - 1 - 50) * w + x) * 4] < 128;
@@ -106,4 +110,24 @@ fn test_win_ansi_base_still_paints_its_glyph() {
 #[test]
 fn test_mac_expert_encoding_paints_the_expert_glyph() {
     assert_eq!(halves("/MacExpertEncoding", 0x61), (false, true), "Asmall");
+}
+
+/// WinAnsiEncoding shows its bullet for the codes it leaves unused (Annex D.2,
+/// note 3), as the base of an encoding dictionary too.
+#[test]
+fn test_an_unused_win_ansi_code_paints_the_bullet() {
+    // `Adieresis`, string 173 of the standard strings, becomes `bullet`, 116.
+    let mut program = CFF.to_vec();
+    let charset = program.windows(2).position(|w| w == [0x00, 0xAD]).unwrap();
+    program[charset + 1] = 116;
+    let based = |base: &str| {
+        format!("<< /Type /Encoding /BaseEncoding /{base} /Differences [32 /space 129 /Euro] >>")
+    };
+    let (bullet, euro, nothing) = ((true, false), (false, true), (false, false));
+    for code in [0x7F, 0x8D, 0x8F, 0x90, 0x9D] {
+        assert_eq!(halves_of(&program, "/WinAnsiEncoding", code), bullet, "{code}");
+        assert_eq!(halves_of(&program, &based("WinAnsiEncoding"), code), bullet, "{code}");
+    }
+    assert_eq!(halves_of(&program, &based("WinAnsiEncoding"), 129), euro);
+    assert_eq!(halves_of(&program, &based("MacRomanEncoding"), 0x7F), nothing);
 }

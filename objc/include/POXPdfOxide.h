@@ -9,7 +9,7 @@
 
 /// Binding version, kept in lock-step with the workspace crate by
 /// scripts/sync_version.py (the single source of truth is Cargo.toml).
-#define POX_PDF_OXIDE_VERSION "0.3.82"
+#define POX_PDF_OXIDE_VERSION "0.3.83"
 
 // Foundation SDKs before NS_ERROR_ENUM / NS_NOESCAPE (and GNUstep) lack them.
 #ifndef NS_ERROR_ENUM
@@ -394,6 +394,14 @@ typedef NS_ENUM(int32_t, POXReadingOrder) {
 /// POXReadingOrderContentStream (sorted by `sequence`); another order fails.
 - (nullable NSArray<POXChar*>*)extractChars:(NSInteger)page
                                readingOrder:(POXReadingOrder)order
+                                      error:(NSError**)error;
+/// The characters of a page in `order`. With `useToUnicode` NO every font is
+/// read as one that has no `/ToUnicode`: by its encoding and by the tables of
+/// its own program. It is for a file whose `/ToUnicode` is known to be wrong;
+/// where the map is right, the text read without it is poorer.
+- (nullable NSArray<POXChar*>*)extractChars:(NSInteger)page
+                               readingOrder:(POXReadingOrder)order
+                               useToUnicode:(BOOL)useToUnicode
                                       error:(NSError**)error;
 /// Markdown, HTML and plain text with `options`, the ConversionOptions fields
 /// by their Rust names (e.g. @{@"include_artifacts" : @NO}); an unknown key

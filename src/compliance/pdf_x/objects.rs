@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::types::{PdfXLevel, XComplianceError, XErrorCode, XValidationResult};
 use crate::compliance::object_rules;
-use crate::compliance::resources::{resolve_dict, walk_resources_with, ResourceWalk};
+use crate::compliance::resources::{resolve_dict, ResourceWalk, SharedDict};
 use crate::document::PdfDocument;
 use crate::error::Result;
 use crate::object::{Object, ObjectRef};
@@ -42,20 +42,21 @@ fn not_evaluated(result: &mut XValidationResult, rule: &str) {
     }
 }
 
-/// Run every object check of this module.
+/// Run every object check of this module on what `walk` found, which read the
+/// content's drawing and text.
 pub(crate) fn validate_objects(
     level: PdfXLevel,
     document: &PdfDocument,
+    walk: &ResourceWalk,
     result: &mut XValidationResult,
 ) -> Result<()> {
-    let walk = walk_resources_with(document, true);
-    for place in &walk.unreadable {
+    for place in walk.unreadable() {
         unreadable(result, place, "XObjects, graphics states and fonts");
     }
-    check_xobjects(level, document, &walk, result);
-    check_ext_gstates(document, &walk, result);
-    check_colour_spaces(level, document, &walk, result);
-    check_fonts(document, &walk, result);
+    check_xobjects(level, document, walk, result);
+    check_ext_gstates(document, walk, result);
+    check_colour_spaces(level, document, walk, result);
+    check_fonts(document, walk, result);
     check_external_streams(document, result);
     check_embedded_files(level, document, result)?;
     check_pages_and_annotations(document, result)?;
@@ -146,7 +147,7 @@ fn check_xobjects(
             _ => {},
         }
     }
-    let (ps, unparsed) = object_rules::operator_uses(walk, "PS");
+    let (ps, unparsed) = object_rules::postscript_uses(walk);
     for place in unparsed {
         unreadable(result, &place, "operators");
     }
@@ -236,7 +237,7 @@ fn check_colour_spaces(
     result: &mut XValidationResult,
 ) {
     if !level.allows_rgb() {
-        let (uses, _) = crate::compliance::colour_use::colour_uses(document);
+        let (uses, _) = crate::compliance::colour_use::colour_uses(document, walk);
         let mut reported = HashSet::new();
         for u in uses {
             if u.family == crate::compliance::colour_use::Family::Lab
@@ -397,7 +398,6 @@ fn codes_by_font(
     document: &PdfDocument,
     walk: &ResourceWalk,
 ) -> HashMap<ObjectRef, HashSet<Vec<u8>>> {
-    use crate::content::operators::{Operator, TextElement};
     let mut out: HashMap<ObjectRef, HashSet<Vec<u8>>> = HashMap::new();
     for scope in &walk.scopes {
         let fonts = scope
@@ -405,33 +405,9 @@ fn codes_by_font(
             .get("Font")
             .and_then(|f| resolve_dict(document, f))
             .unwrap_or_default();
-        for data in &scope.content {
-            let Ok(ops) = crate::content::parser::parse_content_stream(data) else {
-                continue;
-            };
-            let mut current: Option<ObjectRef> = None;
-            for op in &ops {
-                let shown: Vec<&[u8]> = match op {
-                    Operator::Tf { font, .. } => {
-                        current = fonts.get(font).and_then(Object::as_reference);
-                        continue;
-                    },
-                    Operator::Tj { text } | Operator::Quote { text } => vec![text.as_slice()],
-                    Operator::DoubleQuote { text, .. } => vec![text.as_slice()],
-                    Operator::TJ { array } => array
-                        .iter()
-                        .filter_map(|e| match e {
-                            TextElement::String(s) => Some(s.as_slice()),
-                            TextElement::Offset(_) => None,
-                        })
-                        .collect(),
-                    _ => continue,
-                };
-                if let Some(r) = current {
-                    out.entry(r)
-                        .or_default()
-                        .extend(shown.into_iter().map(<[u8]>::to_vec));
-                }
+        for (name, codes) in scope.content.iter().flat_map(|content| &content.shown) {
+            if let Some(font) = fonts.get(name).and_then(Object::as_reference) {
+                out.entry(font).or_default().extend(codes.iter().cloned());
             }
         }
     }
@@ -693,7 +669,8 @@ fn check_external_streams(document: &PdfDocument, result: &mut XValidationResult
     // the trailer's /Size, which the file states and may inflate.
     let mut external = Vec::new();
     for id in document.every_object_id() {
-        if let Ok(Object::Stream { dict, .. }) = document.load_object(ObjectRef::new(id, 0)) {
+        let object = document.load_object_shared(ObjectRef::new(id, 0));
+        if let Ok(Object::Stream { dict, .. }) = object.as_deref() {
             if ["F", "FFilter", "FDecodeParms"]
                 .iter()
                 .any(|k| dict.contains_key(*k))
@@ -766,7 +743,8 @@ fn check_pages_and_annotations(
     result: &mut XValidationResult,
 ) -> Result<()> {
     for page in 0..document.page_count()? {
-        let Ok(Object::Dictionary(dict)) = document.get_page(page) else {
+        let page_object = document.page_object(page);
+        let Ok(Object::Dictionary(dict)) = page_object.as_deref() else {
             continue;
         };
         if dict.contains_key("SeparationInfo") {
@@ -782,7 +760,7 @@ fn check_pages_and_annotations(
         else {
             continue;
         };
-        let resolved: Vec<Dict> = annots
+        let resolved: Vec<SharedDict> = annots
             .iter()
             .filter_map(|a| resolve_dict(document, a))
             .collect();

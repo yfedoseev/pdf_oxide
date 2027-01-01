@@ -6,7 +6,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::cache::MutexExt;
+use super::separate_accents::{combining_form, is_over_the_next_letter};
+use super::trailing_spacing::{NotedSpacing, TrailingSpacing};
+use crate::cache::{BoundedEntryCache, MutexExt};
 use crate::color::cmyk_to_rgb;
 use crate::config::ExtractionProfile;
 use crate::content::graphics_state::{GraphicsStateStack, Matrix};
@@ -234,6 +236,9 @@ pub struct TextExtractionConfig {
     ///
     /// **HEURISTIC**: When a TJ array contains a negative offset (in text space units),
     /// and that offset exceeds this threshold, a space character is inserted.
+    ///
+    /// In vertical writing a positive offset opens the gap, and is compared
+    /// negated.
     ///
     /// **Default**: -120.0 units ≈ 0.12em
     /// - Typical word space: 0.25-0.33em (250-330 units)
@@ -1639,6 +1644,31 @@ impl InkIndex {
     }
 }
 
+/// The text of `run` from its first letter on, and how far that letter stands
+/// after the run's start, where the letter carries an accent drawn before it as
+/// a glyph of its own; the whole text and 0 otherwise. The two are composed once
+/// the runs are joined, so the gap before the run is the one before the letter.
+fn from_the_accented_letter(run: &TextSpan) -> (&str, f32) {
+    let whole = (run.text.as_str(), 0.0);
+    let mut chars = run.text.chars();
+    // Read as in a monospaced font: a backtick before a word is a quotation mark
+    // more often than an accent. A combining mark, its own combining form, goes
+    // on the letter before the run.
+    let is_accent = |c| combining_form(c, true).is_some_and(|mark| mark != c);
+    if !chars.next().is_some_and(is_accent) || !chars.as_str().starts_with(char::is_alphabetic) {
+        return whole;
+    }
+    if run.char_x_offsets.len() != run.text.chars().count() {
+        return (chars.as_str(), 0.0);
+    }
+    match run.char_x_offsets[..] {
+        [accent, letter, ..] if is_over_the_next_letter(run, 0) => {
+            (chars.as_str(), letter - accent)
+        },
+        _ => whole,
+    }
+}
+
 /// How much wider than a letter-spaced line's tracking a gap must be to be
 /// a word gap: poppler's factor for a line of one-character words.
 const LETTER_SPACED_WORD_GAP_RATIO: f32 = 1.3;
@@ -2444,6 +2474,34 @@ fn run_is_mirrored(combined: &Matrix) -> bool {
     combined.a * combined.d - combined.b * combined.c < 0.0
 }
 
+/// The widest gap inside a run that takes no space, where the font's space
+/// glyph advances by `space`: half of it, and at least a quarter em.
+fn widest_seam(space: f32, font_size: f32) -> f32 {
+    (space * 0.5).max(font_size * 0.25)
+}
+
+/// The narrowest space glyph that is a word space, in ems: a condensed face's
+/// is about a fifth. A font that declares less gives its words no measure.
+const NARROWEST_WORD_SPACE_EM: f32 = 0.2;
+
+/// The least slant that reads as italic: the distance a glyph's top leans
+/// forward for each unit of its height. The obliques of the standard fonts
+/// lean 0.21 (Helvetica, Courier: 12°), and a word processor's made-up italic
+/// about a third; less than a tenth (6°) is a skewed scan or rounding.
+const ITALIC_SLANT: f32 = 0.1;
+
+/// Whether `combined` (`T_m × CTM`) leans glyphs forward as an italic face
+/// does: its `(c, d)` row, the direction glyphs rise in, tilts towards the
+/// `(a, b)` row they advance along (ISO 32000-1:2008 §8.3.3 calls it a skew).
+/// Turning and scaling lean nothing.
+fn leans_as_italic(combined: &Matrix) -> bool {
+    let along = combined.a.hypot(combined.b);
+    let forward = (combined.a * combined.c + combined.b * combined.d) / along;
+    let rise = (combined.a * combined.d - combined.b * combined.c).abs() / along;
+    // A degenerate matrix compares false.
+    rise > 0.0 && forward >= ITALIC_SLANT * rise
+}
+
 /// The directions a run of glyphs drawn under `combined` (`T_m × CTM`)
 /// advances along and rises along on the page, each of unit length:
 /// `[ux, uy, vx, vy]`. A turned, skewed or mirrored matrix turns, skews or
@@ -2456,6 +2514,22 @@ fn run_axes(combined: &Matrix) -> Option<[f32; 4]> {
         combined.c / lv,
         combined.d / lv,
     ])
+}
+
+/// [`run_axes`] of the box a character is given: along the writing direction,
+/// and at right angles to it on the side the glyphs rise. A slant (an italic
+/// made by the text matrix) moves no origin and changes no advance (ISO
+/// 32000-1:2008 §9.4.4), so it does not widen the box over the next character.
+fn box_axes(combined: &Matrix) -> Option<[f32; 4]> {
+    let [ux, uy, ..] = run_axes(combined)?;
+    let side = if run_is_mirrored(combined) { -1.0 } else { 1.0 };
+    Some([ux, uy, -uy * side, ux * side])
+}
+
+/// Whether text under `combined` stands upright on the page, neither turned
+/// nor mirrored nor sheared.
+fn is_upright(combined: &Matrix) -> bool {
+    combined.b.abs() <= 1e-4 && combined.c.abs() <= 1e-4 && combined.a > 0.0 && combined.d > 0.0
 }
 
 /// The page-space box of the marks a run of glyphs lays down, for the clip
@@ -2520,6 +2594,8 @@ pub(crate) struct CachedFormSpans {
     /// a page replaying the form has the page's fonts loaded, which may name
     /// another font by the same resource name.
     fonts: Vec<Option<Arc<FontInfo>>>,
+    /// Whether instructions of the form, or of one it draws, were not read.
+    is_read_in_part: bool,
 }
 
 impl CachedFormSpans {
@@ -2551,6 +2627,7 @@ impl CachedFormSpans {
             code_mapping: CodeMapping::default(),
             nested: Vec::new(),
             fonts: Vec::new(),
+            is_read_in_part: false,
         }
     }
 }
@@ -2586,7 +2663,8 @@ impl TjBuffer {
             Some(f) if f.is_bold() => FontWeight::Bold,
             _ => FontWeight::Normal,
         };
-        let is_italic = cached_font.as_ref().map(|f| f.is_italic()).unwrap_or(false);
+        let is_italic =
+            cached_font.as_ref().is_some_and(|f| f.is_italic()) || leans_as_italic(&combined);
         // Invisible text (Tr 3/7, ISO 32000-1 §9.3.6) is never real visible
         // monospace content — it's an OCR text-sandwich layer sitting under
         // a scanned page image, or deliberately hidden text. Such layers
@@ -2808,6 +2886,42 @@ impl TjBuffer {
             let per_char = w_sum / chars.max(1) as f32;
             self.widths_spread = true;
             self.char_widths.extend((0..chars).map(|_| per_char));
+        }
+    }
+
+    /// The advance of the font's space glyph at `font_size`; half an em where
+    /// the run has no font or the font no such advance.
+    fn space_advance(&self, font_size: f32) -> f32 {
+        self.cached_font
+            .as_ref()
+            .map(|font| font.get_space_glyph_width() / 1000.0 * font_size)
+            .filter(|w| *w > 0.0)
+            .unwrap_or(font_size * 0.5)
+    }
+
+    /// The spacing after the run's last glyph, in text space.
+    fn trailing_spacing(&self, font_size: f32) -> TrailingSpacing {
+        if self.char_extras.len() == self.char_widths.len() {
+            TrailingSpacing::of(&self.unicode, &self.char_extras, font_size)
+        } else {
+            TrailingSpacing::default()
+        }
+    }
+
+    /// End the run at its last glyph where the next is placed `along` it, back
+    /// inside the spacing after that glyph.
+    fn end_at_the_last_glyph(&mut self, along: f32, font_size: f32) {
+        let spacing = self.trailing_spacing(font_size);
+        let gap = along - self.accumulated_width;
+        if self.wmode != 0 || spacing.gap_from_the_glyph(gap, font_size).is_none() {
+            return;
+        }
+        if let (Some(width), Some(extra)) =
+            (self.char_widths.last_mut(), self.char_extras.last_mut())
+        {
+            *width -= spacing.after_last;
+            *extra = 0.0;
+            self.accumulated_width -= spacing.after_last;
         }
     }
 
@@ -3572,6 +3686,11 @@ pub struct TextExtractor<'doc> {
     /// When a `cs` operator sets a Separation or DeviceN color space whose ink name(s)
     /// match one of these entries, subsequent text is suppressed until the color space changes.
     excluded_inks: HashSet<String>,
+    /// Whether every font is read as one with no `/ToUnicode`.
+    ignores_to_unicode: bool,
+    /// The fonts read so far as if they had no `/ToUnicode`, by the address
+    /// of the font each was made from: one that many forms name is made once.
+    fonts_without_to_unicode: BoundedEntryCache<usize, crate::document::FontWithoutToUnicode>,
     /// Whether the current fill color space is an excluded ink.
     ///
     /// Set when SetFillColorSpace resolves to a Separation or DeviceN color space
@@ -3615,6 +3734,11 @@ pub struct TextExtractor<'doc> {
     /// The spacing in the advances of the page's runs, per run that has any:
     /// read by `cut_spread_runs_at_other_glyphs` once every run exists.
     spacing_records: Vec<SpacingRecord>,
+
+    /// The spacing after the last glyph of each run that ends in some, by the
+    /// run's `TextSpan::sequence`; of a run that was cut, of its last piece.
+    /// Read by the merge, once every pass that may cut a run is done.
+    trailing_spacing: HashMap<usize, NotedSpacing>,
     /// History of TJ array offsets for statistical analysis
     ///
     /// Tracks TJ offset values to detect justified vs. normal text through
@@ -3738,6 +3862,12 @@ impl GrowingRun {
         self.strong_rtl = self.strong_rtl || added.chars().any(crate::text::bidi::is_strong_rtl);
     }
 
+    /// The last of the run's `count` widths is another one now: a sum of
+    /// widths before it still holds.
+    fn last_width_changed(&mut self, count: usize) {
+        self.width_prefix = self.width_prefix.filter(|&(summed, _)| summed < count);
+    }
+
     /// `widths[..end].iter().sum()` for `end >= 1`, adding only the widths
     /// past those summed last time, and the last one afresh.
     fn sum_widths(&mut self, widths: &[f32], end: usize) -> f32 {
@@ -3761,6 +3891,10 @@ impl GrowingRun {
 /// as one black — while text set apart by colour (red, blue, a mid grey
 /// against black) differs by a quarter of the range or more.
 const INK_TOLERANCE: f32 = 0.2;
+
+/// How many characters at the end of a run are looked through for the letter
+/// that tells its direction: a number or a date after a word is shorter.
+const NEUTRALS_LOOKED_THROUGH: usize = 32;
 
 /// Whether two fill colours (RGB, 0–1) are one ink for splitting runs: no
 /// channel differs by more than [`INK_TOLERANCE`]. Layout heuristic.
@@ -3873,6 +4007,7 @@ impl<'doc> TextExtractor<'doc> {
             tj_span_buffer: None, // No buffer initially
             actual_text_run_depth: None,
             spacing_records: Vec::new(),
+            trailing_spacing: HashMap::new(),
             span_sequence_counter: 0, // Initialize sequence counter
             span_fonts: Vec::new(),
             glued_span_fonts: HashMap::new(),
@@ -3892,6 +4027,8 @@ impl<'doc> TextExtractor<'doc> {
             bbox_judged: Vec::new(),
             bbox_reported: HashSet::new(),
             excluded_inks: HashSet::new(),
+            ignores_to_unicode: false,
+            fonts_without_to_unicode: BoundedEntryCache::new(512),
             inside_excluded_ink: false,
             tj_offset_history: Vec::with_capacity(1000), // Track TJ offsets for statistical analysis
             tj_sum: 0.0,
@@ -4167,6 +4304,18 @@ impl<'doc> TextExtractor<'doc> {
         self.has_emission_filter()
     }
 
+    /// Read every font as one with no `/ToUnicode`: by the other methods of
+    /// ISO 32000-1:2008 §9.10.2 and the font program's own tables.
+    pub(crate) fn ignore_to_unicode(&mut self) {
+        self.ignores_to_unicode = true;
+    }
+
+    /// Whether [`Self::ignore_to_unicode`] was asked for: the fonts here are
+    /// then not the ones the document keeps for its other reads.
+    pub(crate) fn ignores_to_unicode(&self) -> bool {
+        self.ignores_to_unicode
+    }
+
     /// Set layer names (Optional Content Groups) to exclude from extraction.
     ///
     /// Content within BDC/EMC scopes tagged "OC" whose OCG /Name matches one of
@@ -4239,6 +4388,17 @@ impl<'doc> TextExtractor<'doc> {
         self.flush_tj_span_buffer()
     }
 
+    /// A `TJ` number as horizontal writing states it: a negative one opens a
+    /// gap. Down a vertical line it is a positive one that does (ISO
+    /// 32000-1:2008 §9.4.3, Table 109).
+    fn tj_number_along_line(&self, offset: f32) -> f32 {
+        if self.state_stack.current().text_wmode == 0 {
+            offset
+        } else {
+            -offset
+        }
+    }
+
     /// A `TJ` number as the value the word-space test weighs, in thousandths
     /// of an em: a stand-in for the decision, not a gap. ISO 32000-1:2008
     /// §9.4.4 moves the pen after each glyph by its width less the number,
@@ -4252,14 +4412,21 @@ impl<'doc> TextExtractor<'doc> {
     /// an em apart (the word margin other readers use), it is weighed as it
     /// stands, so a lightly tracked line keeps a word gap the threshold
     /// passes. A positive `Tc` is the run's own letter spacing, opened
-    /// between every glyph alike, and is not counted.
+    /// between every glyph alike, and is not counted. Down a vertical line a
+    /// positive `Tc` draws the glyphs together (§9.3.2), and so it does where
+    /// the size is negative.
     fn tj_offset_gap(&self, offset: f32) -> f32 {
         let state = self.state_stack.current();
-        let size = state.font_size.abs();
-        if size.is_nan() || size <= 0.0 || !state.char_space.is_finite() || !offset.is_finite() {
+        let offset = self.tj_number_along_line(offset);
+        let spacing_em = if state.text_wmode == 0 {
+            state.char_space / state.font_size
+        } else {
+            -state.char_space / state.font_size
+        };
+        if !spacing_em.is_finite() || !offset.is_finite() {
             return offset;
         }
-        let tracking = -1000.0 * state.char_space.min(0.0) / size;
+        let tracking = -1000.0 * spacing_em.min(0.0);
         if tracking <= 0.0 {
             return offset;
         }
@@ -5319,6 +5486,7 @@ impl<'doc> TextExtractor<'doc> {
             }
         }
         let mut load_failure: Option<String> = None;
+        let ignores_to_unicode = self.ignores_to_unicode;
         let info = self
             .ext_gstate_fonts
             .entry(font_ref)
@@ -5327,7 +5495,12 @@ impl<'doc> TextExtractor<'doc> {
                     .load_object(font_ref)
                     .and_then(|f| FontInfo::from_dict(&f, doc))
                 {
-                    Ok(info) => Some(Arc::new(info)),
+                    Ok(mut info) => {
+                        if ignores_to_unicode {
+                            info.forget_to_unicode();
+                        }
+                        Some(Arc::new(info))
+                    },
                     Err(e) => {
                         log::warn!("ExtGState /Font {font_ref}: {e}");
                         load_failure = Some(e.to_string());
@@ -5385,7 +5558,10 @@ impl<'doc> TextExtractor<'doc> {
     /// extractor.add_font("F1".to_string(), font);
     /// # }
     /// ```
-    pub fn add_font(&mut self, name: String, font: FontInfo) {
+    pub fn add_font(&mut self, name: String, mut font: FontInfo) {
+        if self.ignores_to_unicode {
+            font.forget_to_unicode();
+        }
         self.set_font(name, Arc::new(font));
     }
 
@@ -5394,10 +5570,32 @@ impl<'doc> TextExtractor<'doc> {
         self.set_font(name, font);
     }
 
+    /// `font`, which has a `/ToUnicode`, as it would be with none.
+    fn font_without_to_unicode(&mut self, font: &Arc<FontInfo>) -> Arc<FontInfo> {
+        let key = Arc::as_ptr(font) as usize;
+        if let Some(kept) = self.fonts_without_to_unicode.get(&key) {
+            return Arc::clone(&kept.made);
+        }
+        let Some(doc) = self.document else {
+            let mut made = FontInfo::clone(font);
+            made.forget_to_unicode();
+            return Arc::new(made);
+        };
+        let entry = doc.font_without_to_unicode(font);
+        let made = Arc::clone(&entry.made);
+        self.fonts_without_to_unicode.insert(key, entry);
+        made
+    }
+
     /// Every change to the font table goes through here or
     /// [`note_font_change`](Self::note_font_change), so that a form's changes
     /// are undone when it ends.
     fn set_font(&mut self, name: String, font: Arc<FontInfo>) {
+        let font = if self.ignores_to_unicode && font.to_unicode.is_some() {
+            self.font_without_to_unicode(&font)
+        } else {
+            font
+        };
         self.note_font_change(&name);
         if self.pending_fonts.remove(&name).is_some() {
             self.pending_version += 1;
@@ -5544,8 +5742,8 @@ impl<'doc> TextExtractor<'doc> {
         };
         // Noted before the named entry goes: a font of the page's built while
         // a form runs is put back as the page's when the form ends.
-        self.set_font(name.to_string(), Arc::clone(&font));
-        Ok(Some(font))
+        self.set_font(name.to_string(), font);
+        Ok(self.fonts.get(name).cloned())
     }
 
     /// Build every font the extractor names and has not built, for a caller
@@ -6044,7 +6242,12 @@ impl<'doc> TextExtractor<'doc> {
         // into a real neighbour and become impossible to separate later.
         self.drop_subresolution_spans();
 
+        self.note_trailing_spacing();
         if self.keep_stream_order {
+            let trailing = std::mem::take(&mut self.trailing_spacing);
+            for span in &mut self.spans {
+                Self::spacing_after(&trailing, span).trim_finished(span);
+            }
             self.spans.sort_by_key(|s| s.sequence);
             self.resolve_span_fonts();
             return Ok(std::mem::take(&mut self.spans));
@@ -8563,8 +8766,43 @@ impl<'doc> TextExtractor<'doc> {
         crate::layout::overdrawn::of_page(&pieces)
     }
 
+    /// Fill `trailing_spacing` from the page's spacing records.
+    fn note_trailing_spacing(&mut self) {
+        self.trailing_spacing.clear();
+        // Few runs end in spacing, and most pages have none.
+        let ending_in_spacing: HashMap<usize, &[f32]> = self
+            .spacing_records
+            .iter()
+            .filter(|r| r.extras.last().is_some_and(|&e| e > 0.0))
+            .map(|r| (r.sequence, r.extras.as_slice()))
+            .collect();
+        if ending_in_spacing.is_empty() {
+            return;
+        }
+        for span in &self.spans {
+            let Some(&extras) = ending_in_spacing.get(&span.sequence) else {
+                continue;
+            };
+            let trailing = TrailingSpacing::of(&span.text, extras, span.font_size);
+            if extras.len() == span.char_widths.len() && !trailing.is_none() {
+                self.trailing_spacing
+                    .insert(span.sequence, NotedSpacing::of_a_run(extras.len(), trailing));
+            }
+        }
+    }
+
+    /// The spacing `noted` for the run `span` was made of. Of the pieces of a
+    /// run that was cut only the last has a note, that of its own characters.
+    fn spacing_after(noted: &HashMap<usize, NotedSpacing>, span: &TextSpan) -> TrailingSpacing {
+        noted
+            .get(&span.sequence)
+            .map(|note| note.after(span))
+            .unwrap_or_default()
+    }
+
     /// This matches the behavior of industry-standard PDF tools.
     fn merge_adjacent_spans(&mut self) {
+        let trailing_spacing = std::mem::take(&mut self.trailing_spacing);
         // The page's direction: a right-to-left line holding a word of
         // another direction is put in reading order only on a page that
         // reads right to left.
@@ -8632,6 +8870,8 @@ impl<'doc> TextExtractor<'doc> {
         // The content-stream order of the run iterated last: the last part
         // of the current run.
         let mut previous_sequence: Option<usize> = None;
+        // The spacing after the current run's last glyph.
+        let mut trailing = TrailingSpacing::default();
         // For each span, where the next inked span after it starts: a blank's
         // box is a quarter em plus the word spacing wide, not the `TJ` move
         // it stands for, so its extent is cut short where the next ink begins
@@ -8650,6 +8890,8 @@ impl<'doc> TextExtractor<'doc> {
             let drawn_next =
                 previous_sequence.is_none_or(|p| span.sequence >= p && span.sequence - p <= 1);
             previous_sequence = Some(span.sequence);
+            let current_trailing =
+                std::mem::replace(&mut trailing, Self::spacing_after(&trailing_spacing, &span));
             if current_span.is_none() {
                 // First span — move, no clone needed
                 pieces.clear();
@@ -8720,8 +8962,19 @@ impl<'doc> TextExtractor<'doc> {
                 && !parted.get(span_idx).copied().unwrap_or(false);
 
             // Gap between end of current span and start of next span
-            let current_end_x = current.bbox.x + current.bbox.width;
-            let gap = span.bbox.x - current_end_x;
+            let mut current_end_x = current.bbox.x + current.bbox.width;
+            let mut gap = span.bbox.x - current_end_x;
+            // A run set back inside the spacing after the last glyph is as far
+            // from that glyph as it was placed; one drawn elsewhere, or on
+            // another line, leaves a run that ends at its last glyph.
+            let from_glyph = current_trailing.gap_from_the_glyph(gap, current.font_size);
+            let at_the_pen = same_line && TrailingSpacing::is_at_the_pen(gap, current.font_size);
+            if same_line && from_glyph.is_some() {
+                current_trailing.trim(&mut current);
+                run.last_width_changed(current.char_widths.len());
+                current_end_x = current.bbox.x + current.bbox.width;
+                gap = span.bbox.x - current_end_x;
+            }
             // Fallback-width correction: When the previous
             // span's font has no explicit `/Widths` array, every glyph in
             // that span reports the 500/550/600-thousandths-of-em fallback
@@ -9103,10 +9356,11 @@ impl<'doc> TextExtractor<'doc> {
                     current.text.push_str(&span.text);
                 } else {
                     let tj_offset_triggered_override = has_split_boundary;
+                    let (opening, to_its_letter) = from_the_accented_letter(&span);
                     let mut space_decision = should_insert_space_with_digit_bar(
                         &current.text,
-                        &span.text,
-                        space_gap,
+                        opening,
+                        space_gap + to_its_letter,
                         current.font_size,
                         &current.font_name,
                         &self.fonts,
@@ -9559,6 +9813,9 @@ impl<'doc> TextExtractor<'doc> {
                         );
                     }
                 }
+                if !at_the_pen && !(same_line && from_glyph.is_some()) {
+                    current_trailing.trim_finished(&mut current);
+                }
                 Self::rejoin_rtl_pieces(&mut current, &pieces, page_rtl);
                 merged.push(current);
                 pieces.clear();
@@ -9574,6 +9831,7 @@ impl<'doc> TextExtractor<'doc> {
 
         // Don't forget the last span
         if let Some(mut last) = current_span {
+            trailing.trim_finished(&mut last);
             Self::rejoin_rtl_pieces(&mut last, &pieces, page_rtl);
             merged.push(last);
         }
@@ -10003,6 +10261,11 @@ impl<'doc> TextExtractor<'doc> {
                                 {
                                     false
                                 },
+                                Some(along)
+                                    if Self::skips_a_word_gap(buffer, along, cur_font_size) =>
+                                {
+                                    false
+                                },
                                 // Same line, same transform, forward along the
                                 // run → carry the visual extent forward.
                                 Some(along) => {
@@ -10035,14 +10298,7 @@ impl<'doc> TextExtractor<'doc> {
                                         + buffer.start_matrix.b * buffer.start_matrix.b)
                                         .sqrt()
                                         .max(1e-6);
-                                    let space_pt = buffer
-                                        .cached_font
-                                        .as_ref()
-                                        .map(|font| {
-                                            font.get_space_glyph_width() / 1000.0 * cur_font_size
-                                        })
-                                        .filter(|w| *w > 0.0)
-                                        .unwrap_or(cur_font_size * 0.5);
+                                    let space_pt = buffer.space_advance(cur_font_size);
                                     // Floored at a quarter em, the same
                                     // conservative bar `should_insert_space`
                                     // falls back to when it has no font. A
@@ -10062,8 +10318,7 @@ impl<'doc> TextExtractor<'doc> {
                                     // space glyph at all, and there a quarter
                                     // em is the floor that leaves such seams
                                     // alone.
-                                    let word_space =
-                                        (space_pt * 0.5).max(cur_font_size * 0.25) * axis;
+                                    let word_space = widest_seam(space_pt, cur_font_size) * axis;
                                     // Horizontal runs only. ISO 32000-1:2008
                                     // §9.7.4.3 gives vertical writing mode an
                                     // axis convention the `(a, b)` row does not
@@ -10092,6 +10347,7 @@ impl<'doc> TextExtractor<'doc> {
                                     // `fo r`. Assigning `along` back into
                                     // `accumulated_width` then mixed the
                                     // units for every later glyph too.
+                                    buffer.end_at_the_last_glyph(along / axis, cur_font_size);
                                     let skipped = along - buffer.accumulated_width * axis;
                                     if buffer.wmode == 0
                                         && skipped > word_space
@@ -11434,6 +11690,7 @@ impl<'doc> TextExtractor<'doc> {
                 if let Err(e) = self.process_xobject(&name) {
                     // Log error but continue processing - don't fail the entire extraction
                     log::warn!("Failed to process XObject '{}': {}", name, e);
+                    crate::extractors::warnings::note_content_left_unread();
                 }
             },
 
@@ -11952,17 +12209,19 @@ impl<'doc> TextExtractor<'doc> {
                                 let stroke_color_rgb = state.stroke_color_rgb;
                                 let render_mode = state.render_mode;
                                 let text_wmode = state.text_wmode;
+                                let horizontal_scaling = state.horizontal_scaling;
 
                                 // Calculate effective font size (accounting for CTM and text matrix scaling)
                                 let combined = text_matrix.multiply(&ctm);
                                 let effective_font_size = font_size * combined.across_axis_scale();
                                 // The gap on the page, along the writing direction.
-                                let gap_advance = tx.abs()
+                                let gap_on_page = tx
                                     * if text_wmode == 0 {
                                         combined.a.hypot(combined.b)
                                     } else {
                                         combined.c.hypot(combined.d)
                                     };
+                                let gap_advance = gap_on_page.abs();
 
                                 // Get font for determining weight
                                 let font = font_name.as_ref().and_then(|name| self.fonts.get(name));
@@ -11989,8 +12248,8 @@ impl<'doc> TextExtractor<'doc> {
                                 let is_italic_space = font_name
                                     .as_ref()
                                     .and_then(|name| self.fonts.get(name))
-                                    .map(|font| font.is_italic())
-                                    .unwrap_or(false);
+                                    .is_some_and(|font| font.is_italic())
+                                    || leans_as_italic(&text_matrix.multiply(&ctm));
                                 // The font's name (§9.6.2 `/BaseFont`), as the
                                 // characters drawn in it report, not the page's
                                 // resource key for it.
@@ -12001,18 +12260,43 @@ impl<'doc> TextExtractor<'doc> {
                                 // Calculate rotation from matrix: atan2(b, a)
                                 let rotation_degrees = final_matrix.rotation_degrees();
 
+                                // The gap by the height of the text, turned as
+                                // the text is (§9.4.4), and signed as the box of
+                                // a glyph is where the size is negative. In
+                                // vertical writing it runs along y, and the
+                                // glyphs are centred on the line (§9.7.4.3).
+                                // The sides keep their signs until the box is
+                                // turned: `Rect::new` would move its corner.
+                                let gap_box = if text_wmode == 0 {
+                                    let gap = Rect {
+                                        x: pos.x,
+                                        y: pos.y,
+                                        width: gap_on_page,
+                                        height: effective_font_size,
+                                    };
+                                    if is_upright(&combined) {
+                                        gap.normalize()
+                                    } else {
+                                        run_extent(&gap, box_axes(&combined)).normalize()
+                                    }
+                                } else {
+                                    let em = font_size * horizontal_scaling / 100.0;
+                                    let centred = Rect {
+                                        x: pos.x - combined.a * em / 2.0,
+                                        y: pos.y - combined.b * em / 2.0,
+                                        width: em * combined.a.hypot(combined.b),
+                                        height: gap_on_page,
+                                    };
+                                    run_extent(&centred, run_axes(&combined)).normalize()
+                                };
+
                                 let mut space_char = TextChar {
                                     // The library's space for a word gap, not
                                     // a glyph the stream shows.
                                     synthetic: true,
                                     sequence: 0,
                                     char: ' ',
-                                    bbox: Rect::new(
-                                        pos.x,               // X position in user space
-                                        pos.y,               // Y position in user space
-                                        tx.abs(),            // Width = the gap being created
-                                        effective_font_size, // Height = effective font size
-                                    ),
+                                    bbox: gap_box,
                                     font_name: font_name_str,
                                     font_size: effective_font_size,
                                     font_weight,
@@ -12237,6 +12521,10 @@ impl<'doc> TextExtractor<'doc> {
     /// were drawn. Uniform tracking with nothing between its glyphs, a
     /// letter-spaced heading, is cut nowhere.
     ///
+    /// The scripts of several letters can be one such string, set smaller and
+    /// lower than the letters between its glyphs. The centre of a letter is then
+    /// over the string's box, and its foot is in it: see [`foot_of`].
+    ///
     /// A gap is judged only where the spacing in it is at least the word bar
     /// of the run's font, so the pass does no work on a page none of whose
     /// runs has such a gap. Runs after it are pieces of their run with its
@@ -12304,8 +12592,8 @@ impl<'doc> TextExtractor<'doc> {
                     && record_of(i).is_some_and(|r| r.candidate)
             })
             .collect();
-        // A glyph in a candidate's gap has its centre inside the candidate's
-        // box, so only a run whose box overlaps a candidate's can hold one,
+        // A glyph in a candidate's gap has its centre, or its foot, inside the
+        // candidate's box, so only a run whose box overlaps a candidate's can hold one,
         // and only a candidate that such a run overlaps can be cut: a page set
         // a word at a time judges its skips here and files nothing, and runs
         // overlapping each other away from any candidate are not filed.
@@ -12313,7 +12601,9 @@ impl<'doc> TextExtractor<'doc> {
             .iter()
             .map(|&i| self.spans[i].bbox.height)
             .fold(1.0f32, f32::max);
-        let Some(by_candidate) = RunBands::new(&self.spans, &candidates, reach) else {
+        let whole = |&i: &usize| (i, spans[i].bbox);
+        let Some(by_candidate) = RunBands::new(spans.len(), candidates.iter().map(whole), reach)
+        else {
             return;
         };
         // The extent the candidates' boxes cover, their centres widened by
@@ -12332,20 +12622,34 @@ impl<'doc> TextExtractor<'doc> {
             let cy = b.y + b.height / 2.0;
             b.x < right && b.x + b.width > left && cy >= low && cy <= high
         };
+        // A run taller than any candidate is also placed by its lower part, as
+        // tall as they are: a script stands beside that, and may be far under
+        // the centre of the whole.
+        let lower_part = |b: &Rect| {
+            (b.height > reach).then_some(Rect {
+                height: reach,
+                ..*b
+            })
+        };
+        let meets_candidate = |b: &Rect, i: usize| within(b) && by_candidate.overlaps_other(b, i);
         let near: Vec<usize> = (0..self.spans.len())
             .filter(|&i| {
-                within(&spans[i].bbox)
-                    && !is_invisible_mode(spans[i].render_mode)
+                !is_invisible_mode(spans[i].render_mode)
                     && horizontal(&spans[i])
-                    && by_candidate.overlaps_other(spans, i)
+                    && (meets_candidate(&spans[i].bbox, i)
+                        || lower_part(&spans[i].bbox).is_some_and(|b| meets_candidate(&b, i)))
                     && eligible(i)
                     && spans[i].text.chars().any(|c| !c.is_whitespace())
             })
             .collect();
-        let Some(by_near) = RunBands::new(&self.spans, &near, reach) else {
+        let placed = near.iter().map(whole).chain(
+            near.iter()
+                .filter_map(|&i| Some((i, lower_part(&spans[i].bbox)?))),
+        );
+        let Some(by_near) = RunBands::new(spans.len(), placed, reach) else {
             return;
         };
-        candidates.retain(|&i| by_near.overlaps_other(&self.spans, i));
+        candidates.retain(|&i| by_near.overlaps_other(&spans[i].bbox, i));
         if candidates.is_empty() {
             return;
         }
@@ -12355,7 +12659,7 @@ impl<'doc> TextExtractor<'doc> {
         }
         #[cfg(test)]
         spread_cut_probe::indexed();
-        // The candidates' gaps, as the cut judges them: a glyph centre that
+        // The candidates' gaps, as the cut judges them: a glyph point that
         // stands in none of them is in no query's reach and is not filed.
         let mut gap_spans: Vec<(f32, f32, f32)> = Vec::new();
         for &i in &candidates {
@@ -12382,6 +12686,10 @@ impl<'doc> TextExtractor<'doc> {
         let Some(in_gaps) = GapBands::new(gap_spans, reach) else {
             return;
         };
+        let smallest = candidates
+            .iter()
+            .map(|&i| spans[i].bbox.height)
+            .fold(f32::INFINITY, f32::min);
         let mut visible = Vec::new();
         let mut examined = 0u64;
         for (i, s) in self.spans.iter().enumerate() {
@@ -12389,7 +12697,7 @@ impl<'doc> TextExtractor<'doc> {
                 continue;
             }
             let y = s.bbox.y + s.bbox.height / 2.0;
-            let row = GlyphCentres::row(y);
+            let foot = foot_of(&s.bbox).filter(|foot| foot.of_runs_under > smallest);
             let record = record_of(i);
             let mut x = s.bbox.x;
             for (j, (c, &w)) in s.text.chars().zip(&s.char_widths).enumerate() {
@@ -12398,7 +12706,14 @@ impl<'doc> TextExtractor<'doc> {
                     let cx = x + (w - extra).max(0.0) / 2.0;
                     examined += 1;
                     if cx.is_finite() && y.is_finite() && in_gaps.covers(cx, y) {
-                        visible.push((row, cx, y, i as u32));
+                        visible.push(GlyphPoint::centre(cx, y, i as u32));
+                    }
+                    if let Some(foot) = foot.filter(|foot| in_gaps.covers(cx, foot.y)) {
+                        visible.push(GlyphPoint {
+                            x: cx,
+                            run: i as u32,
+                            ..foot
+                        });
                     }
                 }
                 x += w;
@@ -12409,12 +12724,12 @@ impl<'doc> TextExtractor<'doc> {
         // The budget is set by the glyphs looked at, not the few filed, so
         // the copies' search below has the room it had.
         let budget = WorkBudget::new(examined.saturating_mul(16).saturating_add(64));
-        let visible = GlyphCentres::new(visible);
+        let visible = GlyphPoints::new(visible);
         // The overlapping runs of each text by row, along x: a copy of a run
         // drawn a little apart — a shadow, an overprinted bold — is the same
         // run, and its glyphs stand in no gap of it. A copy stands within a
         // row of its run, so its run looks in its own row and the two beside.
-        let centre_row = |s: &TextSpan| GlyphCentres::row(s.bbox.y + s.bbox.height / 2.0);
+        let centre_row = |s: &TextSpan| GlyphPoints::row(s.bbox.y + s.bbox.height / 2.0);
         let mut along_x: Vec<usize> = (0..self.spans.len()).filter(|&i| overlapped[i]).collect();
         along_x.sort_by(|&a, &b| self.spans[a].bbox.x.total_cmp(&self.spans[b].bbox.x));
         let mut same_text: HashMap<(&str, i64), Vec<usize>> = HashMap::new();
@@ -12442,7 +12757,7 @@ impl<'doc> TextExtractor<'doc> {
             let mut skip = vec![i as u32];
             let cy = s.bbox.y + s.bbox.height / 2.0;
             let row = centre_row(s);
-            let near = (s.bbox.height / 2.0).min(GlyphCentres::ROW);
+            let near = (s.bbox.height / 2.0).min(GlyphPoints::ROW);
             for list in [row.saturating_sub(1), row, row.saturating_add(1)]
                 .iter()
                 .filter_map(|&r| same_text.get(&(s.text.as_str(), r)))
@@ -12478,14 +12793,21 @@ impl<'doc> TextExtractor<'doc> {
             let (y0, y1) = (s.bbox.y, s.bbox.y + s.bbox.height);
             let index = &visible;
             let mut spent = false;
+            let mut of_scripts = false;
             let cuts = spread_cuts(
                 &gaps,
                 &starts,
                 &s.char_widths,
                 &record.extras,
                 s.bbox.x + s.bbox.width,
-                |from, to| match index.any_between(from, to, y0, y1, &skip, &budget) {
-                    Some(hit) => hit,
+                |from, to| match index.run_between(from, to, y0, y1, &skip, &budget) {
+                    Some(hit) => {
+                        of_scripts |= hit.is_some_and(|run| {
+                            foot_of(&spans[run as usize].bbox)
+                                .is_some_and(|foot| foot.of_runs_under > y1 - y0)
+                        });
+                        hit.is_some()
+                    },
                     None => {
                         spent = true;
                         false
@@ -12498,8 +12820,9 @@ impl<'doc> TextExtractor<'doc> {
             if !cuts.is_empty() {
                 // The spacing after the run's last glyph is trimmed from its
                 // last piece only where it reaches over the box of another
-                // run drawn on its line: elsewhere it overlaps nothing, and
-                // the run's extent stays what its advances make it.
+                // run drawn on its line, or where the pieces are scripts of the
+                // taller letters between them, which begin and end at their
+                // glyphs; elsewhere the merge decides, by the note below.
                 let n = s.char_widths.len();
                 let ink_end = starts[n - 1] + s.char_widths[n - 1] - record.extras[n - 1];
                 let run_end = s.bbox.x + s.bbox.width;
@@ -12507,7 +12830,7 @@ impl<'doc> TextExtractor<'doc> {
                 // Each run looked at costs a step of the page's budget, as the
                 // glyph queries do.
                 let from = near_by_x.partition_point(|&j| self.spans[j].bbox.x < ink_end);
-                let mut trim_tail = false;
+                let mut trim_tail = of_scripts;
                 for &j in near_by_x[from..]
                     .iter()
                     .take_while(|&&j| self.spans[j].bbox.x < run_end)
@@ -12522,7 +12845,22 @@ impl<'doc> TextExtractor<'doc> {
                         break;
                     }
                 }
-                cut.push((i, cut_span_at(s, &record.extras, &cuts, trim_tail)));
+                let pieces = cut_span_at(s, &record.extras, &cuts, trim_tail);
+                // The cut has settled where the pieces end, but for a last one
+                // that keeps the spacing after its glyph: a run may still be
+                // placed inside that, as one that starts before it and has a
+                // glyph there.
+                self.trailing_spacing.remove(&s.sequence);
+                let ends_open = !trim_tail && cuts.last().is_some_and(|c| c.next.is_some());
+                if let Some(last) = pieces.last().filter(|_| ends_open) {
+                    let extras = &record.extras[n - last.char_widths.len()..];
+                    let trailing = TrailingSpacing::of(&last.text, extras, last.font_size);
+                    if !trailing.is_none() {
+                        self.trailing_spacing
+                            .insert(s.sequence, NotedSpacing::of_a_last_piece(last, trailing));
+                    }
+                }
+                cut.push((i, pieces));
             }
         }
         if budget.spent() {
@@ -12967,6 +13305,7 @@ impl<'doc> TextExtractor<'doc> {
     }
 
     fn report_resource_cap(&mut self, which: &str, limit: u32) {
+        crate::extractors::warnings::note_content_left_unread();
         if self.xobject_limit_reported {
             return;
         }
@@ -13058,6 +13397,8 @@ impl<'doc> TextExtractor<'doc> {
             });
             if !textless {
                 self.xobject_skips.push(drawn_at);
+            } else if let Some(doc) = self.document {
+                doc.note_if_read_in_part(xobject_ref);
             }
             return Ok(());
         }
@@ -13075,6 +13416,7 @@ impl<'doc> TextExtractor<'doc> {
             .lock_or_reset()
             .contains(&xobject_ref)
         {
+            doc.note_if_read_in_part(xobject_ref);
             return Ok(());
         }
 
@@ -13118,6 +13460,9 @@ impl<'doc> TextExtractor<'doc> {
                     self.mark_xobject_drawn(*key);
                 }
                 self.replay_cached_form_spans(&cached);
+                if cached.is_read_in_part {
+                    crate::extractors::warnings::note_content_left_unread();
+                }
                 #[cfg(test)]
                 form_replay_probe::add();
                 return Ok(());
@@ -13133,6 +13478,7 @@ impl<'doc> TextExtractor<'doc> {
             Some(d) => d,
             None => {
                 log::debug!("XObject '{}' is not a dictionary", name);
+                crate::extractors::warnings::note_content_left_unread();
                 return Ok(());
             },
         };
@@ -13222,6 +13568,7 @@ impl<'doc> TextExtractor<'doc> {
                     match doc.decode_stream_with_encryption(&xobject, xobject_ref) {
                         Ok(data) => doc.cache_xobject_stream_shared(xobject_ref, data),
                         Err(e) => {
+                            crate::extractors::warnings::note_content_left_unread();
                             crate::extractors::warnings::report_content_skipped(format!(
                                 "Failed to decode Form XObject '{}' stream: {}, skipping",
                                 name, e
@@ -13230,6 +13577,8 @@ impl<'doc> TextExtractor<'doc> {
                         },
                     }
                 };
+                let unread_at_entry = crate::extractors::warnings::content_left_unread();
+                doc.note_if_read_in_part(xobject_ref);
 
                 if !crate::document::PdfDocument::may_contain_text(&stream_data) {
                     log::debug!(
@@ -13446,6 +13795,11 @@ impl<'doc> TextExtractor<'doc> {
                 // Concatenate Form XObject /Matrix with CTM
                 let state = self.state_stack.current_mut();
                 state.ctm = form_matrix.multiply(&state.ctm);
+                // The place of the page's text is no part of the form's: a
+                // text object begins anew (§9.4.1), and so does text the form
+                // shows outside one.
+                state.text_matrix = Matrix::identity();
+                state.text_line_matrix = Matrix::identity();
 
                 // Effective form→page transform used for every span drawn inside
                 // the form; the /BBox clip below maps the BBox through this same
@@ -13612,8 +13966,9 @@ impl<'doc> TextExtractor<'doc> {
                 // We still require `has_own_resources` so that font lookups are
                 // self-contained; XObjects that inherit page-level fonts would
                 // produce spans whose glyph mappings depend on caller context.
-                // A form that met an unreadable resource is not cached: another page
-                // drawing it must meet, and report, the same failure. Nor is one
+                // A form that met an unreadable resource, or a form in it that
+                // could not be read, is not cached: another page drawing it must
+                // meet, and report, the same failure. Nor is one
                 // in which a nested form was skipped as already drawn at that
                 // place on this page: what it holds then depends on the page,
                 // and another page drawing it shows the nested form's text.
@@ -13669,6 +14024,8 @@ impl<'doc> TextExtractor<'doc> {
                         .iter()
                         .map(|span| self.span_font(span.sequence).cloned())
                         .collect();
+                    cached.is_read_in_part =
+                        crate::extractors::warnings::content_left_unread() != unread_at_entry;
                     let mut cache = doc.xobject_spans_cache.lock_or_recover();
                     cache.insert(spans_cache_key, std::sync::Arc::new(cached));
                 }
@@ -14104,16 +14461,17 @@ impl<'doc> TextExtractor<'doc> {
                     }
                 },
                 TextElement::Offset(offset) => {
+                    let along_line = self.tj_number_along_line(*offset);
                     // Track TJ offset for statistical analysis
                     // Per ISO 32000-1:2008 Section 9.4.4, collect all TJ values
                     // to detect justified vs normal text through coefficient of variation
                     if self.tj_offset_history.len() < 10000 {
                         // Keep history reasonable size (first 10k offsets per document)
                         // and update the running accumulators.
-                        let x = *offset as f64;
+                        let x = along_line as f64;
                         self.tj_sum += x;
                         self.tj_sum_sq += x * x;
-                        self.tj_offset_history.push(*offset);
+                        self.tj_offset_history.push(along_line);
                         self.tj_stats_len = self.tj_offset_history.len();
                     }
 
@@ -14121,11 +14479,12 @@ impl<'doc> TextExtractor<'doc> {
                     // The offset applies AFTER the previous string, affecting spacing to next string
                     if !self.tj_character_array.is_empty() {
                         let last_idx = self.tj_character_array.len() - 1;
-                        self.tj_character_array[last_idx].tj_offset = Some(*offset as i32);
+                        self.tj_character_array[last_idx].tj_offset = Some(along_line as i32);
                     }
 
                     // Check if this offset indicates a word boundary
-                    // Per PDF spec: negative offsets increase spacing
+                    // Per PDF spec: negative offsets increase spacing, or
+                    // positive ones in vertical writing (§9.4.3)
                     // Use geometry-based adaptive threshold
                     let threshold = self.calculate_adaptive_tj_threshold();
                     if self.tj_offset_gap(*offset) < threshold {
@@ -14193,7 +14552,7 @@ impl<'doc> TextExtractor<'doc> {
                             }
                             if self.spans.len() == before + 1 {
                                 // The offset is in thousandths of an em (§9.4.3).
-                                let gap_em = -*offset / 1000.0;
+                                let gap_em = -along_line / 1000.0;
                                 offset_space =
                                     buffer_last.map(|c| (before, buffer_base, c, gap_em));
                             }
@@ -14208,6 +14567,16 @@ impl<'doc> TextExtractor<'doc> {
                         self.advance_position_for_offset(*offset)?;
 
                         // Start new buffer with current state
+                        buffer = TjBuffer::new(
+                            self.state_stack.current(),
+                            self.current_mcid,
+                            self.cached_current_font.clone(),
+                        );
+                    } else if self.offset_leaves_the_run(&buffer, *offset) {
+                        // The next string is placed as a `Tm` or `Td` there
+                        // would place it, and is a run of its own.
+                        self.flush_tj_buffer(buffer)?;
+                        self.advance_position_for_offset(*offset)?;
                         buffer = TjBuffer::new(
                             self.state_stack.current(),
                             self.current_mcid,
@@ -14517,8 +14886,8 @@ impl<'doc> TextExtractor<'doc> {
             .font_name
             .as_ref()
             .and_then(|name| self.fonts.get(name))
-            .map(|font| font.is_italic())
-            .unwrap_or(false);
+            .is_some_and(|font| font.is_italic())
+            || leans_as_italic(&state.text_matrix.multiply(&state.ctm));
 
         // Step 5: Create TextSpan with primary_detected flag
         let axes = run_axes(&state.text_matrix.multiply(&state.ctm));
@@ -15498,7 +15867,8 @@ impl<'doc> TextExtractor<'doc> {
             .font_name
             .as_ref()
             .and_then(|name| self.fonts.get(name));
-        let is_italic_space = space_font.map(|font| font.is_italic()).unwrap_or(false);
+        let is_italic_space = space_font.is_some_and(|font| font.is_italic())
+            || leans_as_italic(&state.text_matrix.multiply(&state.ctm));
         let font_weight_space = match space_font {
             Some(font) if font.is_bold() => FontWeight::Bold,
             _ => FontWeight::Normal,
@@ -15619,20 +15989,66 @@ impl<'doc> TextExtractor<'doc> {
     ///
     /// Returns the displacement, in text space.
     fn advance_position_for_offset(&mut self, offset: f32) -> Result<f32> {
-        let state = self.state_stack.current();
-        let font_size = state.font_size;
-        let horizontal_scaling = state.horizontal_scaling;
-        let wmode = state.text_wmode;
-
-        let tx = if wmode == 0 {
-            -offset / 1000.0 * font_size * horizontal_scaling / 100.0
-        } else {
-            -offset / 1000.0 * font_size
-        };
+        let tx = self.offset_advance(offset);
 
         self.state_stack.current_mut().advance_text_matrix(tx);
 
         Ok(tx)
+    }
+
+    /// The displacement of a `TJ` number along the writing axis, in text
+    /// space (ISO 32000-1:2008 §9.4.4).
+    fn offset_advance(&self, offset: f32) -> f32 {
+        let state = self.state_stack.current();
+        let advance = -offset / 1000.0 * state.font_size;
+        if state.text_wmode == 0 {
+            advance * state.horizontal_scaling / 100.0
+        } else {
+            advance
+        }
+    }
+
+    /// Whether the `TJ` number `offset` carries the pen back out of the run
+    /// `buffer` holds: to before the run's start, or to that start, where the
+    /// next string is drawn over the run (`redraws_from_start`).
+    ///
+    /// §9.4.4 makes the number a move of the pen like any other, so what it
+    /// moves to is no part of a run whose glyphs follow one another. Text
+    /// written right to left is set so, each glyph before the one drawn
+    /// last, and stays one run. So does an accent centred over a letter
+    /// narrower than it, which starts up to a quarter em before the letter.
+    fn offset_leaves_the_run(&self, buffer: &TjBuffer, offset: f32) -> bool {
+        // Horizontal writing goes right and vertical writing down, unless the
+        // font size turns it round.
+        let size = self.state_stack.current().font_size;
+        let forward = if buffer.wmode == 0 {
+            size.signum()
+        } else {
+            -size.signum()
+        };
+        let em = size.abs();
+        let extent = buffer.accumulated_width * forward;
+        let moved = self.offset_advance(offset) * forward;
+        let along = extent + moved;
+        // A pen that already stands before the start got there by kerns, or by
+        // a `Tc` that sets each glyph before the last: from there only a move
+        // of more than an em is one to another place.
+        let leaves = if extent > 0.0 {
+            moved < 0.0
+                && (along < -0.25 * em
+                    || (along >= 0.0 && Self::redraws_from_start(along, extent, em)))
+        } else {
+            moved < -em && along < -0.25 * em
+        };
+        // Digits and punctuation have no direction of their own.
+        leaves
+            && !buffer
+                .unicode
+                .chars()
+                .rev()
+                .take(NEUTRALS_LOOKED_THROUGH)
+                .find(|c| c.is_alphabetic())
+                .is_some_and(|c| crate::text::rtl_detector::is_rtl_text(c as u32))
     }
 
     /// Fold a sub-threshold TJ offset into the active buffer's advance record
@@ -15649,12 +16065,7 @@ impl<'doc> TextExtractor<'doc> {
         let Some(last) = buffer.char_widths.last_mut() else {
             return;
         };
-        let state = self.state_stack.current();
-        let adv = if state.text_wmode == 0 {
-            -offset / 1000.0 * state.font_size * state.horizontal_scaling / 100.0
-        } else {
-            -offset / 1000.0 * state.font_size
-        };
+        let adv = self.offset_advance(offset);
         *last += adv;
         buffer.accumulated_width += adv;
         let index = buffer.char_widths.len() - 1;
@@ -15678,6 +16089,40 @@ impl<'doc> TextExtractor<'doc> {
             (e - start.e).abs() <= ((font_size * start.a).abs() * 0.5).max(0.5)
                 && start.f - f > (font_size * start.d).abs() * 0.25
         }
+    }
+
+    /// Whether a `Tm` that lands `along` the run from its start leaves a gap
+    /// the span merge would judge a word space, short of the one the run takes
+    /// a space for by itself. It ends the run, so that the merge does judge
+    /// it: a `Td` to the same place ends it, and ISO 32000-1:2008 Table 108
+    /// gives the two operators one effect.
+    ///
+    /// Under a space glyph much narrower than a word space the merge's bar is
+    /// as narrow as the seams inside words, and the run goes on.
+    fn skips_a_word_gap(buffer: &TjBuffer, along: f32, font_size: f32) -> bool {
+        let space = buffer.space_advance(font_size);
+        if buffer.wmode != 0
+            || space < NARROWEST_WORD_SPACE_EM * font_size
+            || buffer.unicode.ends_with(char::is_whitespace)
+        {
+            return false;
+        }
+        let axis = buffer.start_matrix.a.hypot(buffer.start_matrix.b).max(1e-6);
+        let skipped = along / axis - buffer.accumulated_width;
+        let from_glyph = buffer
+            .trailing_spacing(font_size)
+            .gap_from_the_glyph(skipped, font_size);
+        let gap = from_glyph.unwrap_or(skipped);
+        // The caller measured the gap from the pen, which stands past the
+        // spacing after the last glyph.
+        let past_the_run = from_glyph.is_some_and(|gap| gap > Self::widest_gap_in_a_run(font_size));
+        past_the_run || (gap > space * 0.5 && gap <= widest_seam(space, font_size))
+    }
+
+    /// The widest gap a run goes on after, in text space: beyond it two pieces
+    /// of text belong to different columns.
+    fn widest_gap_in_a_run(font_size: f32) -> f32 {
+        (font_size * 3.0).max(30.0)
     }
 
     /// Whether a new text position `along` the run from its start (text
@@ -15794,7 +16239,7 @@ impl<'doc> TextExtractor<'doc> {
         // to decide that two pieces of text belong to different columns; a
         // displacement that wide is the same judgement made one level earlier,
         // so the two agree by construction rather than by coincidence.
-        let limit = ((font_size * 3.0).max(30.0) * axis.max(1e-6)).abs();
+        let limit = (Self::widest_gap_in_a_run(font_size) * axis.max(1e-6)).abs();
         (along - accumulated <= limit).then_some(along)
     }
 
@@ -16074,6 +16519,7 @@ impl<'doc> TextExtractor<'doc> {
             ),
             None => (FontWeight::Normal, false),
         };
+        let is_italic = is_italic || leans_as_italic(&combined);
         let (r, g, b) = fill_color_rgb;
         let color = Color::new(r, g, b);
 
@@ -16253,6 +16699,7 @@ impl<'doc> TextExtractor<'doc> {
 
             // Compose CTM and text_matrix for full transformation
             let final_matrix = text_matrix.multiply(&ctm);
+            let is_italic_char = is_italic_char || leans_as_italic(&final_matrix);
             let rotation_degrees = final_matrix.rotation_degrees();
 
             // Guard against malformed fonts
@@ -16327,50 +16774,29 @@ impl<'doc> TextExtractor<'doc> {
                     // A text matrix other than upright (§9.4.4: the
                     // displacement runs along the matrix's writing
                     // direction) carries the advance along that direction
-                    // and the height along the matrix's other axis. The box
-                    // is the glyph's, the baseline up by the font size,
-                    // mapped to the page: at ±90° the advance runs down or up
-                    // the page, at 180° leftward and the height downward.
+                    // and the height across it. The box is the glyph's, the
+                    // baseline up by the font size, mapped to the page: at
+                    // ±90° the advance runs down or up the page, at 180°
+                    // leftward and the height downward.
                     // Upright runs keep the box above, as they were.
-                    let upright = combined_char.b.abs() <= 1e-4
-                        && combined_char.c.abs() <= 1e-4
-                        && combined_char.a > 0.0
-                        && combined_char.d > 0.0;
-                    let across_len = combined_char.c.hypot(combined_char.d);
-                    if wmode == 0 && !upright && across_len > 1e-6 {
-                        // Along the matrix's first column, the height along
-                        // its second: turned, upside down, mirrored or
-                        // sheared alike.
-                        let along = combined_char.a.hypot(combined_char.b);
-                        let (ux, uy) = (combined_char.a / along, combined_char.b / along);
-                        let (vx, vy) = (combined_char.c / across_len, combined_char.d / across_len);
-                        let advance = char_width_user * along;
+                    let upright = is_upright(&combined_char);
+                    // Where the glyph's marks are, for the clip: the box, but
+                    // for a slanted glyph, whose top stands beside it.
+                    let mut marks = bbox;
+                    let axes = run_axes(&combined_char).filter(|_| wmode == 0 && !upright);
+                    if let Some([ux, uy, ..]) = axes {
+                        let advance = char_width_user * combined_char.a.hypot(combined_char.b);
                         let offset = char_index as f32 * advance;
                         char_origin_x = pos.x + offset * ux;
                         char_origin_y = pos.y + offset * uy;
-                        let corners = [
-                            (char_origin_x, char_origin_y),
-                            (char_origin_x + advance * ux, char_origin_y + advance * uy),
-                            (
-                                char_origin_x + height_device_space * vx,
-                                char_origin_y + height_device_space * vy,
-                            ),
-                            (
-                                char_origin_x + advance * ux + height_device_space * vx,
-                                char_origin_y + advance * uy + height_device_space * vy,
-                            ),
-                        ];
-                        let (lo_x, hi_x) = corners
-                            .iter()
-                            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), c| {
-                                (lo.min(c.0), hi.max(c.0))
-                            });
-                        let (lo_y, hi_y) = corners
-                            .iter()
-                            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), c| {
-                                (lo.min(c.1), hi.max(c.1))
-                            });
-                        bbox = Rect::new(lo_x, lo_y, hi_x - lo_x, hi_y - lo_y);
+                        let level = Rect {
+                            x: char_origin_x,
+                            y: char_origin_y,
+                            width: advance,
+                            height: height_device_space,
+                        };
+                        bbox = run_extent(&level, box_axes(&combined_char));
+                        marks = run_extent(&level, axes);
                     }
 
                     let mut text_char = TextChar {
@@ -16409,8 +16835,7 @@ impl<'doc> TextExtractor<'doc> {
                         clipped: false,
                     };
 
-                    text_char.clipped =
-                        !text_char.char.is_whitespace() && self.is_clipped(&text_char.bbox);
+                    text_char.clipped = !text_char.char.is_whitespace() && self.is_clipped(&marks);
                     if !self.is_content_suppressed() {
                         self.chars.push(text_char);
                     }
@@ -16835,8 +17260,8 @@ fn offsets_follow_widths(s: &TextSpan) -> bool {
 /// is the distance between the pieces, as a gap between two runs is. A cut
 /// after the last glyph only trims the run's trailing spacing. The last piece
 /// of a run cut inside keeps the spacing after its last glyph unless
-/// `trim_tail`: the caller trims it where it reaches over the box of a run
-/// drawn after it.
+/// `trim_tail`: the caller trims it here where it reaches over the box of a
+/// run drawn after it, and else notes it for the merge.
 fn cut_span_at(
     span: &TextSpan,
     extras: &[f32],
@@ -16943,25 +17368,27 @@ struct RunBands {
 impl RunBands {
     const OFFSETS: [f64; 2] = [0.0, 0.5];
 
-    /// The runs `members` of `spans`, on bands `2 × reach` across; `None`
-    /// when `reach` is no finite positive size.
-    fn new(spans: &[TextSpan], members: &[usize], reach: f32) -> Option<Self> {
+    /// The runs `members`, each with the box it is filed by, of a page of
+    /// `runs`, on bands `2 × reach` across; `None` when `reach` is no finite
+    /// positive size.
+    fn new(
+        runs: usize,
+        members: impl Iterator<Item = (usize, Rect)> + Clone,
+        reach: f32,
+    ) -> Option<Self> {
         if !(reach.is_finite() && reach > 0.0) {
             return None;
         }
         let side = f64::from(reach) * 2.0;
         let grids = Self::OFFSETS.map(|offset| {
-            let mut runs: Vec<(i64, f32, f32, usize)> = members
-                .iter()
-                .map(|&i| {
-                    let b = &spans[i].bbox;
-                    (Self::band(b, side, offset), b.x, b.x + b.width, i)
-                })
+            let mut filed: Vec<(i64, f32, f32, usize)> = members
+                .clone()
+                .map(|(i, b)| (Self::band(&b, side, offset), b.x, b.x + b.width, i))
                 .collect();
-            runs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-            let mut furthest = Vec::with_capacity(runs.len());
+            filed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            let mut furthest = Vec::with_capacity(filed.len());
             let mut end: Option<(i64, f32)> = None;
-            for &(band, _, x1, _) in &runs {
+            for &(band, _, x1, _) in &filed {
                 let e = match end {
                     Some((b, e)) if b == band => e.max(x1),
                     _ => x1,
@@ -16969,11 +17396,11 @@ impl RunBands {
                 end = Some((band, e));
                 furthest.push(e);
             }
-            let mut place = vec![u32::MAX; spans.len()];
-            for (k, r) in runs.iter().enumerate() {
+            let mut place = vec![u32::MAX; runs];
+            for (k, r) in filed.iter().enumerate() {
                 place[r.3] = u32::try_from(k).unwrap_or(u32::MAX);
             }
-            (runs, furthest, place)
+            (filed, furthest, place)
         });
         Some(Self { grids, side })
     }
@@ -16985,10 +17412,9 @@ impl RunBands {
             .clamp(i64::MIN as f64, i64::MAX as f64) as i64
     }
 
-    /// Whether the box of `run` overlaps along x the box of a filed run
+    /// Whether the box `b` of `run` overlaps along x the box of a filed run
     /// other than itself whose centre shares a band with its own.
-    fn overlaps_other(&self, spans: &[TextSpan], run: usize) -> bool {
-        let b = &spans[run].bbox;
+    fn overlaps_other(&self, b: &Rect, run: usize) -> bool {
         let (x0, x1) = (b.x, b.x + b.width);
         self.grids
             .iter()
@@ -17072,15 +17498,54 @@ impl GapBands {
     }
 }
 
-/// The glyph centres of a page's horizontal runs, filed by the row of 32 pt
-/// cells their centre falls in and sorted along x within it, so the test for
-/// a centre in a gap reads only the centres beside that gap.
-struct GlyphCentres {
-    /// (row cell, x, y, run), sorted by row cell then x.
-    centres: Vec<(i64, f32, f32, u32)>,
+/// A point of a glyph that tells whether the glyph stands in a run's gap.
+#[derive(Clone, Copy, Debug)]
+struct GlyphPoint {
+    x: f32,
+    y: f32,
+    run: u32,
+    /// The point counts for runs less tall than this.
+    of_runs_under: f32,
 }
 
-impl GlyphCentres {
+impl GlyphPoint {
+    /// The centre of a glyph, which counts for every run.
+    fn centre(x: f32, y: f32, run: u32) -> Self {
+        Self {
+            x,
+            y,
+            run,
+            of_runs_under: f32::INFINITY,
+        }
+    }
+}
+
+/// Where the glyphs of a run with this box stand on their line, a fifth of the
+/// box up, for the smaller runs beside them; the caller gives `x` and the run.
+///
+/// A subscript is lowered by up to a third of its letter's size, so that it
+/// reaches up to the foot of the letter and not to its centre. A line of text
+/// below reaches neither: it is set at least its own height lower. `None` where
+/// the box is of no finite size.
+fn foot_of(b: &Rect) -> Option<GlyphPoint> {
+    let y = b.y + b.height * 0.2;
+    (y.is_finite() && b.height.is_finite()).then_some(GlyphPoint {
+        x: 0.0,
+        y,
+        run: u32::MAX,
+        of_runs_under: b.height * 0.9,
+    })
+}
+
+/// Points of the glyphs of a page's horizontal runs, filed by the row of 32 pt
+/// cells they fall in and sorted along x within it, so the test for a glyph in
+/// a gap reads only the glyphs beside that gap.
+struct GlyphPoints {
+    /// By row cell then x.
+    points: Vec<(i64, GlyphPoint)>,
+}
+
+impl GlyphPoints {
     const ROW: f32 = 32.0;
 
     /// The row of `y`; a coordinate past the `i64` range saturates, as the
@@ -17089,20 +17554,23 @@ impl GlyphCentres {
         (y / Self::ROW).floor() as i64
     }
 
-    fn new(mut centres: Vec<(i64, f32, f32, u32)>) -> Self {
-        centres.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        Self { centres }
+    fn new(points: Vec<GlyphPoint>) -> Self {
+        let mut points: Vec<(i64, GlyphPoint)> =
+            points.into_iter().map(|p| (Self::row(p.y), p)).collect();
+        points.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.x.total_cmp(&b.1.x)));
+        Self { points }
     }
 
-    /// Whether a glyph centre of a run not in `skip` lies strictly inside
-    /// `x0..x1` and within `y0..=y1`, or `None` once `budget` is spent.
+    /// The run, not one in `skip`, of a glyph that stands strictly inside
+    /// `x0..x1` and within `y0..=y1`, the height of the run asked for, if there
+    /// is one; `None` once `budget` is spent.
     ///
     /// The query walks the rows that hold centres, not the row numbers
     /// between the band's ends: the band comes from page geometry and may
     /// reach any height. Each filled row costs a step and each centre read a
     /// step, charged to the page's budget, so the work of all the queries of
     /// a page is bounded by the centres filed.
-    fn any_between(
+    fn run_between(
         &self,
         x0: f32,
         x1: f32,
@@ -17110,35 +17578,38 @@ impl GlyphCentres {
         y1: f32,
         skip: &[u32],
         budget: &WorkBudget,
-    ) -> Option<bool> {
+    ) -> Option<Option<u32>> {
         if x0.is_nan() || x1.is_nan() || y0.is_nan() || y1.is_nan() || y0 > y1 {
-            return Some(false);
+            return Some(None);
         }
         let (first, last) = (Self::row(y0), Self::row(y1));
-        let mut at = self.centres.partition_point(|c| c.0 < first);
-        while let Some(&(row, ..)) = self.centres.get(at) {
+        let mut at = self.points.partition_point(|c| c.0 < first);
+        while let Some(&(row, ..)) = self.points.get(at) {
             if row > last {
                 break;
             }
             if !budget.spend(1) {
                 return None;
             }
-            let row_end = at + self.centres[at..].partition_point(|c| c.0 == row);
-            let start = at + self.centres[at..row_end].partition_point(|c| c.1 <= x0);
-            for c in &self.centres[start..row_end] {
+            let row_end = at + self.points[at..].partition_point(|c| c.0 == row);
+            let start = at + self.points[at..row_end].partition_point(|(_, p)| p.x <= x0);
+            for (_, p) in &self.points[start..row_end] {
                 if !budget.spend(1) {
                     return None;
                 }
-                if c.1 >= x1 {
+                if p.x >= x1 {
                     break;
                 }
-                if c.2 >= y0 && c.2 <= y1 && skip.binary_search(&c.3).is_err() {
-                    return Some(true);
+                if (y0..=y1).contains(&p.y)
+                    && (p.of_runs_under.is_infinite() || p.of_runs_under > y1 - y0)
+                    && skip.binary_search(&p.run).is_err()
+                {
+                    return Some(Some(p.run));
                 }
             }
             at = row_end;
         }
-        Some(false)
+        Some(None)
     }
 }
 

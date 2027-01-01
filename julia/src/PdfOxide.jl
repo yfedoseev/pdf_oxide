@@ -7370,7 +7370,7 @@ function page_spans(d::PdfDocument, page::Integer; reading_order::Symbol = :top_
 end
 
 """
-    extract_char_metrics(d, page; reading_order=:top_to_bottom) -> Vector{NamedTuple}
+    extract_char_metrics(d, page; reading_order=:top_to_bottom, use_to_unicode=true) -> Vector{NamedTuple}
 
 The characters of a (0-based) page with their metrics: `character`, `bbox`,
 `ascent`, `descent`, `rendered_advance`, `matrix` (six floats or `nothing`),
@@ -7379,24 +7379,30 @@ The characters of a (0-based) page with their metrics: `character`, `bbox`,
 0..1), `stroke_color` (`[r, g, b]`, `nothing` when the character does not
 record one) and `render_mode` (text rendering mode `Tr`, 0..7; 3 is
 invisible, 7 is clip only). `reading_order` is `:top_to_bottom` or
-`:content_stream` (sorted by `sequence`); another order throws.
+`:content_stream` (sorted by `sequence`); another order throws. With
+`use_to_unicode=false` every font is read as one that has no `/ToUnicode`: by
+its encoding and by the tables of its own program. It is for a file whose
+`/ToUnicode` is known to be wrong; where the map is right, the text read
+without it is poorer.
 """
 function extract_char_metrics(
     d::PdfDocument,
     page::Integer;
     reading_order::Symbol = :top_to_bottom,
+    use_to_unicode::Bool = true,
 )
     order = _reading_order(reading_order)
     (order == 1 || order == 2) &&
         throw(ArgumentError("characters have no $(reading_order) order"))
     code = Ref{Int32}(0)
     list = ccall(
-        (:pdf_document_extract_chars_with_reading_order, LIB),
+        (:pdf_document_extract_chars_with_options, LIB),
         Ptr{Cvoid},
-        (Ptr{Cvoid}, Int32, Int32, Ref{Int32}),
+        (Ptr{Cvoid}, Int32, Int32, Bool, Ref{Int32}),
         _doc(d),
         Int32(page),
         order,
+        use_to_unicode,
         code,
     )
     list == C_NULL && throw(PdfOxideError(code[], "extract_char_metrics"))

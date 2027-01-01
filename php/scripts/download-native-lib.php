@@ -38,7 +38,7 @@ declare(strict_types=1);
  *                                      project's GitHub Releases)
  */
 
-const PACKAGE_VERSION_DEFAULT = 'v0.3.82';
+const PACKAGE_VERSION_DEFAULT = 'v0.3.83';
 const RELEASE_BASE_URL = 'https://github.com/yfedoseev/pdf_oxide/releases/download';
 const MANIFEST_NAME = 'native-manifest.json';
 
@@ -289,7 +289,7 @@ function downloadFile(string $url, string $dest): bool
             'follow_location' => 0,
             'ignore_errors' => true,
             'timeout' => 60,
-            'user_agent' => 'pdf_oxide-php-installer/0.3.82',
+            'user_agent' => 'pdf_oxide-php-installer/0.3.83',
         ],
     ]);
     for ($hop = 0; $hop <= 5; $hop++) {

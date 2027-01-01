@@ -65,7 +65,7 @@ manual_checked_ops = "allow"
 
 [package]
 name = "pdf_oxide"
-version = "0.3.82"
+version = "0.3.83"
 # MSRV 1.92, raised from 1.88 for v0.3.79 so every dependency can be at its
 # latest release (Rust 1.92 shipped about ten months before 1.100):
 #   - default features: aes 0.9.3+, uuid 1.27+ and zip 9.8+ (via office_oxide)

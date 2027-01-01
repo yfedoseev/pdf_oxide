@@ -4,7 +4,7 @@
 // (Optional -> Option, java.util.List -> Seq, Using on AutoCloseable handles).
 ThisBuild / organization := "fyi.oxide"
 ThisBuild / organizationName := "PDF Oxide"
-ThisBuild / version := "0.3.82"
+ThisBuild / version := "0.3.83"
 ThisBuild / scalaVersion := "3.3.9"
 
 // scalafix needs SemanticDB. On Scala 3 it's emitted by the compiler itself
@@ -44,7 +44,7 @@ lazy val root = (project in file("."))
       "Idiomatic Scala 3 bindings for pdf_oxide — a thin facade over the fyi.oxide:pdf-oxide Java binding (JNI).",
     resolvers += Resolver.mavenLocal, // resolve the locally-installed Java artifact during dev/CI
     libraryDependencies ++= Seq(
-      "fyi.oxide" % "pdf-oxide" % "0.3.82",
+      "fyi.oxide" % "pdf-oxide" % "0.3.83",
       "org.scalatest" %% "scalatest" % "3.2.20" % Test
     ),
     // The Java NativeLoader resolves the JNI cdylib via this property; override

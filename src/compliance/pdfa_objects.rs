@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::object_rules::{self, FontUse};
-use super::resources::{resolve_dict, walk_resources, walk_resources_with};
+use super::resources::{resolve_dict, ResourceWalk, SharedDict};
 use super::types::{ComplianceError, ErrorCode, PdfALevel, PdfAPart, ValidationResult};
 use crate::document::PdfDocument;
 use crate::error::Result;
@@ -115,16 +115,16 @@ pub(crate) const PREDEFINED_CMAPS: &[&str] = &[
 /// §6.3.7, ISO 19005-2 §6.2.11.6). A Type 0 font names a CMap Table 118
 /// predefines, or embeds it with the `/WMode` its dictionary states (ISO
 /// 19005-1 §6.3.3.3, ISO 19005-2 §6.2.11.3.3).
-pub fn validate_font_programs(
+pub(crate) fn validate_font_programs(
     document: &PdfDocument,
+    walk: &ResourceWalk,
     level: PdfALevel,
     result: &mut ValidationResult,
 ) -> Result<()> {
-    let walk = walk_resources(document);
-    for place in &walk.unreadable {
+    for place in walk.unreadable_resources() {
         result.add_error(unreadable(place, "font programs"));
     }
-    let (fonts, unreadable_fonts) = object_rules::fonts(document, &walk);
+    let (fonts, unreadable_fonts) = object_rules::fonts(document, walk);
     for place in &unreadable_fonts {
         result.add_error(unreadable(place, "font programs"));
     }
@@ -145,7 +145,7 @@ fn check_tables(font: &FontUse, level: PdfALevel, result: &mut ValidationResult)
     let Some((key, stream)) = &font.program else {
         return;
     };
-    let subtype3 = match stream {
+    let subtype3 = match &**stream {
         Object::Stream { dict, .. } => dict.get("Subtype").and_then(Object::as_name),
         _ => None,
     };
@@ -410,8 +410,9 @@ pub(crate) fn cmap_wmode(data: &[u8]) -> Option<i64> {
 /// (`mntr`) class with a Gray, RGB or CMYK colour space (ISO 19005-1 §6.2.2,
 /// §6.2.3.2; ISO 19005-2 §6.2.3, §6.2.4.2). Version: below 3.0 in part 1,
 /// whose profiles are ICC.1:1998-09; below 5.0 in parts 2 and 3 (ICC.1:2004-10).
-pub fn validate_icc_profiles(
+pub(crate) fn validate_icc_profiles(
     document: &PdfDocument,
+    walk: &ResourceWalk,
     level: PdfALevel,
     result: &mut ValidationResult,
 ) -> Result<()> {
@@ -470,12 +471,11 @@ pub fn validate_icc_profiles(
         }
     }
     // The colour spaces' profiles.
-    let walk = walk_resources(document);
-    for place in &walk.unreadable {
+    for place in walk.unreadable_resources() {
         result.add_error(unreadable(place, "ICC profiles"));
     }
     let mut seen: HashSet<ObjectRef> = HashSet::new();
-    for (location, space) in object_rules::colour_spaces(document, &walk) {
+    for (location, space) in object_rules::colour_spaces(document, walk) {
         let mut profiles = Vec::new();
         object_rules::icc_profiles_of(document, &space, &mut seen, &mut profiles, 0);
         for p in profiles {
@@ -581,16 +581,16 @@ fn check_profile(
 /// PostScript XObject (§6.2.7, §6.2.9.3), and no `PS` operator in any
 /// content stream. `/OPI` on an image or form names content outside the
 /// file.
-pub fn validate_xobjects(
+pub(crate) fn validate_xobjects(
     document: &PdfDocument,
+    walk: &ResourceWalk,
     level: PdfALevel,
     result: &mut ValidationResult,
 ) -> Result<()> {
-    let walk = walk_resources_with(document, true);
-    for place in &walk.unreadable {
+    for place in walk.unreadable() {
         result.add_error(unreadable(place, "XObjects"));
     }
-    for x in object_rules::xobjects(document, &walk) {
+    for x in object_rules::xobjects(document, walk) {
         let subtype = x
             .dict
             .get("Subtype")
@@ -646,12 +646,12 @@ pub fn validate_xobjects(
             _ => {},
         }
     }
-    let (ps, unparsed) = object_rules::operator_uses(&walk, "PS");
+    let (ps, unparsed) = object_rules::postscript_uses(walk);
     for place in unparsed {
         result.add_error(unreadable(&place, "operators"));
     }
     // Inline images (§8.9.7) carry the same entries, abbreviated.
-    for (place, dict) in object_rules::inline_images(&walk) {
+    for (place, dict) in object_rules::inline_images(walk) {
         let at = clause(level, "6.2.4", "6.2.8");
         let error =
             |m: String| ComplianceError::new(ErrorCode::InvalidImageColorSpace, m).with_clause(&at);
@@ -723,7 +723,7 @@ fn check_image(x: &object_rules::XObjectUse, level: PdfALevel, result: &mut Vali
     }
     if jpx && !part1(level) {
         // The stream's own data, undecoded: JPXDecode is the data's format.
-        let Object::Stream { data, .. } = &x.stream else {
+        let Object::Stream { data, .. } = &*x.stream else {
             return;
         };
         // Data whose JP2 header this reader cannot take (a bare codestream,
@@ -811,14 +811,14 @@ pub fn validate_actions(
     let p1 = part1(level);
     let actions_clause = clause(level, "6.6.1", "6.5.1");
     let page_refs = document.all_page_refs().unwrap_or_default();
-    let load = |r| document.load_object(r).ok();
+    let load = |r| document.load_object_shared(r).ok();
     let mut errors = Vec::new();
     for owner in action_owners(&catalog, &page_refs, &load) {
         let whose = owner.kind.describe();
         let widget = owner.kind == OwnerKind::Field
             || (owner.kind == OwnerKind::Annotation
-                && owner.dict.get("Subtype").and_then(Object::as_name) == Some("Widget"));
-        if owner.dict.contains_key("AA") {
+                && owner.dict().get("Subtype").and_then(Object::as_name) == Some("Widget"));
+        if owner.dict().contains_key("AA") {
             let forbidden = match owner.kind {
                 OwnerKind::Catalog | OwnerKind::Page => Some(clause(level, "6.6.2", "6.5.2")),
                 _ if widget => Some(clause(level, "6.9", "6.4.1")),
@@ -834,7 +834,7 @@ pub fn validate_actions(
                 );
             }
         }
-        if widget && !p1 && owner.dict.contains_key("A") {
+        if widget && !p1 && owner.dict().contains_key("A") {
             errors.push(
                 ComplianceError::new(
                     ErrorCode::InvalidAction,
@@ -843,7 +843,7 @@ pub fn validate_actions(
                 .with_clause("6.4.1"),
             );
         }
-        for (trigger, action) in triggers(&owner.dict, &load) {
+        for (trigger, action) in triggers(owner.dict(), &load) {
             for a in action_chain(&action, &load) {
                 let Some(s) = a.get("S").and_then(Object::as_name) else {
                     continue;
@@ -923,7 +923,7 @@ pub fn validate_actions(
 
 /// The action dictionaries `action` reaches: itself and its `/Next` chain,
 /// each once.
-fn action_chain(action: &Object, load: &dyn Fn(ObjectRef) -> Option<Object>) -> Vec<Dict> {
+fn action_chain(action: &Object, load: crate::actions::Load<'_>) -> Vec<Dict> {
     let mut out = Vec::new();
     if matches!(action, Object::Array(_)) {
         return out; // a destination, not an action
@@ -940,8 +940,8 @@ fn action_chain(action: &Object, load: &dyn Fn(ObjectRef) -> Option<Object>) -> 
                 if !seen.insert(r) {
                     continue;
                 }
-                match load(r) {
-                    Some(Object::Dictionary(d)) => d,
+                match load(r).as_deref() {
+                    Some(Object::Dictionary(d)) => d.clone(),
                     _ => continue,
                 }
             },
@@ -1013,7 +1013,8 @@ pub fn validate_af_relationships(
         }
     }
     // The /AF arrays.
-    let mut owners: Vec<(String, Dict)> = vec![("the catalog".to_string(), catalog.clone())];
+    let mut owners: Vec<(String, SharedDict)> =
+        vec![("the catalog".to_string(), catalog.clone().into())];
     for (i, r) in document
         .all_page_refs()
         .unwrap_or_default()

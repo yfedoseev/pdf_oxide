@@ -84,3 +84,13 @@ expect_true(all(l$color >= 0 & l$color <= 1))
 expect_true(is.null(l$stroke_color) || length(l$stroke_color) == 3L)
 expect_true(l$render_mode %in% 0:7)
 pdf_close(doc)
+
+# The characters are read without the font's /ToUnicode when asked.
+one_letter_off <- pdf_open(file.path(dirname(fixture), "to_unicode_one_letter_off.pdf"))
+read_chars <- function(...) {
+  chars <- pdf_extract_chars(one_letter_off, 0, ...)
+  intToUtf8(vapply(chars, function(c) as.integer(c$character), integer(1)))
+}
+expect_equal(read_chars(), "tbu")
+expect_equal(read_chars(use_to_unicode = FALSE), "sat")
+expect_error(read_chars(use_to_unicode = NA))

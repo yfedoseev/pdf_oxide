@@ -24,7 +24,7 @@ gem install pdf_oxide
 Or in a Gemfile:
 
 ```ruby
-gem 'pdf_oxide', '~> 0.3.82'
+gem 'pdf_oxide', '~> 0.3.83'
 ```
 
 RubyGems picks the most-specific platform-tagged gem for your runtime; the

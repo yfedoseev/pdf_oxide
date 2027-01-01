@@ -159,6 +159,45 @@ fn test_the_read_surface_fixture_matches_its_generator() {
     assert_eq!(doc.page_user_unit(0).unwrap(), 2.0);
 }
 
+const TO_UNICODE_FIXTURE: &str = "tests/fixtures/to_unicode_one_letter_off.pdf";
+
+/// One page showing `sat` in a font whose `/ToUnicode` is one letter off, so
+/// it reads `tbu`, and `sat` when the map is not used.
+fn to_unicode_fixture() -> Vec<u8> {
+    let map = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+                /CMapName /OneLetterOff def \
+                1 begincodespacerange <00> <FF> endcodespacerange \
+                1 beginbfrange <61> <79> <0062> endbfrange \
+                endcmap CMapName currentdict /CMap defineresource pop end end";
+    assemble(
+        &[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+              /Resources << /Font << /F1 5 0 R >> >> >>"
+                .to_vec(),
+            stream_object("", b"BT /F1 24 Tf 72 700 Td (sat) Tj ET"),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica \
+              /Encoding /WinAnsiEncoding /ToUnicode 6 0 R >>"
+                .to_vec(),
+            stream_object("", map),
+        ],
+        "",
+    )
+}
+
+#[test]
+fn test_the_to_unicode_fixture_matches_its_generator() {
+    let bytes = to_unicode_fixture();
+    if regenerate() {
+        std::fs::write(TO_UNICODE_FIXTURE, &bytes).unwrap();
+    }
+    let committed = std::fs::read(TO_UNICODE_FIXTURE).expect("the committed fixture");
+    assert!(committed == bytes, "{TO_UNICODE_FIXTURE} differs from its generator");
+    let doc = PdfDocument::from_bytes(committed).unwrap();
+    assert_eq!(doc.extract_text(0).unwrap().trim_end(), "tbu");
+}
+
 /// A document encrypted (AES-256, `adbe.pkcs7.s5`) for the test signing
 /// certificate alone. Its envelope is random, so it is checked by opening
 /// it rather than byte for byte.

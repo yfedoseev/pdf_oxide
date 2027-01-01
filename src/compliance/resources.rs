@@ -12,9 +12,12 @@
 //! This walk visits them all once and reports what it could not read.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::document::PdfDocument;
 use crate::object::{Object, ObjectRef};
+
+use super::content_use::{ContentRead, ContentUse};
 
 type Dict = HashMap<String, Object>;
 
@@ -23,13 +26,13 @@ type Dict = HashMap<String, Object>;
 const MAX_SCOPES: usize = 100_000;
 
 /// One resource dictionary, where it was found, and — when the walk was asked
-/// for content — the content streams drawn with it, decoded.
+/// for content — what the content streams drawn with it do.
 #[derive(Debug, Clone)]
 pub(crate) struct ResourceScope {
     /// e.g. "page 3", "page 3 / Form XObject Fm1", "page 3 annotation 2 appearance".
-    pub location: String,
-    pub resources: Dict,
-    pub content: Vec<Vec<u8>>,
+    pub location: Arc<str>,
+    pub resources: SharedDict,
+    pub content: Vec<Arc<ContentUse>>,
 }
 
 /// The walk's result: every resource dictionary, and every place it could not
@@ -37,22 +40,116 @@ pub(crate) struct ResourceScope {
 #[derive(Debug, Default)]
 pub(crate) struct ResourceWalk {
     pub scopes: Vec<ResourceScope>,
-    pub unreadable: Vec<String>,
+    unreadable: Vec<UnreadPlace>,
 }
 
-fn resolve(doc: &PdfDocument, obj: &Object) -> Option<Object> {
+#[derive(Debug)]
+struct UnreadPlace {
+    place: String,
+    /// The place is content, which a check of resources alone does not read.
+    is_content: bool,
+}
+
+impl ResourceWalk {
+    /// Every place that could not be read.
+    pub(crate) fn unreadable(&self) -> impl Iterator<Item = &str> {
+        self.unreadable.iter().map(|u| u.place.as_str())
+    }
+
+    /// The places that could not be read, content aside.
+    pub(crate) fn unreadable_resources(&self) -> impl Iterator<Item = &str> {
+        self.unreadable
+            .iter()
+            .filter(|u| !u.is_content)
+            .map(|u| u.place.as_str())
+    }
+
+    fn resource_unread(&mut self, place: String) {
+        self.unreadable.push(UnreadPlace {
+            place,
+            is_content: false,
+        });
+    }
+
+    fn content_unread(&mut self, place: String) {
+        self.unreadable.push(UnreadPlace {
+            place,
+            is_content: true,
+        });
+    }
+}
+
+/// What a page's `/Contents` names (§7.7.3.3, Table 30). Pages that name the
+/// same draw the same content.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Contents {
+    /// A stream, or an array of them.
+    Object(ObjectRef),
+    /// The streams of an array written in the page itself.
+    Streams(Vec<ObjectRef>),
+}
+
+impl Contents {
+    /// `None` when `/Contents` is neither a reference nor an array of them.
+    fn of(page: &Dict) -> Option<Self> {
+        match page.get("Contents")? {
+            Object::Reference(object) => Some(Self::Object(*object)),
+            Object::Array(streams) => {
+                let streams = streams.iter().map(Object::as_reference);
+                Some(Self::Streams(streams.collect::<Option<_>>()?))
+            },
+            _ => None,
+        }
+    }
+}
+
+/// The object `obj` is or refers to, as the document holds it: not a copy,
+/// except of an object written in place. `None` if it cannot be read.
+pub(crate) fn resolve(doc: &PdfDocument, obj: &Object) -> Option<Arc<Object>> {
     match obj {
-        Object::Reference(r) => doc.load_object(*r).ok(),
-        other => Some(other.clone()),
+        Object::Reference(r) => doc.load_object_shared(*r).ok(),
+        direct => Some(Arc::new(direct.clone())),
     }
 }
 
-pub(crate) fn resolve_dict(doc: &PdfDocument, obj: &Object) -> Option<Dict> {
-    match resolve(doc, obj)? {
-        Object::Dictionary(d) => Some(d),
-        Object::Stream { dict, .. } => Some(dict),
-        _ => None,
+/// A dictionary of the document, or a stream's, read where the object that
+/// holds it lies.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedDict(Arc<Object>);
+
+impl SharedDict {
+    /// `None` if `object` is neither a dictionary nor a stream.
+    pub(crate) fn of(object: Arc<Object>) -> Option<Self> {
+        matches!(*object, Object::Dictionary(_) | Object::Stream { .. }).then_some(Self(object))
     }
+}
+
+impl std::ops::Deref for SharedDict {
+    type Target = Dict;
+
+    fn deref(&self) -> &Dict {
+        match &*self.0 {
+            Object::Dictionary(dict) | Object::Stream { dict, .. } => dict,
+            _ => unreachable!("SharedDict::of takes no other object"),
+        }
+    }
+}
+
+impl From<Dict> for SharedDict {
+    fn from(dict: Dict) -> Self {
+        Self(Arc::new(Object::Dictionary(dict)))
+    }
+}
+
+impl Default for SharedDict {
+    fn default() -> Self {
+        Self::from(Dict::new())
+    }
+}
+
+/// The dictionary `obj` is or refers to, a stream's own included ([`resolve`]).
+pub(crate) fn resolve_dict(doc: &PdfDocument, obj: &Object) -> Option<SharedDict> {
+    SharedDict::of(resolve(doc, obj)?)
 }
 
 /// What to visit: a resource dictionary with the content that draws with it —
@@ -62,19 +159,20 @@ enum Pending {
     Page {
         resources: Option<Object>,
         index: usize,
+        contents: Option<Contents>,
     },
     Stream(Object),
     Type3(Object),
 }
 
-/// Walk every resource dictionary the document's pages use; with
-/// `with_content`, also decode the content streams drawn with each.
-pub(crate) fn walk_resources_with(doc: &PdfDocument, with_content: bool) -> ResourceWalk {
+/// Walk every resource dictionary the document's pages use, and read what
+/// `read` asks for of the content streams drawn with each.
+pub(crate) fn walk_resources_with(doc: &PdfDocument, read: ContentRead) -> ResourceWalk {
     let mut walk = ResourceWalk::default();
     let pages = match doc.all_page_refs() {
         Ok(p) => p,
         Err(e) => {
-            walk.unreadable.push(format!("the page tree ({e})"));
+            walk.resource_unread(format!("the page tree ({e})"));
             return walk;
         },
     };
@@ -83,24 +181,26 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, with_content: bool) -> Reso
     // resource dictionary, because each has its own content.
     let mut seen: HashSet<ObjectRef> = HashSet::new();
     let mut queue: Vec<(String, Pending)> = Vec::new();
+    // Pages may name one content stream: it is read once and shared.
+    let mut page_content: HashMap<Contents, Arc<ContentUse>> = HashMap::new();
 
     // Queued in reverse so that popping visits page 1 first.
     for (index, page_ref) in pages.iter().enumerate().rev() {
         let where_ = format!("page {}", index + 1);
-        let page = match doc.load_object(*page_ref) {
-            Ok(Object::Dictionary(d)) => d,
-            Ok(_) => {
-                walk.unreadable.push(format!("{where_} (not a dictionary)"));
-                continue;
-            },
+        let page = match doc.load_object_shared(*page_ref) {
+            Ok(page) => page,
             Err(e) => {
-                walk.unreadable.push(format!("{where_} ({e})"));
+                walk.resource_unread(format!("{where_} ({e})"));
                 continue;
             },
         };
+        let Object::Dictionary(page) = &*page else {
+            walk.resource_unread(format!("{where_} (not a dictionary)"));
+            continue;
+        };
         // Annotation appearance streams are forms with resources of their own.
         let annots = page.get("Annots").and_then(|a| resolve(doc, a));
-        if let Some(Object::Array(annots)) = annots {
+        if let Some(annots) = annots.as_ref().and_then(|a| a.as_array()) {
             for (i, annot) in annots.iter().enumerate() {
                 let Some(annot) = resolve_dict(doc, annot) else {
                     continue;
@@ -111,12 +211,14 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, with_content: bool) -> Reso
                 for key in ["N", "R", "D"] {
                     let Some(entry) = ap.get(key) else { continue };
                     // A stream, or a dictionary of streams by appearance state.
-                    let streams: Vec<Object> = match resolve(doc, entry) {
+                    let streams: Vec<Object> = match resolve(doc, entry).as_deref() {
                         Some(Object::Dictionary(states)) => states.values().cloned().collect(),
                         Some(_) => vec![entry.clone()],
                         None => {
-                            walk.unreadable
-                                .push(format!("{where_} annotation {} /AP /{key}", i + 1));
+                            walk.resource_unread(format!(
+                                "{where_} annotation {} /AP /{key}",
+                                i + 1
+                            ));
                             continue;
                         },
                     };
@@ -128,32 +230,52 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, with_content: bool) -> Reso
             }
         }
         // A page with no resources, its own or inherited, uses none.
-        let resources = inherited(doc, &page, "Resources");
-        queue.push((where_, Pending::Page { resources, index }));
+        let resources = inherited(doc, page, "Resources");
+        let contents = Contents::of(page);
+        queue.push((
+            where_,
+            Pending::Page {
+                resources,
+                index,
+                contents,
+            },
+        ));
     }
 
     while let Some((where_, pending)) = queue.pop() {
         if walk.scopes.len() >= MAX_SCOPES {
-            walk.unreadable
-                .push(format!("{where_} (past {MAX_SCOPES} resource dictionaries)"));
+            walk.resource_unread(format!("{where_} (past {MAX_SCOPES} resource dictionaries)"));
             break;
         }
         let mut content = Vec::new();
         let resources = match pending {
-            Pending::Page { resources, index } => {
-                if with_content {
-                    match doc.get_page_content_data(index) {
-                        Ok(data) => content.push(data),
-                        Err(e) => walk.unreadable.push(format!("{where_} content ({e})")),
+            Pending::Page {
+                resources,
+                index,
+                contents,
+            } => {
+                let known = contents.as_ref().and_then(|c| page_content.get(c));
+                if let Some(known) = known {
+                    content.push(Arc::clone(known));
+                } else if read != ContentRead::Nothing {
+                    match doc.cached_page_content(index) {
+                        Ok(data) => {
+                            let done = Arc::new(ContentUse::read(&data, read));
+                            if let Some(contents) = contents {
+                                page_content.insert(contents, Arc::clone(&done));
+                            }
+                            content.push(done);
+                        },
+                        Err(e) => walk.content_unread(format!("{where_} content ({e})")),
                     }
                 }
                 match resources.map(|r| resolve_dict(doc, &r)) {
                     Some(Some(d)) => d,
                     Some(None) => {
-                        walk.unreadable.push(format!("{where_} /Resources"));
-                        Dict::new()
+                        walk.resource_unread(format!("{where_} /Resources"));
+                        SharedDict::default()
                     },
-                    None => Dict::new(),
+                    None => SharedDict::default(),
                 }
             },
             Pending::Stream(obj) => {
@@ -163,27 +285,24 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, with_content: bool) -> Reso
                     }
                 }
                 let stream = match resolve(doc, &obj) {
-                    Some(s @ Object::Stream { .. }) => s,
+                    Some(stream) if matches!(*stream, Object::Stream { .. }) => stream,
                     _ => {
-                        walk.unreadable.push(where_);
+                        walk.resource_unread(where_);
                         continue;
                     },
                 };
-                if with_content {
+                if read != ContentRead::Nothing {
                     match stream.decode_stream_data() {
-                        Ok(data) => content.push(data),
-                        Err(e) => walk.unreadable.push(format!("{where_} content ({e})")),
+                        Ok(data) => content.push(Arc::new(ContentUse::read(&data, read))),
+                        Err(e) => walk.content_unread(format!("{where_} content ({e})")),
                     }
                 }
-                let Object::Stream { dict, .. } = stream else {
-                    unreachable!("matched a stream above")
-                };
-                match dict.get("Resources") {
+                match stream.as_dict().and_then(|dict| dict.get("Resources")) {
                     Some(r) => resolve_dict(doc, r).unwrap_or_else(|| {
-                        walk.unreadable.push(format!("{where_} /Resources"));
-                        Dict::new()
+                        walk.resource_unread(format!("{where_} /Resources"));
+                        SharedDict::default()
                     }),
-                    None => Dict::new(),
+                    None => SharedDict::default(),
                 }
             },
             Pending::Type3(obj) => {
@@ -193,18 +312,18 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, with_content: bool) -> Reso
                     }
                 }
                 let Some(font) = resolve_dict(doc, &obj) else {
-                    walk.unreadable.push(where_);
+                    walk.resource_unread(where_);
                     continue;
                 };
-                if with_content {
+                if read != ContentRead::Nothing {
                     let procs = font.get("CharProcs").and_then(|c| resolve_dict(doc, c));
-                    let mut procs: Vec<(String, Object)> =
-                        procs.unwrap_or_default().into_iter().collect();
-                    procs.sort_by(|a, b| a.0.cmp(&b.0));
+                    let procs = procs.unwrap_or_default();
+                    let mut procs: Vec<(&String, &Object)> = procs.iter().collect();
+                    procs.sort_by_key(|(glyph, _)| *glyph);
                     for (glyph, proc_) in procs {
-                        match resolve(doc, &proc_).map(|s| s.decode_stream_data()) {
-                            Some(Ok(data)) => content.push(data),
-                            _ => walk.unreadable.push(format!("{where_} glyph {glyph}")),
+                        match resolve(doc, proc_).map(|s| s.decode_stream_data()) {
+                            Some(Ok(data)) => content.push(Arc::new(ContentUse::read(&data, read))),
+                            _ => walk.content_unread(format!("{where_} glyph {glyph}")),
                         }
                     }
                 }
@@ -221,7 +340,8 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, with_content: bool) -> Reso
                 .get(category)
                 .and_then(|c| resolve_dict(doc, c))
                 .map(|m| {
-                    let mut v: Vec<(String, Object)> = m.into_iter().collect();
+                    let mut v: Vec<(String, Object)> =
+                        m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                     v.sort_by(|a, b| b.0.cmp(&a.0));
                     v
                 })
@@ -233,7 +353,7 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, with_content: bool) -> Reso
                     queue.push((format!("{where_} / Form XObject {name}"), Pending::Stream(xobj)));
                 },
                 Some(_) => {},
-                None => walk.unreadable.push(format!("{where_} / XObject {name}")),
+                None => walk.resource_unread(format!("{where_} / XObject {name}")),
             }
         }
         for (name, font) in nested("Font") {
@@ -242,7 +362,7 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, with_content: bool) -> Reso
                     queue.push((format!("{where_} / Type 3 font {name}"), Pending::Type3(font)));
                 },
                 Some(_) => {},
-                None => walk.unreadable.push(format!("{where_} / font {name}")),
+                None => walk.resource_unread(format!("{where_} / font {name}")),
             }
         }
         for (name, pattern) in nested("Pattern") {
@@ -253,7 +373,7 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, with_content: bool) -> Reso
             }
         }
         walk.scopes.push(ResourceScope {
-            location: where_,
+            location: where_.into(),
             resources,
             content,
         });
@@ -263,7 +383,7 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, with_content: bool) -> Reso
 
 /// Walk every resource dictionary the document's pages use.
 pub(crate) fn walk_resources(doc: &PdfDocument) -> ResourceWalk {
-    walk_resources_with(doc, false)
+    walk_resources_with(doc, ContentRead::Nothing)
 }
 
 /// A page attribute, the page's own or inherited from its nearest ancestor

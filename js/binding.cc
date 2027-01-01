@@ -328,7 +328,7 @@ extern "C" {
 
   // Advanced Text Extraction (chars, words, lines)
   extern void* pdf_document_extract_chars(void* handle, int32_t page_index, int* error_code);
-  extern void* pdf_document_extract_chars_with_reading_order(void* handle, int32_t page_index, int32_t reading_order, int* error_code);
+  extern void* pdf_document_extract_chars_with_options(void* handle, int32_t page_index, int32_t reading_order, bool use_to_unicode, int* error_code);
   extern float pdf_oxide_char_get_ascent(const void* chars, int32_t index, int* error_code);
   extern float pdf_oxide_char_get_descent(const void* chars, int32_t index, int* error_code);
   extern float pdf_oxide_char_get_rendered_advance(const void* chars, int32_t index, int* error_code);
@@ -2305,8 +2305,10 @@ Napi::Value ExtractChars(const Napi::CallbackInfo& info) {
   // The reading order (the C ABI's PDF_READING_ORDER_* value); top to
   // bottom when not given.
   int32_t order = info.Length() > 2 && info[2].IsNumber() ? info[2].As<Napi::Number>().Int32Value() : 0;
+  // The fonts' /ToUnicode is read unless `false` is given.
+  bool useToUnicode = !(info.Length() > 3 && info[3].IsBoolean()) || info[3].As<Napi::Boolean>().Value();
   int errorCode = 0;
-  void* chars = pdf_document_extract_chars_with_reading_order(handle, pageIndex, order, &errorCode);
+  void* chars = pdf_document_extract_chars_with_options(handle, pageIndex, order, useToUnicode, &errorCode);
   if (errorCode != 0) throw Napi::Error::New(env, getErrorMessage(errorCode));
   if (!chars) return Napi::Array::New(env, 0);
 

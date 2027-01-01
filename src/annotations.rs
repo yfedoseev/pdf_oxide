@@ -13,7 +13,7 @@
 //! - Stamp, Ink, FileAttachment, Popup, Caret, Redact, Widget
 
 use crate::annotation_types::{AnnotationFlags, AnnotationSubtype, WidgetFieldType};
-use crate::document::PdfDocument;
+use crate::document::{PdfDocument, Resolved};
 use crate::error::Result;
 use crate::object::Object;
 
@@ -647,14 +647,15 @@ impl PdfDocument {
         };
 
         // Get annotations array (Table 30: /Annots is an array)
+        let shared;
         let annots = match page_obj.as_dict() {
             Some(dict) => match dict.get("Annots") {
-                Some(Object::Array(arr)) => arr.clone(),
+                Some(Object::Array(arr)) => arr,
                 Some(Object::Reference(annot_ref)) => {
                     // Annotations can be indirect. A reference to an object
                     // the file does not hold is null (§7.3.10), and /Annots
                     // is optional, so the page still has its content.
-                    let loaded = match self.load_object(*annot_ref) {
+                    let loaded = match self.load_object_shared(*annot_ref) {
                         Err(_) if self.names_no_object(*annot_ref) => {
                             skipped(format!(
                                 "page {page_index}: /Annots {annot_ref} is not in the file; \
@@ -666,7 +667,8 @@ impl PdfDocument {
                         // annotations: a redaction must not pass over them.
                         loaded => loaded?,
                     };
-                    match loaded {
+                    shared = loaded;
+                    match &*shared {
                         Object::Array(arr) => arr,
                         Object::Null => return Ok(Vec::new()),
                         other => {
@@ -709,24 +711,27 @@ impl PdfDocument {
         let mut repeats = 0usize;
 
         // Parse each annotation
-        for (slot, annot_obj) in annots.into_iter().enumerate() {
+        for (slot, annot_obj) in annots.iter().enumerate() {
             // Table 30 asks for references, but an annotation written inline
             // in /Annots is shown by viewers and read here the same way.
             let (loaded, label) = match annot_obj {
                 Object::Reference(r) => {
-                    if !seen.insert(r) {
+                    if !seen.insert(*r) {
                         repeats += 1;
                         continue;
                     }
-                    (self.load_object(r), r.to_string())
+                    (self.load_object_shared(*r).map(Resolved::Shared), Some(*r))
                 },
-                inline @ Object::Dictionary(_) => (Ok(inline), "inline".to_string()),
+                inline @ Object::Dictionary(_) => (Ok(Resolved::Borrowed(inline)), None),
                 _ => continue,
             };
             with_scope(|b| b.slot = slot);
             match loaded.and_then(|obj| self.parse_annotation(&obj)) {
                 Ok(annotation) => result.push((slot, annotation)),
-                Err(e) => skipped(format!("page {page_index}: annotation {label} not read: {e}")),
+                Err(e) => {
+                    let label = label.map_or("inline".to_string(), |r| r.to_string());
+                    skipped(format!("page {page_index}: annotation {label} not read: {e}"));
+                },
             }
         }
 
@@ -746,10 +751,14 @@ impl PdfDocument {
     /// the numbers of the array-valued ones too. Entries that are meant to be
     /// references (`/Popup`, `/IRT`, `/P`, `/Parent`, ...) are left as they
     /// are, and so is an entry whose object cannot be loaded.
-    fn resolve_annotation_entries(
+    ///
+    /// The dictionary itself when it holds no such reference, as most do.
+    fn resolve_annotation_entries<'a>(
         &self,
-        dict: &std::collections::HashMap<String, Object>,
-    ) -> std::collections::HashMap<String, Object> {
+        dict: &'a std::collections::HashMap<String, Object>,
+    ) -> std::borrow::Cow<'a, std::collections::HashMap<String, Object>> {
+        /// Entries read below by more than one level.
+        const NESTED: &[&str] = &["Border", "InkList", "BS", "BE"];
         const VALUES: &[&str] = &[
             "Type",
             "Subtype",
@@ -790,6 +799,17 @@ impl PdfDocument {
             "CO",
             "LE",
         ];
+        let is_read = |key: &str| {
+            [VALUES, FLAT_ARRAYS, NESTED]
+                .iter()
+                .any(|keys| keys.contains(&key))
+        };
+        if !dict
+            .iter()
+            .any(|(key, value)| holds_reference(value) && is_read(key))
+        {
+            return std::borrow::Cow::Borrowed(dict);
+        }
         let mut resolved = dict.clone();
         for key in VALUES {
             if let Some(value) = dict.get(*key) {
@@ -862,7 +882,7 @@ impl PdfDocument {
             }
             resolved.insert("BE".to_string(), value);
         }
-        resolved
+        std::borrow::Cow::Owned(resolved)
     }
 
     /// The structured warnings for entries left unresolved because what they
@@ -1055,7 +1075,7 @@ impl PdfDocument {
             crate::error::Error::InvalidPdf("Annotation is not a dictionary".to_string())
         })?;
         let resolved = self.resolve_annotation_entries(raw_dict);
-        let dict = &resolved;
+        let dict = &*resolved;
 
         // Get annotation type and subtype
         let annotation_type = dict
@@ -2469,6 +2489,16 @@ impl ResolveBudget {
         if self.refused.len() < 8 && !self.refused.contains(&entry) {
             self.refused.push(entry);
         }
+    }
+}
+
+/// Whether `object` is a reference or holds one at any depth.
+fn holds_reference(object: &Object) -> bool {
+    match object {
+        Object::Reference(_) => true,
+        Object::Array(items) => items.iter().any(holds_reference),
+        Object::Dictionary(dict) => dict.values().any(holds_reference),
+        _ => false,
     }
 }
 

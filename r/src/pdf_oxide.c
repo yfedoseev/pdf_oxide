@@ -497,11 +497,13 @@ SEXP r_doc_spans_json(SEXP ext, SEXP page, SEXP order) {
     return take_string(json, code, "page_spans");
 }
 
-/* The characters of a page in a reading order, with their metrics. */
-SEXP r_doc_extract_chars_ordered(SEXP ext, SEXP page, SEXP order) {
+/* The characters of a page in a reading order, with their metrics; read
+ * without the fonts' /ToUnicode when `use_to_unicode` is FALSE. */
+SEXP r_doc_extract_chars_with_options(SEXP ext, SEXP page, SEXP order, SEXP use_to_unicode) {
     int32_t code = 0;
-    FfiCharList *list = pdf_document_extract_chars_with_reading_order(
-        doc_ptr(ext), Rf_asInteger(page), Rf_asInteger(order), &code);
+    FfiCharList *list = pdf_document_extract_chars_with_options(
+        doc_ptr(ext), Rf_asInteger(page), Rf_asInteger(order),
+        Rf_asLogical(use_to_unicode) == TRUE, &code);
     if (!list) pdfox_raise(code, "extract_chars");
     return chars_from_list(list, true, "extract_chars");
 }
@@ -3930,7 +3932,7 @@ static const R_CallMethodDef CallEntries[] = {
     CDEF(r_doc_authenticate, 2),
     CDEF(r_doc_extract_structured_json, 2),
     CDEF(r_doc_extract_chars, 2),
-    CDEF(r_doc_extract_chars_ordered, 3),
+    CDEF(r_doc_extract_chars_with_options, 4),
     CDEF(r_doc_read_json, 4),
     CDEF(r_doc_convert_with_options, 4),
     CDEF(r_doc_spans_json, 3),

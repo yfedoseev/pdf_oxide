@@ -184,7 +184,7 @@ jobs:
 
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-12-28 # TOOLCHAIN of tools/run_fuzz.py
           rustflags: ''
           build-warnings: warn
 
@@ -270,7 +270,7 @@ jobs:
 
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-12-28 # TOOLCHAIN of tools/run_fuzz.py
           rustflags: ''
           build-warnings: warn
 

@@ -104,21 +104,49 @@ fn walk_component(font: &Glyf<'_>, gid: u16, depth: u8, left: &mut usize) -> boo
             .map_or(0, |n| usize::from(n) + 1);
         return spend(left, points + 1);
     }
-    const ARGS_ARE_WORDS: u16 = 0x0001;
-    const HAS_SCALE: u16 = 0x0008;
-    const MORE_COMPONENTS: u16 = 0x0020;
-    const HAS_XY_SCALE: u16 = 0x0040;
-    const HAS_TWO_BY_TWO: u16 = 0x0080;
-    let mut at = 10;
-    loop {
-        let (Some(flags), Some(child)) = (be16(data, at), be16(data, at + 2)) else {
-            return true;
-        };
-        if !spend(left, 1) || !walk_component(font, child, depth + 1, left) {
+    for component in (Components { data, at: Some(10) }) {
+        if !spend(left, 1) || !walk_component(font, component.glyph, depth + 1, left) {
             return false;
         }
-        at += 4 + if flags & ARGS_ARE_WORDS != 0 { 4 } else { 2 };
-        at += if flags & HAS_SCALE != 0 {
+    }
+    true
+}
+
+/// A glyph placed in a composite glyph.
+struct Component {
+    glyph: u16,
+    /// Its horizontal offset, in font units; `None` where it is placed by
+    /// matching points.
+    x: Option<i32>,
+}
+
+/// The components of a composite glyph's description `data`, from the
+/// component at `at`.
+struct Components<'a> {
+    data: &'a [u8],
+    at: Option<usize>,
+}
+
+impl Iterator for Components<'_> {
+    type Item = Component;
+
+    fn next(&mut self) -> Option<Component> {
+        const ARGS_ARE_WORDS: u16 = 0x0001;
+        const ARGS_ARE_OFFSETS: u16 = 0x0002;
+        const HAS_SCALE: u16 = 0x0008;
+        const MORE_COMPONENTS: u16 = 0x0020;
+        const HAS_XY_SCALE: u16 = 0x0040;
+        const HAS_TWO_BY_TWO: u16 = 0x0080;
+        let at = self.at.take()?;
+        let flags = be16(self.data, at)?;
+        let glyph = be16(self.data, at + 2)?;
+        let words = flags & ARGS_ARE_WORDS != 0;
+        let x = if words {
+            be16(self.data, at + 4).map(|x| i32::from(x as i16))
+        } else {
+            self.data.get(at + 4).map(|&x| i32::from(x as i8))
+        };
+        let scale = if flags & HAS_SCALE != 0 {
             2
         } else if flags & HAS_XY_SCALE != 0 {
             4
@@ -127,10 +155,51 @@ fn walk_component(font: &Glyf<'_>, gid: u16, depth: u8, left: &mut usize) -> boo
         } else {
             0
         };
-        if flags & MORE_COMPONENTS == 0 {
-            return true;
+        if flags & MORE_COMPONENTS != 0 {
+            self.at = Some(at + 4 + if words { 4 } else { 2 } + scale);
         }
+        Some(Component {
+            glyph,
+            x: x.filter(|_| flags & ARGS_ARE_OFFSETS != 0),
+        })
     }
+}
+
+/// The most glyphs a ligature is read from: `ffi` is three.
+const MAX_LIGATURE_PARTS: usize = 8;
+
+/// The glyphs a composite glyph `gid` of the TrueType program `face` sets side
+/// by side, from left to right; `None` for a glyph that is not made so (a
+/// simple one, or a letter with its accent over it).
+pub(crate) fn glyphs_set_side_by_side(face: &ttf_parser::Face<'_>, gid: u16) -> Option<Vec<u16>> {
+    let raw = face.raw_face();
+    let table = |tag: &[u8; 4]| raw.table(ttf_parser::Tag::from_bytes(tag));
+    let long = face.tables().head.index_to_location_format
+        == ttf_parser::head::IndexToLocationFormat::Long;
+    let font = Glyf {
+        glyf: table(b"glyf")?,
+        loca: table(b"loca")?,
+        long,
+    };
+    let data = font.glyph(gid)?;
+    if be16(data, 0)? as i16 >= 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for component in (Components { data, at: Some(10) }) {
+        if parts.len() == MAX_LIGATURE_PARTS {
+            return None;
+        }
+        parts.push((component.x?, component.glyph));
+    }
+    parts.sort_by_key(|&(x, _)| x);
+    let side_by_side = parts.len() > 1
+        && parts.windows(2).all(|pair| {
+            let advance = face.glyph_hor_advance(ttf_parser::GlyphId(pair[0].1));
+            // A ligature may set its letters closer than their advances.
+            advance.is_some_and(|w| pair[1].0 - pair[0].0 >= i32::from(w) / 2)
+        });
+    side_by_side.then(|| parts.into_iter().map(|(_, glyph)| glyph).collect())
 }
 
 fn spend(left: &mut usize, steps: usize) -> bool {

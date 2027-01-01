@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod cost;
+pub mod form_pages;
 pub mod news_page;
 pub mod oracles;
 pub mod press_profiles;
@@ -185,6 +186,18 @@ pub fn build_pdf_from_objects(objects: &[(u32, u16, Vec<u8>)]) -> Vec<u8> {
         .as_bytes(),
     );
     buf
+}
+
+/// Overwrite the `id 0 obj` header of an object, so that its cross-reference
+/// entry leads to bytes that are no object and loading it is an error. (A
+/// dictionary that merely breaks off is read as far as it goes.)
+pub fn make_unreadable(pdf: &mut [u8], id: u32) {
+    let header = format!("\n{id} 0 obj\n").into_bytes();
+    let at = pdf
+        .windows(header.len())
+        .position(|window| window == header)
+        .expect("the object is in the file");
+    pdf[at + 1..at + header.len() - 1].fill(b'?');
 }
 
 /// A stream object body: `dict_entries` are extra dictionary entries.

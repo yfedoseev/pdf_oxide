@@ -41,6 +41,11 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent.parent
+# Fuzzing needs a nightly compiler, not the newest one: a day's nightly can
+# refuse a dependency, and the pull requests that are fuzzed then fail for it.
+# The jobs of quality.yml install this one, and fuzz/README.md and
+# fuzz/Cargo.toml name it; move the date on in all four.
+TOOLCHAIN = "nightly-2026-12-28"
 SLOW_BUDGET = 5.0
 LIMITS = ["-timeout=20", "-rss_limit_mb=2048", "-malloc_limit_mb=1024"]
 
@@ -58,8 +63,17 @@ TARGETS = {
 
 def build(tree, features):
     """Build every target of the checkout at `tree`."""
-    command = ["cargo", "+nightly", "fuzz", "build", *features]
-    subprocess.run(command, cwd=tree, check=True)
+    command = ["cargo", f"+{TOOLCHAIN}", "fuzz", "build", *features]
+    options = {}
+    if "fips" in features:
+        # `cc` passes the address sanitizer of the Rust code on to C code, and
+        # the FIPS module cannot be built with it.
+        flags = {
+            name: f"{os.environ.get(name, '')} -fno-sanitize=address".strip()
+            for name in ("CFLAGS", "CXXFLAGS")
+        }
+        options["env"] = {**os.environ, **flags}
+    subprocess.run(command, cwd=tree, check=True, **options)
 
 
 def binary(tree, target):

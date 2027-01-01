@@ -63,10 +63,21 @@ impl ObjectSerializer {
         obj: &Object,
     ) -> std::io::Result<Vec<u8>> {
         let mut buf = Vec::new();
-        writeln!(buf, "{} {} obj", id, gen)?;
-        self.write_object(&mut buf, obj)?;
-        write!(buf, "\nendobj\n")?;
+        self.write_indirect(&mut buf, id, gen, obj)?;
         Ok(buf)
+    }
+
+    /// Write `obj` to `out` as the indirect object `id` of generation `gen`.
+    pub(crate) fn write_indirect(
+        &self,
+        out: &mut Vec<u8>,
+        id: u32,
+        gen: u16,
+        obj: &Object,
+    ) -> std::io::Result<()> {
+        writeln!(out, "{id} {gen} obj")?;
+        self.write_object(out, obj)?;
+        out.write_all(b"\nendobj\n")
     }
 
     /// Serialize an indirect object with encryption.
@@ -300,7 +311,11 @@ impl ObjectSerializer {
 
     /// Write a PDF name, escaped as [`crate::lexer::name_token`] escapes it.
     fn write_name<W: Write>(&self, w: &mut W, name: &str) -> std::io::Result<()> {
-        w.write_all(crate::lexer::name_token(name).as_bytes())
+        if !name.bytes().all(crate::lexer::is_plain_in_a_name) {
+            return w.write_all(crate::lexer::name_token(name).as_bytes());
+        }
+        w.write_all(b"/")?;
+        w.write_all(name.as_bytes())
     }
 
     /// Write a PDF array.
@@ -324,18 +339,16 @@ impl ObjectSerializer {
         write!(w, "<<")?;
 
         // Sort keys for deterministic output
-        let mut keys: Vec<_> = dict.keys().collect();
-        keys.sort();
+        let mut entries: Vec<_> = dict.iter().collect();
+        entries.sort_unstable_by_key(|(key, _)| *key);
 
-        for key in keys {
-            if let Some(value) = dict.get(key) {
-                if !self.compact {
-                    write!(w, "\n  ")?;
-                }
-                self.write_name(w, key)?;
-                write!(w, " ")?;
-                self.write_object(w, value)?;
+        for (key, value) in entries {
+            if !self.compact {
+                w.write_all(b"\n  ")?;
             }
+            self.write_name(w, key)?;
+            w.write_all(b" ")?;
+            self.write_object(w, value)?;
         }
 
         if !self.compact && !dict.is_empty() {

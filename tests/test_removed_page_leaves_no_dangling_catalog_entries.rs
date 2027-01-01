@@ -73,71 +73,91 @@ fn pdf() -> Vec<u8> {
     pdf
 }
 
-/// The document with its second page removed.
-fn without_page_two() -> PdfDocument {
-    let mut editor = DocumentEditor::from_bytes(pdf()).unwrap();
-    editor.remove_page(1).unwrap();
-    PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap()
+/// The document without its second page: removed, with a page moved after
+/// that, not among those selected, and not among those extracted.
+fn without_page_two() -> [PdfDocument; 4] {
+    let edited = |edit: &dyn Fn(&mut DocumentEditor)| {
+        let mut editor = DocumentEditor::from_bytes(pdf()).unwrap();
+        edit(&mut editor);
+        editor.save_to_bytes().unwrap()
+    };
+    [
+        edited(&|editor| editor.remove_page(1).unwrap()),
+        edited(&|editor| {
+            editor.remove_page(1).unwrap();
+            editor.move_page(0, 0).unwrap();
+        }),
+        edited(&|editor| editor.select_pages(&[0, 2]).unwrap()),
+        DocumentEditor::from_bytes(pdf())
+            .unwrap()
+            .extract_pages_to_bytes(&[0, 2])
+            .unwrap(),
+    ]
+    .map(|saved| PdfDocument::from_bytes(saved).unwrap())
 }
 
 #[test]
 fn test_outline_items_to_a_removed_page_are_dropped() {
-    let doc = without_page_two();
-    let outline = doc.get_outline().unwrap().unwrap_or_default();
-    let titles: Vec<&str> = outline.iter().map(|i| i.title.as_str()).collect();
-    assert_eq!(titles, vec!["A", "C"]);
+    for doc in without_page_two() {
+        let outline = doc.get_outline().unwrap().unwrap_or_default();
+        let titles: Vec<&str> = outline.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, vec!["A", "C"]);
+    }
 }
 
 #[test]
 fn test_named_destination_and_open_action_to_a_removed_page_are_dropped() {
-    let doc = without_page_two();
-    let catalog = doc.catalog().unwrap();
-    let catalog = catalog.as_dict().unwrap();
-    assert!(!catalog.contains_key("OpenAction"), "open action to a removed page");
-    let names = doc.resolve_object(catalog.get("Names").unwrap()).unwrap();
-    let dests = names
-        .as_dict()
-        .and_then(|n| n.get("Dests"))
-        .map(|d| doc.resolve_object(d).unwrap());
-    let has_second = dests
-        .as_ref()
-        .and_then(|d| d.as_dict())
-        .and_then(|d| d.get("Names"))
-        .and_then(|n| n.as_array())
-        .is_some_and(|n| n.iter().any(|e| e.as_string() == Some(&b"second"[..])));
-    assert!(!has_second, "named destination to a removed page");
+    for doc in without_page_two() {
+        let catalog = doc.catalog().unwrap();
+        let catalog = catalog.as_dict().unwrap();
+        assert!(!catalog.contains_key("OpenAction"), "open action to a removed page");
+        let names = doc.resolve_object(catalog.get("Names").unwrap()).unwrap();
+        let dests = names
+            .as_dict()
+            .and_then(|n| n.get("Dests"))
+            .map(|d| doc.resolve_object(d).unwrap());
+        let has_second = dests
+            .as_ref()
+            .and_then(|d| d.as_dict())
+            .and_then(|d| d.get("Names"))
+            .and_then(|n| n.as_array())
+            .is_some_and(|n| n.iter().any(|e| e.as_string() == Some(&b"second"[..])));
+        assert!(!has_second, "named destination to a removed page");
+    }
 }
 
 #[test]
 fn test_page_labels_follow_the_remaining_pages() {
-    let doc = without_page_two();
-    let ranges = PageLabelExtractor::extract(&doc).unwrap();
-    assert_eq!(PageLabelExtractor::get_all_labels(&ranges, 2), vec!["i", "1"]);
+    for doc in without_page_two() {
+        let ranges = PageLabelExtractor::extract(&doc).unwrap();
+        assert_eq!(PageLabelExtractor::get_all_labels(&ranges, 2), vec!["i", "1"]);
+    }
 }
 
 #[test]
 fn test_structure_tree_keeps_only_remaining_pages() {
-    let doc = without_page_two();
-    let catalog = doc.catalog().unwrap();
-    let root = doc
-        .resolve_object(catalog.as_dict().unwrap().get("StructTreeRoot").unwrap())
-        .unwrap();
-    let document = doc
-        .resolve_object(root.as_dict().unwrap().get("K").unwrap())
-        .unwrap();
-    let kids = doc
-        .resolve_object(document.as_dict().unwrap().get("K").unwrap())
-        .unwrap();
-    let kids = kids.as_array().unwrap();
-    assert_eq!(kids.len(), 2, "{kids:?}");
-    for kid in kids {
-        let elem = doc.resolve_object(kid).unwrap();
-        let pg = elem.as_dict().unwrap().get("Pg").cloned();
-        assert!(
-            matches!(pg, Some(Object::Reference(_))),
-            "element names a page that is in the document: {pg:?}"
-        );
-        let page = doc.resolve_object(pg.as_ref().unwrap()).unwrap();
-        assert!(!matches!(page, Object::Null), "dangling /Pg");
+    for doc in without_page_two() {
+        let catalog = doc.catalog().unwrap();
+        let root = doc
+            .resolve_object(catalog.as_dict().unwrap().get("StructTreeRoot").unwrap())
+            .unwrap();
+        let document = doc
+            .resolve_object(root.as_dict().unwrap().get("K").unwrap())
+            .unwrap();
+        let kids = doc
+            .resolve_object(document.as_dict().unwrap().get("K").unwrap())
+            .unwrap();
+        let kids = kids.as_array().unwrap();
+        assert_eq!(kids.len(), 2, "{kids:?}");
+        for kid in kids {
+            let elem = doc.resolve_object(kid).unwrap();
+            let pg = elem.as_dict().unwrap().get("Pg").cloned();
+            assert!(
+                matches!(pg, Some(Object::Reference(_))),
+                "element names a page that is in the document: {pg:?}"
+            );
+            let page = doc.resolve_object(pg.as_ref().unwrap()).unwrap();
+            assert!(!matches!(page, Object::Null), "dangling /Pg");
+        }
     }
 }

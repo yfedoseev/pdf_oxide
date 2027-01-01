@@ -3,6 +3,8 @@
 //! This module provides the main validator that coordinates all PDF/X compliance checks.
 
 use super::types::{PdfXLevel, XComplianceError, XErrorCode, XValidationResult};
+use crate::compliance::content_use::ContentRead;
+use crate::compliance::resources::{walk_resources_with, ResourceWalk};
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
 use crate::object::Object;
@@ -102,7 +104,8 @@ impl PdfXValidator {
             return Ok(self.finalize_result(result));
         }
 
-        self.validate_colors(document, &mut result)?;
+        let walk = walk_resources_with(document, ContentRead::DrawingAndText);
+        self.validate_colors(document, &walk, &mut result)?;
         if self.should_stop(&result) {
             return Ok(self.finalize_result(result));
         }
@@ -122,7 +125,7 @@ impl PdfXValidator {
             return Ok(self.finalize_result(result));
         }
 
-        super::objects::validate_objects(self.level, document, &mut result)?;
+        super::objects::validate_objects(self.level, document, &walk, &mut result)?;
 
         Ok(self.finalize_result(result))
     }
@@ -661,6 +664,7 @@ impl PdfXValidator {
     fn validate_colors(
         &self,
         document: &PdfDocument,
+        walk: &ResourceWalk,
         result: &mut XValidationResult,
     ) -> Result<()> {
         // PDF/X-1a allows only CMYK, grey and spot colours (ISO 15930-4
@@ -668,7 +672,7 @@ impl PdfXValidator {
         // space, an image, an inline image or a shading, on a page or inside
         // any form, appearance, pattern or Type 3 glyph — is an error.
         if !self.level.allows_rgb() {
-            let (uses, unreadable) = crate::compliance::colour_use::colour_uses(document);
+            let (uses, unreadable) = crate::compliance::colour_use::colour_uses(document, walk);
             for place in unreadable {
                 result.add_error(XComplianceError::new(
                     XErrorCode::UnreadableContent,
@@ -769,7 +773,7 @@ impl PdfXValidator {
     /// What cannot be read is reported, not passed.
     fn validate_fonts(&self, document: &PdfDocument, result: &mut XValidationResult) -> Result<()> {
         let walk = crate::compliance::resources::walk_resources(document);
-        for place in &walk.unreadable {
+        for place in walk.unreadable_resources() {
             result.add_error(XComplianceError::new(
                 XErrorCode::UnreadableContent,
                 format!("{place} could not be read; its fonts were not checked"),
@@ -777,12 +781,11 @@ impl PdfXValidator {
         }
         let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
         for scope in &walk.scopes {
-            let fonts = match scope.resources.get("Font") {
-                Some(Object::Reference(r)) => document.load_object(*r).ok(),
-                Some(other) => Some(other.clone()),
-                None => None,
+            let Some(fonts) = scope.resources.get("Font") else {
+                continue;
             };
-            let Some(Object::Dictionary(fonts)) = fonts else {
+            let fonts = document.resolve_shared(fonts).ok();
+            let Some(Object::Dictionary(fonts)) = fonts.as_deref() else {
                 continue;
             };
             // Sorted by resource name so the emitted error order is stable.
@@ -855,26 +858,19 @@ impl PdfXValidator {
     ) -> Result<()> {
         let page_count = document.page_count()?;
         for page_num in 0..page_count {
-            if let Ok(page_dict) = self.get_page_dict(document, page_num) {
-                let annots = match page_dict.get("Annots") {
-                    Some(Object::Array(arr)) => arr.clone(),
-                    Some(Object::Reference(r)) => match document.load_object(*r)? {
-                        Object::Array(arr) => arr,
-                        _ => continue,
-                    },
-                    _ => continue,
+            let page = document.page_object(page_num).ok();
+            if let Some(Object::Dictionary(page_dict)) = page.as_deref() {
+                let Some(annots) = page_dict.get("Annots") else {
+                    continue;
                 };
+                let annots = document.resolve_shared(annots)?;
 
-                for annot_obj in annots {
+                for annot_obj in annots.as_array().into_iter().flatten() {
                     result.stats.annotations_checked += 1;
 
-                    let annot = match annot_obj {
-                        Object::Dictionary(d) => d,
-                        Object::Reference(r) => match document.load_object(r)? {
-                            Object::Dictionary(d) => d,
-                            _ => continue,
-                        },
-                        _ => continue,
+                    let annot = document.resolve_shared(annot_obj)?;
+                    let Object::Dictionary(annot) = &*annot else {
+                        continue;
                     };
 
                     // Check annotation subtype
@@ -957,9 +953,9 @@ impl PdfXValidator {
 
         // Every action wherever it is attached, with its /Next chain (§12.6).
         let page_refs = document.all_page_refs().unwrap_or_default();
-        let load = |r| document.load_object(r).ok();
+        let load = |r| document.load_object_shared(r).ok();
         for owner in crate::actions::action_owners(&catalog, &page_refs, &load) {
-            for (trigger, action) in crate::actions::triggers(&owner.dict, &load) {
+            for (trigger, action) in crate::actions::triggers(owner.dict(), &load) {
                 for action_type in crate::actions::action_types(&action, &load) {
                     let at = format!("under {trigger} of {}", owner.kind.describe());
                     match action_type.as_str() {

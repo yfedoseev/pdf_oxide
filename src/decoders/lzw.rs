@@ -89,6 +89,7 @@ pub(crate) fn decode_lzw(input: &[u8], early_change: bool) -> Result<Vec<u8>> {
             if prefix.is_empty() {
                 return Err(Error::Decode(msg));
             }
+            crate::extractors::warnings::note_stream_cut();
             report(
                 crate::extractors::warnings::WarningCategory::ContentSkipped,
                 format!(

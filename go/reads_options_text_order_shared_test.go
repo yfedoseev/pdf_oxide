@@ -213,3 +213,31 @@ func checkTextOrderAndMetrics(t *testing.T) {
 		t.Error("no L among the chars")
 	}
 }
+
+func checkCharsWithoutToUnicode(t *testing.T) {
+	doc, err := Open(filepath.Join("..", "tests", "fixtures", "to_unicode_one_letter_off.pdf"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = doc.Close() }()
+	for _, c := range []struct {
+		options CharReadOptions
+		want    string
+	}{
+		{CharReadOptions{}, "tbu"},
+		{CharReadOptions{IgnoreToUnicode: true}, "sat"},
+		{CharReadOptions{ReadingOrder: ReadingOrderContentStream, IgnoreToUnicode: true}, "sat"},
+	} {
+		chars, err := doc.ExtractCharsWithOptions(0, c.options)
+		if err != nil {
+			t.Fatalf("ExtractCharsWithOptions(%+v): %v", c.options, err)
+		}
+		got := ""
+		for _, r := range chars {
+			got += string(r.Char)
+		}
+		if got != c.want {
+			t.Errorf("%+v read %q, want %q", c.options, got, c.want)
+		}
+	}
+}

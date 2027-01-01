@@ -143,6 +143,16 @@
       (is (< (.indexOf spans "\"tail\"") (.indexOf spans "\"Title\"") (.indexOf spans "\"Bo\""))))
     (is (.contains ^String (pdf/chars-json d 0 :top-to-bottom) "\"font_ascent\":0.8"))))
 
+(deftest characters-are-read-without-to-unicode-when-asked
+  (with-open [d (pdf/open "../tests/fixtures/to_unicode_one_letter_off.pdf")]
+    (let [page (pdf/page d 0)
+          text (fn [maps] (apply str (map :char maps)))]
+      (is (= "tbu" (text (pdf/char-maps page))))
+      (is (= "sat" (text (pdf/char-maps page false))))
+      (is (= 3 (count (pdf/chars page false))))
+      (is (.contains ^String (pdf/chars-json d 0 :content-stream) "\"char\":\"t\""))
+      (is (.contains ^String (pdf/chars-json d 0 :content-stream false) "\"char\":\"s\"")))))
+
 (deftest signing-into-an-existing-signature-field
   (let [fixtures (java.nio.file.Paths/get "../tests/fixtures" (make-array String 0))
         pdf-bytes (java.nio.file.Files/readAllBytes (.resolve fixtures "empty_signature_field.pdf"))

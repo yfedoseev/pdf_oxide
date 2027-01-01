@@ -441,39 +441,39 @@ fn test_orphaned_spans_inserted_at_correct_y_position() {
         )
         .unwrap();
 
-    // All content should be present
-    assert!(result.contains("Header"), "Missing Header: {:?}", result);
-    assert!(result.contains("Value1"), "Missing Value1: {:?}", result);
-    assert!(result.contains("Value2"), "Missing Value2: {:?}", result);
-    assert!(result.contains("Footer"), "Missing Footer: {:?}", result);
+    assert_eq!(result, "Header\n\nLabel\nValue1 Value2\nFooter\n");
+}
 
-    // Orphans should appear BEFORE Footer, not after it.
-    let value1_pos = result.find("Value1").unwrap();
-    let value2_pos = result.find("Value2").unwrap();
-    let footer_pos = result.find("Footer").unwrap();
+/// A value that a table leaves out stands in the middle of a line that was
+/// drawn beside the table: it is a word of its own there too.
+#[test]
+fn test_a_run_a_table_leaves_out_does_not_touch_the_next_word() {
+    let mut table = Table::new();
+    table.bbox = Some(Rect::new(300.0, 200.0, 200.0, 200.0));
+    table.col_count = 1;
+    let mut row = TableRow::new(false);
+    row.add_cell(TableCell::new("Label".to_string(), false));
+    table.add_row(row);
 
-    assert!(
-        value1_pos < footer_pos,
-        "Value1 (pos {}) should appear before Footer (pos {}): {:?}",
-        value1_pos,
-        footer_pos,
-        result,
-    );
-    assert!(
-        value2_pos < footer_pos,
-        "Value2 (pos {}) should appear before Footer (pos {}): {:?}",
-        value2_pos,
-        footer_pos,
-        result,
-    );
-    // Value1 is at higher Y (350) than Value2 (300), so should come first.
-    assert!(
-        value1_pos < value2_pos,
-        "Value1 (y=350, pos {}) should appear before Value2 (y=300, pos {}): {:?}",
-        value1_pos,
-        value2_pos,
-        result,
-    );
+    let runs = [
+        make_span_with_width("Label", 310.0, 380.0, 30.0),
+        make_span_with_width("first", 50.0, 352.0, 30.0),
+        make_span_with_width("second", 50.0, 340.0, 30.0),
+        make_span_with_width("Value", 310.0, 352.0, 30.0),
+    ];
+    let runs: Vec<OrderedTextSpan> = runs
+        .into_iter()
+        .enumerate()
+        .map(|(order, mut run)| {
+            run.reading_order = order;
+            run
+        })
+        .collect();
+
+    let text = PlainTextConverter::new()
+        .convert_with_tables(&runs, &[table], &TextPipelineConfig::default())
+        .unwrap();
+    assert_eq!(text, "Label\nfirst Value second\n");
 }
 
 #[test]

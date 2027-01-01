@@ -3,13 +3,16 @@
 //! Converts parsed XFA form data to AcroForm structure that can be used
 //! with standard PDF form processing.
 
-use super::parser::{XfaField, XfaFieldType, XfaForm, XfaPage};
+use super::parser::{XfaField, XfaFieldType, XfaForm};
 use crate::error::Result;
 use crate::geometry::Rect;
 use crate::writer::form_fields::{
     CheckboxWidget, ChoiceOption, ComboBoxWidget, FormFieldWidget, ListBoxWidget, PushButtonWidget,
     RadioButtonGroup, TextFieldWidget,
 };
+
+/// The space between two buttons of a group.
+const BUTTON_SPACING: f32 = 4.0;
 
 /// Options for XFA to AcroForm conversion.
 #[derive(Debug, Clone)]
@@ -164,166 +167,90 @@ impl XfaConverter {
             skipped_fields: Vec::new(),
         };
 
-        // If form has pages, convert page by page
-        if !form.pages.is_empty() {
-            for (idx, xfa_page) in form.pages.iter().enumerate() {
-                let page = self.convert_page(xfa_page, idx, &mut result.skipped_fields);
-                result.field_count += page.fields.len();
-                result.pages.push(page);
-            }
-        } else {
-            // No pages defined, put all fields on a single page
-            let fields = &form.fields;
-            let page = self.convert_fields_to_page(fields, 0, &mut result.skipped_fields);
-            result.field_count = page.fields.len();
-            result.pages.push(page);
+        if form.pages.is_empty() {
+            // No pages defined: all fields are laid out from one page on.
+            let size = (self.options.page_width, self.options.page_height);
+            self.convert_page(&form.fields, size, &mut result);
         }
+        for page in &form.pages {
+            let width = if page.width > 0.0 {
+                page.width
+            } else {
+                self.options.page_width
+            };
+            let height = if page.height > 0.0 {
+                page.height
+            } else {
+                self.options.page_height
+            };
+            self.convert_page(&page.fields, (width, height), &mut result);
+        }
+        result.field_count = result.pages.iter().map(|page| page.fields.len()).sum();
 
         Ok(result)
     }
 
-    /// Convert a single XFA page.
+    /// Add `fields` to `result` on a page of its own. A field without a `y`
+    /// stands below the one before it, on a further page where no room is left.
     fn convert_page(
         &self,
-        xfa_page: &XfaPage,
-        index: usize,
-        skipped: &mut Vec<(String, String)>,
-    ) -> ConvertedPage {
-        let width = if xfa_page.width > 0.0 {
-            xfa_page.width
-        } else {
-            self.options.page_width
-        };
-        let height = if xfa_page.height > 0.0 {
-            xfa_page.height
-        } else {
-            self.options.page_height
-        };
-
-        let mut page = ConvertedPage {
+        fields: &[XfaField],
+        (width, height): (f32, f32),
+        result: &mut XfaConversionResult,
+    ) {
+        let blank = |index| ConvertedPage {
             index,
             width,
             height,
             fields: Vec::new(),
             captions: Vec::new(),
         };
-
-        let mut y_position = height - self.options.margin_top - self.options.default_field_height;
-
-        for field in &xfa_page.fields {
-            // Calculate field position
-            let x = field.x.unwrap_or(self.options.margin_left);
-            let w = field.width.unwrap_or(self.options.default_field_width);
-            let h = field.height.unwrap_or(self.options.default_field_height);
-            // XFA measures `y` down from the top of the page to the field's
-            // top edge; PDF measures up from the bottom to its bottom edge.
-            let y = field.y.map_or(y_position, |top| height - top - h);
-
-            let rect = Rect::new(x, y, w, h);
-
-            // Add caption if present
-            if self.options.include_captions {
-                if let Some(ref caption) = field.caption {
-                    let caption_rect = Rect::new(
-                        x,
-                        y + h + 2.0, // Above the field
-                        w,
-                        self.options.font_size + 2.0,
-                    );
-                    page.captions.push((caption_rect, caption.clone()));
-                }
-            }
-
-            // Convert the field
-            match self.convert_field(field, rect) {
-                Ok(converted) => {
-                    page.fields.push(converted);
-                },
-                Err(reason) => {
-                    skipped.push((field.name.clone(), reason));
-                },
-            }
-
-            // Update y position for next field (if not using XFA positions)
-            if field.y.is_none() {
-                y_position -= h + self.options.field_spacing;
-                if self.options.include_captions && field.caption.is_some() {
-                    y_position -= self.options.font_size + 4.0;
-                }
-            }
-        }
-
-        page
-    }
-
-    /// Convert a list of fields to a page (for forms without explicit pages).
-    fn convert_fields_to_page(
-        &self,
-        fields: &[XfaField],
-        index: usize,
-        skipped: &mut Vec<(String, String)>,
-    ) -> ConvertedPage {
-        let mut page = ConvertedPage {
-            index,
-            width: self.options.page_width,
-            height: self.options.page_height,
-            fields: Vec::new(),
-            captions: Vec::new(),
-        };
-
-        let mut y_position =
-            self.options.page_height - self.options.margin_top - self.options.default_field_height;
+        let first = result.pages.len();
+        result.pages.push(blank(first));
+        let top = height - self.options.margin_top;
+        // Where the next field without a `y` has its top edge.
+        let mut free = top;
 
         for field in fields {
-            // Calculate field position
             let x = field.x.unwrap_or(self.options.margin_left);
             let w = field.width.unwrap_or(self.options.default_field_width);
             let h = field.height.unwrap_or(self.options.default_field_height);
-            // XFA measures `y` down from the top of the page to the field's
-            // top edge; PDF measures up from the bottom to its bottom edge.
-            let y = field
-                .y
-                .map_or(y_position, |top| self.options.page_height - top - h);
-
-            let rect = Rect::new(x, y, w, h);
-
-            // Add caption if present
-            if self.options.include_captions {
-                if let Some(ref caption) = field.caption {
-                    let caption_rect = Rect::new(x, y + h + 2.0, w, self.options.font_size + 2.0);
-                    page.captions.push((caption_rect, caption.clone()));
+            let caption = field.caption.as_ref();
+            let caption = caption.filter(|_| self.options.include_captions);
+            let (page, y) = if let Some(from_top) = field.y {
+                // XFA measures `y` down from the top of the page to the field's
+                // top edge; PDF measures up from the bottom to its bottom edge.
+                (first, height - from_top - h)
+            } else {
+                // The buttons of a group stand below its first one.
+                let more_buttons = match field.field_type {
+                    XfaFieldType::RadioGroup => field.options.len().saturating_sub(1),
+                    _ => 0,
+                };
+                let below = more_buttons as f32 * (h + BUTTON_SPACING);
+                if free - h - below < self.options.margin_bottom && free < top {
+                    result.pages.push(blank(result.pages.len()));
+                    free = top;
                 }
+                let y = free - h;
+                free = y - below - self.options.field_spacing;
+                if caption.is_some() {
+                    free -= self.options.font_size + 4.0;
+                }
+                (result.pages.len() - 1, y)
+            };
+
+            let page = &mut result.pages[page];
+            if let Some(caption) = caption {
+                // Above the field.
+                let above = Rect::new(x, y + h + 2.0, w, self.options.font_size + 2.0);
+                page.captions.push((above, caption.clone()));
             }
-
-            // Convert the field
-            match self.convert_field(field, rect) {
-                Ok(converted) => {
-                    page.fields.push(converted);
-                },
-                Err(reason) => {
-                    skipped.push((field.name.clone(), reason));
-                },
-            }
-
-            // Update y position for next field
-            if field.y.is_none() {
-                y_position -= h + self.options.field_spacing;
-                if self.options.include_captions && field.caption.is_some() {
-                    y_position -= self.options.font_size + 4.0;
-                }
-
-                // Check if we need a new page
-                if y_position < self.options.margin_bottom {
-                    // In a real implementation, we'd create a new page
-                    // For simplicity, we just wrap around
-                    y_position = self.options.page_height
-                        - self.options.margin_top
-                        - self.options.default_field_height;
-                }
+            match self.convert_field(field, Rect::new(x, y, w, h)) {
+                Ok(converted) => page.fields.push(converted),
+                Err(reason) => result.skipped_fields.push((field.name.clone(), reason)),
             }
         }
-
-        page
     }
 
     /// Convert a single XFA field to an AcroForm field.
@@ -333,7 +260,9 @@ impl XfaConverter {
         rect: Rect,
     ) -> std::result::Result<ConvertedField, String> {
         let name = &field.name;
+        // A field that the data leaves empty does not take its default.
         let value = field.value.as_deref().or(field.default_value.as_deref());
+        let value = value.filter(|value| !value.is_empty());
 
         match field.field_type {
             XfaFieldType::Text | XfaFieldType::Numeric | XfaFieldType::DateTime => {
@@ -390,7 +319,7 @@ impl XfaConverter {
                 for (idx, option) in field.options.iter().enumerate() {
                     let btn_rect = Rect::new(
                         rect.x,
-                        rect.y - (idx as f32 * (rect.height + 4.0)),
+                        rect.y - (idx as f32 * (rect.height + BUTTON_SPACING)),
                         rect.width,
                         rect.height,
                     );

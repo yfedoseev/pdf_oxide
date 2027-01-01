@@ -1,4 +1,5 @@
 use super::*;
+use crate::xfa::XfaPage;
 
 #[test]
 fn test_conversion_options_default() {
