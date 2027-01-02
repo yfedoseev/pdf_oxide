@@ -373,6 +373,13 @@ Former name of the corpus root used by the regression scripts and probes. Read o
 - Default: unset
 - Read by: `scripts/corpus_env.py`, `scripts/corpus_env.sh`, `tools/probes/analyze_office_conversion.rs`
 
+### `PDF_OXIDE_TEST_ENCRYPTED_FILE`
+
+Set by a test for the process it starts: the encrypted file that the test reads there under a crypto policy of its own.
+
+- Default: unset
+- Read by: `tests/test_crypto_policy_denies_what_a_file_asks_for_later.rs`
+
 ### `RUST_LOG`
 
 Log filter for the developer binaries under `src/bin/` and the examples that start `env_logger` (for example `RUST_LOG=pdf_oxide=debug`). The library itself only emits through the `log` facade; the application decides how to show it.

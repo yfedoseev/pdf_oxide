@@ -115,3 +115,91 @@ fn test_a_reference_in_a_value_is_kept_with_the_text_around_it() {
     assert_eq!(m.dc_creator, vec!["O'Brien", "Smith & Co"]);
     assert_eq!(m.pdf_producer.as_deref(), Some("A&B"));
 }
+
+/// An element with very many attributes is read in time that grows with their
+/// number, not with its square; of one given twice the first counts.
+#[test]
+fn test_very_many_attributes_are_read_once() {
+    let many: String = (0..60_000).map(|i| format!(" a{i}=\"\"")).collect();
+    let started = crate::test_clock::thread_cpu();
+    let xmp = format!(
+        "<x:xmpmeta><rdf:RDF><rdf:Description pdf:Producer=\"first\"{many} \
+         pdf:Producer=\"second\" dc:creator=\"A\" dc:creator=\"B\"/></rdf:RDF></x:xmpmeta>"
+    );
+    let metadata = XmpExtractor::parse_xmp(&xmp)
+        .expect("xmp")
+        .expect("metadata");
+    assert_eq!(metadata.pdf_producer.as_deref(), Some("first"));
+    assert_eq!(metadata.dc_creator, ["A"]);
+    let taken = crate::test_clock::thread_cpu().saturating_sub(started);
+    assert!(taken < std::time::Duration::from_secs(5), "{taken:?}");
+}
+
+/// Very many pieces of text deep in the syntax around a property, and in a property with a
+/// very long name, are read in linear time.
+#[test]
+fn test_very_many_texts_of_a_property_are_read_in_linear_time() {
+    const DEEP: usize = 300_000;
+    let name = "a:".to_string() + &"n".repeat(DEEP);
+    let texts = "x<rdf:a/>".repeat(DEEP);
+    let nested = "<rdf:b>y".repeat(900);
+    let ends = "</rdf:b>".repeat(900);
+    let packet = format!("<rdf:RDF><{name}>{nested}{texts}z{ends}</{name}></rdf:RDF>");
+    let start = crate::test_clock::thread_cpu();
+    let read = XmpExtractor::parse_xmp(&packet)
+        .expect("read")
+        .expect("a packet");
+    let taken = crate::test_clock::thread_cpu().saturating_sub(start);
+    let custom: Vec<(String, String)> = read.custom.into_iter().collect();
+    assert_eq!(custom, [(name, "z".to_string())]);
+    assert!(taken < std::time::Duration::from_secs(5), "{taken:?}");
+}
+
+/// The depth and the number of the values of a packet are bounded.
+#[test]
+fn test_a_packet_has_no_more_than_can_be_held() {
+    let read = |body: String| {
+        XmpExtractor::parse_xmp(&format!("<rdf:RDF>{body}</rdf:RDF>"))
+            .map(|read| read.map(|read| read.dc_subject.len()))
+            .map_err(|e| e.to_string())
+    };
+    let refused = |message: &str| Err(Error::InvalidPdf(message.to_string()).to_string());
+    let nested = |depth: usize| "<rdf:b>".repeat(depth) + &"</rdf:b>".repeat(depth);
+    assert_eq!(read(nested(MAX_XMP_DEPTH - 1)), Ok(Some(0)));
+    assert_eq!(
+        read(nested(MAX_XMP_DEPTH)),
+        refused("the elements of the XMP packet stand more than 1024 deep in each other")
+    );
+    let subjects =
+        |count: usize| format!("<dc:subject>{}</dc:subject>", "<rdf:li>a</rdf:li>".repeat(count));
+    assert_eq!(read(subjects(MAX_XMP_VALUES)), Ok(Some(MAX_XMP_VALUES)));
+    assert_eq!(
+        read(subjects(MAX_XMP_VALUES + 1)),
+        refused("the properties of the XMP packet have more than 1048576 values")
+    );
+}
+
+/// A metadata stream that decodes to more than a packet may have is refused.
+#[test]
+fn test_a_metadata_stream_is_bounded() {
+    let file = |bytes: usize| {
+        // Runs of 128 blanks (§7.4.5).
+        let data = [129_u8, b' '].repeat(bytes / 128);
+        let mut file = format!(
+            "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Metadata 3 0 R >>\nendobj\n\
+             2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n\
+             3 0 obj\n<< /Filter /RunLengthDecode /Length {} >>\nstream\n",
+            data.len()
+        )
+        .into_bytes();
+        file.extend(data);
+        file.extend(b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
+        let doc = PdfDocument::from_bytes(file).expect("opened");
+        XmpExtractor::extract(&doc)
+            .map(|found| found.is_some())
+            .map_err(|e| e.to_string())
+    };
+    assert_eq!(file(MAX_XMP_BYTES), Ok(false));
+    let refused = "the XMP packet has more than 64 MB".to_string();
+    assert_eq!(file(MAX_XMP_BYTES + 128), Err(Error::InvalidPdf(refused).to_string()));
+}

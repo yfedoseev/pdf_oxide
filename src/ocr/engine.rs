@@ -256,6 +256,7 @@ impl OcrSpan {
             word_spacing: 0.0,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             horizontal_scaling: 100.0,
             primary_detected: false,

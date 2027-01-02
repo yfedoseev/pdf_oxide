@@ -65,7 +65,24 @@ pub(crate) struct ParsedExtGState {
         Option<Option<std::sync::Arc<crate::content::graphics_state::ToneTable>>>,
 }
 
+/// How large the dictionary of a soft mask's transfer function may be. Its samples are
+/// shared; the rest is copied with the graphics state, for each thing that is painted.
+const MAX_MASK_TRANSFER_BYTES: usize = 65_536;
+
+/// What the tables and entries of a graphics state come to at most, besides the transfer
+/// function of its soft mask.
+const MAX_TABLE_BYTES: usize = 8_192;
+
 impl ParsedExtGState {
+    /// How much memory keeping it takes: no less, where its samples are shared.
+    pub(crate) fn held_bytes(&self) -> usize {
+        let transfer = match &self.smask {
+            Some(SoftMaskValue::Form(form)) => form.transfer.as_ref().map_or(0, Object::deep_size),
+            _ => 0,
+        };
+        MAX_TABLE_BYTES + transfer
+    }
+
     /// Apply this dictionary's fields to `gs`. Fields that were not present
     /// in the source dictionary are left untouched on `gs`.
     pub(crate) fn apply(&self, gs: &mut GraphicsState) {
@@ -145,7 +162,7 @@ pub(crate) fn parse_ext_g_state_inner(
     doc: &PdfDocument,
 ) -> Result<ParsedExtGState> {
     let mut out = ParsedExtGState::default();
-    let state_resolved = doc.resolve_object(state_obj)?;
+    let state_resolved = doc.resolve_shared(state_obj)?;
     let state_dict = match state_resolved.as_dict() {
         Some(d) => d,
         None => return Ok(out),
@@ -162,17 +179,19 @@ pub(crate) fn parse_ext_g_state_inner(
         doc.resolve_object(raw).ok()
     };
     out.params = ExtGStateParams::parse(state_dict, doc);
+    // A function may be a stream, whose data is of use only in the clear.
+    let function = |key: &str| doc.resolve_in_the_clear(state_dict.get(key)?).ok();
     // Table 58: /TR2 takes precedence over /TR, and may be /Default.
-    if let Some(tr) = read("TR2").or_else(|| read("TR")) {
+    if let Some(tr) = function("TR2").or_else(|| function("TR")) {
         out.transfer = Some(crate::rendering::page_renderer::transfer_tables(doc, &tr));
     }
     // Table 58: /BG2 and /UCR2 take precedence, and may be /Default. Black
     // generation maps to [0, 1], undercolour removal to [-1, 1].
-    if let Some(bg) = read("BG2").or_else(|| read("BG")) {
+    if let Some(bg) = function("BG2").or_else(|| function("BG")) {
         out.black_generation =
             Some(crate::rendering::page_renderer::tone_table(doc, &bg, (0.0, 1.0)));
     }
-    if let Some(ucr) = read("UCR2").or_else(|| read("UCR")) {
+    if let Some(ucr) = function("UCR2").or_else(|| function("UCR")) {
         out.undercolor_removal =
             Some(crate::rendering::page_renderer::tone_table(doc, &ucr, (-1.0, 1.0)));
     }
@@ -205,7 +224,7 @@ pub(crate) fn parse_ext_g_state_inner(
         // Array elements may themselves be indirect refs (§7.3.10), so
         // each is resolved before pattern-matching its name.
         let mode = match &bm {
-            Object::Name(n) => n.clone(),
+            Object::Name(n) => crate::limits::name_in_state(n.clone()),
             Object::Array(arr) => arr
                 .iter()
                 .filter_map(|elem| doc.resolve_object(elem).ok())
@@ -306,6 +325,7 @@ pub(crate) fn parse_ext_g_state_inner(
                         resolve_in_smask("BC").and_then(|o| {
                             o.as_array().map(|arr| {
                                 arr.iter()
+                                    .take(crate::limits::MAX_COLOUR_COMPONENTS)
                                     .filter_map(|v| doc.resolve_object(v).ok())
                                     .filter_map(|v| {
                                         v.as_real()
@@ -326,7 +346,25 @@ pub(crate) fn parse_ext_g_state_inner(
                     // 12 0 R` pointing at a Function dict) is now
                     // resolved at parse time rather than at every
                     // per-pixel call.
-                    let transfer = resolve_in_smask("TR");
+                    let transfer = mask_dict
+                        .get("TR")
+                        .and_then(|function| doc.resolve_in_the_clear(function).ok())
+                        .map(|function| Object::clone(&function));
+                    let transfer = transfer.filter(|function| {
+                        let samples = match function {
+                            Object::Stream { data, .. } => data.len(),
+                            _ => 0,
+                        };
+                        let is_kept = function.deep_size() - samples <= MAX_MASK_TRANSFER_BYTES;
+                        if !is_kept {
+                            crate::rendering::page_renderer::report_skipped(format!(
+                                "the transfer function of a soft mask takes more than \
+                                 {MAX_MASK_TRANSFER_BYTES} bytes besides its samples; the mask \
+                                 is used without it"
+                            ));
+                        }
+                        is_kept
+                    });
 
                     out.smask = Some(SoftMaskValue::Form(SoftMaskForm {
                         form_ref,

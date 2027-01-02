@@ -219,3 +219,123 @@ fn test_tagged_document_without_imports_is_not_flagged() {
     editor.stage_suspect_untagged_imports().unwrap();
     assert!(!mark_info_of(&editor).contains_key("Suspects"));
 }
+
+/// Pages that list one annotation keep one copy of what was read of it.
+#[test]
+fn test_pages_share_the_annotation_they_both_list() {
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Annots [5 0 R] >>";
+    let mut editor = DocumentEditor::from_bytes(pdf_from(&[
+        (1, 0, "<< /Type /Catalog /Pages 2 0 R >>"),
+        (2, 0, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>"),
+        (3, 0, page),
+        (4, 0, page),
+        (5, 0, "<< /Type /Annot /Subtype /Text /Rect [0 0 1 1] /Contents (read) >>"),
+    ]))
+    .unwrap();
+    for index in 0..2 {
+        let mut page = editor.get_page(index).unwrap();
+        page.add_annotation(crate::writer::TextAnnotation::new(
+            Rect::new(1.0, 1.0, 1.0, 1.0),
+            "new",
+        ));
+        editor.save_page(page).unwrap();
+    }
+    let read = |page: usize| {
+        let listed = editor.get_page_annotations(page).expect("saved");
+        assert_eq!(listed.len(), 2);
+        std::ptr::from_ref(listed[0].original().expect("read from the file"))
+    };
+    assert_eq!(read(0), read(1));
+    // One that is changed is a copy of its own.
+    let mut page = editor.get_page(1).unwrap();
+    page.annotations_mut()[0].set_contents("changed");
+    editor.save_page(page).unwrap();
+    let contents = |page: usize| {
+        let listed = editor.get_page_annotations(page).expect("saved");
+        listed[0].contents().map(str::to_string)
+    };
+    assert_eq!(contents(0), Some("read".to_string()));
+    assert_eq!(contents(1), Some("changed".to_string()));
+}
+
+/// The parameters of a filter mean nothing in a stream without one (§7.3.8.2, Table 5),
+/// and must not become those of the filter that the save gives it.
+#[test]
+fn test_a_stream_is_not_compressed_under_parameters_it_did_not_use() {
+    let stream = "<< /Length 11 /DecodeParms << /Predictor 12 /Columns 4 >> >>\nstream\n\
+                  hello world\nendstream";
+    let mut editor = DocumentEditor::from_bytes(pdf_from(&[
+        (1, 0, "<< /Type /Catalog /Pages 2 0 R /Kept 4 0 R >>"),
+        (2, 0, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        (3, 0, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>"),
+        (4, 0, stream),
+    ]))
+    .unwrap();
+    editor.set_title("t");
+    let options = SaveOptions {
+        compress: true,
+        ..SaveOptions::full_rewrite()
+    };
+    let saved = editor.save_to_bytes_with_options(options).unwrap();
+    let doc = PdfDocument::from_bytes(saved).unwrap();
+    let catalog = doc.catalog().unwrap();
+    let kept = doc
+        .resolve_object(&catalog.as_dict().unwrap()["Kept"])
+        .unwrap();
+    let dict = kept.as_dict().unwrap();
+    assert_eq!(dict.get("Filter"), Some(&Object::Name("FlateDecode".to_string())));
+    assert_eq!(dict.get("DecodeParms"), None);
+    assert_eq!(kept.decode_stream_data().unwrap(), b"hello world");
+}
+
+/// What only the document information led to goes with it, and what the document uses
+/// elsewhere stays (§14.3.3).
+#[test]
+fn test_what_the_cleared_information_led_to_is_not_saved() {
+    let mut pdf = pdf_from(&[
+        (1, 0, "<< /Type /Catalog /Pages 2 0 R /Kept 6 0 R >>"),
+        (2, 0, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        (3, 0, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>"),
+        (4, 0, "<< /Title 5 0 R /Custom << /Deep [7 0 R 6 0 R] >> >>"),
+        (5, 0, "(SECRET-TITLE)"),
+        (6, 0, "(USED-ELSEWHERE)"),
+        (7, 0, "<< /More (SECRET-DEEP) >>"),
+    ]);
+    let root = b"/Root 1 0 R";
+    let at = pdf.windows(root.len()).position(|bytes| bytes == root);
+    let at = at.expect("the trailer") + root.len();
+    pdf.splice(at..at, *b" /Info 4 0 R");
+    let strings = |sanitize: bool| {
+        let mut editor = DocumentEditor::from_bytes(pdf.clone()).unwrap();
+        if sanitize {
+            editor.set_subject("s");
+            let options = crate::redaction::RedactionOptions::default();
+            editor.sanitize_document(options).unwrap();
+        }
+        let doc = PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
+        let mut found = Vec::new();
+        for id in doc.all_object_ids() {
+            let object = doc.load_object(ObjectRef::new(id, 0)).unwrap();
+            let text = format!("{object:?}");
+            for name in ["SECRET-TITLE", "SECRET-DEEP", "USED-ELSEWHERE"] {
+                if text.contains(name) || contains_bytes(&object, name.as_bytes()) {
+                    found.push(name);
+                }
+            }
+        }
+        found.sort_unstable();
+        found
+    };
+    assert_eq!(strings(true), ["USED-ELSEWHERE"]);
+    assert_eq!(strings(false), ["SECRET-DEEP", "SECRET-TITLE", "USED-ELSEWHERE"]);
+}
+
+/// Whether a string in `object` is `bytes`.
+fn contains_bytes(object: &Object, bytes: &[u8]) -> bool {
+    match object {
+        Object::String(string) => string == bytes,
+        Object::Array(items) => items.iter().any(|item| contains_bytes(item, bytes)),
+        Object::Dictionary(dict) => dict.values().any(|item| contains_bytes(item, bytes)),
+        _ => false,
+    }
+}

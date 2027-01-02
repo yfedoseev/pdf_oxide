@@ -1480,3 +1480,38 @@ fn test_a_lab_fill_reads_an_indirect_dictionary() {
     };
     assert_rgba(paint(&indirect), r, g, b, 1.0);
 }
+
+/// The tint transforms kept for a page share one allowance: past it a
+/// transform is not evaluated, and the next page starts with all of it.
+#[test]
+fn test_the_tint_transforms_of_a_page_are_bounded_together() {
+    let doc = fixture_doc();
+    let spaces = HashMap::new();
+    let cache = crate::rendering::resolution::TintProgramCache::new();
+    let program = |text: &str| Object::Stream {
+        dict: HashMap::from([
+            ("FunctionType".to_string(), Object::Integer(4)),
+            ("Domain".into(), Object::Array(vec![Object::Integer(0), Object::Integer(1)])),
+        ]),
+        data: text.as_bytes().to_vec().into(),
+    };
+    let space = Object::Array(vec![
+        Object::Name("Separation".into()),
+        Object::Name("MagentaSpot".into()),
+        Object::Name("DeviceCMYK".into()),
+        program("{ 0.0 exch 0.0 0.0 }"),
+    ]);
+    let kept = || {
+        let lc = LogicalColor::Spaced {
+            space: &space,
+            components: smallvec::smallvec![1.0],
+        };
+        let context = ctx(&doc, &spaces).with_tint_program_cache(Some(&cache));
+        ColorResolver::new().resolve(&lc, &context, 1.0).unwrap();
+        cache.get_or_compile(b"{ 0.0 exch 0.0 0.0 }").is_some()
+    };
+    assert!(!cache.room().take(usize::MAX));
+    assert!(!kept());
+    cache.clear();
+    assert!(kept());
+}

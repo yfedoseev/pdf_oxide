@@ -50,6 +50,7 @@ fn create_test_span(text: &str, x: f32, y: f32, width: f32, height: f32) -> Text
         wmode: 0,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         rtl_draw_logical: false,
         visual_order: false,

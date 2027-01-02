@@ -377,8 +377,6 @@ fn parse_stream_data<'a>(
             // A negative /Length is no length: it takes the scan below.
             let length = usize::try_from(length).unwrap_or(usize::MAX);
             if length <= input.len() {
-                // Read exactly 'length' bytes
-                let stream_data = input[..length].to_vec();
                 let remaining = &input[length..];
 
                 // Skip whitespace and expect 'endstream' — the keyword, not
@@ -404,12 +402,17 @@ fn parse_stream_data<'a>(
                 // before the keyword endstream", so the keyword is what makes
                 // the declared length true. Anything else there means the
                 // length is wrong, which is exactly what the fallback is for.
-                let ws_result: nom::IResult<&[u8], &[u8]> =
-                    nom::bytes::complete::take_while(|c: u8| c.is_ascii_whitespace())(remaining);
-                if let Ok((remaining, _)) = ws_result {
-                    if let Ok((remaining, Token::StreamEnd)) = token(remaining) {
-                        return Ok((remaining, stream_data));
-                    }
+                //
+                // Only a short way is looked ahead, and the data is copied once
+                // its length is known to be right: a file may hold any number
+                // of streams whose lengths all reach far into it.
+                let blanks = remaining
+                    .iter()
+                    .take(MAX_BLANKS_BEFORE_ENDSTREAM)
+                    .take_while(|&&byte| crate::lexer::is_pdf_whitespace(byte))
+                    .count();
+                if let Some(remaining) = remaining[blanks..].strip_prefix(b"endstream") {
+                    return Ok((remaining, input[..length].to_vec()));
                 }
             }
 
@@ -475,6 +478,10 @@ fn parse_stream_data<'a>(
     Err(nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Eof)))
 }
 
+/// How much white space may stand between the data of a stream, as long as its
+/// `/Length` says, and `endstream`: there should be an end of line (§7.3.8.1).
+const MAX_BLANKS_BEFORE_ENDSTREAM: usize = 256;
+
 /// Find the position of 'endstream' keyword in input.
 fn find_endstream(input: &[u8]) -> Option<usize> {
     let keyword = b"endstream";
@@ -504,6 +511,9 @@ fn find_endstream(input: &[u8]) -> Option<usize> {
 /// - Array is not properly closed with `]`
 /// - Array contains malformed objects
 fn parse_array(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
+    if depth == 0 {
+        VALUES_KEPT.set(0);
+    }
     let mut objects = Vec::new();
     let mut remaining = input;
 
@@ -522,7 +532,9 @@ fn parse_array(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
                 // Put the token back by re-parsing from remaining
                 match parse_object_at_depth(remaining, depth + 1) {
                     Ok((inp, obj)) => {
-                        objects.push(obj);
+                        if keeps_another_value() {
+                            objects.push(obj);
+                        }
                         remaining = inp;
                     },
                     Err(e) => {
@@ -585,7 +597,10 @@ pub(crate) fn parse_closed_dictionary(input: &[u8]) -> Option<HashMap<String, Ob
 /// - Dictionary is not properly closed with `>>`
 /// - A key is not a name
 /// - Values are malformed
-fn parse_dictionary(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
+pub(crate) fn parse_dictionary(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
+    if depth == 0 {
+        VALUES_KEPT.set(0);
+    }
     let mut dict = HashMap::new();
     let mut remaining = input;
 
@@ -626,13 +641,16 @@ fn parse_dictionary(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
                                 remaining = inp;
                             },
                             Ok((inp, value)) => {
-                                dict.insert(key, value);
+                                if keeps_another_value() {
+                                    dict.insert(key, value);
+                                }
                                 remaining = inp;
                             },
                             Err(e) => {
                                 // If we can't parse the value, check if it's EOF
                                 if inp.is_empty() {
                                     // Incomplete dictionary, return what we have
+                                    note_dropped_entry();
                                     return Ok((inp, Object::Dictionary(dict)));
                                 }
                                 // Drop the one entry, keep the dictionary.
@@ -650,6 +668,7 @@ fn parse_dictionary(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
                         // Invalid dictionary - key must be a name
                         // But if we hit EOF, return what we have
                         if remaining.is_empty() {
+                            note_dropped_entry();
                             return Ok((remaining, Object::Dictionary(dict)));
                         }
                         // A stray value where a key belongs: skip it to the
@@ -765,8 +784,63 @@ pub(crate) fn describe_nom_error(e: &nom::Err<nom::error::Error<&[u8]>>) -> Stri
     }
 }
 
+/// The most values the arrays and dictionaries of one object keep, all levels together.
+/// A value takes about ninety bytes and may be one byte of a stream that unpacks to
+/// hundreds of times its size (`[////…]` is an array of empty names), so what an object
+/// holds is not bounded by what the file holds. The largest arrays of real files, the
+/// pages or the structure of a long document, have some hundred thousand.
+pub(crate) const MAX_VALUES_OF_AN_OBJECT: usize = 2_000_000;
+
+thread_local! {
+    /// The values kept so far of the object this thread reads.
+    static VALUES_KEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many values the array or dictionary this thread read last has kept.
+pub(crate) fn values_kept() -> usize {
+    VALUES_KEPT.get()
+}
+
+/// Whether the object being read keeps one value more. One past
+/// [`MAX_VALUES_OF_AN_OBJECT`] is read and let go, so the object still ends where it does.
+fn keeps_another_value() -> bool {
+    let kept = VALUES_KEPT.get();
+    if kept < MAX_VALUES_OF_AN_OBJECT {
+        VALUES_KEPT.set(kept + 1);
+        return true;
+    }
+    note_dropped_entry();
+    if kept == MAX_VALUES_OF_AN_OBJECT {
+        VALUES_KEPT.set(kept + 1);
+        crate::extractors::warnings::report_content_skipped(format!(
+            "an object holds more than {MAX_VALUES_OF_AN_OBJECT} values; the later ones are \
+             left out"
+        ));
+    }
+    false
+}
+
+thread_local! {
+    /// How many entries of dictionaries this thread has dropped.
+    static DROPPED_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What `parse` gives, and whether it left out an entry of a dictionary that it could not read.
+pub(crate) fn noting_dropped_entries<T>(parse: impl FnOnce() -> T) -> (T, bool) {
+    let before = DROPPED_ENTRIES.get();
+    let parsed = parse();
+    (parsed, DROPPED_ENTRIES.get() != before)
+}
+
+/// Note for [`noting_dropped_entries`] that an entry of a dictionary is lost, or may be as the
+/// dictionary has no end.
+fn note_dropped_entry() {
+    DROPPED_ENTRIES.set(DROPPED_ENTRIES.get().wrapping_add(1));
+}
+
 /// Report a dictionary entry dropped because its value could not be read.
 fn report_dropped_dictionary_entry(key: &str) {
+    note_dropped_entry();
     let message = format!(
         "dictionary entry /{key} could not be parsed and was dropped; the rest of \
          the dictionary was kept"

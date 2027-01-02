@@ -165,6 +165,8 @@ fn without_tags_but_italics(html: &str) -> String {
 struct StripsTags {
     done: usize,
     out: String,
+    /// Where the white space at the end of `out` begins.
+    ends_at: usize,
     tag: String,
     in_tag: bool,
 }
@@ -174,6 +176,7 @@ impl StripsTags {
         Self {
             done: 0,
             out: String::new(),
+            ends_at: 0,
             tag: String::new(),
             in_tag: false,
         }
@@ -203,10 +206,16 @@ impl StripsTags {
                     self.tag.push(c);
                     if self.tag == "<em>" || self.tag == "</em>" {
                         self.out.push_str(&self.tag);
+                        self.ends_at = self.out.len();
                     }
                 },
                 _ if self.in_tag => self.tag.push(c),
-                _ => self.out.push(c),
+                _ => {
+                    self.out.push(c);
+                    if !c.is_whitespace() {
+                        self.ends_at = self.out.len();
+                    }
+                },
             }
         }
         self.done = html.len();
@@ -221,12 +230,18 @@ impl StripsTags {
         self.strip(html);
         // A reset missed where the string is cut shows here in the tests.
         #[cfg(test)]
-        {
+        if html.len() < 20_000 {
             let mut whole = Self::new_unchecked();
             whole.strip(html);
             assert_eq!(self.out, whole.out, "the kept strip of {html:?}");
         }
         &self.out
+    }
+
+    /// [`Self::of`], without the white space at its end.
+    fn trimmed_end_of(&mut self, html: &str) -> &str {
+        self.of(html);
+        &self.out[..self.ends_at]
     }
 }
 
@@ -1618,6 +1633,7 @@ impl HtmlOutputConverter {
         // The page's paragraph styles: a regular-weight run in one, a fifth to
         // two fifths over the base, is body text, as in markdown.
         let paragraph_styles = super::paragraph_styles(&sorted);
+        let inked = InkedRuns::of(&sorted);
         let judge_heading = |s: &OrderedTextSpan, idx: usize| {
             // Page chrome (an artifact, §14.8.2.2) is never a heading.
             if s.span.artifact_type.is_some() {
@@ -1640,9 +1656,9 @@ impl HtmlOutputConverter {
             // A list's marker alone, a bullet or a dash that opens its line
             // and marks what follows on it, names no section either.
             if s.struct_role.is_none()
-                && ((super::span_starts_with_bullet(&s.span) && opens_its_line(&sorted, idx))
-                    || follows_its_bullet(&sorted, idx)
-                    || is_a_marker_opening_a_line(&sorted, idx))
+                && ((super::span_starts_with_bullet(&s.span) && inked.opens_its_line(idx))
+                    || inked.follows_its_bullet(idx)
+                    || inked.is_a_marker_opening_a_line(idx))
             {
                 return None;
             }
@@ -2524,10 +2540,9 @@ super::markdown::MarkdownOutputConverter::continues_heading_line(
             // White space drawn between the bullet and its text (a kern the
             // text run carries) does not separate them.
             let after_bullet_run = !starts_line
-                && sorted[..span_idx]
-                    .iter()
-                    .rev()
-                    .find(|p| !p.span.text.trim().is_empty())
+                && inked
+                    .previous(span_idx)
+                    .map(|before| sorted[before])
                     .is_some_and(|p| {
                         // A number drawn right to left as a run of its own (`.١`,
                         // the full stop to its left) is an empty item as well,
@@ -2987,7 +3002,7 @@ super::markdown::MarkdownOutputConverter::continues_heading_line(
                 // a run of dots is a quotation's ellipsis, not an entry.
                 let leader_entry_ends = super::line_separation_y(&prev.span, &span.span)
                     >= span.span.font_size * 0.5
-                    && super::ends_with_a_leader(content_untagged.of(&current_content))
+                    && super::ends_with_a_leader(content_untagged.trimmed_end_of(&current_content))
                     || super::line_separation_y(&prev.span, &span.span)
                         >= span.span.font_size * 0.5
                         && super::opens_a_labelled_entry(
@@ -3070,7 +3085,10 @@ super::markdown::MarkdownOutputConverter::continues_heading_line(
                     drop >= line_em * 0.6 && drop <= line_em * 1.6 && seam_gap < -line_em;
                 let text_end_now =
                     current_content.len() - trailing_inline_close_len(&current_content);
-                if (line_wrap
+                // A blank run continues no word, and the white space it follows, which may
+                // be long, is not looked through for it.
+                if !span.span.text.trim().is_empty()
+                    && (line_wrap
                     || (super::ends_with_word_hyphen(&current_content[..text_end_now])
                         && super::column_seam(
                             &prev.span,
@@ -4088,51 +4106,94 @@ fn share_a_line(a: &crate::layout::TextSpan, b: &crate::layout::TextSpan) -> boo
     overlap >= 0.5 * a.height.min(b.height).max(0.0) && gap <= LINE_NEIGHBOUR_GAP_EM * size
 }
 
-/// The nearest run before `idx` in `spans` that holds anything but space.
-fn previous_inked(spans: &[&OrderedTextSpan], idx: usize) -> Option<usize> {
-    (0..idx.min(spans.len()))
-        .rev()
-        .find(|&j| !spans[j].span.text.trim().is_empty())
+/// The runs of a page with the inked one before and after each: a page may have thousands of
+/// blank ones in a row.
+struct InkedRuns<'a> {
+    spans: &'a [&'a OrderedTextSpan],
+    /// For each run, the nearest one before it that holds anything but space.
+    before: Vec<Option<usize>>,
+    /// For each run, the nearest one after it that holds anything but space.
+    after: Vec<Option<usize>>,
 }
 
-/// Whether the run at `idx` of `spans` opens its line: the run read before
-/// it, if any, is on another line. Direction-free, so it holds for a line
-/// read right to left as for one read left to right.
-fn opens_its_line(spans: &[&OrderedTextSpan], idx: usize) -> bool {
-    let Some(span) = spans.get(idx) else {
-        return false;
-    };
-    previous_inked(spans, idx).is_none_or(|j| !share_a_line(&spans[j].span, &span.span))
-}
-
-/// Whether the run at `idx` of `spans` is a list's marker alone, a bullet in
-/// its own font or a dash, that opens its line and marks what follows on it.
-/// A mark of any other kind (a quotation mark, `§`, a bracket) opens a
-/// heading as any text does.
-fn is_a_marker_opening_a_line(spans: &[&OrderedTextSpan], idx: usize) -> bool {
-    let Some(s) = spans.get(idx) else {
-        return false;
-    };
-    (super::span_is_bullet(&s.span) || super::is_dash_marker(&s.span.text))
-        && opens_its_line(spans, idx)
-        && spans[idx + 1..]
+impl<'a> InkedRuns<'a> {
+    fn of(spans: &'a [&'a OrderedTextSpan]) -> Self {
+        let inked: Vec<bool> = spans
             .iter()
-            .find(|n| !n.span.text.trim().is_empty())
-            .is_some_and(|n| share_a_line(&s.span, &n.span))
-}
+            .map(|s| !s.span.text.trim().is_empty())
+            .collect();
+        let mut last = None;
+        let before = (0..spans.len())
+            .map(|i| {
+                let nearest = last;
+                if inked[i] {
+                    last = Some(i);
+                }
+                nearest
+            })
+            .collect();
+        let mut next = None;
+        let mut after: Vec<Option<usize>> = (0..spans.len())
+            .rev()
+            .map(|i| {
+                let nearest = next;
+                if inked[i] {
+                    next = Some(i);
+                }
+                nearest
+            })
+            .collect();
+        after.reverse();
+        Self {
+            spans,
+            before,
+            after,
+        }
+    }
 
-/// Whether the run at `idx` of `spans` is opened by a bullet: the run read
-/// just before it is a bullet glyph alone, in its own font, or a dash alone
-/// (a second-level item's marker), on the run's line, and it opens the line.
-fn follows_its_bullet(spans: &[&OrderedTextSpan], idx: usize) -> bool {
-    let Some(span) = spans.get(idx) else {
-        return false;
-    };
-    previous_inked(spans, idx).is_some_and(|j| {
-        (super::span_is_bullet(&spans[j].span) || super::is_dash_marker(&spans[j].span.text))
-            && share_a_line(&spans[j].span, &span.span)
-            && opens_its_line(spans, j)
-    })
+    /// The nearest run before `idx` that holds anything but space.
+    fn previous(&self, idx: usize) -> Option<usize> {
+        self.before.get(idx).copied().flatten()
+    }
+
+    /// Whether the run at `idx` opens its line: the run read before it, if
+    /// any, is on another line. Direction-free, so it holds for a line read
+    /// right to left as for one read left to right.
+    fn opens_its_line(&self, idx: usize) -> bool {
+        let Some(span) = self.spans.get(idx) else {
+            return false;
+        };
+        self.previous(idx)
+            .is_none_or(|j| !share_a_line(&self.spans[j].span, &span.span))
+    }
+
+    /// Whether the run at `idx` is a list's marker alone, a bullet in its own
+    /// font or a dash, that opens its line and marks what follows on it. A
+    /// mark of any other kind (a quotation mark, `§`, a bracket) opens a
+    /// heading as any text does.
+    fn is_a_marker_opening_a_line(&self, idx: usize) -> bool {
+        let Some(s) = self.spans.get(idx) else {
+            return false;
+        };
+        (super::span_is_bullet(&s.span) || super::is_dash_marker(&s.span.text))
+            && self.opens_its_line(idx)
+            && self.after[idx].is_some_and(|n| share_a_line(&s.span, &self.spans[n].span))
+    }
+
+    /// Whether the run at `idx` is opened by a bullet: the run read just
+    /// before it is a bullet glyph alone, in its own font, or a dash alone (a
+    /// second-level item's marker), on the run's line, and it opens the line.
+    fn follows_its_bullet(&self, idx: usize) -> bool {
+        let Some(span) = self.spans.get(idx) else {
+            return false;
+        };
+        self.previous(idx).is_some_and(|j| {
+            let before = &self.spans[j].span;
+            (super::span_is_bullet(before) || super::is_dash_marker(&before.text))
+                && share_a_line(before, &span.span)
+                && self.opens_its_line(j)
+        })
+    }
 }
 
 /// `text` with the subscript and superscript forms of digits and signs

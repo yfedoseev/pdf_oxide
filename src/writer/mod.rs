@@ -69,6 +69,7 @@ pub(crate) mod linearized;
 mod movie;
 mod object_serializer;
 pub(crate) mod object_streams;
+pub(crate) mod offset_bases;
 pub mod outline_builder;
 mod page_labels;
 mod page_template;

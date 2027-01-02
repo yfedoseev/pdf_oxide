@@ -412,6 +412,7 @@ mod tests {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: text.to_string(),

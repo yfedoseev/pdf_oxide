@@ -2,10 +2,13 @@
 //!
 //! Parses StructTreeRoot and StructElem dictionaries according to PDF spec Section 14.7.
 
+use super::parent_lookup::ROLE_MAP_HOPS;
 use super::types::{StructChild, StructElem, StructObjectKind, StructTreeRoot, StructType};
 use crate::document::{PdfDocument, Resolved};
 use crate::error::Error;
+use crate::limits::Allowance;
 use crate::object::{Object, ObjectRef};
+use crate::text_string::{decode_text_string, decode_within};
 use std::collections::{HashMap, HashSet};
 
 use std::time::Duration;
@@ -98,10 +101,149 @@ impl Timer {
 /// deeply structured books where content-stream order works equally well.
 const MAX_STRUCT_ELEMENTS: usize = 10_000;
 
-/// Decode a text string (§7.9.2.2) with the crate's one decoder.
-fn decode_pdf_text_string(bytes: &[u8]) -> String {
-    crate::text_string::decode_text_string(bytes)
+/// What one walk of the structure tree has met, and what it may still take in.
+struct Visited {
+    /// The object numbers walked into.
+    objects: HashSet<u32>,
+    /// The other objects elements were given by reference.
+    shared: std::cell::RefCell<HashSet<u32>>,
+    /// The bytes elements may still take from objects read for one before.
+    allowance: Allowance,
+    /// What the elements read so far have added to it.
+    added: usize,
 }
+
+impl Default for Visited {
+    fn default() -> Self {
+        Self {
+            objects: HashSet::new(),
+            shared: std::cell::RefCell::default(),
+            allowance: Allowance::of(MAX_STRUCT_TREE_BYTES),
+            added: 0,
+        }
+    }
+}
+
+impl Visited {
+    /// Makes room for what one more element shares with others.
+    fn add_element(&mut self) {
+        if self.added < MAX_BYTES_OF_ELEMENTS {
+            self.added += SHARED_BYTES_PER_ELEMENT;
+            self.allowance.grow(SHARED_BYTES_PER_ELEMENT);
+        }
+    }
+
+    fn insert(&mut self, object: u32) -> bool {
+        self.objects.insert(object)
+    }
+
+    /// The children to read for an element that gives them, `kids`, by
+    /// reference. An object is walked once: the elements form a tree
+    /// (§14.7.2). Content items are the exception. Two elements may name one
+    /// array of marked-content identifiers, each meaning its own page's
+    /// content, so those are read for each.
+    fn children_of(&mut self, object: u32, kids: std::sync::Arc<Object>) -> std::sync::Arc<Object> {
+        if self.insert(object) {
+            return kids;
+        }
+        let items = match &*kids {
+            Object::Array(items) => items.as_slice(),
+            item => std::slice::from_ref(item),
+        };
+        if !self.allowance.take(std::mem::size_of_val(items)) {
+            return Object::Null.into();
+        }
+        if items.iter().all(is_content_item) {
+            return kids;
+        }
+        log::warn!(
+            "Cycle in structure tree: /K object {object} already visited, skipping its elements"
+        );
+        let items = items.iter().filter(|item| is_content_item(item));
+        Object::Array(items.cloned().collect()).into()
+    }
+
+    /// Whether `entry` refers to an object that was read for one before. What
+    /// is written in an element, or for it alone, takes no more than the file
+    /// gives it.
+    fn is_read_again(&self, entry: &Object) -> bool {
+        entry
+            .as_reference()
+            .is_some_and(|r| !self.shared.borrow_mut().insert(r.id))
+    }
+
+    /// Whether an element may keep `bytes` of what `entry` gives.
+    fn may_keep(&self, entry: &Object, bytes: usize) -> bool {
+        !self.is_read_again(entry) || self.allowance.take(bytes)
+    }
+
+    /// Whether an element may keep `object`, which `entry` gives.
+    fn may_keep_object(&self, entry: &Object, object: &Object) -> bool {
+        !self.is_read_again(entry) || self.allowance.take_object(object)
+    }
+
+    /// The text string `bytes` that `entry` gives, decoded.
+    fn decoded(&self, entry: &Object, bytes: &[u8]) -> Option<String> {
+        if self.is_read_again(entry) {
+            decode_within(bytes, &self.allowance)
+        } else {
+            Some(decode_text_string(bytes))
+        }
+    }
+
+    /// The text an element's entry `obj` gives, `None` when it gives none.
+    fn text(&self, document: &PdfDocument, obj: &Object) -> Result<Option<String>, Error> {
+        let text = text_in_document_language(document, obj, self)?;
+        Ok(text.filter(|t| !t.is_empty()))
+    }
+
+    /// Says what the walk left out, if it did.
+    fn report(&self, document: &PdfDocument) {
+        if !self.allowance.is_spent() {
+            return;
+        }
+        document.push_structured_warning_once(crate::extractors::warnings::Warning {
+            category: crate::extractors::warnings::WarningCategory::ContentSkipped,
+            page: None,
+            message: format!(
+                "the structure elements share more than {MAX_STRUCT_TREE_BYTES} bytes of texts, \
+                 attributes and content items; those past them are not read"
+            ),
+            spec_section: Some("14.7.2"),
+        });
+    }
+}
+
+/// Whether `kid` is a marked-content identifier, bare or in a marked-content
+/// reference (Table 324), rather than an element or an object.
+fn is_content_item(kid: &Object) -> bool {
+    match kid {
+        Object::Integer(_) => true,
+        Object::Dictionary(dict) => {
+            dict.contains_key("MCID") && !dict.contains_key("S") && !dict.contains_key("Obj")
+        },
+        _ => false,
+    }
+}
+
+/// The most bytes of texts, attributes and content items one read of the
+/// structure tree keeps of objects that several elements name.
+const MAX_STRUCT_TREE_BYTES: usize = if cfg!(test) {
+    1024 * 1024
+} else {
+    256 * 1024 * 1024
+};
+
+/// What each element adds to [`MAX_STRUCT_TREE_BYTES`]: room for the dozen
+/// attributes that every cell of a long table takes from one class.
+const SHARED_BYTES_PER_ELEMENT: usize = 2048;
+
+/// The most that all elements together add.
+const MAX_BYTES_OF_ELEMENTS: usize = if cfg!(test) {
+    64 * 1024 * 1024
+} else {
+    1024 * 1024 * 1024
+};
 
 /// `obj` with a reference resolved, read where it lies: a structure tree holds
 /// thousands of small dictionaries, and none is copied to be read.
@@ -221,22 +363,7 @@ fn parse_structure_tree_inner(
 
     let mut struct_tree = StructTreeRoot::new();
 
-    // Parse RoleMap (optional)
-    if let Some(role_map_obj) = struct_tree_dict.get("RoleMap") {
-        let role_map_obj = resolve_object(document, role_map_obj)?;
-        if let Some(role_map_dict) = role_map_obj.as_dict() {
-            #[expect(
-                clippy::iter_over_hash_type,
-                reason = "each role is inserted into a map under its own name"
-            )]
-            for (key, value) in role_map_dict.iter() {
-                if let Some(name) = value.as_name() {
-                    struct_tree.role_map.insert(key.clone(), name.to_string());
-                }
-            }
-        }
-    }
-
+    struct_tree.role_map = role_map_of(document, struct_tree_dict)?;
     let parse_role_map = role_map_for_parsing(document, &struct_tree.role_map).into_owned();
 
     // Skip ParentTree parsing — it's expensive (recursively loads/parses objects)
@@ -261,7 +388,7 @@ fn parse_structure_tree_inner(
 
     // Parse K (children) - can be a single element or array of elements
     let mut element_count: usize = 0;
-    let mut visited: HashSet<u32> = HashSet::new();
+    let mut visited = Visited::default();
     let mut owners: HashMap<ObjectRef, ObjectRef> = HashMap::new();
 
     if let Some(k_obj) = struct_tree_dict.get("K") {
@@ -337,7 +464,7 @@ fn parse_structure_tree_inner(
     // A walk that did not meet every owner went another way than the
     // owners' `/P` chains: read the whole tree instead.
     if let Some(scope) = &scope {
-        if !scope.walk_matches(&visited) {
+        if !scope.walk_matches(&visited.objects) {
             log::debug!("the structure tree's parent links do not match its /K entries");
             return parse_structure_tree_inner(document, deadline, false);
         }
@@ -350,6 +477,7 @@ fn parse_structure_tree_inner(
         parse_start.elapsed_debug()
     );
 
+    visited.report(document);
     struct_tree.stream_owners = owners;
     Ok(Some(struct_tree))
 }
@@ -814,6 +942,25 @@ fn content_scope(
     })
 }
 
+/// The language tag `bytes` give, in the case tags are compared in. None is as
+/// long as the bytes read of it (RFC 3066: subtags of eight characters).
+fn language_tag(bytes: &[u8]) -> String {
+    const MAX_TAG_BYTES: usize = 256;
+    let tag = &bytes[..bytes.len().min(MAX_TAG_BYTES)];
+    decode_text_string(tag).to_ascii_lowercase()
+}
+
+/// `name` cut to the longest name a file may hold, 127 bytes (Annex C, Table
+/// C.1): each element, and each item of content in it, keeps a copy.
+fn within_name_limit(name: &str) -> &str {
+    const MAX_NAME_BYTES: usize = 127;
+    let mut end = name.len().min(MAX_NAME_BYTES);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
 /// A text entry's text: a text string as it is, or from a multi-language
 /// text array `[(lang) (text) …]` (ISO 32000-1 §14.9.2.4) the text in the
 /// document's `/Lang` — an exact match, else one of the same primary
@@ -821,23 +968,27 @@ fn content_scope(
 fn text_in_document_language(
     document: &PdfDocument,
     obj: &Object,
+    visited: &Visited,
 ) -> Result<Option<String>, Error> {
+    let entry = obj;
+    let obj = resolve_object(document, entry)?;
     if let Some(bytes) = obj.as_string() {
-        return Ok(Some(decode_pdf_text_string(bytes)));
+        return Ok(visited.decoded(entry, bytes));
     }
     let Some(items) = obj.as_array() else {
         return Ok(None);
     };
-    let mut pairs: Vec<(String, String)> = Vec::new();
+    if !visited.may_keep_object(entry, &obj) {
+        return Ok(None);
+    }
+    // A text is decoded once it is chosen: many pairs may name one string.
+    let mut pairs: Vec<(String, &Object, Resolved<'_>)> = Vec::new();
     for pair in items.chunks(2) {
-        if let [lang, text] = pair {
+        if let [lang, entry] = pair {
             let lang = resolve_object(document, lang)?;
-            let text = resolve_object(document, text)?;
-            if let (Some(lang), Some(text)) = (lang.as_string(), text.as_string()) {
-                pairs.push((
-                    decode_pdf_text_string(lang).to_ascii_lowercase(),
-                    decode_pdf_text_string(text),
-                ));
+            let text = resolve_object(document, entry)?;
+            if let (Some(lang), true) = (lang.as_string(), text.as_string().is_some()) {
+                pairs.push((language_tag(lang), entry, text));
             }
         }
     }
@@ -847,20 +998,19 @@ fn text_in_document_language(
         .and_then(|c| c.as_dict()?.get("Lang"))
         .map(|l| resolve_object(document, l))
         .transpose()?
-        .and_then(|l| l.as_string().map(decode_pdf_text_string))
-        .map(|l| l.to_ascii_lowercase());
+        .and_then(|l| l.as_string().map(language_tag));
     let primary = |tag: &str| tag.split('-').next().unwrap_or(tag).to_string();
     let chosen = wanted
         .as_deref()
         .and_then(|want| {
-            pairs.iter().find(|(lang, _)| lang == want).or_else(|| {
+            pairs.iter().find(|(lang, ..)| lang == want).or_else(|| {
                 pairs
                     .iter()
-                    .find(|(lang, _)| primary(lang) == primary(want))
+                    .find(|(lang, ..)| primary(lang) == primary(want))
             })
         })
         .or_else(|| pairs.first());
-    Ok(chosen.map(|(_, text)| text.clone()))
+    Ok(chosen.and_then(|(_, entry, text)| visited.decoded(entry, text.as_string()?)))
 }
 
 /// Name-tree nodes walked below the `/IDTree` root (§7.9.6).
@@ -893,30 +1043,13 @@ pub fn structure_element_by_id(
         return Ok(None);
     };
 
-    let mut role_map = HashMap::new();
-    if let Some(map) = root_dict
-        .get("RoleMap")
-        .map(|m| resolve_object(document, m))
-        .transpose()?
-    {
-        if let Some(map) = map.as_dict() {
-            #[expect(
-                clippy::iter_over_hash_type,
-                reason = "each entry is inserted into a map; the order changes nothing"
-            )]
-            for (from, to) in map {
-                if let Some(to) = to.as_name() {
-                    role_map.insert(from.clone(), to.to_string());
-                }
-            }
-        }
-    }
+    let role_map = role_map_of(document, root_dict)?;
     let class_map = ClassMap::of(document, root_dict);
     let page_map = build_page_map(document);
     let mut element_count = 0;
-    let mut seen = HashSet::new();
+    let mut seen = Visited::default();
     let role_map = role_map_for_parsing(document, &role_map).into_owned();
-    parse_struct_elem(
+    let element = parse_struct_elem(
         document,
         &target,
         &role_map,
@@ -928,7 +1061,9 @@ pub fn structure_element_by_id(
         &mut HashMap::new(),
         &Inherited::default(),
         0,
-    )
+    );
+    seen.report(document);
+    element
 }
 
 /// The value the `/IDTree` name tree holds for `key`: a `/Names` leaf, or the
@@ -1020,10 +1155,25 @@ fn find_by_id<'a>(elements: &'a [StructElem], id: &[u8]) -> Option<&'a StructEle
 /// PDF/UA validation walks to the same bound.
 const MAX_STRUCT_DEPTH: usize = 256;
 
-/// Parse a structure element (StructElem) from a PDF object.
-///
-/// Returns `Ok(None)` if the deadline is exceeded, causing the caller to
-/// abandon the tree and fall back to content-stream order.
+/// The root's `/RoleMap` (§14.7.3): each custom type's name with the one it
+/// stands for.
+fn role_map_of(
+    document: &PdfDocument,
+    root: &HashMap<String, Object>,
+) -> Result<HashMap<String, String>, Error> {
+    let Some(map) = root.get("RoleMap") else {
+        return Ok(HashMap::new());
+    };
+    let map = resolve_object(document, map)?;
+    let entries = map.as_dict().into_iter().flatten();
+    Ok(entries
+        .filter_map(|(from, to)| {
+            let to = within_name_limit(to.as_name()?);
+            Some((within_name_limit(from).to_string(), to.to_string()))
+        })
+        .collect())
+}
+
 /// The role map the element parser follows: the file's own, less its
 /// entries for standard type names in a file before PDF 1.5, when an element
 /// named by a standard type was not mapped (§14.8.3 NOTE 1 dates the rule
@@ -1046,6 +1196,10 @@ fn role_map_for_parsing<'a>(
     }
 }
 
+/// Parse a structure element (StructElem) from a PDF object.
+///
+/// Returns `Ok(None)` if the deadline is exceeded, causing the caller to
+/// abandon the tree and fall back to content-stream order.
 fn parse_struct_elem(
     document: &PdfDocument,
     obj: &Object,
@@ -1054,7 +1208,7 @@ fn parse_struct_elem(
     page_map: &HashMap<u32, u32>,
     deadline: ParseBudget,
     element_count: &mut usize,
-    visited: &mut HashSet<u32>,
+    visited: &mut Visited,
     owners: &mut HashMap<ObjectRef, ObjectRef>,
     inherited: &Inherited<'_>,
     depth: usize,
@@ -1147,7 +1301,7 @@ fn parse_struct_elem(
         None => return Ok(None), // Missing /S, skip gracefully
     };
     let s_name = match s_obj.as_name() {
-        Some(name) => name,
+        Some(name) => within_name_limit(name),
         None => return Ok(None), // /S not a name, skip
     };
 
@@ -1161,7 +1315,7 @@ fn parse_struct_elem(
     let mut struct_type_str = s_name;
     let mut seen = vec![s_name];
     let mut first = true;
-    loop {
+    for _ in 0..ROLE_MAP_HOPS {
         let follows = StructType::from_str(struct_type_str).follows_role_map()
             || (first && role_map.contains_key(struct_type_str));
         first = false;
@@ -1189,6 +1343,7 @@ fn parse_struct_elem(
         }
     }
     let struct_type = StructType::from_str(struct_type_str);
+    visited.add_element();
 
     let mut struct_elem = StructElem::new(struct_type);
     if struct_type_str != s_name {
@@ -1207,8 +1362,7 @@ fn parse_struct_elem(
     // Table 323: /Lang, inherited by the element's content and children.
     struct_elem.lang = dict
         .get("Lang")
-        .and_then(|l| resolve_object(document, l).ok())
-        .and_then(|l| l.as_string().map(crate::text_string::decode_text_string))
+        .and_then(|l| visited.decoded(l, resolve_object(document, l).ok()?.as_string()?))
         .map(std::sync::Arc::from)
         .or_else(|| inherited.lang.clone());
 
@@ -1224,7 +1378,12 @@ fn parse_struct_elem(
     // An attribute that cannot be read is left out; it never fails the tree.
     // Classes first, each once and no more than the bound, then /A.
     let mut class_names: Vec<String> = Vec::new();
-    if let Some(c) = dict.get("C").and_then(|c| resolve_object(document, c).ok()) {
+    if let Some(c) = dict
+        .get("C")
+        .and_then(|c| Some((c, resolve_object(document, c).ok()?)))
+        .filter(|(entry, c)| visited.may_keep_object(entry, c))
+        .map(|(_, c)| c)
+    {
         let named: Vec<&str> = match &*c {
             Object::Array(items) => items.iter().filter_map(|i| i.as_name()).collect(),
             other => other.as_name().into_iter().collect(),
@@ -1258,11 +1417,19 @@ fn parse_struct_elem(
         .filter_map(|n| class_map.objects_of(n))
         .flatten()
     {
+        if !visited.allowance.take_object(object) {
+            break;
+        }
         if let Some(attrs) = object.as_dict() {
             apply(attrs);
         }
     }
-    if let Some(a) = dict.get("A").and_then(|a| resolve_object(document, a).ok()) {
+    if let Some(a) = dict
+        .get("A")
+        .and_then(|a| Some((a, resolve_object(document, a).ok()?)))
+        .filter(|(entry, a)| visited.may_keep_object(entry, a))
+        .map(|(_, a)| a)
+    {
         let objects = match &*a {
             Object::Array(items) => items.as_slice(),
             other => std::slice::from_ref(other),
@@ -1271,9 +1438,13 @@ fn parse_struct_elem(
             if matches!(object, Object::Integer(_)) {
                 continue;
             }
-            let Ok(object) = resolve_object(document, object) else {
+            let entry = object;
+            let Ok(object) = resolve_object(document, entry) else {
                 continue;
             };
+            if !visited.may_keep_object(entry, &object) {
+                continue;
+            }
             if let Some(attrs) = object.as_dict() {
                 apply(attrs);
             }
@@ -1281,9 +1452,10 @@ fn parse_struct_elem(
     }
     // /ID (Table 323), by which a table cell's /Headers names this element.
     if let Some(id) = dict.get("ID") {
-        struct_elem.id = resolve_object(document, id)
-            .ok()
-            .and_then(|id| id.as_string().map(<[u8]>::to_vec));
+        struct_elem.id = resolve_object(document, id).ok().and_then(|found| {
+            let bytes = found.as_string()?;
+            visited.may_keep(id, bytes.len()).then(|| bytes.to_vec())
+        });
     }
 
     // /Alt (alternate description, §14.9.3) and /E (expansion of an
@@ -1291,11 +1463,10 @@ fn parse_struct_elem(
     // `StructElem` exposes both and its consumers do — the formula
     // renderer's alternate text, the PDF/UA figure check.
     let text_entry = |key: &str| -> Result<Option<String>, Error> {
-        let Some(obj) = dict.get(key) else {
-            return Ok(None);
-        };
-        let obj = resolve_object(document, obj)?;
-        Ok(text_in_document_language(document, &obj)?.filter(|t| !t.is_empty()))
+        match dict.get(key) {
+            Some(obj) => visited.text(document, obj),
+            None => Ok(None),
+        }
     };
     struct_elem.alt_text = text_entry("Alt")?;
     struct_elem.expansion = text_entry("E")?;
@@ -1312,14 +1483,7 @@ fn parse_struct_elem(
 
     // Get /ActualText (replacement text) - optional, per PDF spec Section 14.9.4
     // When present, this text replaces all descendant content for the element.
-    if let Some(at_obj) = dict.get("ActualText") {
-        let at_obj = resolve_object(document, at_obj)?;
-        if let Some(text) = text_in_document_language(document, &at_obj)? {
-            if !text.is_empty() {
-                struct_elem.actual_text = Some(text);
-            }
-        }
-    }
+    struct_elem.actual_text = text_entry("ActualText")?;
 
     // Parse /K (children)
     if let Some(k_obj_raw) = dict.get("K") {
@@ -1348,19 +1512,9 @@ fn parse_struct_elem(
                     }
                 }
             }
-            if k_resolved.as_dict().is_some() {
-                // /K points directly at a struct elem — guard against cycles.
-                if !visited.insert(r.id) {
-                    log::warn!(
-                        "Cycle in structure tree: /K object {} already visited, skipping children",
-                        r.id
-                    );
-                    return Ok(Some(struct_elem));
-                }
-            }
             parse_k_children(
                 document,
-                &k_resolved,
+                &visited.children_of(r.id, k_resolved),
                 &mut struct_elem,
                 role_map,
                 class_map,
@@ -1404,7 +1558,7 @@ fn parse_k_children(
     page_map: &HashMap<u32, u32>,
     deadline: ParseBudget,
     element_count: &mut usize,
-    visited: &mut HashSet<u32>,
+    visited: &mut Visited,
     owners: &mut HashMap<ObjectRef, ObjectRef>,
     below: Below<'_>,
     depth: usize,
@@ -1847,7 +2001,7 @@ fn add_dict_child(
     page_map: &HashMap<u32, u32>,
     deadline: ParseBudget,
     element_count: &mut usize,
-    visited: &mut HashSet<u32>,
+    visited: &mut Visited,
     owners: &mut HashMap<ObjectRef, ObjectRef>,
     below: Below<'_>,
     depth: usize,

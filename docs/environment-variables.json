@@ -349,6 +349,16 @@
    ]
   },
   {
+   "name": "PDF_OXIDE_TEST_ENCRYPTED_FILE",
+   "kind": "tooling",
+   "status": "supported",
+   "purpose": "Set by a test for the process it starts: the encrypted file that the test reads there under a crypto policy of its own.",
+   "default": "unset",
+   "read_by": [
+    "tests/test_crypto_policy_denies_what_a_file_asks_for_later.rs"
+   ]
+  },
+  {
    "name": "PDF_OXIDE_TESTS_DIR",
    "kind": "tooling",
    "status": "deprecated",

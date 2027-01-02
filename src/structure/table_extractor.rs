@@ -16,7 +16,7 @@ use crate::error::Error;
 use crate::geometry::Rect;
 use crate::layout::{Color, FontWeight, TextBlock, TextSpan};
 use crate::structure::types::{StructChild, StructElem, StructType};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A complete extracted table with rows and optional header information.
 #[derive(Debug, Clone)]
@@ -1059,6 +1059,54 @@ pub fn extract_table_from_spans(
 /// cannot reach the output — the concern M11 exists for.
 type BlockIndex<'a> = HashMap<u32, Vec<&'a TextBlock>>;
 
+/// How many tables may have the text of one marked-content sequence: one is the content of
+/// one structure element (§14.7.4.2), and of the tables around it, each in a cell of the next.
+const MAX_TABLES_OF_A_SEQUENCE: u32 = 16;
+
+/// The text of a page, for the cells of its tables.
+pub(crate) struct CellText<'a> {
+    blocks: BlockIndex<'a>,
+    /// For a sequence, by its page and its number: the last table that took it, and how many
+    /// did.
+    taken: HashMap<(u32, u32), (usize, u32)>,
+    /// The number of the table that is read.
+    table: usize,
+}
+
+impl<'a> CellText<'a> {
+    pub(crate) fn of(blocks: &'a [TextBlock]) -> Self {
+        Self {
+            blocks: index_blocks_by_mcid(blocks),
+            taken: HashMap::new(),
+            table: 0,
+        }
+    }
+
+    /// Whether the cell that is read has the sequence `mcid` of page `page`: the first cell
+    /// of its table that names it.
+    fn take(&mut self, (mcid, page): (u32, u32)) -> bool {
+        let (table, tables) = self.taken.entry((page, mcid)).or_default();
+        if *table == self.table || *tables == MAX_TABLES_OF_A_SEQUENCE {
+            return false;
+        }
+        (*table, *tables) = (self.table, *tables + 1);
+        true
+    }
+
+    /// The box around the text of `mcids`, if it has an extent.
+    pub(crate) fn bounds(&self, mcids: &HashSet<u32>) -> Option<crate::geometry::Rect> {
+        let blocks = mcids.iter().filter_map(|mcid| self.blocks.get(mcid));
+        let (min_x, min_y, max_x, max_y) = blocks.flatten().map(|block| block.bbox).fold(
+            (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY),
+            |(x0, y0, x1, y1), b| {
+                (x0.min(b.x), y0.min(b.y), x1.max(b.x + b.width), y1.max(b.y + b.height))
+            },
+        );
+        (min_x < max_x && min_y < max_y)
+            .then(|| crate::geometry::Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+    }
+}
+
 /// Build the [`BlockIndex`] for one page's blocks. Linear.
 fn index_blocks_by_mcid(blocks: &[TextBlock]) -> BlockIndex<'_> {
     let mut index: BlockIndex<'_> = HashMap::new();
@@ -1138,6 +1186,7 @@ fn cell_block_to_span(block: &TextBlock, span_text: String) -> TextSpan {
         wmode: 0,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         rtl_draw_logical: false,
         visual_order: false,
@@ -1158,14 +1207,17 @@ pub fn extract_table_from_spans_on_page(
     spans: &[crate::model::TextSpan],
     page: Option<u32>,
 ) -> Result<Table, Error> {
-    // Convert spans to TextBlocks for MCID matching, applying column-spanning
-    // decimal split so that "12.11" (sailing score columns) becomes "12 11".
-    let text_blocks: Vec<TextBlock> = spans
+    extract_table_on_page(table_elem, &cell_blocks(spans), page)
+}
+
+/// The spans that marked content has, as the blocks that cells are matched with. A decimal
+/// that spans two columns is split, so that "12.11" of two scores becomes "12 11".
+pub(crate) fn cell_blocks(spans: &[crate::model::TextSpan]) -> Vec<TextBlock> {
+    spans
         .iter()
         .filter(|s| s.mcid.is_some())
         .map(span_to_cell_block)
-        .collect();
-    extract_table_on_page(table_elem, &text_blocks, page)
+        .collect()
 }
 
 /// Return the display text for a span when used as a table cell token.
@@ -1245,10 +1297,16 @@ pub fn extract_table_on_page(
     text_blocks: &[TextBlock],
     page: Option<u32>,
 ) -> Result<Table, Error> {
-    // One pass over the page's blocks, here rather than per cell: this
-    // function "already sees the page once before it walks the rows", which
-    // is where an earlier report says the index belongs.
-    let blocks = index_blocks_by_mcid(text_blocks);
+    extract_table_of(table_elem, &mut CellText::of(text_blocks), page)
+}
+
+/// [`extract_table_on_page`], of a page whose tables all take their text from `text`.
+pub(crate) fn extract_table_of(
+    table_elem: &StructElem,
+    text: &mut CellText<'_>,
+    page: Option<u32>,
+) -> Result<Table, Error> {
+    text.table += 1;
     let mut table = Table::new();
     table.tagged = Some(TaggedTableInfo {
         summary: table_elem.attr_text("Summary"),
@@ -1274,20 +1332,20 @@ pub fn extract_table_on_page(
                     if page.is_some_and(|p| !element_has_page_content(elem, p)) {
                         continue;
                     }
-                    let (row, infos) = extract_row(elem, &blocks, false, page)?;
+                    let (row, infos) = extract_row(elem, text, false, page)?;
                     table.add_tagged_row(row, infos);
                 },
                 StructType::THead => {
                     // Header row group
-                    extract_row_group(elem, &blocks, true, &mut table, page)?;
+                    extract_row_group(elem, text, true, &mut table, page)?;
                 },
                 StructType::TBody => {
                     // Body row group
-                    extract_row_group(elem, &blocks, false, &mut table, page)?;
+                    extract_row_group(elem, text, false, &mut table, page)?;
                 },
                 StructType::TFoot => {
                     // Footer row group
-                    extract_row_group(elem, &blocks, false, &mut table, page)?;
+                    extract_row_group(elem, text, false, &mut table, page)?;
                 },
                 _ => {
                     // Skip other elements (caption, etc.)
@@ -1399,7 +1457,7 @@ fn drop_spans_that_unmake_the_grid(table: &mut Table) {
 /// Extract rows from a row group (THead, TBody, TFoot).
 fn extract_row_group(
     group_elem: &StructElem,
-    blocks: &BlockIndex<'_>,
+    text: &mut CellText<'_>,
     is_header: bool,
     table: &mut Table,
     page_filter: Option<u32>,
@@ -1410,7 +1468,7 @@ fn extract_row_group(
                 if page_filter.is_some_and(|p| !element_has_page_content(elem, p)) {
                     continue;
                 }
-                let (row, infos) = extract_row(elem, blocks, is_header, page_filter)?;
+                let (row, infos) = extract_row(elem, text, is_header, page_filter)?;
                 table.add_tagged_row(row, infos);
             },
             _ => {
@@ -1424,7 +1482,7 @@ fn extract_row_group(
 /// Extract a single row (TR element).
 fn extract_row(
     tr_elem: &StructElem,
-    blocks: &BlockIndex<'_>,
+    text: &mut CellText<'_>,
     force_header: bool,
     page_filter: Option<u32>,
 ) -> Result<(TableRow, Vec<TaggedCellInfo>), Error> {
@@ -1436,13 +1494,13 @@ fn extract_row(
             StructChild::StructElem(elem) => match elem.struct_type {
                 StructType::TH => {
                     // Header cell
-                    let cell = extract_cell(elem, blocks, true, page_filter)?;
+                    let cell = extract_cell(elem, text, true, page_filter)?;
                     row.add_cell(cell);
                     infos.push(cell_info(elem));
                 },
                 StructType::TD => {
                     // Data cell
-                    let cell = extract_cell(elem, blocks, false, page_filter)?;
+                    let cell = extract_cell(elem, text, false, page_filter)?;
                     row.add_cell(cell);
                     infos.push(cell_info(elem));
                 },
@@ -1495,7 +1553,7 @@ fn cell_info(cell_elem: &StructElem) -> TaggedCellInfo {
 /// Extract a single cell (TH or TD element).
 fn extract_cell(
     cell_elem: &StructElem,
-    blocks: &BlockIndex<'_>,
+    text: &mut CellText<'_>,
     is_header: bool,
     page_filter: Option<u32>,
 ) -> Result<TableCell, Error> {
@@ -1508,6 +1566,7 @@ fn extract_cell(
     if let Some(page) = page_filter {
         mcid_refs.retain(|(_, p)| *p == page);
     }
+    mcid_refs.retain(|sequence| text.take(*sequence));
     let mcids: Vec<u32> = mcid_refs.iter().map(|(m, _)| *m).collect();
 
     // Find all text blocks that match these MCIDs, joining them with position-aware
@@ -1541,7 +1600,7 @@ fn extract_cell(
         // thing. Rows first (higher y is earlier on an unrotated page), then
         // left to right within a row, with the row band taken from the tallest
         // block so one comparison key serves the whole set.
-        let mut owned: Vec<&TextBlock> = blocks.get(mcid).cloned().unwrap_or_default();
+        let mut owned: Vec<&TextBlock> = text.blocks.get(mcid).cloned().unwrap_or_default();
         // One `/MCID` may cover several show ops inside one BDC (§14.7.4.2),
         // including nested BMC/BDC that inherit the MCID. `bdc_seq` is the
         // sequence that *declared* `/MCID`, not the innermost tag, so an inner
@@ -1689,6 +1748,16 @@ fn extract_cell(
 /// padded to the widest cell of its column wrote one long cell's width once per
 /// row, and the formatting machinery refuses a width over 65,535.
 const MAX_PADDED_WIDTH: usize = 2_000;
+
+/// The most cells that are written to give every row of a table as many as its widest. A
+/// table with one wide row and very many short ones has no more content for it.
+const MAX_FILLED_CELLS: usize = 1 << 20;
+
+/// Whether the short rows of a table of `rows` rows and `columns` columns are filled with
+/// empty cells up to the widest.
+pub(crate) fn are_short_rows_filled(rows: usize, columns: usize) -> bool {
+    rows.saturating_mul(columns) <= MAX_FILLED_CELLS
+}
 
 /// `text` padded with spaces to `width` characters, on its left if `right`.
 fn pad_to(text: &str, width: usize, right: bool) -> String {

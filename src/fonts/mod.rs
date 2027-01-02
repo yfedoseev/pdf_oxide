@@ -65,6 +65,7 @@ pub use character_mapper::{CharacterMapper, PredefinedCMapConfig};
 pub use cmap::{parse_cid_cmap, parse_tounicode_cmap, CMap, CidCMap, LazyCMap};
 pub use encoding::UnicodeEncoder;
 pub use encoding_normalizer::EncodingNormalizer;
+pub(crate) use font_dict::TOO_MANY_WIDTHS_BY_CID;
 pub use font_dict::{CIDSystemInfo, CIDToGIDMap, Encoding, FontInfo, VerticalMetrics};
 pub use font_subsetter::{subset_font_bytes, FontSubsetter, GlyphRemapper, SubsetError};
 pub use non_text_detection::{

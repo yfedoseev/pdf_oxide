@@ -37,11 +37,6 @@ use crate::object::{Object, ObjectRef};
 use crate::redaction::serialize::serialize_object;
 use std::collections::HashMap;
 
-/// One classic xref entry: `nnnnnnnnnn ggggg n \r\n` (exactly 20 bytes).
-fn xref_in_use(offset: usize, gen: u16) -> String {
-    format!("{offset:010} {gen:05} n \r\n")
-}
-
 /// Append a Document Security Store as a spec-correct second incremental
 /// update, returning the original bytes followed by the DSS update.
 ///
@@ -54,7 +49,8 @@ fn xref_in_use(offset: usize, gen: u16) -> String {
 /// # Errors
 /// [`Error::InvalidPdf`] if the document has no resolvable Catalog
 /// `/Root` reference or trailer `/Size` (a fail-closed precondition —
-/// never emit a half-written update).
+/// never emit a half-written update), or if the file with the update appended
+/// would read differently; [`Error::Unsupported`] if it is encrypted.
 pub fn append_dss(
     pdf: &[u8],
     doc: &PdfDocument,
@@ -69,12 +65,11 @@ pub fn append_dss(
         .get("Root")
         .and_then(|o| o.as_reference())
         .ok_or_else(|| Error::InvalidPdf("DSS: trailer has no /Root reference".into()))?;
-    let mut next_id = tdict
-        .get("Size")
-        .and_then(|o| o.as_integer())
-        .ok_or_else(|| Error::InvalidPdf("DSS: trailer has no /Size".into()))?
-        as u32;
-    let prev_startxref = crate::signatures::incremental::previous_xref_offset(pdf)?;
+    let revision = crate::signatures::incremental::Revision::of(doc, pdf)?;
+    let streams_to_write =
+        material.certificates.len() + material.crls.len() + material.ocsp_responses.len();
+    let numbers = revision.unused_numbers(streams_to_write + 1)?;
+    let size = numbers.last().map_or(1, |&last| last + 1);
 
     let old_catalog = doc.load_object(root_ref)?;
     let mut catalog = old_catalog
@@ -84,10 +79,11 @@ pub fn append_dss(
 
     // Allocate ids: one stream per material item, then the DSS dict,
     // then the (re-emitted) Catalog reuses root_ref.id.
+    let mut numbers = numbers.into_iter();
     let mut alloc = || {
-        let id = next_id;
-        next_id += 1;
-        id
+        numbers
+            .next()
+            .expect("one number was taken for each object")
     };
 
     // (object_id, raw DER body) for every cert/CRL/OCSP stream.
@@ -199,8 +195,8 @@ pub fn append_dss(
             j += 1;
         }
         out.extend_from_slice(format!("{} {}\n", start, j - i + 1).as_bytes());
-        for &(_, gen, offset) in &written[i..=j] {
-            out.extend_from_slice(xref_in_use(offset, gen).as_bytes());
+        for &(_, gen, position) in &written[i..=j] {
+            out.extend_from_slice(revision.entry(position, gen).as_bytes());
         }
         i = j + 1;
     }
@@ -209,10 +205,14 @@ pub fn append_dss(
     // the /Info and /ID the update must not drop.
     let carried = crate::signatures::incremental::carried_trailer_entries(doc)?;
     out.extend_from_slice(
-        format!("trailer\n<< /Size {next_id} /Prev {prev_startxref}{carried} >>\n").as_bytes(),
+        format!("trailer\n<< /Size {size} /Prev {}{carried} >>\n", revision.previous_section())
+            .as_bytes(),
     );
-    out.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
-    Ok(out)
+    out.extend_from_slice(
+        format!("startxref\n{}\n%%EOF\n", revision.section_offset(xref_offset)).as_bytes(),
+    );
+    let written: Vec<(u32, usize)> = written.iter().map(|&(id, _, at)| (id, at)).collect();
+    revision.ensure_unchanged_by(out, &written)
 }
 
 #[cfg(test)]

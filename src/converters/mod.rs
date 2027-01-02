@@ -48,6 +48,10 @@ pub mod markdown;
 pub mod music_region_finder;
 #[cfg(feature = "office")]
 pub mod office;
+// The places of forms on a page are rendered without `office` too.
+#[cfg(any(feature = "office", feature = "rendering"))]
+#[cfg_attr(not(feature = "office"), allow(dead_code))]
+pub(crate) mod office_export;
 pub mod options_json;
 #[cfg(feature = "office")]
 pub mod pdf_to_ir;

@@ -2,6 +2,7 @@
 //!
 //! PDF/X (ISO 15930) is a subset of PDF designed for reliable print production.
 
+use crate::compliance::findings::{add_finding, finding_text};
 use std::fmt;
 
 /// PDF/X conformance level.
@@ -350,7 +351,7 @@ impl XComplianceError {
     pub fn new(code: XErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
-            message: message.into(),
+            message: finding_text(message),
             page: None,
             object_id: None,
             severity: XSeverity::Error,
@@ -362,7 +363,7 @@ impl XComplianceError {
     pub fn warning(code: XErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
-            message: message.into(),
+            message: finding_text(message),
             page: None,
             object_id: None,
             severity: XSeverity::Warning,
@@ -448,15 +449,17 @@ impl XValidationResult {
     pub fn add_error(&mut self, error: XComplianceError) {
         if error.is_error() {
             self.is_compliant = false;
-            self.errors.push(error);
+            let code = error.code;
+            add_finding(&mut self.errors, error, |rest| XComplianceError::new(code, rest));
         } else {
-            self.warnings.push(error);
+            self.add_warning(error);
         }
     }
 
     /// Add a warning to the result.
     pub fn add_warning(&mut self, warning: XComplianceError) {
-        self.warnings.push(warning);
+        let code = warning.code;
+        add_finding(&mut self.warnings, warning, |rest| XComplianceError::warning(code, rest));
     }
 
     /// Check if there are any errors.

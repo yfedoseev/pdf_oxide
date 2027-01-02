@@ -13,14 +13,14 @@
 //! #1–#4): [`SecurityPolicy`], [`PolicyMode`], [`Decision`],
 //! [`AlgorithmId`], [`AlgorithmUse`], the mode-default matrix, the
 //! decision precedence, the `FromStr`/`Display` grammar, and the audit
-//! seam. The process-wide registry and the `PolicyEnforcedProvider`
-//! decorator compose on top of these types in a later increment.
+//! seam. The process-wide registry is in `active.rs`; the code that opens
+//! or writes an encrypted file, checks a signature or makes one asks it
+//! there (`ensure_allowed`) before it runs an algorithm.
 //!
 //! Design (SOLID): the policy is **orthogonal to the provider** —
 //! mirrors OpenSSL 3 `update-crypto-policies` and .NET
 //! `CryptoConfig.AllowOnlyFipsAlgorithms`. The policy never widens
-//! behaviour, only narrows it (Liskov-safe when used by the future
-//! decorator).
+//! behaviour, only narrows it.
 //!
 //! Fail-closed is the central invariant: an unknown algorithm, an
 //! unparseable spec, or any ambiguity resolves to **deny**, never a
@@ -266,11 +266,11 @@ impl AlgorithmId {
         }
     }
 
-    /// True for the SHA-1 hash specifically — the one primitive
-    /// `FipsStrict` still permits for *read* (historical-signature
-    /// verification, NIST SP 800-131A).
-    const fn is_sha1_hash(self) -> bool {
-        matches!(self, AlgorithmId::HashSha1)
+    /// True for SHA-1 and the signature scheme over it, which `FipsStrict`
+    /// still permits for *read* (historical-signature verification, NIST SP
+    /// 800-131A).
+    const fn is_historical_signature(self) -> bool {
+        matches!(self, AlgorithmId::HashSha1 | AlgorithmId::SigRsaPkcs1v15Sha1)
     }
 }
 
@@ -403,9 +403,9 @@ impl PolicyMode {
                     Decision::Allow
                 } else {
                     match use_ {
-                        // Historical-signature verification: SHA-1
-                        // hash only (NIST SP 800-131A).
-                        AlgorithmUse::Read if alg.is_sha1_hash() => Decision::Allow,
+                        // Historical-signature verification
+                        // (NIST SP 800-131A).
+                        AlgorithmUse::Read if alg.is_historical_signature() => Decision::Allow,
                         _ => Decision::Deny,
                     }
                 }

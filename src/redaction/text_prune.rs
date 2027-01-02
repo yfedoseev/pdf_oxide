@@ -24,6 +24,7 @@
 use std::collections::HashSet;
 
 use super::region::RegionSet;
+use crate::content::graphics_state::Matrix;
 use crate::geometry::Rect;
 
 /// One shown glyph, already mapped to page space by the caller.
@@ -75,45 +76,110 @@ pub struct TextPruneResult {
 /// original inter-glyph spacing is intentionally discarded so no
 /// positional delta can encode a removed glyph (G2).
 pub fn prune_run(glyphs: &[Glyph], regions: &RegionSet, min_padding: f32) -> TextPruneResult {
-    let mut out = TextPruneResult::default();
-    let mut cur: Option<PrunedRun> = None;
-    // O(1) membership for the dedup; the Vec still carries the public
-    // first-seen order (Copilot review, avoids O(n²)).
-    let mut seen_codes: HashSet<(u32, u32)> = HashSet::new();
-
-    for g in glyphs {
-        // A box that is not finite cannot be placed against a region, so
-        // it is taken to touch one.
-        let finite = [g.bbox.x, g.bbox.y, g.bbox.width, g.bbox.height]
-            .iter()
-            .all(|v| v.is_finite());
-        let removed = !finite || regions.any_intersects(&g.bbox, min_padding);
-        if removed {
-            // Close any open surviving run (each run is independently,
-            // absolutely anchored — no offset bridges the gap).
-            if let Some(run) = cur.take() {
-                out.runs.push(run);
-            }
-            out.glyphs_removed += 1;
-            if seen_codes.insert(g.code) {
-                out.removed_codes.push(g.code);
-            }
+    let mut pruning = Pruning::new(regions, min_padding);
+    for glyph in glyphs {
+        if pruning.reaches(&glyph.bbox, None) {
+            pruning.remove(glyph.code);
         } else {
-            match &mut cur {
-                Some(run) => run.bytes.extend_from_slice(&g.bytes),
-                None => {
-                    cur = Some(PrunedRun {
-                        anchor: g.render_matrix,
-                        bytes: g.bytes.clone(),
-                    });
-                },
-            }
+            let [a, b, c, d, e, f] = glyph.render_matrix;
+            pruning.keep(&glyph.bytes, &Matrix { a, b, c, d, e, f });
         }
     }
-    if let Some(run) = cur.take() {
-        out.runs.push(run);
+    pruning.finish()
+}
+
+/// [`prune_run`], glyph by glyph: what is kept of a show that may be as long as
+/// the file is grows only with its bytes.
+pub(super) struct Pruning<'a> {
+    regions: &'a RegionSet,
+    min_padding: f32,
+    result: TextPruneResult,
+    /// The run the next glyph kept goes on with.
+    run: Option<PrunedRun>,
+    seen_codes: HashSet<(u32, u32)>,
+    /// How many runs are kept; what comes after them is dropped.
+    most_runs: usize,
+    is_cut: bool,
+}
+
+impl<'a> Pruning<'a> {
+    pub(super) fn new(regions: &'a RegionSet, min_padding: f32) -> Self {
+        Self {
+            regions,
+            min_padding,
+            result: TextPruneResult::default(),
+            run: None,
+            seen_codes: HashSet::new(),
+            most_runs: usize::MAX,
+            is_cut: false,
+        }
     }
-    out
+
+    /// Keep no more than `runs`.
+    pub(super) fn at_most(self, runs: usize) -> Self {
+        Self {
+            most_runs: runs,
+            ..self
+        }
+    }
+
+    /// Whether what is kept falls into more runs than are kept: it is not whole.
+    pub(super) fn is_cut(&self) -> bool {
+        self.is_cut
+    }
+
+    /// Whether a glyph in `bbox` touches a region; `on_its_line` is the part of it that
+    /// a line of text is held against, where that is not all. A box that is not finite
+    /// cannot be placed against one, so it is taken to touch.
+    pub(super) fn reaches(&self, bbox: &Rect, on_its_line: Option<&Rect>) -> bool {
+        let is_finite = [bbox.x, bbox.y, bbox.width, bbox.height]
+            .iter()
+            .all(|v| v.is_finite());
+        !is_finite
+            || match on_its_line {
+                Some(part) => self.regions.any_takes_glyph(bbox, part, self.min_padding),
+                None => self.regions.any_intersects(bbox, self.min_padding),
+            }
+    }
+
+    /// Ends the run: what is kept next has a place of its own.
+    pub(super) fn begin_string(&mut self) {
+        let Some(run) = self.run.take() else {
+            return;
+        };
+        if self.result.runs.len() < self.most_runs {
+            self.result.runs.push(run);
+        } else {
+            self.is_cut = true;
+        }
+    }
+
+    pub(super) fn remove(&mut self, code: (u32, u32)) {
+        self.begin_string();
+        self.result.glyphs_removed += 1;
+        if self.seen_codes.insert(code) {
+            self.result.removed_codes.push(code);
+        }
+    }
+
+    /// Keeps a glyph of these bytes, at `at` if it begins a run.
+    pub(super) fn keep(&mut self, bytes: &[u8], at: &Matrix) {
+        let run = self.run.get_or_insert_with(|| PrunedRun {
+            anchor: [at.a, at.b, at.c, at.d, at.e, at.f],
+            bytes: Vec::new(),
+        });
+        run.bytes.extend_from_slice(bytes);
+    }
+
+    pub(super) fn finish(mut self) -> TextPruneResult {
+        self.end();
+        self.result
+    }
+
+    /// Nothing comes after: what is kept is complete, or [cut](Self::is_cut).
+    pub(super) fn end(&mut self) {
+        self.begin_string();
+    }
 }
 
 #[cfg(test)]

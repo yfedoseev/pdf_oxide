@@ -2483,3 +2483,93 @@ fn test_an_added_annotation_takes_a_new_colour() {
     wrapper.set_color(0.5, 0.5, 0.5);
     assert_eq!(wrapper.color(), Some((0.5, 0.5, 0.5)));
 }
+
+/// What a later edit read on the line of an earlier one, over its words: all of the
+/// earlier one goes, or none, or the edit is refused.
+#[test]
+fn test_an_earlier_edit_is_taken_away_whole_or_not_at_all() {
+    // `AAA BBB` in 12-point Helvetica: words of 24.012 at 0 and at 27.348.
+    let staged = StagedElement {
+        id: None,
+        element: ContentElement::Text(create_test_text("AAA BBB", 20.0, 700.0)),
+        matrix: None,
+        copied_from: Vec::new(),
+        regions_before: 0,
+    };
+    let read = |text: &str, x0: f32, x1: f32, y: f32| Erased {
+        id: ElementId::new(),
+        is_unsure: false,
+        regions: vec![crate::redaction::RedactionRegion::from_rect(
+            x0,
+            y,
+            x1,
+            y + 12.0,
+            None,
+        )],
+        text: text.to_string(),
+    };
+    let fonts = crate::writer::FontManager::new();
+    for (erased, expected) in [
+        (vec![read("AAA BBB", 20.0, 71.36, 700.0)], Taken::Whole),
+        (
+            vec![
+                read("AAA", 20.0, 44.0, 700.0),
+                read("BBBCCC", 47.35, 97.4, 700.0),
+            ],
+            Taken::Whole,
+        ),
+        (vec![read("BBBCCC", 47.35, 97.4, 700.0)], Taken::Part),
+        (vec![read("AAA", 20.0, 44.0, 700.0)], Taken::Part),
+        (vec![read("CCC", 71.36, 97.4, 700.0)], Taken::Nothing),
+        (vec![read("AAA BBB", 20.0, 71.36, 686.0)], Taken::Nothing),
+        (vec![read("AAA BBB", 20.0, 71.36, 714.0)], Taken::Nothing),
+    ] {
+        assert_eq!(staged.taken_by(&erased, &fonts), expected, "{erased:?}");
+    }
+}
+
+/// An ID is the element's for as long as the page has it: an application that has found
+/// several and removes one after the other removes each of them.
+#[test]
+fn test_an_element_keeps_its_id_when_others_are_removed() {
+    let mut page = create_test_page_with_texts();
+    let text = |text: &str| create_test_text(text, 0.0, 0.0);
+    let ids: Vec<ElementId> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|name| page.add_text(text(name)))
+        .collect();
+    let names = |page: &PdfPage| -> Vec<(ElementId, String)> {
+        let found = page.find_text(|found| ["a", "b", "c", "d"].contains(&found.text()));
+        found
+            .iter()
+            .map(|found| (found.id(), found.text().to_string()))
+            .collect()
+    };
+    let expected = |left: &[usize]| -> Vec<(ElementId, String)> {
+        left.iter()
+            .map(|&i| (ids[i], ["a", "b", "c", "d"][i].to_string()))
+            .collect()
+    };
+    assert_eq!(names(&page), expected(&[0, 1, 2, 3]));
+    assert!(page.remove_element(ids[1]));
+    assert_eq!(names(&page), expected(&[0, 2, 3]));
+    assert!(!page.remove_element(ids[1]));
+    assert!(page.remove_element(ids[3]));
+    assert!(page.remove_element(ids[0]));
+    assert_eq!(names(&page), expected(&[2]));
+}
+
+/// The ID of an element is looked up, not searched for among all of them.
+#[test]
+fn test_text_is_found_in_linear_time() {
+    const ELEMENTS: usize = 60_000;
+    let mut page = create_test_page_with_texts();
+    for _ in 0..ELEMENTS {
+        page.add_text(create_test_text("text", 0.0, 0.0));
+    }
+    let start = crate::test_clock::thread_cpu();
+    let found = page.find_text(|_| true).len();
+    let taken = crate::test_clock::thread_cpu().saturating_sub(start);
+    assert!(found >= ELEMENTS);
+    assert!(taken < std::time::Duration::from_secs(5), "{taken:?}");
+}

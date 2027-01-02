@@ -324,7 +324,7 @@ fn test_a_stroke_is_checked_as_wide_as_it_paints() {
     let skewed = "40 w 1 0 0.9 0.1 0 0 cm -810 1100 m -740 1100 l -1010 1400 l -1080 1400 l S\n";
     assert!(!redacts(skewed.as_bytes()));
     assert!(!redacts(b"-10000000000 120 m 130 120 l S\n"), "it ends in the region");
-    let far_too_wide = format!("1{} w 0 90 m 300 90 l S\n", "0".repeat(38));
+    let far_too_wide = format!("1{}.0 w 0 90 m 300 90 l S\n", "0".repeat(38));
     assert!(!redacts(far_too_wide.as_bytes()));
 }
 
@@ -361,7 +361,7 @@ fn test_a_cover_through_a_clip_with_a_shape_is_no_cover() {
 /// out of the cover painted through it.
 #[test]
 fn test_a_clip_without_a_known_box_is_not_forgotten() {
-    let far = format!("3{}", "0".repeat(38));
+    let far = format!("3{}.0", "0".repeat(38));
     let doc =
         format!("2 0 0 2 0 0 cm 50 50 m 70 70 l 50 70 l h {far} 0 m W n 0 g 0 0 300 300 re f\n");
     assert!(!redacts(doc.as_bytes()));
@@ -837,4 +837,33 @@ fn test_a_type_3_font_with_an_encoding_that_cannot_be_read_is_not_bounded() {
     let with_font_box = encodings.map(|encoding| read(encoding, Some(array(&[0, 0, 5, 5]))));
     assert_eq!(with_font_box[..7], [(false, 0); 7]);
     assert_eq!(with_font_box[7], is_read);
+}
+
+/// A font may say of any glyph that its text is a space. A glyph is taken for a blank only
+/// where it is sure to mark nothing, or is the one at code 32: what follows a removed word
+/// stays where it is beside blanks, which would tell how wide the word was.
+#[test]
+fn test_a_drawn_glyph_whose_text_is_a_space_is_no_blank() {
+    let is_blank = |body: &str, code: u32, width: usize| {
+        let fonts = HashMap::from([("F1".to_string(), font_info_of(body))]);
+        FontInfoMetrics::new(fonts).is_blank("F1", code, width)
+    };
+    let helvetica = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica \
+                     /Encoding /WinAnsiEncoding >>";
+    assert!(is_blank(helvetica, 32, 1));
+    assert!(is_blank(helvetica, 160, 1));
+    assert!(!is_blank(helvetica, 65, 1));
+    // No program says what these draw at the code.
+    let differences = "/Encoding << /Type /Encoding /Differences [65 /space] >>";
+    let other = format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Made /FirstChar 65 /LastChar 65 \
+         /Widths [500] {differences} >>"
+    );
+    assert!(!is_blank(&other, 65, 1));
+    let type3 = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] \
+         /FontMatrix [0.001 0 0 0.001 0 0] /FirstChar 65 /LastChar 65 /Widths [500] \
+         /CharProcs << >> {differences} >>"
+    );
+    assert!(!is_blank(&type3, 65, 1));
 }

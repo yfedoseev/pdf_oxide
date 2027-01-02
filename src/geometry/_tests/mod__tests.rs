@@ -96,3 +96,56 @@ fn test_euclidean_distance() {
     let p4 = Point::new(1.0, 1.0);
     assert_eq!(euclidean_distance(&p3, &p4), 0.0);
 }
+
+/// Rectangles found in the tree are those a walk over all of them finds: with edges in
+/// common, without a size, with a negative one, and with edges that are no numbers.
+#[test]
+fn test_a_tree_of_rectangles_finds_what_a_walk_over_them_does() {
+    let mut state = 12_345u32;
+    let mut next = move |n: u32| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 16) % n
+    };
+    let mut rect = move || {
+        let mut value = |n: u32| match next(40) {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            _ => next(n) as f32,
+        };
+        Rect {
+            x: value(30),
+            y: value(30),
+            width: value(5) - 1.0,
+            height: value(5) - 1.0,
+        }
+    };
+    let mut found = [0usize; 2];
+    for len in [0, 1, 8, 9, 17, 64, 300] {
+        let rects: Vec<Rect> = (0..len).map(|_| rect()).collect();
+        let tree = RectTree::new(rects.clone());
+        for _ in 0..2_000 {
+            let probe = rect();
+            let expected = rects.iter().any(|r| r.intersects(&probe));
+            assert_eq!(tree.intersects(&probe), expected, "{probe:?} among {len}");
+            found[usize::from(expected)] += 1;
+        }
+    }
+    assert!(found.iter().all(|&n| n > 1_000), "{found:?}");
+}
+
+/// Two rectangles that only touch do not intersect, in the tree as out of it.
+#[test]
+fn test_a_tree_of_rectangles_tells_touching_from_crossing() {
+    let lines = (0..1_000).map(|i| Rect::new(10.0, i as f32, 5.0, 0.5));
+    let tree = RectTree::new(lines.collect());
+    for (probe, crosses) in [
+        (Rect::new(12.0, 499.75, 1.0, 0.5), true),
+        (Rect::new(14.5, 999.25, 1.0, 1.0), true),
+        (Rect::new(12.0, 499.625, 1.0, 0.25), false),
+        (Rect::new(15.0, 0.0, 5.0, 1_000.0), false),
+        (Rect::new(0.0, 1_000.0, 100.0, 50.0), false),
+    ] {
+        assert_eq!(tree.intersects(&probe), crosses, "{probe:?}");
+    }
+}

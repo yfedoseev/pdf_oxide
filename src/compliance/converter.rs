@@ -35,7 +35,6 @@
 
 use super::types::{ComplianceError, ErrorCode, PdfALevel, ValidationResult};
 use super::PdfAValidator;
-use crate::actions::{self, OwnerSite, Trigger};
 use crate::document::PdfDocument;
 use crate::editor::DocumentEditor;
 use crate::error::Result;
@@ -341,7 +340,12 @@ impl PdfAConverter {
                     .errors;
             }
         }
+        // A font is embedded in all the font objects of its name at once.
+        let mut fonts = std::collections::HashSet::new();
         for error in &errors {
+            if error.code == ErrorCode::FontNotEmbedded && !fonts.insert(&error.location) {
+                continue;
+            }
             self.try_fix_error(editor, error, &mut result, &mut applied)?;
         }
 
@@ -516,8 +520,7 @@ impl PdfAConverter {
         let mut catalog = load_catalog_for_edit(editor)?;
         let existing_ref = catalog.get("Metadata").and_then(Object::as_reference);
         let existing_xml = existing_ref
-            .and_then(|r| editor.current_object(r))
-            .and_then(|o| o.decode_stream_data().ok())
+            .and_then(|r| editor.current_stream_data(r.id, &editor.current_object(r)?))
             .map(|b| String::from_utf8_lossy(&b).into_owned());
         let mut model = existing_xml
             .and_then(|xml| XmpExtractor::parse_xmp(&xml).ok().flatten())
@@ -817,21 +820,7 @@ impl PdfAConverter {
         //    /Next chain reaches (§12.6). A trigger is removed with its chain.
         let catalog = load_catalog_for_edit(editor)?;
         let page_refs = editor.source().all_page_refs().unwrap_or_default();
-        let found: Vec<(OwnerSite, Vec<Trigger>)> = {
-            let load = |r: ObjectRef| editor.current_object_shared(r);
-            actions::action_owners(&catalog, &page_refs, &load)
-                .into_iter()
-                .filter_map(|owner| {
-                    let triggers = actions::triggers_reaching(owner.dict(), "JavaScript", &load);
-                    (!triggers.is_empty()).then_some((owner.site, triggers))
-                })
-                .collect()
-        };
-        for (site, triggers) in found {
-            // Each edit re-reads its object as staged so far, so two edits of
-            // one object — a page's /AA and an annotation written into its
-            // /Annots — both land.
-            editor.remove_action_triggers(site, &triggers)?;
+        if editor.remove_javascript_actions(&catalog, &page_refs)?.0 > 0 {
             touched = true;
         }
 
@@ -1018,8 +1007,13 @@ impl PdfAConverter {
     ) -> Result<()> {
         use crate::rendering::{render_page_region, ImageFormat, RenderOptions};
 
+        /// How many bytes the appearances made for the annotations of a document may have.
+        const MAX_APPEARANCE_BYTES: usize = 512 << 20;
+
         let page_count = editor.source_mut().page_count()?;
         let mut fixed = 0usize;
+        let room = crate::limits::Allowance::of(MAX_APPEARANCE_BYTES);
+        let mut seen = std::collections::HashSet::new();
 
         for page_idx in 0..page_count {
             // Collect annotations that are missing an /AP /N entry.
@@ -1048,6 +1042,9 @@ impl PdfAConverter {
                     Some(r) => r,
                     None => continue,
                 };
+                if room.is_spent() || !seen.insert(annot_ref) {
+                    continue;
+                }
                 let annot_obj = match editor.source().load_object(annot_ref) {
                     Ok(o) => o,
                     Err(_) => continue,
@@ -1133,6 +1130,16 @@ impl PdfAConverter {
                 let img_w = img.width();
                 let img_h = img.height();
                 let raw_rgb: Vec<u8> = img.into_raw();
+                if !room.take(raw_rgb.len()) {
+                    // The annotations left without an appearance stay in the
+                    // validation of the converted file.
+                    log::warn!(
+                        "the appearances made for annotations take more than {} MB; no more \
+                         are made",
+                        MAX_APPEARANCE_BYTES >> 20
+                    );
+                    continue;
+                }
 
                 // Image XObject.
                 let mut img_dict = std::collections::HashMap::new();
@@ -1354,33 +1361,44 @@ fn collect_font_objects_by_name(
     let page_count = doc.page_count()?;
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut found: Vec<(u32, std::collections::HashMap<String, Object>)> = Vec::new();
+    // Pages may share their resources, or the list of fonts in them.
+    let mut resources_seen = std::collections::HashSet::new();
+    let mut lists_seen = std::collections::HashSet::new();
 
     for idx in 0..page_count {
         let page_ref = match doc.get_page_ref(idx) {
             Ok(r) => r,
             Err(_) => continue,
         };
-        let page_obj = match doc.load_object(page_ref) {
-            Ok(o) => o,
-            Err(_) => continue,
+        let Ok(page) = doc.load_object_shared(page_ref) else {
+            continue;
         };
-        let resources = match page_obj.as_dict().and_then(|d| d.get("Resources")).cloned() {
-            Some(r) => match doc.resolve_references(&r, 2) {
-                Ok(o) => o,
-                Err(_) => continue,
-            },
-            None => continue,
+        let Some(resources) = page.as_dict().and_then(|d| d.get("Resources")) else {
+            continue;
         };
-        let font_map = match resources.as_dict().and_then(|d| d.get("Font")).cloned() {
-            Some(f) => match doc.resolve_references(&f, 1) {
-                Ok(o) => o,
-                Err(_) => continue,
-            },
-            None => continue,
+        if resources
+            .as_reference()
+            .is_some_and(|r| !resources_seen.insert(r.id))
+        {
+            continue;
+        }
+        let Ok(resources) = doc.resolve_shared(resources) else {
+            continue;
         };
-        let fonts = match font_map.as_dict() {
-            Some(d) => d.clone(),
-            None => continue,
+        let Some(fonts) = resources.as_dict().and_then(|d| d.get("Font")) else {
+            continue;
+        };
+        if fonts
+            .as_reference()
+            .is_some_and(|r| !lists_seen.insert(r.id))
+        {
+            continue;
+        }
+        let Ok(fonts) = doc.resolve_shared(fonts) else {
+            continue;
+        };
+        let Some(fonts) = fonts.as_dict() else {
+            continue;
         };
         #[expect(
             clippy::iter_over_hash_type,
@@ -1394,17 +1412,15 @@ fn collect_font_objects_by_name(
             if !seen.insert(font_ref.id) {
                 continue;
             }
-            let resolved = match doc.load_object(font_ref) {
-                Ok(o) => o,
-                Err(_) => continue,
+            let Ok(resolved) = doc.load_object_shared(font_ref) else {
+                continue;
             };
-            let fd = match resolved.as_dict() {
-                Some(d) => d.clone(),
-                None => continue,
+            let Some(fd) = resolved.as_dict() else {
+                continue;
             };
             let base_font = fd.get("BaseFont").and_then(|o| o.as_name()).unwrap_or("");
             if base_font == target {
-                found.push((font_ref.id, fd));
+                found.push((font_ref.id, fd.clone()));
             }
         }
     }

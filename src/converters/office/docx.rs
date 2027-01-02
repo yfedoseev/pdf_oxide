@@ -488,7 +488,7 @@ impl DocumentParagraph {
 /// Helper to get an attribute value from an XML element.
 fn get_attribute(e: &BytesStart, name: &str) -> Option<String> {
     // Check both with and without namespace prefix
-    for attr in e.attributes().flatten() {
+    for attr in e.attributes().with_checks(false).flatten() {
         let key = attr.key.local_name();
         if key.as_ref() == name.as_bytes() {
             return Some(String::from_utf8_lossy(&attr.value).to_string());

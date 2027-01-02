@@ -164,7 +164,8 @@ pub const MAX_PARSE_DEPTH: u32 = 32;
 /// up to a few hundred operands.
 pub const MAX_STACK: usize = 256;
 
-/// Maximum number of instructions the evaluator will execute. Type 4 has no
+/// Maximum number of instructions a program may hold, its blocks and the
+/// operators after them counted, and the evaluator will execute. Type 4 has no
 /// loops in the language proper, but nested `if`/`ifelse` plus large generated
 /// bodies (or pathological streams crafted to consume CPU) can still produce
 /// arbitrarily many steps. 100 000 is generous for any realistic tint
@@ -184,11 +185,14 @@ fn parse(program: &[u8]) -> Result<Vec<Instruction>> {
         return Err(Error::InvalidPdf("Type 4 function must be enclosed in { }".into()));
     }
     let inner = &s[1..s.len() - 1];
+    let mut left = MAX_INSTRUCTIONS;
     // Outermost `{ ... }` consumes one depth slot.
-    parse_body(inner, 1)
+    parse_body(inner, 1, &mut left)
 }
 
-fn parse_body(s: &str, depth: u32) -> Result<Vec<Instruction>> {
+/// The instructions of `s`, of which, with those of the blocks in it, `left`
+/// may still be read: no program executes more than it has.
+fn parse_body(s: &str, depth: u32, left: &mut usize) -> Result<Vec<Instruction>> {
     if depth > MAX_PARSE_DEPTH {
         return Err(Error::InvalidPdf(format!(
             "Type 4 parse depth limit exceeded (max {MAX_PARSE_DEPTH})"
@@ -202,6 +206,11 @@ fn parse_body(s: &str, depth: u32) -> Result<Vec<Instruction>> {
             chars.next();
             continue;
         }
+        *left = left.checked_sub(1).ok_or_else(|| {
+            Error::InvalidPdf(format!(
+                "Type 4 function holds more than {MAX_INSTRUCTIONS} instructions"
+            ))
+        })?;
         if c == '{' {
             chars.next();
             let start = if let Some(&(idx, _)) = chars.peek() {
@@ -225,7 +234,7 @@ fn parse_body(s: &str, depth: u32) -> Result<Vec<Instruction>> {
             if brace_depth != 0 {
                 return Err(Error::InvalidPdf("Unclosed brace in Type 4 function".into()));
             }
-            let body = parse_body(&s[start..end], depth + 1)?;
+            let body = parse_body(&s[start..end], depth + 1, left)?;
             instructions.push(Instruction::ProcedureBody(body));
             continue;
         }
@@ -400,13 +409,38 @@ pub struct Program {
     instructions: Vec<Instruction>,
 }
 
+thread_local! {
+    static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many instructions of calculator functions have run on this thread: the
+/// difference over some work is what its functions cost.
+#[cfg_attr(not(feature = "rendering"), allow(dead_code))]
+pub(crate) fn steps_run() -> u64 {
+    STEPS.with(std::cell::Cell::get)
+}
+
 impl Program {
+    /// The bytes the program keeps.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        fn of(block: &[Instruction]) -> usize {
+            let nested = block.iter().map(|instruction| match instruction {
+                Instruction::If(body) => of(body),
+                Instruction::IfElse(yes, no) => of(yes) + of(no),
+                _ => 0,
+            });
+            std::mem::size_of_val(block) + nested.sum::<usize>()
+        }
+        of(&self.instructions)
+    }
+
     /// Compile a Type 4 program from its raw bytes.
     ///
     /// Returns [`Error::InvalidPdf`] for any parse-time failure — syntax
     /// errors (missing braces, unknown tokens, orphan procedure bodies),
     /// non-finite numeric literals, and resource caps that fire during
-    /// parsing such as nesting deeper than [`MAX_PARSE_DEPTH`]. All of these
+    /// parsing: nesting deeper than [`MAX_PARSE_DEPTH`], or more
+    /// instructions than one evaluation may run. All of these
     /// are deterministic properties of the program text, so callers must
     /// not retry the same bytes on the next sample.
     ///
@@ -461,7 +495,10 @@ impl Program {
             })
             .collect();
         let mut budget = MAX_INSTRUCTIONS;
-        execute(&self.instructions, &mut stack, &mut budget)?;
+        let run = execute(&self.instructions, &mut stack, &mut budget);
+        let steps = (MAX_INSTRUCTIONS - budget) as u64;
+        STEPS.with(|total| total.set(total.get().saturating_add(steps)));
+        run?;
         Ok(stack.into_iter().map(Value::to_output).collect())
     }
 

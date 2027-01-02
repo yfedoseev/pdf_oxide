@@ -749,3 +749,104 @@ fn test_parse_field_value_real_returns_none() {
     let value = FormExtractor::parse_field_value(&obj, &FieldType::Text);
     assert!(matches!(value, FieldValue::None));
 }
+
+/// A document with the form field 5, its kids, and the objects 4 and 6 on.
+fn form_of(parent: &str, kid: &str, kids: usize, shared: &str) -> crate::document::PdfDocument {
+    let kids = kid.repeat(kids);
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] >>".into(),
+        format!("({shared})"),
+        format!("<< {parent} /Kids [{kids}] >>"),
+        "[4 0 R]".into(),
+        format!("<< /Length {} >>\nstream\n{shared}\nendstream", shared.len()),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    for (at, object) in objects.iter().enumerate() {
+        table.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", at + 1).as_bytes());
+    }
+    let size = objects.len() + 1;
+    let at = pdf.len();
+    pdf.extend_from_slice(
+        format!("{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n")
+            .as_bytes(),
+    );
+    crate::document::PdfDocument::from_bytes(pdf).unwrap()
+}
+
+/// A field keeps its ancestors' names and values, and any number of fields may
+/// name one long string: what the fields take in is bounded as a whole, and a
+/// form cut short says so.
+#[test]
+fn test_what_all_fields_hold_is_bounded() {
+    const KIDS: usize = 40;
+    let long = "A".repeat(MAX_FIELD_BYTES / 16);
+    let said = |doc: &crate::document::PdfDocument| -> Vec<String> {
+        doc.structured_warnings()
+            .into_iter()
+            .map(|warning| warning.message)
+            .collect()
+    };
+    for (parent, kid) in [
+        ("/T 4 0 R", "<< /T (a) /FT /Tx >>"),
+        ("/T (p)", "<< /T 4 0 R /FT /Tx >>"),
+        ("/T (p) /V 4 0 R", "<< /T (a) /FT /Tx >>"),
+        ("/T (p) /DV 4 0 R", "<< /T (a) /FT /Tx >>"),
+        ("/T (p) /DA 4 0 R", "<< /T (a) /FT /Tx >>"),
+        ("/T (p)", "<< /T (a) /FT /Tx /TU 4 0 R >>"),
+        ("/T (p)", "<< /T (a) /FT /Ch /Opt 6 0 R >>"),
+        ("/T (p)", "<< /T (a) /FT /Tx /RV 7 0 R >>"),
+        ("/T (p)", "<< /T (a) /FT /Btn /MK << /CA 4 0 R >> >>"),
+    ] {
+        let few = form_of(parent, kid, 2, &long);
+        assert_eq!(FormExtractor::extract_fields(&few).unwrap().len(), 3, "{parent} {kid}");
+        assert_eq!(said(&few), Vec::<String>::new(), "{parent} {kid}");
+
+        let many = form_of(parent, kid, KIDS, &long);
+        let fields = FormExtractor::extract_fields(&many).unwrap();
+        assert!((4..=16).contains(&fields.len()), "{parent} {kid}: {}", fields.len());
+        assert_eq!(
+            said(&many),
+            [
+                "the form's fields hold more than 1048576 bytes of names and values; the \
+                 field that went past them and those after it are not read"
+            ],
+            "{parent} {kid}"
+        );
+    }
+}
+
+/// A rich value whose stream fails was decoded all the same, for every field
+/// that names it.
+#[test]
+fn test_rich_values_that_give_no_text_are_counted() {
+    use std::io::Write;
+    let doc = form_of("", "", 1, "");
+    // The last filter is unknown, or ends before it gives a byte.
+    for (last, gives) in [
+        ("NoSuchDecode", None),
+        ("ASCIIHexDecode", Some(String::new())),
+    ] {
+        let allowance = Allowance::of(MAX_FIELD_BYTES);
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut data = vec![b' '; MAX_FIELD_BYTES / 2 + 1];
+        data.push(b'>');
+        encoder.write_all(&data).unwrap();
+        let filters = ["FlateDecode", last].map(|f| Object::Name(f.into()));
+        let stream = Object::Stream {
+            dict: std::collections::HashMap::from([(
+                "Filter".to_string(),
+                Object::Array(filters.to_vec()),
+            )]),
+            data: encoder.finish().unwrap().into(),
+        };
+        assert_eq!(rich_text_within(&doc, &stream, &allowance), gives, "{last}");
+        assert!(!allowance.is_spent(), "{last}");
+        assert_eq!(rich_text_within(&doc, &stream, &allowance), None, "{last}");
+        assert!(allowance.is_spent(), "{last}");
+    }
+}

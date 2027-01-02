@@ -934,3 +934,56 @@ fn test_object_text_string_empty() {
         _ => panic!("expected String"),
     }
 }
+
+/// A filter and its parameters take only what they can hold from where they refer to: each
+/// filter has a copy of its own.
+#[test]
+fn test_what_is_no_filter_parameter_is_not_put_in_place() {
+    let at = |id| Object::Reference(ObjectRef::new(id, 0));
+    let dictionary = |entries: &[(&str, Object)]| {
+        let entries = entries
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone()));
+        Object::Dictionary(entries.collect())
+    };
+    let string = || Object::String(b"long".to_vec());
+    let stated = dictionary(&[
+        ("Predictor", at(6)),
+        ("Columns", at(7)),
+        ("K", string()),
+        ("JBIG2Globals", at(8)),
+        ("Other", Object::Integer(1)),
+    ]);
+    let stream = Object::Stream {
+        dict: HashMap::from([
+            ("Filter".to_string(), at(4)),
+            ("DecodeParms".to_string(), at(5)),
+            ("Other".to_string(), at(6)),
+        ]),
+        data: bytes::Bytes::new(),
+    };
+    let held = |at: ObjectRef| {
+        Some(std::sync::Arc::new(match at.id {
+            4 => Object::Array(vec![Object::Name("FlateDecode".to_string()), string()]),
+            5 => Object::Array(vec![stated.clone(), Object::Reference(ObjectRef::new(9, 0))]),
+            6 => Object::Integer(12),
+            9 => Object::Null,
+            _ => string(),
+        }))
+    };
+    let in_place = with_filters_in_place(&stream, &mut { held });
+    let parameters = dictionary(&[
+        ("Predictor", Object::Integer(12)),
+        ("Columns", at(7)),
+        ("JBIG2Globals", at(8)),
+    ]);
+    let expected = HashMap::from([
+        (
+            "Filter".to_string(),
+            Object::Array(vec![Object::Name("FlateDecode".to_string()), string()]),
+        ),
+        ("DecodeParms".to_string(), Object::Array(vec![parameters, Object::Null])),
+        ("Other".to_string(), at(6)),
+    ]);
+    assert_eq!(in_place.as_dict(), Some(&expected));
+}

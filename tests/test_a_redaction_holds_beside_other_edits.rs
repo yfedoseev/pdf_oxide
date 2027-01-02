@@ -244,9 +244,10 @@ fn test_an_annotation_is_found_wherever_its_rectangle_is_written() {
     }
 }
 
-/// Text after a removed show stays where it was: a show without a move
-/// begins where the one before it ends (§9.4.4), and `Td` starts from the
-/// line the text object is on (§9.4.2).
+/// Text after a removed show keeps its place: a show without a move begins where
+/// the one before it ends (§9.4.4), and `Td` starts from the line the text object is
+/// on (§9.4.2). On the line of the removed text it goes back to the edge of the
+/// region, here by the character spacing, as its distance would tell a width.
 #[test]
 fn test_text_beside_what_is_removed_stays_in_place() {
     let place = |pdf: Vec<u8>, word: &str| {
@@ -258,12 +259,12 @@ fn test_text_beside_what_is_removed_stays_in_place() {
             .unwrap_or_else(|| panic!("{word} in {text}"));
         (chars[at].bbox.x, chars[at].bbox.y)
     };
-    for (content, word) in [
-        ("[(Name )(SECRET)( tail)] TJ 0 -14 Td [(next)] TJ", "next"),
-        ("[(SECRET)] TJ [(tail)] TJ", "tail"),
-        ("(SECRET) Tj [(tail)] TJ", "tail"),
-        ("14 TL (SECRET) Tj T* [(next)] TJ", "next"),
-        ("14 TL 3 1 (SECRET) \" [(tail)] TJ", "tail"),
+    for (content, word, back) in [
+        ("[(Name )(SECRET)( tail)] TJ 0 -14 Td [(next)] TJ", "next", 0.0),
+        ("[(SECRET)] TJ [(tail)] TJ", "tail", 0.0),
+        ("(SECRET) Tj [(tail)] TJ", "tail", 0.0),
+        ("14 TL (SECRET) Tj T* [(next)] TJ", "next", 0.0),
+        ("14 TL 3 1 (SECRET) \" [(tail)] TJ", "tail", 0.99),
     ] {
         let page = format!("BT /F1 12 Tf 72 700 Td {content} ET");
         let pdf = file(&page, "", "", &[]);
@@ -289,7 +290,7 @@ fn test_text_beside_what_is_removed_stays_in_place() {
         assert!(!everything(saved.clone()).contains("SECRET"), "{content}");
         let after = place(saved, word);
         assert!(
-            (before.0 - after.0).abs() < 0.1 && (before.1 - after.1).abs() < 0.1,
+            (before.0 - back - after.0).abs() < 0.01 && (before.1 - after.1).abs() < 0.01,
             "{content}: {before:?} then {after:?}"
         );
     }

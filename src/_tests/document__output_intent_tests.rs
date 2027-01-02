@@ -64,3 +64,39 @@ fn test_reading_text_does_not_decode_the_output_intent_profile() {
     // The document still says it names one.
     assert!(doc.declares_cmyk_output_intent());
 }
+
+/// An output profile is tried once however many intents name it, and no more of them than
+/// a few: each is decoded whole to see whether it can be used.
+#[test]
+fn test_an_output_profile_is_tried_once_and_few_are() {
+    let tried = |named: &[usize]| {
+        let intents: String = named
+            .iter()
+            .map(|n| format!("<< /S /GTS_PDFX /DestOutputProfile {} 0 R >> ", n + 3))
+            .collect();
+        let mut pdf = format!(
+            "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R /OutputIntents [{intents}] >>\n\
+             endobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
+        );
+        for id in 3..23 {
+            let stream = "<< /N 4 /Length 4 >>\nstream\nnone\nendstream";
+            pdf.push_str(&format!("{id} 0 obj\n{stream}\nendobj\n"));
+        }
+        pdf.push_str("trailer\n<< /Size 23 /Root 1 0 R >>\n%%EOF\n");
+        let doc = crate::PdfDocument::from_bytes(pdf.into_bytes()).expect("open");
+        crate::extractors::warnings::drain_global_warnings();
+        let streams = doc.cmyk_output_intent_streams();
+        let labels: Vec<String> = streams.into_iter().map(|(label, _)| label).collect();
+        let warnings = crate::extractors::warnings::drain_global_warnings();
+        let said: Vec<String> = warnings.into_iter().map(|w| w.message).collect();
+        (labels, said)
+    };
+    let labels = |n: std::ops::Range<usize>| -> Vec<String> {
+        n.map(|id| format!("DestOutputProfile {id} 0 R")).collect()
+    };
+    assert_eq!(tried(&[0, 1, 0, 1, 1, 0]), (labels(3..5), Vec::new()));
+    assert_eq!(tried(&(0..8).collect::<Vec<_>>()), (labels(3..11), Vec::new()));
+    let said = "the document names more than 8 CMYK output profiles; the later ones are not tried";
+    let all: Vec<usize> = (0..20).collect();
+    assert_eq!(tried(&all), (labels(3..11), vec![said.to_string()]));
+}

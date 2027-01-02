@@ -341,3 +341,111 @@ fn test_decode_text_string_pdfdoc() {
     let result = PageLabelExtractor::decode_text_string(bytes);
     assert_eq!(result, Some("Hello".to_string()));
 }
+
+/// A document of 100 pages with these page labels, and `objects` from number 10.
+fn labelled(labels: &str, objects: &[String]) -> PdfDocument {
+    let mut pdf = String::from("%PDF-1.7\n");
+    let mut xref = String::from("xref\n");
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] >>".to_string();
+    let head = [
+        format!("<< /Type /Catalog /Pages 2 0 R /PageLabels {labels} >>"),
+        format!(
+            "<< /Type /Pages /Count 100 /Kids [{}] >>",
+            (200..300).map(|n| format!("{n} 0 R ")).collect::<String>()
+        ),
+    ];
+    let pages: Vec<String> = vec![page; 100];
+    let all = (1..)
+        .zip(&head)
+        .chain((10..).zip(objects))
+        .chain((200..).zip(&pages));
+    for (number, body) in all {
+        xref += &format!("{number} 1\n{:010} 00000 n \n", pdf.len());
+        pdf += &format!("{number} 0 obj\n{body}\nendobj\n");
+    }
+    let start = pdf.len();
+    pdf += &format!("{xref}trailer\n<< /Size 300 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n");
+    PdfDocument::from_bytes(pdf.into_bytes()).expect("open")
+}
+
+/// A prefix is kept for each range and written on each page (§12.4.2): what they
+/// come to is bounded, whether many ranges name one dictionary or one range has
+/// many pages.
+#[test]
+fn test_prefixes_that_come_to_more_than_may_be_held_are_refused() {
+    let label = |bytes: usize| vec![format!("<< /S /D /P ({}) >>", "p".repeat(bytes))];
+    let refused = "Invalid PDF: the prefixes of the page labels come to more than 1048576 bytes";
+
+    let ranges: String = (0..100).map(|page| format!("{page} 10 0 R ")).collect();
+    let shared = |bytes| {
+        PageLabelExtractor::extract(&labelled(&format!("<< /Nums [{ranges}] >>"), &label(bytes)))
+    };
+    assert_eq!(shared(MAX_LABEL_BYTES / 200).expect("labels").len(), 100);
+    assert_eq!(shared(MAX_LABEL_BYTES / 90).unwrap_err().to_string(), refused);
+
+    let on_every_page =
+        |bytes| PageLabelExtractor::extract(&labelled("<< /Nums [0 10 0 R] >>", &label(bytes)));
+    assert_eq!(on_every_page(MAX_LABEL_BYTES / 101).expect("labels").len(), 1);
+    assert_eq!(
+        on_every_page(MAX_LABEL_BYTES / 100)
+            .unwrap_err()
+            .to_string(),
+        refused
+    );
+}
+
+/// Nodes written inside each other are read where they are, without a copy of the
+/// object that holds them.
+#[test]
+fn test_nodes_nested_in_place_are_read_without_a_copy() {
+    let nested =
+        format!("{}<< /Nums [0 << /S /r >>] >>{}", "<< /Kids [ ".repeat(60), " ] >>".repeat(60));
+    let document = labelled(&nested, &[]);
+    crate::work::reset();
+    let ranges = PageLabelExtractor::extract(&document).expect("labels");
+    assert_eq!(PageLabelExtractor::get_all_labels(&ranges, 3), ["i", "ii", "iii"]);
+    assert_eq!(crate::work::count(crate::work::Work::ObjectCopies), 0);
+}
+
+/// The labels of all pages are those asked for one by one, in whatever order the
+/// ranges are given and where two begin on one page.
+#[test]
+fn test_all_labels_are_those_of_each_page() {
+    let range = |page, prefix: &str| PageLabelRange::new(page).with_prefix(prefix);
+    for ranges in [
+        vec![],
+        vec![range(2, "a")],
+        vec![range(0, "a"), range(3, "b"), range(3, "c"), range(5, "d")],
+        vec![range(3, "b"), range(0, "a")],
+    ] {
+        let one_by_one: Vec<String> = (0..7)
+            .map(|page| PageLabelExtractor::get_label(&ranges, page))
+            .collect();
+        assert_eq!(PageLabelExtractor::get_all_labels(&ranges, 7), one_by_one, "{ranges:?}");
+    }
+}
+
+/// A tree whose arrays of nodes are reached again through the nodes in them, by a cycle or
+/// twice at each level: each array is read once, where it is first reached.
+#[test]
+fn test_an_array_of_nodes_is_read_once() {
+    let read = |labels: &str, objects: &[String]| {
+        PageLabelExtractor::extract(&labelled(labels, objects))
+            .expect("labels")
+            .into_iter()
+            .map(|range| (range.start_page, range.style))
+            .collect::<Vec<_>>()
+    };
+    let twice = |id: usize| format!("[<< /Kids {id} 0 R >> << /Kids {id} 0 R >>]");
+    assert_eq!(read("<< /Kids 10 0 R >>", &[twice(10)]), []);
+    let mut levels: Vec<String> = (11..70).map(twice).collect();
+    levels.push("[<< /Nums 70 0 R >> << /Nums 70 0 R >>]".to_string());
+    levels.push("[0 << /S /r >> 4 << /S /D >>]".to_string());
+    assert_eq!(
+        read("<< /Kids 10 0 R >>", &levels),
+        [
+            (0, PageLabelStyle::RomanLower),
+            (4, PageLabelStyle::Decimal)
+        ]
+    );
+}

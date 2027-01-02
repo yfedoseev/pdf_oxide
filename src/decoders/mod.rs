@@ -317,11 +317,25 @@ pub(crate) fn decode_stream_chain_with_early_change(
     decode_chain_within(data, chain, early_change, flate::decompression_limit())
 }
 
+thread_local! {
+    static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many bytes the filters have decoded on this thread, in streams that
+/// then failed too: the difference over a read is what it cost.
+pub(crate) fn bytes_decoded() -> u64 {
+    DECODED.with(std::cell::Cell::get)
+}
+
+fn note_decoded(bytes: u64) {
+    DECODED.with(|total| total.set(total.get().saturating_add(bytes)));
+}
+
 /// The most filters one stream's `/Filter` may chain. ISO 32000-1:2008 §7.4
 /// sets no length; real streams name one or two (an ASCII armour before
 /// `FlateDecode`), and a fixed cap of 16, as other readers use, refuses a
 /// crafted chain before any of it runs.
-const MAX_FILTER_CHAIN: usize = 16;
+pub(crate) const MAX_FILTER_CHAIN: usize = 16;
 
 /// [`decode_stream_chain_with_early_change`] with the chain's output budget
 /// `limit`, in bytes.
@@ -350,11 +364,16 @@ fn decode_chain_within(
     // of no filters copies them, as its result.
     let mut current = std::borrow::Cow::Borrowed(data);
     for (i, (filter_name, params)) in chain.iter().enumerate() {
+        let before = bytes_decoded();
         current = std::borrow::Cow::Owned(if normalize_filter_name(filter_name)? == "LZWDecode" {
             lzw::decode_lzw(&current, early_change.get(i).copied().unwrap_or(true))?
         } else {
             create_decoder(filter_name)?.decode(&current)?
         });
+        // Flate counts what it inflates itself, a failed attempt included.
+        if bytes_decoded() == before {
+            note_decoded(current.len() as u64);
+        }
         if let Some(params) = params.as_ref().filter(|p| p.predictor != 1) {
             if matches!(normalize_filter_name(filter_name)?, "FlateDecode" | "LZWDecode") {
                 current = std::borrow::Cow::Owned(decode_predictor(&current, params)?);

@@ -145,3 +145,20 @@ fn no_regions_keeps_everything() {
     assert_eq!(out.runs.len(), 1);
     assert_eq!(out.runs[0].bytes, b"ok");
 }
+
+/// What falls into more runs than asked for is not whole, and says so.
+#[test]
+fn test_runs_past_the_limit_are_told() {
+    let r = region_at(0.0, 0.0, 10.0, 10.0);
+    let kept = Matrix::identity();
+    for (runs, is_cut) in [(2, false), (3, true)] {
+        let mut pruning = Pruning::new(&r, DEFAULT_EDGE_PADDING).at_most(2);
+        for _ in 0..runs {
+            pruning.keep(b"a", &kept);
+            pruning.remove((0, 1));
+        }
+        pruning.end();
+        assert_eq!(pruning.is_cut(), is_cut, "{runs} runs");
+        assert_eq!(pruning.finish().runs.len(), 2);
+    }
+}

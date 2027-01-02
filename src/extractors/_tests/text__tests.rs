@@ -266,6 +266,97 @@ fn test_glyphs_are_listed_only_for_runs_sharing_a_line() {
     assert!((2..=3).contains(&built), "{built} glyph lists for one shared line");
 }
 
+/// Runs drawn over one another past what is compared are kept, and it is said.
+#[test]
+fn test_runs_over_one_another_past_the_limit_are_kept_with_a_warning() {
+    let mut ex = TextExtractor::new();
+    // No two are the same, and each is compared with the glyphs of all before it.
+    ex.spans = (0..200)
+        .map(|k| run_at(&format!("01{k:08b}"), 0.0, 140.0))
+        .collect();
+    let _ = crate::extractors::warnings::drain_global_warnings();
+    ex.drop_runs_drawn_over_within(5_000);
+    let said: Vec<String> = crate::extractors::warnings::drain_global_warnings()
+        .into_iter()
+        .map(|w| w.message)
+        .collect();
+    assert_eq!(ex.spans.len(), 200);
+    assert_eq!(
+        said,
+        [
+            "too many runs of text are drawn in one place: after 5000 comparisons, runs drawn \
+          over others of the same glyphs are kept"
+        ]
+    );
+}
+
+/// One long run over another is compared glyph with glyph, not each with all.
+#[test]
+fn test_a_long_run_over_another_is_compared_in_linear_time() {
+    const GLYPHS_DRAWN_OVER: usize = 200_000;
+    let mut ex = TextExtractor::new();
+    let under = format!("x{}", "a".repeat(GLYPHS_DRAWN_OVER));
+    let over = "a".repeat(GLYPHS_DRAWN_OVER);
+    ex.spans = vec![
+        run_at(&under, 0.0, 5.0 * (GLYPHS_DRAWN_OVER + 1) as f32),
+        run_at(&over, 5.0, 5.0 * GLYPHS_DRAWN_OVER as f32),
+    ];
+    let started = crate::test_clock::thread_cpu();
+    ex.drop_runs_drawn_over_within(20 * GLYPHS_DRAWN_OVER);
+    let took = crate::test_clock::thread_cpu().saturating_sub(started);
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    let left: Vec<usize> = ex.spans.iter().map(|s| s.text.len()).collect();
+    assert_eq!(left, [GLYPHS_DRAWN_OVER + 1]);
+}
+
+/// The limit may be reached in the last run of all.
+#[test]
+fn test_a_last_run_kept_for_the_limit_is_reported() {
+    let mut ex = TextExtractor::new();
+    ex.spans = vec![
+        run_at("xaaaaaaaaaa", 0.0, 55.0),
+        run_at("aaaaaaaaaa", 5.0, 50.0),
+    ];
+    let _ = crate::extractors::warnings::drain_global_warnings();
+    ex.drop_runs_drawn_over_within(40);
+    let said: Vec<String> = crate::extractors::warnings::drain_global_warnings()
+        .into_iter()
+        .map(|w| w.message)
+        .collect();
+    assert_eq!(ex.spans.len(), 2);
+    assert_eq!(
+        said,
+        [
+            "too many runs of text are drawn in one place: after 40 comparisons, runs drawn over \
+          others of the same glyphs are kept"
+        ]
+    );
+}
+
+#[test]
+fn test_blank_runs_belong_to_the_clipped_runs_they_stand_between() {
+    let run = |text: &str, clipped: bool| TextSpan {
+        text: text.to_string(),
+        clipped,
+        ..Default::default()
+    };
+    let (blank, hidden, shown) = (run(" ", false), run("h", true), run("s", false));
+    let of = |runs: &[&TextSpan]| {
+        let runs: Vec<TextSpan> = runs.iter().map(|&run| run.clone()).collect();
+        white_space_between_clipped_runs(&runs)
+    };
+    assert_eq!(
+        of(&[&blank, &hidden, &blank, &blank, &hidden, &blank, &shown, &blank, &hidden, &blank]),
+        [false, false, true, true, false, false, false, false, false, false]
+    );
+    let mut many = vec![blank; 300_000];
+    many[0] = hidden;
+    let started = crate::test_clock::thread_cpu();
+    assert_eq!(white_space_between_clipped_runs(&many), vec![false; 300_000]);
+    let took = crate::test_clock::thread_cpu().saturating_sub(started);
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
 #[test]
 fn test_rejoin_rtl_pieces_reads_a_word_drawn_in_two_runs_whole() {
     let span = |t: &str| TextSpan {
@@ -1818,6 +1909,7 @@ fn test_split_boundary_merges_with_space() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "the".to_string(),
@@ -1863,6 +1955,7 @@ fn test_split_boundary_merges_with_space() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "General".to_string(),
@@ -1931,6 +2024,7 @@ fn test_merged_spans_keep_only_the_room_they_use() {
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: "the".to_string(),
@@ -2787,6 +2881,7 @@ fn snap_span(text: &str, x: f32, y: f32, w: f32, fs: f32, seq: usize) -> TextSpa
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: text.to_string(),
@@ -3623,6 +3718,7 @@ fn test_a_tf_repeating_the_name_and_size_selects_the_font_the_name_now_names() {
 fn test_the_tj_pre_pass_decodes_each_code_of_a_font_once() {
     let mut extractor = TextExtractor::new();
     extractor.extract_spans = true;
+    extractor.word_boundary_mode = WordBoundaryMode::Primary;
     let font = Arc::new(create_test_font());
     extractor.add_font_shared("F1".to_string(), Arc::clone(&font));
     extractor.select_font("F1".to_string(), 10.0).unwrap();
@@ -3661,6 +3757,7 @@ fn test_the_tj_pre_pass_decodes_each_code_of_a_font_once() {
 fn test_the_tj_pre_pass_memo_keeps_a_bounded_number_of_fonts() {
     let mut extractor = TextExtractor::new();
     extractor.extract_spans = true;
+    extractor.word_boundary_mode = WordBoundaryMode::Primary;
     for k in 0..(TextExtractor::TJ_PREPASS_MEMO_FONTS * 3) {
         let name = format!("F{k}");
         extractor.add_font_shared(name.clone(), Arc::new(create_test_font()));
@@ -4604,6 +4701,7 @@ fn test_deduplicate_overlapping_spans_geometric() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Hello".to_string(),
@@ -4644,6 +4742,7 @@ fn test_deduplicate_overlapping_spans_geometric() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Hello".to_string(),
@@ -4727,6 +4826,7 @@ fn test_deduplicate_spans_keeps_narrow_glyph_doublets() {
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: glyph.to_string(),
@@ -4800,6 +4900,7 @@ fn test_deduplicate_spans_still_collapses_stroke_fill_narrow_glyphs() {
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: "l".to_string(),
@@ -4869,6 +4970,7 @@ fn test_detect_span_columns_single_column() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: format!("Line {}", i),
@@ -5149,6 +5251,7 @@ fn test_merge_adjacent_spans_same_line() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Hello".to_string(),
@@ -5189,6 +5292,7 @@ fn test_merge_adjacent_spans_same_line() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "World".to_string(),
@@ -5270,6 +5374,7 @@ fn test_merge_adjacent_spans_not_across_a_subscript() {
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: text.to_string(),
@@ -5349,6 +5454,7 @@ fn test_merge_adjacent_spans_180_degree_runs_never_merge() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             mirrored: false,
             page_rotation_applied: 0,
@@ -5389,6 +5495,7 @@ fn test_merge_adjacent_spans_180_degree_runs_never_merge() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             mirrored: false,
             page_rotation_applied: 0,
@@ -5446,6 +5553,7 @@ fn test_merge_adjacent_spans_different_lines() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Hello".to_string(),
@@ -5486,6 +5594,7 @@ fn test_merge_adjacent_spans_different_lines() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "World".to_string(),
@@ -5545,6 +5654,7 @@ fn test_merge_adjacent_spans_column_boundary() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Left".to_string(),
@@ -5585,6 +5695,7 @@ fn test_merge_adjacent_spans_column_boundary() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Right".to_string(),
@@ -5670,6 +5781,7 @@ fn test_merge_whitespace_only_span() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Hello".to_string(),
@@ -5710,6 +5822,7 @@ fn test_merge_whitespace_only_span() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: " ".to_string(),
@@ -5750,6 +5863,7 @@ fn test_merge_whitespace_only_span() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "World".to_string(),
@@ -8304,6 +8418,7 @@ fn test_deduplicate_content_based() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Hello World".to_string(), // >= 5 chars
@@ -8344,6 +8459,7 @@ fn test_deduplicate_content_based() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Hello World".to_string(), // Same text, overlapping position
@@ -8394,6 +8510,7 @@ fn test_deduplicate_content_not_overlapping() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Hello World".to_string(),
@@ -8434,6 +8551,7 @@ fn test_deduplicate_content_not_overlapping() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Hello World".to_string(), // Same text but far apart
@@ -8689,6 +8807,7 @@ fn test_sort_spans_by_columns() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Right Col".to_string(),
@@ -8729,6 +8848,7 @@ fn test_sort_spans_by_columns() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Left Col".to_string(),
@@ -8902,6 +9022,7 @@ fn test_merge_prevents_double_space() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Hello ".to_string(), // ends with space
@@ -8942,6 +9063,7 @@ fn test_merge_prevents_double_space() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: " World".to_string(),                // starts with space
@@ -9154,7 +9276,7 @@ fn test_bdc_with_actual_text() {
         .unwrap();
 
     let actual = extractor.get_current_actual_text();
-    assert_eq!(actual, Some("fi".to_string()));
+    assert_eq!(actual.as_deref(), Some("fi"));
 }
 
 /// An ActualText replacement (§14.9.4) shown by `TJ` takes the extent of
@@ -9488,6 +9610,7 @@ fn test_sort_spans_single_column() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Line2".to_string(),
@@ -9528,6 +9651,7 @@ fn test_sort_spans_single_column() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Line1".to_string(),
@@ -10387,6 +10511,7 @@ fn test_merge_offset_semantic_space_suppression() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Hello".to_string(),
@@ -10427,6 +10552,7 @@ fn test_merge_offset_semantic_space_suppression() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: " ".to_string(), // offset_semantic space
@@ -10861,4 +10987,49 @@ fn test_a_run_is_judged_from_the_letter_its_accent_is_drawn_over() {
     for (run, judged) in &cases {
         assert_eq!(from_the_accented_letter(run), *judged, "{:?}", run.text);
     }
+}
+
+/// The gap between two strings of a `TJ` is one word gap however many numbers make it, as
+/// runs and as characters; one after a space adds none.
+#[test]
+fn test_a_gap_of_many_numbers_is_one_space() {
+    let read = |array: &str| {
+        let content = format!("BT /F1 12 Tf 100 700 Td [{array}] TJ ET");
+        let extractor = || {
+            let mut extractor = TextExtractor::new();
+            extractor.add_font("F1".to_string(), create_test_font());
+            extractor
+        };
+        let spans = extractor().extract_text_spans(content.as_bytes()).unwrap();
+        let texts: Vec<String> = spans.into_iter().map(|span| span.text).collect();
+        let characters = extractor().extract(content.as_bytes()).unwrap();
+        (texts.concat(), characters.iter().map(|c| c.char).collect::<String>())
+    };
+    let both = |text: &str| (text.to_string(), text.to_string());
+    assert_eq!(read("(Hi) -400 (you)"), both("Hi you"));
+    assert_eq!(read(&format!("(Hi) {} (you)", "-400 ".repeat(50))), both("Hi you"));
+    assert_eq!(read("(Hi ) -400 -400 (you)"), both("Hi you"));
+}
+
+/// The characters of a `TJ` are kept one by one only for the mode that reads them, and of
+/// one array only so many.
+#[test]
+fn test_the_characters_of_an_array_are_kept_up_to_a_limit() {
+    let kept = |mode, length: usize| {
+        let mut extractor = TextExtractor::new();
+        extractor.extract_spans = true;
+        extractor.word_boundary_mode = mode;
+        extractor.add_font("F1".to_string(), create_test_font());
+        extractor.select_font("F1".to_string(), 10.0).unwrap();
+        let array = [
+            TextElement::String(vec![b'a'; length]),
+            TextElement::String(b"b".to_vec()),
+        ];
+        extractor.process_tj_array_tiebreaker(&array).unwrap();
+        extractor.tj_character_array.capacity()
+    };
+    let limit = TextExtractor::MAX_TRACKED_TJ_BYTES;
+    assert_eq!(kept(WordBoundaryMode::Tiebreaker, 100), 0);
+    assert!(kept(WordBoundaryMode::Primary, 100) >= 101);
+    assert_eq!(kept(WordBoundaryMode::Primary, limit + 1), 0);
 }

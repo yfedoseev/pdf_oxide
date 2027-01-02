@@ -8,6 +8,7 @@
 //! PDF Spec: ISO 32000-1:2008, Section 14.7-14.8 (Logical Structure and Tagged PDF)
 
 use crate::document::PdfDocument;
+use crate::editor::SourceRun;
 use crate::elements::{ContentElement, StructureElement};
 use crate::error::Result;
 use crate::geometry::Rect;
@@ -46,6 +47,14 @@ impl HierarchicalExtractor {
         document: &PdfDocument,
         page_index: usize,
     ) -> Result<Option<StructureElement>> {
+        Ok(Some(Self::page_with_runs(document, page_index)?.0))
+    }
+
+    /// [`Self::extract_page`], with how each child's box lies in user space.
+    pub(crate) fn page_with_runs(
+        document: &PdfDocument,
+        page_index: usize,
+    ) -> Result<(StructureElement, Vec<SourceRun>)> {
         // Validate page index
         let page_count = document.page_count()?;
         if page_index >= page_count {
@@ -64,7 +73,7 @@ impl HierarchicalExtractor {
         // extracted text for richer semantic structure.
         //
         // Use synthetic structure which extracts actual text from the page
-        Self::generate_synthetic_structure(document, page_index)
+        Self::synthetic_structure_with_runs(document, page_index)
     }
 
     /// Generate synthetic hierarchical structure for untagged PDFs.
@@ -87,6 +96,13 @@ impl HierarchicalExtractor {
         document: &PdfDocument,
         page_index: usize,
     ) -> Result<Option<StructureElement>> {
+        Ok(Some(Self::synthetic_structure_with_runs(document, page_index)?.0))
+    }
+
+    fn synthetic_structure_with_runs(
+        document: &PdfDocument,
+        page_index: usize,
+    ) -> Result<(StructureElement, Vec<SourceRun>)> {
         use crate::elements::{ContentElement, TextContent};
 
         // Extract text spans from the page
@@ -100,6 +116,10 @@ impl HierarchicalExtractor {
             },
             Err(e) => return Err(e),
         };
+
+        let (llx, lly, urx, ury) = document.get_page_media_box(page_index).unwrap_or_default();
+        let media_box = Rect::new(llx, lly, urx - llx, ury - lly);
+        let runs = SourceRun::of_page(document, page_index, &text_spans, media_box)?;
 
         // Convert TextSpan to ContentElement::Text
         let children: Vec<ContentElement> = text_spans
@@ -129,14 +149,15 @@ impl HierarchicalExtractor {
             Rect::new(min_x, min_y, max_x - min_x, max_y - min_y)
         };
 
-        Ok(Some(StructureElement {
+        let structure = StructureElement {
             structure_type: "Document".to_string(),
             bbox,
             children,
             reading_order: Some(0),
             alt_text: None,
             language: None,
-        }))
+        };
+        Ok((structure, runs))
     }
 
     /// Extract MCID (Marked Content ID) to content mapping for a page.

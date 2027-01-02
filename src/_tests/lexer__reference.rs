@@ -1,11 +1,10 @@
 use super::*;
-use nom::{
-    character::complete::{digit1, one_of},
-    combinator::opt,
-};
+use nom::{bytes::complete::take_while, character::complete::digit1, combinator::opt};
 
 pub(super) fn parse_number(input: &[u8]) -> IResult<&[u8], Token<'_>> {
-    let (input, sign) = opt(one_of("+-")).parse(input)?;
+    let (input, signs) = take_while(|b| matches!(b, b'+' | b'-')).parse(input)?;
+    // The last of several signs counts.
+    let sign = signs.last().map(|&b| char::from(b));
     let (input, int_part) = opt(digit1).parse(input)?;
     let (input, frac_part) = opt(preceded(char('.'), opt(digit1))).parse(input)?;
     if int_part.is_none() && frac_part.is_none() {

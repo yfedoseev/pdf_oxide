@@ -891,6 +891,7 @@ fn make_text_span(text: &str, mcid: Option<u32>) -> crate::model::TextSpan {
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: text.to_string(),
@@ -1264,6 +1265,7 @@ fn test_extract_cell_adjacent_mcid_spans_no_space() {
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: String::new(),
@@ -1354,6 +1356,7 @@ fn test_extract_cell_multiline_mcid_spans_have_space() {
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: String::new(),
@@ -1443,6 +1446,7 @@ fn test_extract_cell_spans_carry_bold_italic_and_spacing() {
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: String::new(),
@@ -1541,6 +1545,7 @@ fn test_extract_cell_spans_carry_rotation_degrees() {
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         mirrored: false,
         page_rotation_applied: 0,
@@ -1624,6 +1629,7 @@ fn test_extract_cell_cjk_fullwidth_gap_suppresses_space() {
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: String::new(),
@@ -1722,6 +1728,7 @@ fn test_extract_cell_latin_gap_inserts_space() {
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: String::new(),
@@ -1783,4 +1790,56 @@ fn test_extract_cell_latin_gap_inserts_space() {
         "Latin→Latin with gap > 0.15em should insert a space: got '{}'",
         result.rows[0].cells[0].text
     );
+}
+
+/// The texts of the cells of `tables`, all of one page whose sequences read "[0]", "[1]" and
+/// so on.
+fn cells_of(tables: &[StructElem], sequences: u32) -> Vec<Vec<String>> {
+    let blocks: Vec<TextBlock> = (0..sequences)
+        .map(|mcid| block_with(mcid, &format!("[{mcid}]"), 30.0 * mcid as f32))
+        .collect();
+    let mut text = CellText::of(&blocks);
+    let of_table = |table| {
+        let table = extract_table_of(table, &mut text, Some(0)).expect("a table");
+        let rows = table.rows.into_iter().flat_map(|row| row.cells);
+        rows.map(|cell| cell.text).collect()
+    };
+    tables.iter().map(of_table).collect()
+}
+
+/// A sequence is the content of one structure element (§14.7.4.2): the first cell that names
+/// it has its text, once, and each table around the cell has it as well.
+#[test]
+fn test_a_sequence_named_by_several_cells_is_the_text_of_the_first() {
+    let mut table = make_table_elem(0, &[0, 1, 0, 2, 1]);
+    let StructChild::StructElem(row) = &mut table.children[0] else {
+        panic!("a row")
+    };
+    let StructChild::StructElem(cell) = &mut row.children[3] else {
+        panic!("a cell")
+    };
+    let again = cell.children[0].clone();
+    cell.children.extend([again.clone(), again]);
+    assert_eq!(cells_of(&[table], 3), [["[0]", "[1]", "", "[2]", ""]]);
+
+    let inner = make_table_elem(0, &[0, 1]);
+    let mut cell = StructElem::new(StructType::TD);
+    cell.add_child(StructChild::StructElem(Box::new(inner.clone())));
+    let mut row = StructElem::new(StructType::TR);
+    row.add_child(StructChild::StructElem(Box::new(cell)));
+    let mut outer = StructElem::new(StructType::Table);
+    outer.add_child(StructChild::StructElem(Box::new(row)));
+    assert_eq!(cells_of(&[outer, inner], 2), [vec!["[0] [1]"], vec!["[0]", "[1]"]]);
+}
+
+/// Any number of tables that name the same sequences have their text no more often than
+/// tables may stand in one another.
+#[test]
+fn test_tables_that_name_the_same_sequences_have_their_text_a_few_times() {
+    let tables = vec![make_table_elem(0, &[0, 1]); 1000];
+    let cells = cells_of(&tables, 2);
+    for (place, cells) in cells.iter().enumerate() {
+        let expected = if place < 16 { ["[0]", "[1]"] } else { ["", ""] };
+        assert_eq!(*cells, expected, "table {place}");
+    }
 }

@@ -79,23 +79,19 @@ fn test_tables_are_prefix_free() {
 }
 
 fn p(params: CcittParams, bits: &str) -> Result<CcittDecoded> {
-    // Pack an MSB-first bit string into bytes (zero-padded to a byte).
-    let mut bytes = Vec::new();
-    let mut acc = 0u8;
-    let mut n = 0u8;
-    for ch in bits.chars().filter(|c| *c == '0' || *c == '1') {
-        acc = (acc << 1) | (ch == '1') as u8;
-        n += 1;
-        if n == 8 {
-            bytes.push(acc);
-            acc = 0;
-            n = 0;
-        }
-    }
-    if n > 0 {
-        bytes.push(acc << (8 - n));
-    }
-    decode(&bytes, &params)
+    decode(&pack(bits), &params)
+}
+
+/// The bytes of a code written in `0` and `1`.
+fn pack(bits: &str) -> Vec<u8> {
+    let bits: Vec<u8> = bits.bytes().filter(|b| *b != b' ').collect();
+    bits.chunks(8)
+        .map(|byte| {
+            byte.iter()
+                .enumerate()
+                .fold(0, |packed, (i, bit)| packed | ((bit - b'0') << (7 - i)))
+        })
+        .collect()
 }
 
 /// A `/Columns` past the decoder's `u16` row geometry is refused, not
@@ -443,4 +439,83 @@ fn test_g3_1d_matches_g4_for_same_image() {
 fn test_packed_output_buffer_rejects_size_overflow() {
     let result = packed_output_buffer(usize::MAX, Some(2));
     assert!(matches!(result, Err(Error::Decode(message)) if message.contains("size overflow")));
+}
+
+/// A run of no length leaves a row where it is. A row takes no more of them than
+/// its width could need, and the rows after it are read from where it ends.
+#[test]
+fn test_a_row_of_runs_of_no_length_ends() {
+    // White 0 and black 0, of 18 bits, and nothing else.
+    let bits = "00110101 0000110111 ".repeat(4 * 1_000_000);
+    let data = pack(&bits);
+    for k in [0, 4, -1] {
+        let params = CcittParams {
+            k,
+            columns: 8,
+            rows: Some(2),
+            ..Default::default()
+        };
+        let mut row = Vec::new();
+        let started = crate::test_clock::thread_cpu();
+        let _ = decode_row_g3_1d(&mut BitReader::new(&data), 8, &mut row);
+        assert_eq!(row.len(), 19);
+        let _ = decode(&data, &params);
+        let taken = crate::test_clock::thread_cpu().saturating_sub(started);
+        assert!(taken < std::time::Duration::from_secs(2), "{k}: {taken:?}");
+    }
+
+    // Horizontal mode with two such runs, over and over.
+    let data = pack(&"001 00110101 0000110111 ".repeat(1_000_000));
+    let mut row = Vec::new();
+    let _ = decode_row_g4(&mut BitReader::new(&data), &[], 8, &mut row);
+    assert_eq!(row.len(), 20);
+}
+
+/// The tables give for each window what its first matching code in the list does.
+#[test]
+fn test_the_run_tables_agree_with_their_code_lists() {
+    for (lookup, codes) in [(&WHITE_LOOKUP, WHITE_CODES), (&BLACK_LOOKUP, BLACK_CODES)] {
+        for window in 0..1u16 << MAX_RUN_CODE_BITS {
+            let begins =
+                |&&(len, code, _): &&(u8, u16, u16)| window >> (MAX_RUN_CODE_BITS - len) == code;
+            let listed = codes.iter().find(begins);
+            let listed = listed.map_or((0, 0), |&(len, _, run)| (len, run));
+            assert_eq!(lookup[usize::from(window)], listed, "{window:013b}");
+        }
+    }
+}
+
+/// Up to sixteen bits are read from any place, and none where fewer are left.
+#[test]
+fn test_bits_are_peeked_at_any_place() {
+    let data = [0xA5, 0x3C, 0xF0, 0x0F, 0x96];
+    let all = data
+        .iter()
+        .fold(0u64, |bits, &byte| bits << 8 | u64::from(byte));
+    for start in 0..=40 {
+        let mut reader = BitReader::new(&data);
+        reader.bit = start;
+        for length in 1..=16u8 {
+            let n = usize::from(length);
+            let expected = (start + n <= 40).then(|| all >> (40 - start - n) & ((1 << n) - 1));
+            assert_eq!(reader.peek(length).map(u64::from), expected, "{n} at {start}");
+        }
+    }
+}
+
+/// A code is read up to the last bit of the data, and one the end cuts short is not.
+#[test]
+fn test_runs_are_read_to_the_end_of_the_data() {
+    // Black 1216 and black 2, with one bit left.
+    let data = pack("0000001110111 11 0");
+    let mut reader = BitReader::new(&data);
+    assert_eq!(read_run(&mut reader, false), Some(1218));
+    assert_eq!(reader.remaining(), 1);
+    // The first eight of the eleven bits of 1792.
+    let data = pack("00000001");
+    for white in [true, false] {
+        let mut reader = BitReader::new(&data);
+        assert_eq!(read_run(&mut reader, white), None);
+        assert_eq!(reader.bit, 0);
+    }
 }

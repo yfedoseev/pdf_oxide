@@ -105,8 +105,8 @@ fn simple_page(subtype: &str, missing_width: &str) -> Vec<u8> {
 
 const REFUSED: &str = "Unsupported feature: some text is in a font from which its place cannot be \
                        told: a composite font that is not read by Identity-H or whose descendant \
-                       font cannot be read, a font that is missing or of an unknown type, or a \
-                       Type 3 font that does not say how far its glyphs reach; redaction is \
+                       font cannot be read, a font that is missing, of an unknown type or has \
+                       a name of more than 4,096 bytes, or a Type 3 font that does not say how far its glyphs reach; redaction is \
                        refused rather than risk leaving text";
 
 /// The text left after a redaction of the third and the fourth letter, 120 to 140 points from the

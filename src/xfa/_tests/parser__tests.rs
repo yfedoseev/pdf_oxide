@@ -294,3 +294,77 @@ fn test_a_name_means_the_smallest_binding_that_ends_in_it() {
     assert_eq!(by_name["y[0]"].1, "of a[0].b.y[0]");
     assert_eq!(by_name["b.y[0]"].1, "of a[0].b.y[0]");
 }
+
+/// An element with very many attributes is read in time that grows with their
+/// number, not with its square.
+#[test]
+fn test_very_many_attributes_are_read_once() {
+    let many: String = (0..60_000).map(|i| format!(" a{i}=\"\"")).collect();
+    let started = crate::test_clock::thread_cpu();
+    let template = format!(
+        "<template><subform name=\"form\"><field{many} name=\"last\"/></subform></template>"
+    );
+    let mut parser = XfaParser::new();
+    parser.parse_template(&template).expect("template");
+    let names: Vec<&str> = parser.form.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["last"]);
+    let taken = crate::test_clock::thread_cpu().saturating_sub(started);
+    assert!(taken < std::time::Duration::from_secs(5), "{taken:?}");
+}
+
+/// A field or a choice of a few bytes is a hundred times that in memory, and more once it
+/// is converted: a form has as many as it can hold, and no more.
+#[test]
+fn test_a_form_has_no_more_fields_and_choices_than_it_can_hold() {
+    let fields = MAX_FORM_BYTES / BYTES_OF_A_FIELD;
+    let choices = MAX_FORM_BYTES / BYTES_OF_A_CHOICE;
+    let read = |template: String| match XfaParser::new().parse(template.as_bytes()) {
+        Ok(form) => Ok((form.fields.len(), form.fields.iter().map(|f| f.options.len()).sum())),
+        Err(error) => Err(error.to_string()),
+    };
+    let too_many = "Invalid PDF: the XFA form has too many fields and choices".to_string();
+    for field in ["<field/>", "<exclGroup/>"] {
+        let form = |count| format!("<template>{}</template>", field.repeat(count));
+        assert_eq!(read(form(fields)), Ok((fields, 0)));
+        assert_eq!(read(form(fields + 1)), Err(too_many.clone()));
+    }
+    let list = |count| {
+        let items = "<text/>".repeat(count);
+        format!("<template><field><items>{items}</items></field></template>")
+    };
+    let beside_the_field = choices - BYTES_OF_A_FIELD / BYTES_OF_A_CHOICE;
+    assert_eq!(read(list(beside_the_field)), Ok((1, beside_the_field)));
+    assert_eq!(read(list(beside_the_field + 1)), Err(too_many.clone()));
+
+    // Those of several template packets together, and anew for the next form.
+    let packet = |count| {
+        let fields = "<field/>".repeat(count);
+        ("template".to_string(), format!("<template>{fields}</template>").into_bytes())
+    };
+    let mut parser = XfaParser::new();
+    let mut read = |packets: &[(String, Vec<u8>)]| match parser.parse_packets(packets) {
+        Ok(form) => Ok(form.fields.len()),
+        Err(error) => Err(error.to_string()),
+    };
+    assert_eq!(read(&[packet(fields - 1), packet(1)]), Ok(fields));
+    assert_eq!(read(&[packet(fields)]), Ok(fields));
+    assert_eq!(read(&[packet(fields), packet(1)]), Err(too_many));
+}
+
+/// The packets are bounded together, as they are held: a byte that is no UTF-8 takes three.
+#[test]
+fn test_packets_are_bounded_together() {
+    let too_large = "Invalid PDF: the packets of the XFA form have more than 64 MB";
+    let packet = |bytes: usize| ("config".to_string(), vec![b' '; bytes]);
+    let read = |packets: &[(String, Vec<u8>)]| XfaParser::new().parse_packets(packets);
+    assert!(read(&[packet(MAX_PACKET_BYTES / 2), packet(MAX_PACKET_BYTES / 2)]).is_ok());
+    let refused = read(&[
+        packet(MAX_PACKET_BYTES / 2),
+        packet(MAX_PACKET_BYTES / 2 + 1),
+    ]);
+    assert_eq!(refused.unwrap_err().to_string(), too_large);
+    let refused = XfaParser::new().parse(&vec![0xFF; MAX_PACKET_BYTES / 3 + 1]);
+    assert_eq!(refused.unwrap_err().to_string(), too_large);
+    let whole = XfaParser::new().parse(&vec![b' '; MAX_PACKET_BYTES]);
+    assert_eq!(whole.unwrap().template_xml.map(|xml| xml.len()), Some(MAX_PACKET_BYTES));
+}

@@ -16,8 +16,11 @@
 
 pub mod classify;
 pub mod engine;
+pub(crate) mod font_measures;
 pub mod font_scrub;
 pub mod image_prune;
+mod known_place;
+mod line_shift;
 pub mod options;
 pub mod overlay;
 mod painted_path;
@@ -27,11 +30,13 @@ pub mod sanitize;
 pub mod serialize;
 pub mod text_engine;
 pub mod text_prune;
+mod unused_state;
 
 pub use classify::Classification;
 pub(crate) use engine::{covered, redact_content, RedactedContent, TouchedMarks};
 pub use engine::{redact_content_stream, FontInfoMetrics, PaintResources};
 pub use options::{OcgPolicy, RedactionOptions, RedactionReport};
+pub(crate) use region::RegionLooks;
 pub use region::{RedactionRegion, RegionSet, DEFAULT_EDGE_PADDING};
 pub use sanitize::{sanitize_catalog, sanitize_page, CatalogScrub, PageScrub, SanitizeCounts};
 pub use text_engine::XObjectPlacement;

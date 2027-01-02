@@ -13,6 +13,7 @@
 
 use crate::error::Result;
 use crate::geometry::{Point, Rect};
+use crate::layout::first_box_at::{first_box_at, Sides};
 use crate::layout::TextSpan;
 use crate::pipeline::{OrderedTextSpan, ReadingOrderInfo};
 
@@ -87,9 +88,10 @@ impl ReadingOrderStrategy for ArticleThreadStrategy {
         // centre; spans matching no bead are left for the geometric fallback.
         let mut per_bead: Vec<Vec<usize>> = vec![Vec::new(); beads.len()];
         let mut leftover: Vec<usize> = Vec::new();
-        for (i, span) in spans.iter().enumerate() {
-            let c = span_center(span);
-            match beads.iter().position(|r| r.contains_point(&c)) {
+        let centres: Vec<(f32, f32)> = spans.iter().map(span_center).map(|c| (c.x, c.y)).collect();
+        let sides: Vec<Sides> = beads.iter().map(Sides::of).collect();
+        for (i, bead) in first_box_at(&centres, &sides).into_iter().enumerate() {
+            match bead {
                 Some(b) => per_bead[b].push(i),
                 None => leftover.push(i),
             }

@@ -356,7 +356,7 @@ fn parse_jpeg_header(data: &[u8]) -> Result<(u32, u32, ColorSpace), ImageError> 
                 | 0xCE
                 | 0xCF
         ) {
-            if pos + 7 > data.len() {
+            if pos + 8 > data.len() {
                 return Err(ImageError::InvalidData("Truncated JPEG header".to_string()));
             }
 

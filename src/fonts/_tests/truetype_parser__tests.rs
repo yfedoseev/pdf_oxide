@@ -619,3 +619,71 @@ fn test_tounicode_entries_are_ordered_by_gid_then_code_point() {
     sorted.sort_unstable();
     assert_eq!(entries, sorted, "entries must be ordered by (GID, code point): {entries:?}");
 }
+
+/// A font of these tables.
+fn sfnt(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut font = vec![0, 1, 0, 0, 0, tables.len() as u8, 0, 0, 0, 0, 0, 0];
+    let mut offset = 12 + 16 * tables.len();
+    for (tag, data) in tables {
+        font.extend_from_slice(&tag[..]);
+        font.extend_from_slice(&[0; 4]);
+        font.extend_from_slice(&(offset as u32).to_be_bytes());
+        font.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += data.len().next_multiple_of(4);
+    }
+    for (_, data) in tables {
+        font.extend_from_slice(data);
+        font.resize(font.len().next_multiple_of(4), 0);
+    }
+    font
+}
+
+/// The widths of a variable font are those of its default instance, which the
+/// `hmtx` table has. This one's variation table names a region with 64 axes very
+/// many times for each glyph, and all of it changes nothing.
+#[test]
+fn test_the_widths_of_a_variable_font_are_read_from_its_metrics() {
+    const GLYPHS: u16 = 20_000;
+    const REGIONS: u16 = 20_000;
+    let words = |words: &[u16]| -> Vec<u8> { words.iter().flat_map(|w| w.to_be_bytes()).collect() };
+    let axis = [b"wght".to_vec(), words(&[0, 0, 0, 0, 1, 0, 0, 256])].concat();
+    let fvar = [
+        words(&[1, 0, 16, 2, 64, 20, 0, 4 + 4 * 64]),
+        axis.repeat(64),
+    ]
+    .concat();
+    let regions = [words(&[64, 1]), vec![0; 6 * 64]].concat();
+    let store = [
+        words(&[1, 0, 12, 1, 0, 12 + regions.len() as u16]),
+        regions,
+        words(&[1, 0, REGIONS]),
+        vec![0; 3 * usize::from(REGIONS)],
+    ]
+    .concat();
+    let hvar = [
+        words(&[1, 0, 0, 20]),
+        (20 + store.len() as u32).to_be_bytes().to_vec(),
+        vec![0; 8],
+        store,
+        vec![0, 0, 0, 1, 0],
+    ]
+    .concat();
+    let mut head = vec![0; 54];
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    let mut hhea = vec![0; 36];
+    hhea[35] = 2;
+    let font = sfnt(&[
+        (b"HVAR", hvar),
+        (b"cmap", words(&[0, 1, 0, 3, 0, 12, 6, 12, 0, 65, 1, 1])),
+        (b"fvar", fvar),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", words(&[700, 0, 500, 0])),
+        (b"maxp", words(&[0, 0x5000, GLYPHS])),
+    ]);
+    let started = crate::test_clock::thread_cpu();
+    let font = TrueTypeFont::parse(&font).expect("the font");
+    let taken = crate::test_clock::thread_cpu().saturating_sub(started);
+    assert_eq!([0, 1, GLYPHS - 1].map(|glyph| font.glyph_width(glyph)), [700, 500, 500]);
+    assert!(taken < std::time::Duration::from_secs(5), "{taken:?}");
+}

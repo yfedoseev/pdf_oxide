@@ -245,6 +245,9 @@ pub(crate) struct CompactSpans {
     fonts: Box<[Box<str>]>,
     styles: Box<[Style]>,
     floats: Floats,
+    /// The boxes past the pen of the few runs that have some, each with the
+    /// number of its run, in order.
+    past_pen: Box<[(u32, Rect)]>,
 }
 
 impl CompactSpans {
@@ -266,10 +269,11 @@ impl CompactSpans {
         let mut font_of = std::collections::HashMap::<Box<str>, u32>::new();
         let mut last_font: Option<u32> = None;
         let mut styles: Vec<Style> = Vec::new();
+        let mut all_past_pen: Vec<(u32, Rect)> = Vec::new();
         // A list of its own: collected from `spans`, the runs would stay in the
         // buffer the worker thread allocated.
         let mut runs: Vec<Run> = Vec::with_capacity(spans.len());
-        runs.extend(spans.into_iter().map(|span| {
+        runs.extend(spans.into_iter().zip(0u32..).map(|(span, number)| {
             // Every field by name: a new one does not compile until it is
             // kept here.
             let TextSpan {
@@ -302,6 +306,7 @@ impl CompactSpans {
                 text_rise,
                 snap_shift,
                 drawn_parts,
+                past_pen,
                 rtl_draw_logical,
                 visual_order,
                 mirrored,
@@ -313,6 +318,7 @@ impl CompactSpans {
                 font_key,
             } = span;
             text.push_str(&run_text);
+            all_past_pen.extend(past_pen.into_iter().map(|glyph| (number, glyph)));
             floats.extend_from_slice(&char_widths);
             floats.extend_from_slice(&char_x_offsets);
             for part in &drawn_parts {
@@ -396,15 +402,18 @@ impl CompactSpans {
             fonts: fonts.into_boxed_slice(),
             styles: styles.into_boxed_slice(),
             floats: Floats::of(floats),
+            past_pen: all_past_pen.into_boxed_slice(),
         })
     }
 
     /// The spans again, each field as it went in.
     pub(crate) fn into_spans(self) -> Vec<TextSpan> {
         let (mut text_at, mut float_at) = (0usize, 0usize);
+        let mut all_past_pen = self.past_pen.iter().peekable();
         Vec::from(self.runs)
             .into_iter()
-            .map(|run| {
+            .zip(0u32..)
+            .map(|(run, number)| {
                 let Run {
                     text_bytes,
                     style,
@@ -467,6 +476,10 @@ impl CompactSpans {
                     })
                     .collect();
                 float_at = drawn_end;
+                let of_run = || all_past_pen.next_if(|(of, _)| *of == number);
+                let past_pen = std::iter::from_fn(of_run)
+                    .map(|(_, glyph)| *glyph)
+                    .collect();
                 TextSpan {
                     text,
                     bbox,
@@ -497,6 +510,7 @@ impl CompactSpans {
                     text_rise,
                     snap_shift,
                     drawn_parts,
+                    past_pen,
                     rtl_draw_logical,
                     visual_order,
                     mirrored,
@@ -517,6 +531,7 @@ impl CompactSpans {
             + self.text.len()
             + self.floats.bytes()
             + self.styles.len() * std::mem::size_of::<Style>()
+            + std::mem::size_of_val(&*self.past_pen)
             + self
                 .fonts
                 .iter()

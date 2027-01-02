@@ -413,26 +413,12 @@ fn assemble_signature_update(
     // previous cross-reference offset and trailer come from the parsed
     // document, not from a scan of the file's last few kilobytes (§7.5.6).
     let doc = crate::document::PdfDocument::from_bytes(pdf_data.to_vec())?;
-    let prev_startxref = super::incremental::previous_xref_offset(pdf_data)?;
-    let sig_num = doc
-        .trailer()
-        .as_dict()
-        .and_then(|t| t.get("Size"))
-        .and_then(|s| s.as_integer())
-        .and_then(|s| u64::try_from(s).ok())
-        .ok_or_else(|| Error::InvalidPdf("the trailer has no /Size".into()))?;
-    let field_num = sig_num + 1;
-    let (sig_id, field_id) = match (u32::try_from(sig_num), u32::try_from(field_num)) {
-        (Ok(s), Ok(f)) => (s, f),
-        _ => {
-            return Err(Error::InvalidPdf(format!(
-                "trailer /Size {sig_num} leaves no object number for the signature"
-            )))
-        },
-    };
+    let revision = super::incremental::Revision::of(&doc, pdf_data)?;
+    let numbers = revision.unused_numbers(2)?;
+    let (sig_id, field_id) = (numbers[0], numbers[1]);
 
     let plan = resolve_plan(&doc)?;
-    let dict_text = build_dict(sig_num, &plan)?;
+    let dict_text = build_dict(u64::from(sig_id), &plan)?;
     let contents_in_dict = find_contents_offset_in_text(dict_text.as_bytes())
         .ok_or_else(|| Error::InvalidPdf("cannot find /Contents in built sig dict".into()))?;
 
@@ -443,7 +429,12 @@ fn assemble_signature_update(
             .map(|(r, obj)| Ok((r, serializer.try_serialize_indirect(r.id, r.gen, &obj)?)))
             .collect::<Result<_>>()?;
 
-    let sig_dict_start = pdf_data.len();
+    // The last line of a file holds only `%%EOF` (§7.5.5).
+    let line_end: &[u8] = match pdf_data.last() {
+        Some(b'\n' | b'\r') | None => b"",
+        Some(_) => b"\n",
+    };
+    let sig_dict_start = pdf_data.len() + line_end.len();
     let mut entries: Vec<(u32, u16, usize)> = vec![(sig_id, 0, sig_dict_start)];
     let mut at = sig_dict_start + dict_text.len();
     for (r, bytes) in &others {
@@ -453,17 +444,17 @@ fn assemble_signature_update(
     let xref_start = at;
     entries.sort_by_key(|&(id, ..)| id);
     let mut xref_section = String::from("xref\n");
-    for (id, gen, offset) in &entries {
-        xref_section.push_str(&format!("{id} 1\n{offset:010} {gen:05} n \r\n"));
+    for &(id, gen, position) in &entries {
+        xref_section.push_str(&format!("{id} 1\n{}", revision.entry(position, gen)));
     }
 
     let trailer_section = format!(
         "trailer\n<< /Size {} /Prev {}{} >>\n",
-        field_num + 1,
-        prev_startxref,
+        field_id + 1,
+        revision.previous_section(),
         super::incremental::carried_trailer_entries(&doc)?,
     );
-    let startxref_section = format!("startxref\n{}\n%%EOF\n", xref_start);
+    let startxref_section = format!("startxref\n{}\n%%EOF\n", revision.section_offset(xref_start));
 
     let total_len =
         xref_start + xref_section.len() + trailer_section.len() + startxref_section.len();
@@ -478,6 +469,7 @@ fn assemble_signature_update(
 
     let mut output = Vec::with_capacity(total_len);
     output.extend_from_slice(pdf_data);
+    output.extend_from_slice(line_end);
     output.extend_from_slice(patch_byterange(dict_text, &byte_range).as_bytes());
     for (_, bytes) in &others {
         output.extend_from_slice(bytes);
@@ -486,6 +478,8 @@ fn assemble_signature_update(
     output.extend_from_slice(trailer_section.as_bytes());
     output.extend_from_slice(startxref_section.as_bytes());
     debug_assert_eq!(output.len(), total_len, "assembled length mismatch");
+    let written: Vec<(u32, usize)> = entries.iter().map(|&(id, _, at)| (id, at)).collect();
+    let output = revision.ensure_unchanged_by(output, &written)?;
 
     Ok(SignatureUpdate {
         output,

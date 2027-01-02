@@ -10,6 +10,25 @@
 
 use crate::error::{Error, Result};
 
+/// The most components a colour has: what Annex C (Table C.1) allows a DeviceN space,
+/// the widest there is.
+pub(crate) const MAX_COLOUR_COMPONENTS: usize = 32;
+
+/// The most bytes of a name that a graphics state holds: of a font, a colour space, a
+/// pattern, an ink, a blend mode or a rendering intent. Annex C names 127; a state is copied
+/// for each thing that is painted, and its names are compared for each colour.
+pub(crate) const MAX_STATE_NAME_BYTES: usize = 4096;
+
+/// `name`, as far as a graphics state holds it.
+pub(crate) fn name_in_state(mut name: String) -> String {
+    if name.len() > MAX_STATE_NAME_BYTES {
+        log::warn!("a name of {} bytes is cut to {MAX_STATE_NAME_BYTES}", name.len());
+        name.truncate(crate::utils::safe_prefix(&name, MAX_STATE_NAME_BYTES).len());
+        name.shrink_to_fit();
+    }
+    name
+}
+
 /// Largest decoded sample buffer any one image may need: 256 MiB.
 ///
 /// A 600 dpi A4 page in RGB is 104 MB of samples and a 1200 dpi A4 page in
@@ -68,6 +87,50 @@ pub(crate) fn sample_buffer_len_within(
         })
 }
 
+/// The bytes one walk over the objects of a document may still take.
+///
+/// What an object holds may be named by any number of others (ISO 32000-1:2008
+/// §7.3.10), and a reader that keeps a copy for each holds, from a few
+/// megabytes of file, as much as their product. A walk asks here before it
+/// copies or decodes a value; refused once, it is refused from then on.
+#[derive(Debug)]
+pub(crate) struct Allowance {
+    left: std::cell::Cell<Option<usize>>,
+}
+
+impl Allowance {
+    pub(crate) fn of(bytes: usize) -> Self {
+        Self {
+            left: std::cell::Cell::new(Some(bytes)),
+        }
+    }
+
+    /// Takes `bytes`; `false` when they are more than is left.
+    pub(crate) fn take(&self, bytes: usize) -> bool {
+        let left = self.left.get().and_then(|left| left.checked_sub(bytes));
+        self.left.set(left);
+        left.is_some()
+    }
+
+    /// Takes the size of `object`, which is measured only while something is
+    /// left: measuring one large object for each of its users costs as much as
+    /// copying it.
+    pub(crate) fn take_object(&self, object: &crate::object::Object) -> bool {
+        !self.is_spent() && self.take(object.deep_size())
+    }
+
+    /// Adds `bytes` to what is left, unless something was refused.
+    pub(crate) fn grow(&self, bytes: usize) {
+        self.left
+            .set(self.left.get().map(|left| left.saturating_add(bytes)));
+    }
+
+    /// Whether something was refused.
+    pub(crate) fn is_spent(&self) -> bool {
+        self.left.get().is_none()
+    }
+}
+
 /// How much work the draws made inside *repeated* form XObjects may add up to
 /// in one walk of a page.
 ///
@@ -84,28 +147,54 @@ pub(crate) const MAX_REPEATED_FORM_WORK: usize = 250_000;
 /// reading it costs time too.
 pub(crate) const MAX_REPEATED_FORM_CONTENT: usize = 32 * 1024 * 1024;
 
-/// The counts of [`MAX_REPEATED_FORM_WORK`] and [`MAX_REPEATED_FORM_CONTENT`]
-/// over one walk.
+/// The most content, in decoded bytes, that the forms being walked may have together: a
+/// form's is held until the forms it draws are done, and each may be as long as one
+/// stream is decoded to.
+pub(crate) const MAX_OPEN_FORM_CONTENT: usize = 512 * 1024 * 1024;
+
+/// Reports a form left out for [`MAX_OPEN_FORM_CONTENT`].
+pub(crate) fn report_open_form_content() {
+    crate::extractors::warnings::report_content_skipped(format!(
+        "form XObjects drawn within one another have more than {MAX_OPEN_FORM_CONTENT} bytes \
+         of content; the innermost are left out"
+    ));
+}
+
+/// The counts of [`MAX_REPEATED_FORM_WORK`], [`MAX_REPEATED_FORM_CONTENT`] and
+/// [`MAX_OPEN_FORM_CONTENT`] over one walk.
 #[derive(Debug, Default)]
 pub(crate) struct FormBudget {
     seen: std::collections::HashSet<crate::object::ObjectRef>,
-    /// For each form being walked, whether it is a repeat or inside one.
-    open: Vec<bool>,
+    /// The forms being walked.
+    open: Vec<OpenForm>,
     spent: usize,
     replayed: usize,
     reported: bool,
+    reported_open: bool,
+}
+
+/// A form being walked, for a [`FormBudget`].
+#[derive(Debug)]
+struct OpenForm {
+    /// Whether it is a repeat or inside one.
+    is_repeat: bool,
+    /// The decoded bytes of its content and of the forms it is in.
+    content: usize,
 }
 
 impl FormBudget {
     fn in_repeat(&self) -> bool {
-        self.open.last() == Some(&true)
+        self.open.last().is_some_and(|form| form.is_repeat)
     }
 
     /// Begin a form, to be ended by [`Self::leave`]; `false`, with nothing
     /// begun, when it is a repeat and the budget is spent.
     pub(crate) fn enter(&mut self, form: Option<crate::object::ObjectRef>) -> bool {
         let again = form.is_some_and(|f| !self.seen.insert(f));
-        self.open.push(again || self.in_repeat());
+        self.open.push(OpenForm {
+            is_repeat: again || self.in_repeat(),
+            content: self.open.last().map_or(0, |outer| outer.content),
+        });
         let within = self.charge(1);
         if !within {
             self.leave();
@@ -115,8 +204,18 @@ impl FormBudget {
 
     /// Count the content, `length` decoded bytes, of the form just begun;
     /// `false`, with the form ended, when it is a repeat and there is no
-    /// budget left for it.
+    /// budget left for it, or the forms it is in have too much already.
     pub(crate) fn read_content(&mut self, length: usize) -> bool {
+        if let Some(form) = self.open.last_mut() {
+            form.content = form.content.saturating_add(length);
+            if form.content > MAX_OPEN_FORM_CONTENT {
+                if !std::mem::replace(&mut self.reported_open, true) {
+                    report_open_form_content();
+                }
+                self.leave();
+                return false;
+            }
+        }
         if self.in_repeat() {
             self.replayed = self.replayed.saturating_add(length);
             if self.is_spent() {

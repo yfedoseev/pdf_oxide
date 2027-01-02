@@ -36,6 +36,16 @@ const TAG_HHEA: u32 = 0x6868_6561; // 'hhea'
 const TAG_HMTX: u32 = 0x686D_7478; // 'hmtx'
 const TAG_MAXP: u32 = 0x6D61_7870; // 'maxp'
 
+/// Whether a program of `count` tables has a number of them that its header can state,
+/// and they do not lie over one another: a copy of each would be far more than the file.
+fn has_tables_of_its_own(font_bytes: &[u8], count: usize) -> bool {
+    /// The most tables that `searchRange`, sixteen times a power of two, is made for.
+    const MAX_TABLES: usize = 4095;
+    let lengths = (0..count).map(|i| read_u32(font_bytes, 12 + i * 16 + 12).unwrap_or(u32::MAX));
+    let held: u64 = lengths.map(u64::from).sum();
+    count < MAX_TABLES && held <= 2 * font_bytes.len() as u64
+}
+
 /// Patch the OTF/TTF byte stream to carry a format-4 `cmap` subtable
 /// encoding the supplied Unicode→GID mapping. Returns `None` if the
 /// input is not a recognisable SFNT or the patch fails. On success,
@@ -55,6 +65,9 @@ pub fn inject_unicode_cmap(
 
     let num_tables = read_u16(font_bytes, 4)? as usize;
     if font_bytes.len() < 12 + num_tables * 16 {
+        return None;
+    }
+    if !has_tables_of_its_own(font_bytes, num_tables) {
         return None;
     }
 
@@ -195,6 +208,9 @@ pub fn inject_hmtx(font_bytes: &[u8], widths_by_gid: &HashMap<u16, u16>) -> Opti
     if font_bytes.len() < 12 + num_tables * 16 {
         return None;
     }
+    if !has_tables_of_its_own(font_bytes, num_tables) {
+        return None;
+    }
 
     #[derive(Clone)]
     struct TableEntry {
@@ -232,7 +248,9 @@ pub fn inject_hmtx(font_bytes: &[u8], widths_by_gid: &HashMap<u16, u16>) -> Opti
         return None;
     }
     let num_glyphs = read_u16(&maxp, 4)? as usize;
-    if num_glyphs == 0 {
+    // Each glyph has an offset of two bytes or more, in `loca` or in the index of the
+    // charstrings.
+    if num_glyphs == 0 || num_glyphs > font_bytes.len() / 2 {
         return None;
     }
 

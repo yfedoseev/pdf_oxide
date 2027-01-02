@@ -11,7 +11,7 @@ fn context_carries_empty_color_spaces() {
     let doc = fixture_doc();
     let color_spaces = HashMap::new();
     let ctx = ResolutionContext::new(&doc, &color_spaces);
-    assert!(ctx.color_spaces.is_empty());
+    assert_eq!(ctx.color_spaces.named("CS1"), None);
     assert!(ctx.output_intent_cmyk.is_none());
     assert_eq!(ctx.rendering_intent, RenderingIntent::RelativeColorimetric);
     assert!(ctx.default_gray.is_none());
@@ -29,11 +29,12 @@ fn context_borrows_color_space_map() {
     color_spaces.insert("CS1".to_string(), Object::Name("DeviceCMYK".to_string()));
 
     let ctx = ResolutionContext::new(&doc, &color_spaces);
-    assert!(ctx.color_spaces.contains_key("CS1"));
+    let space = Object::Name("DeviceCMYK".to_string());
+    assert_eq!(ctx.color_spaces.named("CS1"), Some(&space));
     // Re-build context — must still see the same entries through the
     // same borrow without any heap traffic.
     let ctx2 = ResolutionContext::new(&doc, &color_spaces);
-    assert_eq!(ctx2.color_spaces.len(), 1);
+    assert_eq!(ctx2.color_spaces.named("CS1"), Some(&space));
 }
 
 #[test]
@@ -88,4 +89,46 @@ pub(crate) fn header_only_cmyk_profile_bytes() -> Vec<u8> {
     v[20..24].copy_from_slice(b"Lab ");
     v[36..40].copy_from_slice(b"acsp");
     v
+}
+
+/// A compiled transform from CMYK takes more than a megabyte. Past the limit colours are
+/// converted as device colours, and a transform that is kept goes on being used.
+#[test]
+fn test_the_transforms_of_very_many_profiles_take_a_bounded_size() {
+    crate::extractors::warnings::drain_global_warnings();
+    let intent = RenderingIntent::Perceptual;
+    let profiles: Vec<Arc<IccProfile>> = (0..40)
+        .map(|i| {
+            let mut bytes = header_only_cmyk_profile_bytes();
+            bytes.extend([0, 0, 0, i]);
+            Arc::new(IccProfile::parse(bytes, 4).expect("a profile"))
+        })
+        .collect();
+    let cache = IccTransformCache::new();
+    let first = cache.get_or_build(&profiles[0], intent);
+    for profile in &profiles {
+        cache.get_or_build(profile, intent);
+    }
+    assert_eq!(cache.build_count(), 10);
+    assert!(Arc::ptr_eq(&first, &cache.get_or_build(&profiles[0], intent)));
+    let further = cache.get_or_build(&profiles[39], intent);
+    assert_eq!(
+        further.convert_cmyk_pixel(0, 255, 0, 0),
+        crate::extractors::images::cmyk_pixel_to_rgb(0, 255, 0, 0)
+    );
+    assert!(cache
+        .get_or_build_srgb_to_cmyk(&profiles[0], intent)
+        .is_none());
+    let warnings = crate::extractors::warnings::drain_global_warnings();
+    let messages: Vec<String> = warnings.into_iter().map(|w| w.message).collect();
+    assert_eq!(
+        messages,
+        [
+            "the colour profiles of a page take more than 16777216 bytes compiled; colours of \
+          further ones are converted without them"
+        ]
+    );
+    cache.clear();
+    cache.get_or_build(&profiles[39], intent);
+    assert_eq!(cache.build_count(), 1);
 }

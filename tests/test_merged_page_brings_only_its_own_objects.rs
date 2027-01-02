@@ -181,3 +181,50 @@ fn blank_out(pdf: &mut [u8], text: &str) {
     let at = at.unwrap();
     pdf[at..at + text.len()].fill(b' ');
 }
+
+/// How often `text` stands in the saved file, whose streams are not compressed.
+fn count(editor: &mut DocumentEditor, text: &str) -> usize {
+    let options = pdf_oxide::editor::SaveOptions {
+        compress: false,
+        ..pdf_oxide::editor::SaveOptions::full_rewrite()
+    };
+    let out = editor.save_to_bytes_with_options(options).unwrap();
+    out.windows(text.len())
+        .filter(|w| *w == text.as_bytes())
+        .count()
+}
+
+/// The values of fields on pages that are left out are not in the file, whether a field
+/// above both pages names them or an action on the page does (§12.7.5.2, `/Fields`).
+#[test]
+fn test_values_of_other_pages_are_not_brought_along() {
+    let source = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 9 0 R] >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots 10 0 R >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [8 0 R 9 0 R] >>".into(),
+        "<< /T (group) /Kids 11 0 R >>".into(),
+        "<< /FT /Tx /T (here) /V (VALUE-HERE) /Parent 5 0 R /Subtype /Widget /Rect [0 0 9 9] \
+         /A << /S /ResetForm /Fields [6 0 R 9 0 R 12 0 R] >> >>"
+            .into(),
+        "<< /FT /Tx /T (there) /V (VALUE-THERE) /Parent 5 0 R /Kids [8 0 R] >>".into(),
+        "<< /Subtype /Widget /Parent 7 0 R /Rect [0 0 9 9] >>".into(),
+        "<< /FT /Tx /T (alone) /V (VALUE-ALONE) /Subtype /Widget /Rect [0 0 9 9] >>".into(),
+        "[6 0 R]".into(),
+        "[6 0 R 7 0 R]".into(),
+        "<< /Type /Annot /Subtype /Widget /V (VALUE-BARE) /Rect [0 0 9 9] >>".into(),
+    ]);
+    let mut editor = DocumentEditor::from_bytes(destination()).unwrap();
+    let mut source = PdfDocument::from_bytes(source).unwrap();
+    editor.merge_pages_from_document(&mut source, &[0]).unwrap();
+    let counts = ["HERE", "THERE", "ALONE", "BARE"]
+        .map(|value| count(&mut editor, &format!("(VALUE-{value})")));
+    assert_eq!(counts, [1, 0, 0, 0]);
+    let saved = PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
+    let fields: Vec<String> = FormExtractor::extract_fields(&saved)
+        .unwrap()
+        .into_iter()
+        .map(|field| field.full_name)
+        .collect();
+    assert_eq!(fields, ["group.here", "group"]);
+}

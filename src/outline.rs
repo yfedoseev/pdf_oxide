@@ -4,7 +4,7 @@
 //! which allow users to navigate a PDF document.
 
 use crate::cache::MutexExt;
-use crate::document::PdfDocument;
+use crate::document::{PdfDocument, Resolved};
 use crate::error::{Error, Result};
 use crate::object::Object;
 
@@ -12,6 +12,19 @@ use crate::object::Object;
 /// deep; the bound keeps a hostile chain of `/First` links from recursing, here
 /// and when the returned tree is dropped, one stack frame per level.
 const MAX_OUTLINE_DEPTH: usize = 256;
+
+/// The most bytes that the titles of an outline and the names of its destinations take.
+/// Any number of items may name one string.
+const MAX_OUTLINE_TEXT_BYTES: usize = 64 * 1024 * 1024;
+
+/// The most entries of a destination array: a page, a fit type and the four numbers of
+/// `FitR` (Table 151).
+const MAX_DESTINATION_ENTRIES: usize = 6;
+
+/// `title` as a warning quotes it.
+fn quoted(title: &str) -> &str {
+    crate::utils::safe_prefix(title, 200)
+}
 
 /// A single outline item (bookmark) in the document hierarchy (Table 153).
 #[derive(Debug, Clone)]
@@ -265,7 +278,8 @@ impl PdfDocument {
 
         let mut visited = std::collections::HashSet::new();
         visited.insert(outlines_ref);
-        let items = self.outline_level(first_ref, 1, &mut visited);
+        let texts = crate::limits::Allowance::of(MAX_OUTLINE_TEXT_BYTES);
+        let items = self.outline_level(first_ref, 1, &mut visited, &texts);
 
         if items.is_empty() {
             Ok(None)
@@ -290,6 +304,7 @@ impl PdfDocument {
         first: crate::object::ObjectRef,
         depth: usize,
         visited: &mut std::collections::HashSet<crate::object::ObjectRef>,
+        texts: &crate::limits::Allowance,
     ) -> Vec<OutlineItem> {
         let mut items = Vec::new();
         let mut current = Some(first);
@@ -302,7 +317,7 @@ impl PdfDocument {
                 ));
                 break;
             }
-            let item_obj = match self.load_object(item_ref) {
+            let item_obj = match self.load_object_shared(item_ref) {
                 Ok(obj) => obj,
                 Err(e) => {
                     self.report_outline_skip(format!(
@@ -327,17 +342,15 @@ impl PdfDocument {
             // default, so a bare `String::from_utf8_lossy` mangles it —
             // route every case through the shared text-string decoder. The
             // value may also be given as an indirect reference.
-            let title = match dict.get("Title") {
-                Some(Object::String(s)) => crate::optional_content::decode_pdf_text_string(s),
-                Some(Object::Reference(r)) => self
-                    .load_object(*r)
-                    .ok()
-                    .as_ref()
-                    .and_then(Object::as_string)
-                    .map(crate::optional_content::decode_pdf_text_string)
-                    .unwrap_or_else(|| "(No Title)".to_string()),
-                _ => "(No Title)".to_string(),
-            };
+            let is_first_refused = !texts.is_spent();
+            let title = dict
+                .get("Title")
+                .and_then(|title| self.resolve_shared(title).ok());
+            let title = title
+                .as_ref()
+                .and_then(|title| title.as_string())
+                .and_then(|title| crate::text_string::decode_within(title, texts))
+                .unwrap_or_else(|| "(No Title)".to_string());
 
             // An item keeps its place, and its children, when its destination
             // cannot be read; the destination is then absent and reported.
@@ -345,37 +358,53 @@ impl PdfDocument {
                 Ok(dest) => dest,
                 Err(e) => {
                     self.report_outline_skip(format!(
-                        "outline item \"{title}\" has a destination that could not be read \
-                         ({e}); it is kept with none"
+                        "outline item \"{}\" has a destination that could not be read ({e}); it \
+                         is kept with none",
+                        quoted(&title)
                     ));
                     None
                 },
             };
+            let has_read = dest.is_some();
+            let dest = dest.filter(|dest| match dest {
+                Destination::Named(name) => texts.take(name.len()),
+                Destination::PageIndex(_) => true,
+            });
+            if is_first_refused && texts.is_spent() {
+                self.report_outline_skip(format!(
+                    "the titles of the outline and the names of its destinations take more than \
+                     {MAX_OUTLINE_TEXT_BYTES} bytes; the other items are kept without them"
+                ));
+            }
             if self.outline_action_is_remote(dict) {
                 self.report_outline_skip(format!(
-                    "outline item \"{title}\" goes to a place in another file; it is kept with \
-                     no destination in this one"
+                    "outline item \"{}\" goes to a place in another file; it is kept with no \
+                     destination in this one",
+                    quoted(&title)
                 ));
             } else if self.outline_action_is_thread_of_this_file(dict) {
                 self.report_outline_skip(format!(
-                    "outline item \"{title}\" starts a thread of this file, which names no \
-                     destination here; it is kept with none"
+                    "outline item \"{}\" starts a thread of this file, which names no \
+                     destination here; it is kept with none",
+                    quoted(&title)
                 ));
-            } else if dest.is_none() && self.outline_item_declares_destination(dict) {
+            } else if !has_read && self.outline_item_declares_destination(dict) {
                 self.report_outline_skip(format!(
-                    "outline item \"{title}\" names a destination that does not resolve; it is \
-                     kept with none"
+                    "outline item \"{}\" names a destination that does not resolve; it is kept \
+                     with none",
+                    quoted(&title)
                 ));
             }
 
             let children = match dict.get("First") {
                 Some(Object::Reference(child)) if depth < MAX_OUTLINE_DEPTH => {
-                    self.outline_level(*child, depth + 1, visited)
+                    self.outline_level(*child, depth + 1, visited, texts)
                 },
                 Some(Object::Reference(_)) => {
                     self.report_outline_skip(format!(
-                        "outline item \"{title}\" is {depth} levels deep; the levels below it \
-                         are not read"
+                        "outline item \"{}\" is {depth} levels deep; the levels below it are not \
+                         read",
+                        quoted(&title)
                     ));
                     Vec::new()
                 },
@@ -440,22 +469,19 @@ impl PdfDocument {
         // an object of its own; one that is not a dictionary is not an action
         // at all.
         match self.outline_action(dict) {
-            Some(action) => action.get("S").and_then(Object::as_name) == Some("GoTo"),
+            Some(action) => kind_of_action(&action) == Some("GoTo"),
             None => true,
         }
     }
 
     /// The item's `/A` as a dictionary, whether written inline or as an
     /// object of its own.
-    fn outline_action(
+    fn outline_action<'a>(
         &self,
-        dict: &std::collections::HashMap<String, Object>,
-    ) -> Option<std::collections::HashMap<String, Object>> {
-        match dict.get("A")? {
-            Object::Reference(r) => self.load_object(*r).ok()?.as_dict().cloned(),
-            Object::Dictionary(action) => Some(action.clone()),
-            _ => None,
-        }
+        dict: &'a std::collections::HashMap<String, Object>,
+    ) -> Option<Resolved<'a>> {
+        let action = self.resolve_shared(dict.get("A")?).ok()?;
+        action.as_dict().is_some().then_some(action)
     }
 
     fn report_outline_skip(&self, message: String) {
@@ -474,27 +500,21 @@ impl PdfDocument {
     /// or thread in another file (Tables 200, 202 and 205); resolved against
     /// this document it would give a page that has nothing to do with the
     /// item, so such an action has no destination here.
-    fn outline_local_destination(
+    fn outline_local_destination<'a>(
         &self,
-        dict: &std::collections::HashMap<String, Object>,
-    ) -> Result<Option<Object>> {
+        dict: &'a std::collections::HashMap<String, Object>,
+    ) -> Result<Option<Resolved<'a>>> {
         if let Some(dest_obj) = dict.get("Dest") {
-            return Ok(Some(dest_obj.clone()));
+            return Ok(Some(Resolved::Borrowed(dest_obj)));
         }
         let Some(action) = dict.get("A") else {
             return Ok(None);
         };
-        let action = match action {
-            Object::Reference(obj_ref) => self.load_object(*obj_ref)?,
-            other => other.clone(),
-        };
-        let Object::Dictionary(action) = action else {
-            return Ok(None);
-        };
-        if action.get("S").and_then(Object::as_name) != Some("GoTo") {
+        let action = self.resolve_shared(action)?;
+        if !matches!(&*action, Object::Dictionary(_)) || kind_of_action(&action) != Some("GoTo") {
             return Ok(None);
         }
-        Ok(action.get("D").cloned())
+        Ok(action.into_entry("D"))
     }
 
     /// Whether an outline item's action goes to a place in another file: a
@@ -508,9 +528,9 @@ impl PdfDocument {
         let Some(action) = self.outline_action(dict) else {
             return false;
         };
-        match action.get("S").and_then(Object::as_name) {
+        match kind_of_action(&action) {
             Some("GoToR" | "GoToE") => true,
-            Some("Thread") => action.contains_key("F"),
+            Some("Thread") => has_file(&action),
             _ => false,
         }
     }
@@ -524,8 +544,7 @@ impl PdfDocument {
     ) -> bool {
         !dict.contains_key("Dest")
             && self.outline_action(dict).is_some_and(|action| {
-                action.get("S").and_then(Object::as_name) == Some("Thread")
-                    && !action.contains_key("F")
+                kind_of_action(&action) == Some("Thread") && !has_file(&action)
             })
     }
 
@@ -557,18 +576,21 @@ impl PdfDocument {
         }
         let named = |bytes: &[u8]| {
             let catalog = self.catalog_shared().ok()?;
-            let resolve = |r: crate::object::ObjectRef| self.load_object(r).ok();
+            let resolve = |r: crate::object::ObjectRef| self.load_object_shared(r).ok();
             self.lookup_named_dest_indexed(catalog.as_dict()?, bytes, &resolve)
         };
         match dest {
-            Object::Reference(r) => self.destination_view(&self.load_object(*r).ok()?, steps + 1),
+            Object::Reference(r) => {
+                self.destination_view(&*self.load_object_shared(*r).ok()?, steps + 1)
+            },
             Object::Dictionary(d) => self.destination_view(d.get("D")?, steps + 1),
             Object::String(name) => self.destination_view(&named(name)?, steps + 1),
             Object::Name(name) => self.destination_view(&named(name.as_bytes())?, steps + 1),
             Object::Array(arr) if arr.len() >= 2 => Some(DestinationView {
-                fit_type: arr[1].as_name()?.to_string(),
+                fit_type: crate::utils::safe_prefix(arr[1].as_name()?, 127).to_string(),
                 params: arr[2..]
                     .iter()
+                    .take(MAX_DESTINATION_ENTRIES - 2)
                     .map(|o| match o {
                         Object::Integer(i) => Some(*i as f32),
                         Object::Real(r) => Some(*r as f32),
@@ -654,7 +676,7 @@ impl PdfDocument {
         let Some(cat) = catalog.as_dict() else {
             return Ok(None);
         };
-        let resolve = |r: crate::object::ObjectRef| self.load_object(r).ok();
+        let resolve = |r: crate::object::ObjectRef| self.load_object_shared(r).ok();
         let Some(dest) = self.lookup_named_dest_indexed(cat, name, &resolve) else {
             return Ok(None);
         };
@@ -673,7 +695,7 @@ impl PdfDocument {
         &self,
         catalog: &std::collections::HashMap<String, Object>,
         target: &[u8],
-        resolve: &dyn Fn(crate::object::ObjectRef) -> Option<Object>,
+        resolve: &Load,
     ) -> Option<Object> {
         let index = self.named_dest_index(catalog, resolve);
         // Step A, the catalog's `/Dests` dictionary, read once into the index.
@@ -702,7 +724,7 @@ impl PdfDocument {
     fn named_dest_index(
         &self,
         catalog: &std::collections::HashMap<String, Object>,
-        resolve: &dyn Fn(crate::object::ObjectRef) -> Option<Object>,
+        resolve: &Load,
     ) -> std::sync::Arc<NamedDestIndex> {
         if let Some(index) = self.named_dest_index_cache().lock_or_reset().as_ref() {
             return std::sync::Arc::clone(index);
@@ -783,7 +805,7 @@ impl PdfDocument {
 
             // Indirect reference to destination
             Object::Reference(dest_ref) => {
-                let resolved = self.load_object(*dest_ref)?;
+                let resolved = self.load_object_shared(*dest_ref)?;
                 self.resolve_destination_at(&resolved, steps + 1)
             },
 
@@ -809,34 +831,58 @@ const MAX_DESTINATION_STEPS: usize = 16;
 /// unbounded recursion (foundation §6.3 untrusted-input limits).
 const NAME_TREE_MAX_DEPTH: u8 = 32;
 
-/// Follow one level of indirection. Pure given `resolve`.
-fn deref_obj(
-    o: &Object,
-    resolve: &dyn Fn(crate::object::ObjectRef) -> Option<Object>,
-) -> Option<Object> {
-    match o {
-        Object::Reference(r) => resolve(*r),
-        other => Some(other.clone()),
+/// Gives the object a reference names.
+type Load<'a> = dyn Fn(crate::object::ObjectRef) -> Option<std::sync::Arc<Object>> + 'a;
+
+/// Follow one level of indirection, without a copy: a direct `/Kids` array
+/// holds the whole tree below it. Pure given `resolve`.
+fn deref_obj<'a>(o: &'a Object, resolve: &Load) -> Option<Resolved<'a>> {
+    match o.as_reference() {
+        Some(r) => resolve(r).map(Resolved::Shared),
+        None => Some(Resolved::Borrowed(o)),
     }
 }
 
 /// A name-tree / `/Dests` value is either the destination **array**
 /// directly, or a dictionary with a `/D` entry holding it
-/// (ISO 32000-1 §12.3.2.3). Normalise to the array object.
-fn normalize_dest_value(
-    v: &Object,
-    resolve: &dyn Fn(crate::object::ObjectRef) -> Option<Object>,
-) -> Option<Object> {
+/// (ISO 32000-1 §12.3.2.3). Normalise to the array object, as far as it
+/// means anything.
+fn normalize_dest_value(v: &Object, resolve: &Load) -> Option<Object> {
+    let of_use = |v: &Object| match v {
+        Object::Array(entries) => {
+            let end = entries.len().min(MAX_DESTINATION_ENTRIES);
+            Object::Array(entries[..end].to_vec())
+        },
+        v => v.clone(),
+    };
     let v = deref_obj(v, resolve)?;
-    if let Some(d) = v.as_dict() {
-        if let Some(inner) = d.get("D") {
-            return deref_obj(inner, resolve);
-        }
+    if let Some(inner) = v.as_dict().and_then(|d| d.get("D")) {
+        return Some(of_use(&*deref_obj(inner, resolve)?));
     }
-    if v.as_array().is_some() {
-        return Some(v);
+    v.as_array().is_some().then(|| of_use(&v))
+}
+
+/// The type of the action `action` (Table 193).
+fn kind_of_action(action: &Object) -> Option<&str> {
+    action.as_dict()?.get("S")?.as_name()
+}
+
+/// Whether the action `action` names a file.
+fn has_file(action: &Object) -> bool {
+    action
+        .as_dict()
+        .is_some_and(|action| action.contains_key("F"))
+}
+
+/// Whether [`normalize_dest_value`] finds a destination in `v`.
+fn is_dest_value(v: &Object, resolve: &Load) -> bool {
+    let Some(v) = deref_obj(v, resolve) else {
+        return false;
+    };
+    match v.as_dict().and_then(|d| d.get("D")) {
+        Some(inner) => deref_obj(inner, resolve).is_some(),
+        None => v.as_array().is_some(),
     }
-    None
 }
 
 /// Walk a name-tree node (`/Names` leaf or `/Kids` intermediate),
@@ -848,7 +894,7 @@ fn normalize_dest_value(
 fn walk_name_tree(
     node: &Object,
     target: &[u8],
-    resolve: &dyn Fn(crate::object::ObjectRef) -> Option<Object>,
+    resolve: &Load,
     depth: u8,
     visited: &mut std::collections::HashSet<crate::object::ObjectRef>,
 ) -> Option<Object> {
@@ -894,7 +940,10 @@ fn walk_name_tree(
                 continue;
             };
             let in_range = match kid_node.as_dict().and_then(|d| d.get("Limits")) {
-                Some(lim) => match deref_obj(lim, resolve).as_ref().and_then(Object::as_array) {
+                Some(lim) => match deref_obj(lim, resolve)
+                    .as_deref()
+                    .and_then(Object::as_array)
+                {
                     Some(l) if l.len() == 2 => match (l[0].as_string(), l[1].as_string()) {
                         (Some(lo), Some(hi)) => lo <= target && target <= hi,
                         // Malformed Limits → search the kid anyway (robust).
@@ -923,7 +972,7 @@ fn walk_name_tree(
 fn lookup_named_dest(
     catalog: &std::collections::HashMap<String, Object>,
     target: &[u8],
-    resolve: &dyn Fn(crate::object::ObjectRef) -> Option<Object>,
+    resolve: &Load,
     depth: u8,
 ) -> Option<Object> {
     if let Some(found) = lookup_in_dests_dict(catalog, target, resolve) {
@@ -939,7 +988,7 @@ fn lookup_named_dest(
 fn lookup_in_dests_dict(
     catalog: &std::collections::HashMap<String, Object>,
     target: &[u8],
-    resolve: &dyn Fn(crate::object::ObjectRef) -> Option<Object>,
+    resolve: &Load,
 ) -> Option<Object> {
     let dests = catalog.get("Dests").and_then(|d| deref_obj(d, resolve))?;
     let dd = dests.as_dict()?;
@@ -953,15 +1002,15 @@ fn lookup_in_dests_dict(
 }
 
 /// The root of the catalog's `/Names` → `/Dests` name tree (PDF 1.2+).
-fn name_tree_root(
-    catalog: &std::collections::HashMap<String, Object>,
-    resolve: &dyn Fn(crate::object::ObjectRef) -> Option<Object>,
-) -> Option<Object> {
-    let names = catalog.get("Names").and_then(|n| deref_obj(n, resolve))?;
-    names
-        .as_dict()?
-        .get("Dests")
-        .and_then(|d| deref_obj(d, resolve))
+fn name_tree_root<'a>(
+    catalog: &'a std::collections::HashMap<String, Object>,
+    resolve: &Load,
+) -> Option<Resolved<'a>> {
+    let dests = deref_obj(catalog.get("Names")?, resolve)?.into_entry("Dests")?;
+    match dests.as_reference() {
+        Some(r) => resolve(r).map(Resolved::Shared),
+        None => Some(dests),
+    }
 }
 
 /// A document's named destinations, read from its name tree once.
@@ -987,7 +1036,7 @@ pub(crate) struct NamedDestIndex {
 /// the walk's `/Limits` skip only kids that hold no occurrence of the key.
 fn flatten_name_tree(
     root: &Object,
-    resolve: &dyn Fn(crate::object::ObjectRef) -> Option<Object>,
+    resolve: &Load,
 ) -> Option<std::collections::HashMap<Vec<u8>, Object>> {
     let mut names = std::collections::HashMap::new();
     let mut seen = std::collections::HashSet::new();
@@ -999,7 +1048,7 @@ fn flatten_name_tree(
 /// be consistent.
 fn flatten_node(
     node: &Object,
-    resolve: &dyn Fn(crate::object::ObjectRef) -> Option<Object>,
+    resolve: &Load,
     depth: u8,
     limits: &mut Vec<(Vec<u8>, Vec<u8>)>,
     seen: &mut std::collections::HashSet<crate::object::ObjectRef>,
@@ -1041,7 +1090,7 @@ fn flatten_node(
                     return false;
                 }
                 if here.insert(key) && !names.contains_key(key) {
-                    if normalize_dest_value(&arr[i + 1], resolve).is_some() {
+                    if is_dest_value(&arr[i + 1], resolve) {
                         names.insert(key.to_vec(), arr[i + 1].clone());
                     } else if has_kids {
                         return false;

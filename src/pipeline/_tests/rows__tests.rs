@@ -293,7 +293,10 @@ fn test_rows_snapped_by_the_nearest_search_are_the_full_gathering_s() {
         let mut spans = spans;
         if page % 7 == 3 {
             let k = next(n as u64) as usize;
-            match next(4) {
+            match next(7) {
+                4 => spans[k].bbox.height = 3e38,
+                5 => spans.iter_mut().for_each(|span| span.bbox.height = 0.0),
+                6 => spans.iter_mut().for_each(|span| span.bbox.y -= 720.0),
                 0 => spans[k].bbox.x = f32::NAN,
                 1 => spans[k].bbox.y = f32::NAN,
                 2 => spans[k].bbox.y = f32::INFINITY,
@@ -2856,4 +2859,56 @@ fn test_rows_close_enough_to_snap_are_searched() {
     same(&[low(0.0, 1.0e8, 3.5), low(50.0, 99_999_992.0, 8.0)]);
     let plain = |x: f32, y: f32| sized_at("word", x, 30.0, y, 9.0);
     same(&[plain(100.0, -0.0), plain(0.0, 0.0), plain(0.0, 14.0)]);
+}
+
+/// Runs drawn at one place, more than are gathered at once, among lines on both sides: the
+/// rows are those found with every run measured.
+#[test]
+fn test_many_runs_at_one_place_keep_the_rows_of_the_runs_beside_them() {
+    for stacked in [3, 16, 17, 18, 60] {
+        let mut spans: Vec<crate::model::TextSpan> = Vec::new();
+        for k in 0..stacked {
+            spans.push(sized_at(&format!("s{k}"), 72.0, 40.0, 500.0, 10.0));
+        }
+        for (k, y) in [500.0, 501.0, 499.0, 512.0, 488.0, 500.0]
+            .into_iter()
+            .enumerate()
+        {
+            spans.push(sized_at(&format!("b{k}"), 130.0 + 60.0 * k as f32, 40.0, y, 10.0));
+        }
+        let idx: Vec<usize> = (0..spans.len()).collect();
+        let (_, rows) = snap_rows(&spans, &idx);
+        let of_neighbours = &rows[stacked..];
+        let first = rows[0];
+        let on_first: Vec<bool> = of_neighbours.iter().map(|&r| r == first).collect();
+        assert_eq!(on_first, [true, true, true, false, false, true], "{stacked} at one place");
+    }
+}
+
+/// A tall page whose lines start at the same few places, each line a point below the last and
+/// beginning where the last ends. Every row then has an end where a run begins, and only the
+/// rows near the run's own height can hold a base of it: what is read grows with the lines.
+#[test]
+fn test_lines_that_start_at_the_same_places_down_a_page_are_snapped_in_linear_work() {
+    let read = |lines: usize| {
+        let spans: Vec<crate::model::TextSpan> = (0..lines)
+            .map(|k| {
+                let (along, down) = ((k % 50) as f32, k as f32);
+                sized_at("l", 32.0 * along, 27.0, 50_000.0 - down, 120.0 + along)
+            })
+            .collect();
+        let idx: Vec<usize> = (0..lines).collect();
+        crate::work::reset();
+        let rows = snap_rows(&spans, &idx);
+        let work = crate::work::count(crate::work::Work::RowsGathered);
+        if lines <= 2_000 {
+            FULL_GATHERING.with(|full| full.set(true));
+            let of_every_row = snap_rows(&spans, &idx);
+            FULL_GATHERING.with(|full| full.set(false));
+            assert_eq!(rows, of_every_row);
+        }
+        work
+    };
+    let (small, large) = (read(2_000), read(16_000));
+    assert!(large <= 10 * small, "2,000 lines read {small} rows, 16,000 read {large}");
 }

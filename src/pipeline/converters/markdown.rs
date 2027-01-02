@@ -10,6 +10,7 @@ use crate::text::HyphenationHandler;
 use regex::Regex;
 use std::sync::LazyLock;
 
+use super::line_buffer::{Line, LineBuffer};
 use super::OutputConverter;
 
 /// The longest a heading runs, in display columns
@@ -65,7 +66,7 @@ fn escape_live_markup(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// Add `text` to `out`, where the `!` that ends the one and the `[` that
 /// begins the other stay two characters and open no image.
-fn push_apart_from_a_bang(out: &mut String, text: &str) {
+fn push_apart_from_a_bang(out: &mut impl Line, text: &str) {
     if text.starts_with('[') && out.ends_with('!') {
         out.pop();
         if !ends_in_an_escape(out) {
@@ -145,7 +146,9 @@ fn escape_stray_leading_pipes(s: &str) -> String {
     // above (header) and below (data rows) that are clearly part of
     // the same table block.
     for (i, line) in lines.iter().enumerate() {
-        if is_table_separator_line(line) {
+        // A row of dashes reads as a separator too; the block above it has marked it
+        // and the rows after it.
+        if !in_table[i] && is_table_separator_line(line) {
             in_table[i] = true;
             if i > 0 && lines[i - 1].trim_start().starts_with('|') {
                 in_table[i - 1] = true;
@@ -1860,7 +1863,7 @@ impl MarkdownOutputConverter {
     /// CommonMark 0.31 §5.2) when `line` is empty (i.e. at the start of a
     /// fresh list line — mid-line bullets are left unindented). A flat list
     /// yields an empty indent.
-    fn push_list_marker(line: &mut String, column: usize) {
+    fn push_list_marker(line: &mut LineBuffer, column: usize) {
         if line.is_empty() {
             line.push_str(&" ".repeat(column));
         }
@@ -1873,7 +1876,7 @@ impl MarkdownOutputConverter {
     /// (`item_no` counts the list's items so far), and a bullet otherwise —
     /// for a bullet numbering and for a list that declares none.
     fn push_declared_list_marker(
-        line: &mut String,
+        line: &mut LineBuffer,
         depth: usize,
         numbering: Option<crate::structure::ListNumbering>,
         item_no: &mut u32,
@@ -2850,6 +2853,8 @@ impl MarkdownOutputConverter {
         // so those are written as empty cells in place, not as padding at the
         // row's end, which shifted every value under a merged cell left.
         let (placed, max_cols) = table.placements();
+        let fills_rows =
+            crate::structure::table_extractor::are_short_rows_filled(table.rows.len(), max_cols);
 
         for (row_idx, row) in table.rows.iter().enumerate() {
             output.push('|');
@@ -3023,8 +3028,12 @@ impl MarkdownOutputConverter {
                 cols_written += span;
             }
             // Pad short rows with empty cells so every row has `max_cols` columns.
-            for _ in cols_written..max_cols {
-                output.push_str(" |");
+            // A header has as many cells as its delimiter row; the cells a data row
+            // is short of may be left out, and are where there would be too many.
+            if row_idx + 1 == header_end || fills_rows {
+                for _ in cols_written..max_cols {
+                    output.push_str(" |");
+                }
             }
             output.push('\n');
 
@@ -3321,7 +3330,7 @@ impl MarkdownOutputConverter {
         let mut prev_span: Option<&OrderedTextSpan> = None;
         // The run before `prev_span`, for the label test (`are_labels_drawn_across`).
         let mut before_prev: Option<super::RunEnd> = None;
-        let mut current_line = String::new();
+        let mut current_line = LineBuffer::default();
         // Track open inline formatting to consolidate adjacent bold/italic spans.
         // When consecutive same-line spans share the same bold or italic style,
         // we keep the markers open and only close them when the style changes or
@@ -3367,13 +3376,11 @@ impl MarkdownOutputConverter {
         /// CommonMark forbids whitespace adjacent to closing emphasis markers
         /// (e.g. `**bold **` is rendered as literal asterisks). Strip trailing
         /// whitespace before closing, then restore it after the markers.
-        fn close_marks_to(line: &mut String, open_marks: &mut Vec<Mark>, keep: usize) {
+        fn close_marks_to(line: &mut LineBuffer, open_marks: &mut Vec<Mark>, keep: usize) {
             if open_marks.len() <= keep {
                 return;
             }
-            let content_end = line.trim_end().len();
-            let trailing_ws = line[content_end..].to_string();
-            line.truncate(content_end);
+            let trailing_ws = line.take_trailing_space();
             while open_marks.len() > keep {
                 let mark = open_marks.pop().expect("len > keep >= 0");
                 line.push_str(mark.close());
@@ -3382,7 +3389,7 @@ impl MarkdownOutputConverter {
         }
 
         /// Close every open marker. The line-flush sites all want this.
-        fn close_formatting(line: &mut String, open_marks: &mut Vec<Mark>) {
+        fn close_formatting(line: &mut LineBuffer, open_marks: &mut Vec<Mark>) {
             close_marks_to(line, open_marks, 0);
         }
 
@@ -3465,6 +3472,9 @@ impl MarkdownOutputConverter {
         // The opening text of each paragraph set below the line before by
         // more than that pitch: no value split from a label above it.
         let mut stands_below: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // The heights of the runs with text, in order; filled for the first lone mark.
+        let mut inked_heights: Option<Vec<f32>> = None;
+
         for (idx, span) in sorted.iter().enumerate() {
             // A blank run lying within the run of ink before it parts nothing
             // (see `blank_run_lies_under`).
@@ -3592,12 +3602,17 @@ impl MarkdownOutputConverter {
                     // as the price of not losing those.
                     let y = span.span.bbox.y;
                     let tol = span.span.font_size.max(1.0) * 1.5;
-                    let has_line_neighbour = sorted.iter().enumerate().any(|(j, other)| {
-                        j != idx
-                            && (other.span.bbox.y - y).abs() <= tol
-                            && !other.span.text.trim().is_empty()
+                    let heights = inked_heights.get_or_insert_with(|| {
+                        let inked = sorted.iter().filter(|s| !s.span.text.trim().is_empty());
+                        let mut heights: Vec<f32> = inked
+                            .map(|s| s.span.bbox.y)
+                            .filter(|y| !y.is_nan())
+                            .collect();
+                        heights.sort_by(f32::total_cmp);
+                        heights
                     });
-                    if !has_line_neighbour {
+                    // The mark itself is one of them.
+                    if crate::layout::heights::near(heights, y, tol).len() < 2 {
                         continue;
                     }
                 }
@@ -3875,7 +3890,7 @@ impl MarkdownOutputConverter {
             // Force-flush an open heading before a list item begins, so a bullet
             // or ordered marker never glues onto the heading line.
             let span_starts_list = is_list_item_role || span_starts_with_bullet || span_is_ordered;
-            if span_starts_list && !current_line.trim().is_empty() {
+            if span_starts_list && !current_line.is_blank() {
                 if let Some(level) = current_heading_level {
                     close_formatting(&mut current_line, &mut open_marks);
                     begin_block(&mut result);
@@ -3929,7 +3944,7 @@ impl MarkdownOutputConverter {
                 // The page scan in `column_seam` runs only for a line that
                 // ends in a word hyphen, the one shape it can join.
                 if line_wrap
-                    || (super::ends_with_word_hyphen(&current_line)
+                    || (current_line.ends_with_word_hyphen()
                         && super::column_seam(
                             &prev.span,
                             &span.span,
@@ -4138,7 +4153,7 @@ impl MarkdownOutputConverter {
                         || (c.is_ascii_digit()
                             && super::is_ordered_list_marker(next_trim).is_none())
                 });
-                let prev_trimmed = current_line.trim_end();
+                let prev_trimmed = current_line.trimmed_end();
                 let prev_unterminated = prev_trimmed.chars().last().is_none_or(|c| {
                     !crate::text::sentence::ends_sentence(c)
                         && !matches!(c, ':' | ';' | '\u{FF1A}' | '\u{FF1B}')
@@ -4264,7 +4279,7 @@ impl MarkdownOutputConverter {
                 // code per line of the page, and the last line of code does not
                 // run on into the prose after it.
                 let code_line_ends =
-                    !same_line && current_line_all_mono && !current_line.trim().is_empty();
+                    !same_line && current_line_all_mono && !current_line.is_blank();
                 // A hyphenated wrap the geometry closed above — in a column, or
                 // across a column break — is one word: neither a soft break
                 // nor the column gutter may split it.
@@ -4281,7 +4296,8 @@ impl MarkdownOutputConverter {
                 // its own too, however much of the line before survived as
                 // text; so does a run refused as a heading only for being a
                 // contents entry (a part's `Appendix` set large).
-                let leader_entry_ends = !same_line && super::ends_with_a_leader(&current_line)
+                let leader_entry_ends = !same_line
+                    && super::ends_with_a_leader(current_line.trimmed_end())
                     || !same_line
                         && super::opens_a_labelled_entry(
                             &span.span,
@@ -4394,7 +4410,7 @@ impl MarkdownOutputConverter {
                     // onto its next line.
                     let in_enumerated_list = || {
                         let last_written = result.lines().rev().find(|l| !l.trim().is_empty());
-                        [Some(current_line.as_str()), last_written]
+                        [Some(&*current_line), last_written]
                             .iter()
                             .flatten()
                             .any(|l| Self::is_ordered_list_marker(l.trim_start()).is_some())
@@ -4538,7 +4554,7 @@ impl MarkdownOutputConverter {
                             // field value, or a row opened by one, is a line of
                             // its own (`学历：博士` / `爱好：`).
                             current_line.push('\n');
-                        } else if !super::ends_with_word_hyphen(&current_line)
+                        } else if !current_line.ends_with_word_hyphen()
                             && !current_line.ends_with(char::is_whitespace)
                             && current_line
                                 .chars()
@@ -4663,7 +4679,7 @@ impl MarkdownOutputConverter {
             // A list item whose own text begins with the marker its producer
             // typed (`- Up to 120MHz` in an LBody with no Lbl) already has
             // the marker this line was just given; keep one, not `- - `.
-            if current_line.trim_start() == "- " {
+            if current_line.ends_with("- ") && current_line.trimmed_end().trim_start() == "-" {
                 if let Some(rest) = Self::strip_typed_list_marker(text) {
                     text = rest;
                 }
@@ -4769,9 +4785,13 @@ impl MarkdownOutputConverter {
                             {
                                 current_line.push_str(&" ".repeat(cells));
                             } else if cells > 1 {
-                                let have =
-                                    current_line.chars().rev().take_while(|&c| c == ' ').count()
-                                        + linkified.chars().take_while(|&c| c == ' ').count();
+                                let have = current_line
+                                    .chars()
+                                    .rev()
+                                    .take(cells)
+                                    .take_while(|&c| c == ' ')
+                                    .count()
+                                    + linkified.chars().take_while(|&c| c == ' ').count();
                                 current_line.push_str(&" ".repeat(cells.saturating_sub(have)));
                             } else if gap < -0.3 * cell
                                 && !current_line.ends_with(' ')
@@ -4956,7 +4976,7 @@ impl MarkdownOutputConverter {
             // cleared it), so an empty / bullet-only line re-arms the flag before
             // this span's content lands; the first non-blank span sets it and
             // each later one narrows it.
-            if current_line.trim_start_matches("- ").trim().is_empty() {
+            if current_line.is_blank_after_markers() {
                 current_line_all_mono = false;
                 current_line_awaits_ink = true;
             }

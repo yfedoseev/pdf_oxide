@@ -551,7 +551,9 @@ pub struct VerificationResult {
     pub signature_info: SignatureInfo,
     /// Verification messages (errors, warnings)
     pub messages: Vec<String>,
-    /// Whether the document was modified after signing
+    /// Whether the document was modified after signing: bytes were added to it,
+    /// or the signed bytes are not those the signature has the digest of.
+    /// `false` is no word that it was not when `status` is not valid.
     pub document_modified: bool,
     /// Whether the certificate is trusted
     pub certificate_trusted: bool,

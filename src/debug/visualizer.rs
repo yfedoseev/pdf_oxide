@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::geometry::Rect;
 
 #[cfg(feature = "rendering")]
-use crate::rendering::{RenderOptions, RenderedImage};
+use crate::rendering::{guarded_stroke_path, RenderOptions, RenderedImage};
 
 #[cfg(feature = "rendering")]
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
@@ -262,7 +262,8 @@ impl DebugVisualizer {
         );
 
         if let Some(path) = path.finish() {
-            pixmap.stroke_path(&path, &paint, &stroke, transform, None);
+            // A box is as large as the document makes it.
+            guarded_stroke_path(pixmap, &path, &paint, &stroke, transform, None, false);
         }
     }
 

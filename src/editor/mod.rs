@@ -88,10 +88,14 @@
 
 mod document_editor;
 pub mod dom;
+mod extended_resources;
 pub mod form_fields;
 pub mod resource_manager;
+mod source_run;
+pub(crate) use source_run::SourceRun;
 mod text_patch;
 mod written_objects;
+mod written_references;
 pub use text_patch::TextEditLayout;
 mod xmp_sync;
 

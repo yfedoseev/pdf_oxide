@@ -261,3 +261,125 @@ fn test_a_stale_offset_does_not_recover_an_object_of_another_generation() {
     let four = doc.load_object(ObjectRef::new(4, 0));
     assert_ne!(four.ok(), Some(Object::String(b"other generation".to_vec())));
 }
+
+/// §7.3.10: a reference to an object that is not in the file is null, also
+/// where the table leads to another object. An entry that is off and an
+/// object that has its own header still find it.
+#[test]
+fn test_entries_that_lead_to_another_object_do_not_repeat_it() {
+    let mut pdf = b"%PDF-1.4
+"
+    .to_vec();
+    let mut offsets = Vec::new();
+    for body in [
+        "1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>",
+        "2 0 obj
+<< /Type /Pages /Kids [] /Count 0 >>",
+        "3 0 obj
+(the third)",
+        "5 0 obj
+(the fifth)",
+    ] {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(
+            format!(
+                "{body}
+endobj
+"
+            )
+            .as_bytes(),
+        );
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(
+        b"xref
+0 7
+0000000000 65535 f 
+",
+    );
+    // Objects 4, 5 and 6 are listed where object 3 is.
+    for at in [0, 1, 2, 2, 2, 2].map(|i: usize| offsets[i]) {
+        pdf.extend_from_slice(
+            format!(
+                "{at:010} 00000 n 
+"
+            )
+            .as_bytes(),
+        );
+    }
+    let trailer = format!(
+        "trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+{xref}
+%%EOF
+"
+    );
+    pdf.extend_from_slice(trailer.as_bytes());
+    let doc = PdfDocument::from_bytes(pdf).unwrap();
+    let read = [3, 4, 5, 6].map(|n| doc.load_object(ObjectRef::new(n, 0)).unwrap());
+    let string = |text: &str| Object::String(text.as_bytes().to_vec());
+    assert_eq!(
+        read,
+        [
+            string("the third"),
+            Object::Null,
+            string("the fifth"),
+            Object::Null
+        ]
+    );
+}
+
+/// A catalog, an empty page tree and `others`, each written under its header;
+/// the table lists objects 1 and 2 and then `listed`, by the place of an
+/// object in the file.
+fn with_entries(others: &[&str], listed: &[(u32, usize)]) -> PdfDocument {
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let mut offsets = Vec::new();
+    for body in [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>",
+        "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>",
+    ]
+    .iter()
+    .chain(others)
+    {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{body}\nendobj\n").as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 1\n0000000000 65535 f \n");
+    for (number, place) in [(1, 0), (2, 1)].iter().chain(listed) {
+        let at = offsets[*place];
+        pdf.extend_from_slice(format!("{number} 1\n{at:010} 00000 n \n").as_bytes());
+    }
+    let trailer = format!("trailer\n<< /Size 20 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+    pdf.extend_from_slice(trailer.as_bytes());
+    PdfDocument::from_bytes(pdf).unwrap()
+}
+
+fn text_of(doc: &PdfDocument, number: u32) -> Object {
+    doc.load_object(ObjectRef::new(number, 0)).unwrap()
+}
+
+/// §7.5.7: an object in an object stream is defined, so an entry for it that
+/// leads to another object does not make it null.
+#[test]
+fn test_an_entry_that_leads_to_another_object_gives_the_copy_in_an_object_stream() {
+    let packed = "4 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length 12 >>\nstream\n\
+                  7 0 (packed)\nendstream";
+    let doc = with_entries(&["3 0 obj\n(the third)", packed], &[(3, 2), (4, 3), (7, 2)]);
+    assert_eq!(text_of(&doc, 7), Object::String(b"packed".to_vec()));
+    assert_eq!(text_of(&doc, 3), Object::String(b"the third".to_vec()));
+}
+
+/// An object whose header states a wrong number is read by the entry that
+/// leads to it, and by one only.
+#[test]
+fn test_an_object_under_a_wrong_number_is_read_by_the_entry_that_leads_to_it() {
+    let doc = with_entries(&["17 0 obj\n(misnumbered)"], &[(7, 2), (8, 2)]);
+    for _ in 0..2 {
+        assert_eq!(text_of(&doc, 7), Object::String(b"misnumbered".to_vec()));
+        assert_eq!(text_of(&doc, 8), Object::Null);
+    }
+}

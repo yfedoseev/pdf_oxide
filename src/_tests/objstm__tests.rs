@@ -34,7 +34,7 @@ fn test_one_member_parses_as_it_does_within_the_whole_stream() {
         let whole = decoded.parse_all();
         for num in 9..45u32 {
             assert_eq!(
-                decoded.parse_member(num),
+                decoded.parse_member(num, None),
                 whole.get(&num).cloned(),
                 "object {num} of {pairs:?} / {objects:?}"
             );
@@ -236,4 +236,83 @@ fn test_parse_object_stream_data_too_short() {
 
     let result = parse_object_stream(&stream);
     assert!(result.is_err());
+}
+
+/// A file whose page content names the object stream 5; the stream's `/N` and `/First` are
+/// as given, and object 6 is `number`.
+fn file_with_object_stream(n: &str, first: &str, number: &str, table: bool) -> Vec<u8> {
+    let packed = "4 0 << /Type /Page /Parent 2 0 R /MediaBox [0 0 7 9] >>";
+    let bodies = [
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".to_string()),
+        (2, "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string()),
+        (
+            5,
+            format!(
+                "<< /Type /ObjStm /N {n} /First {first} /Length {} >>\nstream\n{packed}\nendstream",
+                packed.len()
+            ),
+        ),
+        (6, number.to_string()),
+    ];
+    let mut out = b"%PDF-1.5\n".to_vec();
+    let mut rows = [[0u8; 4]; 8];
+    let row_of = |offset: usize| {
+        let [high, low] = u16::try_from(offset).expect("a small file").to_be_bytes();
+        [1, high, low, 0]
+    };
+    for (id, body) in bodies {
+        rows[id] = row_of(out.len());
+        out.extend(format!("{id} 0 obj\n{body}\nendobj\n").bytes());
+    }
+    if !table {
+        out.extend(b"trailer\n<< /Root 1 0 R >>\nstartxref\n0\n%%EOF");
+        return out;
+    }
+    let start = out.len();
+    rows[4] = [2, 0, 5, 0];
+    rows[7] = row_of(start);
+    let head = "7 0 obj\n<< /Type /XRef /Size 8 /Root 1 0 R /W [1 2 1] /Length 32 >>\nstream\n";
+    out.extend(head.bytes());
+    out.extend(rows.concat());
+    out.extend(format!("\nendstream\nendobj\nstartxref\n{start}\n%%EOF").bytes());
+    out
+}
+
+/// Any value may be an object of its own (§7.3.10), the numbers of an object stream too.
+#[test]
+fn test_an_object_stream_may_state_its_numbers_by_reference() {
+    let boxes = |n: &str, first: &str, number: &str, table: bool| {
+        let file = file_with_object_stream(n, first, number, table);
+        let doc = crate::document::PdfDocument::from_bytes(file).expect("opened");
+        doc.get_page_media_box(0).ok()
+    };
+    let page = Some((0.0, 0.0, 7.0, 9.0));
+    for table in [true, false] {
+        assert_eq!(boxes("1", "4", "null", table), page, "{table}");
+        assert_eq!(boxes("6 0 R", "4", "1", table), page, "{table}");
+        assert_eq!(boxes("1", "6 0 R", "4", table), page, "{table}");
+        // A number that the stream itself holds, or that refers to itself, is none.
+        assert_eq!(boxes("4 0 R", "4", "1", table), None, "{table}");
+        assert_eq!(boxes("6 0 R", "4", "6 0 R", table), None, "{table}");
+    }
+}
+
+/// An object stream that cannot be decoded is decoded once, however often its objects are
+/// asked for.
+#[test]
+fn test_an_object_stream_that_cannot_be_decoded_is_tried_once() {
+    let mut file = file_with_object_stream("1", "4", "null", true);
+    let entry = b"/Type /ObjStm";
+    let at = file.windows(entry.len()).position(|bytes| bytes == entry);
+    let at = at.expect("the stream");
+    // As long as what it replaces, so that each object stays where it is.
+    file[at..at + entry.len()].copy_from_slice(b"/Filter /Nope");
+    let doc = crate::document::PdfDocument::from_bytes(file).expect("opened");
+    let member = crate::object::ObjectRef::new(4, 0);
+    let why = || {
+        let loaded = doc.load_compressed_object(member, 5, 0);
+        loaded.map(|_| ()).map_err(|e| e.to_string())
+    };
+    why().expect_err("cannot be decoded");
+    assert_eq!(why(), Err("Invalid PDF: object stream 5 cannot be read".to_string()));
 }

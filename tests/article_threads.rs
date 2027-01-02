@@ -5,6 +5,9 @@
 //! chain in `/N` order, resolves each bead's `/P` page and `/R` rectangle, and
 //! terminates on the circular wrap. No external fixtures.
 
+mod common;
+
+use common::build_pdf_from_objects;
 use pdf_oxide::structure::parse_article_threads;
 use pdf_oxide::PdfDocument;
 
@@ -108,4 +111,45 @@ fn document_without_threads_yields_none() {
 
     let doc = PdfDocument::from_bytes(buf).unwrap();
     assert!(parse_article_threads(&doc).is_empty());
+}
+
+/// A chain of beads belongs to one thread: entries that name it again, or lead
+/// into it, add nothing (ISO 32000-1:2008 §12.4.3).
+#[test]
+fn test_a_thread_listed_again_is_read_once() {
+    let mut objects = vec![
+        (
+            1,
+            0,
+            format!(
+                "<< /Type /Catalog /Pages 2 0 R /Threads [{}11 0 R] >>",
+                "10 0 R ".repeat(20_000)
+            )
+            .into_bytes(),
+        ),
+        (2, 0, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+        (3, 0, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec()),
+        (10, 0, b"<< /F 20 0 R /I << /Title (Once) >> >>".to_vec()),
+        (11, 0, b"<< /F 700 0 R /I << /Title (Into) >> >>".to_vec()),
+        // Runs into the chain of the thread before it.
+        (700, 0, b"<< /N 20 0 R /P 3 0 R /R [0 0 7 7] >>".to_vec()),
+    ];
+    objects.extend((0..500u32).map(|i| {
+        let next = 20 + (i + 1) % 500;
+        let bead = format!("<< /N {next} 0 R /P 3 0 R /R [0 0 {} 5] >>", i + 1);
+        (20 + i, 0, bead.into_bytes())
+    }));
+    objects.sort_by_key(|object| object.0);
+    let document = PdfDocument::from_bytes(build_pdf_from_objects(&objects)).expect("open");
+    let threads: Vec<(Option<String>, usize)> = parse_article_threads(&document)
+        .into_iter()
+        .map(|thread| (thread.title, thread.beads.len()))
+        .collect();
+    assert_eq!(
+        threads,
+        [
+            (Some("Once".to_string()), 500),
+            (Some("Into".to_string()), 1)
+        ]
+    );
 }

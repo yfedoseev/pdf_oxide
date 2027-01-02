@@ -249,6 +249,60 @@ pub struct PaintImage {
     pub data: ImageData,
 }
 
+/// Most bytes of `::before` and `::after` text painted into a document. The
+/// stylesheet states it once and every element it matches repeats it.
+const MAX_GENERATED_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
+/// The generated content of a box, which belongs to the box and not to each of
+/// the pages it reaches: the marker and `::before` are painted where the box
+/// starts and `::after` where it ends.
+struct GeneratedContent {
+    /// The first and last page each box is painted on.
+    pages: std::collections::HashMap<u32, (usize, usize)>,
+    /// How many more bytes of text are painted.
+    left: usize,
+}
+
+impl GeneratedContent {
+    fn of(doc: &PaginatedDocument) -> Self {
+        let mut pages = std::collections::HashMap::new();
+        for page in &doc.pages {
+            for painted in &page.boxes {
+                pages
+                    .entry(painted.box_id)
+                    .or_insert((page.page_index, page.page_index))
+                    .1 = page.page_index;
+            }
+        }
+        Self {
+            pages,
+            left: MAX_GENERATED_TEXT_BYTES,
+        }
+    }
+
+    fn starts_on(&self, box_id: u32, page: usize) -> bool {
+        self.pages.get(&box_id).is_some_and(|pages| pages.0 == page)
+    }
+
+    fn ends_on(&self, box_id: u32, page: usize) -> bool {
+        self.pages.get(&box_id).is_some_and(|pages| pages.1 == page)
+    }
+
+    /// As much of `text` as is still painted.
+    fn take<'t>(&mut self, text: &'t str) -> &'t str {
+        let taken = crate::utils::safe_prefix(text, self.left);
+        self.left -= taken.len();
+        if taken.len() < text.len() {
+            crate::html_css::layout::taffy_style::warn_once(
+                "the document has more generated content (::before, ::after) than is painted; \
+                 the rest is left out"
+                    .into(),
+            );
+        }
+        taken
+    }
+}
+
 /// Emit `doc` to `writer`, one page per [`PageFragment`].
 ///
 /// `style_for` returns the cascaded computed style for a given box id
@@ -270,6 +324,22 @@ pub fn paint_document<'sty>(
     pseudo_after_for: impl Fn(u32) -> Option<String>,
     image_for: impl Fn(u32) -> Option<PaintImage>,
 ) {
+    // The styles of a box are asked for by every box below it, and a tall box is painted
+    // on each page it reaches, so each is taken from the caller once.
+    let style_cache: std::cell::RefCell<
+        std::collections::HashMap<u32, Option<std::rc::Rc<ComputedStyles<'sty>>>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    let cached = |id: u32| -> Option<std::rc::Rc<ComputedStyles<'sty>>> {
+        style_cache
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| style_for(id).map(std::rc::Rc::new))
+            .clone()
+    };
+    let canvas = canvas_background(tree, &cached);
+    let mut memo = PaintMemo::default();
+    let mut found = FoundText::new();
+    let mut generated = GeneratedContent::of(doc);
     for page in &doc.pages {
         let mut page_builder =
             writer.add_page(doc.config.width_px * PT_PER_PX, doc.config.height_px * PT_PER_PX);
@@ -283,7 +353,10 @@ pub fn paint_document<'sty>(
             doc.config.height_px,
             doc.config.margin_px.left,
             doc.config.margin_px.top,
-            &style_for,
+            canvas,
+            &cached,
+            &mut memo,
+            &mut found,
             font_resource_name,
             font_size_px,
             &link_href_for,
@@ -291,6 +364,7 @@ pub fn paint_document<'sty>(
             &font_for_box,
             &pseudo_before_for,
             &pseudo_after_for,
+            &mut generated,
             &image_for,
             doc,
         );
@@ -396,7 +470,7 @@ impl PxPage<'_, '_> {
 /// page, or `None` if both are transparent/absent.
 fn canvas_background<'sty>(
     tree: &BoxTree,
-    style_for: &impl Fn(u32) -> Option<ComputedStyles<'sty>>,
+    style_for: &impl Fn(u32) -> Option<std::rc::Rc<ComputedStyles<'sty>>>,
 ) -> Option<(f32, f32, f32)> {
     fn bg_of(styles: &ComputedStyles<'_>) -> Option<(f32, f32, f32)> {
         let rv = styles.get("background-color")?;
@@ -417,7 +491,7 @@ fn canvas_background<'sty>(
     // paragraph there, whose background is its own.
     let root = first_element_child(BoxTree::ROOT)?;
     if tag_is(root, "html") {
-        if let Some(rgb) = style_for(root).as_ref().and_then(bg_of) {
+        if let Some(rgb) = style_for(root).as_deref().and_then(bg_of) {
             return Some(rgb);
         }
         let body = tree
@@ -426,13 +500,18 @@ fn canvas_background<'sty>(
             .iter()
             .copied()
             .find(|&c| tag_is(c, "body"))?;
-        return style_for(body).as_ref().and_then(bg_of);
+        return style_for(body).as_deref().and_then(bg_of);
     }
     if tag_is(root, "body") {
-        return style_for(root).as_ref().and_then(bg_of);
+        return style_for(root).as_deref().and_then(bg_of);
     }
     None
 }
+
+/// What each text box looks like, which is found by walking its ancestors, so it is found
+/// once per box however many pieces it has; `None` for one that is not shown.
+type FoundText =
+    std::collections::HashMap<u32, Option<((f32, f32), TextLook, Option<String>, Option<String>)>>;
 
 fn paint_page<'sty>(
     page_builder: &mut PxPage<'_, '_>,
@@ -442,7 +521,10 @@ fn paint_page<'sty>(
     page_height_px: f32,
     margin_left: f32,
     margin_top: f32,
-    style_for: &impl Fn(u32) -> Option<ComputedStyles<'sty>>,
+    canvas: Option<(f32, f32, f32)>,
+    cached: &impl Fn(u32) -> Option<std::rc::Rc<ComputedStyles<'sty>>>,
+    memo: &mut PaintMemo,
+    found: &mut FoundText,
     font_resource_name: &str,
     font_size_px: f32,
     link_href_for: &impl Fn(u32) -> Option<String>,
@@ -450,35 +532,19 @@ fn paint_page<'sty>(
     font_for_box: &impl Fn(u32) -> Option<String>,
     pseudo_before_for: &impl Fn(u32) -> Option<String>,
     pseudo_after_for: &impl Fn(u32) -> Option<String>,
+    generated: &mut GeneratedContent,
     image_for: &impl Fn(u32) -> Option<PaintImage>,
     doc: &PaginatedDocument,
 ) {
     let in_lines = &doc.in_lines;
-    // The styles of a box are asked for by every box below it, so each is
-    // taken from the caller once.
-    let style_cache: std::cell::RefCell<
-        std::collections::HashMap<u32, Option<std::rc::Rc<ComputedStyles<'sty>>>>,
-    > = std::cell::RefCell::new(std::collections::HashMap::new());
-    let mut memo = PaintMemo::default();
-    let cached = |id: u32| -> Option<std::rc::Rc<ComputedStyles<'sty>>> {
-        style_cache
-            .borrow_mut()
-            .entry(id)
-            .or_insert_with(|| style_for(id).map(std::rc::Rc::new))
-            .clone()
-    };
     // CSS 2.1 §14.2 / CSS Backgrounds 3 §3.11.2 — canvas background
     // propagation: the root element's `background-color` (or, if that
     // is transparent, the `body` element's) is propagated to the page
     // canvas and painted over the *entire* page, under all content.
-    if let Some((r, g, b)) = canvas_background(tree, style_for) {
+    if let Some((r, g, b)) = canvas {
         page_builder.fill_rect_colored(0.0, 0.0, page_width_px, page_height_px, r, g, b);
     }
-    // What a text box looks like is found by walking its ancestors, so it is
-    // found once per box however many pieces it has.
-    type Found = Option<((f32, f32), TextLook, Option<String>, Option<String>)>;
-    let mut found: std::collections::HashMap<u32, Found> = std::collections::HashMap::new();
-    for item in paint_order(fragment, tree, &cached) {
+    for item in paint_order(fragment, tree, cached) {
         let pb = match item {
             PaintItem::Box(i) => &fragment.boxes[i],
             PaintItem::Line(i) => {
@@ -486,9 +552,9 @@ fn paint_page<'sty>(
                     page_builder,
                     &fragment.text_lines[i],
                     tree,
-                    &cached,
-                    &mut memo,
-                    &mut found,
+                    cached,
+                    memo,
+                    found,
                     page_height_px,
                     margin_left,
                     margin_top,
@@ -505,7 +571,7 @@ fn paint_page<'sty>(
         // a pre-paint offset (correct for all leaf emissions — text, images,
         // links); opacity <= 0.01 on ANY ancestor skips the box entirely, so
         // text children of a hidden element stay invisible too.
-        let Some((tx, ty)) = ancestor_effects(&mut memo, tree, &cached, pb.box_id) else {
+        let Some((tx, ty)) = ancestor_effects(memo, tree, cached, pb.box_id) else {
             continue;
         };
         // Convert top-down (HTML) y to bottom-up (PDF) y.
@@ -563,7 +629,7 @@ fn paint_page<'sty>(
             // Borders: each side in its width and colour (CSS Backgrounds 3
             // §3); a cell of a collapsed table draws the border that won
             // where it meets its neighbours, and the table none of its own.
-            let current = text_look(&mut memo, tree, &cached, pb.box_id, font_size_px)
+            let current = text_look(memo, tree, cached, pb.box_id, font_size_px)
                 .color
                 .unwrap_or([0.0, 0.0, 0.0]);
             let area = (abs_x, abs_top_y, pb.local.width, pb.local.height);
@@ -580,12 +646,14 @@ fn paint_page<'sty>(
 
         // Per-element CSS properties — walk up to the nearest ancestor
         // with each declaration, falling back to sensible defaults.
-        let look = text_look(&mut memo, tree, &cached, pb.box_id, font_size_px);
+        let look = text_look(memo, tree, cached, pb.box_id, font_size_px);
         let box_font_size_px = look.size;
 
         // List marker — bullet or number drawn at the top-left of the
         // <li> box, offset into the gutter to the left of the content.
-        if let Some(marker) = marker_for(pb.box_id) {
+        let starts_here = generated.starts_on(pb.box_id, fragment.page_index);
+        let marker = starts_here.then(|| marker_for(pb.box_id)).flatten();
+        if let Some(marker) = marker {
             if !marker.is_empty() {
                 let marker_pdf_y = page_height_px - abs_top_y - box_font_size_px;
                 let marker_x = (abs_x - box_font_size_px * 1.2).max(0.0);
@@ -676,12 +744,14 @@ fn paint_page<'sty>(
                     .into(),
             );
         }
-        if node.element.is_some() && !inline_element {
+        let generates = node.element.is_some() && !inline_element;
+        if generates && starts_here {
             if let Some(before) = pseudo_before_for(pb.box_id) {
+                let before = generated.take(&before);
                 if !before.is_empty() {
                     let y = page_height_px - abs_top_y - box_font_size_px;
                     page_builder.add_embedded_text(
-                        &before,
+                        before,
                         abs_x,
                         y,
                         box_font_name,
@@ -689,11 +759,14 @@ fn paint_page<'sty>(
                     );
                 }
             }
+        }
+        if generates && generated.ends_on(pb.box_id, fragment.page_index) {
             if let Some(after) = pseudo_after_for(pb.box_id) {
+                let after = generated.take(&after);
                 if !after.is_empty() {
                     let y = page_height_px - abs_top_y - pb.local.height;
                     page_builder.add_embedded_text(
-                        &after,
+                        after,
                         abs_x,
                         y,
                         box_font_name,

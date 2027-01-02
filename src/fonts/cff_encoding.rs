@@ -643,11 +643,11 @@ pub(crate) fn parse_cff_weight_name(font_data: &[u8]) -> Option<String> {
             pos += 1;
         } else if b0 == 30 {
             let (v, used) = parse_dict_real(dict, pos)?;
-            operands.push(v);
+            push_operand(&mut operands, v)?;
             pos += used;
         } else {
             let (v, used) = parse_dict_operand(dict, pos)?;
-            operands.push(v as f64);
+            push_operand(&mut operands, f64::from(v))?;
             pos += used;
         }
     }
@@ -698,11 +698,11 @@ pub(crate) fn parse_cff_font_matrix_scale(font_data: &[u8]) -> Option<f64> {
             pos += 1;
         } else if b0 == 30 {
             let (v, used) = parse_dict_real(dict, pos)?;
-            operands.push(v);
+            push_operand(&mut operands, v)?;
             pos += used;
         } else {
             let (v, used) = parse_dict_operand(dict, pos)?;
-            operands.push(v as f64);
+            push_operand(&mut operands, f64::from(v))?;
             pos += used;
         }
     }
@@ -749,7 +749,15 @@ pub(crate) fn parse_cff_cid_to_gid(font_data: &[u8]) -> Option<HashMap<u16, u16>
     if charstrings_offset <= 0 {
         return None;
     }
-    let num_glyphs = read_index_count(cff_data, charstrings_offset as usize)? as usize;
+    let charstrings_offset = usize::try_from(charstrings_offset).ok()?;
+    let num_glyphs = read_index_count(cff_data, charstrings_offset)? as usize;
+    // An offset for each glyph and one more follow the count: a number of glyphs the
+    // program has no room for would make a table far larger than the program.
+    let bytes_per_offset = usize::from(*cff_data.get(charstrings_offset + 2)?);
+    let offsets = (num_glyphs + 1).checked_mul(bytes_per_offset)?;
+    if bytes_per_offset == 0 || offsets > cff_data.len() - (charstrings_offset + 3) {
+        return None;
+    }
 
     // Charset offsets 0/1/2 name the predefined charsets, none of which is
     // CID-keyed, so a CID-keyed font always carries its own table.
@@ -799,55 +807,17 @@ fn top_dict_has_ros(dict: &[u8]) -> bool {
     false
 }
 
-/// Parse a CFF Top DICT to extract encoding and charset offsets.
+/// The (Encoding, charset) offsets of a CFF Top DICT.
 fn parse_top_dict(dict_data: &[u8]) -> (i32, i32) {
-    let mut encoding_offset: i32 = 0; // Default: StandardEncoding
-    let mut charset_offset: i32 = 0; // Default: ISOAdobe charset
+    let (_, encoding, charset) = parse_top_dict_with_charstrings(dict_data);
+    (encoding, charset)
+}
 
-    let mut pos = 0;
-    let mut operand_stack: Vec<i32> = Vec::new();
-
-    while pos < dict_data.len() {
-        let b0 = dict_data[pos];
-        if b0 <= 21 {
-            // Operator
-            let op = if b0 == 12 {
-                pos += 1;
-                if pos >= dict_data.len() {
-                    break;
-                }
-                (12u16 << 8) | dict_data[pos] as u16
-            } else {
-                b0 as u16
-            };
-
-            match op {
-                16 => {
-                    // Encoding (operator 16)
-                    if let Some(&val) = operand_stack.last() {
-                        encoding_offset = val;
-                    }
-                },
-                15 => {
-                    // charset (operator 15)
-                    if let Some(&val) = operand_stack.last() {
-                        charset_offset = val;
-                    }
-                },
-                _ => {},
-            }
-
-            operand_stack.clear();
-            pos += 1;
-        } else if let Some((val, consumed)) = parse_dict_operand(dict_data, pos) {
-            operand_stack.push(val);
-            pos += consumed;
-        } else {
-            pos += 1;
-        }
-    }
-
-    (encoding_offset, charset_offset)
+/// Put `operand` with those of the operator that follows, or `None` past the
+/// 48 an operator may have (TN #5176 §4): the DICT is not read on.
+pub(crate) fn push_operand<T>(operands: &mut Vec<T>, operand: T) -> Option<()> {
+    const MOST_DICT_OPERANDS: usize = 48;
+    (operands.len() < MOST_DICT_OPERANDS).then(|| operands.push(operand))
 }
 
 /// Parse the CFF Top DICT and surface (CharStrings, Encoding, charset)
@@ -899,8 +869,13 @@ fn parse_top_dict_with_charstrings(dict_data: &[u8]) -> (i32, i32, i32) {
             operand_stack.clear();
             pos += 1;
         } else if let Some((val, consumed)) = parse_dict_operand(dict_data, pos) {
-            operand_stack.push(val);
+            if push_operand(&mut operand_stack, val).is_none() {
+                break;
+            }
             pos += consumed;
+        } else if b0 == 30 {
+            // A real number that is not ended takes all that is left.
+            break;
         } else {
             pos += 1;
         }
@@ -1072,6 +1047,7 @@ fn resolve_glyph_name<'a>(sid: u16, string_index: &'a [&'a [u8]]) -> Option<Stri
         if idx < string_index.len() {
             std::str::from_utf8(string_index[idx])
                 .ok()
+                .filter(|s| s.len() <= super::font_dict::MAX_GLYPH_NAME_BYTES)
                 .map(|s| s.to_string())
         } else {
             None
@@ -1698,9 +1674,31 @@ impl<'a> CffGlyphNames<'a> {
         };
         match sid_to_name(sid) {
             Some(name) if sid <= 390 => Some(name),
-            _ => std::str::from_utf8(self.strings.get(usize::from(sid.checked_sub(391)?))?).ok(),
+            _ => {
+                let name = *self.strings.get(usize::from(sid.checked_sub(391)?))?;
+                // Every glyph may have one string for its name: one that is too long is
+                // not read.
+                (name.len() <= super::font_dict::MAX_GLYPH_NAME_BYTES)
+                    .then(|| std::str::from_utf8(name).ok())?
+            },
         }
     }
+}
+
+/// Whether the longest string of `cff_data`, a CFF table, can be read once for each of
+/// `glyphs` glyphs. That may be a licence of some thousand bytes, which names none.
+pub(crate) fn strings_can_be_read_for_all(cff_data: &[u8], glyphs: u16) -> bool {
+    /// Read in a fraction of a second.
+    const MAX_BYTES_OF_NAMES: usize = 1 << 28;
+    let strings = || {
+        let (_, after_name) = parse_index(cff_data, usize::from(*cff_data.get(2)?))?;
+        let (_, after_top_dict) = parse_index(cff_data, after_name)?;
+        Some(parse_index(cff_data, after_top_dict)?.0)
+    };
+    strings().is_some_and(|all| {
+        let longest = all.iter().map(|string| string.len()).max().unwrap_or(0);
+        longest.saturating_mul(usize::from(glyphs)) <= MAX_BYTES_OF_NAMES
+    })
 }
 
 /// The string id of each of `glyphs` glyphs in the charset of format 0, 1

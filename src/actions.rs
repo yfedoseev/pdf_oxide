@@ -261,13 +261,216 @@ fn refs_in(obj: &Object, load: Load<'_>) -> Vec<ObjectRef> {
     }
 }
 
-/// The owner's triggers, each with the action it holds.
-pub(crate) fn triggers(owner: &Dict, load: Load<'_>) -> Vec<(Trigger, Object)> {
+/// What one action is and leads to.
+#[derive(Default)]
+pub(crate) struct Action {
+    /// Its `/S`, and `JavaScript` where a `/JS` script comes with another type:
+    /// Rendition actions carry one (§12.6.4.13), and whatever its `/S`, the
+    /// action runs it.
+    types: Vec<String>,
+    /// The `/S` it states.
+    pub(crate) kind: Option<String>,
+    /// What a named action does, its `/N` (§12.6.4.11).
+    pub(crate) name: Option<String>,
+    /// Its `/Next` actions.
+    next: Vec<Object>,
+}
+
+impl Action {
+    fn of(action: &Object) -> Self {
+        let (Object::Dictionary(dict) | Object::Stream { dict, .. }) = action else {
+            return Self::default();
+        };
+        let name_of = |key: &str| dict.get(key).and_then(Object::as_name).map(str::to_string);
+        let kind = name_of("S");
+        let mut types: Vec<String> = kind.iter().cloned().collect();
+        if dict.contains_key("JS") && kind.as_deref() != Some(JAVASCRIPT) {
+            types.push(JAVASCRIPT.to_string());
+        }
+        let next = match dict.get("Next") {
+            Some(Object::Array(next)) => next.clone(),
+            next => next.cloned().into_iter().collect(),
+        };
+        let name = kind
+            .as_ref()
+            .filter(|kind| *kind == "Named")
+            .and_then(|_| name_of("N"));
+        Self {
+            types,
+            kind,
+            name,
+            next,
+        }
+    }
+}
+
+const JAVASCRIPT: &str = "JavaScript";
+
+/// Reads the actions of a document's owners. Owners may share an `/AA`, its
+/// entries an action, and actions what follows them: each is read once.
+pub(crate) struct ActionReader<'a> {
+    load: Load<'a>,
+    actions: HashMap<ObjectRef, Arc<Action>>,
+    runs_javascript: HashMap<ObjectRef, bool>,
+    lists: HashSet<ObjectRef>,
+    /// How many more actions are gone to.
+    left: usize,
+}
+
+impl<'a> ActionReader<'a> {
+    pub(crate) fn new(load: Load<'a>) -> Self {
+        Self {
+            load,
+            actions: HashMap::new(),
+            runs_javascript: HashMap::new(),
+            lists: HashSet::new(),
+            left: MAX_NODES,
+        }
+    }
+
+    /// Whether there are more actions than are gone to.
+    pub(crate) fn is_spent(&self) -> bool {
+        self.left == 0
+    }
+
+    fn go_to_one_more(&mut self) {
+        self.left -= 1;
+        if self.is_spent() {
+            crate::extractors::warnings::report_content_skipped(format!(
+                "the document leads to more than {MAX_NODES} actions; the later ones are not \
+                 read and are taken for scripts"
+            ));
+        }
+    }
+
+    fn action(&mut self, action: &Object) -> Arc<Action> {
+        let Object::Reference(r) = action else {
+            return Arc::new(Action::of(action));
+        };
+        let load = self.load;
+        let read = || Arc::new(load(*r).map_or_else(Action::default, |object| Action::of(&object)));
+        Arc::clone(self.actions.entry(*r).or_insert_with(read))
+    }
+
+    /// The triggers of `owner`, without those of an `/AA` that an owner before
+    /// it has too.
+    pub(crate) fn triggers(&mut self, owner: &Dict) -> Vec<(Trigger, Object)> {
+        let additional = match owner.get("AA") {
+            Some(Object::Reference(r)) if !self.lists.insert(*r) => false,
+            _ => true,
+        };
+        triggers_of(owner, self.load, additional)
+    }
+
+    /// The type of every action `action` reaches, itself and its `/Next`
+    /// chain, each type once.
+    pub(crate) fn types(&mut self, action: &Object) -> Vec<String> {
+        let mut types: Vec<String> = Vec::new();
+        for reached in self.reached(action) {
+            for found in &reached.types {
+                if !types.contains(found) {
+                    types.push(found.clone());
+                }
+            }
+        }
+        types
+    }
+
+    /// Every action `action` reaches, itself and its `/Next` chain. An array
+    /// at the top is a destination (an `/OpenAction` may be one), not an
+    /// action, and reaches none.
+    pub(crate) fn reached(&mut self, action: &Object) -> Vec<Arc<Action>> {
+        let mut reached = Vec::new();
+        if matches!(action, Object::Array(_)) {
+            return reached;
+        }
+        let mut seen: HashSet<ObjectRef> = HashSet::new();
+        let mut stack = vec![action.clone()];
+        while let Some(node) = stack.pop() {
+            if node.as_reference().is_some_and(|r| !seen.insert(r)) {
+                continue;
+            }
+            if self.is_spent() {
+                break;
+            }
+            self.go_to_one_more();
+            let action = self.action(&node);
+            stack.extend(action.next.iter().rev().cloned());
+            reached.push(action);
+        }
+        reached
+    }
+
+    /// Whether `action` runs JavaScript, itself or through its `/Next` chain.
+    /// An action that is not gone to any more is taken for one that does.
+    fn runs_javascript(&mut self, action: &Object) -> bool {
+        if matches!(action, Object::Array(_)) {
+            return false;
+        }
+        // The actions gone to, each with the one it follows.
+        let mut reached: Vec<(Option<ObjectRef>, Option<usize>)> = Vec::new();
+        let mut seen: HashSet<ObjectRef> = HashSet::new();
+        let mut stack = vec![(action.clone(), None)];
+        while let Some((node, after)) = stack.pop() {
+            let number = node.as_reference();
+            if number.is_some_and(|r| !seen.insert(r)) {
+                continue;
+            }
+            let known = number.and_then(|r| self.runs_javascript.get(&r).copied());
+            if known == Some(false) {
+                continue;
+            }
+            if self.is_spent() {
+                return true;
+            }
+            self.go_to_one_more();
+            let action = self.action(&node);
+            if known == Some(true) || action.types.iter().any(|t| t == JAVASCRIPT) {
+                // So do those that lead here.
+                self.runs_javascript.extend(number.map(|r| (r, true)));
+                let mut before = after;
+                while let Some((number, after)) = before.map(|at: usize| reached[at]) {
+                    self.runs_javascript.extend(number.map(|r| (r, true)));
+                    before = after;
+                }
+                return true;
+            }
+            let here = reached.len();
+            reached.push((number, after));
+            stack.extend(
+                action
+                    .next
+                    .iter()
+                    .rev()
+                    .map(|next| (next.clone(), Some(here))),
+            );
+        }
+        self.runs_javascript
+            .extend(seen.into_iter().map(|r| (r, false)));
+        false
+    }
+
+    /// Those of [`Self::triggers`] whose actions run JavaScript.
+    pub(crate) fn javascript_triggers(&mut self, owner: &Dict) -> Vec<Trigger> {
+        self.triggers(owner)
+            .into_iter()
+            .filter(|(_, action)| self.runs_javascript(action))
+            .map(|(trigger, _)| trigger)
+            .collect()
+    }
+}
+
+/// The owner's triggers, each with the action it holds, those of its `/AA`
+/// where `additional`.
+fn triggers_of(owner: &Dict, load: Load<'_>, additional: bool) -> Vec<(Trigger, Object)> {
     let mut out = Vec::new();
     for key in ["OpenAction", "A"] {
         if let Some(action) = owner.get(key) {
             out.push((Trigger::Entry(key), action.clone()));
         }
+    }
+    if !additional {
+        return out;
     }
     let shared;
     let aa = match owner.get("AA") {
@@ -287,97 +490,48 @@ pub(crate) fn triggers(owner: &Dict, load: Load<'_>) -> Vec<(Trigger, Object)> {
     out
 }
 
-/// The `/S` type of every action `action` reaches, itself and its `/Next`
-/// chain; an action with a `/JS` entry also reaches `JavaScript`. An array at the top is a destination (an `/OpenAction` may be
-/// one), not an action, and reaches none.
-pub(crate) fn action_types(action: &Object, load: Load<'_>) -> Vec<String> {
-    let mut types = Vec::new();
-    if matches!(action, Object::Array(_)) {
-        return types;
-    }
-    let mut seen: HashSet<ObjectRef> = HashSet::new();
-    let mut stack = vec![action.clone()];
-    let mut visited = 0usize;
-    while let Some(node) = stack.pop() {
-        visited += 1;
-        if visited > MAX_NODES {
-            break;
-        }
-        let node = match node {
-            Object::Reference(r) => {
-                if !seen.insert(r) {
-                    continue;
-                }
-                match load(r) {
-                    Some(object) => object,
-                    None => continue,
-                }
-            },
-            direct => Arc::new(direct),
-        };
-        let (Object::Dictionary(dict) | Object::Stream { dict, .. }) = &*node else {
-            continue;
-        };
-        let s = dict.get("S").and_then(Object::as_name);
-        if let Some(s) = s {
-            types.push(s.to_string());
-        }
-        // A `/JS` script is carried by Rendition actions too (§12.6.4.13):
-        // whatever its `/S`, the action runs JavaScript.
-        if dict.contains_key("JS") && s != Some("JavaScript") {
-            types.push("JavaScript".to_string());
-        }
-        match dict.get("Next") {
-            Some(Object::Array(next)) => stack.extend(next.iter().rev().cloned()),
-            Some(next) => stack.push(next.clone()),
-            None => {},
-        }
-    }
-    types
+/// What [`remove_triggers`] took from an owner, and what it left to do.
+#[derive(Default)]
+pub(crate) struct Removed {
+    pub(crate) actions: Vec<Object>,
+    /// The object that holds the owner's `/AA`, which other owners may have as
+    /// well: its entries go there, with [`remove_additional`].
+    pub(crate) shared: Option<ObjectRef>,
 }
 
-/// The triggers of `owner` whose actions reach an action of type `kind`.
-pub(crate) fn triggers_reaching(owner: &Dict, kind: &str, load: Load<'_>) -> Vec<Trigger> {
-    triggers(owner, load)
-        .into_iter()
-        .filter(|(_, action)| action_types(action, load).iter().any(|t| t == kind))
-        .map(|(trigger, _)| trigger)
+/// Takes `triggers`, each with its whole `/Next` chain, out of `owner`, and an
+/// `/AA` of its own that has no entry left.
+pub(crate) fn remove_triggers(owner: &mut Dict, triggers: &[Trigger]) -> Removed {
+    let mut removed = Removed::default();
+    for trigger in triggers {
+        if let Trigger::Entry(key) = trigger {
+            removed.actions.extend(owner.remove(*key));
+        }
+    }
+    if triggers.iter().any(|t| matches!(t, Trigger::Additional(_))) {
+        match owner.get_mut("AA") {
+            Some(Object::Reference(r)) => removed.shared = Some(*r),
+            Some(Object::Dictionary(aa)) => {
+                removed.actions.extend(remove_additional(aa, triggers));
+                if aa.is_empty() {
+                    owner.remove("AA");
+                }
+            },
+            _ => {},
+        }
+    }
+    removed
+}
+
+/// Takes the entries `triggers` name out of `aa`, an `/AA`.
+pub(crate) fn remove_additional(aa: &mut Dict, triggers: &[Trigger]) -> Vec<Object> {
+    triggers
+        .iter()
+        .filter_map(|trigger| match trigger {
+            Trigger::Additional(key) => aa.remove(key),
+            Trigger::Entry(_) => None,
+        })
         .collect()
-}
-
-/// `owner` without the given triggers. An `/AA` is rewritten inline with the
-/// entries gone, and dropped when none is left. A trigger is removed with its
-/// whole `/Next` chain.
-pub(crate) fn without_triggers(owner: &Dict, remove: &[Trigger], load: Load<'_>) -> Dict {
-    let mut out = owner.clone();
-    let mut aa_keys = Vec::new();
-    for trigger in remove {
-        match trigger {
-            Trigger::Entry(key) => {
-                out.remove(*key);
-            },
-            Trigger::Additional(key) => aa_keys.push(key.as_str()),
-        }
-    }
-    if !aa_keys.is_empty() {
-        let aa = match out.get("AA") {
-            Some(Object::Dictionary(d)) => Some(d.clone()),
-            Some(Object::Reference(r)) => match load(*r).as_deref() {
-                Some(Object::Dictionary(d)) => Some(d.clone()),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(mut aa) = aa {
-            aa.retain(|k, _| !aa_keys.contains(&k.as_str()));
-            if aa.is_empty() {
-                out.remove("AA");
-            } else {
-                out.insert("AA".to_string(), Object::Dictionary(aa));
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]

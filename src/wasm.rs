@@ -758,7 +758,7 @@ impl WasmPdfDocument {
     fn reread(&self, pending: &StaleReader) -> Result<(), JsValue> {
         let (bytes, source_after, generation) = {
             let mut editor = self.editor()?;
-            let bytes = editor.snapshot_bytes().map_err(|e| error_of(&e))?;
+            let bytes = editor.bytes_to_read().map_err(|e| error_of(&e))?;
             (bytes, editor.output_source_indices(), editor.edit_generation())
         };
         let reread = crate::document::PdfDocument::from_bytes(bytes).map_err(|e| error_of(&e))?;

@@ -167,3 +167,56 @@ fn non_finite_inputs_do_not_panic() {
     let q = RedactionRegion::from_quad([f32::NAN; 8], None);
     let _ = q.quad_contains_point(&Point::new(0.0, 0.0));
 }
+
+/// Every glyph is compared with every region: a page that has very many of both is refused,
+/// and the next one is not.
+#[test]
+fn test_a_page_with_too_many_regions_for_its_glyphs_is_refused() {
+    use crate::redaction::text_engine::FontMetrics;
+    use crate::redaction::{redact_content_stream, RedactionOptions};
+    struct HalfEm;
+    impl FontMetrics for HalfEm {
+        fn width(&self, _font: &str, _code: u32) -> f32 {
+            500.0
+        }
+    }
+    let mut regions = RegionSet::new(0);
+    for _ in 0..1000 {
+        regions.push(RedactionRegion::from_rect(500.0, 700.0, 510.0, 710.0, None));
+    }
+    let redacted = |glyphs: usize| {
+        let content = format!("BT /F1 1 Tf 10 10 Td ({}) Tj ET", "a".repeat(glyphs));
+        let options = RedactionOptions::default();
+        redact_content_stream(content.as_bytes(), &regions, &options, &HalfEm)
+            .map(|(_, report)| report.glyphs_removed)
+            .map_err(|error| error.to_string())
+    };
+    assert_eq!(redacted(100), Ok(0));
+    let refused = "Unsupported feature: the page has too many regions for what is drawn on it: to \
+                   compare them takes more than 1000000 steps, so redaction is refused";
+    assert_eq!(redacted(2000), Err(refused.to_string()));
+    assert_eq!(redacted(100), Ok(0));
+}
+
+/// The region of a line of text reaches what is above and below it, and not what begins
+/// where it ends; one without an extent, or that leans, still holds its place.
+#[test]
+fn test_a_region_that_spares_what_is_beside_it_is_padded_across_its_line() {
+    let touches = |region: &RedactionRegion, x: f32, y: f32, width: f32, height: f32| {
+        region.intersects_rect(&Rect::new(x, y, width, height), DEFAULT_EDGE_PADDING)
+    };
+    let plain = RedactionRegion::from_rect(20.0, 10.0, 40.0, 20.0, None);
+    let along_x = plain.sparing_beside(Axis::X);
+    let along_y = plain.sparing_beside(Axis::Y);
+    assert!(touches(&along_x, 20.0, 12.0, 0.5, 6.0) && touches(&along_x, 39.5, 12.0, 0.5, 6.0));
+    for (x, y, width, height) in [(40.0, 12.0, 5.0, 6.0), (15.0, 12.0, 5.0, 6.0)] {
+        assert!(!touches(&along_x, x, y, width, height));
+        assert!(touches(&along_y, x, y, width, height) && touches(&plain, x, y, width, height));
+    }
+    for (x, y, width, height) in [(25.0, 20.0, 6.0, 5.0), (25.0, 5.0, 6.0, 5.0)] {
+        assert!(!touches(&along_y, x, y, width, height));
+        assert!(touches(&along_x, x, y, width, height) && touches(&plain, x, y, width, height));
+    }
+    let thin = RedactionRegion::from_rect(20.0, 10.0, 20.1, 20.0, None).sparing_beside(Axis::X);
+    assert!(touches(&thin, 20.0, 12.0, 0.1, 6.0));
+}

@@ -16,6 +16,7 @@
 use crate::content::operators::{Operator, TextElement};
 use crate::error::Result;
 use crate::extractors::warnings::note_content_left_unread;
+use crate::limits::name_in_state;
 use crate::object::Object;
 use crate::parser::parse_object;
 use nom::bytes::complete::take_while1;
@@ -220,9 +221,7 @@ fn report_unended_text_object() {
 /// an inline image `BI … ID … EI` is one.
 fn operator_cap_cut(data: &[u8]) -> Option<usize> {
     let cap = effective_max_operators();
-    // Every operator but the last needs a byte after it to end it, so a
-    // stream shorter than this cannot reach the cap and is not scanned.
-    if cap == 0 || data.len() < cap.saturating_mul(2).saturating_sub(1) {
+    if !may_pass_operator_bound(data.len()) {
         return None;
     }
     // A page's stream is walked for its text, its paths and its images, and
@@ -602,19 +601,32 @@ pub(crate) fn may_reach_operator_bound(len: usize) -> bool {
 /// `handler` may also be given an operator `wanted` does not accept, when a
 /// malformed run of operands reads differently under the full parser, so it
 /// matches on the operators it acts on.
+///
+/// Returns how the stream ends, for a caller that adds to it.
 pub(crate) fn for_each_wanted_operator(
     data: &[u8],
     wanted: impl Fn(&[u8]) -> bool,
     mut handler: impl FnMut(Operator),
-) {
+) -> ContentEnd {
     #[cfg(test)]
     LEAN_SCANS.with(|n| n.set(n.get() + 1));
-    let data = match operator_cap_cut(data) {
-        Some(cut) => &data[..cut],
-        None => data,
+    let cut = operator_cap_cut(data);
+    // Where the operands begin of which one has no end.
+    let mut unended: Option<usize> = None;
+    // Whether what comes after one was read nevertheless, as it makes no operand.
+    let mut is_broken = false;
+    let end_of = |unended: Option<usize>, is_broken: bool| match unended {
+        Some(at) => ContentEnd::WithinOperand(at),
+        None if is_broken => ContentEnd::AfterBrokenOperand,
+        None if cut.is_some() => ContentEnd::PastTheBound,
+        None => ContentEnd::Whole,
     };
+    let data = &data[..cut.unwrap_or(data.len())];
     let len = data.len();
     let mut i = 0usize;
+    // Where the last `]` and the last `>>` are, and the next `>` after a `<`, once asked.
+    let mut last_ends: [Option<Option<usize>>; 2] = [None; 2];
+    let mut next_end: Option<Option<usize>> = None;
     // Where the operands of the next operator begin.
     let mut operands_at = 0usize;
     while i < len {
@@ -635,15 +647,21 @@ pub(crate) fn for_each_wanted_operator(
                 // unterminated: how the full parser recovers decides what
                 // the rest of the stream reads as, so the rest is read by it.
                 _ => {
+                    if takes_in_what_follows(&data[i..], |from| {
+                        skip_literal_string_raw(from, 0).map(|end| &from[end..])
+                    }) {
+                        unended.get_or_insert(operands_at);
+                    }
                     parse_through(data, operands_at, len, &mut handler);
-                    return;
+                    return end_of(unended, is_broken);
                 },
             },
             b'<' if data.get(i + 1) != Some(&b'<') => {
-                let end = data[i + 1..]
-                    .iter()
-                    .position(|&c| c == b'>')
-                    .map(|p| i + 1 + p);
+                let end = match next_end {
+                    Some(end) if end.is_none_or(|end| end > i) => end,
+                    _ => memchr::memchr(b'>', &data[i + 1..]).map(|p| i + 1 + p),
+                };
+                next_end = Some(end);
                 let plain = end.is_some_and(|end| {
                     data[i + 1..end]
                         .iter()
@@ -653,17 +671,33 @@ pub(crate) fn for_each_wanted_operator(
                     Some(end) if plain => i = end + 1,
                     // Not a hexadecimal string the full parser reads as one.
                     _ => {
+                        if end.is_none() {
+                            unended.get_or_insert(operands_at);
+                        }
                         i = parse_through(data, operands_at, i + 1, &mut handler);
                         operands_at = i;
                     },
                 }
             },
             b'[' | b'<' => match crate::parser::parse_object(&data[i..]) {
+                // One without an end is read as far as the data goes.
+                Ok(([], _)) => {
+                    if takes_in_what_follows(&data[i..], |from| {
+                        Some(crate::parser::parse_object(from).ok()?.0)
+                    }) {
+                        unended.get_or_insert(operands_at);
+                    }
+                    i = len;
+                },
                 // An array or a dictionary, read as the full parser reads
                 // its operands: their syntax errors are recovered from in
                 // ways a skip would not reproduce.
                 Ok((rest, _)) => i = len - rest.len(),
                 Err(_) => {
+                    let end: &[u8] = if b == b'[' { b"]" } else { b">>" };
+                    let last = &mut last_ends[usize::from(b == b'<')];
+                    let last = last.get_or_insert_with(|| memchr::memmem::rfind(data, end));
+                    is_broken |= last.is_none_or(|last| last < i);
                     i = parse_through(data, operands_at, i + 1, &mut handler);
                     operands_at = i;
                 },
@@ -693,13 +727,24 @@ pub(crate) fn for_each_wanted_operator(
                     // where it ends (its filters among them), and no data.
                     match inline_image_extent(&data[i..], Some(inline_image_key_decides_end)) {
                         Ok((rest, (dict, _))) => {
+                            // One without an `EI` has all that follows as its samples.
+                            let is_unended = rest.is_empty()
+                                && takes_in_what_follows(&data[i..], |from| {
+                                    Some(inline_image_extent(from, None).ok()?.0)
+                                });
+                            if is_unended {
+                                unended.get_or_insert(operands_at);
+                            }
                             handler(Operator::InlineImage {
                                 dict: Box::new(dict),
                                 data: Vec::new(),
                             });
                             i = data.len() - rest.len();
                         },
-                        Err(_) => i = parse_through(data, operands_at, i, &mut handler),
+                        Err(_) => {
+                            is_broken = true;
+                            i = parse_through(data, operands_at, i, &mut handler);
+                        },
                     }
                 } else if !plain_operator || wanted(token) {
                     // A wanted operator, or a token whose reading depends on
@@ -711,6 +756,41 @@ pub(crate) fn for_each_wanted_operator(
             },
         }
     }
+    end_of(unended, is_broken)
+}
+
+/// How a content stream ends ([`for_each_wanted_operator`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ContentEnd {
+    /// With its last operator, or an operand that has an end.
+    Whole,
+    /// Within a string, an array, a dictionary or an inline image, which has no end:
+    /// what is added to the stream is a part of it. The operands it is among begin here.
+    WithinOperand(usize),
+    /// After an array, a dictionary or an inline image which has no end and could not be read.
+    /// What follows it was read all the same, and another reader may take it for a part of it.
+    AfterBrokenOperand,
+    /// Past the operator bound: what comes after that was not read.
+    PastTheBound,
+}
+
+/// Whether what `read` reads at the start of `data`, which goes as far as `data` does, would
+/// go on into what follows `data`. It gives what it leaves.
+fn takes_in_what_follows(data: &[u8], read: impl Fn(&[u8]) -> Option<&[u8]>) -> bool {
+    let followed = [data, b" Q"].concat();
+    !read(&followed).is_some_and(|rest| rest.trim_ascii() == b"Q")
+}
+
+/// Whether a stream of `len` bytes can have more operators than are read: every one but the
+/// last needs a byte after it to end it, so a shorter one need not be scanned.
+pub(crate) fn may_pass_operator_bound(len: usize) -> bool {
+    let cap = effective_max_operators();
+    cap > 0 && len >= cap.saturating_mul(2).saturating_sub(1)
+}
+
+/// Whether the operators of `data` are so many that the last are not read.
+pub(crate) fn passes_operator_bound(data: &[u8]) -> bool {
+    operator_cap_cut(data).is_some()
 }
 
 /// Whether `token` is a number as §7.3.3 writes one: an optional sign, then
@@ -772,11 +852,31 @@ const ANNEX_A_OPERATORS: &[&str] = &[
     "Tz", "v", "w", "W", "W*", "y", "'", "\"",
 ];
 
+/// Whether `operand` is, or an array with, a whole number that an integer does not hold. It is
+/// read as the largest one, where a reader may take it for a real number (§7.3.3).
+fn is_beyond_an_integer(operand: &Object) -> bool {
+    let is_beyond = |number: &Object| matches!(number, Object::Integer(i64::MIN | i64::MAX));
+    is_beyond(operand)
+        || operand
+            .as_array()
+            .is_some_and(|items| items.iter().any(is_beyond))
+}
+
+/// How many values `operand`, the object read last, holds with itself.
+fn values_of(operand: &Object) -> usize {
+    match operand {
+        Object::Array(_) | Object::Dictionary(_) => 1 + crate::parser::values_kept(),
+        _ => 1,
+    }
+}
+
 /// Check a content stream against Annex A, as a strict reader must read it
 /// (ISO 32000-1:2008 §7.8.2): every operator is one Table A.1 defines, unless
 /// it lies in a compatibility section (`BX` … `EX`, Table 32), where an
 /// unrecognised operator "shall be ignored without error"; the sections
-/// balance; and each operator with a fixed operand count has it. The parse
+/// balance; each operator with a fixed operand count has it; no whole number
+/// is larger than 64 bits hold; and no operator has more operands than are kept
+/// of them. The parse
 /// [`parse_content_stream`] does is lenient and reports none of this.
 pub fn validate_content_stream(data: &[u8]) -> Result<()> {
     let mut input = data;
@@ -787,6 +887,7 @@ pub fn validate_content_stream(data: &[u8]) -> Result<()> {
             break;
         }
         let mut operands: Vec<Object> = Vec::new();
+        let mut held = 0;
         let (rest, name) = loop {
             input = skip_ws_and_comments(input);
             if input.is_empty() {
@@ -808,6 +909,17 @@ pub fn validate_content_stream(data: &[u8]) -> Result<()> {
                     "content stream has an unreadable operand".to_string(),
                 )
             })?;
+            if is_beyond_an_integer(&operand) {
+                return Err(crate::error::Error::InvalidPdf(
+                    "content stream has a whole number of more than 64 bits".to_string(),
+                ));
+            }
+            held += values_of(&operand);
+            if held > crate::parser::MAX_VALUES_OF_AN_OBJECT {
+                return Err(crate::error::Error::InvalidPdf(
+                    "content stream has an operator with more operands than are read".to_string(),
+                ));
+            }
             operands.push(operand);
             input = rest;
         };
@@ -1292,8 +1404,10 @@ impl<'a> PathOpReader<'a> {
                         // pattern name) goes to the full parser, which binds the
                         // operands as §7.8.2 says and reports what it skips.
                         b"cs" => plain_name_operand(operands)
+                            .map(name_in_state)
                             .map(|name| PathToken::Op(Operator::SetFillColorSpace { name })),
                         b"CS" => plain_name_operand(operands)
+                            .map(name_in_state)
                             .map(|name| PathToken::Op(Operator::SetStrokeColorSpace { name })),
                         b"gs" => plain_name_operand(operands)
                             .map(|dict_name| PathToken::Op(Operator::SetExtGState { dict_name })),
@@ -1585,7 +1699,7 @@ struct PrescanState {
     /// Accumulated CTM components (a, b, c, d, e, f).
     ctm: (f32, f32, f32, f32, f32, f32),
     /// Current font name and size from the most recent `Tf` operator, if any.
-    font: Option<(String, f32)>,
+    font: Option<(std::sync::Arc<str>, f32)>,
     /// The text state and fill colour in force, where the stream set them.
     text: PrescanTextState,
     /// The region the clips in force leave visible, as upright rectangles
@@ -1683,7 +1797,8 @@ impl PrescanClip {
                     extend(x3, y3);
                     exact = false;
                 },
-                Operator::ClosePath | Operator::ClipNonZero => {},
+                Operator::ClosePath => {},
+                Operator::ClipNonZero => even_odd = false,
                 Operator::ClipEvenOdd => even_odd = true,
                 _ => exact = false,
             }
@@ -1977,11 +2092,12 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
         return Some(Vec::new());
     }
 
-    // Font tracking: store (name, size) pairs in a table, reference by index
-    // in ctm_stack to avoid String cloning on every q/Q.
-    let mut font_table: Vec<(String, f32)> = Vec::new();
-    let mut current_font_idx: Option<usize> = None;
-    type Saved = (Matrix, Option<usize>, PrescanTextState, PrescanRegion);
+    /// The longest name a PDF has (ISO 32000-1:2008 Annex C, Table C.1). Each
+    /// region is given the font it inherits by name: a longer one for very many
+    /// regions is left to the scan that reads the stream once.
+    const LONGEST_NAME: usize = 127;
+    let mut font: Option<(std::sync::Arc<str>, f32)> = None;
+    type Saved = (Matrix, Option<(std::sync::Arc<str>, f32)>, PrescanTextState, PrescanRegion);
     let mut ctm_stack: Vec<Saved> = Vec::with_capacity(32);
     let mut clip: PrescanRegion = None;
     // `q`s past `PRESCAN_MAX_SAVE_DEPTH` whose `Q` has not come yet.
@@ -2024,7 +2140,7 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
             let (orig_idx, _) = sorted_positions[next_tp_idx];
             results[orig_idx] = PrescanState {
                 ctm: (ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f),
-                font: current_font_idx.map(|idx| font_table[idx].clone()),
+                font: font.clone(),
                 text: text_state,
                 clip: clip.clone(),
             };
@@ -2130,7 +2246,7 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
                     // past the cap only the depth is counted, so the matching
                     // `Q`s still pair up.
                     if ctm_stack.len() < PRESCAN_MAX_SAVE_DEPTH {
-                        ctm_stack.push((ctm, current_font_idx, text_state, clip.clone()));
+                        ctm_stack.push((ctm, font.clone(), text_state, clip.clone()));
                     } else {
                         unsaved_depth += 1;
                     }
@@ -2141,11 +2257,9 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
                     num_count = 0;
                 },
                 b"Q" => {
-                    if let Some((saved_ctm, saved_font_idx, saved_text, saved_clip)) =
-                        ctm_stack.pop()
-                    {
+                    if let Some((saved_ctm, saved_font, saved_text, saved_clip)) = ctm_stack.pop() {
                         ctm = saved_ctm;
-                        current_font_idx = saved_font_idx;
+                        font = saved_font;
                         text_state = saved_text;
                         clip = saved_clip;
                     }
@@ -2155,11 +2269,14 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
                 // to the regions it is in force at, with the CTM it was made
                 // under applied.
                 b"W" | b"W*" => {
+                    let (built, ended) = clip_path_end(data, i);
                     if let Some(rects) = clip_path_start(data, op_start)
-                        .and_then(|start| PrescanClip::read(&data[start..i], &ctm))
+                        .filter(|_| ended.is_some())
+                        .and_then(|start| PrescanClip::read(&data[start..built], &ctm))
                     {
                         clip = PrescanClip::intersect(&clip, rects);
                     }
+                    i = ended.unwrap_or(built);
                     num_count = 0;
                 },
                 b"cm" => {
@@ -2182,9 +2299,10 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
                     if num_count >= 1 {
                         let size = num_buf[num_count - 1];
                         if let Some(ref name) = last_name {
-                            let idx = font_table.len();
-                            font_table.push((name.clone(), size));
-                            current_font_idx = Some(idx);
+                            if name.len() > LONGEST_NAME {
+                                return None;
+                            }
+                            font = Some((name.as_str().into(), size));
                         }
                     }
                     num_count = 0;
@@ -2332,7 +2450,7 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
         let (orig_idx, _) = sorted_positions[next_tp_idx];
         results[orig_idx] = PrescanState {
             ctm: (ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f),
-            font: current_font_idx.map(|idx| font_table[idx].clone()),
+            font: font.clone(),
             text: text_state,
             clip: clip.clone(),
         };
@@ -2963,24 +3081,23 @@ fn marked_content_operands_start(
 /// Start of the `/Name` operand immediately preceding the operator at `pos`.
 ///
 /// Walks back over inter-token whitespace and then over one regular-character
-/// run, returning the index of its leading `/`. Falls back to `pos` when the
-/// preceding token is not a name, so a malformed stream cannot widen a region
-/// arbitrarily.
+/// run to the `/` before it, which ends the token before as any delimiter does
+/// (§7.2.2). Falls back to `pos` when the preceding token is not a name, so a
+/// malformed stream cannot widen a region arbitrarily.
 fn find_name_operand_start(data: &[u8], pos: usize) -> usize {
     fn is_regular(b: u8) -> bool {
         !b.is_ascii_whitespace()
-            && !matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'%')
+            && !matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
     }
     let mut i = pos;
     while i > 0 && data[i - 1].is_ascii_whitespace() {
         i -= 1;
     }
-    let token_end = i;
     while i > 0 && is_regular(data[i - 1]) {
         i -= 1;
     }
-    if i < token_end && data[i] == b'/' {
-        i
+    if i > 0 && data[i - 1] == b'/' {
+        i - 1
     } else {
         pos
     }
@@ -3151,7 +3268,7 @@ where
                         // scope instead of setting their own.
                         if let Some((ref font_name, font_size)) = state.font {
                             handler(Operator::Tf {
-                                font: font_name.clone(),
+                                font: font_name.to_string(),
                                 size: font_size,
                             })?;
                         }
@@ -3910,6 +4027,9 @@ fn parse_operator_with_operands(input: &[u8]) -> IResult<&[u8], Operator> {
     // standard PDF operators: cm/Tm need 6, most need 0-4). Only spills to
     // heap for pathological content (e.g., deeply nested arrays in Other).
     let mut operands: SmallVec<[Object; 6]> = SmallVec::new();
+    // The operands and what they hold.
+    let mut held = 0usize;
+    let mut has_operands = false;
     let mut remaining = input;
 
     loop {
@@ -3928,6 +4048,16 @@ fn parse_operator_with_operands(input: &[u8]) -> IResult<&[u8], Operator> {
         // Operators are typically 1-3 letter keywords
         if is_operator_start(remaining[0]) {
             let (rest, op_name) = parse_operator_name(remaining)?;
+
+            // These are objects (§7.3.2, §7.3.9) and no operator takes one:
+            // they are passed over, as the scans of the stream do. What the
+            // operator then is, another reader may see otherwise.
+            if matches!(op_name, "true" | "false" | "null") {
+                note_content_left_unread();
+                has_operands = true;
+                remaining = rest;
+                continue;
+            }
 
             // Special handling for inline images (BI...ID...EI sequence)
             if op_name == "BI" {
@@ -3948,7 +4078,7 @@ fn parse_operator_with_operands(input: &[u8]) -> IResult<&[u8], Operator> {
             // resumes there, past them, as a single-pass reader does. Resumed
             // one byte after the start instead, recovery read the same run of
             // operands again from each of its bytes.
-            Err(nom::Err::Error(_)) if !operands.is_empty() => {
+            Err(nom::Err::Error(_)) if has_operands => {
                 return Err(nom::Err::Error(nom::error::Error::new(
                     remaining,
                     OPERANDS_WITHOUT_OPERATOR,
@@ -3956,7 +4086,14 @@ fn parse_operator_with_operands(input: &[u8]) -> IResult<&[u8], Operator> {
             },
             Err(e) => return Err(e),
         };
-        operands.push(obj);
+        held += values_of(&obj);
+        // No operator takes that many; the later ones are read and let go.
+        if held <= crate::parser::MAX_VALUES_OF_AN_OBJECT {
+            operands.push(obj);
+        } else {
+            note_content_left_unread();
+        }
+        has_operands = true;
         remaining = inp;
     }
 }
@@ -4212,37 +4349,23 @@ fn build_operator(name: &str, mut operands: SmallVec<[Object; 6]>) -> Operator {
         // Color space operators
         "cs" => {
             // Set fill color space: name cs
-            let name = get_name(&operands, 0).unwrap_or("DeviceGray").to_string();
+            let name = name_in_state(get_name(&operands, 0).unwrap_or("DeviceGray").to_string());
             Operator::SetFillColorSpace { name }
         },
         "CS" => {
             // Set stroke color space: name CS
-            let name = get_name(&operands, 0).unwrap_or("DeviceGray").to_string();
+            let name = name_in_state(get_name(&operands, 0).unwrap_or("DeviceGray").to_string());
             Operator::SetStrokeColorSpace { name }
         },
         "sc" => {
             // Set fill color: c1 c2 ... cn sc
             // Number of components depends on current color space
-            let components: Vec<f32> = operands
-                .iter()
-                .filter_map(|obj| match obj {
-                    Object::Real(r) => Some(*r as f32),
-                    Object::Integer(i) => Some(*i as f32),
-                    _ => None,
-                })
-                .collect();
+            let components = colour_components(&operands);
             Operator::SetFillColor { components }
         },
         "SC" => {
             // Set stroke color: c1 c2 ... cn SC
-            let components: Vec<f32> = operands
-                .iter()
-                .filter_map(|obj| match obj {
-                    Object::Real(r) => Some(*r as f32),
-                    Object::Integer(i) => Some(*i as f32),
-                    _ => None,
-                })
-                .collect();
+            let components = colour_components(&operands);
             Operator::SetStrokeColor { components }
         },
         "scn" => {
@@ -4253,18 +4376,10 @@ fn build_operator(name: &str, mut operands: SmallVec<[Object; 6]>) -> Operator {
             } else {
                 None
             };
-            let components: Vec<f32> = operands
-                .iter()
-                .filter_map(|obj| match obj {
-                    Object::Real(r) => Some(*r as f32),
-                    Object::Integer(i) => Some(*i as f32),
-                    Object::Name(_) => None, // Skip pattern name
-                    _ => None,
-                })
-                .collect();
+            let components = colour_components(&operands);
             Operator::SetFillColorN {
                 components,
-                name: name.map(Box::new),
+                name: name.map(|name| Box::new(name_in_state(name))),
             }
         },
         "SCN" => {
@@ -4274,18 +4389,10 @@ fn build_operator(name: &str, mut operands: SmallVec<[Object; 6]>) -> Operator {
             } else {
                 None
             };
-            let components: Vec<f32> = operands
-                .iter()
-                .filter_map(|obj| match obj {
-                    Object::Real(r) => Some(*r as f32),
-                    Object::Integer(i) => Some(*i as f32),
-                    Object::Name(_) => None, // Skip pattern name
-                    _ => None,
-                })
-                .collect();
+            let components = colour_components(&operands);
             Operator::SetStrokeColorN {
                 components,
-                name: name.map(Box::new),
+                name: name.map(|name| Box::new(name_in_state(name))),
             }
         },
 
@@ -4426,9 +4533,8 @@ fn build_operator(name: &str, mut operands: SmallVec<[Object; 6]>) -> Operator {
         "ri" => {
             // ri operator: name ri
             // Rendering intent: /AbsoluteColorimetric, /RelativeColorimetric, /Saturation, or /Perceptual
-            let intent = get_name(&operands, 0)
-                .unwrap_or("RelativeColorimetric")
-                .to_string();
+            let intent = get_name(&operands, 0).unwrap_or("RelativeColorimetric");
+            let intent = name_in_state(intent.to_string());
             Operator::SetRenderingIntent { intent }
         },
         "i" => {
@@ -4597,6 +4703,20 @@ fn get_string(operands: &[Object], index: usize) -> Option<Vec<u8>> {
         .and_then(|obj| obj.as_string().map(|s| s.to_vec()))
 }
 
+/// The components of a colour among the operands of `sc`, `scn` and the like (Table
+/// 74): its numbers, no more than a colour has.
+fn colour_components(operands: &[Object]) -> Vec<f32> {
+    operands
+        .iter()
+        .filter_map(|operand| match operand {
+            Object::Real(r) => Some(*r as f32),
+            Object::Integer(i) => Some(*i as f32),
+            _ => None,
+        })
+        .take(crate::limits::MAX_COLOUR_COMPONENTS)
+        .collect()
+}
+
 fn get_name(operands: &[Object], index: usize) -> Option<&str> {
     operands.get(index).and_then(|obj| obj.as_name())
 }
@@ -4611,8 +4731,8 @@ fn get_array(operands: &[Object], index: usize) -> Option<&Vec<Object>> {
 /// Used while parsing to fold the two spellings into one entry. §8.9.7 says
 /// the abbreviations "may be used **in place of** the fully spelled-out keys"
 /// and states no precedence, so a dictionary carrying both is malformed; it
-/// resolves as MuPDF, pdfium and pdf.js resolve it — the abbreviation wins,
-/// unless it is null.
+/// resolves as common readers resolve it — the abbreviation wins, unless it
+/// is null.
 ///
 /// The surviving entry keeps the spelling the file used, so re-serialising an
 /// inline image does not expand its keys — inline images exist to be compact,
@@ -4912,6 +5032,18 @@ fn inline_image_delimiter_len(
     if search == 0 {
         return 0;
     }
+    // A run that the image's own `EI` follows holds the white space before it
+    // too, which is how the `EI` is found: taken for the delimiter, the image
+    // would run on through the content behind it to the next one.
+    let all_white = after_id[search..].starts_with(b"EI")
+        && after_id
+            .get(search + 2)
+            .is_none_or(|b| is_whitespace_or_delimiter(*b));
+    let (ei_from, fallback) = if all_white {
+        (search - 1, fallback.min(search - 1))
+    } else {
+        (search, fallback)
+    };
     // The clause's own exception: an ASCII filter's leading white space is not
     // a sample, so consume the run.
     if inline_image_has_ascii_filter(dict) {
@@ -4923,9 +5055,13 @@ fn inline_image_delimiter_len(
         if !inline_image_is_filtered(dict) {
             // `find_ei_operator` measures from the slice it is given, so probe
             // from the window's end and add it back to get an absolute end.
-            if let Ok((_, ei_from_window)) = find_ei_operator(&after_id[search..]) {
-                let end = search + ei_from_window;
-                if let Some(start) = end.checked_sub(expected) {
+            // Samples may spell an `EI` right behind the run themselves, so
+            // that one is passed over when it does not fit.
+            for from in [ei_from, search] {
+                let Ok((_, ei_from_window)) = find_ei_operator(&after_id[from..]) else {
+                    break;
+                };
+                if let Some(start) = (from + ei_from_window).checked_sub(expected) {
                     if start <= search {
                         return start;
                     }
@@ -4951,6 +5087,20 @@ fn inline_image_has_ascii_filter(dict: &HashMap<String, Object>) -> bool {
     }
 }
 
+/// Whether `data`, read as the samples of an unfiltered inline image, is known
+/// to be them and no more (§8.9.7): a reader that goes by the size the
+/// dictionary gives takes what lies behind them for content.
+pub(crate) fn inline_image_data_is_its_samples(
+    dict: &HashMap<String, Object>,
+    data: &[u8],
+) -> bool {
+    inline_image_is_filtered(dict)
+        || inline_image_sample_bytes(dict).is_some_and(|samples| {
+            data.get(samples..)
+                .is_none_or(|rest| rest.iter().all(|b| is_whitespace(*b)))
+        })
+}
+
 /// Whether the image declares any filter at all.
 fn inline_image_is_filtered(dict: &HashMap<String, Object>) -> bool {
     match dict.get("F").or_else(|| dict.get("Filter")) {
@@ -4966,12 +5116,11 @@ fn inline_image_is_filtered(dict: &HashMap<String, Object>) -> bool {
 /// §8.9.5.1: each row is padded to a byte boundary, so the count is
 /// `ceil(W × BPC × components / 8) × H`.
 ///
-/// `None` for a colour space this parser cannot resolve — an array, or a named
-/// resource such as `/CS1`. Those are exactly the pages an earlier report reports as
-/// affected, and resolving them needs the page's `/Resources` reachable from
-/// the content parser, which it is not. That plumbing is the remaining half of
-/// this issue and is deliberately not attempted here: guessing a component
-/// count would decide the ambiguous cases wrongly and silently.
+/// `None` for a named colour space of the page's resources whose component
+/// count the caller has not given (see [`with_inline_image_colour_spaces`]),
+/// and for an array of a family other than `/Indexed`, which an inline image
+/// does not have (§8.9.7): a guessed count would put the end of the image in
+/// the wrong place silently.
 fn inline_image_sample_bytes(dict: &HashMap<String, Object>) -> Option<usize> {
     let int = |k: &str, alt: &str| {
         dict.get(k)
@@ -4994,18 +5143,22 @@ fn inline_image_sample_bytes(dict: &HashMap<String, Object>) -> Option<usize> {
     let components = if is_mask {
         1
     } else {
-        match dict
-            .get("CS")
-            .or_else(|| dict.get("ColorSpace"))
-            .and_then(|o| o.as_name())
-        {
+        let space = dict.get("CS").or_else(|| dict.get("ColorSpace"))?;
+        let family = match space {
+            // `[/Indexed base hival lookup]`, and a family without parameters.
+            Object::Array(array) => array
+                .first()
+                .and_then(Object::as_name)
+                .filter(|name| array.len() == 1 || matches!(*name, "I" | "Indexed")),
+            other => other.as_name(),
+        };
+        match family {
             Some("G" | "DeviceGray" | "CalGray") => 1,
             Some("RGB" | "DeviceRGB" | "CalRGB") => 3,
             Some("CMYK" | "DeviceCMYK") => 4,
             Some("I" | "Indexed") => 1,
             // A named resource: the caller may have put its component count
-            // in scope. Otherwise — and for an array — the count is
-            // not resolvable here.
+            // in scope.
             Some(name) => INLINE_IMAGE_COLOUR_SPACES.with(|c| c.borrow().get(name).copied())?,
             None => return None,
         }
@@ -5286,8 +5439,9 @@ enum ScanResult<'a> {
     /// expensive full-parse fallback.
     SimpleOp { op: Operator, rest: &'a [u8] },
     /// A `W` or `W*` outside any deferred `q`: `path` holds the path
-    /// construction it applies to and the clip operator itself, for the
-    /// caller to parse and hand on; `rest` points past the clip operator.
+    /// construction it applies to, before and after it, the clip operator
+    /// itself and the operator that ends the path, where the clip begins,
+    /// for the caller to parse and hand on; `rest` points past them.
     ClipPath { path: &'a [u8], rest: &'a [u8] },
 }
 
@@ -5337,7 +5491,32 @@ fn clip_path_start(data: &[u8], w_at: usize) -> Option<usize> {
     Some(start)
 }
 
-/// Hand `handler` each operator of a clip's path and the clip itself.
+/// Where the path that `W` or `W*` before `data[at]` marks as a clip goes on to (§8.5.4): the
+/// end of its construction, and the end of the operator that paints or ends it. `None` for
+/// the second when something else comes first, which no path holds (§8.2, Figure 9).
+fn clip_path_end(data: &[u8], at: usize) -> (usize, Option<usize>) {
+    let mut built = at;
+    let mut i = at;
+    loop {
+        i = data.len() - skip_ws_and_comments(&data[i..]).len();
+        let token = data[i..]
+            .iter()
+            .position(|&b| b.is_ascii_whitespace() || b"()<>[]{}/%".contains(&b))
+            .map_or(data.len(), |n| i + n);
+        match &data[i..token] {
+            b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" | b"W" | b"W*" => built = token,
+            b"n" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"S" | b"s" => {
+                return (built, Some(token));
+            },
+            number if is_plain_number(number) => {},
+            _ => return (built, None),
+        }
+        i = token;
+    }
+}
+
+/// Hand `handler` each operator of a clip's path, the clip itself and the operator that ends
+/// the path, as far as `path` has them.
 fn emit_clip_path<F>(path: &[u8], handler: &mut F) -> Result<()>
 where
     F: FnMut(Operator) -> Result<()>,
@@ -5415,6 +5594,7 @@ fn plain_number_operands(operands: &[u8]) -> Option<Vec<f32>> {
         .split(u8::is_ascii_whitespace)
         .filter(|token| !token.is_empty())
         .map(parse_number_bytes)
+        .take(crate::limits::MAX_COLOUR_COMPONENTS)
         .collect()
 }
 
@@ -6266,14 +6446,14 @@ fn parse_text_operator_fast(input: &[u8]) -> Option<(&[u8], Operator)> {
                     },
                     b"cs" => {
                         let name = match &operands[0] {
-                            Some(FastOperand::Name(n)) => n.clone(),
+                            Some(FastOperand::Name(n)) => name_in_state(n.to_string()),
                             _ => "DeviceGray".to_string(),
                         };
                         Operator::SetFillColorSpace { name }
                     },
                     b"CS" => {
                         let name = match &operands[0] {
-                            Some(FastOperand::Name(n)) => n.clone(),
+                            Some(FastOperand::Name(n)) => name_in_state(n.to_string()),
                             _ => "DeviceGray".to_string(),
                         };
                         Operator::SetStrokeColorSpace { name }
@@ -6312,7 +6492,7 @@ fn parse_text_operator_fast(input: &[u8]) -> Option<(&[u8], Operator)> {
                             .collect();
                         Operator::SetFillColorN {
                             components,
-                            name: name.map(Box::new),
+                            name: name.map(|name| Box::new(name_in_state(name))),
                         }
                     },
                     b"SCN" => {
@@ -6329,7 +6509,7 @@ fn parse_text_operator_fast(input: &[u8]) -> Option<(&[u8], Operator)> {
                             .collect();
                         Operator::SetStrokeColorN {
                             components,
-                            name: name.map(Box::new),
+                            name: name.map(|name| Box::new(name_in_state(name))),
                         }
                     },
                     b"gs" => {
@@ -6495,6 +6675,8 @@ fn scan_graphics_region<'a>(data: &'a [u8]) -> ScanResult<'a> {
                     let end = i + 1 + usize::from(star);
                     if end >= len || BYTE_CLASS[data[end] as usize] != SCAN_ALPHA {
                         if let Some(start) = clip_path_start(data, i) {
+                            let (built, ended) = clip_path_end(data, end);
+                            let end = ended.unwrap_or(built);
                             return ScanResult::ClipPath {
                                 path: &data[start..end],
                                 rest: &data[end..],
@@ -8807,6 +8989,47 @@ mod tests {
         );
     }
 
+    /// `null`, `true` and `false` are objects, and no operator takes one: they are
+    /// passed over wherever a stream is read, and a run of them is read once.
+    #[test]
+    fn test_keyword_operands_are_passed_over_in_one_reading() {
+        let shown = parse_content_stream(b"BT [(text)] null TJ 1 true 2 false Td ET").unwrap();
+        assert_eq!(
+            format!("{shown:?}"),
+            format!("{:?}", parse_content_stream(b"BT [(text)] TJ 1 2 Td ET").unwrap())
+        );
+
+        for end in ["", " unknown", " <<", " % comment", " )"] {
+            let run = "null true ".repeat(100_000);
+            for content in [format!("BT {run}{end}"), format!("{run}{end}")] {
+                let started = crate::test_clock::thread_cpu();
+                let _ = parse_content_stream(content.as_bytes());
+                let _ = parse_and_execute_text_only(content.as_bytes(), |_| Ok(()));
+                let _ = parse_content_stream_paths_only(content.as_bytes());
+                let _ = parse_content_stream_images_only(content.as_bytes());
+                let taken = crate::test_clock::thread_cpu().saturating_sub(started);
+                assert!(taken < std::time::Duration::from_secs(5), "{end:?}: {taken:?}");
+            }
+        }
+    }
+
+    /// Each text object is given the font it inherits: shared while it is short,
+    /// and left to the reading of the whole stream when it is longer than a name
+    /// may be (Annex C, Table C.1).
+    #[test]
+    fn test_a_font_name_longer_than_a_name_may_be_is_not_handed_to_each_text_object() {
+        let states = |length: usize| {
+            let data = format!("/{} 9 Tf BT ET", "n".repeat(length));
+            let states = forward_scan_ctm(data.as_bytes(), &[data.len() - 5])?;
+            states[0]
+                .font
+                .as_ref()
+                .map(|(name, size)| (name.len(), *size))
+        };
+        assert_eq!(states(127), Some((127, 9.0)));
+        assert_eq!(states(128), None);
+    }
+
     #[test]
     fn test_prescan_forward_ctm_injects_font_state() {
         // When BT blocks share font state (second BT has no Tf), the forward
@@ -9907,7 +10130,30 @@ mod tests {
                 .filter(|o| matches!(o, Operator::MoveTo { .. }))
                 .count();
             assert_eq!((moves, lines), (1, 4), "{ops:?}");
-            assert!(ops.iter().any(|o| matches!(o, Operator::ClipNonZero)), "{ops:?}");
+            let clip = ops.iter().position(|o| matches!(o, Operator::ClipNonZero));
+            let clip = clip.expect("the clip");
+            assert!(matches!(ops[clip + 1], Operator::EndPath), "{ops:?}");
+        }
+    }
+
+    #[test]
+    fn test_the_path_of_a_clip_is_read_to_the_operator_that_ends_it() {
+        for (after, built, ended) in [
+            (" n q", "", Some(" n")),
+            ("\nf* BT", "", Some("\nf*")),
+            (
+                " 0 0 -9.5 9 re % n\n W* h S",
+                " 0 0 -9.5 9 re % n\n W* h",
+                Some(" 0 0 -9.5 9 re % n\n W* h S"),
+            ),
+            (" 1 2 l BT n", " 1 2 l", None),
+            (" /GS gs n", "", None),
+            (" 1 2", "", None),
+            ("", "", None),
+        ] {
+            let data = format!("re W{after}");
+            let (to, end) = clip_path_end(data.as_bytes(), 4);
+            assert_eq!((&data[4..to], end.map(|end| &data[4..end])), (built, ended), "{data}");
         }
     }
 
@@ -10312,6 +10558,28 @@ mod tests {
         let data = b"data \nEI";
         let result = find_ei_operator(data);
         assert!(result.is_ok());
+    }
+
+    /// An operator with more operands than are kept of them would be checked, and read, with
+    /// some of them only.
+    #[test]
+    fn test_a_strict_check_refuses_more_operands_than_are_kept() {
+        let most = crate::parser::MAX_VALUES_OF_AN_OBJECT;
+        let strict = |content: String| {
+            validate_content_stream(content.as_bytes())
+                .err()
+                .map(|e| e.to_string())
+        };
+        let refusal =
+            Some("Invalid PDF: content stream has an operator with more operands than are read");
+        // The array is one value more.
+        let shown = |numbers: usize| format!("[{}] TJ (next) Tj", "0 ".repeat(numbers));
+        assert_eq!(strict(shown(most - 1)), None);
+        assert_eq!(strict(shown(most)).as_deref(), refusal);
+        assert_eq!(strict(shown(most + 1)).as_deref(), refusal);
+        assert_eq!(strict(format!("BX {} xx EX", "0 ".repeat(most + 1))).as_deref(), refusal);
+        // Each operator has its own.
+        assert_eq!(strict(shown(most - 1).repeat(2)), None);
     }
 
     /// The strict check refuses an inline image with no `EI`, though reading

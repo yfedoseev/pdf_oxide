@@ -150,6 +150,7 @@ pub mod document;
 pub(crate) mod byte_source;
 pub mod lexer;
 pub mod object;
+pub(crate) mod object_end;
 pub mod objstm;
 pub mod page_read_options;
 pub mod parser;

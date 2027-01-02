@@ -59,10 +59,10 @@ fn test_a_visibility_expression_with_shared_operands_is_evaluated_once_each() {
 #[test]
 fn intent_names_default_only_when_absent() {
     let doc = doc_with("", &[]);
-    assert_eq!(intent_names(None, &doc), vec!["View".to_string()]);
-    assert!(intent_names(Some(&Object::Array(vec![])), &doc).is_empty());
+    assert_eq!(stated_intents(None, &doc), vec!["View".to_string()]);
+    assert!(stated_intents(Some(&Object::Array(vec![])), &doc).is_empty());
     assert_eq!(
-        intent_names(Some(&Object::Name("Design".into())), &doc),
+        stated_intents(Some(&Object::Name("Design".into())), &doc),
         vec!["Design".to_string()]
     );
 }
@@ -117,7 +117,7 @@ fn indirect_base_state_is_resolved() {
     assert!(!off.iter().any(|n| n.contains('A')), "{off:?}");
     let config =
         HashMap::from([("BaseState".to_string(), Object::Reference(ObjectRef::new(6, 0)))]);
-    assert_eq!(read_config(&config, &doc).base_state, "OFF");
+    assert_eq!(read_config(&config, &doc, &Allowance::of(usize::MAX)).base_state, "OFF");
 }
 
 /// Table 101 /AS: a View usage application turns its groups off or on
@@ -165,6 +165,53 @@ fn test_a_membership_policy_leaves_out_a_group_the_configuration_does_not_use() 
     assert!(hidden(7), "a group outside the intent was counted as on for /AnyOn");
     // No group takes part: the policy has nothing to hide by.
     assert!(!hidden(8));
+}
+
+/// A few bytes name a group again, and reading it costs what it holds: each
+/// list of groups reads a group once, however often it is listed.
+#[test]
+fn test_a_group_listed_again_and_again_is_read_once() {
+    const TIMES: usize = 20_000;
+    let long = "A".repeat(1_000_000);
+    let again = "4 0 R ".repeat(TIMES);
+    let doc = doc_with(
+        &format!(
+            "/OCProperties << /OCGs [{again} 5 0 R] \
+             /D << /BaseState /OFF /ON [{again}] /OFF [{again}] \
+             /AS [<< /Event /View /Category [/View] /OCGs [{again}] >>] >> >>"
+        ),
+        &[
+            &format!("<< /Type /OCG /Name ({long}) /Usage << /View << /ViewState /OFF >> >> >>"),
+            "<< /Type /OCG /Name (Short) >>",
+            &format!("<< /Type /OCMD /OCGs [{again}] /P /AnyOn >>"),
+            &format!("<< /Type /OCMD /VE [/Or {}] >>", "4 0 R ".repeat(4_000)),
+        ],
+    );
+    let started = std::time::Instant::now();
+
+    let mut off = default_off_groups(&doc);
+    let key = |id| group_key(ObjectRef::new(id, 0));
+    assert_eq!(off, HashSet::from([key(5), unidentified_key("Short")]));
+    apply_view_usage(&doc, &mut off);
+    let all = [
+        key(4),
+        unidentified_key(&long),
+        key(5),
+        unidentified_key("Short"),
+    ];
+    assert!(off == HashSet::from(all), "the usage turns the long-named group off");
+
+    let hidden =
+        |id: u32| annotation_is_excluded(&Object::Reference(ObjectRef::new(id, 0)), &doc, &off);
+    assert!(hidden(6), "no group of the membership is on");
+    assert!(hidden(7), "no operand of the expression is on");
+    assert!(doc.get_layers().unwrap() == [long.clone(), "Short".to_string()]);
+    let groups = doc.optional_content().unwrap().unwrap().groups;
+    assert_eq!(groups.iter().map(|g| g.id.id).collect::<Vec<_>>(), [4, 5]);
+
+    // Once per entry, a list alone copies 20 GB.
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
 }
 
 /// §7.3.10: a membership dictionary's /P and /OCGs may be indirect.
@@ -256,10 +303,13 @@ fn policy_default_is_any_on() {
     assert_eq!(OcmdPolicy::from_name("AllOff"), OcmdPolicy::AllOff);
 }
 
-fn names(slice: &[&str]) -> Vec<(Option<ObjectRef>, HashMap<String, Object>)> {
+fn names(slice: &[&str]) -> Vec<(Option<ObjectRef>, std::sync::Arc<Object>)> {
     slice
         .iter()
-        .map(|s| (None, HashMap::from([("Name".to_string(), Object::Name((*s).into()))])))
+        .map(|s| {
+            let name = ("Name".to_string(), Object::Name((*s).into()));
+            (None, std::sync::Arc::new(Object::Dictionary(HashMap::from([name]))))
+        })
         .collect()
 }
 
@@ -316,4 +366,63 @@ fn empty_ocgs_is_not_hidden() {
     assert!(!ocmd_is_hidden(&[], OcmdPolicy::AllOn, &excluded));
     assert!(!ocmd_is_hidden(&[], OcmdPolicy::AnyOff, &excluded));
     assert!(!ocmd_is_hidden(&[], OcmdPolicy::AllOff, &excluded));
+}
+
+/// A page names one property list any number of times: wherever it is written,
+/// it is read there and not copied.
+#[test]
+fn test_a_property_list_is_read_where_it_is() {
+    let list = "<< /MCID 5 /ActualText (x) >>";
+    let doc = doc_with(
+        "",
+        &[
+            list,
+            &format!("<< /M {list} >>"),
+            &format!("<< /Properties << /M {list} >> >>"),
+        ],
+    );
+    let name = Object::Name("M".into());
+    for resources in [
+        format!("<< /Properties << /M {list} >> >>"),
+        "<< /Properties << /M 4 0 R >> >>".into(),
+        "<< /Properties 5 0 R >>".into(),
+        "6 0 R".into(),
+    ] {
+        let parsed = crate::parser::parse_object(resources.as_bytes()).unwrap().1;
+        let read = || resolve_bdc_properties_at(&name, Some(&parsed), Some(&doc)).unwrap();
+        let ((once, at), (again, _)) = (read(), read());
+        assert_eq!(*once, crate::parser::parse_object(list.as_bytes()).unwrap().1, "{resources}");
+        assert!(std::ptr::eq::<Object>(&*once, &*again), "{resources}");
+        assert_eq!(at, resources.contains("4 0 R").then_some(ObjectRef::new(4, 0)));
+    }
+}
+
+/// Groups and configurations name their lists by reference: what the answer
+/// copies of them is counted as often as it is named, and is bounded.
+#[test]
+fn test_lists_that_the_optional_content_names_again_and_again_are_refused() {
+    let read = |times: usize, properties: &str, list: &str| {
+        let again = |what: &str| what.repeat(times);
+        let doc = doc_with(
+            &properties
+                .replace("CONFIGS", &again("<< /Intent 4 0 R /OFF 4 0 R /Order 4 0 R >> "))
+                .replace("LISTS", &again("4 0 R ")),
+            &[list, "<< /Type /OCG /Name (Layer) /Intent 4 0 R >>"],
+        );
+        doc.optional_content().map(|found| found.is_some())
+    };
+    let too_many = "Invalid PDF: the optional content properties name lists that come to more \
+                    than 16777216 bytes, each counted as often as it is named";
+    let names = format!("[{}]", "/View ".repeat(1_000));
+    for properties in [
+        "/OCProperties << /OCGs [5 0 R] /D << >> /Configs [CONFIGS] >>",
+        "/OCProperties << /OCGs [5 0 R] /D << /RBGroups [LISTS] >> >>",
+        "/OCProperties << /OCGs [5 0 R] /D << /Order [LISTS] >> >>",
+    ] {
+        assert!(read(3, properties, &names).unwrap(), "{properties}");
+        assert_eq!(read(600, properties, &names).unwrap_err().to_string(), too_many);
+    }
+    // An order that names itself twice doubles at each level.
+    let order = "/OCProperties << /OCGs [5 0 R] /D << /Order 4 0 R >> >>";
+    assert_eq!(read(1, order, "[4 0 R 4 0 R]").unwrap_err().to_string(), too_many);
 }

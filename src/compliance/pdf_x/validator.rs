@@ -191,14 +191,15 @@ impl PdfXValidator {
 
         // Check for GTS_PDFX output intent
         let mut found_pdfx_intent = false;
+        let mut seen = std::collections::HashSet::new();
         for intent_obj in &output_intents {
-            let intent = match intent_obj {
-                Object::Dictionary(d) => d.clone(),
-                Object::Reference(r) => match document.load_object(*r)? {
-                    Object::Dictionary(d) => d,
-                    _ => continue,
-                },
-                _ => continue,
+            // An intent listed again has nothing more to say.
+            if intent_obj.as_reference().is_some_and(|r| !seen.insert(r)) {
+                continue;
+            }
+            let intent = document.resolve_shared(intent_obj)?;
+            let Object::Dictionary(intent) = &*intent else {
+                continue;
             };
 
             // Check S (subtype) key
@@ -631,9 +632,10 @@ impl PdfXValidator {
         // of its resources and of every form XObject reachable from them. The
         // page's own ExtGState dictionary alone missed all of it one form
         // deep, and a /Group given by reference.
-        use crate::compliance::transparency::{page_transparency, TransparencyUse};
+        use crate::compliance::transparency::{PageTransparency, TransparencyUse};
+        let mut transparency = PageTransparency::of(document);
         for page_num in 0..document.page_count()? {
-            for found in page_transparency(document, page_num)? {
+            let goes_on = transparency.each_on_page(page_num, |found| {
                 let code = match found {
                     TransparencyUse::SoftMask(_) => XErrorCode::SMaskNotAllowed,
                     TransparencyUse::ImageSoftMask { .. } => XErrorCode::SoftMaskNotAllowed,
@@ -654,6 +656,10 @@ impl PdfXValidator {
                     .with_clause("6.3"),
                 );
                 result.stats.has_transparency = true;
+                result.errors.len() <= crate::compliance::findings::MAX_FINDINGS
+            })?;
+            if !goes_on {
+                break;
             }
         }
 
@@ -706,23 +712,18 @@ impl PdfXValidator {
         let page_count2 = document.page_count()?;
         for page_num in 0..page_count2 {
             if let Ok(page_dict) = self.get_page_dict(document, page_num) {
-                let resources = match page_dict.get("Resources") {
-                    Some(Object::Dictionary(d)) => d.clone(),
-                    Some(Object::Reference(r)) => match document.load_object(*r)? {
-                        Object::Dictionary(d) => d,
-                        _ => continue,
-                    },
-                    _ => continue,
+                let Some(resources) = page_dict.get("Resources") else {
+                    continue;
+                };
+                let resources = document.resolve_shared(resources)?;
+                let Object::Dictionary(resources) = &*resources else {
+                    continue;
                 };
 
                 if let Some(colorspaces_obj) = resources.get("ColorSpace") {
-                    let colorspaces = match colorspaces_obj {
-                        Object::Dictionary(d) => d.clone(),
-                        Object::Reference(r) => match document.load_object(*r)? {
-                            Object::Dictionary(d) => d,
-                            _ => continue,
-                        },
-                        _ => continue,
+                    let colorspaces = document.resolve_shared(colorspaces_obj)?;
+                    let Object::Dictionary(colorspaces) = &*colorspaces else {
+                        continue;
                     };
 
                     // Sorted by resource name so the emitted error order is
@@ -780,7 +781,11 @@ impl PdfXValidator {
             ));
         }
         let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut lists = crate::compliance::resources::ListsSeen::default();
         for scope in &walk.scopes {
+            if !lists.is_new(&scope.resources, "Font") {
+                continue;
+            }
             let Some(fonts) = scope.resources.get("Font") else {
                 continue;
             };
@@ -797,8 +802,8 @@ impl PdfXValidator {
                         if !seen.insert(r.id) {
                             continue;
                         }
-                        match document.load_object(*r) {
-                            Ok(o) => o,
+                        match document.load_object_shared(*r) {
+                            Ok(o) => crate::document::Resolved::Shared(o),
                             Err(e) => {
                                 result.add_error(XComplianceError::new(
                                     XErrorCode::UnreadableContent,
@@ -811,7 +816,7 @@ impl PdfXValidator {
                             },
                         }
                     },
-                    other => other.clone(),
+                    other => crate::document::Resolved::Borrowed(other),
                 };
                 result.stats.fonts_checked += 1;
                 if font
@@ -857,15 +862,24 @@ impl PdfXValidator {
         result: &mut XValidationResult,
     ) -> Result<()> {
         let page_count = document.page_count()?;
+        // An annotation is on one page (§12.5.2): one that is listed again, and a list
+        // that several pages name, has been looked at.
+        let mut seen = std::collections::HashSet::new();
         for page_num in 0..page_count {
             let page = document.page_object(page_num).ok();
             if let Some(Object::Dictionary(page_dict)) = page.as_deref() {
                 let Some(annots) = page_dict.get("Annots") else {
                     continue;
                 };
+                if annots.as_reference().is_some_and(|r| !seen.insert(r)) {
+                    continue;
+                }
                 let annots = document.resolve_shared(annots)?;
 
                 for annot_obj in annots.as_array().into_iter().flatten() {
+                    if annot_obj.as_reference().is_some_and(|r| !seen.insert(r)) {
+                        continue;
+                    }
                     result.stats.annotations_checked += 1;
 
                     let annot = document.resolve_shared(annot_obj)?;
@@ -954,9 +968,10 @@ impl PdfXValidator {
         // Every action wherever it is attached, with its /Next chain (§12.6).
         let page_refs = document.all_page_refs().unwrap_or_default();
         let load = |r| document.load_object_shared(r).ok();
+        let mut reader = crate::actions::ActionReader::new(&load);
         for owner in crate::actions::action_owners(&catalog, &page_refs, &load) {
-            for (trigger, action) in crate::actions::triggers(owner.dict(), &load) {
-                for action_type in crate::actions::action_types(&action, &load) {
+            for (trigger, action) in reader.triggers(owner.dict()) {
+                for action_type in reader.types(&action) {
                     let at = format!("under {trigger} of {}", owner.kind.describe());
                     match action_type.as_str() {
                         "JavaScript" => result.add_error(
@@ -978,6 +993,13 @@ impl PdfXValidator {
                     }
                 }
             }
+        }
+
+        if reader.is_spent() {
+            result.add_error(XComplianceError::new(
+                XErrorCode::UnreadableContent,
+                "the document has more actions than are checked",
+            ));
         }
 
         // Check AA (Additional Actions)
@@ -1043,14 +1065,14 @@ impl PdfXValidator {
         // An object holds no reference in place of its value (§7.3.10); a
         // file may still have one, and it may lead back to itself.
         const MAX_REFERENCES: usize = 16;
-        let mut cs = cs.clone();
+        let mut cs = crate::document::Resolved::Borrowed(cs);
         for _ in 0..MAX_REFERENCES {
             let Some(reference) = cs.as_reference() else {
                 break;
             };
-            cs = document.load_object(reference)?;
+            cs = crate::document::Resolved::Shared(document.load_object_shared(reference)?);
         }
-        let family = match &cs {
+        let family = match &*cs {
             Object::Array(items) => items.first(),
             name => Some(name),
         };
@@ -1110,13 +1132,9 @@ impl PdfXValidator {
         result: &mut XValidationResult,
     ) -> Result<()> {
         // ICCBased is [/ICCBased, stream_ref]
-        let arr = match cs_obj {
-            Object::Array(a) => a.clone(),
-            Object::Reference(r) => match document.load_object(*r)? {
-                Object::Array(a) => a,
-                _ => return Ok(()),
-            },
-            _ => return Ok(()),
+        let cs = document.resolve_shared(cs_obj)?;
+        let Object::Array(arr) = &*cs else {
+            return Ok(());
         };
         if arr.len() < 2 {
             return Ok(());
@@ -1130,25 +1148,19 @@ impl PdfXValidator {
         // /N from the stream's dictionary is what the check below needs. Failing
         // to handle `Object::Stream` here caused a false XCOLOR-005 on every
         // conforming ICCBased profile (e.g. the Ghent Workgroup PDF/X-4 suite).
-        let profile_dict = match &arr[1] {
-            Object::Dictionary(d) => d.clone(),
-            Object::Stream { dict, .. } => dict.clone(),
-            Object::Reference(r) => match document.load_object(*r)? {
-                Object::Dictionary(d) => d,
-                Object::Stream { dict, .. } => dict,
-                _ => {
-                    result.add_error(
-                        XComplianceError::new(
-                            XErrorCode::IccProfileInvalid,
-                            format!("ICC profile for '{}' is not a valid stream", cs_name),
-                        )
-                        .with_page(page_num)
-                        .with_clause("6.2.3"),
-                    );
-                    return Ok(());
-                },
-            },
-            _ => return Ok(()),
+        let profile = document.resolve_shared(&arr[1])?;
+        let Some(profile_dict) = profile.as_dict() else {
+            if arr[1].as_reference().is_some() {
+                result.add_error(
+                    XComplianceError::new(
+                        XErrorCode::IccProfileInvalid,
+                        format!("ICC profile for '{}' is not a valid stream", cs_name),
+                    )
+                    .with_page(page_num)
+                    .with_clause("6.2.3"),
+                );
+            }
+            return Ok(());
         };
 
         // Check /N entry (number of color components)

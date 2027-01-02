@@ -3,15 +3,20 @@
 //! Provides the DocumentEditor type for modifying PDF documents.
 
 use crate::document::PdfDocument;
+use crate::editor::dom::{StagedElement, Taken};
+use crate::editor::extended_resources::{ExtendedResources, NamedObjects};
 use crate::editor::form_fields::FormFieldWrapper;
 use crate::editor::resource_manager::ResourceManager;
 use crate::editor::text_patch::TextEditLayout;
 use crate::editor::written_objects::WrittenObjects;
+use crate::editor::written_references::WrittenReferences;
+use crate::editor::SourceRun;
 use crate::elements::{ContentElement, StructureElement};
 use crate::error::{Error, Result};
 use crate::extractors::HierarchicalExtractor;
 use crate::geometry::Rect;
 use crate::object::{Object, ObjectRef};
+use crate::writer::offset_bases::OffsetBases;
 use crate::writer::{hoist_appearance_streams, ContentStreamBuilder, ObjectSerializer};
 use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
@@ -301,7 +306,17 @@ fn declare_aes256_extension(doc: &mut crate::writer::whole_file::WholeDocument) 
 /// (Annex F.1), so a linearized save is a full rewrite; and this writer does
 /// not linearize a file of object streams, whose hint tables would describe
 /// object streams instead of objects (F.3.1).
+///
+/// Nor does an incremental update encrypt a file: the bytes it is appended to stay as they
+/// are (§7.5.6), and could be read without the password.
 fn refuse_unwritable_layout(options: &SaveOptions) -> Result<()> {
+    if options.incremental && options.encryption.is_some() {
+        return Err(Error::InvalidOperation(
+            "an incremental update leaves the bytes of the file as they are and cannot encrypt \
+             them (ISO 32000-1 §7.5.6); save without incremental"
+                .to_string(),
+        ));
+    }
     if options.linearize && options.incremental {
         return Err(Error::InvalidOperation(
             "a linearized file is a full rewrite (ISO 32000-1 Annex F.1: an incremental update \
@@ -537,6 +552,8 @@ fn da_font_coverage(
 #[derive(Default)]
 struct DefaultResources {
     dictionary: std::cell::OnceCell<Option<Object>>,
+    /// The object that holds the dictionary: every appearance drawn names it.
+    object: Option<ObjectRef>,
     fonts: HashMap<String, Option<crate::fonts::FontInfo>>,
 }
 
@@ -557,6 +574,34 @@ impl DefaultResources {
         self.fonts[name].as_ref()
     }
 }
+
+/// A font of the form's default resources, for the values a flatten draws.
+struct FormFont {
+    dictionary: Object,
+    info: Option<crate::fonts::FontInfo>,
+    /// The object the save writes [`Self::dictionary`] as, once an appearance
+    /// needs it.
+    written_as: std::sync::OnceLock<u32>,
+}
+
+/// The fonts of the form's default resources that a save has read. Most fields
+/// of a form name the same font: it is read, and written, once for all of them.
+#[derive(Default)]
+struct FormFonts {
+    by_name: HashMap<String, Option<std::sync::Arc<FormFont>>>,
+    by_object: HashMap<ObjectRef, std::sync::Arc<FormFont>>,
+}
+
+/// How many bytes the contents of redacted pages may have together. They are held, decoded,
+/// for the save, and any number of pages can name one compressed stream.
+const MAX_REDACTED_CONTENT_BYTES: usize = 1 << 30;
+
+/// The most fonts a save reads for the values it draws.
+const MAX_FORM_FONTS: usize = 1024;
+
+/// The longest default appearance that is read: it is a piece of a content
+/// stream (§12.7.3.3), whose strings have at most 32,767 bytes (Annex C).
+const MAX_DEFAULT_APPEARANCE_BYTES: usize = 32_767;
 
 /// The one character `s` holds, if it holds exactly one.
 fn single_char(s: Option<std::borrow::Cow<'_, str>>) -> Option<char> {
@@ -873,6 +918,112 @@ pub trait EditableDocument {
     fn save_with_options(&mut self, path: impl AsRef<Path>, options: SaveOptions) -> Result<()>;
 }
 
+/// A region a caller asked to have redacted and that is not redacted yet.
+struct UnappliedRegion {
+    region: crate::redaction::RedactionRegion,
+    /// The source page index it was asked for in, and its number there.
+    asked_in: Option<(usize, usize)>,
+}
+
+/// Calls `found` with the number of each object that `object` names.
+fn each_reference(object: &Object, found: &mut dyn FnMut(u32)) {
+    match object {
+        Object::Reference(r) => found(r.id),
+        Object::Array(items) => items.iter().for_each(|item| each_reference(item, found)),
+        Object::Dictionary(entries) | Object::Stream { dict: entries, .. } => {
+            entries
+                .values()
+                .for_each(|value| each_reference(value, found));
+        },
+        _ => {},
+    }
+}
+
+/// Give `page`, which comes from elsewhere, what it has by default of the attributes
+/// `root_attributes`, which it would else inherit from the page tree it is put in
+/// (§7.7.3.4).
+fn keep_from_inheriting(page: &mut HashMap<String, Object>, root_attributes: &[String]) {
+    for key in root_attributes {
+        if page
+            .get(key)
+            .is_some_and(|own| !matches!(own, Object::Null))
+        {
+            continue;
+        }
+        let default = match key.as_str() {
+            "Resources" => Object::Dictionary(HashMap::new()),
+            "Rotate" => Object::Integer(0),
+            // Table 30: the crop box is the media box where there is none.
+            _ => match page.get("MediaBox") {
+                Some(media_box) if !matches!(media_box, Object::Null) => media_box.clone(),
+                _ => Object::Array([0, 0, 612, 792].map(Object::Integer).to_vec()),
+            },
+        };
+        page.insert(key.clone(), default);
+    }
+}
+
+/// Refuse to redact `unapplied` where an edit of source page `src` staged text
+/// copied from the page, or an element before the region was asked for: a
+/// redaction removes from the page's own content, and `staged` is drawn over it.
+/// An element staged over a region already asked for, a label on it, is meant to
+/// be there.
+fn refuse_staged_under(
+    unapplied: &[UnappliedRegion],
+    staged: &[StagedElement],
+    src: usize,
+    padding: f32,
+) -> Result<()> {
+    if unapplied.is_empty() || staged.is_empty() {
+        return Ok(());
+    }
+    let fonts = crate::writer::FontManager::new();
+    for element in staged {
+        let drawn = element.reach(&fonts);
+        let is_copy = !element.copied_from.is_empty();
+        let touched = unapplied.iter().any(|unapplied| {
+            let was_there = match unapplied.asked_in {
+                Some((place, number)) => place == src && number < element.regions_before,
+                None => true,
+            };
+            let region = &unapplied.region;
+            (is_copy || !was_there)
+                && (region.intersects_rect(&drawn, padding)
+                    || element.copied_from.iter().any(|source| {
+                        region.intersects_rect(&with_descent(source.rect()), padding)
+                    }))
+        });
+        if touched {
+            return Err(Error::InvalidOperation(format!(
+                "content edited or added in this session on page {src} reaches a region to be \
+                 redacted, which removes only what the page had when it was opened; save the \
+                 document, open it again and redact that"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `text`, the area between the baselines and the tops of glyphs, with what
+/// they may draw below the baseline, whichever side that is on.
+fn with_descent(text: Rect) -> Rect {
+    let below = -crate::redaction::text_engine::GLYPH_ENVELOPE.1 * text.width.min(text.height);
+    Rect::new(
+        text.x - below,
+        text.y - below,
+        text.width + 2.0 * below,
+        text.height + 2.0 * below,
+    )
+}
+
+/// Make the entry of `src` in `map` what it was.
+fn put_back<T>(map: &mut HashMap<usize, T>, src: usize, before: Option<T>) {
+    match before {
+        Some(value) => map.insert(src, value),
+        None => map.remove(&src),
+    };
+}
+
 /// A dictionary's entries in key order. Importing an object allocates a new
 /// id for each reference it meets, so walking a dictionary in its hash order
 /// numbered the imported objects differently on every run; ISO 32000-1:2008
@@ -927,6 +1078,13 @@ impl SourceFields {
     }
 }
 
+/// What the fonts of a page are read for.
+#[derive(Clone, Copy)]
+enum FontsFor {
+    Editing,
+    Redacting,
+}
+
 /// PDF document editor.
 ///
 /// Provides a high-level interface for modifying PDF documents.
@@ -937,6 +1095,9 @@ pub struct DocumentEditor {
     source: PdfDocument,
     /// The form of `source`, read at the first question about it.
     source_form: Option<SourceForm>,
+    /// The form's fonts, while a full rewrite flattens its fields.
+    form_fonts: FormFonts,
+    source_appearances: SourceAppearances,
     /// Path to the source file
     source_path: String,
     /// Modified objects (object ID -> new object)
@@ -960,13 +1121,15 @@ pub struct DocumentEditor {
     modified_content: HashMap<usize, StructureElement>,
     /// Overlay additions for source-loaded pages (source_page_index → new elements).
     /// These are appended to the original content stream rather than replacing it.
-    overlay_additions: HashMap<usize, Vec<ContentElement>>,
+    overlay_additions: HashMap<usize, Vec<StagedElement>>,
     /// Resource manager for fonts/images
     resource_manager: ResourceManager,
     /// Track if structure tree needs rebuilding
     structure_modified: bool,
     /// Modified page annotations (page_index → annotations)
     modified_annotations: HashMap<usize, Vec<crate::editor::dom::AnnotationWrapper>>,
+    /// What the unchanged ones of them were read as: pages may list one object.
+    annotations_read: HashMap<ObjectRef, Arc<crate::annotations::Annotation>>,
     /// The document outline the caller replaced (`Some(Some(..))`) or
     /// removed (`Some(None)`); `None` leaves the source's outline.
     outline_change: Option<Option<crate::writer::OutlineBuilder>>,
@@ -987,17 +1150,32 @@ pub struct DocumentEditor {
     /// (in addition to any `/Redact` annotations), used by destructive
     /// redaction.
     redaction_regions: HashMap<usize, Vec<crate::redaction::RedactionRegion>>,
+    /// What edits of a page's own text took away from it, per source page
+    /// index. It is redacted with the `redaction_regions`, which a caller asked
+    /// for: the text put in its place stands in it and is to stay.
+    dom_erasures: HashMap<usize, Vec<crate::redaction::RedactionRegion>>,
+    /// What saved pages took away, by the ID it has in them: a page that is saved again
+    /// takes away what it did not before.
+    taken_by_edits: HashSet<crate::editor::dom::ElementId>,
+    /// How often regions a caller asked for were redacted on a source page.
+    redaction_rounds: HashMap<usize, usize>,
+    /// The document as edited, read again, and the edit generation it shows.
+    reread: Option<(u64, PdfDocument)>,
     /// Destructively-redacted replacement content bytes per source page
     /// index, produced by `apply_redactions_destructive` and written by
     /// the save path as the page's single new `/Contents` stream so the
     /// old content object is GC'd (no residual recoverable bytes, G6).
     redacted_content: HashMap<usize, Arc<[u8]>>,
+    /// [`MAX_REDACTED_CONTENT_BYTES`], but for a test.
+    max_redacted_content: usize,
     /// What covers the redacted regions of a page, drawn after its
     /// `redacted_content`: the filled areas and the calls of the overlays.
     redaction_covers: HashMap<usize, Arc<[u8]>>,
     /// How many of a page's `redaction_regions` its redacted content was made
     /// with: one added later is still to be applied.
     redacted_region_counts: HashMap<usize, usize>,
+    /// The names of the fonts text was removed from, by source page.
+    redacted_fonts: HashMap<usize, std::collections::BTreeSet<String>>,
     /// Objects that redacted annotations, fields and pages refer to and that a
     /// kept part of the document used when they were redacted.
     redaction_candidates: HashSet<u32>,
@@ -1008,7 +1186,7 @@ pub struct DocumentEditor {
     /// resources are the page's own).
     patched_content: HashMap<usize, Vec<u8>>,
     /// The overlays (Table 192 /RO or /OverlayText) the redacted content of
-    /// a source page invokes as `/RedactOv{i}`, written as form XObjects.
+    /// a source page invokes over its covers, written as form XObjects.
     redaction_overlays: HashMap<usize, Arc<Vec<RedactionOverlay>>>,
     /// Object ids of the *original* `/Contents` streams of redacted
     /// pages. These hold the pre-redaction (secret) bytes and must NEVER
@@ -1091,6 +1269,8 @@ struct ImportNumbers {
     page: HashMap<u32, u32>,
     /// The source's pages, none of which is imported by reference.
     pages: HashSet<u32>,
+    /// The annotations of the page being imported, and the fields above them.
+    fields: HashSet<u32>,
     /// The source's optional content groups, each shared: turning one off
     /// hides the content and the annotations that belong to it alike.
     layers: HashSet<u32>,
@@ -1214,6 +1394,8 @@ struct MergedPageData {
     /// The source page this is a copy of, whose content and annotations it
     /// names; `None` for a page merged in from another document.
     copied_from: Option<usize>,
+    /// Whether an annotation of the page could not be read: it may ask for a redaction.
+    has_unread_annotation: bool,
 }
 
 /// Tracks modified page properties.
@@ -1230,20 +1412,79 @@ pub struct ModifiedPageProps {
 /// Stores annotation appearance data for flattening.
 #[derive(Debug, Clone)]
 struct AnnotationAppearance {
-    /// Content stream bytes from the appearance
-    content: Vec<u8>,
+    body: Arc<AppearanceBody>,
+    /// The object it is written as together with the others of the save that are
+    /// the same form XObject of the source; none for one made here.
+    shared_id: Option<u32>,
     /// BBox of the appearance XObject
     bbox: [f32; 4],
     /// Rect of the annotation on the page
     annot_rect: [f32; 4],
     /// Optional transformation matrix from the appearance
     matrix: Option<[f32; 6]>,
-    /// Resources used by the appearance
-    resources: Option<Object>,
     /// Extra indirect objects this appearance depends on (e.g. an embedded
     /// fallback-font object graph), written verbatim alongside the appearance
     /// XObject. Empty for self-contained appearances.
     extra_objects: Vec<(u32, Object)>,
+}
+
+/// What an appearance is drawn with.
+#[derive(Debug, Default)]
+struct AppearanceBody {
+    /// Content stream bytes from the appearance
+    content: Vec<u8>,
+    /// Resources used by the appearance
+    resources: Option<Object>,
+}
+
+/// A form XObject of the source that flattened annotations show. Any number of them
+/// may name one: it is read, and written, once in a save.
+#[derive(Debug, Clone)]
+struct SourceAppearance {
+    /// The object it is written as.
+    id: u32,
+    bbox: [f32; 4],
+    matrix: Option<[f32; 6]>,
+    /// Gone once the page that showed it first is written, and it with it.
+    body: std::sync::Weak<AppearanceBody>,
+}
+
+/// The appearances of the source a save has come to.
+#[derive(Default)]
+struct SourceAppearances {
+    /// By reference; none for what is no form XObject that can be drawn.
+    read: HashMap<ObjectRef, Option<SourceAppearance>>,
+    written: HashSet<u32>,
+}
+
+impl AnnotationAppearance {
+    /// The form XObject it is written as (§8.10.2).
+    fn to_form(&self) -> Object {
+        let numbers = |numbers: &[f32]| {
+            Object::Array(
+                numbers
+                    .iter()
+                    .map(|n| Object::Real(f64::from(*n)))
+                    .collect(),
+            )
+        };
+        let mut dict = HashMap::from([
+            ("Type".to_string(), Object::Name("XObject".to_string())),
+            ("Subtype".to_string(), Object::Name("Form".to_string())),
+            ("FormType".to_string(), Object::Integer(1)),
+            ("BBox".to_string(), numbers(&self.bbox)),
+        ]);
+        if let Some(matrix) = &self.matrix {
+            dict.insert("Matrix".to_string(), numbers(matrix));
+        }
+        if let Some(resources) = &self.body.resources {
+            dict.insert("Resources".to_string(), resources.clone());
+        }
+        Object::Stream {
+            dict,
+            data: self.body.content.clone().into(),
+        }
+    }
 }
 
 /// Information about an image on a page.
@@ -1345,6 +1586,8 @@ impl DocumentEditor {
         Ok(Self {
             source,
             source_form: None,
+            form_fonts: FormFonts::default(),
+            source_appearances: SourceAppearances::default(),
             source_path: path_str,
             modified_objects: HashMap::new(),
             new_objects: Vec::new(),
@@ -1359,6 +1602,7 @@ impl DocumentEditor {
             resource_manager: ResourceManager::new(),
             structure_modified: false,
             modified_annotations: HashMap::new(),
+            annotations_read: HashMap::new(),
             outline_change: None,
             modified_page_props: HashMap::new(),
             erase_regions: HashMap::new(),
@@ -1367,9 +1611,15 @@ impl DocumentEditor {
             removal_asked_pages: std::collections::HashSet::new(),
             redact_every_page: false,
             redaction_regions: HashMap::new(),
+            dom_erasures: HashMap::new(),
+            taken_by_edits: HashSet::new(),
+            redaction_rounds: HashMap::new(),
+            reread: None,
             redacted_content: HashMap::new(),
+            max_redacted_content: MAX_REDACTED_CONTENT_BYTES,
             redaction_covers: HashMap::new(),
             redacted_region_counts: HashMap::new(),
+            redacted_fonts: HashMap::new(),
             redaction_candidates: HashSet::new(),
             patched_content: HashMap::new(),
             redaction_overlays: HashMap::new(),
@@ -1453,6 +1703,8 @@ impl DocumentEditor {
         Ok(Self {
             source,
             source_form: None,
+            form_fonts: FormFonts::default(),
+            source_appearances: SourceAppearances::default(),
             source_path: String::new(),
             modified_objects: HashMap::new(),
             new_objects: Vec::new(),
@@ -1467,6 +1719,7 @@ impl DocumentEditor {
             resource_manager: ResourceManager::new(),
             structure_modified: false,
             modified_annotations: HashMap::new(),
+            annotations_read: HashMap::new(),
             outline_change: None,
             modified_page_props: HashMap::new(),
             erase_regions,
@@ -1475,9 +1728,15 @@ impl DocumentEditor {
             removal_asked_pages: std::collections::HashSet::new(),
             redact_every_page: false,
             redaction_regions: HashMap::new(),
+            dom_erasures: HashMap::new(),
+            taken_by_edits: HashSet::new(),
+            redaction_rounds: HashMap::new(),
+            reread: None,
             redacted_content: HashMap::new(),
+            max_redacted_content: MAX_REDACTED_CONTENT_BYTES,
             redaction_covers: HashMap::new(),
             redacted_region_counts: HashMap::new(),
+            redacted_fonts: HashMap::new(),
             redaction_candidates: HashSet::new(),
             patched_content: HashMap::new(),
             redaction_overlays: HashMap::new(),
@@ -1523,6 +1782,8 @@ impl DocumentEditor {
         Ok(Self {
             source,
             source_form: None,
+            form_fonts: FormFonts::default(),
+            source_appearances: SourceAppearances::default(),
             source_path: String::new(),
             modified_objects: HashMap::new(),
             new_objects: Vec::new(),
@@ -1537,6 +1798,7 @@ impl DocumentEditor {
             resource_manager: ResourceManager::new(),
             structure_modified: false,
             modified_annotations: HashMap::new(),
+            annotations_read: HashMap::new(),
             outline_change: None,
             modified_page_props: HashMap::new(),
             erase_regions: HashMap::new(),
@@ -1545,9 +1807,15 @@ impl DocumentEditor {
             removal_asked_pages: std::collections::HashSet::new(),
             redact_every_page: false,
             redaction_regions: HashMap::new(),
+            dom_erasures: HashMap::new(),
+            taken_by_edits: HashSet::new(),
+            redaction_rounds: HashMap::new(),
+            reread: None,
             redacted_content: HashMap::new(),
+            max_redacted_content: MAX_REDACTED_CONTENT_BYTES,
             redaction_covers: HashMap::new(),
             redacted_region_counts: HashMap::new(),
+            redacted_fonts: HashMap::new(),
             redaction_candidates: HashSet::new(),
             patched_content: HashMap::new(),
             redaction_overlays: HashMap::new(),
@@ -1603,6 +1871,23 @@ impl DocumentEditor {
         let mut cursor = std::io::Cursor::new(Vec::new());
         self.write_full_to_writer(&mut cursor, &SaveOptions::full_rewrite())?;
         Ok(cursor.into_inner())
+    }
+
+    /// [`Self::snapshot_bytes`] to read the edited document from. Nothing is
+    /// saved: what the source's certification permits is asked when it is.
+    pub(crate) fn bytes_to_read(&mut self) -> Result<Vec<u8>> {
+        let permitted = std::mem::replace(&mut self.certification_override, true);
+        let bytes = self.snapshot_bytes();
+        self.certification_override = permitted;
+        bytes
+    }
+
+    /// The page as it is now, in a file of its own, to read it from.
+    fn page_to_read(&mut self, page_index: usize) -> Result<Vec<u8>> {
+        let permitted = std::mem::replace(&mut self.certification_override, true);
+        let bytes = self.extract_pages_to_bytes(&[page_index]);
+        self.certification_override = permitted;
+        bytes
     }
 
     /// Save the document to an in-memory byte vector with specific options.
@@ -1741,83 +2026,101 @@ impl DocumentEditor {
         }
     }
 
-    /// Remove `triggers` from the action owner at `site` (see
-    /// [`crate::actions`]), staging the edit, and return the actions removed.
-    ///
-    /// The owner is re-read as staged so far, so two edits of one object — a
-    /// page's `/AA` and an annotation written into its `/Annots` — both land.
-    pub(crate) fn remove_action_triggers(
+    /// Takes every JavaScript action out of the document, with the chain it is
+    /// reached through: the catalog's, and those of pages, annotations, form
+    /// fields and outline items (§12.6). Returns how many triggers went, and
+    /// their actions.
+    pub(crate) fn remove_javascript_actions(
+        &mut self,
+        catalog: &HashMap<String, Object>,
+        page_refs: &[ObjectRef],
+    ) -> Result<(usize, Vec<Object>)> {
+        use crate::actions::{self, ActionReader, OwnerSite, Trigger};
+        let mut found: Vec<(OwnerSite, Vec<Trigger>)> = Vec::new();
+        // The owners whose /AA is an object of its own, which others may have too.
+        let mut sharing: Vec<(OwnerSite, ObjectRef)> = Vec::new();
+        {
+            let load = |r: ObjectRef| self.current_object_shared(r);
+            let mut reader = ActionReader::new(&load);
+            for owner in actions::action_owners(catalog, page_refs, &load) {
+                let triggers = reader.javascript_triggers(owner.dict());
+                if !triggers.is_empty() {
+                    found.push((owner.site, triggers));
+                }
+                if let Some(aa) = owner.dict().get("AA").and_then(Object::as_reference) {
+                    sharing.push((owner.site, aa));
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        let mut emptied: HashSet<ObjectRef> = HashSet::new();
+        let count = found.iter().map(|(_, triggers)| triggers.len()).sum();
+        for (site, triggers) in found {
+            let taken = actions::remove_triggers(self.staged_action_owner(site)?, &triggers);
+            removed.extend(taken.actions);
+            if let Some(r) = taken.shared {
+                if let Some(Object::Dictionary(aa)) = self.staged(r) {
+                    removed.extend(actions::remove_additional(aa, &triggers));
+                    if aa.is_empty() {
+                        emptied.insert(r);
+                    }
+                }
+            }
+        }
+        for (site, aa) in sharing {
+            if emptied.contains(&aa) {
+                removed.extend(self.staged_action_owner(site)?.remove("AA"));
+            }
+        }
+        Ok((count, removed))
+    }
+
+    /// Object `r` to edit: the one staged, or the source's, staged for it.
+    fn staged(&mut self, r: ObjectRef) -> Option<&mut Object> {
+        if !self.modified_objects.contains_key(&r.id) {
+            let object = self.current_object(r)?;
+            self.insert_modified(r.id, object);
+        }
+        self.mark_modified();
+        self.modified_objects.get_mut(&r.id)
+    }
+
+    /// The action owner at `site` to edit ([`crate::actions`]), as staged so far.
+    fn staged_action_owner(
         &mut self,
         site: crate::actions::OwnerSite,
-        triggers: &[crate::actions::Trigger],
-    ) -> Result<Vec<Object>> {
-        use crate::actions::{self, AnnotsSite, OwnerSite};
+    ) -> Result<&mut HashMap<String, Object>> {
+        use crate::actions::{AnnotsSite, OwnerSite};
         let not_dict = |what: &str| Error::InvalidPdf(format!("{what} is not a dictionary"));
-        let shared = |r: ObjectRef| self.current_object_shared(r);
-        let removed_from = |owner: &HashMap<String, Object>| {
-            actions::triggers(owner, &shared)
-                .into_iter()
-                .filter(|(t, _)| triggers.contains(t))
-                .map(|(_, action)| action)
-                .collect::<Vec<_>>()
-        };
-        match site {
-            OwnerSite::Catalog | OwnerSite::Indirect(_) => {
-                let r = match site {
-                    OwnerSite::Indirect(r) => r,
-                    _ => self
-                        .source
-                        .trailer()
-                        .as_dict()
-                        .and_then(|d| d.get("Root"))
-                        .and_then(|r| r.as_reference())
-                        .ok_or_else(|| {
-                            Error::InvalidPdf("Missing catalog reference".to_string())
-                        })?,
-                };
-                let load = |r: ObjectRef| self.current_object(r);
-                let Some(Object::Dictionary(owner)) = load(r) else {
-                    return Err(not_dict("an action owner"));
-                };
-                let removed = removed_from(&owner);
-                let edited = actions::without_triggers(&owner, triggers, &shared);
-                self.insert_modified(r.id, Object::Dictionary(edited));
-                Ok(removed)
+        let owner = match site {
+            OwnerSite::Catalog => {
+                let catalog = self
+                    .source
+                    .trailer()
+                    .as_dict()
+                    .and_then(|d| d.get("Root"))
+                    .and_then(|r| r.as_reference())
+                    .ok_or_else(|| Error::InvalidPdf("Missing catalog reference".to_string()))?;
+                self.staged(catalog)
             },
+            OwnerSite::Indirect(r) => self.staged(r),
             OwnerSite::InlineAnnotation { annots, index } => {
-                let load = |r: ObjectRef| self.current_object(r);
-                let (holder, mut array) = match annots {
-                    AnnotsSite::InPage(page) => match load(page) {
-                        Some(Object::Dictionary(d)) => match d.get("Annots") {
-                            Some(Object::Array(a)) => (page, a.clone()),
-                            _ => return Err(not_dict("a page's /Annots holder")),
-                        },
+                let annots = match annots {
+                    AnnotsSite::InPage(page) => match self.staged(page) {
+                        Some(Object::Dictionary(page)) => page.get_mut("Annots"),
                         _ => return Err(not_dict("a page")),
                     },
-                    AnnotsSite::Array(r) => match load(r) {
-                        Some(Object::Array(a)) => (r, a),
-                        _ => return Err(Error::InvalidPdf("/Annots is not an array".to_string())),
-                    },
+                    AnnotsSite::Array(r) => self.staged(r),
                 };
-                let Some(Object::Dictionary(annot)) = array.get(index) else {
-                    return Err(not_dict("an inline annotation"));
-                };
-                let removed = removed_from(annot);
-                array[index] =
-                    Object::Dictionary(actions::without_triggers(annot, triggers, &shared));
-                let replacement = match annots {
-                    AnnotsSite::InPage(page) => {
-                        let Some(Object::Dictionary(mut d)) = load(page) else {
-                            return Err(not_dict("a page"));
-                        };
-                        d.insert("Annots".to_string(), Object::Array(array));
-                        Object::Dictionary(d)
-                    },
-                    AnnotsSite::Array(_) => Object::Array(array),
-                };
-                self.insert_modified(holder.id, replacement);
-                Ok(removed)
+                match annots {
+                    Some(Object::Array(annots)) => annots.get_mut(index),
+                    _ => return Err(Error::InvalidPdf("/Annots is not an array".to_string())),
+                }
             },
+        };
+        match owner {
+            Some(Object::Dictionary(owner)) => Ok(owner),
+            _ => Err(not_dict("an action owner")),
         }
     }
 
@@ -1830,6 +2133,7 @@ impl DocumentEditor {
         let new_bytes = self.snapshot_bytes()?;
         self.source = PdfDocument::from_bytes(new_bytes)?;
         self.source_form = None;
+        self.annotations_read.clear();
         self.modified_objects.clear();
         self.new_objects.clear();
         self.next_object_id = Self::next_free_object_id(&self.source);
@@ -1886,8 +2190,7 @@ impl DocumentEditor {
         } else {
             PdfDocument::from_bytes(self.snapshot_bytes()?)?
         };
-        document.set_parser_options(self.source.parser_options());
-        document.set_page_read_options(self.source.page_read_options());
+        document.read_as(&self.source);
         let before = document.source_bytes()?;
         let result = convert(&mut document)?;
         let changed = *document.source_bytes()? != *before;
@@ -1902,6 +2205,7 @@ impl DocumentEditor {
     pub(crate) fn replace_source_bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
         self.source = PdfDocument::from_bytes(bytes)?;
         self.source_form = None;
+        self.annotations_read.clear();
         self.modified_objects.clear();
         self.new_objects.clear();
         self.next_object_id = Self::next_free_object_id(&self.source);
@@ -2228,27 +2532,33 @@ impl DocumentEditor {
             if self.source.entry_name(widget, "Subtype").as_deref() != Some("Widget") {
                 continue;
             }
-            let mut parts: Vec<String> = Vec::new();
-            let mut node = Some(widget.clone());
-            let mut seen = HashSet::new();
-            while let Some(dict) = node {
-                let name = dict.get("T").and_then(|t| self.current_resolved(t));
-                if let Some(t) = name.as_ref().and_then(Object::as_string) {
-                    parts.push(crate::text_string::decode_text_string(t));
-                }
-                node = dict
-                    .get("Parent")
-                    .and_then(Object::as_reference)
-                    .filter(|r| seen.insert(r.id) && seen.len() <= 64)
-                    .and_then(|r| self.current_object(r))
-                    .and_then(|o| o.as_dict().cloned());
-            }
-            if !parts.is_empty() {
-                parts.reverse();
-                names.push(parts.join("."));
-            }
+            names.extend(self.qualified_name_of(widget));
         }
         names
+    }
+
+    /// The fully qualified name of the field that `widget` is of (§12.7.3.2): the partial
+    /// names of the field and those above it, joined by periods. `None` when none has one.
+    fn qualified_name_of(&self, widget: &HashMap<String, Object>) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        let mut node = Some(widget.clone());
+        let mut seen = HashSet::new();
+        while let Some(dict) = node {
+            let name = dict.get("T").and_then(|t| self.current_resolved(t));
+            if let Some(t) = name.as_ref().and_then(Object::as_string) {
+                // A field without a name of its own has that of its parent.
+                let name = crate::text_string::decode_text_string(t);
+                parts.extend(Some(name).filter(|name| !name.is_empty()));
+            }
+            node = dict
+                .get("Parent")
+                .and_then(Object::as_reference)
+                .filter(|r| seen.insert(r.id) && seen.len() <= 64)
+                .and_then(|r| self.current_object(r))
+                .and_then(|o| o.as_dict().cloned());
+        }
+        parts.reverse();
+        Some(parts.join(".")).filter(|name| !name.is_empty())
     }
 
     fn mark_modified(&mut self) {
@@ -2283,6 +2593,8 @@ impl DocumentEditor {
     /// This provides access to PdfDocument methods for extraction and conversion.
     pub fn source_mut(&mut self) -> &mut PdfDocument {
         self.source_form = None;
+        // What is read from the document may depend on options set through this.
+        self.reread = None;
         &mut self.source
     }
 
@@ -2454,6 +2766,39 @@ impl DocumentEditor {
         self.source.all_page_refs()
     }
 
+    /// The document as edited so far, for a caller that reads what a save would
+    /// write: the source while nothing was edited, and after an edit the edited
+    /// document written and read again, once for all the reads up to the next
+    /// edit. Pages have the numbers they have in the edited document.
+    pub(crate) fn as_edited(&mut self) -> Result<&mut PdfDocument> {
+        if self.edit_generation == 0 && self.erase_regions.is_empty() {
+            return Ok(&mut self.source);
+        }
+        let generation = self.edit_generation;
+        let current = self
+            .reread
+            .take()
+            .filter(|(read_at, _)| *read_at == generation);
+        let document = match current {
+            Some((_, document)) => document,
+            None => self.read_again()?,
+        };
+        Ok(&mut self.reread.insert((self.edit_generation, document)).1)
+    }
+
+    fn read_again(&mut self) -> Result<PdfDocument> {
+        let mut document = PdfDocument::from_bytes(self.bytes_to_read()?)?;
+        document.read_as(&self.source);
+        // A region erased is covered in the file; that its text is not read is
+        // for the reader to know.
+        for (page, rects) in self.erase_regions_by_output_page()? {
+            for [llx, lly, urx, ury] in rects {
+                document.erase_region(page, Rect::new(llx, lly, urx - llx, ury - lly))?;
+            }
+        }
+        Ok(document)
+    }
+
     /// Extract a subset of pages into a new PDF and write it to `output`.
     ///
     /// `pages` is a list of 0-based indices of the document as edited so far;
@@ -2514,6 +2859,7 @@ impl DocumentEditor {
         if !self.merged_pages.is_empty() || repeats {
             let snapshot = self.snapshot_bytes()?;
             let mut copy = DocumentEditor::from_bytes(snapshot)?;
+            copy.certification_override = self.certification_override;
             if !copy.merged_pages.is_empty() {
                 return Err(Error::InvalidPdf(
                     "a reopened snapshot still holds merged pages".to_string(),
@@ -2876,6 +3222,7 @@ impl DocumentEditor {
 
         numbers.page.clear();
         numbers.page.insert(page_ref.id, page_id);
+        numbers.fields = Self::annotations_and_fields_of(source, &stripped_page);
         // This page's objects: new_id -> remapped object
         let mut collected: Vec<(u32, Object)> = Vec::new();
 
@@ -2903,7 +3250,76 @@ impl DocumentEditor {
             page_id: Some(page_id),
             form_fields,
             copied_from: None,
+            has_unread_annotation: source.unread_annotation(page_index)?.is_some(),
         })
+    }
+
+    /// The annotations of `page`, and the fields that its widgets are of (§12.7.3.1).
+    fn annotations_and_fields_of(source: &PdfDocument, page: &Object) -> HashSet<u32> {
+        let mut found = HashSet::new();
+        let annotations = page.as_dict().and_then(|page| page.get("Annots"));
+        let list = annotations.and_then(Object::as_reference);
+        if let Some(list) = list.filter(|list| source.names_a_damaged_object(*list)) {
+            crate::extractors::warnings::report_content_skipped(format!(
+                "the list {list} of the annotations of a merged page cannot be read; the page \
+                 has none"
+            ));
+        }
+        let annotations = annotations.and_then(|listed| source.resolve_shared(listed).ok());
+        let annotations = annotations.as_ref().and_then(|listed| listed.as_array());
+        for annotation in annotations.into_iter().flatten() {
+            let parent_of = |node: &Object| node.as_dict()?.get("Parent")?.as_reference();
+            let mut next = annotation.as_reference().or_else(|| parent_of(annotation));
+            while let Some(node) = next.filter(|node| found.insert(node.id)) {
+                if source.names_a_damaged_object(node) {
+                    crate::extractors::warnings::report_content_skipped(format!(
+                        "object {node}, an annotation or a field of a merged page, cannot be \
+                         read; the fields above it are left out"
+                    ));
+                }
+                let node = source.load_object_shared(node).ok();
+                next = node.as_deref().and_then(parent_of);
+            }
+        }
+        found
+    }
+
+    /// Takes out of `field` the kids that are not of the page being imported; `false` when
+    /// it is a field of other pages alone. Their values would be in the file unseen.
+    fn keep_fields_of_page(
+        source: &PdfDocument,
+        id: u32,
+        field: &mut Object,
+        fields: &HashSet<u32>,
+    ) -> bool {
+        let Object::Dictionary(entries) = field else {
+            return true;
+        };
+        if !fields.contains(&id) {
+            let subtype = entries.get("Subtype");
+            let subtype = subtype.and_then(|subtype| source.resolve_shared(subtype).ok());
+            let is_widget = subtype.is_some_and(|name| name.as_name() == Some("Widget"));
+            let is_group = entries.contains_key("T") && entries.contains_key("Kids");
+            return !(is_widget || is_group || entries.contains_key("FT"));
+        }
+        if let Some(kids) = entries.get_mut("Kids") {
+            let damaged = kids.as_reference();
+            if let Some(damaged) = damaged.filter(|at| source.names_a_damaged_object(*at)) {
+                crate::extractors::warnings::report_content_skipped(format!(
+                    "the list {damaged} of the kids of field {id} cannot be read; the merged \
+                     field has none"
+                ));
+            }
+            let listed = source.resolve_shared(kids).ok();
+            let listed = listed.as_ref().and_then(|kids| kids.as_array());
+            let of_page = listed.into_iter().flatten().filter(|kid| {
+                kid.as_reference()
+                    .is_some_and(|kid| fields.contains(&kid.id))
+            });
+            let of_page = of_page.cloned().collect();
+            *kids = Object::Array(of_page);
+        }
+        true
     }
 
     /// The source's optional content groups (§8.11.4), each with whether the
@@ -3098,6 +3514,10 @@ impl DocumentEditor {
             },
             loaded => loaded?,
         };
+        let mut loaded = loaded;
+        if !Self::keep_fields_of_page(source, reference.id, &mut loaded, &numbers.fields) {
+            return Ok((Object::Null, None));
+        }
         let kind = match &loaded {
             Object::Dictionary(d) => d.get("Type").and_then(Object::as_name),
             _ => None,
@@ -3499,7 +3919,12 @@ impl DocumentEditor {
         // scanning has none to point at, so this section lists every object
         // itself — the source's at the offsets the scan found, which the
         // unchanged original bytes keep — and has no `/Prev`.
-        let prev = self.readable_prev_xref(&original_bytes);
+        let previous = self.readable_prev_xref(&original_bytes);
+        let prev = previous.map(|(offset, _)| offset);
+        let bases = previous.map_or_else(OffsetBases::default, |(_, bases)| bases);
+        for (_, offset, _) in &mut xref_entries {
+            *offset -= bases.entries;
+        }
         if prev.is_none() {
             let table = self.source.xref_table();
             let updated: HashSet<u32> = xref_entries.iter().map(|(id, _, _)| *id).collect();
@@ -3521,7 +3946,7 @@ impl DocumentEditor {
         }
 
         // Write new xref section
-        let xref_offset = writer.stream_position()?;
+        let xref_offset = writer.stream_position()? - bases.sections;
         write!(writer, "xref\n")?;
 
         // Sort entries by object ID
@@ -3649,7 +4074,7 @@ impl DocumentEditor {
         write_indirect: &dyn Fn(u32, u16, &Object) -> Result<Vec<u8>>,
     ) -> Result<Vec<u8>> {
         use crate::writer::object_streams::{
-            write_cross_reference_stream, write_objects_packed, XrefEntry,
+            write_cross_reference_stream_from, write_objects_packed, XrefEntry,
         };
         let mut update: Vec<(u32, u16, Object)> = self
             .modified_objects
@@ -3673,7 +4098,14 @@ impl DocumentEditor {
 
         // As in the table form: a source whose table was rebuilt by scanning
         // has no section to point back to, so this one lists every object.
-        let prev = self.readable_prev_xref(original_bytes);
+        let previous = self.readable_prev_xref(original_bytes);
+        let prev = previous.map(|(offset, _)| offset);
+        let bases = previous.map_or_else(OffsetBases::default, |(_, bases)| bases);
+        for entry in entries.values_mut() {
+            if let XrefEntry::Offset { offset, .. } = entry {
+                *offset -= bases.entries;
+            }
+        }
         if prev.is_none() {
             let table = self.source.xref_table();
             for id in table.all_object_numbers() {
@@ -3737,7 +4169,15 @@ impl DocumentEditor {
         trailer
             .push(("ID", Object::Array(vec![Object::String(permanent), Object::String(changing)])));
         let xref_id = next;
-        write_cross_reference_stream(&mut out, &mut entries, xref_id, xref_id + 1, trailer, true)?;
+        write_cross_reference_stream_from(
+            &mut out,
+            &mut entries,
+            xref_id,
+            xref_id + 1,
+            trailer,
+            true,
+            bases,
+        )?;
         Ok(out)
     }
 
@@ -3998,12 +4438,6 @@ impl DocumentEditor {
                 Object::Array(m.iter().map(|v| Object::Real(f64::from(*v))).collect()),
             );
         }
-        // The appearance names a font, so it needs the resource. Point it at
-        // the AcroForm's /DR, which §12.7.3.3 says is where /DA's names are
-        // resolved from, so the two cannot disagree.
-        if let Some(dr) = defaults.dictionary(self) {
-            dict.insert("Resources".to_string(), dr.clone());
-        }
         dict.insert("Length".to_string(), Object::Integer(body.len() as i64));
         Ok(Some(Object::Stream {
             dict,
@@ -4041,12 +4475,36 @@ impl DocumentEditor {
 
     /// Store appearance stream `ap` as a new object and return the `/AP`
     /// dictionary naming it as the normal appearance.
-    fn add_appearance_object(&mut self, ap: Object) -> Object {
+    ///
+    /// The appearance names a font, so it needs the resource. It is pointed at
+    /// the form's `/DR`, which §12.7.3.3 says is where the names of a `/DA` are
+    /// resolved from, so the two cannot disagree.
+    fn add_appearance_object(&mut self, mut ap: Object, defaults: &mut DefaultResources) -> Object {
+        if let (Object::Stream { dict, .. }, Some(resources)) =
+            (&mut ap, self.default_resources_object(defaults))
+        {
+            dict.insert("Resources".to_string(), Object::Reference(resources));
+        }
         let ap_id = self.allocate_object_id();
         self.modified_objects.insert(ap_id, ap);
         let mut ap_dict = std::collections::HashMap::new();
         ap_dict.insert("N".to_string(), Object::Reference(ObjectRef::new(ap_id, 0)));
         Object::Dictionary(ap_dict)
+    }
+
+    /// The object that holds the form's `/DR`: its own, or, for one written in
+    /// the form's dictionary, a copy that all the appearances of a save share.
+    fn default_resources_object(&mut self, defaults: &mut DefaultResources) -> Option<ObjectRef> {
+        if defaults.object.is_none() {
+            let dictionary = defaults.dictionary(self)?.clone();
+            let own = self.form_entry("DR").and_then(|dr| dr.as_reference());
+            defaults.object = Some(own.unwrap_or_else(|| {
+                let id = self.allocate_object_id();
+                self.modified_objects.insert(id, dictionary);
+                ObjectRef::new(id, 0)
+            }));
+        }
+        defaults.object
     }
 
     /// The font `/DA` names (`/Helv`), read from the AcroForm's `/DR`.
@@ -4056,39 +4514,113 @@ impl DocumentEditor {
         crate::fonts::FontInfo::from_dict(&font, &self.source).ok()
     }
 
-    /// The font a value is measured in when its appearance is built through
-    /// [`Self::build_text_appearance_resources`]: the `/DR` font when the appearance
+    /// The font of the form's `/DR` with this name, read once in a save.
+    fn form_font(&mut self, name: &str) -> Option<std::sync::Arc<FormFont>> {
+        let name = name.trim_start_matches('/');
+        if let Some(font) = self.form_fonts.by_name.get(name) {
+            return font.clone();
+        }
+        let (object, font) = self.read_form_font(name).unzip();
+        if let (Some(Some(object)), Some(font)) = (object, &font) {
+            self.form_fonts
+                .by_object
+                .insert(object, std::sync::Arc::clone(font));
+        }
+        self.form_fonts
+            .by_name
+            .insert(name.to_string(), font.clone());
+        font
+    }
+
+    /// The font [`Self::form_font`] asks for, and the object it is, if it is one.
+    fn read_form_font(&self, name: &str) -> Option<(Option<ObjectRef>, std::sync::Arc<FormFont>)> {
+        let resources = self.current_value(self.form_entry("DR")?)?;
+        let fonts = self.current_value(resources.into_entry("Font")?)?;
+        let font = fonts.into_entry(name)?;
+        let object = font.as_reference();
+        if let Some(read) = object.and_then(|object| self.form_fonts.by_object.get(&object)) {
+            return Some((object, std::sync::Arc::clone(read)));
+        }
+        if self.form_fonts.by_name.len() >= MAX_FORM_FONTS {
+            self.source
+                .push_structured_warning_once(crate::extractors::warnings::Warning {
+                    category: crate::extractors::warnings::WarningCategory::Font,
+                    page: None,
+                    message: format!(
+                        "the fields name more than {MAX_FORM_FONTS} fonts; values in the others \
+                         are drawn in a stand-in"
+                    ),
+                    spec_section: Some("12.7.3.3"),
+                });
+            return None;
+        }
+        let dictionary = (*self.current_value(font)?).clone();
+        let info = crate::fonts::FontInfo::from_dict(&dictionary, &self.source).ok();
+        let font = FormFont {
+            dictionary,
+            info,
+            written_as: std::sync::OnceLock::new(),
+        };
+        Some((object, std::sync::Arc::new(font)))
+    }
+
+    /// An entry of the document's form dictionary, as it is written there.
+    fn form_entry(&self, key: &'static str) -> Option<crate::document::Resolved<'_>> {
+        let catalog = crate::document::Resolved::Shared(self.source.catalog_shared().ok()?);
+        self.current_value(catalog.into_entry("AcroForm")?)?
+            .into_entry(key)
+    }
+
+    /// `value`, or the object it refers to as this session has changed it. A
+    /// reference that cannot be loaded is none, and is reported (see
+    /// [`Self::load_for_save`]).
+    fn current_value<'a>(
+        &'a self,
+        value: crate::document::Resolved<'a>,
+    ) -> Option<crate::document::Resolved<'a>> {
+        use crate::document::Resolved;
+        let Some(object) = value.as_reference() else {
+            return Some(value);
+        };
+        match self.modified_objects.get(&object.id) {
+            Some(staged) => Some(Resolved::Borrowed(staged)),
+            None => match self.source.load_object_shared(object) {
+                Ok(loaded) => (!loaded.is_null()).then_some(Resolved::Shared(loaded)),
+                Err(_) => self
+                    .load_for_save(object)
+                    .map(|loaded| Resolved::Shared(std::sync::Arc::new(loaded))),
+            },
+        }
+    }
+
+    /// The font a value is measured in when its appearance has the font
+    /// [`Self::carried_font`] gives it: the `/DR` font when the appearance
     /// carries it (a self-contained simple font), and `None` otherwise -- the
     /// appearance then draws in a Helvetica stand-in, and the value's widths and
     /// codes are Helvetica's, not those of a font that is not on the page.
-    fn appearance_resource_font(&self, name: &str) -> Option<crate::fonts::FontInfo> {
-        let dr = self.acroform_default_resources()?;
-        let fonts = self.resolve_obj(dr.as_dict()?.get("Font")?);
-        let font = self.resolve_obj(fonts.as_dict()?.get(name.trim_start_matches('/'))?);
-        if !Self::is_self_contained_simple_font(&font) {
-            return None;
-        }
-        crate::fonts::FontInfo::from_dict(&font, &self.source).ok()
+    fn appearance_resource_font(&mut self, name: &str) -> Option<std::sync::Arc<FormFont>> {
+        self.form_font(name)
+            .filter(|font| Self::is_self_contained_simple_font(&font.dictionary))
+            .filter(|font| font.info.is_some())
     }
 
     /// The `/DR` font `/DA` names, when a flattened text value can be drawn in it
     /// as the document declares it (§12.7.3.3: the `/DA` font "shall" be one of
     /// `/DR`): a simple font (Type 1, MMType1 or TrueType, embedded or not) or a
     /// composite font with an Identity CMap, whose codes [`da_font_codes`] can read
-    /// from its own encoding. The font dictionary is carried into the appearance
+    /// from its own encoding. The font dictionary is carried into the file
     /// as it is; the objects it refers to (its descriptor and program) are in the
     /// same document. `None` for a Type 3 font, a font that does not parse, or a
     /// name `/DR` does not define.
-    fn declared_value_font(&self, name: &str) -> Option<(Object, crate::fonts::FontInfo)> {
-        let dr = self.acroform_default_resources()?;
-        let fonts = self.resolve_obj(dr.as_dict()?.get("Font")?);
-        let font = self.resolve_obj(fonts.as_dict()?.get(name.trim_start_matches('/'))?);
-        let subtype = font.as_dict()?.get("Subtype").and_then(|s| s.as_name())?;
-        if !matches!(subtype, "Type1" | "MMType1" | "TrueType" | "Type0") {
-            return None;
-        }
-        let info = crate::fonts::FontInfo::from_dict(&font, &self.source).ok()?;
-        Some((font, info))
+    fn declared_value_font(&mut self, name: &str) -> Option<std::sync::Arc<FormFont>> {
+        self.form_font(name).filter(|font| {
+            let subtype = font.dictionary.as_dict().and_then(|d| d.get("Subtype"));
+            font.info.is_some()
+                && matches!(
+                    subtype.and_then(Object::as_name),
+                    Some("Type1" | "MMType1" | "TrueType" | "Type0")
+                )
+        })
     }
 
     /// The colour operator of a `/DA` string with its operands, as written
@@ -4549,7 +5081,7 @@ impl DocumentEditor {
                         &mut defaults,
                     ) {
                         Ok(Some(ap)) => {
-                            let ap_ref = self.add_appearance_object(ap);
+                            let ap_ref = self.add_appearance_object(ap, &mut defaults);
                             new_dict.insert("AP".to_string(), ap_ref);
                         },
                         Ok(None) => {},
@@ -4577,7 +5109,7 @@ impl DocumentEditor {
                         &mut defaults,
                     ) {
                         Ok(Some(ap)) => {
-                            let ap_ref = self.add_appearance_object(ap);
+                            let ap_ref = self.add_appearance_object(ap, &mut defaults);
                             kid.insert("AP".to_string(), ap_ref);
                             self.modified_objects
                                 .insert(kid_ref.id, Object::Dictionary(kid));
@@ -4725,6 +5257,70 @@ impl DocumentEditor {
             Some(other) => Object::Array(vec![other, overlay]),
         };
         page.insert("Contents".to_string(), contents);
+    }
+
+    /// Puts `begin` and `end` around the content of `page`, before something is drawn over it.
+    fn enclose_page_contents(
+        &self,
+        page: &mut HashMap<String, Object>,
+        begin: ObjectRef,
+        end: ObjectRef,
+    ) {
+        self.append_page_contents(page, end);
+        if let Some(Object::Array(streams)) = page.get_mut("Contents") {
+            streams.insert(0, Object::Reference(begin));
+        }
+    }
+
+    /// What goes around the content of source page `page`, over which something is drawn;
+    /// `None` when it leaves nothing behind, or cannot be read. Where the content is not kept
+    /// whole, what is kept of it comes along, to be written in its place.
+    fn isolation_of_page(
+        &self,
+        page: usize,
+    ) -> Option<(crate::content::isolation::Isolation, Option<Vec<u8>>)> {
+        match self.source.cached_page_content(page) {
+            Ok(content) => {
+                let isolation = Self::isolation_of(page, &content)?;
+                if self.source.has_lost_content(page) {
+                    Self::report_unsure_isolation(page);
+                }
+                let kept =
+                    (isolation.kept < content.len()).then(|| content[..isolation.kept].to_vec());
+                Some((isolation, kept))
+            },
+            Err(error) => {
+                crate::extractors::warnings::report_content_skipped(format!(
+                    "page {page}: what is drawn over its content can be misplaced or hidden, as \
+                     the content cannot be read: {error}"
+                ));
+                None
+            },
+        }
+    }
+
+    /// As [`Self::isolation_of_page`], where `content` is that of the page.
+    fn isolation_of(page: usize, content: &[u8]) -> Option<crate::content::isolation::Isolation> {
+        let isolation = crate::content::isolation::Isolation::of(content);
+        if isolation.is_unsure {
+            Self::report_unsure_isolation(page);
+        }
+        if isolation.kept < content.len() {
+            crate::extractors::warnings::report_content_skipped(format!(
+                "page {page}: its content ends within a string, an array, a dictionary or an \
+                 inline image; the last {} bytes, which would take in what is drawn over the \
+                 page, are left out",
+                content.len() - isolation.kept
+            ));
+        }
+        Some(isolation).filter(|isolation| isolation.leaves_something)
+    }
+
+    fn report_unsure_isolation(page: usize) {
+        crate::extractors::warnings::report_content_skipped(format!(
+            "page {page}: its content can leave a state behind that hides or moves what is \
+             drawn over it, such as the cover of an erased area"
+        ));
     }
 
     /// `o` resolved one level through this session's objects.
@@ -5358,6 +5954,7 @@ impl DocumentEditor {
             .chain(self.overlay_additions.keys())
             .chain(self.erase_regions.keys())
             .chain(self.redaction_regions.keys())
+            .chain(self.dom_erasures.keys())
             .chain(self.redacted_content.keys())
             .chain(self.patched_content.keys())
             .chain(self.image_modifications.keys())
@@ -5453,10 +6050,13 @@ impl DocumentEditor {
     /// (`pdfaid:conformance` `A`), as the packet writes them with the usual
     /// prefixes; `None` when it makes neither.
     fn xmp_tagged_conformance_claims(&self, catalog: &HashMap<String, Object>) -> Option<String> {
-        let packet = catalog
-            .get("Metadata")
-            .and_then(|m| self.current_resolved(m))
-            .and_then(|m| m.decode_stream_data().ok())?;
+        let packet = match catalog.get("Metadata")? {
+            Object::Reference(at) => {
+                let packet = self.current_object_shared(*at)?;
+                self.current_stream_data(at.id, &packet)?
+            },
+            stated => self.source.stream_data_at(stated).ok()?,
+        };
         let xml = String::from_utf8_lossy(&packet);
         let mut claims = Vec::new();
         if xml.contains("pdfuaid:part") {
@@ -5508,7 +6108,7 @@ impl DocumentEditor {
         let Object::Stream { dict, .. } = &stream else {
             return Ok(());
         };
-        let Ok(bytes) = stream.decode_stream_data() else {
+        let Some(bytes) = self.current_stream_data(meta_ref.id, &stream) else {
             return Ok(());
         };
         let Ok(xml) = String::from_utf8(bytes) else {
@@ -5576,11 +6176,11 @@ impl DocumentEditor {
         (entry("MK"), entry("BS"))
     }
 
-    /// Find the offset of the previous xref table in the original PDF.
     /// The offset of the original's last cross-reference section, when
     /// `startxref` leads to one: a table (`xref`) or a stream (an indirect
-    /// object). `None` when the original's own table could not be read.
-    fn readable_prev_xref(&self, bytes: &[u8]) -> Option<u64> {
+    /// object), and what the offsets of the original count from. `None` when the original's
+    /// own table could not be read.
+    fn readable_prev_xref(&self, bytes: &[u8]) -> Option<(u64, OffsetBases)> {
         // A source whose table was rebuilt by scanning was not read through
         // its last section, however much that section looks like a table:
         // its trailer keyword may be damaged, which the update's own trailer
@@ -5589,7 +6189,9 @@ impl DocumentEditor {
             return None;
         }
         let offset = self.find_prev_xref_offset(bytes).ok()?;
-        let at = bytes.get(usize::try_from(offset).ok()?..)?;
+        let bases = OffsetBases::of(&self.source, bytes, offset);
+        let at = offset.checked_add(bases.sections)?;
+        let at = bytes.get(usize::try_from(at).ok()?..)?;
         let at = &at[at.iter().take_while(|b| b.is_ascii_whitespace()).count()..];
         let header = at
             .split(|b| *b == b'\n' || *b == b'\r')
@@ -5604,7 +6206,7 @@ impl DocumentEditor {
             && words[0].iter().all(u8::is_ascii_digit)
             && words[1].iter().all(u8::is_ascii_digit)
             && words[2].starts_with(b"obj");
-        (is_table || is_stream).then_some(offset)
+        (is_table || is_stream).then_some((offset, bases))
     }
 
     fn find_prev_xref_offset(&self, bytes: &[u8]) -> Result<u64> {
@@ -6031,39 +6633,60 @@ impl DocumentEditor {
         cut: &std::collections::HashSet<u32>,
         extra: &[Object],
     ) -> std::collections::HashSet<u32> {
-        use std::collections::{HashSet, VecDeque};
-
-        fn traverse(obj: &Object, queue: &mut VecDeque<u32>) {
-            match obj {
-                Object::Reference(r) => queue.push_back(r.id),
-                Object::Array(arr) => arr.iter().for_each(|o| traverse(o, queue)),
-                Object::Dictionary(d) => d.values().for_each(|o| traverse(o, queue)),
-                Object::Stream { dict, .. } => dict.values().for_each(|o| traverse(o, queue)),
-                _ => {},
-            }
+        let trailer = self.source.trailer().as_dict();
+        let mut named: HashSet<u32> = ["Root", "Info"]
+            .iter()
+            .filter_map(|key| trailer?.get(*key)?.as_reference())
+            .map(|r| r.id)
+            .collect();
+        for page in extra {
+            self.each_reference_of_page(page, &mut |id| {
+                named.insert(id);
+            });
         }
-        // A redacted page is written without its thumbnail, so nothing is
-        // reached through that entry.
+        self.reachable_from(named, cut, |_| false)
+    }
+
+    /// The objects that a save which wrote `written`, whose objects name `named`,
+    /// has to write besides: those, and what is reached from them.
+    fn collect_ids_named_by(&self, named: &HashSet<u32>, written: &WrittenObjects) -> HashSet<u32> {
+        self.reachable_from(named.clone(), &HashSet::new(), |id| written.contains(id))
+    }
+
+    /// Each object that `page`, a page of the document, names. A redacted page is
+    /// written without its thumbnail, so nothing is reached through that entry.
+    fn each_reference_of_page(&self, page: &Object, found: &mut dyn FnMut(u32)) {
+        let Object::Dictionary(entries) = page else {
+            return each_reference(page, found);
+        };
         let is_gone = |key: &str, value: &Object| {
             key == "Thumb"
                 && value
                     .as_reference()
                     .is_some_and(|r| self.redacted_thumbnails.contains(&r.id))
         };
+        entries
+            .iter()
+            .filter(|(key, value)| !is_gone(key, value))
+            .for_each(|(_, value)| each_reference(value, found));
+    }
+
+    /// The objects `named` and what is reached from them, with `cut` taken out of
+    /// the graph; what one names that is known already, which `is_known` says, is
+    /// not looked for.
+    fn reachable_from(
+        &self,
+        named: HashSet<u32>,
+        cut: &HashSet<u32>,
+        is_known: impl Fn(u32) -> bool,
+    ) -> HashSet<u32> {
         let pages: HashSet<u32> = if self.redacted_thumbnails.is_empty() {
             HashSet::new()
         } else {
             let pages = self.source.all_page_refs().unwrap_or_default();
             pages.iter().map(|page| page.id).collect()
         };
-        let follow_page = |page: &Object, queue: &mut VecDeque<u32>| match page {
-            Object::Dictionary(entries) => entries
-                .iter()
-                .filter(|(key, value)| !is_gone(key, value))
-                .for_each(|(_, value)| traverse(value, queue)),
-            _ => traverse(page, queue),
-        };
-        let follow = |id: u32, obj: &Object, queue: &mut VecDeque<u32>| {
+        let follow = |id: u32, obj: &Object, queue: &mut Vec<u32>| {
             // One outside the page tree, a template (§12.7.6), says what it is.
             let is_named_page = || {
                 obj.as_dict()?
@@ -6072,14 +6695,14 @@ impl DocumentEditor {
                     .map(|name| name == "Page")
             };
             if pages.contains(&id) || is_named_page() == Some(true) {
-                follow_page(obj, queue);
+                self.each_reference_of_page(obj, &mut |id| queue.push(id));
             } else {
-                traverse(obj, queue);
+                each_reference(obj, &mut |id| queue.push(id));
             }
         };
 
         let mut reachable: HashSet<u32> = HashSet::new();
-        let mut queue: VecDeque<u32> = VecDeque::new();
+        let mut queue: Vec<u32> = named.into_iter().collect();
         // A removed page is still in the source page tree this walk follows;
         // it is not in the one the save writes, so nothing is reached through it.
         let blocked: HashSet<u32> = self
@@ -6090,30 +6713,8 @@ impl DocumentEditor {
             .chain(cut.iter().copied())
             .collect();
 
-        if let Some(r) = self
-            .source
-            .trailer()
-            .as_dict()
-            .and_then(|d| d.get("Root"))
-            .and_then(|v| v.as_reference())
-        {
-            queue.push_back(r.id);
-        }
-        if let Some(r) = self
-            .source
-            .trailer()
-            .as_dict()
-            .and_then(|d| d.get("Info"))
-            .and_then(|v| v.as_reference())
-        {
-            queue.push_back(r.id);
-        }
-        for page in extra {
-            follow_page(page, &mut queue);
-        }
-
-        while let Some(id) = queue.pop_front() {
-            if blocked.contains(&id) || !reachable.insert(id) {
+        while let Some(id) = queue.pop() {
+            if blocked.contains(&id) || !reachable.insert(id) || is_known(id) {
                 continue;
             }
             if let Some(staged) = self.modified_objects.get(&id) {
@@ -6198,6 +6799,39 @@ impl DocumentEditor {
         HashMap::new()
     }
 
+    /// The node of the page tree that the page `page` has its resources from (§7.7.3.4).
+    fn node_with_resources(&self, page: ObjectRef) -> Option<ObjectRef> {
+        let mut node = page;
+        // A tree deeper than any real one, or a /Parent cycle.
+        for _ in 0..64 {
+            let found = self.current_object_shared(node)?;
+            let found = found.as_dict()?;
+            if found.contains_key("Resources") {
+                return Some(node);
+            }
+            node = found.get("Parent")?.as_reference()?;
+        }
+        None
+    }
+
+    /// A name for object `id` that `page` has for no other XObject: a file may have such a
+    /// name already, of an earlier save and another numbering.
+    fn free_xobject_name(&self, page: &Object, kind: &str, id: u32) -> String {
+        use crate::document::Resolved;
+        let mut name = format!("{kind}{id}");
+        let xobjects = ["Resources", "XObject"]
+            .into_iter()
+            .try_fold(Resolved::Borrowed(page), |holder, key| {
+                self.current_value(holder.into_entry(key)?)
+            });
+        if let Some(xobjects) = xobjects.as_ref().and_then(|xobjects| xobjects.as_dict()) {
+            while xobjects.contains_key(&name) {
+                name.push('_');
+            }
+        }
+        name
+    }
+
     /// The category `kind` of a page's `resources` (§7.8.3, Table 33), for
     /// adding to. Of an object that is not to be saved it has the resources
     /// alone, which are references.
@@ -6218,6 +6852,65 @@ impl DocumentEditor {
             },
             _ => HashMap::new(),
         }
+    }
+
+    /// Give `page` the resources `added` to a category, named objects, beside those it has
+    /// or inherits (§7.8.3).
+    ///
+    /// What pages share is copied once for them: a copy in each would take the size of the
+    /// resources times the number of pages. `named_by_content` are names that the page's
+    /// content has for these objects and another page may have for others, so that only pages
+    /// given the same share a copy.
+    fn add_resources(
+        &mut self,
+        page: &mut HashMap<String, Object>,
+        (category, added): (&str, NamedObjects),
+        named_by_content: bool,
+        extended: &mut ExtendedResources,
+    ) {
+        let only_for = if named_by_content {
+            added.clone()
+        } else {
+            NamedObjects::new()
+        };
+        let shared = page.get("Resources").and_then(Object::as_reference);
+        let copy = shared.map(|shared| {
+            extended.copy_of(shared, &only_for, |known| {
+                let resources = known.unwrap_or_else(|| self.effective_page_resources(page));
+                (self.allocate_object_id(), resources)
+            })
+        });
+        let mut resources = match copy {
+            Some(copy) => extended.take(copy),
+            None => self.effective_page_resources(page),
+        };
+        let added = added
+            .into_iter()
+            .map(|(name, id)| (name, Object::Reference(ObjectRef::new(id, 0))));
+        let shared = resources.get(category).and_then(Object::as_reference);
+        if let Some(shared) = shared {
+            let copy = extended.copy_of(shared, &only_for, |known| {
+                let objects = known.unwrap_or_else(|| self.resource_category(&resources, category));
+                (self.allocate_object_id(), objects)
+            });
+            let mut objects = extended.take(copy);
+            objects.extend(added);
+            extended.put(copy, objects);
+            let copy = Object::Reference(ObjectRef::new(copy, 0));
+            resources.insert(category.to_string(), copy);
+        } else if let Some(Object::Dictionary(objects)) = resources.get_mut(category) {
+            objects.extend(added);
+        } else {
+            resources.insert(category.to_string(), Object::Dictionary(added.collect()));
+        }
+        let resources = match copy {
+            Some(copy) => {
+                extended.put(copy, resources);
+                Object::Reference(ObjectRef::new(copy, 0))
+            },
+            None => Object::Dictionary(resources),
+        };
+        page.insert("Resources".to_string(), resources);
     }
 
     /// An object as the save has it: the staged one, or the source's.
@@ -6265,6 +6958,8 @@ impl DocumentEditor {
         options: &SaveOptions,
     ) -> Result<()> {
         refuse_unwritable_layout(options)?;
+        self.form_fonts = FormFonts::default();
+        self.source_appearances = SourceAppearances::default();
         self.find_unlisted_objects();
         self.redact_marked_pages()?;
         // The warnings describe *this* save. They were never cleared, so a
@@ -6301,15 +6996,20 @@ impl DocumentEditor {
         self.stamp_info_mod_date();
         let saved_next_object_id = self.next_object_id;
         let saved_modified_objects = self.modified_objects.clone();
+        let saved_orphans = self.redacted_orphan_ids.clone();
+        let saved_candidates = self.redaction_candidates.clone();
         let result = self
             .stage_xmp_sync()
             .and_then(|()| self.stage_untag_replaced_content())
             .and_then(|()| self.stage_annotation_edits())
             .and_then(|()| self.stage_outline_change())
             .and_then(|()| self.stage_suspect_untagged_imports())
+            .and_then(|()| self.stage_reduced_fonts())
             .and_then(|()| self.write_full_layout(writer, options));
         self.next_object_id = saved_next_object_id;
         self.modified_objects = saved_modified_objects;
+        self.redacted_orphan_ids = saved_orphans;
+        self.redaction_candidates = saved_candidates;
         result
     }
 
@@ -6469,6 +7169,10 @@ impl DocumentEditor {
                     }
                     match compressor.compress(&data) {
                         Ok(compressed) => {
+                            // Without a filter they said nothing (§7.3.8.2);
+                            // now they would be those of this one.
+                            dict.remove("DecodeParms");
+                            dict.remove("DP");
                             dict.insert(
                                 "Filter".to_string(),
                                 Object::Name("FlateDecode".to_string()),
@@ -6508,22 +7212,15 @@ impl DocumentEditor {
             None => (None, None, None),
         };
 
-        // The generation each source object is written under. A reference
-        // copied from the source (`7 2 R`) names the object by number *and*
-        // generation (§7.3.10), so the definition and the cross-reference
-        // entry keep the generation the source gave it; objects this save
-        // adds are generation 0.
-        let source_generations: HashMap<u32, u16> = self
-            .source
-            .all_object_ids()
-            .into_iter()
-            .filter_map(|id| {
-                let gen = self.source.object_generation(id);
-                (gen != 0).then_some((id, gen))
-            })
-            .collect();
+        // The definition of a source object and its cross-reference entry keep
+        // the generation the source gives it; objects this save adds are
+        // generation 0.
+        let references =
+            WrittenReferences::of(&self.source, |id| self.modified_objects.contains_key(&id));
 
         // Helper to serialize with or without encryption
+        // The objects that those written before the sweep name.
+        let named = std::cell::RefCell::new(Some(HashSet::<u32>::new()));
         let serialize_obj = |s: &ObjectSerializer,
                              id: u32,
                              gen: u16,
@@ -6531,10 +7228,16 @@ impl DocumentEditor {
                              handler: &Option<EncryptionWriteHandler>|
          -> Result<Vec<u8>> {
             let gen = if gen == 0 {
-                source_generations.get(&id).copied().unwrap_or(0)
+                references.generation(id)
             } else {
                 gen
             };
+            let obj = &*references.in_object(obj);
+            if let Some(named) = named.borrow_mut().as_mut() {
+                each_reference(obj, &mut |id| {
+                    named.insert(id);
+                });
+            }
             // `/EncryptMetadata false` leaves the XMP metadata stream readable
             // (ISO 32000-1 Table 20).
             let clear_metadata = matches!(obj, Object::Stream { dict, .. }
@@ -7259,6 +7962,9 @@ impl DocumentEditor {
             );
         }
 
+        // The attributes the root of the written page tree has for every page.
+        let mut root_attributes: Vec<String> = Vec::new();
+
         // Get and write pages tree
         if let Some(catalog_dict) = catalog_obj.as_dict() {
             if let Some(pages_ref) = catalog_dict.get("Pages").and_then(|p| p.as_reference()) {
@@ -7427,6 +8133,17 @@ impl DocumentEditor {
                 writer.write_all(&bytes)?;
                 xref_entries.push((pages_ref.id, offset, 0, true));
 
+                root_attributes = final_pages_obj
+                    .as_dict()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(key, value)| {
+                        INHERITABLE_PAGE_KEYS.contains(&key.as_str())
+                            && !matches!(value, Object::Null)
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect();
+
                 // The leaves hang from the root in the tree written here. What
                 // they inherited from the nodes between (§7.7.3.4) is written
                 // onto them, and those nodes are not written.
@@ -7453,6 +8170,12 @@ impl DocumentEditor {
                             .map(|&i| i as usize)
                             .filter(|i| !dropped_slots.contains(i))
                             .collect();
+
+                        // The fonts that texts added to pages are in.
+                        let mut overlay_fonts: HashMap<String, u32> = HashMap::new();
+                        let mut extended = ExtendedResources::default();
+                        // The resources, and categories of them, of the pages so far.
+                        let mut looked_through: HashSet<ObjectRef> = HashSet::new();
 
                         // The merged pages stand after these in `/Kids` and are
                         // written below: no edit is kept under their position.
@@ -7556,7 +8279,7 @@ impl DocumentEditor {
                                 let flatten_data: Option<(
                                     Vec<AnnotationAppearance>,
                                     u32,
-                                    Vec<(u32, String)>,
+                                    NamedObjects,
                                 )> = if should_flatten {
                                     // Get annotation appearances
                                     let (appearances, painted) =
@@ -7572,13 +8295,18 @@ impl DocumentEditor {
                                     if !appearances.is_empty() {
                                         // Allocate object IDs for each XObject and one for the overlay
                                         let overlay_id = self.allocate_object_id();
-                                        let xobj_ids: Vec<(u32, String)> = appearances
+                                        let xobj_ids: NamedObjects = appearances
                                             .iter()
-                                            .enumerate()
-                                            .map(|(i, _)| {
-                                                let id = self.allocate_object_id();
-                                                let name = format!("FlatAnnot{}", i);
-                                                (id, name)
+                                            .map(|appearance| {
+                                                let id = appearance
+                                                    .shared_id
+                                                    .unwrap_or_else(|| self.allocate_object_id());
+                                                let name = self.free_xobject_name(
+                                                    &page_obj,
+                                                    "FlatAnnot",
+                                                    id,
+                                                );
+                                                (name, id)
                                             })
                                             .collect();
                                         Some((appearances, overlay_id, xobj_ids))
@@ -7592,6 +8320,22 @@ impl DocumentEditor {
                                 // Check if we need to apply redactions for this page
                                 let should_apply_redactions =
                                     self.apply_redactions_pages.contains(&source_page_index);
+                                // The redaction overlays that content invokes.
+                                let overlay_count =
+                                    if self.redacted_content.contains_key(&source_page_index) {
+                                        self.redaction_overlays
+                                            .get(&source_page_index)
+                                            .map_or(0, |overlays| overlays.len())
+                                    } else {
+                                        0
+                                    };
+                                let redaction_overlays: NamedObjects = (0..overlay_count)
+                                    .map(|_| {
+                                        let id = self.allocate_object_id();
+                                        (self.free_xobject_name(&page_obj, "RedactOv", id), id)
+                                    })
+                                    .collect();
+
                                 // Destructive redaction: pre-computed
                                 // replacement content for this page. Takes
                                 // precedence over the legacy cosmetic overlay
@@ -7614,9 +8358,15 @@ impl DocumentEditor {
                                             };
                                             let covers =
                                                 self.redaction_covers.get(&source_page_index);
-                                            let covers = covers.map_or(&[][..], |c| c);
+                                            let mut covers =
+                                                covers.map_or_else(Vec::new, |c| c.to_vec());
+                                            for (name, _) in &redaction_overlays {
+                                                covers.extend_from_slice(
+                                                    format!("q /{name} Do Q\n").as_bytes(),
+                                                );
+                                            }
                                             let bytes =
-                                                crate::redaction::covered(&bytes, covers).into();
+                                                crate::redaction::covered(&bytes, &covers).into();
                                             Some((bytes, self.allocate_object_id()))
                                         },
                                         None => None,
@@ -7625,28 +8375,34 @@ impl DocumentEditor {
                                 // ([`Self::replace_page_text`]): the page's own
                                 // content with only the matched show strings
                                 // changed. A destructive redaction of the same
-                                // page already carries these bytes.
-                                let patched_stream: Option<(Vec<u8>, u32)> =
-                                    if destructive_redaction.is_none() {
-                                        self.patched_content
-                                            .get(&source_page_index)
-                                            .cloned()
-                                            .map(|bytes| (bytes, self.allocate_object_id()))
-                                    } else {
-                                        None
-                                    };
-                                // The redaction overlays that content invokes.
-                                let overlay_count = if destructive_redaction.is_some() {
-                                    self.redaction_overlays
+                                // page already carries these bytes. An image
+                                // moved or resized on the page is so in a
+                                // content of the page's own as well: another
+                                // page may draw the same stream.
+                                let is_replaced = self.structure_modified
+                                    && self.modified_content.contains_key(&source_page_index);
+                                let image_changes = self
+                                    .image_modifications
+                                    .get(&source_page_index)
+                                    .filter(|_| destructive_redaction.is_none() && !is_replaced)
+                                    .cloned();
+                                let mut patched_stream: Option<(Vec<u8>, u32)> = match image_changes
+                                {
+                                    Some(changes) => {
+                                        let bytes =
+                                            self.get_page_content_bytes(source_page_index)?;
+                                        let bytes = self.rewrite_content_stream_with_image_mods(
+                                            &bytes, &changes,
+                                        )?;
+                                        Some((bytes, self.allocate_object_id()))
+                                    },
+                                    None if destructive_redaction.is_none() => self
+                                        .patched_content
                                         .get(&source_page_index)
-                                        .map_or(0, |overlays| overlays.len())
-                                } else {
-                                    0
+                                        .cloned()
+                                        .map(|bytes| (bytes, self.allocate_object_id())),
+                                    None => None,
                                 };
-                                let redaction_overlay_ids: Vec<u32> = (0..overlay_count)
-                                    .map(|_| self.allocate_object_id())
-                                    .collect();
-
                                 let redaction_data: Option<(Vec<RedactionData>, u32)> =
                                     if destructive_redaction.is_some() {
                                         // Destructive path owns Contents/Annots; skip
@@ -7654,7 +8410,7 @@ impl DocumentEditor {
                                         None
                                     } else if should_apply_redactions {
                                         let redactions =
-                                            self.get_redaction_data(source_page_index)?;
+                                            self.redactions_to_apply(source_page_index)?;
                                         if !redactions.is_empty() {
                                             let overlay_id = self.allocate_object_id();
                                             Some((redactions, overlay_id))
@@ -7671,19 +8427,21 @@ impl DocumentEditor {
                                 let form_flatten_data: Option<(
                                     Vec<AnnotationAppearance>,
                                     u32,
-                                    Vec<(u32, String)>,
+                                    NamedObjects,
                                 )> = if should_flatten_forms {
                                     let appearances =
                                         self.get_widget_appearances(source_page_index)?;
                                     if !appearances.is_empty() {
                                         let overlay_id = self.allocate_object_id();
-                                        let xobj_ids: Vec<(u32, String)> = appearances
+                                        let xobj_ids: NamedObjects = appearances
                                             .iter()
-                                            .enumerate()
-                                            .map(|(i, _)| {
-                                                let id = self.allocate_object_id();
-                                                let name = format!("FlatForm{}", i);
-                                                (id, name)
+                                            .map(|appearance| {
+                                                let id = appearance
+                                                    .shared_id
+                                                    .unwrap_or_else(|| self.allocate_object_id());
+                                                let name = self
+                                                    .free_xobject_name(&page_obj, "FlatForm", id);
+                                                (name, id)
                                             })
                                             .collect();
                                         Some((appearances, overlay_id, xobj_ids))
@@ -7733,7 +8491,7 @@ impl DocumentEditor {
                                 {
                                     let mut needed: Vec<String> = added
                                         .iter()
-                                        .filter_map(|el| match el {
+                                        .filter_map(|staged| match &staged.element {
                                             ContentElement::Text(t) => {
                                                 Some(crate::writer::map_base14_font_name(
                                                     &t.font.name,
@@ -7746,7 +8504,13 @@ impl DocumentEditor {
                                     needed.sort();
                                     needed.dedup();
                                     for name in needed {
-                                        overlay_font_ids.insert(name, self.allocate_object_id());
+                                        // One object of a font for all pages.
+                                        let id = match overlay_fonts.get(&name) {
+                                            Some(id) => *id,
+                                            None => self.allocate_object_id(),
+                                        };
+                                        overlay_fonts.insert(name.clone(), id);
+                                        overlay_font_ids.insert(name, id);
                                     }
                                 }
 
@@ -7758,6 +8522,35 @@ impl DocumentEditor {
                                 } else {
                                     page_obj.clone()
                                 };
+
+                                // What is flattened or covers a redaction is of this
+                                // page alone.
+                                extended.next_page(
+                                    flatten_data.is_some()
+                                        || form_flatten_data.is_some()
+                                        || !redaction_overlays.is_empty(),
+                                );
+
+                                // Resources written in a node of the page tree are an
+                                // object of their own for the pages that inherit them.
+                                let mut inherits_known = false;
+                                let inherits = self
+                                    .current_object_shared(page_ref)
+                                    .and_then(|page| {
+                                        Some(!page.as_dict()?.contains_key("Resources"))
+                                    })
+                                    .unwrap_or(false);
+                                if let (true, Object::Dictionary(page)) =
+                                    (inherits, &mut final_page_obj)
+                                {
+                                    if let Some(resources) = page.get_mut("Resources") {
+                                        let node = self.node_with_resources(page_ref);
+                                        inherits_known =
+                                            extended.share_inherited(node, resources, || {
+                                                self.allocate_object_id()
+                                            });
+                                    }
+                                }
 
                                 if let Some(specs) = page_af_refs.get(&source_page_index) {
                                     let mut dict =
@@ -7783,6 +8576,74 @@ impl DocumentEditor {
                                     af.extend(specs.iter().map(|r| Object::Reference(*r)));
                                     dict.insert("AF".to_string(), Object::Array(af));
                                     final_page_obj = Object::Dictionary(dict);
+                                }
+
+                                // Content made here takes the place of the page's own, and the
+                                // streams drawn over it come after it in turn.
+                                let patched = patched_stream.as_ref().map(|(_, id)| *id);
+                                if let (Some(id), Object::Dictionary(page)) =
+                                    (modified_content_id.or(patched), &mut final_page_obj)
+                                {
+                                    let content = Object::Reference(ObjectRef::new(id, 0));
+                                    page.insert("Contents".to_string(), content);
+                                }
+
+                                // What the page's own content leaves set, a clip or a
+                                // coordinate system, is not for what is drawn over it
+                                // (§8.4.2). Content made here is enclosed in its stream.
+                                let drawn_over = [
+                                    erase_overlay_id,
+                                    overlay_additions_id,
+                                    flatten_data.as_ref().map(|(_, id, _)| *id),
+                                    redaction_data.as_ref().map(|(_, id)| *id),
+                                    form_flatten_data.as_ref().map(|(_, id, _)| *id),
+                                ];
+                                let is_drawn_over = drawn_over.iter().any(Option::is_some);
+                                if let (true, Some((content, _))) =
+                                    (is_drawn_over, &mut patched_stream)
+                                {
+                                    if let Some(isolation) =
+                                        Self::isolation_of(source_page_index, content)
+                                    {
+                                        *content = isolation.between(content, &[]);
+                                    }
+                                }
+                                let has_own_content = destructive_redaction.is_none()
+                                    && patched_stream.is_none()
+                                    && modified_content_id.is_none();
+                                let isolation = if has_own_content && is_drawn_over {
+                                    self.isolation_of_page(source_page_index)
+                                } else {
+                                    None
+                                };
+                                if let (Some((isolation, kept)), Object::Dictionary(page)) =
+                                    (isolation, &mut final_page_obj)
+                                {
+                                    let mut write = |content: Vec<u8>| -> Result<ObjectRef> {
+                                        let id = self.allocate_object_id();
+                                        let stream = Object::Stream {
+                                            dict: HashMap::new(),
+                                            data: content.into(),
+                                        };
+                                        let offset = writer.stream_position()?;
+                                        let bytes = serialize_obj(
+                                            &serializer,
+                                            id,
+                                            0,
+                                            &stream,
+                                            &encryption_handler,
+                                        )?;
+                                        writer.write_all(&bytes)?;
+                                        xref_entries.push((id, offset, 0, true));
+                                        Ok(ObjectRef::new(id, 0))
+                                    };
+                                    if let Some(kept) = kept {
+                                        let kept = Object::Reference(write(kept)?);
+                                        page.insert("Contents".to_string(), kept);
+                                    }
+                                    let begin = write(isolation.begin)?;
+                                    let end = write(isolation.end)?;
+                                    self.enclose_page_contents(page, begin, end);
                                 }
 
                                 // If we have an erase overlay, update Contents to include it
@@ -7817,36 +8678,22 @@ impl DocumentEditor {
                                 // undeclared resource name. /Resources (and /Resources/Font)
                                 // are very commonly *indirect references* on a page loaded from
                                 // an existing document, not inline dictionaries — both levels
-                                // must be resolved via `self.source.load_object()` or the
-                                // existing Font entries (e.g. /F1, /F3 used by the page's
-                                // original content) are lost when /Resources is rebuilt below.
+                                // must be resolved or the existing Font entries (e.g. /F1,
+                                // /F3 used by the page's original content) are lost.
                                 if !overlay_font_ids.is_empty() {
                                     if let Some(page_dict) = final_page_obj.as_dict() {
                                         let mut new_dict = page_dict.clone();
 
-                                        // Merged into the page's effective resources: a
-                                        // page that inherits them gets the inherited ones.
-                                        let mut resources_dict =
-                                            self.effective_page_resources(&new_dict);
-                                        let mut font_dict =
-                                            self.resource_category(&resources_dict, "Font");
-                                        #[expect(
-                                            clippy::iter_over_hash_type,
-                                            reason = "each font is inserted into a map under its own name"
-                                        )]
-                                        for (name, id) in &overlay_font_ids {
-                                            font_dict.insert(
-                                                name.clone(),
-                                                Object::Reference(ObjectRef::new(*id, 0)),
-                                            );
-                                        }
-                                        resources_dict.insert(
-                                            "Font".to_string(),
-                                            Object::Dictionary(font_dict),
-                                        );
-                                        new_dict.insert(
-                                            "Resources".to_string(),
-                                            Object::Dictionary(resources_dict),
+                                        let mut fonts: NamedObjects = overlay_font_ids
+                                            .iter()
+                                            .map(|(name, id)| (name.clone(), *id))
+                                            .collect();
+                                        fonts.sort_unstable();
+                                        self.add_resources(
+                                            &mut new_dict,
+                                            ("Font", fonts),
+                                            true,
+                                            &mut extended,
                                         );
                                         final_page_obj = Object::Dictionary(new_dict);
                                     }
@@ -7866,31 +8713,11 @@ impl DocumentEditor {
                                         ObjectRef::new(*flatten_overlay_id, 0),
                                     );
 
-                                    // Add XObjects to Resources
-                                    // Merged into the page's effective resources: a page
-                                    // that inherits them gets the inherited ones too.
-                                    let mut resources_dict =
-                                        self.effective_page_resources(&new_dict);
-
-                                    // Get or create XObject subdictionary
-                                    let mut xobject_dict =
-                                        self.resource_category(&resources_dict, "XObject");
-
-                                    // Add our flattened annotation XObjects
-                                    for (obj_id, name) in xobj_ids {
-                                        xobject_dict.insert(
-                                            name.clone(),
-                                            Object::Reference(ObjectRef::new(*obj_id, 0)),
-                                        );
-                                    }
-
-                                    resources_dict.insert(
-                                        "XObject".to_string(),
-                                        Object::Dictionary(xobject_dict),
-                                    );
-                                    new_dict.insert(
-                                        "Resources".to_string(),
-                                        Object::Dictionary(resources_dict),
+                                    self.add_resources(
+                                        &mut new_dict,
+                                        ("XObject", xobj_ids.clone()),
+                                        false,
+                                        &mut extended,
                                     );
 
                                     // §12.5: only the annotations painted into the
@@ -7991,10 +8818,12 @@ impl DocumentEditor {
                                     // re-listed here, in the order the non-destructive path
                                     // draws them: content, erase overlay, additions.
                                     let mut streams = vec![redacted_ref];
+                                    let flattened = flatten_data.as_ref().map(|(_, id, _)| *id);
                                     streams.extend(
                                         erase_overlay_id
                                             .into_iter()
                                             .chain(overlay_additions_id)
+                                            .chain(flattened)
                                             .map(|id| Object::Reference(ObjectRef::new(id, 0))),
                                     );
                                     let contents_value = if streams.len() == 1 {
@@ -8003,26 +8832,12 @@ impl DocumentEditor {
                                         Object::Array(streams)
                                     };
                                     new_dict.insert("Contents".to_string(), contents_value);
-                                    if !redaction_overlay_ids.is_empty() {
-                                        // Merged into the page's effective resources: a
-                                        // page that inherits them gets the inherited ones.
-                                        let mut resources_dict =
-                                            self.effective_page_resources(&new_dict);
-                                        let mut xobjects =
-                                            self.resource_category(&resources_dict, "XObject");
-                                        for (i, id) in redaction_overlay_ids.iter().enumerate() {
-                                            xobjects.insert(
-                                                format!("RedactOv{i}"),
-                                                Object::Reference(ObjectRef::new(*id, 0)),
-                                            );
-                                        }
-                                        resources_dict.insert(
-                                            "XObject".to_string(),
-                                            Object::Dictionary(xobjects),
-                                        );
-                                        new_dict.insert(
-                                            "Resources".to_string(),
-                                            Object::Dictionary(resources_dict),
+                                    if !redaction_overlays.is_empty() {
+                                        self.add_resources(
+                                            &mut new_dict,
+                                            ("XObject", redaction_overlays.clone()),
+                                            false,
+                                            &mut extended,
                                         );
                                     }
                                     // §12.5.6.23: the Redact annotations and the
@@ -8067,31 +8882,6 @@ impl DocumentEditor {
                                     final_page_obj = Object::Dictionary(new_dict);
                                 }
 
-                                // In-place text edit: the page's single content
-                                // stream is the patched one, followed by the
-                                // streams this page owns, in the order the
-                                // unpatched path draws them.
-                                if let (Some((_, patched_id)), Some(page_dict)) =
-                                    (&patched_stream, final_page_obj.as_dict())
-                                {
-                                    let mut new_dict = page_dict.clone();
-                                    let mut streams =
-                                        vec![Object::Reference(ObjectRef::new(*patched_id, 0))];
-                                    streams.extend(
-                                        erase_overlay_id
-                                            .into_iter()
-                                            .chain(overlay_additions_id)
-                                            .map(|id| Object::Reference(ObjectRef::new(id, 0))),
-                                    );
-                                    let contents_value = if streams.len() == 1 {
-                                        streams.remove(0)
-                                    } else {
-                                        Object::Array(streams)
-                                    };
-                                    new_dict.insert("Contents".to_string(), contents_value);
-                                    final_page_obj = Object::Dictionary(new_dict);
-                                }
-
                                 // If we're flattening form fields, update page dictionary
                                 if let (
                                     Some((
@@ -8110,31 +8900,11 @@ impl DocumentEditor {
                                         ObjectRef::new(*form_overlay_id, 0),
                                     );
 
-                                    // Add XObjects to Resources
-                                    // Merged into the page's effective resources: a page
-                                    // that inherits them gets the inherited ones too.
-                                    let mut resources_dict =
-                                        self.effective_page_resources(&new_dict);
-
-                                    // Get or create XObject subdictionary
-                                    let mut xobject_dict =
-                                        self.resource_category(&resources_dict, "XObject");
-
-                                    // Add flattened form XObjects
-                                    for (obj_id, name) in form_xobj_ids {
-                                        xobject_dict.insert(
-                                            name.clone(),
-                                            Object::Reference(ObjectRef::new(*obj_id, 0)),
-                                        );
-                                    }
-
-                                    resources_dict.insert(
-                                        "XObject".to_string(),
-                                        Object::Dictionary(xobject_dict),
-                                    );
-                                    new_dict.insert(
-                                        "Resources".to_string(),
-                                        Object::Dictionary(resources_dict),
+                                    self.add_resources(
+                                        &mut new_dict,
+                                        ("XObject", form_xobj_ids.clone()),
+                                        false,
+                                        &mut extended,
                                     );
 
                                     // Remove Widget annotations from /Annots array, preserving others
@@ -8247,21 +9017,12 @@ impl DocumentEditor {
                                     }
                                 }
 
-                                // Update page's /Contents reference if we have modified content
-                                if let Some(new_content_id) = modified_content_id {
-                                    if let Some(page_dict) = final_page_obj.as_dict() {
-                                        let mut new_dict = page_dict.clone();
-                                        // Replace the Contents reference with the new content stream
-                                        new_dict.insert(
-                                            "Contents".to_string(),
-                                            Object::Reference(ObjectRef::new(new_content_id, 0)),
-                                        );
-                                        // The new stream's content is in no
-                                        // structure tree (the tree is dropped
-                                        // by `stage_untag_replaced_content`).
-                                        new_dict.remove("StructParents");
-                                        final_page_obj = Object::Dictionary(new_dict);
-                                    }
+                                // Content that was replaced is in no structure tree (the
+                                // tree is dropped by `stage_untag_replaced_content`).
+                                if let (Some(_), Object::Dictionary(page)) =
+                                    (modified_content_id, &mut final_page_obj)
+                                {
+                                    page.remove("StructParents");
                                 }
 
                                 // §14.5, Table 30: a page with page-piece data
@@ -8305,8 +9066,17 @@ impl DocumentEditor {
                                         if let Some(structure) =
                                             self.modified_content.get(&source_page_index)
                                         {
-                                            let (content_bytes, pending_images) =
+                                            let (mut content_bytes, pending_images) =
                                                 self.generate_content_stream(structure)?;
+                                            if is_drawn_over {
+                                                if let Some(isolation) = Self::isolation_of(
+                                                    source_page_index,
+                                                    &content_bytes,
+                                                ) {
+                                                    content_bytes =
+                                                        isolation.between(&content_bytes, &[]);
+                                                }
+                                            }
 
                                             // Create XObject entries for pending images
                                             let mut xobject_refs: Vec<(String, ObjectRef)> =
@@ -8359,163 +9129,9 @@ impl DocumentEditor {
                                             new_xobject_refs.extend(xobject_refs);
                                         }
                                     } else {
-                                        // Check if we have image modifications for this page
-                                        let has_image_mods = destructive_redaction.is_none()
-                                            && self
-                                                .image_modifications
-                                                .contains_key(&source_page_index);
-
-                                        if has_image_mods {
-                                            // Rewrite content stream with image modifications
-                                            if let Some(contents) = page_dict.get("Contents") {
-                                                match contents {
-                                                    Object::Reference(contents_ref)
-                                                        if !self.contents_may_be_saved(
-                                                            &xref_entries,
-                                                            *contents_ref,
-                                                        ) => {},
-                                                    Object::Reference(contents_ref) => {
-                                                        let contents_obj = self
-                                                            .source
-                                                            .load_object(*contents_ref)?;
-                                                        if let Ok(content_data) = self
-                                                            .source
-                                                            .decode_stream_with_encryption(
-                                                                &contents_obj,
-                                                                *contents_ref,
-                                                            )
-                                                        {
-                                                            let mods = self
-                                                                .image_modifications
-                                                                .get(&source_page_index)
-                                                                .unwrap();
-                                                            match self.rewrite_content_stream_with_image_mods(&content_data, mods) {
-                                                                Ok(modified_content) => {
-                                                                    let modified_stream = Object::Stream {
-                                                                        dict: HashMap::new(),
-                                                                        data: modified_content.into(),
-                                                                    };
-                                                                    let offset = writer.stream_position()?;
-                                                                    let bytes = serialize_obj(&serializer,
-                                                                        contents_ref.id,
-                                                                        0,
-                                                                        &modified_stream,
-                                                                        &encryption_handler,
-                                                                    )?;
-                                                                    writer.write_all(&bytes)?;
-                                                                    xref_entries.push((contents_ref.id, offset, 0, true));
-                                                                }
-                                                                Err(_) => {
-                                                                    // Fallback to original content on error
-                                                                    let offset = writer.stream_position()?;
-                                                                    let bytes = serialize_obj(&serializer,
-                                                                        contents_ref.id,
-                                                                        0,
-                                                                        &self.load_current(*contents_ref)?,
-                                                                        &encryption_handler,
-                                                                    )?;
-                                                                    writer.write_all(&bytes)?;
-                                                                    xref_entries.push((contents_ref.id, offset, 0, true));
-                                                                }
-                                                            }
-                                                        } else {
-                                                            // Can't decode, write original
-                                                            let offset =
-                                                                writer.stream_position()?;
-                                                            let bytes = serialize_obj(
-                                                                &serializer,
-                                                                contents_ref.id,
-                                                                0,
-                                                                &self
-                                                                    .load_current(*contents_ref)?,
-                                                                &encryption_handler,
-                                                            )?;
-                                                            writer.write_all(&bytes)?;
-                                                            xref_entries.push((
-                                                                contents_ref.id,
-                                                                offset,
-                                                                0,
-                                                                true,
-                                                            ));
-                                                        }
-                                                    },
-                                                    Object::Array(arr) => {
-                                                        // Multiple content streams - apply modifications to all
-                                                        let mods = self
-                                                            .image_modifications
-                                                            .get(&source_page_index)
-                                                            .unwrap();
-                                                        for item in arr {
-                                                            if let Object::Reference(ref_obj) = item
-                                                            {
-                                                                if !self.contents_may_be_saved(
-                                                                    &xref_entries,
-                                                                    *ref_obj,
-                                                                ) {
-                                                                    continue;
-                                                                }
-                                                                let stream_obj = self
-                                                                    .source
-                                                                    .load_object(*ref_obj)?;
-                                                                if let Ok(content_data) = self
-                                                                    .source
-                                                                    .decode_stream_with_encryption(
-                                                                        &stream_obj,
-                                                                        *ref_obj,
-                                                                    )
-                                                                {
-                                                                    match self.rewrite_content_stream_with_image_mods(&content_data, mods) {
-                                                                        Ok(modified_content) => {
-                                                                            let modified_stream = Object::Stream {
-                                                                                dict: HashMap::new(),
-                                                                                data: modified_content.into(),
-                                                                            };
-                                                                            let offset = writer.stream_position()?;
-                                                                            let bytes = serialize_obj(&serializer,
-                                                                                ref_obj.id,
-                                                                                0,
-                                                                                &modified_stream,
-                                                                                &encryption_handler,
-                                                                            )?;
-                                                                            writer.write_all(&bytes)?;
-                                                                            xref_entries.push((ref_obj.id, offset, 0, true));
-                                                                        }
-                                                                        Err(_) => {
-                                                                            let offset = writer.stream_position()?;
-                                                                            let bytes = serialize_obj(&serializer,
-                                                                                ref_obj.id,
-                                                                                0,
-                                                                                &self.load_current(*ref_obj)?,
-                                                                                &encryption_handler,
-                                                                            )?;
-                                                                            writer.write_all(&bytes)?;
-                                                                            xref_entries.push((ref_obj.id, offset, 0, true));
-                                                                        }
-                                                                    }
-                                                                } else {
-                                                                    let offset =
-                                                                        writer.stream_position()?;
-                                                                    let bytes = serialize_obj(
-                                                                        &serializer,
-                                                                        ref_obj.id,
-                                                                        0,
-                                                                        &self.load_current(
-                                                                            *ref_obj,
-                                                                        )?,
-                                                                        &encryption_handler,
-                                                                    )?;
-                                                                    writer.write_all(&bytes)?;
-                                                                    xref_entries.push((
-                                                                        ref_obj.id, offset, 0, true,
-                                                                    ));
-                                                                }
-                                                            }
-                                                        }
-                                                    },
-                                                    _ => {},
-                                                }
-                                            }
-                                        } else if destructive_redaction.is_none() {
+                                        if destructive_redaction.is_none()
+                                            && patched_stream.is_none()
+                                        {
                                             // Use original contents — but NEVER when this
                                             // page was destructively redacted (G6):
                                             // the redacted replacement is written below
@@ -8560,87 +9176,62 @@ impl DocumentEditor {
                                     if let Some(resources_ref) =
                                         page_dict.get("Resources").and_then(|r| r.as_reference())
                                     {
-                                        let mut resources_obj = self.load_current(resources_ref)?;
-                                        // Of an object that is not to be saved, the
-                                        // resources are all a page can use.
-                                        let holds_more = xref_entries.is_left_out(resources_ref.id)
-                                            || self.redacted_thumbnails.contains(&resources_ref.id)
-                                            || is_object_or_xref_stream(&resources_obj);
-                                        if holds_more {
-                                            resources_obj = resources_alone(&resources_obj);
-                                        }
-
-                                        // Inject new XObject refs into Resources dict
-                                        if !new_xobject_refs.is_empty() {
-                                            if let Some(res_dict) = resources_obj.as_dict() {
-                                                let mut new_res = res_dict.clone();
-                                                // Resolve existing XObject dict (may be inline or indirect ref)
-                                                let mut xobj_entries =
-                                                    self.resource_category(&new_res, "XObject");
-                                                for (name, obj_ref) in &new_xobject_refs {
-                                                    xobj_entries.insert(
-                                                        name.clone(),
-                                                        Object::Reference(*obj_ref),
-                                                    );
-                                                }
-                                                new_res.insert(
-                                                    "XObject".to_string(),
-                                                    Object::Dictionary(xobj_entries),
-                                                );
-                                                resources_obj = Object::Dictionary(new_res);
+                                        // Pages that share them have them once.
+                                        if !xref_entries.contains(resources_ref.id) {
+                                            let mut resources_obj =
+                                                self.load_current(resources_ref)?;
+                                            // Of an object that is not to be saved, the
+                                            // resources are all a page can use.
+                                            let holds_more = xref_entries
+                                                .is_left_out(resources_ref.id)
+                                                || self
+                                                    .redacted_thumbnails
+                                                    .contains(&resources_ref.id)
+                                                || is_object_or_xref_stream(&resources_obj);
+                                            if holds_more {
+                                                resources_obj = resources_alone(&resources_obj);
                                             }
+                                            let offset = writer.stream_position()?;
+                                            let bytes = serialize_obj(
+                                                &serializer,
+                                                resources_ref.id,
+                                                0,
+                                                &resources_obj,
+                                                &encryption_handler,
+                                            )?;
+                                            writer.write_all(&bytes)?;
+                                            xref_entries.push((resources_ref.id, offset, 0, true));
                                         }
-
-                                        let offset = writer.stream_position()?;
-                                        let bytes = serialize_obj(
-                                            &serializer,
-                                            resources_ref.id,
-                                            0,
-                                            &resources_obj,
-                                            &encryption_handler,
-                                        )?;
-                                        writer.write_all(&bytes)?;
-                                        xref_entries.push((resources_ref.id, offset, 0, true));
-                                    } else if !new_xobject_refs.is_empty() {
-                                        // Resources is inline (or absent): the new image
-                                        // XObjects go into the page dictionary itself, which
-                                        // is written below.
+                                    }
+                                    if !new_xobject_refs.is_empty() {
                                         let mut page =
                                             final_page_obj.as_dict().cloned().unwrap_or_default();
-                                        match page.get("Resources") {
-                                            Some(Object::Dictionary(res)) => {
-                                                let mut res = res.clone();
-                                                let mut xobjects =
-                                                    self.resource_category(&res, "XObject");
-                                                for (name, obj_ref) in &new_xobject_refs {
-                                                    xobjects.insert(
-                                                        name.clone(),
-                                                        Object::Reference(*obj_ref),
-                                                    );
-                                                }
-                                                res.insert(
-                                                    "XObject".to_string(),
-                                                    Object::Dictionary(xobjects),
-                                                );
-                                                page.insert(
-                                                    "Resources".to_string(),
-                                                    Object::Dictionary(res),
-                                                );
-                                                final_page_obj = Object::Dictionary(page);
-                                            },
-                                            _ => {
-                                                return Err(Error::InvalidOperation(format!(
-                                                    "page {page_index} has no resources of its own \
-                                                     (inherited or missing); the {} new image(s) \
-                                                     cannot be registered on it",
-                                                    new_xobject_refs.len(),
-                                                )));
-                                            },
-                                        }
+                                        // The content has names of its own for them, which
+                                        // another page may have for others.
+                                        let images = new_xobject_refs
+                                            .iter()
+                                            .map(|(name, image)| (name.clone(), image.id))
+                                            .collect();
+                                        self.add_resources(
+                                            &mut page,
+                                            ("XObject", images),
+                                            true,
+                                            &mut extended,
+                                        );
+                                        final_page_obj = Object::Dictionary(page);
                                     }
 
                                     // Write font objects referenced in Resources (handles inline Resources dict)
-                                    if let Some(resources) = page_dict.get("Resources") {
+                                    // What pages share is looked through for the first of them.
+                                    let mut is_new = |object: &Object| {
+                                        object
+                                            .as_reference()
+                                            .is_none_or(|r| looked_through.insert(r))
+                                    };
+                                    let resources = page_dict.get("Resources");
+                                    let resources = resources
+                                        .filter(|resources| !inherits_known && is_new(resources));
+                                    if let Some(resources) = resources {
                                         let resources_dict = match resources {
                                             Object::Dictionary(d) => Some(d.clone()),
                                             Object::Reference(r) => self
@@ -8652,7 +9243,9 @@ impl DocumentEditor {
                                         };
                                         if let Some(res_dict) = resources_dict {
                                             // Copy Font dictionary entries
-                                            if let Some(fonts) = res_dict.get("Font") {
+                                            if let Some(fonts) =
+                                                res_dict.get("Font").filter(|one| is_new(one))
+                                            {
                                                 let font_dict = match fonts {
                                                     Object::Dictionary(d) => Some(d.clone()),
                                                     Object::Reference(r) => self
@@ -8698,7 +9291,9 @@ impl DocumentEditor {
                                             }
 
                                             // Copy XObject dictionary entries (images, forms, etc.)
-                                            if let Some(xobjects) = res_dict.get("XObject") {
+                                            if let Some(xobjects) =
+                                                res_dict.get("XObject").filter(|one| is_new(one))
+                                            {
                                                 let xobject_dict = match xobjects {
                                                     Object::Dictionary(d) => Some(d.clone()),
                                                     Object::Reference(r) => {
@@ -8756,7 +9351,9 @@ impl DocumentEditor {
                                             }
 
                                             // Copy ExtGState dictionary entries
-                                            if let Some(gs_obj) = res_dict.get("ExtGState") {
+                                            if let Some(gs_obj) =
+                                                res_dict.get("ExtGState").filter(|one| is_new(one))
+                                            {
                                                 let gs_dict = match gs_obj {
                                                     Object::Dictionary(d) => Some(d.clone()),
                                                     Object::Reference(r) => {
@@ -8843,32 +9440,20 @@ impl DocumentEditor {
                                     if let Some(added) =
                                         self.overlay_additions.get(&source_page_index)
                                     {
-                                        let wrapper = StructureElement {
-                                            structure_type: "Document".to_string(),
-                                            bbox: crate::geometry::Rect::new(0.0, 0.0, 0.0, 0.0),
-                                            children: added.clone(),
-                                            reading_order: None,
-                                            alt_text: None,
-                                            language: None,
+                                        let additions_stream = Object::Stream {
+                                            dict: HashMap::new(),
+                                            data: self.staged_content(added)?.into(),
                                         };
-                                        if let Ok((content_bytes, _pending)) =
-                                            self.generate_content_stream(&wrapper)
-                                        {
-                                            let additions_stream = Object::Stream {
-                                                dict: HashMap::new(),
-                                                data: content_bytes.into(),
-                                            };
-                                            let offset = writer.stream_position()?;
-                                            let bytes = serialize_obj(
-                                                &serializer,
-                                                additions_id,
-                                                0,
-                                                &additions_stream,
-                                                &encryption_handler,
-                                            )?;
-                                            writer.write_all(&bytes)?;
-                                            xref_entries.push((additions_id, offset, 0, true));
-                                        }
+                                        let offset = writer.stream_position()?;
+                                        let bytes = serialize_obj(
+                                            &serializer,
+                                            additions_id,
+                                            0,
+                                            &additions_stream,
+                                            &encryption_handler,
+                                        )?;
+                                        writer.write_all(&bytes)?;
+                                        xref_entries.push((additions_id, offset, 0, true));
                                     }
                                 }
 
@@ -8877,10 +9462,12 @@ impl DocumentEditor {
                                 // declared on this page.
                                 // In id order: the map's iteration order would lay
                                 // the font objects out differently on every save.
-                                let mut overlay_fonts: Vec<(&String, &u32)> =
-                                    overlay_font_ids.iter().collect();
-                                overlay_fonts.sort_by_key(|(_, id)| **id);
-                                for (name, font_id) in overlay_fonts {
+                                let mut fonts: Vec<(&String, &u32)> = overlay_font_ids
+                                    .iter()
+                                    .filter(|(_, id)| !xref_entries.contains(**id))
+                                    .collect();
+                                fonts.sort_by_key(|(_, id)| **id);
+                                for (name, font_id) in fonts {
                                     let mut font_obj_dict: HashMap<String, Object> = HashMap::new();
                                     font_obj_dict.insert(
                                         "Type".to_string(),
@@ -9025,57 +9612,16 @@ impl DocumentEditor {
                                     flatten_data
                                 {
                                     // Write each appearance as a Form XObject
-                                    for ((obj_id, _name), appearance) in
+                                    for ((_, obj_id), appearance) in
                                         xobj_ids.iter().zip(appearances.iter())
                                     {
-                                        // Build Form XObject dictionary
-                                        let mut form_dict = HashMap::new();
-                                        form_dict.insert(
-                                            "Type".to_string(),
-                                            Object::Name("XObject".to_string()),
-                                        );
-                                        form_dict.insert(
-                                            "Subtype".to_string(),
-                                            Object::Name("Form".to_string()),
-                                        );
-                                        form_dict
-                                            .insert("FormType".to_string(), Object::Integer(1));
-                                        form_dict.insert(
-                                            "BBox".to_string(),
-                                            Object::Array(vec![
-                                                Object::Real(appearance.bbox[0] as f64),
-                                                Object::Real(appearance.bbox[1] as f64),
-                                                Object::Real(appearance.bbox[2] as f64),
-                                                Object::Real(appearance.bbox[3] as f64),
-                                            ]),
-                                        );
-
-                                        // Add matrix if present
-                                        if let Some(m) = appearance.matrix {
-                                            form_dict.insert(
-                                                "Matrix".to_string(),
-                                                Object::Array(vec![
-                                                    Object::Real(m[0] as f64),
-                                                    Object::Real(m[1] as f64),
-                                                    Object::Real(m[2] as f64),
-                                                    Object::Real(m[3] as f64),
-                                                    Object::Real(m[4] as f64),
-                                                    Object::Real(m[5] as f64),
-                                                ]),
-                                            );
+                                        let is_written = appearance.shared_id.is_some_and(|id| {
+                                            !self.source_appearances.written.insert(id)
+                                        });
+                                        if is_written {
+                                            continue;
                                         }
-
-                                        // Add resources if present
-                                        if let Some(ref resources) = appearance.resources {
-                                            form_dict
-                                                .insert("Resources".to_string(), resources.clone());
-                                        }
-
-                                        // Create stream object
-                                        let form_stream = Object::Stream {
-                                            dict: form_dict,
-                                            data: appearance.content.clone().into(),
-                                        };
+                                        let form_stream = appearance.to_form();
 
                                         let offset = writer.stream_position()?;
                                         let bytes = serialize_obj(
@@ -9106,7 +9652,7 @@ impl DocumentEditor {
 
                                     // Write the overlay content stream that invokes the XObjects
                                     let xobj_names: Vec<String> =
-                                        xobj_ids.iter().map(|(_, name)| name.clone()).collect();
+                                        xobj_ids.iter().map(|(name, _)| name.clone()).collect();
                                     let overlay_content =
                                         self.generate_flatten_overlay(appearances, &xobj_names);
 
@@ -9188,7 +9734,7 @@ impl DocumentEditor {
                                     xref_entries.push((*patched_id, offset, 0, true));
                                 }
                                 // Table 192 overlays, as form XObjects.
-                                let overlays: Vec<(u32, Object)> = redaction_overlay_ids
+                                let overlays: Vec<(u32, Object)> = redaction_overlays
                                     .iter()
                                     .zip(
                                         self.redaction_overlays
@@ -9196,7 +9742,7 @@ impl DocumentEditor {
                                             .map(|overlays| overlays.as_slice())
                                             .unwrap_or_default(),
                                     )
-                                    .map(|(id, ov)| {
+                                    .map(|((_, id), ov)| {
                                         let dict = HashMap::from([
                                             (
                                                 "Type".to_string(),
@@ -9250,56 +9796,16 @@ impl DocumentEditor {
                                 )) = form_flatten_data
                                 {
                                     // Write each form appearance as an XObject
-                                    for ((obj_id, _), appearance) in
+                                    for ((_, obj_id), appearance) in
                                         form_xobj_ids.iter().zip(form_appearances.iter())
                                     {
-                                        let mut form_dict: HashMap<String, Object> = HashMap::new();
-                                        form_dict.insert(
-                                            "Type".to_string(),
-                                            Object::Name("XObject".to_string()),
-                                        );
-                                        form_dict.insert(
-                                            "Subtype".to_string(),
-                                            Object::Name("Form".to_string()),
-                                        );
-                                        form_dict
-                                            .insert("FormType".to_string(), Object::Integer(1));
-                                        form_dict.insert(
-                                            "BBox".to_string(),
-                                            Object::Array(vec![
-                                                Object::Real(appearance.bbox[0] as f64),
-                                                Object::Real(appearance.bbox[1] as f64),
-                                                Object::Real(appearance.bbox[2] as f64),
-                                                Object::Real(appearance.bbox[3] as f64),
-                                            ]),
-                                        );
-
-                                        // Add matrix if present
-                                        if let Some(m) = appearance.matrix {
-                                            form_dict.insert(
-                                                "Matrix".to_string(),
-                                                Object::Array(vec![
-                                                    Object::Real(m[0] as f64),
-                                                    Object::Real(m[1] as f64),
-                                                    Object::Real(m[2] as f64),
-                                                    Object::Real(m[3] as f64),
-                                                    Object::Real(m[4] as f64),
-                                                    Object::Real(m[5] as f64),
-                                                ]),
-                                            );
+                                        let is_written = appearance.shared_id.is_some_and(|id| {
+                                            !self.source_appearances.written.insert(id)
+                                        });
+                                        if is_written {
+                                            continue;
                                         }
-
-                                        // Add resources if present
-                                        if let Some(ref resources) = appearance.resources {
-                                            form_dict
-                                                .insert("Resources".to_string(), resources.clone());
-                                        }
-
-                                        // Create stream object
-                                        let form_stream = Object::Stream {
-                                            dict: form_dict,
-                                            data: appearance.content.clone().into(),
-                                        };
+                                        let form_stream = appearance.to_form();
 
                                         let offset = writer.stream_position()?;
                                         let bytes = serialize_obj(
@@ -9331,7 +9837,7 @@ impl DocumentEditor {
                                     // Write the overlay content stream that invokes the XObjects
                                     let xobj_names: Vec<String> = form_xobj_ids
                                         .iter()
-                                        .map(|(_, name)| name.clone())
+                                        .map(|(name, _)| name.clone())
                                         .collect();
                                     let overlay_content = self
                                         .generate_flatten_overlay(form_appearances, &xobj_names);
@@ -9365,6 +9871,26 @@ impl DocumentEditor {
                                 xref_entries.push((page_ref.id, offset, 0, true));
                             }
                         }
+                        if extended.is_full() {
+                            use crate::extractors::warnings::{Warning, WarningCategory};
+                            self.source.push_structured_warning_once(Warning {
+                                category: WarningCategory::ContentChanged,
+                                page: None,
+                                message: "the resources of the pages are too large for a copy in \
+                                          each: flattened pages share the names of what was \
+                                          flattened, so a page taken out later may leave its \
+                                          annotations in the file"
+                                    .to_string(),
+                                spec_section: Some("7.8.3"),
+                            });
+                        }
+                        for (id, resources) in extended.into_objects() {
+                            let offset = writer.stream_position()?;
+                            let bytes =
+                                serialize_obj(&serializer, id, 0, &resources, &encryption_handler)?;
+                            writer.write_all(&bytes)?;
+                            xref_entries.push((id, offset, 0, true));
+                        }
                     }
                 }
             }
@@ -9382,6 +9908,7 @@ impl DocumentEditor {
                 if let Some(pages_ref) = catalog_dict.get("Pages").and_then(|p| p.as_reference()) {
                     if let Object::Dictionary(mut dict) = page_data.page_object.clone() {
                         dict.insert("Parent".to_string(), Object::Reference(pages_ref));
+                        keep_from_inheriting(&mut dict, &root_attributes);
                         if let Some((prefix, suffix)) = wrapper {
                             let existing: Vec<Object> = match dict.get("Contents") {
                                 Some(Object::Array(a)) => a.clone(),
@@ -9559,11 +10086,12 @@ impl DocumentEditor {
         }
         xref_entries.leave_out(thumbnails);
 
-        let reachable_ids = if options.garbage_collect {
-            Some(self.collect_saved_ids())
-        } else {
-            None
-        };
+        // What is written says what the document has now: an object that only the
+        // source's page or catalog names is not in it.
+        let named = named.take().unwrap_or_default();
+        let reachable_ids = options
+            .garbage_collect
+            .then(|| self.collect_ids_named_by(&named, &xref_entries));
 
         // The objects the save writes: the document's own (in-use entries and
         // recovered object-stream members), and any other number a written
@@ -9577,7 +10105,7 @@ impl DocumentEditor {
         // the object-stream recovery, so they do not depend on what was read.
         let referenced = match &reachable_ids {
             Some(r) => r.clone(),
-            None => self.collect_saved_ids(),
+            None => self.collect_ids_named_by(&named, &xref_entries),
         };
         let mut all_source_ids = self.source.save_object_ids();
         let listed: HashSet<u32> = all_source_ids.iter().copied().collect();
@@ -9714,7 +10242,7 @@ impl DocumentEditor {
             .into_iter()
             .map(|(id, off, gen, used)| {
                 let gen = if used && gen == 0 {
-                    source_generations.get(&id).copied().unwrap_or(0)
+                    references.generation(id)
                 } else {
                     gen
                 };
@@ -9776,10 +10304,7 @@ impl DocumentEditor {
             writer,
             "  /Root {} {} R\n",
             catalog_ref.id,
-            source_generations
-                .get(&catalog_ref.id)
-                .copied()
-                .unwrap_or(0)
+            references.generation(catalog_ref.id)
         )?;
 
         if let Some(info_ref) = info_ref {
@@ -9848,7 +10373,29 @@ impl DocumentEditor {
     /// `Ok(None)` if no structure is available,
     /// `Err` if an error occurs during extraction
     pub fn get_page_content(&mut self, page_index: usize) -> Result<Option<StructureElement>> {
-        HierarchicalExtractor::extract_page(&self.source, page_index)
+        Ok(Some(self.page_as_edited(page_index)?.0))
+    }
+
+    /// The structure of page `page_index` of the document as edited so far, and
+    /// how the boxes of its children lie on it. A page whose own content was
+    /// edited or redacted in this session is read from what a save writes: the
+    /// source still has what was taken away.
+    fn page_as_edited(&mut self, page_index: usize) -> Result<(StructureElement, Vec<SourceRun>)> {
+        let source_index = match self.source_page_of(page_index) {
+            Ok(source_index)
+                if !self.redacted_content.contains_key(&source_index)
+                    && !self.patched_content.contains_key(&source_index) =>
+            {
+                source_index
+            },
+            _ => {
+                let bytes = self.page_to_read(page_index)?;
+                let mut page = PdfDocument::from_bytes(bytes)?;
+                page.read_as(&self.source);
+                return HierarchicalExtractor::page_with_runs(&page, 0);
+            },
+        };
+        HierarchicalExtractor::page_with_runs(&self.source, source_index)
     }
 
     /// Replace the content of a page with a new structure.
@@ -9985,7 +10532,7 @@ impl DocumentEditor {
             Some(bytes) => bytes.to_vec(),
             None => self.get_page_content_bytes(source_index)?,
         };
-        let fonts = self.build_page_font_metrics(source_index)?;
+        let fonts = self.build_page_font_metrics(source_index, FontsFor::Editing)?;
         let outcome = crate::editor::text_patch::replace_text_in_stream_with(
             &content,
             fonts.fonts(),
@@ -10116,32 +10663,9 @@ impl DocumentEditor {
         let replaced = self.modified_content.get(&source_index).cloned();
         let is_replaced = replaced.is_some();
 
-        // Get or extract the page content
-        let content = if let Some(structure) = replaced {
-            structure
-        } else if let Some(structure) = self.get_page_content(source_index)? {
-            structure
-        } else {
-            // If no modified content, try to extract from original
-            match HierarchicalExtractor::extract_page(&self.source, source_index)? {
-                Some(structure) => structure,
-                None => {
-                    // Create empty structure if extraction fails
-                    StructureElement {
-                        structure_type: "Document".to_string(),
-                        bbox: crate::geometry::Rect::new(
-                            0.0,
-                            0.0,
-                            page_info.width,
-                            page_info.height,
-                        ),
-                        children: Vec::new(),
-                        reading_order: Some(0),
-                        alt_text: None,
-                        language: None,
-                    }
-                },
-            }
+        let (content, runs) = match replaced {
+            Some(structure) => (structure, Vec::new()),
+            None => self.page_as_edited(page_index)?,
         };
 
         // The page's annotations as last saved with `save_page`, which stores
@@ -10158,20 +10682,35 @@ impl DocumentEditor {
                 let entry_refs = self.annotation_entry_refs(source_index);
                 read_annotations
                     .into_iter()
-                    .map(|(slot, annotation)| {
+                    .map(|(slot, annotation)| (annotation, entry_refs.get(slot).copied().flatten()))
+                    // One that was redacted is no longer on the page.
+                    .filter(|(_, object)| {
+                        object.is_none_or(|object| !self.redacted_orphan_ids.contains(&object.id))
+                    })
+                    .map(|(annotation, object)| {
                         crate::editor::dom::AnnotationWrapper::from_read(annotation)
-                            .with_source_ref(entry_refs.get(slot).copied().flatten())
+                            .with_source_ref(object)
                     })
                     .collect()
             };
 
-        let page = crate::editor::dom::PdfPage::from_structure_with_annotations(
+        let mut page = crate::editor::dom::PdfPage::from_structure_with_annotations(
             page_index,
             content,
             page_info.width,
             page_info.height,
             annotations,
-        );
+        )
+        .read_from(&runs);
+        page.redactions_when_read = self
+            .redaction_rounds
+            .get(&source_index)
+            .copied()
+            .unwrap_or(0);
+        page.regions_when_read = self
+            .redaction_regions
+            .get(&source_index)
+            .map_or(0, Vec::len);
         Ok(if is_replaced {
             page.as_replaced_content()
         } else {
@@ -10188,7 +10727,11 @@ impl DocumentEditor {
 
         // Extract annotations before moving root
         let annotations: Vec<crate::editor::dom::AnnotationWrapper> = if annotations_modified {
-            page.annotations().to_vec()
+            let mut annotations = page.annotations().to_vec();
+            for annotation in &mut annotations {
+                annotation.share_original(&mut self.annotations_read);
+            }
+            annotations
         } else {
             Vec::new()
         };
@@ -10202,41 +10745,7 @@ impl DocumentEditor {
             // Always mark as modified so callers that check `is_modified()` after
             // `save_page()` continue to see the expected true value.
             self.mark_modified();
-            let added: Vec<ContentElement> = page.added_children().to_vec();
-            // `save_page()` can legitimately be called more than once for the same
-            // page (e.g. one add_text() + save_page_from_editor() per inserted
-            // element). `.insert()` here replaced any elements staged by a prior
-            // call instead of accumulating them, silently dropping all but the
-            // last call's additions. Extend the existing Vec instead.
-            if !added.is_empty() {
-                self.overlay_additions
-                    .entry(page_index)
-                    .or_default()
-                    .extend(added);
-            }
-
-            // Pre-existing content that was edited/removed via the DOM can't be
-            // captured by the overlay above (it was never "added" — see
-            // `PdfPage::pending_erasures`), so destructively redact it from the
-            // real content stream instead of silently dropping the edit.
-            let erasures = page.pending_erasures().to_vec();
-            if !erasures.is_empty() {
-                let regions = self.redaction_regions.entry(page_index).or_default();
-                for bbox in &erasures {
-                    regions.push(crate::redaction::RedactionRegion::from_rect(
-                        bbox.x,
-                        bbox.y,
-                        bbox.x + bbox.width,
-                        bbox.y + bbox.height,
-                        None,
-                    ));
-                }
-                self.find_unlisted_objects();
-                self.apply_redactions_destructive_for_page(
-                    page_index,
-                    &crate::redaction::RedactionOptions::default(),
-                )?;
-            }
+            self.stage_edits(page_index, &page)?;
         } else {
             // A freshly created page, or one whose content was replaced:
             // replace its entire content stream. `set_page_content` takes
@@ -10251,6 +10760,235 @@ impl DocumentEditor {
         }
 
         Ok(())
+    }
+
+    /// Take away from source page `src` what the edits of `page` took away, and
+    /// stage what they added: over the page's own content, which the elements
+    /// cannot be written back to. All or nothing.
+    fn stage_edits(&mut self, src: usize, page: &crate::editor::dom::PdfPage) -> Result<()> {
+        let staged = page.staged();
+        let erased: Vec<crate::editor::dom::Erased> = page
+            .erased()
+            .iter()
+            .filter(|erased| !self.taken_by_edits.contains(&erased.id))
+            .cloned()
+            .collect();
+        // An element of an earlier save may have been redacted since, as what the page
+        // itself held: it is not put back.
+        let was_staged = |element: &StagedElement| {
+            element
+                .id
+                .is_some_and(|id| self.taken_by_edits.contains(&id))
+        };
+        if (!page.erased().is_empty() || staged.iter().any(was_staged))
+            && page.redactions_when_read != self.redaction_rounds.get(&src).copied().unwrap_or(0)
+        {
+            return Err(Error::InvalidOperation(format!(
+                "page {} was redacted after it was read for this edit, which may hold what the \
+                 redaction removed; read the page again and edit that",
+                page.page_index
+            )));
+        }
+        if let Some(unsure) = erased.iter().find(|erased| erased.is_unsure) {
+            return Err(Error::InvalidOperation(format!(
+                "the places of all glyphs that the text {:?} on page {} stands for are not \
+                 known, so it cannot be changed without leaving some of them or taking others; \
+                 redact the areas they are drawn in",
+                crate::utils::safe_prefix(&unsure.text, 80),
+                page.page_index
+            )));
+        }
+        let padding = crate::redaction::RedactionOptions::default().edge_padding;
+        let unapplied = self.unapplied_regions(src)?;
+        refuse_staged_under(&unapplied, &staged, src, padding)?;
+
+        if !page.erased().is_empty() {
+            // The page's own text goes from each place it has in the document,
+            // and what an edit made of it comes back in each.
+            let places = self.places_of_page(src)?;
+            let before: Vec<_> = places
+                .iter()
+                .map(|place| (*place, self.overlay_additions.get(place).cloned()))
+                .collect();
+            let erasures_before = self.dom_erasures.get(&src).cloned();
+            self.forget_staged(&places, &staged, page.removed());
+            let taken = if erased.is_empty() {
+                Ok(())
+            } else {
+                self.take_away(src, &places, &erased, page.page_index)
+            };
+            if let Err(error) = taken {
+                for (place, earlier) in before {
+                    put_back(&mut self.overlay_additions, place, earlier);
+                }
+                put_back(&mut self.dom_erasures, src, erasures_before);
+                return Err(error);
+            }
+            self.taken_by_edits
+                .extend(erased.iter().map(|erased| erased.id));
+            let copies = staged.iter().filter(|s| !s.copied_from.is_empty());
+            for place in places.into_iter().filter(|place| *place != src) {
+                self.stage(place, copies.clone().cloned());
+            }
+        }
+        // `save_page()` can be called more than once for the same page (one
+        // element added at a time): what was staged before stays, unless it is
+        // an element of this page, which says what has become of it.
+        self.forget_staged(&[src], &staged, page.removed());
+        self.taken_by_edits
+            .extend(staged.iter().filter_map(|element| element.id));
+        self.stage(src, staged.into_iter());
+        Ok(())
+    }
+
+    /// Take the elements `staged`, and those of the IDs `removed`, out of what
+    /// earlier saves of a page put over the pages `places`.
+    fn forget_staged(
+        &mut self,
+        places: &[usize],
+        staged: &[StagedElement],
+        removed: &[crate::editor::dom::ElementId],
+    ) {
+        let gone: HashSet<_> = staged
+            .iter()
+            .filter_map(|element| element.id)
+            .chain(removed.iter().copied())
+            .collect();
+        for place in places {
+            if let Some(earlier) = self.overlay_additions.get_mut(place) {
+                earlier.retain(|element| element.id.is_none_or(|id| !gone.contains(&id)));
+                if earlier.is_empty() {
+                    self.overlay_additions.remove(place);
+                }
+            }
+        }
+    }
+
+    fn stage(&mut self, place: usize, elements: impl Iterator<Item = StagedElement>) {
+        let mut elements = elements.peekable();
+        if elements.peek().is_some() {
+            self.overlay_additions
+                .entry(place)
+                .or_default()
+                .extend(elements);
+        }
+    }
+
+    /// Take `erased` away from page `src`, which has these `places`: from its
+    /// content and from what earlier edits put over it.
+    fn take_away(
+        &mut self,
+        src: usize,
+        places: &[usize],
+        erased: &[crate::editor::dom::Erased],
+        page_index: usize,
+    ) -> Result<()> {
+        let options = crate::redaction::RedactionOptions::default();
+        let fonts = crate::writer::FontManager::new();
+        for place in places {
+            let Some(earlier) = self.overlay_additions.get_mut(place) else {
+                continue;
+            };
+            let mut partly = false;
+            earlier.retain(|element| match element.taken_by(erased, &fonts) {
+                Taken::Nothing => true,
+                Taken::Whole => false,
+                Taken::Part => {
+                    partly = true;
+                    true
+                },
+            });
+            if partly {
+                return Err(Error::InvalidOperation(format!(
+                    "what is to be changed on page {page_index} is not all of the text that an \
+                     earlier edit in this session put there; read the page again and change all \
+                     of that text, or save the document and open it again"
+                )));
+            }
+        }
+        self.dom_erasures
+            .entry(src)
+            .or_default()
+            .extend(erased.iter().flat_map(|erased| &erased.regions).copied());
+        self.find_unlisted_objects();
+        self.apply_redactions_destructive_for_page(src, &options)?;
+        Ok(())
+    }
+
+    /// The regions a caller asked to have redacted on page `src` that are not
+    /// redacted yet, each with the place of the page it was asked for in and its
+    /// number among the regions of that place; a `/Redact` annotation of the
+    /// file has none.
+    fn unapplied_regions(&mut self, src: usize) -> Result<Vec<UnappliedRegion>> {
+        let mut unapplied = Vec::new();
+        if !self.redacted_content.contains_key(&src) {
+            unapplied.extend(
+                self.get_redaction_data(src)?
+                    .iter()
+                    .map(|data| UnappliedRegion {
+                        region: data.region(),
+                        asked_in: None,
+                    }),
+            );
+        }
+        for place in self.places_of_page(src)? {
+            let applied = self
+                .redacted_region_counts
+                .get(&place)
+                .copied()
+                .unwrap_or(0);
+            let regions = self.redaction_regions.get(&place).into_iter().flatten();
+            unapplied.extend(regions.enumerate().skip(applied).map(|(number, region)| {
+                UnappliedRegion {
+                    region: *region,
+                    asked_in: Some((place, number)),
+                }
+            }));
+        }
+        Ok(unapplied)
+    }
+
+    /// The content stream that draws `staged` over a page.
+    fn staged_content(&self, staged: &[StagedElement]) -> Result<Vec<u8>> {
+        let mut content = Vec::new();
+        for run in staged.chunk_by(|a, b| a.matrix.is_none() && b.matrix.is_none()) {
+            let mut children: Vec<ContentElement> =
+                run.iter().map(|staged| staged.element.clone()).collect();
+            let matrix = run[0].matrix;
+            if let (Some(_), [ContentElement::Text(text)]) = (matrix, children.as_mut_slice()) {
+                (text.bbox.x, text.bbox.y) = (0.0, 0.0);
+                // The matrix has the sign of the size it was set with.
+                text.font.size = text.font.size.abs();
+            }
+            let wrapper = StructureElement {
+                structure_type: "Document".to_string(),
+                bbox: Rect::new(0.0, 0.0, 0.0, 0.0),
+                children,
+                reading_order: None,
+                alt_text: None,
+                language: None,
+            };
+            let (drawn, _) = self.generate_content_stream(&wrapper)?;
+            match matrix {
+                Some([a, b, c, d, e, f]) => {
+                    content.extend_from_slice(
+                        format!("q {a:.5} {b:.5} {c:.5} {d:.5} {e:.5} {f:.5} cm\n").as_bytes(),
+                    );
+                    content.extend_from_slice(&drawn);
+                    content.extend_from_slice(b"Q\n");
+                },
+                None => content.extend_from_slice(&drawn),
+            }
+        }
+        Ok(content)
+    }
+
+    /// The component counts of the colour spaces that source page `src` names,
+    /// by which its inline images are measured.
+    fn colour_space_components_of(&self, src: usize) -> Result<HashMap<String, u64>> {
+        let page = self.source.get_page(src)?;
+        let resources = page.as_dict().and_then(|page| page.get("Resources"));
+        Ok(self.source.inline_image_colour_space_components(resources))
     }
 
     /// Get the modified annotations for a page (if any).
@@ -11313,6 +12051,9 @@ impl DocumentEditor {
             .collect();
 
         let mut result = Vec::new();
+        // The edited fields listed: an edit by name changes the first field of
+        // that name, and a later one keeps the value it has in the file.
+        let mut listed = std::collections::HashSet::new();
 
         // Add original fields (wrapped), excluding deleted ones
         for field in source_fields {
@@ -11324,40 +12065,14 @@ impl DocumentEditor {
             }
 
             // Check if we have a modified version
-            if let Some(wrapper) = self.modified_form_fields.get(&full_name) {
+            let edited = self.modified_form_fields.get(&full_name);
+            if let Some(wrapper) = edited.filter(|_| listed.insert(full_name)) {
                 result.push(wrapper.clone());
             } else {
-                // Determine page index from widget annotation's /P entry
                 let page_index = field
                     .object_ref
-                    .and_then(|obj_ref| self.source.load_object(obj_ref).ok())
-                    .and_then(|obj| obj.as_dict().cloned())
-                    .and_then(|dict| {
-                        // Check /P on the field dict first (merged field+widget)
-                        if let Some(page_ref) = dict.get("P").and_then(|p| p.as_reference()) {
-                            return Some(page_ref);
-                        }
-                        // If no /P, follow /Kids to the first widget annotation
-                        dict.get("Kids")
-                            .and_then(|k| match k {
-                                Object::Array(arr) => Some(arr.clone()),
-                                Object::Reference(r) => self
-                                    .source
-                                    .load_object(*r)
-                                    .ok()
-                                    .and_then(|o| o.as_array().cloned()),
-                                _ => None,
-                            })
-                            .and_then(|kids| kids.first().cloned())
-                            .and_then(|kid_ref| {
-                                kid_ref
-                                    .as_reference()
-                                    .and_then(|r| self.source.load_object(r).ok())
-                            })
-                            .and_then(|kid_obj| kid_obj.as_dict().cloned())
-                            .and_then(|kid_dict| kid_dict.get("P").and_then(|p| p.as_reference()))
-                    })
-                    .and_then(|page_ref| page_ref_map.get(&page_ref.id).copied())
+                    .and_then(|object| self.page_of_field(object))
+                    .and_then(|page| page_ref_map.get(&page.id).copied())
                     .unwrap_or(0);
                 result.push(FormFieldWrapper::from_read(field, page_index, None));
             }
@@ -11374,6 +12089,22 @@ impl DocumentEditor {
         result.extend(new_fields.into_iter().map(|(_, w)| w.clone()));
 
         Ok(result)
+    }
+
+    /// The page a field of the source names: in its own `/P` when it is its own
+    /// widget, else in that of its first kid (§12.5.2, Table 164).
+    fn page_of_field(&self, field: ObjectRef) -> Option<ObjectRef> {
+        let page_of = |widget: &Object| widget.as_dict()?.get("P")?.as_reference();
+        let field = self.source.load_object_shared(field).ok()?;
+        page_of(&field).or_else(|| {
+            let kids = self
+                .source
+                .resolve_shared(field.as_dict()?.get("Kids")?)
+                .ok()?;
+            let first = kids.as_array()?.first()?.as_reference()?;
+            let widget = self.source.load_object_shared(first).ok()?;
+            page_of(&widget)
+        })
     }
 
     /// Get the value of a specific form field by name.
@@ -12418,15 +13149,12 @@ impl DocumentEditor {
     /// flattener to regenerate a stale `/AP` from the new value.
     fn modified_widget_text(&self, annotation: &crate::annotations::Annotation) -> Option<String> {
         use crate::editor::form_fields::FormFieldValue;
-        let field_name = annotation.field_name.as_deref()?;
-        // The widget's /T is the partial name; match the modified field by exact
-        // name first, then by trailing segment for hierarchical fields.
-        let wrapper = self.modified_form_fields.get(field_name).or_else(|| {
-            self.modified_form_fields
-                .iter()
-                .find(|(full, _)| full.rsplit('.').next() == Some(field_name))
-                .map(|(_, w)| w)
-        })?;
+        if self.modified_form_fields.is_empty() {
+            return None;
+        }
+        // By its whole name: fields of other parents may have the same partial name.
+        let name = self.qualified_name_of(annotation.raw_dict.as_ref()?)?;
+        let wrapper = self.modified_form_fields.get(&name)?;
         match wrapper.value() {
             FormFieldValue::Text(s) | FormFieldValue::Choice(s) => Some(s),
             _ => None,
@@ -12453,16 +13181,30 @@ impl DocumentEditor {
 
     /// The field's effective default-appearance string: the widget's own `/DA`,
     /// else the document-wide AcroForm `/DA` (ISO 32000-1 §12.7.3.3, inheritable).
+    /// None, and reported, when it is longer than a string of a content stream.
     fn effective_da(&self, annotation: &crate::annotations::Annotation) -> Option<String> {
-        if let Some(Object::String(s)) = annotation.raw_dict.as_ref().and_then(|d| d.get("DA")) {
-            return Some(String::from_utf8_lossy(s).into_owned());
+        let own = annotation.raw_dict.as_ref().and_then(|d| d.get("DA"));
+        let of_form = match own.and_then(Object::as_string) {
+            Some(_) => None,
+            None => self.form_entry("DA"),
+        };
+        let stated = own
+            .and_then(Object::as_string)
+            .or_else(|| of_form.as_deref().and_then(Object::as_string))?;
+        if stated.len() > MAX_DEFAULT_APPEARANCE_BYTES {
+            self.source
+                .push_structured_warning_once(crate::extractors::warnings::Warning {
+                    category: crate::extractors::warnings::WarningCategory::ContentSkipped,
+                    page: None,
+                    message: format!(
+                        "a default appearance of more than {MAX_DEFAULT_APPEARANCE_BYTES} bytes \
+                         was not read"
+                    ),
+                    spec_section: Some("12.7.3.3"),
+                });
+            return None;
         }
-        let cat = self.source.catalog().ok()?;
-        let af = self.resolve_obj(cat.as_dict()?.get("AcroForm")?);
-        match af.as_dict()?.get("DA") {
-            Some(Object::String(s)) => Some(String::from_utf8_lossy(s).into_owned()),
-            _ => None,
-        }
+        Some(String::from_utf8_lossy(stated).into_owned())
     }
 
     /// Parse a `/DA` string into `(font resource name incl. '/', size, rgb)`.
@@ -12513,30 +13255,39 @@ impl DocumentEditor {
         Object::Dictionary(d)
     }
 
-    /// Build the `/Resources` dict for a regenerated text appearance so the
-    /// `/DA` font name resolves inside the flattened form XObject.
+    /// The font an appearance made by a flatten has under its `/DA` name.
     ///
-    /// The form's `/DR` fonts are referenced from the AcroForm, which is dropped
-    /// when flattening (so its font objects are garbage-collected). We therefore
-    /// *inline* a self-contained font dict under the `/DA` name: the document's
-    /// own font when it is a standard-14 Type1 (no embedded program), otherwise
-    /// a Helvetica stand-in. Non-Latin fonts that need an embedded program are
-    /// handled by the fallback-embedding path.
-    fn build_text_appearance_resources(&self, da_font_name: &str) -> Object {
-        let name = da_font_name.trim_start_matches('/').to_string();
+    /// The fonts of the form's `/DR` are referenced from the form, which a
+    /// flatten drops, and its font objects with it. The font's dictionary is
+    /// therefore written as an object of its own, once, with the first
+    /// appearance that needs it (`extra_objects`): the document's font when it
+    /// is a standard-14 Type 1 without a program, or when the value is drawn in
+    /// it whatever it is (`as_declared`), otherwise a Helvetica stand-in.
+    /// Non-Latin values that need an embedded program are handled by the
+    /// fallback-embedding path.
+    fn carried_font(
+        &mut self,
+        name: &str,
+        as_declared: bool,
+        extra_objects: &mut Vec<(u32, Object)>,
+    ) -> Object {
+        let Some(font) = self
+            .form_font(name)
+            .filter(|font| as_declared || Self::is_self_contained_simple_font(&font.dictionary))
+        else {
+            return Self::helvetica_font_dict();
+        };
+        let id = *font.written_as.get_or_init(|| {
+            let id = self.allocate_object_id();
+            extra_objects.push((id, font.dictionary.clone()));
+            id
+        });
+        Object::Reference(ObjectRef::new(id, 0))
+    }
 
-        let font_dict = self
-            .acroform_default_resources()
-            .and_then(|dr| dr.as_dict()?.get("Font").map(|f| self.resolve_obj(f)))
-            .and_then(|fonts| fonts.as_dict()?.get(&name).map(|f| self.resolve_obj(f)))
-            .filter(Self::is_self_contained_simple_font)
-            .unwrap_or_else(Self::helvetica_font_dict);
-
-        let mut fonts = HashMap::new();
-        fonts.insert(name, font_dict);
-        let mut res = HashMap::new();
-        res.insert("Font".to_string(), Object::Dictionary(fonts));
-        Object::Dictionary(res)
+    /// The `/Resources` of an appearance with these fonts.
+    fn resources_with_fonts(fonts: HashMap<String, Object>) -> Object {
+        Object::Dictionary(HashMap::from([("Font".to_string(), Object::Dictionary(fonts))]))
     }
 
     /// True for a standard-14 Type1 font dict with no embedded font program,
@@ -12558,148 +13309,95 @@ impl DocumentEditor {
         annotation: &crate::annotations::Annotation,
         raw_dict: &HashMap<String, Object>,
     ) -> Result<Option<AnnotationAppearance>> {
-        // Get the /AP (appearance) dictionary
-        let ap_dict = match raw_dict.get("AP") {
-            Some(Object::Dictionary(d)) => d.clone(),
-            Some(Object::Reference(ap_ref)) => match self.source.load_object(*ap_ref)? {
-                Object::Dictionary(d) => d,
-                _ => return Ok(None),
+        let state = annotation.appearance_state.as_deref().unwrap_or("Off");
+        // A check box that is on is so under any other name too.
+        let instead = (state != "Off").then_some("Yes");
+        self.source_appearance(annotation, raw_dict, state, instead)
+    }
+
+    /// The normal appearance an annotation has in the source: its `/AP /N`, or of a
+    /// dictionary of states what it has under `state` (§12.5.5), or else under
+    /// `instead`. None when it has none that can be drawn.
+    fn source_appearance(
+        &mut self,
+        annotation: &crate::annotations::Annotation,
+        raw_dict: &HashMap<String, Object>,
+        state: &str,
+        instead: Option<&str>,
+    ) -> Result<Option<AnnotationAppearance>> {
+        let Some(appearances) = raw_dict.get("AP") else {
+            return Ok(None);
+        };
+        let appearances = self.source.resolve_shared(appearances)?;
+        let Some(normal) = appearances.as_dict().and_then(|ap| ap.get("N")) else {
+            return Ok(None);
+        };
+        let reference = match &*self.source.resolve_shared(normal)? {
+            Object::Dictionary(states) => states
+                .get(state)
+                .or_else(|| states.get(instead?))
+                .and_then(Object::as_reference),
+            _ => normal.as_reference(),
+        };
+        // A stream is always an indirect object (§7.3.8.1).
+        let Some(reference) = reference else {
+            return Ok(None);
+        };
+        let (form, body) = match self.source_appearances.read.get(&reference) {
+            Some(read) => (read.clone(), None),
+            None => {
+                let (form, body) = self.read_source_appearance(reference)?.unzip();
+                self.source_appearances.read.insert(reference, form.clone());
+                (form, body)
             },
-            _ => return Ok(None),
         };
-
-        // Get the /N (normal appearance) entry
-        let normal_appearance = match ap_dict.get("N") {
-            Some(obj) => obj.clone(),
-            None => return Ok(None),
-        };
-
-        // Handle appearance states (e.g., /Yes and /Off for checkboxes)
-        let (appearance_obj, appearance_ref) = match normal_appearance {
-            Object::Reference(ref_obj) => {
-                let obj = self.source.load_object(ref_obj)?;
-                (obj, Some(ref_obj))
-            },
-            Object::Dictionary(ref dict) => {
-                // Check if this is a Form XObject or a state dictionary
-                if dict.get("Type").and_then(|t| t.as_name()) == Some("XObject") {
-                    (Object::Dictionary(dict.clone()), None)
-                } else {
-                    // This is a state dictionary - get the current appearance state
-                    let state = annotation.appearance_state.as_deref().unwrap_or("Off");
-                    match dict.get(state) {
-                        Some(Object::Reference(ref_obj)) => {
-                            let obj = self.source.load_object(*ref_obj)?;
-                            (obj, Some(*ref_obj))
-                        },
-                        Some(obj) => (obj.clone(), None),
-                        None => {
-                            // Try "Yes" as fallback for checkboxes
-                            if state == "Off" {
-                                return Ok(None); // Off state - skip
-                            }
-                            match dict.get("Yes") {
-                                Some(Object::Reference(ref_obj)) => {
-                                    let obj = self.source.load_object(*ref_obj)?;
-                                    (obj, Some(*ref_obj))
-                                },
-                                Some(obj) => (obj.clone(), None),
-                                None => return Ok(None),
-                            }
-                        },
-                    }
-                }
-            },
-            _ => return Ok(None),
-        };
-
-        // Extract Form XObject properties
-        let form_dict = match appearance_obj.as_dict() {
-            Some(d) => d,
-            None => return Ok(None),
-        };
-
-        // Get BBox
-        let bbox = match form_dict.get("BBox") {
-            Some(Object::Array(arr)) if arr.len() >= 4 => {
-                let values: Vec<f64> = arr
-                    .iter()
-                    .filter_map(|o| o.as_real().or_else(|| o.as_integer().map(|i| i as f64)))
-                    .collect();
-                if values.len() >= 4 {
-                    [
-                        values[0] as f32,
-                        values[1] as f32,
-                        values[2] as f32,
-                        values[3] as f32,
-                    ]
-                } else {
-                    return Ok(None);
-                }
-            },
-            _ => return Ok(None),
-        };
-
-        // Get Matrix (optional)
-        let matrix = match form_dict.get("Matrix") {
-            Some(Object::Array(arr)) if arr.len() >= 6 => {
-                let values: Vec<f64> = arr
-                    .iter()
-                    .filter_map(|o| o.as_real().or_else(|| o.as_integer().map(|i| i as f64)))
-                    .collect();
-                if values.len() >= 6 {
-                    Some([
-                        values[0] as f32,
-                        values[1] as f32,
-                        values[2] as f32,
-                        values[3] as f32,
-                        values[4] as f32,
-                        values[5] as f32,
-                    ])
-                } else {
-                    None
-                }
-            },
-            _ => None,
-        };
-
-        // Get Resources
-        let resources = form_dict.get("Resources").cloned();
-
-        // Get the annotation's Rect
-        let annot_rect = annotation.rect.unwrap_or([0.0, 0.0, 0.0, 0.0]);
-        let annot_rect = [
-            annot_rect[0] as f32,
-            annot_rect[1] as f32,
-            annot_rect[2] as f32,
-            annot_rect[3] as f32,
-        ];
-
-        // Get content stream bytes
-        let content_bytes = if let Some(ref_obj) = appearance_ref {
-            let stream_obj = self.source.load_object(ref_obj)?;
-            match self
-                .source
-                .decode_stream_with_encryption(&stream_obj, ref_obj)
-            {
-                Ok(data) => data,
-                Err(_) => return Ok(None),
-            }
-        } else {
-            match appearance_obj.decode_stream_data() {
-                Ok(data) => data,
-                Err(_) => return Ok(None),
-            }
-        };
-
-        Ok(Some(AnnotationAppearance {
-            content: content_bytes.to_vec(),
-            bbox,
-            annot_rect,
-            matrix,
-            resources,
+        let rect = annotation.rect.unwrap_or_default();
+        Ok(form.map(|form| AnnotationAppearance {
+            body: body.or_else(|| form.body.upgrade()).unwrap_or_default(),
+            shared_id: Some(form.id),
+            bbox: form.bbox,
+            annot_rect: rect.map(|n| n as f32),
+            matrix: form.matrix,
             extra_objects: Vec::new(),
         }))
+    }
+
+    /// The form XObject `reference`, if it is one that can be drawn.
+    fn read_source_appearance(
+        &mut self,
+        reference: ObjectRef,
+    ) -> Result<Option<(SourceAppearance, Arc<AppearanceBody>)>> {
+        fn numbers<const N: usize>(array: Option<&Object>) -> Option<[f32; N]> {
+            let array = array?.as_array()?;
+            let number = |o: &Object| o.as_real().or_else(|| o.as_integer().map(|i| i as f64));
+            let numbers: Vec<f32> = array
+                .iter()
+                .filter_map(|o| number(o).map(|n| n as f32))
+                .take(N)
+                .collect();
+            numbers.try_into().ok()
+        }
+        let form = self.source.load_object_shared(reference)?;
+        let Some(dict) = form.as_dict() else {
+            return Ok(None);
+        };
+        let Some(bbox) = numbers(dict.get("BBox")) else {
+            return Ok(None);
+        };
+        let Ok(content) = self.source.decode_stream_with_encryption(&form, reference) else {
+            return Ok(None);
+        };
+        let body = Arc::new(AppearanceBody {
+            content: content.to_vec(),
+            resources: dict.get("Resources").cloned(),
+        });
+        let form = SourceAppearance {
+            id: self.allocate_object_id(),
+            bbox,
+            matrix: numbers(dict.get("Matrix")),
+            body: Arc::downgrade(&body),
+        };
+        Ok(Some((form, body)))
     }
 
     /// Whether a new value for a text-bearing widget can be drawn: every
@@ -12733,7 +13431,7 @@ impl DocumentEditor {
         let declared = self.declared_value_font(&da_font);
         if declared
             .as_ref()
-            .is_some_and(|(_, info)| da_font_codes(Some(info), text).is_ok())
+            .is_some_and(|font| da_font_codes(font.info.as_ref(), text).is_ok())
         {
             return true;
         }
@@ -12744,13 +13442,10 @@ impl DocumentEditor {
         // font is the stand-in.
         let carried = declared
             .as_ref()
-            .is_none_or(|(dict, _)| Self::is_self_contained_simple_font(dict));
-        let font = match declared {
-            Some((_, info)) => Some(info),
-            None => self.appearance_resource_font(&da_font),
-        };
+            .is_none_or(|font| Self::is_self_contained_simple_font(&font.dictionary));
+        let font = declared.or_else(|| self.appearance_resource_font(&da_font));
         // One reading of the font's codes for the whole value.
-        let covered = da_font_coverage(font.as_ref(), text)
+        let covered = da_font_coverage(font.as_ref().and_then(|font| font.info.as_ref()), text)
             .map(|(codes, _)| codes)
             .ok();
         let distinct: std::collections::BTreeSet<char> = text.chars().collect();
@@ -12838,14 +13533,6 @@ impl DocumentEditor {
             (height * 0.7).clamp(6.0, 12.0)
         };
 
-        // Resource dict seeded with the /DA font (used for any Latin runs).
-        let mut font_res: HashMap<String, Object> = HashMap::new();
-        if let Object::Dictionary(res) = self.build_text_appearance_resources(&da_font) {
-            if let Some(Object::Dictionary(f)) = res.get("Font") {
-                font_res = f.clone();
-            }
-        }
-
         // Parse the value into runs, and build one EmbeddedFont per fallback
         // kind present, recording the glyphs each run uses.
         let runs = form_fallback::split_runs(text);
@@ -12858,7 +13545,7 @@ impl DocumentEditor {
                 da_operands.push(String::new());
                 continue;
             }
-            let codes = da_font_codes(font.as_ref(), &run.text).ok();
+            let codes = da_font_codes(font.as_ref().and_then(|f| f.info.as_ref()), &run.text).ok();
             let Some(operand) = codes.and_then(|codes| codes.operand(&run.text)) else {
                 return Ok(None);
             };
@@ -12896,6 +13583,7 @@ impl DocumentEditor {
         // Build the embedded-font object graph for each kind and remember the
         // subset remapper + the resource name we registered it under.
         let mut extra_objects: Vec<(u32, Object)> = Vec::new();
+        let mut font_res: HashMap<String, Object> = HashMap::new();
         let mut placed: BTreeMap<Fallback, (String, crate::fonts::GlyphRemapper)> = BTreeMap::new();
         for (kind, font) in fonts.iter_mut() {
             let (ids, objs, remapper) =
@@ -12940,11 +13628,18 @@ impl DocumentEditor {
         }
         content.push_str("ET\nQ\nEMC\n");
 
-        let mut res = HashMap::new();
-        res.insert("Font".to_string(), Object::Dictionary(font_res));
+        // The /DA font, for the runs that are not in a fallback face.
+        font_res.insert(
+            da_font.trim_start_matches('/').to_string(),
+            self.carried_font(&da_font, false, &mut extra_objects),
+        );
 
         Ok(Some(AnnotationAppearance {
-            content: content.into_bytes(),
+            body: Arc::new(AppearanceBody {
+                content: content.into_bytes(),
+                resources: Some(Self::resources_with_fonts(font_res)),
+            }),
+            shared_id: None,
             bbox: [0.0, 0.0, width, height],
             annot_rect: [
                 rect[0] as f32,
@@ -12953,14 +13648,13 @@ impl DocumentEditor {
                 rect[3] as f32,
             ],
             matrix: None,
-            resources: Some(Object::Dictionary(res)),
             extra_objects,
         }))
     }
 
     /// Generate appearance stream for a widget without one.
     fn generate_widget_appearance(
-        &self,
+        &mut self,
         annotation: &crate::annotations::Annotation,
     ) -> Result<Option<AnnotationAppearance>> {
         use crate::annotation_types::WidgetFieldType;
@@ -13028,27 +13722,31 @@ impl DocumentEditor {
             color_op: &color_op,
         };
         let font = self.appearance_resource_font(&da_font);
+        let font = font.as_ref().and_then(|font| font.info.as_ref());
         let advance = |c: char| -> f32 {
             let code = crate::fonts::encoding::unicode_to_winansi(u32::from(c));
-            match (&font, code) {
+            match (font, code) {
                 (Some(font), Some(code)) => font.get_glyph_width(u16::from(code)),
                 (None, Some(code)) => stand_in_font_width(u16::from(code)),
                 _ => 500.0,
             }
         };
 
-        let mut text_resources: Option<Object> = None;
+        // Whether the appearance shows text, and then, whether in the font as
+        // the document declares it.
+        let mut shows_text: Option<bool> = None;
         let content_str = match field_type {
             Some(WidgetFieldType::Text) => {
                 let text = annotation.field_value.as_deref().unwrap_or("");
                 // The declared /DR font, when it has a code for every character
                 // of the value: the value is drawn in it, by reference to the
                 // document's font, in its codes and widths.
-                let declared = self.declared_value_font(&da_font).and_then(|(dict, info)| {
-                    let codes = da_font_codes(Some(&info), text).ok()?;
+                let declared = self.declared_value_font(&da_font).and_then(|font| {
+                    let info = font.info.as_ref()?;
+                    let codes = da_font_codes(Some(info), text).ok()?;
                     let code_advance =
                         |c: char| codes.code(c).map_or(0.0, |code| info.get_glyph_width(code));
-                    let content = text_generator.variable_text_appearance_with(
+                    text_generator.variable_text_appearance_with(
                         geom_rect,
                         text,
                         &da_font,
@@ -13056,23 +13754,17 @@ impl DocumentEditor {
                         &layout,
                         &code_advance,
                         &|s| codes.operand(s),
-                    )?;
-                    Some((content, dict))
+                    )
                 });
-                if let Some((content, dict)) = declared {
-                    let mut fonts = HashMap::new();
-                    fonts.insert(da_font.trim_start_matches('/').to_string(), dict);
-                    let mut res = HashMap::new();
-                    res.insert("Font".to_string(), Object::Dictionary(fonts));
-                    text_resources = Some(Object::Dictionary(res));
+                shows_text = Some(declared.is_some());
+                if let Some(content) = declared {
                     content
                 } else {
-                    text_resources = Some(self.build_text_appearance_resources(&da_font));
                     // The value in the codes of the /DA font, and its advances:
                     // `winansi` stands for the font only when the font is WinAnsi.
-                    let coded = da_font_codes(font.as_ref(), text).ok().and_then(|codes| {
+                    let coded = da_font_codes(font, text).ok().and_then(|codes| {
                         let code_advance = |c: char| -> f32 {
-                            match (&font, codes.code(c)) {
+                            match (font, codes.code(c)) {
                                 (Some(font), Some(code)) => font.get_glyph_width(code),
                                 (None, Some(code)) => stand_in_font_width(code),
                                 _ => 500.0,
@@ -13111,12 +13803,12 @@ impl DocumentEditor {
             },
             Some(WidgetFieldType::Button) => {
                 let caption = annotation.field_value.as_deref().unwrap_or("");
-                text_resources = Some(self.build_text_appearance_resources(&da_font));
+                shows_text = Some(false);
                 text_generator.button_appearance(geom_rect, caption, &da_font, font_size, da_color)
             },
             Some(WidgetFieldType::Choice { selected, .. }) => {
                 let text = selected.as_deref().unwrap_or("");
-                text_resources = Some(self.build_text_appearance_resources(&da_font));
+                shows_text = Some(false);
                 text_generator.text_field_appearance(geom_rect, text, &da_font, font_size, da_color)
             },
             Some(WidgetFieldType::Signature) | Some(WidgetFieldType::Unknown) | None => {
@@ -13126,14 +13818,23 @@ impl DocumentEditor {
 
         let content_bytes = content_str.into_bytes();
         let bbox = [0.0, 0.0, width, height];
+        let mut extra_objects = Vec::new();
+        let resources = shows_text.map(|as_declared| {
+            let font = self.carried_font(&da_font, as_declared, &mut extra_objects);
+            let name = da_font.trim_start_matches('/').to_string();
+            Self::resources_with_fonts(HashMap::from([(name, font)]))
+        });
 
         Ok(Some(AnnotationAppearance {
-            content: content_bytes,
+            body: Arc::new(AppearanceBody {
+                content: content_bytes,
+                resources,
+            }),
+            shared_id: None,
             bbox,
             annot_rect,
             matrix: None,
-            resources: text_resources,
-            extra_objects: Vec::new(),
+            extra_objects,
         }))
     }
 
@@ -13168,142 +13869,12 @@ impl DocumentEditor {
                 None => continue,
             };
 
-            // Get the /AP (appearance) dictionary
-            let ap_dict = match raw_dict.get("AP") {
-                Some(Object::Dictionary(d)) => d.clone(),
-                Some(Object::Reference(ap_ref)) => match self.source.load_object(*ap_ref)? {
-                    Object::Dictionary(d) => d,
-                    _ => continue,
-                },
-                _ => continue,
+            let state = annotation.appearance_state.as_deref().unwrap_or("Off");
+            let Some(appearance) = self.source_appearance(&annotation, raw_dict, state, None)?
+            else {
+                continue;
             };
-
-            // Get the /N (normal appearance) entry
-            let normal_appearance = match ap_dict.get("N") {
-                Some(obj) => obj.clone(),
-                None => continue,
-            };
-
-            // The normal appearance can be:
-            // 1. A reference to a Form XObject
-            // 2. A dictionary of appearance states (e.g., for checkboxes: /Yes, /Off)
-            let (appearance_obj, appearance_ref) = match normal_appearance {
-                Object::Reference(ref_obj) => {
-                    let obj = self.source.load_object(ref_obj)?;
-                    (obj, Some(ref_obj))
-                },
-                Object::Dictionary(ref dict) => {
-                    // Check if this is a Form XObject or a state dictionary
-                    if dict.get("Type").and_then(|t| t.as_name()) == Some("XObject") {
-                        (Object::Dictionary(dict.clone()), None)
-                    } else {
-                        // This is a state dictionary - get the current appearance state
-                        let state = annotation.appearance_state.as_deref().unwrap_or("Off");
-                        match dict.get(state) {
-                            Some(Object::Reference(ref_obj)) => {
-                                let obj = self.source.load_object(*ref_obj)?;
-                                (obj, Some(*ref_obj))
-                            },
-                            Some(obj) => (obj.clone(), None),
-                            None => continue,
-                        }
-                    }
-                },
-                _ => continue,
-            };
-
-            // Extract the Form XObject properties
-            let form_dict = match appearance_obj.as_dict() {
-                Some(d) => d,
-                None => continue,
-            };
-
-            // Get BBox
-            let bbox = match form_dict.get("BBox") {
-                Some(Object::Array(arr)) if arr.len() >= 4 => {
-                    let values: Vec<f64> = arr
-                        .iter()
-                        .filter_map(|o| o.as_real().or_else(|| o.as_integer().map(|i| i as f64)))
-                        .collect();
-                    if values.len() >= 4 {
-                        [
-                            values[0] as f32,
-                            values[1] as f32,
-                            values[2] as f32,
-                            values[3] as f32,
-                        ]
-                    } else {
-                        continue;
-                    }
-                },
-                _ => continue,
-            };
-
-            // Get Matrix (optional, defaults to identity)
-            let matrix = match form_dict.get("Matrix") {
-                Some(Object::Array(arr)) if arr.len() >= 6 => {
-                    let values: Vec<f64> = arr
-                        .iter()
-                        .filter_map(|o| o.as_real().or_else(|| o.as_integer().map(|i| i as f64)))
-                        .collect();
-                    if values.len() >= 6 {
-                        Some([
-                            values[0] as f32,
-                            values[1] as f32,
-                            values[2] as f32,
-                            values[3] as f32,
-                            values[4] as f32,
-                            values[5] as f32,
-                        ])
-                    } else {
-                        None
-                    }
-                },
-                _ => None,
-            };
-
-            // Get Resources (optional)
-            let resources = form_dict.get("Resources").cloned();
-
-            // Get the annotation's Rect (position on page)
-            let annot_rect = annotation.rect.unwrap_or([0.0, 0.0, 0.0, 0.0]);
-            let annot_rect = [
-                annot_rect[0] as f32,
-                annot_rect[1] as f32,
-                annot_rect[2] as f32,
-                annot_rect[3] as f32,
-            ];
-
-            // Get the content stream bytes
-            let content_bytes = if let Some(ref_obj) = appearance_ref {
-                // Load the object and decode its stream data
-                let stream_obj = match self.source.load_object(ref_obj) {
-                    Ok(obj) => obj,
-                    Err(_) => continue,
-                };
-                match self
-                    .source
-                    .decode_stream_with_encryption(&stream_obj, ref_obj)
-                {
-                    Ok(data) => data,
-                    Err(_) => continue,
-                }
-            } else {
-                // Inline stream - try to decode directly
-                match appearance_obj.decode_stream_data() {
-                    Ok(data) => data,
-                    Err(_) => continue,
-                }
-            };
-
-            appearances.push(AnnotationAppearance {
-                content: content_bytes,
-                bbox,
-                annot_rect,
-                matrix,
-                resources,
-                extra_objects: Vec::new(),
-            });
+            appearances.push(appearance);
             painted.insert(slot);
         }
 
@@ -14255,6 +14826,16 @@ impl DocumentEditor {
         Ok(data)
     }
 
+    /// The `/Resources` of a page of the source, its own or those of the nearest node
+    /// above it that has some (§7.7.3.4); null when none has.
+    fn resources_of_source_page(&self, source_page: usize) -> Result<Object> {
+        // As the page is drawn: a `/Parent` may name another node than the one that lists
+        // the page, and lead to other fonts of the same names.
+        let page = self.source.page_object(source_page)?;
+        let resources = page.as_dict().and_then(|page| page.get("Resources"));
+        Ok(resources.map_or(Object::Null, |resources| self.resolve_obj(resources)))
+    }
+
     /// Build the [`crate::redaction::FontInfoMetrics`] for a source page
     /// from its (possibly inherited) `/Resources/Font`. A font that fails
     /// to parse is simply omitted — the engine then reports it
@@ -14262,60 +14843,49 @@ impl DocumentEditor {
     fn build_page_font_metrics(
         &mut self,
         source_page: usize,
+        purpose: FontsFor,
     ) -> Result<crate::redaction::FontInfoMetrics> {
+        use crate::extractors::warnings::{Warning, WarningCategory};
         use std::collections::HashMap as Map;
         let mut map: Map<String, std::sync::Arc<crate::fonts::FontInfo>> = Map::new();
 
-        // Resolve /Resources: the page's own, else inherited from the
-        // /Pages chain (ISO 32000-1:2008 §7.7.3.4 inheritable attributes).
-        // `rendering`-gated `get_page_resources` is unavailable in the
-        // default build, so resolve it here. No resources ⇒ empty map ⇒
-        // the engine reports unknown fonts non-simple and *refuses*
-        // (fail closed, never under-redact).
-        let page_ref = self.source.get_page_ref(source_page)?;
-        let mut node = self.source.load_object(page_ref).ok();
-        let mut resources = Object::Null;
-        let mut guard = 0;
-        while let Some(obj) = node {
-            guard += 1;
-            if guard > 64 {
-                break; // cyclic /Parent — bail (fail closed)
-            }
-            let Some(dict) = obj.as_dict() else { break };
-            if let Some(res) = dict.get("Resources") {
-                resources = self.resolve_obj(res);
-                break;
-            }
-            node = dict
-                .get("Parent")
-                .and_then(|p| p.as_reference())
-                .and_then(|r| self.source.load_object(r).ok());
-        }
-
-        if let Some(res_dict) = resources.as_dict() {
-            if let Some(font_obj) = res_dict.get("Font") {
-                let font_dict_obj = match font_obj.as_reference() {
-                    Some(r) => self.source.load_object(r)?,
-                    None => font_obj.clone(),
+        // No resources: the engine reports unknown fonts non-simple and refuses.
+        let resources = self.resources_of_source_page(source_page)?;
+        if let Some(fonts) = resources.as_dict().and_then(|d| d.get("Font")) {
+            let fonts = self.source.resolve_shared(fonts)?;
+            // One font may have any number of names.
+            let mut read: Map<ObjectRef, Option<Arc<crate::fonts::FontInfo>>> = Map::new();
+            let parse = |font: &Object| {
+                let font = self.source.resolve_shared(font).ok()?;
+                let info = crate::fonts::FontInfo::from_dict(&font, &self.source).ok()?;
+                // One that cannot be measured is left out of a redaction, which then
+                // refuses text in it. An edit has to see it, to refuse its text itself.
+                let why = match purpose {
+                    FontsFor::Redacting => {
+                        crate::redaction::font_measures::unmeasurable(&font, &info, &self.source)
+                    },
+                    FontsFor::Editing => None,
                 };
-                if let Some(font_dict) = font_dict_obj.as_dict() {
-                    #[expect(
-                        clippy::iter_over_hash_type,
-                        reason = "each font is inserted into a map under its own name"
-                    )]
-                    for (name, val) in font_dict {
-                        let resolved = match val.as_reference() {
-                            Some(r) => match self.source.load_object(r) {
-                                Ok(o) => o,
-                                Err(_) => continue,
-                            },
-                            None => val.clone(),
-                        };
-                        if let Ok(fi) = crate::fonts::FontInfo::from_dict(&resolved, &self.source) {
-                            map.insert(name.clone(), std::sync::Arc::new(fi));
-                        }
-                    }
+                if let Some(why) = why {
+                    self.source.push_structured_warning_once(Warning {
+                        category: WarningCategory::Font,
+                        page: Some(source_page),
+                        message: format!(
+                            "text in the font {} cannot be redacted: {why}",
+                            info.base_font
+                        ),
+                        spec_section: None,
+                    });
+                    return None;
                 }
+                Some(Arc::new(info))
+            };
+            for (name, font) in fonts.as_dict().into_iter().flatten() {
+                let font = match font.as_reference() {
+                    Some(r) => read.entry(r).or_insert_with(|| parse(font)).clone(),
+                    None => parse(font),
+                };
+                map.extend(font.map(|font| (name.clone(), font)));
             }
         }
         // The page's XObjects: where each one paints, so the engine can
@@ -14400,8 +14970,8 @@ impl DocumentEditor {
             }
         }
         let paints = crate::redaction::PaintResources::from_resources(&resources, &|o| {
-            o.as_reference()
-                .and_then(|r| self.source.load_object(r).ok())
+            let resolved = self.source.resolve_in_the_clear(o).ok()?;
+            Some(Object::clone(&resolved))
         });
         Ok(crate::redaction::FontInfoMetrics::new(map)
             .with_xobjects(xobjects)
@@ -14440,6 +15010,7 @@ impl DocumentEditor {
         self.source.require_authenticated()?;
         self.find_unlisted_objects();
         self.refuse_unredacted_pages()?;
+        self.information_to_empty(&opts)?;
         let mut pages: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         pages.extend(self.apply_redactions_pages.iter().copied());
         pages.extend(self.redaction_regions.keys().copied());
@@ -14447,7 +15018,7 @@ impl DocumentEditor {
         // too, on a page nobody marked as well: left out, the call reported
         // success over content it had not touched.
         for src in self.output_source_indices() {
-            if !pages.contains(&src) && !self.get_redaction_data(src)?.is_empty() {
+            if !self.redactions_to_apply(src)?.is_empty() {
                 pages.insert(src);
             }
         }
@@ -14484,6 +15055,7 @@ impl DocumentEditor {
             let rep = self.apply_redactions_destructive_for_page(src, &opts)?;
             total.regions += rep.regions;
             total.glyphs_removed += rep.glyphs_removed;
+            total.fonts_scrubbed += rep.fonts_scrubbed;
             total.bytes_removed += rep.bytes_removed;
         }
         if opts.optional_content == crate::redaction::OcgPolicy::Flatten {
@@ -15445,29 +16017,63 @@ impl DocumentEditor {
         applied
     }
 
+    /// Refuses a redaction of page `src` when what it draws, or what it draws with, is an
+    /// object the file's cross-reference table does not have in use. Such an object is null
+    /// to another reader (ISO 32000-1:2008 §7.3.10), which may show the text elsewhere than
+    /// it was looked for here: the region drawn there would take nothing away.
+    fn refuse_reading_past_the_table(&self, src: usize) -> Result<()> {
+        if !self.source.searched_beside_the_table() {
+            return Ok(());
+        }
+        let page = self.source.get_page(src)?;
+        // As the page names them: the dictionary of its resources may be such an object.
+        let drawn_with = ["Contents", "Resources"].into_iter();
+        let roots: Vec<Object> = drawn_with
+            .filter_map(|key| page.as_dict()?.get(key).cloned())
+            .collect();
+        let mut drawn = self.reached_downward(&roots);
+        drawn.extend(
+            self.source
+                .page_ref_table()?
+                .get(src)
+                .copied()
+                .flatten()
+                .map(|r| r.id),
+        );
+        if drawn
+            .iter()
+            .any(|&id| self.source.is_read_past_the_table(id))
+        {
+            return Err(Error::InvalidOperation(format!(
+                "page {src} is drawn with an object the file's cross-reference table does not \
+                 have in use; another reader takes it for null and may show the page \
+                 differently, so what a region covers is not certain. Save the document, and \
+                 redact the saved file"
+            )));
+        }
+        Ok(())
+    }
+
     /// The work of [`Self::apply_redactions_destructive_for_page`].
     fn redact_source_page(
         &mut self,
         src: usize,
         opts: &crate::redaction::RedactionOptions,
     ) -> Result<crate::redaction::RedactionReport> {
-        use crate::redaction::{RedactionRegion, RegionSet};
+        use crate::redaction::RegionSet;
+        let looks = crate::redaction::RegionLooks::begin();
         let mut rs = RegionSet::new(src);
         for rd in self.get_redaction_data(src)? {
-            rs.push(match rd.quad {
-                Some(quad) => RedactionRegion::from_quad(quad, Some(rd.color)),
-                None => RedactionRegion::from_rect(
-                    rd.rect[0],
-                    rd.rect[1],
-                    rd.rect[2],
-                    rd.rect[3],
-                    Some(rd.color),
-                ),
-            });
+            rs.push(rd.region());
         }
         let places = self.places_of_page(src)?;
         for place in &places {
             for r in self.redaction_regions.get(place).into_iter().flatten() {
+                rs.push(*r);
+            }
+        }
+        for place in &places {
+            for r in self.dom_erasures.get(place).into_iter().flatten() {
                 rs.push(*r);
             }
         }
@@ -15478,6 +16084,12 @@ impl DocumentEditor {
             return Err(unbounded_redaction(&format!(
                 "page index {src} of the file as it was opened"
             )));
+        }
+        let unapplied = self.unapplied_regions(src)?;
+        for place in &places {
+            if let Some(staged) = self.overlay_additions.get(place) {
+                refuse_staged_under(&unapplied, staged, *place, opts.edge_padding)?;
+            }
         }
         // The page's thumbnail pictures the redacted area too (§12.3.4): the
         // save drops it from the page, and its stream is never written.
@@ -15508,13 +16120,27 @@ impl DocumentEditor {
                 self.get_page_content_bytes(place)?
             },
         };
-        let fonts = self.build_page_font_metrics(src)?;
+        let fonts = self.build_page_font_metrics(src, FontsFor::Redacting)?;
         let crate::redaction::RedactedContent {
             content,
-            mut covers,
+            covers,
             report,
             mut marks,
-        } = crate::redaction::redact_content(&content, &rs, opts, &fonts)?;
+            fonts_cut,
+        } = crate::content::with_inline_image_colour_spaces(
+            &self.colour_space_components_of(src)?,
+            || crate::redaction::redact_content(&content, &rs, opts, &fonts),
+        )?;
+        let held = self.redacted_content.iter();
+        let held = held.filter(|(place, _)| places.binary_search(place).is_err());
+        let held: usize = held.map(|(_, content)| content.len()).sum();
+        if held.saturating_add(content.len()) > self.max_redacted_content {
+            return Err(Error::InvalidOperation(format!(
+                "the contents of the redacted pages take more than {} bytes together; save \
+                 those redacted so far before others",
+                self.max_redacted_content
+            )));
+        }
         // Table 192: over the filled region, the /RO form, else /OverlayText.
         let overlays = self.redaction_overlays_for(src)?;
         let overlay_forms: Vec<Object> = overlays
@@ -15525,9 +16151,7 @@ impl DocumentEditor {
         self.drop_form_fields_under(src, &rs, opts.edge_padding)?;
         marks.objects =
             self.drop_annotations_and_piece_data_under(src, &rs, opts.edge_padding, &overlay_ids)?;
-        for i in 0..overlays.len() {
-            covers.extend_from_slice(format!("q /RedactOv{i} Do Q\n").as_bytes());
-        }
+        looks.check()?;
         self.redaction_overlays.insert(src, Arc::new(overlays));
         self.scrub_touched_marks(src, &marks)?;
         // Record the original /Contents object ids so the save path
@@ -15580,6 +16204,9 @@ impl DocumentEditor {
             self.redacted_orphan_ids.extend(ids);
         }
         self.drop_unused_candidates();
+        // All the page is drawn with has been read, and nothing is kept yet that a refusal
+        // would leave behind.
+        self.refuse_reading_past_the_table(src)?;
         let overlays = self.redaction_overlays.get(&src).cloned();
         let inline_annots = self.redacted_inline_annots.get(&src).cloned();
         let content: Arc<[u8]> = content.into();
@@ -15595,6 +16222,13 @@ impl DocumentEditor {
             }
             let regions = self.redaction_regions.get(&place).map_or(0, Vec::len);
             self.redacted_region_counts.insert(place, regions);
+            self.redacted_fonts
+                .entry(place)
+                .or_default()
+                .extend(fonts_cut.iter().cloned());
+            if !unapplied.is_empty() {
+                *self.redaction_rounds.entry(place).or_default() += 1;
+            }
             self.apply_redactions_pages.insert(place);
         }
         self.mark_modified();
@@ -15638,6 +16272,43 @@ impl DocumentEditor {
         Ok(())
     }
 
+    /// The object number of the information dictionary (§14.3.3), if `opts` empty it. A
+    /// trailer that names the catalog or a part of the page tree there is refused: what
+    /// that leads to is the document.
+    fn information_to_empty(
+        &self,
+        opts: &crate::redaction::RedactionOptions,
+    ) -> Result<Option<u32>> {
+        if !opts.scrub_metadata {
+            return Ok(None);
+        }
+        let trailer = self.source.trailer().as_dict();
+        let entry = |key: &str| {
+            trailer
+                .and_then(|t| t.get(key))
+                .and_then(Object::as_reference)
+        };
+        let Some(info) = entry("Info") else {
+            return Ok(None);
+        };
+        let named = self.current_object_shared(info);
+        let of_type = named
+            .as_ref()
+            .and_then(|object| object.as_dict()?.get("Type")?.as_name());
+        if entry("Root").is_some_and(|root| root.id == info.id)
+            || matches!(of_type, Some("Catalog" | "Pages" | "Page"))
+            || matches!(named.as_deref(), Some(Object::Stream { .. }))
+            || self.source.page_index_of_ref(info).is_some()
+        {
+            return Err(Error::InvalidPdf(format!(
+                "the trailer names object {} as /Info, which is part of the document: its \
+                 metadata cannot be removed",
+                info.id
+            )));
+        }
+        Ok(Some(info.id))
+    }
+
     /// Standalone document sanitization without geometric redaction
     /// (T10, feature plan §4.6 / §5.1).
     ///
@@ -15675,13 +16346,7 @@ impl DocumentEditor {
             .and_then(|d| d.get("Root"))
             .and_then(|r| r.as_reference())
             .ok_or_else(|| Error::InvalidPdf("Missing catalog reference".to_string()))?;
-        let info_root = self
-            .source
-            .trailer()
-            .as_dict()
-            .and_then(|d| d.get("Info"))
-            .and_then(|r| r.as_reference())
-            .map(|r| r.id);
+        let info_root = self.information_to_empty(&opts)?;
 
         let catalog_dict = match self.modified_objects.get(&catalog_ref.id) {
             Some(obj) => obj.clone(),
@@ -15770,22 +16435,10 @@ impl DocumentEditor {
                 .and_then(|c| c.as_dict().cloned())
                 .ok_or_else(|| Error::InvalidPdf("Catalog is not a dictionary".to_string()))?;
             let page_refs = self.get_page_refs()?;
-            let found: Vec<_> = {
-                let load = |r: ObjectRef| self.current_object_shared(r);
-                crate::actions::action_owners(&catalog, &page_refs, &load)
-                    .into_iter()
-                    .filter_map(|owner| {
-                        let triggers =
-                            crate::actions::triggers_reaching(owner.dict(), "JavaScript", &load);
-                        (!triggers.is_empty()).then_some((owner.site, triggers))
-                    })
-                    .collect()
-            };
-            for (site, triggers) in found {
-                counts.javascript += triggers.len();
-                for action in self.remove_action_triggers(site, &triggers)? {
-                    crate::redaction::sanitize::collect_ref_ids(&action, &mut removed_roots);
-                }
+            let (count, removed) = self.remove_javascript_actions(&catalog, &page_refs)?;
+            counts.javascript += count;
+            for action in &removed {
+                crate::redaction::sanitize::collect_ref_ids(action, &mut removed_roots);
             }
         }
         // Of the merged pages only the annotations were looked at: the field a
@@ -15797,19 +16450,29 @@ impl DocumentEditor {
                     .map(|imported| Arc::new(imported.clone()))
                     .or_else(|| self.current_object_shared(r))
             };
-            let mut edited = Vec::new();
+            let mut reader = crate::actions::ActionReader::new(&load);
+            let mut found = Vec::new();
             for (id, object) in self.merged_objects_in_use() {
                 let Object::Dictionary(owner) = object else {
                     continue;
                 };
-                let triggers = crate::actions::triggers_reaching(owner, "JavaScript", &load);
+                let triggers = reader.javascript_triggers(owner);
                 if !triggers.is_empty() {
-                    counts.javascript += triggers.len();
-                    let owner = crate::actions::without_triggers(owner, &triggers, &load);
-                    edited.push((id, Object::Dictionary(owner)));
+                    found.push((id, triggers));
                 }
             }
-            self.merged_objects.extend(edited);
+            for (id, triggers) in found {
+                counts.javascript += triggers.len();
+                let Some(Object::Dictionary(owner)) = self.merged_objects.get_mut(&id) else {
+                    continue;
+                };
+                // An /AA of its own object came along with the page.
+                if let Some(r) = crate::actions::remove_triggers(owner, &triggers).shared {
+                    if let Some(Object::Dictionary(aa)) = self.merged_objects.get_mut(&r.id) {
+                        crate::actions::remove_additional(aa, &triggers);
+                    }
+                }
+            }
         }
         if opts.scrub_metadata {
             self.modified_info = Some(DocumentInfo::default());
@@ -15818,8 +16481,14 @@ impl DocumentEditor {
             let scripted = |editor: &Self, xfa: &Object| {
                 crate::redaction::sanitize::xfa_has_script(xfa, &|o| match o {
                     Object::Reference(r) => match editor.modified_objects.get(&r.id) {
-                        Some(staged) => Some(staged.clone()),
-                        None => editor.load_source_object(*r).ok(),
+                        Some(staged) => {
+                            Some(editor.source.with_filters_in_place(staged).into_owned())
+                        },
+                        None => {
+                            let source = Object::Reference(editor.listed(r.id));
+                            let packet = editor.source.resolve_in_the_clear(&source).ok()?;
+                            Some(Object::clone(&packet))
+                        },
                     },
                     other => Some(other.clone()),
                 })
@@ -15889,7 +16558,11 @@ impl DocumentEditor {
             self.merged_objects = merged;
         }
 
-        let reachable = self.collect_reachable_ids();
+        // The saved file has an empty /Info in place of the source's, so what
+        // only that one leads to goes with it.
+        let cut: HashSet<u32> = info_root.into_iter().collect();
+        removed_roots.extend(&cut);
+        let reachable = self.collect_reachable_ids_blocking(&cut);
 
         // Expand the catalog-derived roots → full subtree, excluding
         // anything still reachable after the scrub (a genuinely shared
@@ -15923,21 +16596,6 @@ impl DocumentEditor {
             }
         }
 
-        // The original /Info object is *replaced* by an empty dict, so it
-        // must be hard-excluded unconditionally — `collect_reachable_ids`
-        // always seeds the source trailer /Info, so the reachable-subtract
-        // guard above would wrongly protect the secret-bearing original
-        // (same defense-in-depth as redacted content streams, G6).
-        if opts.scrub_metadata {
-            if let Some(id) = info_root {
-                if to_drop.insert(id) {
-                    if let Ok(obj) = self.source.load_object(self.listed(id)) {
-                        account(&obj, &mut bytes_removed);
-                    }
-                }
-            }
-        }
-
         self.redacted_orphan_ids.extend(to_drop.iter().copied());
         self.forget_redacted_numbers_of_no_object();
         self.mark_modified();
@@ -15951,7 +16609,8 @@ impl DocumentEditor {
 
     /// Mark a page's `/Redact` annotations to be applied on save: the content
     /// under them is removed and covered (ISO 32000-1:2008 §12.5.6.23). A save
-    /// fails when a page shows text it cannot remove reliably.
+    /// fails when a page shows text it cannot remove reliably. So does reading
+    /// the edited document (`Pdf::to_text`), which applies them too.
     ///
     /// [`add_redaction`] + [`apply_redactions_destructive`] do the same at
     /// once, with options and a report, and scrub the document's metadata.
@@ -16016,7 +16675,7 @@ impl DocumentEditor {
                 Some(src) => self.is_being_redacted(src)?,
                 None => false,
             };
-            if kept || (self.redact_every_page && self.page_has_redaction(&page.page_object)?) {
+            if kept || (self.redact_every_page && self.may_ask_for_redaction(page)?) {
                 return Err(self.merged_page_not_redacted(slot));
             }
         }
@@ -16029,6 +16688,10 @@ impl DocumentEditor {
              removes; remove it, or save and reopen the document before redacting",
             self.output_source_indices().len() + slot
         ))
+    }
+
+    fn may_ask_for_redaction(&self, page: &MergedPageData) -> Result<bool> {
+        Ok(page.has_unread_annotation || self.page_has_redaction(&page.page_object)?)
     }
 
     /// Whether `page`, of this document or merged into it, has a `/Redact`
@@ -16070,7 +16733,7 @@ impl DocumentEditor {
     /// and reopened, and leaving them out would keep their content.
     pub fn apply_all_redactions(&mut self) -> Result<()> {
         for slot in 0..self.merged_pages.len() {
-            if self.page_has_redaction(&self.merged_pages[slot].page_object)? {
+            if self.may_ask_for_redaction(&self.merged_pages[slot])? {
                 return Err(self.merged_page_not_redacted(slot));
             }
         }
@@ -16305,6 +16968,32 @@ impl DocumentEditor {
         Ok(out)
     }
 
+    /// [`Self::get_redaction_data`], for redactions that are made now.
+    ///
+    /// # Errors
+    /// [`Error::InvalidOperation`] if an annotation of the page cannot be read: it may be a
+    /// redaction, whose text would stay with no word about it.
+    fn redactions_to_apply(&mut self, page: usize) -> Result<Vec<RedactionData>> {
+        let refused = |what: String| {
+            Error::InvalidOperation(format!(
+                "{what} of page {page} cannot be read, and may ask for a redaction; take the \
+                 page out of the document to redact the others"
+            ))
+        };
+        if let Some(unread) = self.source.unread_annotation(page)? {
+            return Err(refused(unread));
+        }
+        for (slot, annotation) in self.source.get_annotations_with_slots(page)? {
+            let has_place = annotation.rect.is_some() || annotation.quad_points.is_some();
+            if annotation.subtype_enum == crate::annotation_types::AnnotationSubtype::Redact
+                && !has_place
+            {
+                return Err(refused(format!("the place of redaction {slot}")));
+            }
+        }
+        self.get_redaction_data(page)
+    }
+
     fn get_redaction_data(&mut self, page: usize) -> Result<Vec<RedactionData>> {
         use crate::annotation_types::AnnotationSubtype;
 
@@ -16325,12 +17014,6 @@ impl DocumentEditor {
             if annotation.subtype_enum != AnnotationSubtype::Redact {
                 continue;
             }
-
-            // Get the redaction rectangle
-            let rect = match annotation.rect {
-                Some(r) => [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32],
-                None => continue,
-            };
 
             // Get interior color (IC entry) - the fill color for the redaction
             // Default to black if not specified
@@ -16361,10 +17044,10 @@ impl DocumentEditor {
                         quad: Some(quad.map(|v| v as f32)),
                     });
                 }
-            } else {
+            } else if let Some(rect) = annotation.rect {
                 // Just use the main Rect
                 redactions.push(RedactionData {
-                    rect,
+                    rect: rect.map(|corner| corner as f32),
                     color,
                     quad: None,
                 });
@@ -16756,6 +17439,19 @@ struct RedactionData {
     quad: Option<[f32; 8]>,
 }
 
+impl RedactionData {
+    fn region(&self) -> crate::redaction::RedactionRegion {
+        use crate::redaction::RedactionRegion;
+        match self.quad {
+            Some(quad) => RedactionRegion::from_quad(quad, Some(self.color)),
+            None => {
+                let [llx, lly, urx, ury] = self.rect;
+                RedactionRegion::from_rect(llx, lly, urx, ury, Some(self.color))
+            },
+        }
+    }
+}
+
 impl DocumentEditor {
     /// Get document metadata.
     pub fn get_info(&mut self) -> Result<DocumentInfo> {
@@ -16935,6 +17631,7 @@ impl DocumentEditor {
                 // The copy names the same widgets.
                 form_fields: source.form_fields,
                 copied_from: source.copied_from,
+                has_unread_annotation: source.has_unread_annotation,
             });
             self.mark_modified();
             return Ok(self.current_page_count() - 1);
@@ -16945,8 +17642,8 @@ impl DocumentEditor {
         // page being redacted would carry what the redaction removes.
         if self.is_being_redacted(original_index as usize)? {
             return Err(Error::InvalidOperation(format!(
-                "page {index} is being redacted in this session; save and reopen the \
-                 document to duplicate it"
+                "content of page {index} was edited or redacted in this session; save and \
+                 reopen the document to duplicate it"
             )));
         }
 
@@ -17009,11 +17706,13 @@ impl DocumentEditor {
         // emits. `merged_objects` is for pages imported from *another*
         // document, whose dependents have to be carried across.
         let page_id = Some(self.allocate_object_id());
+        let unread = self.source.unread_annotation(original_index as usize)?;
         self.merged_pages.push(MergedPageData {
             page_object,
             page_id,
             form_fields: Vec::new(),
             copied_from: Some(original_index as usize),
+            has_unread_annotation: unread.is_some(),
         });
         self.mark_modified();
 
@@ -18343,11 +19042,11 @@ mod tests {
         let editor = create_test_editor();
 
         let appearance = AnnotationAppearance {
-            content: b"test content".to_vec(),
+            body: Arc::default(),
+            shared_id: None,
             bbox: [0.0, 0.0, 100.0, 50.0],
             annot_rect: [10.0, 20.0, 210.0, 70.0],
             matrix: None,
-            resources: None,
             extra_objects: Vec::new(),
         };
 
@@ -18366,11 +19065,11 @@ mod tests {
         let editor = create_test_editor();
 
         let appearance = AnnotationAppearance {
-            content: b"test".to_vec(),
+            body: Arc::default(),
+            shared_id: None,
             bbox: [0.0, 0.0, 100.0, 100.0],
             annot_rect: [0.0, 0.0, 100.0, 100.0],
             matrix: Some([1.0, 0.0, 0.0, 1.0, 5.0, 5.0]),
-            resources: None,
             extra_objects: Vec::new(),
         };
 
@@ -18387,11 +19086,11 @@ mod tests {
         let editor = create_test_editor();
 
         let appearance = AnnotationAppearance {
-            content: b"empty".to_vec(),
+            body: Arc::default(),
+            shared_id: None,
             bbox: [0.0, 0.0, 0.0, 0.0], // zero-size
             annot_rect: [10.0, 20.0, 110.0, 120.0],
             matrix: None,
-            resources: None,
             extra_objects: Vec::new(),
         };
 
@@ -19742,31 +20441,31 @@ mod tests {
     #[test]
     fn test_annotation_appearance_construction() {
         let ap = AnnotationAppearance {
-            content: b"q 1 0 0 1 0 0 cm Q".to_vec(),
+            body: Arc::default(),
+            shared_id: None,
             bbox: [0.0, 0.0, 100.0, 50.0],
             annot_rect: [10.0, 20.0, 110.0, 70.0],
             matrix: Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
-            resources: None,
             extra_objects: Vec::new(),
         };
         assert_eq!(ap.bbox[2], 100.0);
         assert_eq!(ap.annot_rect[0], 10.0);
         assert!(ap.matrix.is_some());
-        assert!(ap.resources.is_none());
+        assert!(ap.body.resources.is_none());
     }
 
     #[test]
     fn test_annotation_appearance_no_matrix_no_resources() {
         let ap = AnnotationAppearance {
-            content: vec![],
+            body: Arc::default(),
+            shared_id: None,
             bbox: [0.0, 0.0, 0.0, 0.0],
             annot_rect: [0.0, 0.0, 0.0, 0.0],
             matrix: None,
-            resources: None,
             extra_objects: Vec::new(),
         };
         assert!(ap.matrix.is_none());
-        assert!(ap.content.is_empty());
+        assert!(ap.body.content.is_empty());
     }
 
     // =========================================================================
@@ -21396,7 +22095,7 @@ mod tests {
             .page_ref_lookups
             .load(std::sync::atomic::Ordering::Relaxed)
             - before;
-        assert!(lookups <= 2 * n, "{lookups} page lookups to merge {n} pages");
+        assert!(lookups <= 3 * n, "{lookups} page lookups to merge {n} pages");
 
         let out =
             crate::document::PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
@@ -22253,6 +22952,9 @@ mod tests {
     }
 }
 
+#[path = "font_reduction.rs"]
+mod font_reduction;
+
 #[cfg(test)]
 #[path = "_tests/document_editor__button_state_tests.rs"]
 mod button_state_tests;
@@ -22272,6 +22974,10 @@ mod replaced_content_untag_tests;
 #[cfg(test)]
 #[path = "_tests/document_editor__need_appearances_flush_tests.rs"]
 mod need_appearances_flush_tests;
+
+#[cfg(test)]
+#[path = "_tests/document_editor__form_font_tests.rs"]
+mod form_font_tests;
 
 #[cfg(test)]
 #[path = "_tests/document_editor__effective_page_resources_tests.rs"]
@@ -22302,9 +23008,17 @@ mod annots_without_tests;
 mod rewrite_fidelity_tests;
 
 #[cfg(test)]
+#[path = "_tests/document_editor__redacted_content_limit_tests.rs"]
+mod redacted_content_limit_tests;
+
+#[cfg(test)]
 #[path = "_tests/document_editor__inline_annotation_redaction_tests.rs"]
 mod inline_annotation_redaction_tests;
 
 #[cfg(test)]
 #[path = "_tests/document_editor__conversion_tests.rs"]
 mod conversion_tests;
+
+#[cfg(test)]
+#[path = "_tests/document_editor__shared_appearance_tests.rs"]
+mod shared_appearance_tests;

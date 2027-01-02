@@ -347,3 +347,238 @@ fn test_indirect_numbers_inside_function_arrays_are_resolved() {
     assert_eq!(eval_all(&f, &doc, &[1.0]), Some(vec![0.25]), "below the bound of 2");
     assert_eq!(eval_all(&f, &doc, &[3.0]), Some(vec![0.75]), "above it");
 }
+
+fn numbers(count: usize, value: i64) -> Object {
+    Object::Array(vec![Object::Integer(value); count])
+}
+
+fn function(entries: &[(&str, Object)]) -> HashMap<String, Object> {
+    let mut dict = HashMap::from([("Domain".to_string(), domain_of(1))]);
+    dict.extend(entries.iter().map(|(key, v)| (key.to_string(), v.clone())));
+    dict
+}
+
+fn domain_of(inputs: usize) -> Object {
+    Object::Array(vec![[Object::Integer(0), Object::Integer(1)]; inputs].concat())
+}
+
+/// Annex C, Table C.1: a colour has at most 32 components. A function of more
+/// outputs, in whichever way it states them, is refused and said, not computed
+/// for every colour of a shading.
+#[test]
+fn test_a_function_of_more_outputs_than_a_colour_has_is_refused() {
+    let doc = doc();
+    let exponential = |outputs: usize| {
+        Object::Dictionary(function(&[
+            ("FunctionType", Object::Integer(2)),
+            ("C0", numbers(outputs, 0)),
+            ("C1", numbers(outputs, 1)),
+            ("N", Object::Integer(1)),
+        ]))
+    };
+    let sampled = |outputs: usize| Object::Stream {
+        dict: function(&[
+            ("FunctionType", Object::Integer(0)),
+            ("Size", numbers(1, 2)),
+            ("BitsPerSample", Object::Integer(8)),
+            ("Range", domain_of(outputs)),
+        ]),
+        data: [vec![0u8; outputs], vec![255; outputs]].concat().into(),
+    };
+    let array = |members: usize| Object::Array(vec![exponential(1); members]);
+    let stitched = |outputs: usize| {
+        Object::Dictionary(function(&[
+            ("FunctionType", Object::Integer(3)),
+            ("Functions", Object::Array(vec![exponential(outputs)])),
+            ("Bounds", numbers(0, 0)),
+            ("Encode", domain_of(1)),
+        ]))
+    };
+    let evaluate = |f: &Object| eval_pdf_function(f, &doc, &[0.5], &prepare_function(f, &doc));
+    for of in [
+        &exponential as &dyn Fn(usize) -> Object,
+        &sampled,
+        &array,
+        &stitched,
+    ] {
+        let out = evaluate(&of(32)).expect("32 outputs");
+        assert_eq!(out.len(), 32);
+        assert!(out.iter().all(|v| (v - 0.5).abs() < 1e-6), "{out:?}");
+        assert_eq!(evaluate(&of(33)), None);
+    }
+}
+
+/// A stitching function's pieces are bounded too: its arrays are read for
+/// every colour.
+#[test]
+fn test_a_stitching_function_of_too_many_pieces_is_refused() {
+    let doc = doc();
+    let piece = Object::Dictionary(function(&[
+        ("FunctionType", Object::Integer(2)),
+        ("N", Object::Integer(1)),
+    ]));
+    let stitched = |pieces: usize| {
+        Object::Dictionary(function(&[
+            ("FunctionType", Object::Integer(3)),
+            ("Functions", Object::Array(vec![piece.clone(); pieces])),
+            ("Bounds", numbers(pieces - 1, 1)),
+            ("Encode", domain_of(pieces)),
+        ]))
+    };
+    let evaluate = |f: &Object| eval_pdf_function(f, &doc, &[0.5], &prepare_function(f, &doc));
+    assert_eq!(evaluate(&stitched(MAX_STITCHED_FUNCTIONS)), Some(vec![0.5]));
+    assert_eq!(evaluate(&stitched(MAX_STITCHED_FUNCTIONS + 1)), None);
+}
+
+/// What a function and those in it keep prepared is bounded as a whole.
+#[test]
+fn test_a_function_that_holds_too_much_is_refused() {
+    let doc = doc();
+    let sampled = Object::Stream {
+        dict: function(&[
+            ("FunctionType", Object::Integer(0)),
+            ("Size", numbers(1, 2)),
+            ("BitsPerSample", Object::Integer(8)),
+            ("Range", domain_of(1)),
+        ]),
+        data: vec![0, 255].into(),
+    };
+    let stitched = Object::Dictionary(function(&[
+        ("FunctionType", Object::Integer(3)),
+        ("Functions", Object::Array(vec![sampled.clone()])),
+        ("Bounds", numbers(0, 0)),
+        ("Encode", domain_of(1)),
+    ]));
+    let needed = {
+        let room = Room::of(MAX_PREPARED_BYTES);
+        prepare_within(&stitched, &doc, &room);
+        let left = *room.left.lock_or_recover();
+        MAX_PREPARED_BYTES - left
+    };
+    let within = |f: &Object, bytes: usize| {
+        let prepared = prepare_within(f, &doc, &Room::of(bytes));
+        eval_pdf_function(f, &doc, &[1.0], &prepared)
+    };
+    assert_eq!(within(&sampled, 2), Some(vec![1.0]));
+    assert_eq!(within(&sampled, 1), None);
+    assert_eq!(within(&stitched, needed + 2), Some(vec![1.0]));
+    assert_eq!(within(&stitched, needed + 1), None, "no room for the samples of its piece");
+    assert_eq!(within(&stitched, needed - 1), None);
+}
+
+/// Bounds that do not ascend, as a damaged file may have them: the piece is
+/// the first whose bound is past the input.
+#[test]
+fn test_the_piece_of_an_input_is_the_first_that_ends_past_it() {
+    let doc = doc();
+    let constant = |value: i64| {
+        Object::Dictionary(function(&[
+            ("FunctionType", Object::Integer(2)),
+            ("C0", numbers(1, value)),
+            ("C1", numbers(1, value)),
+            ("N", Object::Integer(1)),
+        ]))
+    };
+    let stitched = Object::Dictionary(function(&[
+        ("FunctionType", Object::Integer(3)),
+        ("Functions", Object::Array((0..4).map(constant).collect())),
+        ("Bounds", Object::Array([0.5, 0.25, 0.75].map(Object::Real).to_vec())),
+        ("Encode", domain_of(4)),
+    ]));
+    let prepared = prepare_function(&stitched, &doc);
+    for (x, piece) in [
+        (0.0, 0.0),
+        (0.3, 0.0),
+        (0.5, 2.0),
+        (0.74, 2.0),
+        (0.75, 3.0),
+        (1.0, 3.0),
+    ] {
+        for prepared in [&prepared, &PreparedFunction::Nothing] {
+            assert_eq!(
+                eval_pdf_function(&stitched, &doc, &[x], prepared),
+                Some(vec![piece]),
+                "{x}"
+            );
+        }
+    }
+}
+
+/// The pieces that name one function share what is prepared of it, and a
+/// calculator's program counts with the rest.
+#[test]
+fn test_pieces_that_name_one_function_share_it() {
+    const PIECES: usize = 64;
+    let program = format!("{{ {} }}", "0 add ".repeat(10_000));
+    let body = format!(
+        "<< /FunctionType 4 /Domain [0 1] /Range [0 1] /Length {} >>\nstream\n{program}\nendstream",
+        program.len()
+    );
+    let pdf = format!(
+        "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+         2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n\
+         3 0 obj\n{body}\nendobj\ntrailer\n<< /Size 4 /Root 1 0 R >>\n%%EOF"
+    );
+    let doc = PdfDocument::from_bytes(pdf.into_bytes()).expect("open");
+    let calculator = Object::Reference(crate::object::ObjectRef::new(3, 0));
+    let bounds = (1..PIECES).map(|k| Object::Real(k as f64 / PIECES as f64));
+    let stitched = Object::Dictionary(function(&[
+        ("FunctionType", Object::Integer(3)),
+        ("Functions", Object::Array(vec![calculator.clone(); PIECES])),
+        ("Bounds", Object::Array(bounds.collect())),
+        ("Encode", domain_of(PIECES)),
+    ]));
+    let taken = |f: &Object, points: &[f32]| {
+        let room = Room::of(MAX_PREPARED_BYTES);
+        let prepared = prepare_within(f, &doc, &room);
+        for &x in points {
+            assert!(eval_pdf_function(f, &doc, &[x], &prepared).is_some(), "{x}");
+        }
+        let left = *room.left.lock_or_recover();
+        MAX_PREPARED_BYTES - left
+    };
+    let points: Vec<f32> = (0..PIECES)
+        .map(|k| (k as f32 + 0.5) / PIECES as f32)
+        .collect();
+    let one = taken(&stitched, &points[..1]);
+    assert_eq!(taken(&stitched, &points), one);
+    // The text, and at least as much for its 20,000 instructions.
+    let of_arrays = taken(&stitched, &[]);
+    assert!(one - of_arrays > program.len() + 20_000 * 8, "{one} {of_arrays}");
+
+    let within = |bytes: usize| {
+        let prepared = prepare_within(&stitched, &doc, &Room::of(bytes));
+        eval_pdf_function(&stitched, &doc, &[0.0], &prepared)
+    };
+    assert_eq!(within(one), Some(vec![0.0]));
+    assert_eq!(within(one - 1), None);
+}
+
+/// Every point of a shading evaluates its function: the arrays of a stitching
+/// function of many pieces are not read again for each.
+#[test]
+fn test_the_arrays_of_a_stitching_function_are_read_once() {
+    let doc = doc();
+    let constant = Object::Dictionary(function(&[
+        ("FunctionType", Object::Integer(2)),
+        ("N", Object::Integer(1)),
+    ]));
+    let pieces = MAX_STITCHED_FUNCTIONS;
+    let nested = (1..MAX_FUNCTION_DEPTH - 1).fold(constant.clone(), |inner, _| {
+        let mut functions = vec![Object::Null; pieces - 1];
+        functions.push(inner);
+        Object::Dictionary(function(&[
+            ("FunctionType", Object::Integer(3)),
+            ("Functions", Object::Array(functions)),
+            ("Bounds", numbers(pieces - 1, 0)),
+            ("Encode", domain_of(pieces)),
+        ]))
+    });
+    crate::work::reset();
+    let prepared = prepare_function(&nested, &doc);
+    for _ in 0..3 {
+        assert_eq!(eval_pdf_function(&nested, &doc, &[0.5], &prepared), Some(vec![0.5]));
+    }
+    let levels = MAX_FUNCTION_DEPTH - 2;
+    assert_eq!(crate::work::count(crate::work::Work::StitchingReads), levels);
+}

@@ -304,3 +304,13 @@ fn evaluate_attr() {
     });
     assert_eq!(s, "https://example.com");
 }
+
+/// A declaration of many `attr()` makes no more text than the limit, cut between two
+/// characters.
+#[test]
+fn test_content_of_many_attributes_is_cut_at_the_limit() {
+    let mut content = vec![Content::Str("a".into())];
+    content.resize(101, Content::Attr { name: "x".into() });
+    let text = evaluate_content(&content, &CounterState::new(), |_| Some("é".repeat(1000)));
+    assert!(text == format!("a{}", "é".repeat(MAX_CONTENT_BYTES / 2 - 1)));
+}

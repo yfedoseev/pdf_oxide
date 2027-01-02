@@ -74,12 +74,50 @@ impl QualifiedRule<'_> {
             })
             .as_ref()
     }
+
+    /// The positions of the declarations that count for the conversion: of each property it
+    /// reads, the one that wins within the rule (CSS Cascade 4 §6.1), in order.
+    pub(crate) fn read_declarations(&self) -> &[usize] {
+        let winners = || self.winning_declarations(|name| name.into());
+        self.selector_cache.1.get_or_init(winners)
+    }
+
+    /// As [`Self::read_declarations`], with the names of properties in any case.
+    pub(crate) fn read_declarations_in_any_case(&self) -> &[usize] {
+        let winners = || self.winning_declarations(|name| name.to_ascii_lowercase().into());
+        self.selector_cache.2.get_or_init(winners)
+    }
+
+    fn winning_declarations(
+        &self,
+        property_of: impl for<'n> Fn(&'n str) -> std::borrow::Cow<'n, str>,
+    ) -> Vec<usize> {
+        let mut winners = std::collections::HashMap::new();
+        for (position, declaration) in self.declarations.iter().enumerate() {
+            let property = property_of(&declaration.name);
+            if !super::cascade::is_read_by_conversion(&property) {
+                continue;
+            }
+            let winner = winners.entry(property).or_insert(position);
+            if declaration.important || !self.declarations[*winner].important {
+                *winner = position;
+            }
+        }
+        let mut positions: Vec<usize> = winners.into_values().collect();
+        positions.sort_unstable();
+        positions
+    }
 }
 
-/// A rule's parsed selectors, filled by [`QualifiedRule::selectors`]. It is
-/// derived from the prelude, so it takes no part in comparing rules.
+/// A rule's parsed selectors, filled by [`QualifiedRule::selectors`], and its declarations
+/// that count, by `QualifiedRule::read_declarations`. Both are derived from the rule, so
+/// they take no part in comparing rules.
 #[derive(Clone, Default)]
-pub struct SelectorCache(std::sync::OnceLock<Option<super::selectors::SelectorList>>);
+pub struct SelectorCache(
+    std::sync::OnceLock<Option<super::selectors::SelectorList>>,
+    std::sync::OnceLock<Vec<usize>>,
+    std::sync::OnceLock<Vec<usize>>,
+);
 
 impl PartialEq for SelectorCache {
     fn eq(&self, _: &Self) -> bool {

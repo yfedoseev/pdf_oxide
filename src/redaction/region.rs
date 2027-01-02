@@ -11,7 +11,9 @@
 //! Safety rule (feature plan §4.3 / §9 risk 6): over-redaction is acceptable,
 //! **under-redaction is not**. Every primitive here errs toward "inside".
 
+use crate::error::{Error, Result};
 use crate::geometry::{Point, Rect};
+use std::cell::Cell;
 
 /// Default minimum edge padding, in points — the `0.5pt` floor that keeps an
 /// anti-aliased glyph sliver from surviving at a region boundary
@@ -38,6 +40,15 @@ pub struct RedactionRegion {
     /// Overlay fill colour (DeviceRGB, each component in `0.0..=1.0`).
     /// `None` mirrors an absent `/IC` entry (feature plan §4.2 / Table 192).
     pub fill: Option<[f32; 3]>,
+    /// Along which axis what only touches the region is to stay.
+    spares_beside: Option<Axis>,
+}
+
+/// An axis of the page's user space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Axis {
+    X,
+    Y,
 }
 
 impl RedactionRegion {
@@ -53,6 +64,7 @@ impl RedactionRegion {
             bbox: [x0, y0, x1, y1],
             quad: None,
             fill,
+            spares_beside: None,
         }
     }
 
@@ -71,6 +83,7 @@ impl RedactionRegion {
             bbox: [x0, y0, x1, y1],
             quad: Some(quad),
             fill,
+            spares_beside: None,
         }
     }
 
@@ -87,6 +100,13 @@ impl RedactionRegion {
     /// The bounding box as the canonical [`Rect`] (DRY: reuse geometry).
     pub fn rect(&self) -> Rect {
         Rect::from_points(self.bbox[0], self.bbox[1], self.bbox[2], self.bbox[3])
+    }
+
+    /// The region of a line of text along `line`, beside which other text may stand that is
+    /// to stay: along the line it is not padded, and what only touches it there is outside.
+    pub(crate) fn sparing_beside(mut self, line: Axis) -> Self {
+        self.spares_beside = Some(line);
+        self
     }
 
     /// Effective edge padding, `epsilon = max(min_padding, 0.02 * height)`.
@@ -106,8 +126,15 @@ impl RedactionRegion {
     ///
     /// [`effective_padding`]: RedactionRegion::effective_padding
     pub fn padded_rect(&self, min_padding: f32) -> Rect {
+        /// What the edges of two glyphs side by side differ by in rounding.
+        const EDGE_ROUNDING: f32 = 0.02;
         let e = self.effective_padding(min_padding);
-        Rect::from_points(self.bbox[0] - e, self.bbox[1] - e, self.bbox[2] + e, self.bbox[3] + e)
+        let along = |line: Axis, length: f32| match self.spares_beside {
+            Some(spared) if spared == line => -EDGE_ROUNDING.min(length / 4.0),
+            _ => e,
+        };
+        let (x, y) = (along(Axis::X, self.width()), along(Axis::Y, self.height()));
+        Rect::from_points(self.bbox[0] - x, self.bbox[1] - y, self.bbox[2] + x, self.bbox[3] + y)
     }
 
     /// Whether every number of the region, padded, is finite. One that is not
@@ -214,9 +241,90 @@ impl RegionSet {
 
     /// Whether any region intersects `mark` (conservative padded test).
     pub fn any_intersects(&self, mark: &Rect, min_padding: f32) -> bool {
-        self.regions
-            .iter()
-            .any(|r| r.intersects_rect(mark, min_padding))
+        // Past the limit the redaction is refused: what is removed until then does not count.
+        let Some(regions) = self.looked_at() else {
+            return true;
+        };
+        regions.iter().any(|r| r.intersects_rect(mark, min_padding))
+    }
+
+    /// Whether one of the regions is a line of text, as an edit takes it away.
+    pub(crate) fn has_lines(&self) -> bool {
+        self.regions.iter().any(|r| r.spares_beside.is_some())
+    }
+
+    /// Whether a glyph is in one of the regions: one in `bbox`, of which `on_its_line` is
+    /// the part that no other line of text has anything in. A region that is a line of text
+    /// is held against that part, and any other against all of it.
+    pub(crate) fn any_takes_glyph(
+        &self,
+        bbox: &Rect,
+        on_its_line: &Rect,
+        min_padding: f32,
+    ) -> bool {
+        let Some(regions) = self.looked_at() else {
+            return true;
+        };
+        regions.iter().any(|region| {
+            let glyph = match region.spares_beside {
+                Some(_) => on_its_line,
+                None => bbox,
+            };
+            region.intersects_rect(glyph, min_padding)
+        })
+    }
+
+    /// The regions, for a look at each of them; `None` when the redaction that is going on has
+    /// looked at as many as it may.
+    pub(crate) fn looked_at(&self) -> Option<&[RedactionRegion]> {
+        if let Some(left) = LOOKS_LEFT.get() {
+            let left = left.checked_sub(self.regions.len());
+            LOOKS_LEFT.set(Some(left.unwrap_or(0)));
+            left?;
+        }
+        Some(&self.regions)
+    }
+}
+
+/// The most looks at a region in the redaction of one page: one for each region at each glyph,
+/// path, picture and annotation. A page of 50,000 glyphs may have 20,000 regions.
+const MAX_LOOKS: usize = if cfg!(test) { 1_000_000 } else { 1_000_000_000 };
+
+thread_local! {
+    /// How many more looks the redaction going on here may take; `None` when there is none.
+    static LOOKS_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// While it lives, the looks at regions on this thread are those of one redaction.
+pub(crate) struct RegionLooks {
+    outer: Option<usize>,
+}
+
+impl RegionLooks {
+    pub(crate) fn begin() -> Self {
+        let outer = LOOKS_LEFT.get();
+        LOOKS_LEFT.set(outer.or(Some(MAX_LOOKS)));
+        Self { outer }
+    }
+
+    /// Refuses the redaction when it has looked at more regions than it may.
+    pub(crate) fn check(&self) -> Result<()> {
+        if LOOKS_LEFT.get() != Some(0) {
+            return Ok(());
+        }
+        Err(Error::Unsupported(format!(
+            "the page has too many regions for what is drawn on it: to compare them takes more \
+             than {MAX_LOOKS} steps, so redaction is refused"
+        )))
+    }
+}
+
+impl Drop for RegionLooks {
+    fn drop(&mut self) {
+        // What is redacted within a page counts for it.
+        if self.outer.is_none() {
+            LOOKS_LEFT.set(None);
+        }
     }
 }
 

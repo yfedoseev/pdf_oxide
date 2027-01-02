@@ -87,3 +87,54 @@ fn test_a_line_style_is_the_same_wherever_it_is_read() {
         }
     }
 }
+
+/// The names and components of `cs`, `CS`, `sc`, `SC`, `scn` and `SCN` in `content`.
+fn colours(content: &str) -> Vec<(Option<usize>, usize)> {
+    let of = |op: Operator| match op {
+        Operator::SetFillColorSpace { name } | Operator::SetStrokeColorSpace { name } => {
+            Some((Some(name.len()), 0))
+        },
+        Operator::SetFillColor { components }
+        | Operator::SetStrokeColor { components }
+        | Operator::SetFillColorN { components, .. }
+        | Operator::SetStrokeColorN { components, .. } => Some((None, components.len())),
+        _ => None,
+    };
+    ops(content.as_bytes()).into_iter().filter_map(of).collect()
+}
+
+/// A colour has no more components than a colour space (Annex C), and its space is kept
+/// by a name that is no longer than one is read: both are held in every saved state.
+#[test]
+fn test_a_colour_is_kept_within_the_limits_of_its_space() {
+    let (name, numbers) = ("N".repeat(5_000), "0.5 ".repeat(100));
+    let content =
+        format!("/{name} cs /{name} CS {numbers}sc {numbers}SC {numbers}scn {numbers}SCN ");
+    let (named, set) = ((Some(4_096), 0), (None, 32));
+    let expected = [named, named, set, set, set, set];
+    assert_eq!(colours(&content), expected);
+    assert_eq!(colours(&format!("BT {content}ET")), expected);
+    assert_eq!(colours("/N cs 0.1 0.2 0.3 scn"), [(Some(1), 0), (None, 3)]);
+}
+
+/// A run of signs belongs to the number after it, of which the last says the sign: two
+/// operands for one would shift those of the operator.
+#[test]
+fn test_a_number_with_several_signs_is_one_operand() {
+    for (content, x) in [
+        (&b"--5 20 m"[..], -5.0),
+        (b"-+5 20 m", 5.0),
+        (b"+-5 20 m", -5.0),
+        (b"---5.5 20 m", -5.5),
+    ] {
+        let read = ops(content);
+        assert!(
+            matches!(read[..], [Operator::MoveTo { x: read, y }] if read == x && y == 20.0),
+            "{}: {read:?}",
+            String::from_utf8_lossy(content)
+        );
+    }
+    let moved = ops(b"BT --5 20 Td [(a) --120 (b)] TJ ET");
+    let expected = ops(b"BT -5 20 Td [(a) -120 (b)] TJ ET");
+    assert_eq!(format!("{moved:?}"), format!("{expected:?}"));
+}

@@ -3789,13 +3789,30 @@ pub(super) fn split_rows_by_text_positions(
         } else {
             Vec::new()
         };
-        let has_text_at = |ci: usize, cy: f32| {
-            cell_indices[ci].iter().any(|&idx| {
-                spans.get(idx).is_some_and(|sp| {
-                    line_sized(sp) && (sp.bbox.center().y - cy).abs() < config.row_tolerance
-                })
+        // The line-sized runs of each cell by the height of their centres, each with its
+        // place in the cell: a line's runs are next to one another there.
+        let by_height: Vec<Vec<(f32, usize)>> = cell_indices
+            .iter()
+            .map(|cell| {
+                let mut runs: Vec<(f32, usize)> = cell
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(place, &idx)| Some((place, spans.get(idx)?)))
+                    .filter(|(_, run)| line_sized(run))
+                    .map(|(place, run)| (run.bbox.center().y, place))
+                    .collect();
+                runs.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+                runs
             })
+            .collect();
+        let runs_at = |ci: usize, cy: f32| {
+            let from = by_height[ci].partition_point(|&(y, _)| y - cy <= -config.row_tolerance);
+            by_height[ci][from..]
+                .iter()
+                .take_while(move |&&(y, _)| (y - cy).abs() < config.row_tolerance)
+                .map(|&(_, place)| place)
         };
+        let has_text_at = |ci: usize, cy: f32| runs_at(ci, cy).next().is_some();
         let are_rows = if cell_indices.len() < 2 {
             // One column has no neighbour to leave empty: its lines are rows
             // where it covers them all.
@@ -3839,8 +3856,10 @@ pub(super) fn split_rows_by_text_positions(
             // the boundary there and left room for it, as the rule between
             // two groups of a table set with rules only. A wrapped cell's
             // lines are never parted by a rule struck through its paragraph.
-            let ruled_between =
-                |upper: f32, lower: f32| row_rules.iter().any(|&y| y < upper && y > lower);
+            let ruled_between = |upper: f32, lower: f32| {
+                let above = row_rules.partition_point(|&y| y <= lower);
+                row_rules.get(above).is_some_and(|&y| y < upper)
+            };
             let mut steps: Vec<f32> = top_down
                 .windows(2)
                 .filter(|w| !ruled_between(w[0], w[1]))
@@ -3898,14 +3917,13 @@ pub(super) fn split_rows_by_text_positions(
                     let lines: Vec<Option<(f32, f32, f32, f32, f32)>> = top_down
                         .iter()
                         .map(|&cy| {
-                            let mut runs: Vec<&TextSpan> = col
-                                .iter()
-                                .filter_map(|&idx| spans.get(idx))
-                                .filter(|sp| {
-                                    line_sized(sp)
-                                        && !crate::utils::is_blank(&sp.text)
-                                        && (sp.bbox.center().y - cy).abs() < config.row_tolerance
-                                })
+                            // In the cell's order, which a tie in x keeps.
+                            let mut places: Vec<usize> = runs_at(ci, cy).collect();
+                            places.sort_unstable();
+                            let mut runs: Vec<&TextSpan> = places
+                                .into_iter()
+                                .filter_map(|place| spans.get(col[place]))
+                                .filter(|run| !crate::utils::is_blank(&run.text))
                                 .collect();
                             runs.sort_by(|a, b| crate::utils::safe_float_cmp(a.bbox.x, b.bbox.x));
                             let first = runs.first()?;
@@ -3961,29 +3979,31 @@ pub(super) fn split_rows_by_text_positions(
 
         let num_cols = row.cells.len();
 
-        // Build one new row per Y-cluster.
-        for &cluster_y in &y_clusters {
-            let mut new_row = TableRow::new(row.is_header);
-            for ci in 0..num_cols {
-                // Collect spans in this cell that belong to this Y-cluster.
-                let matching_indices: Vec<usize> = cell_indices[ci]
-                    .iter()
-                    .copied()
-                    .filter(|&idx| {
-                        spans
-                            .get(idx)
-                            .map(|s| {
-                                let sy = s.bbox.center().y;
-                                // Assign span to nearest cluster.
-                                y_clusters
-                                    .iter()
-                                    .min_by_key(|&&cy| ((sy - cy).abs() * 1000.0) as i32)
-                                    .is_some_and(|&nearest| (nearest - cluster_y).abs() < 0.01)
-                            })
-                            .unwrap_or(false)
-                    })
-                    .collect();
+        // Each run goes to the line nearest to it, the upper of two as near: only the two it
+        // stands between can be that.
+        let nearest_line = |y: f32| {
+            let distance = |line: usize| ((y - y_clusters[line]).abs() * 1000.0) as i32;
+            let below = y_clusters.partition_point(|&line| line > y);
+            match below.checked_sub(1) {
+                Some(above) if below == y_clusters.len() || distance(above) <= distance(below) => {
+                    above
+                },
+                _ => below,
+            }
+        };
+        let mut lines: Vec<Vec<Vec<usize>>> = vec![vec![Vec::new(); num_cols]; y_clusters.len()];
+        for (ci, cell) in cell_indices.iter().enumerate().take(num_cols) {
+            for &idx in cell {
+                if let Some(run) = spans.get(idx) {
+                    lines[nearest_line(run.bbox.center().y)][ci].push(idx);
+                }
+            }
+        }
 
+        // Build one new row per line.
+        for line in lines {
+            let mut new_row = TableRow::new(row.is_header);
+            for (ci, matching_indices) in line.into_iter().enumerate() {
                 let cell_text = extract_cell_text(&matching_indices, spans);
                 let mcids: Vec<u32> = matching_indices
                     .iter()
@@ -4222,6 +4242,29 @@ pub(super) fn without_numbering(cell: &TableCell) -> Option<String> {
     Some(rest.trim_start().to_string())
 }
 
+/// The grids of ruled boxes a text may lie in, on the average of a page's texts.
+const MAX_GRIDS_AROUND_A_TEXT: usize = 4;
+
+/// The texts a page's grids may hold together, however few the page has.
+pub(super) const MIN_TEXTS_IN_GRIDS: usize = 20_000;
+
+/// How many of `spans` are centred between the outer boundaries of a grid.
+fn texts_in_grid(spans: &[TextSpan], xs: &[f32], ys: &[f32]) -> usize {
+    let reach = |boundaries: &[f32]| {
+        boundaries
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &b| (lo.min(b), hi.max(b)))
+    };
+    let ((left, right), (bottom, top)) = (reach(xs), reach(ys));
+    spans
+        .iter()
+        .filter(|span| {
+            let (x, y) = drawn_center(span);
+            (left..=right).contains(&x) && (bottom..=top).contains(&y)
+        })
+        .count()
+}
+
 /// Detect tables from intersections of horizontal and vertical edges, then assign text.
 ///
 /// This is the usual lattice-reading pipeline:
@@ -4243,7 +4286,16 @@ pub(super) fn detect_tables_from_intersections(
 
     let mut tables = Vec::new();
     let mut small = Vec::new();
+    // A box ruled inside another is a grid of its own, and its text is in both:
+    // each takes a copy, held until all are done.
+    let mut copies = MIN_TEXTS_IN_GRIDS.max(spans.len().saturating_mul(MAX_GRIDS_AROUND_A_TEXT));
+    let mut left_out = 0usize;
     for (group_cells, group_spanning, xs, ys, num_cols) in &groups {
+        let Some(left) = copies.checked_sub(texts_in_grid(spans, xs, ys)) else {
+            left_out += 1;
+            continue;
+        };
+        copies = left;
         let Some((table_rows, row_cell_span_indices)) = assign_spans_to_intersection_grid_with(
             group_cells,
             group_spanning,
@@ -4265,6 +4317,11 @@ pub(super) fn detect_tables_from_intersections(
             &mut small,
         );
         tables.extend(sub_tables);
+    }
+    if left_out > 0 {
+        crate::extractors::warnings::report_content_skipped(format!(
+            "ruled boxes lie in one another so deep that {left_out} of them are not read as tables"
+        ));
     }
     // A part under the cell minimum is kept where it is a box of the page's
     // rules between the same outer sides as a table kept on the page.

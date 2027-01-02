@@ -214,3 +214,63 @@ fn case_insensitive_attribute_lookup() {
     assert_eq!(inp.attribute("type"), Some("text"));
     assert_eq!(inp.attribute("TYPE"), Some("text"));
 }
+
+/// The positions of 2,000 siblings are counted once, not for each of them again.
+#[test]
+fn test_selectors_by_position_take_linear_time() {
+    const PAIRS: usize = 1000;
+    let d = dom(&format!("<div>{}</div>", "<p>a</p>\n<span>b</span>\n".repeat(PAIRS)));
+    let div = first_element(&d, "div");
+    let is_element = |&k: &NodeId| matches!(d.node(k).kind, NodeKind::Element { .. });
+    let kids: Vec<NodeId> = d
+        .node(div)
+        .children
+        .iter()
+        .copied()
+        .filter(is_element)
+        .collect();
+    assert_eq!(kids.len(), 2 * PAIRS);
+    let matching = |selector: &str| -> Vec<usize> {
+        let css = format!("{selector} {{}}");
+        let sheet = parse_stylesheet(&css).unwrap();
+        let list = match &sheet.rules[0] {
+            Rule::Qualified(q) => parse_selector_list(&q.prelude).unwrap(),
+            _ => unreachable!(),
+        };
+        (0..kids.len())
+            .filter(|&i| match_selector_list(&list, d.element(kids[i]).unwrap()))
+            .collect()
+    };
+    let started = crate::test_clock::thread_cpu();
+    let none: [usize; 0] = [];
+    let odd: Vec<usize> = (0..PAIRS).map(|i| 2 * i + 1).collect();
+    let after_a_span: Vec<usize> = (1..PAIRS).map(|i| 2 * i).collect();
+    assert_eq!(matching(":nth-child(even)"), odd);
+    assert_eq!(matching(":first-child"), [0]);
+    assert_eq!(matching(":last-child"), [2 * PAIRS - 1]);
+    assert_eq!(matching(":nth-last-child(3)"), [2 * PAIRS - 3]);
+    assert_eq!(matching(":only-child"), none);
+    assert_eq!(matching("p:nth-of-type(3)"), [4]);
+    assert_eq!(matching("span:first-of-type"), [1]);
+    assert_eq!(matching("p:last-of-type"), [2 * PAIRS - 2]);
+    assert_eq!(matching("span:nth-last-of-type(2)"), [2 * PAIRS - 3]);
+    assert_eq!(matching(":only-of-type"), none);
+    assert_eq!(matching("span + p"), after_a_span);
+    let took = crate::test_clock::thread_cpu().saturating_sub(started);
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// A node put into the tree after the positions were counted has one of its own.
+#[test]
+fn test_a_node_added_after_the_count_is_its_own_only_sibling() {
+    let mut d = dom("<div><p>a</p><p>b</p></div>");
+    let first = first_element(&d, "p");
+    assert_eq!(d.sibling_info(first).count, 2);
+    let node = d.node(first).clone();
+    d.nodes.push(node);
+    let added = d.sibling_info(d.nodes.len() as NodeId - 1);
+    assert_eq!(
+        (added.index, added.count, added.index_of_type, added.count_of_type),
+        (1, 1, 1, 1)
+    );
+}

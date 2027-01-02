@@ -1196,3 +1196,39 @@ fn test_ink_filter_resolves_indirect_devicen_names_in_nested_form() {
         text
     );
 }
+
+/// The colour space in force is looked at again at every `Q`; its names, which may be any
+/// number, are not copied for that. No more are looked at than a space may have (Annex C).
+#[test]
+fn test_the_inks_of_a_space_are_not_copied_at_every_restore() {
+    let names = format!("/SpotRed {}", "/A ".repeat(50_000));
+    let content = format!("/CS0 cs {} BT /F1 12 Tf 50 50 Td (S) Tj ET", "q Q ".repeat(20_000));
+    let bodies = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << \
+         /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> \
+         /ColorSpace << /CS0 5 0 R >> >> >>"
+            .to_string(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        format!("[/DeviceN [{names}] /DeviceGray << /FunctionType 2 /Domain [0 1] /N 1 >>]"),
+    ];
+    let mut pdf = "%PDF-1.4\n".to_string();
+    let mut table = "0000000000 65535 f \n".to_string();
+    for (index, body) in bodies.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", pdf.len());
+        pdf += &format!("{} 0 obj\n{body}\nendobj\n", index + 1);
+    }
+    let xref = pdf.len();
+    pdf += &format!(
+        "xref\n0 6\n{table}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+    );
+    let doc = PdfDocument::from_bytes(pdf.into_bytes()).expect("parse PDF");
+    let started = std::time::Instant::now();
+    for (ink, expected) in [("SpotRed", ""), ("SpotBlue", "S")] {
+        let inks = HashSet::from([ink.to_string()]);
+        let text = doc.extract_text_filtered(0, HashSet::new(), inks).unwrap();
+        assert_eq!(text.trim_end(), expected, "without {ink}");
+    }
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+}

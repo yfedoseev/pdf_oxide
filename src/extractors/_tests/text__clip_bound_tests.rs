@@ -114,6 +114,7 @@ fn test_a_clip_path_of_more_rectangles_than_are_followed_bounds_nothing() {
     rects(&mut ex, 10_000, 0.0);
     assert!(ex.clip_path_rects.len() <= MAX_TEXT_CLIP_RECTS);
     ex.execute_operator_public(Operator::ClipNonZero).unwrap();
+    ex.execute_operator_public(Operator::EndPath).unwrap();
     // Judged by its box alone, one rectangle.
     let region = ex.state_stack.current().text_clip.clone().expect("a clip");
     assert_eq!(region.len(), 1);
@@ -126,6 +127,7 @@ fn test_nested_clips_of_many_rectangles_stay_within_the_bound() {
     let mut ex = TextExtractor::new();
     rects(&mut ex, MAX_TEXT_CLIP_RECTS, 0.0);
     ex.execute_operator_public(Operator::ClipNonZero).unwrap();
+    ex.execute_operator_public(Operator::EndPath).unwrap();
     let first = ex.state_stack.current().text_clip.clone().expect("a clip");
     assert_eq!(first.len(), MAX_TEXT_CLIP_RECTS);
     // A second clip of rectangles each overlapping many of the first:
@@ -140,7 +142,61 @@ fn test_nested_clips_of_many_rectangles_stay_within_the_bound() {
         .unwrap();
     }
     ex.execute_operator_public(Operator::ClipNonZero).unwrap();
+    ex.execute_operator_public(Operator::EndPath).unwrap();
     let region = ex.state_stack.current().text_clip.clone().expect("a clip");
     assert!(region.len() <= MAX_TEXT_CLIP_RECTS, "{}", region.len());
     assert!(std::sync::Arc::ptr_eq(&region, &first));
+}
+
+/// §8.5.4: the clip is made of the path that the painting operator ends, not of what there was of
+/// it at `W`, and holds from there on.
+#[test]
+fn test_a_clip_is_made_where_its_path_ends() {
+    let area = |x, y, width, height| Operator::Rectangle {
+        x,
+        y,
+        width,
+        height,
+    };
+    let far = Rect::new(100.0, 100.0, 10.0, 10.0);
+    let hides = |ops: &[Operator]| {
+        let mut ex = TextExtractor::new();
+        for op in ops {
+            ex.execute_operator_public(op.clone()).unwrap();
+        }
+        ex.is_clipped(&far)
+    };
+    let (small, large) = (area(10.0, 10.0, 5.0, 5.0), area(0.0, 0.0, 200.0, 200.0));
+    for clip in [Operator::ClipNonZero, Operator::ClipEvenOdd] {
+        assert!(hides(&[small.clone(), clip.clone(), Operator::EndPath]));
+        assert!(!hides(&[small.clone(), clip.clone()]), "before the path ends");
+        assert!(!hides(&[
+            small.clone(),
+            clip.clone(),
+            large.clone(),
+            Operator::EndPath
+        ]));
+        // Without a path there is none yet.
+        assert!(hides(&[
+            clip.clone(),
+            Operator::EndPath,
+            small.clone(),
+            Operator::Fill
+        ]));
+        assert!(!hides(&[
+            small.clone(),
+            Operator::Fill,
+            clip.clone(),
+            Operator::EndPath
+        ]));
+        // One asked for within `q` and `Q` is not asked for after them.
+        assert!(!hides(&[
+            Operator::SaveState,
+            clip,
+            Operator::EndPath,
+            Operator::RestoreState,
+            small.clone(),
+            Operator::Fill
+        ]));
+    }
 }

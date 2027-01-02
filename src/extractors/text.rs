@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::replaced_text::{ReplacedRun, ReplacedText};
 use super::separate_accents::{combining_form, is_over_the_next_letter};
 use super::trailing_spacing::{NotedSpacing, TrailingSpacing};
 use crate::cache::{BoundedEntryCache, MutexExt};
@@ -20,6 +21,7 @@ use crate::fonts::unicode_decode::{DecodePolicy, TextCharIter};
 use crate::fonts::FontInfo;
 use crate::geometry::Rect;
 use crate::layout::text_block::{DEFAULT_ASCENT_EM, DEFAULT_DESCENT_EM};
+use crate::limits::Allowance;
 
 /// The gap, in thousandths of an em, a `TJ` number must leave between two
 /// glyphs of a tracked run, once the tracking is given back, to part words:
@@ -2562,6 +2564,13 @@ fn run_extent(bbox: &Rect, axes: Option<[f32; 4]>) -> Rect {
 #[cfg(test)]
 #[path = "_tests/text__form_replay_probe.rs"]
 pub(crate) mod form_replay_probe;
+#[cfg(test)]
+#[path = "_tests/text__run_reach_tests.rs"]
+mod run_reach_tests;
+
+/// The most bytes of text a page's forms and its property lists' texts add:
+/// either may be written once and named any number of times.
+const MAX_REPEATED_TEXT_BYTES: usize = 256 * 1024 * 1024;
 
 /// A form XObject's spans as the form-span cache keeps them: numbered relative
 /// to the form's entry, so a replay can number them where it is drawn.
@@ -2599,6 +2608,19 @@ pub(crate) struct CachedFormSpans {
 }
 
 impl CachedFormSpans {
+    /// The heap the entry holds, fonts aside: they are shared.
+    pub(crate) fn heap_bytes(entry: &Arc<Self>) -> usize {
+        use std::mem::size_of_val;
+
+        let extras: usize = entry.spacing.iter().map(|r| r.extras.capacity()).sum();
+        crate::document::span_list_bytes(&entry.spans)
+            + extras * std::mem::size_of::<f32>()
+            + size_of_val(entry.spacing.as_slice())
+            + size_of_val(entry.own_bdc.as_slice())
+            + size_of_val(entry.nested.as_slice())
+            + size_of_val(entry.fonts.as_slice())
+    }
+
     fn record(
         spans: &[TextSpan],
         sequence_at_entry: usize,
@@ -2628,6 +2650,31 @@ impl CachedFormSpans {
             nested: Vec::new(),
             fonts: Vec::new(),
             is_read_in_part: false,
+        }
+    }
+}
+
+/// Where a run has glyphs along its line, in text space (see [`TjBuffer::reach`]).
+#[derive(Default)]
+struct Reach {
+    /// The least and the greatest place of its glyphs, where its box is to have them
+    /// rather than end at the pen; the greatest first where the glyphs go back.
+    drawn: Option<(f32, f32)>,
+    /// The same of each glyph the pen went back over, in the order they were drawn.
+    past: Vec<(f32, f32)>,
+}
+
+impl ReplacedRun {
+    fn of(run: &TjBuffer) -> Self {
+        let is_negative = |value: f32| run.wmode == 0 && value < 0.0;
+        let bbox = run.whole_box();
+        let hangs = is_negative(run.effective_font_size);
+        Self {
+            goes_back: hangs != is_negative(run.horizontal_scaling),
+            hangs,
+            bbox: Rect::new(bbox.x, bbox.y, bbox.width, bbox.height),
+            rotation_degrees: run.rotation_degrees,
+            mirrored: run.mirrored,
         }
     }
 }
@@ -2757,11 +2804,10 @@ impl TjBuffer {
         let tail: String = self.unicode[byte_at..].chars().rev().collect();
         // A string of one character reads the same either way and says
         // nothing of the run's direction; the detectors still decide it.
-        // So do right-to-left strings, as pdf.js leaves them to its bidi
-        // pass: the one producer of the tag seen in practice splits each word
-        // between strings and /ActualText pieces in visual order, which no
-        // per-string reversal reads correctly. Where no detector applies,
-        // left-to-right text, the declaration is the only sign there is.
+        // So do right-to-left strings, which are left to the bidi pass: the one producer of
+        // the tag seen in practice splits each word between strings and /ActualText pieces
+        // in visual order, which no per-string reversal reads correctly. Where no detector
+        // applies, left-to-right text, the declaration is the only sign there is.
         if tail.chars().nth(1).is_none()
             || tail
                 .chars()
@@ -2825,6 +2871,150 @@ impl TjBuffer {
                 o
             })
             .collect()
+    }
+
+    /// The box of the run, in the frame it is drawn in, and those of the glyphs the pen
+    /// went back over ([`TextSpan::past_pen`]).
+    fn boxes(&self) -> (Rect, Vec<Rect>) {
+        let reach = self.reach();
+        let past = reach.past.iter();
+        let past = past.map(|&(from, to)| self.box_between(from, to));
+        (self.run_box(&reach), past.collect())
+    }
+
+    /// The box over all glyphs of the run, in the frame it is drawn in.
+    fn whole_box(&self) -> Rect {
+        let reach = self.reach();
+        if reach.past.is_empty() {
+            return self.run_box(&reach);
+        }
+        let (from, to) = reach.drawn.unwrap_or((0.0, self.accumulated_width));
+        let around = (from.min(to), from.max(to));
+        let past = reach.past.iter();
+        let (low, high) =
+            past.fold(around, |over, &(a, b)| (over.0.min(a).min(b), over.1.max(a).max(b)));
+        // A box that goes back begins at its greatest place.
+        if self.wmode == 0 && to < from {
+            return self.box_between(high, low);
+        }
+        self.box_between(low, high)
+    }
+
+    fn run_box(&self, reach: &Reach) -> Rect {
+        if let Some((low, high)) = reach.drawn {
+            return self.box_between(low, high);
+        }
+        let advance = self.accumulated_width * self.user_h_scale;
+        run_box(self.user_pos_x, self.user_pos_y, advance, self.effective_font_size, self.wmode)
+    }
+
+    /// The box of the run from `low` to `high` along its line, in text space. In horizontal
+    /// writing it begins at the first of them, which may be the greater.
+    fn box_between(&self, low: f32, high: f32) -> Rect {
+        let advance = (high - low) * self.user_h_scale;
+        let (x, y) = if self.wmode == 0 {
+            let start = low * self.user_h_scale;
+            let (sin, cos) = self.rotation_degrees.to_radians().sin_cos();
+            (self.user_pos_x + start * cos, self.user_pos_y + start * sin)
+        } else {
+            // The box of vertical writing hangs from its highest glyph, and the pen
+            // goes down the page from the start of the run.
+            (self.user_pos_x, self.user_pos_y + high * self.user_h_scale)
+        };
+        run_box(x, y, advance, self.effective_font_size, self.wmode)
+    }
+
+    /// Where the run has glyphs that are not between its start and the pen: a `TJ` number,
+    /// character spacing or a move may take the pen back over glyphs it had drawn, which
+    /// stay where they are (§9.4.3).
+    ///
+    /// A run that ends by taking the pen back over no more than its last glyph, as some
+    /// producers close each run, ends where the pen does, and blanks are not looked at:
+    /// rows and columns are told apart by where runs end. That glyph, and blanks, are told
+    /// of beside ([`Reach::past`]), for who takes the text away.
+    fn reach(&self) -> Reach {
+        let pen = self.accumulated_width;
+        // The glyphs of vertical writing advance by negative amounts (§9.7.4.3).
+        let forward = if self.wmode == 0 { 1.0 } else { -1.0 };
+        let extras =
+            (self.char_extras.len() == self.char_widths.len()).then_some(&self.char_extras);
+        // A negative font size or scale advances each glyph against the line (§9.4.4).
+        let onward = match extras {
+            Some(extras) => {
+                let own = self.char_widths.iter().zip(extras);
+                let advance: f32 = own.map(|(width, extra)| width - extra).sum();
+                if advance == 0.0 {
+                    forward
+                } else {
+                    advance.signum()
+                }
+            },
+            None => forward,
+        };
+        let goes_back = self.char_widths.iter().any(|w| w * onward < 0.0)
+            || self.moves.iter().any(|&(_, by)| by * onward < 0.0);
+        // A step back over no more than the glyph before it leaves that one an advance
+        // of nothing, or of what rounding makes of it.
+        if !goes_back && !self.char_extras.iter().any(|by| by * onward < 0.0) {
+            return Reach::default();
+        }
+        // Characters are told blank only where each has a width of its own.
+        let tells_blanks = self.unicode.chars().count() == self.char_widths.len();
+        let mut moves = self.moves.iter().peekable();
+        let mut chars = self.unicode.chars();
+        let (mut at, mut is_outside) = (0.0f32, false);
+        let (mut glyphs, mut is_last_outside) = (0usize, false);
+        const NOTHING: (f32, f32) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut drawn, mut past) = (NOTHING, Vec::new());
+        let (mut widest, mut together) = (0.0f32, 0.0f32);
+        let widen = |over: &mut (f32, f32), from: f32, to: f32| {
+            *over = (over.0.min(from.min(to)), over.1.max(from.max(to)));
+        };
+        for (i, width) in self.char_widths.iter().enumerate() {
+            while let Some(&(_, by)) = moves.next_if(|&&(before, _)| before <= i) {
+                at += by;
+            }
+            let end = at
+                + match extras {
+                    Some(extras) => width - extras[i],
+                    None => (width * forward).max(0.0) * forward,
+                };
+            let is_out =
+                |from: f32, to: f32| from.max(to) <= pen.min(0.0) || from.min(to) >= pen.max(0.0);
+            let middle = (at + end) / 2.0;
+            let is_blank = chars.next().is_some_and(char::is_whitespace) && tells_blanks;
+            let is_stepped_over = !is_blank && (at + width - middle) * onward < 0.0;
+            if end != at && (is_stepped_over || is_out(middle, middle)) {
+                // From where it begins, which in vertical writing is its upper edge.
+                let is_downward = self.wmode != 0 && end < at;
+                past.push(if is_downward { (end, at) } else { (at, end) });
+            }
+            if !is_blank {
+                is_outside |= is_last_outside;
+                is_last_outside = is_out(at, end);
+                glyphs += 1;
+                widest = widest.max((end - at).abs());
+                together += (end - at).abs();
+                widen(&mut drawn, at, end);
+            }
+            at += width;
+        }
+        // Glyphs drawn one over the other, as a mark made bold is, take the room of one. The
+        // run is as wide as its pen went, which tells it from text beside it; `past` has
+        // those of them that are for the most part outside of that.
+        let extent = drawn.1 - drawn.0;
+        let is_pile = glyphs > 1 && extent < 1.5 * widest && together > 1.25 * extent;
+        let is_drawn_outside =
+            goes_back && !is_pile && (is_outside || (is_last_outside && glyphs == 1));
+        // The box of a run that goes back begins at its start as well.
+        let is_backward = self.wmode == 0 && onward < 0.0;
+        let drawn = if is_backward {
+            (drawn.1, drawn.0)
+        } else {
+            drawn
+        };
+        let drawn = is_drawn_outside.then_some(drawn);
+        Reach { drawn, past }
     }
 
     /// Turn the one-width-per-glyph entries a composite font's string pushed
@@ -3323,7 +3513,7 @@ struct MarkedContentContext {
     /// ActualText for marked content (PDF Spec Section 14.9.4)
     /// Used to replace extracted text with correct representation
     /// e.g., ligatures (fi, fl, ffi, ffl), decorated glyphs
-    actual_text: Option<String>,
+    actual_text: Option<Arc<str>>,
     /// True once an ActualText replacement has been emitted from this
     /// MC scope. Per ISO 32000-1:2008 §14.9.4 the `/ActualText` of a
     /// marked-content sequence is the replacement for the ENTIRE
@@ -3461,6 +3651,8 @@ pub struct TextExtractor<'doc> {
     /// The rectangles of the current path, in the page's user space, for
     /// the clip a `W` may make of it.
     clip_path_rects: Vec<Rect>,
+    /// See [`TextExtractor::charge_font_names`].
+    font_name_bytes_read: usize,
     /// Whether the current path holds anything but upright rectangles: then
     /// a clip made of it is judged by its bounding box alone.
     clip_path_other: bool,
@@ -3478,6 +3670,9 @@ pub struct TextExtractor<'doc> {
     /// region it can judge, and a clip made of it is not followed.
     clip_path_begun: bool,
     clip_path_unbegun_segment: bool,
+    /// The clip that `W` or `W*` asked for, made of the path that the next painting operator
+    /// ends (§8.5.4): whether it is under the even-odd rule.
+    clip_asked_for: Option<bool>,
     /// Loaded fonts (name -> FontInfo). Arc-wrapped to avoid deep cloning across pages.
     fonts: HashMap<String, Arc<FontInfo>>,
     /// For each form with resources of its own being drawn, innermost last:
@@ -3558,6 +3753,11 @@ pub struct TextExtractor<'doc> {
     /// for other pages; a skip of what the form itself drew first is the same
     /// on every page.
     xobject_skips: Vec<usize>,
+    /// The bytes of text that what the page names again and again, its forms
+    /// and its property lists' texts, may still add.
+    repeated_text: Allowance,
+    /// Whether instructions of a form were left out at the page's limit.
+    is_text_of_forms_cut: bool,
     /// Cached XObject name → ObjectRef mapping for current resources context.
     /// Avoids expensive repeated resolution of the resources/XObject dict chain.
     cached_xobject_refs: HashMap<String, Option<ObjectRef>>,
@@ -3596,6 +3796,8 @@ pub struct TextExtractor<'doc> {
     xobject_depth: u32,
     /// Number of XObjects decoded on this page (for budget limiting)
     xobject_decode_count: u32,
+    /// The decoded bytes of the content of the forms being read.
+    open_form_content: usize,
     /// Configuration for text extraction heuristics
     config: TextExtractionConfig,
     /// Configuration for span merging behavior
@@ -3712,6 +3914,9 @@ pub struct TextExtractor<'doc> {
     /// the whole sequence (§14.9.4), so nested marked content inside it does
     /// not flush it; the scope's own `EMC` does.
     actual_text_run_depth: Option<usize>,
+    /// The glyphs each `/ActualText` of the page stands for, where asked for
+    /// ([`Self::extract_replaced_text`]), which reads characters.
+    replaced_text: Option<Vec<ReplacedText>>,
     /// Sequence counter for TextSpan ordering
     ///
     /// Used as a tie-breaker when sorting spans by Y-coordinate. Ensures
@@ -3940,6 +4145,37 @@ impl<'doc> TextExtractor<'doc> {
         Self::with_config(TextExtractionConfig::default())
     }
 
+    /// Counts the names of `font_dict`, all of which are read each time its fonts are put
+    /// in place: a page may paint a form any number of times.
+    ///
+    /// # Errors
+    /// [`Error::Font`] for a large dictionary once those of the page were read for too long.
+    pub(crate) fn charge_font_names(&mut self, font_dict: &HashMap<String, Object>) -> Result<()> {
+        /// What an entry costs besides its name.
+        const FONT_ENTRY_BYTES: usize = 32;
+        /// What any form may name, however often it is painted: some hundred fonts.
+        const FEW_FONT_NAME_BYTES: usize = 4096;
+        /// The most for the larger dictionaries of a page.
+        const MAX_FONT_NAME_BYTES_READ: usize = 1 << 28;
+        let entries = font_dict.len().saturating_mul(FONT_ENTRY_BYTES);
+        let is_spent = self.font_name_bytes_read > MAX_FONT_NAME_BYTES_READ;
+        if !(is_spent && entries > FEW_FONT_NAME_BYTES) {
+            let names: usize = font_dict.keys().map(String::len).sum();
+            let bytes = names.saturating_add(entries);
+            if bytes <= FEW_FONT_NAME_BYTES {
+                return Ok(());
+            }
+            self.font_name_bytes_read = self.font_name_bytes_read.saturating_add(bytes);
+            if !is_spent {
+                return Ok(());
+            }
+        }
+        Err(crate::error::Error::Font(format!(
+            "the names of the fonts of large resource dictionaries were read for more than \
+             {MAX_FONT_NAME_BYTES_READ} bytes on one page; no more of them are"
+        )))
+    }
+
     /// Create a new text extractor with custom configuration.
     ///
     /// # Arguments
@@ -3960,8 +4196,10 @@ impl<'doc> TextExtractor<'doc> {
         Self {
             state_stack: GraphicsStateStack::new(),
             clip_path_rects: Vec::new(),
+            font_name_bytes_read: 0,
             clip_path_other: false,
             clip_path_begun: false,
+            clip_asked_for: None,
             clip_path_unbegun_segment: false,
             clip_path_bounds: None,
             clip_path_points: Vec::new(),
@@ -3985,6 +4223,8 @@ impl<'doc> TextExtractor<'doc> {
             warned_cap_families: std::collections::HashSet::new(),
             xobject_draw_order: Vec::new(),
             xobject_skips: Vec::new(),
+            repeated_text: Allowance::of(MAX_REPEATED_TEXT_BYTES),
+            is_text_of_forms_cut: false,
             cached_xobject_refs: HashMap::new(),
             xobject_limit_reported: false,
             unresolved_fonts_reported: HashSet::new(),
@@ -3997,6 +4237,7 @@ impl<'doc> TextExtractor<'doc> {
             ext_gstate_fonts: HashMap::new(),
             xobject_depth: 0,
             xobject_decode_count: 0,
+            open_form_content: 0,
             config,
             merging_config: SpanMergingConfig::default(),
             current_mcid: None,
@@ -4006,6 +4247,7 @@ impl<'doc> TextExtractor<'doc> {
             keep_stream_order: false,
             tj_span_buffer: None, // No buffer initially
             actual_text_run_depth: None,
+            replaced_text: None,
             spacing_records: Vec::new(),
             trailing_spacing: HashMap::new(),
             span_sequence_counter: 0, // Initialize sequence counter
@@ -4182,7 +4424,7 @@ impl<'doc> TextExtractor<'doc> {
                 Some(offset) => bdc_base.saturating_add(*offset),
                 None => inherited_bdc,
             };
-            self.spans.push(span);
+            self.keep_span(span);
         }
         self.spacing_records
             .extend(cached.spacing.iter().map(|r| SpacingRecord {
@@ -4712,8 +4954,19 @@ impl<'doc> TextExtractor<'doc> {
             if let Some(font) = font.or_else(|| self.fonts.get(&span.font_name).cloned()) {
                 self.note_span_font(span.sequence, font);
             }
-            self.spans.push(span);
+            self.keep_span(span);
         }
+    }
+
+    /// Adds `span` to the page's. One read from a form's content counts
+    /// against what the page's forms may add; those replayed from the cache
+    /// are bounded with it.
+    fn keep_span(&mut self, span: TextSpan) {
+        if self.xobject_depth > 0 {
+            self.repeated_text
+                .take(std::mem::size_of::<TextSpan>() + span.heap_bytes());
+        }
+        self.spans.push(span);
     }
 
     /// Say that clips were not followed because their path was read from its
@@ -4958,34 +5211,17 @@ impl<'doc> TextExtractor<'doc> {
 
     /// Resolve BDC properties: can be an inline dictionary or a name referencing /Properties resource.
     ///
-    /// Thin delegate to [`crate::optional_content::resolve_bdc_properties`].
+    /// Thin delegate to `crate::optional_content::resolve_bdc_properties_at`.
     /// Passing `self.document` as `Option` lets the inline-dict fast path work
     /// even on a freshly-constructed extractor with no document attached (used
     /// by unit tests).
-    fn resolve_bdc_properties(
+    fn resolve_bdc_properties<'a>(
         &self,
-        properties: &Object,
-    ) -> Option<std::collections::HashMap<String, Object>> {
-        crate::optional_content::resolve_bdc_properties(
-            properties,
-            self.resources.as_deref(),
-            self.document,
-        )
-    }
-
-    /// Resolve a named color space from the /Resources /ColorSpace dictionary.
-    ///
-    /// PDF content streams reference color spaces by name (e.g. `cs /CS1`).
-    /// Device color spaces like "DeviceRGB" are built-in, but Separation and
-    /// DeviceN color spaces live in the page resources:
-    ///
-    /// ```text
-    /// /Resources << /ColorSpace << /CS1 [/Separation /PANTONE_Red /DeviceCMYK ...] >> >>
-    /// ```
-    ///
-    /// Returns the resolved color space array if the name refers to a resource entry.
-    fn resolve_color_space(&self, name: &str) -> Option<Vec<Object>> {
-        self.resolve_color_space_object(name)?.as_array().cloned()
+        properties: &'a Object,
+        resources: Option<&'a Object>,
+    ) -> Option<crate::document::Resolved<'a>> {
+        crate::optional_content::resolve_bdc_properties_at(properties, resources, self.document)
+            .map(|(found, _)| found)
     }
 
     /// The colour space a `cs`/`CS` operand names: a device family (or its
@@ -5055,9 +5291,12 @@ impl<'doc> TextExtractor<'doc> {
                 if let Some(t) = self.cmyk_profile_transforms.get(&key) {
                     return t.clone();
                 }
-                let t =
-                    crate::extractors::images::resolve_icc_profile_from_obj(self.document, &space)
-                        .map(build);
+                let t = crate::extractors::images::resolve_icc_profile_from_obj(
+                    self.document,
+                    &space,
+                    None,
+                )
+                .map(build);
                 self.cmyk_profile_transforms.insert(key, t.clone());
                 t
             });
@@ -5186,9 +5425,9 @@ impl<'doc> TextExtractor<'doc> {
         plan
     }
 
-    /// `name` looked up in the current `/ColorSpace` resources, references
-    /// resolved.
-    fn resolve_color_space_object(&self, name: &str) -> Option<Object> {
+    /// What `read` makes of the colour space that the current `/ColorSpace` resources have
+    /// under `name`, read where it is.
+    fn with_color_space<T>(&self, name: &str, read: impl FnOnce(&Object) -> T) -> Option<T> {
         // Read where they are: the resources and their /ColorSpace
         // dictionary are shared from the object cache, not copied per lookup.
         let resources = self.resources.as_deref()?;
@@ -5210,12 +5449,15 @@ impl<'doc> TextExtractor<'doc> {
         };
         let cs_dict = cs_dict.as_dict()?;
         let cs_obj = cs_dict.get(name)?;
-        let resolved = if let Some(r) = cs_obj.as_reference() {
-            self.document?.load_object(r).ok()?
-        } else {
-            cs_obj.clone()
-        };
-        Some(resolved)
+        match (cs_obj.as_reference(), self.document) {
+            (Some(at), document) => Some(read(&*document?.load_object_shared(at).ok()?)),
+            (None, _) => Some(read(cs_obj)),
+        }
+    }
+
+    /// A copy of the colour space that the current `/ColorSpace` resources have under `name`.
+    fn resolve_color_space_object(&self, name: &str) -> Option<Object> {
+        self.with_color_space(name, Object::clone)
     }
 
     /// Check if a color space name refers to an excluded ink.
@@ -5232,47 +5474,33 @@ impl<'doc> TextExtractor<'doc> {
         if self.excluded_inks.is_empty() {
             return false;
         }
-        if let Some(cs_array) = self.resolve_color_space(name) {
-            if cs_array.len() >= 2 {
-                if let Some(cs_type) = cs_array[0].as_name() {
-                    // §8.6.6.2 / §8.6.6.3: the colorant slot (Separation's
-                    // ink-name, DeviceN's names array) can be an indirect
-                    // reference. Some subsetters share the names list across
-                    // multiple DeviceN spaces, emitting
-                    // `[/DeviceN 4 0 R /DeviceCMYK <attrs>]` where `4 0 R`
-                    // points to the actual names list. Resolve before
-                    // pattern-matching.
-                    let deref = |obj: &Object| -> Object {
-                        match (obj.as_reference(), self.document) {
-                            (Some(r), Some(d)) => d.load_object(r).unwrap_or_else(|_| obj.clone()),
-                            _ => obj.clone(),
-                        }
-                    };
-                    match cs_type {
-                        "Separation" => {
-                            // [/Separation /InkName /AlternateCS /TintTransform]
-                            let name_obj = deref(&cs_array[1]);
-                            if let Some(ink_name) = name_obj.as_name() {
-                                return self.excluded_inks.contains(ink_name);
-                            }
-                        },
-                        "DeviceN" => {
-                            // [/DeviceN <names-array> /AlternateCS /TintTransform <attrs>]
-                            let names_obj = deref(&cs_array[1]);
-                            if let Some(ink_names) = names_obj.as_array() {
-                                return ink_names.iter().any(|obj| {
-                                    obj.as_name()
-                                        .map(|n| self.excluded_inks.contains(n))
-                                        .unwrap_or(false)
-                                });
-                            }
-                        },
-                        _ => {},
-                    }
-                }
+        let is_excluded = |ink: &Object| {
+            ink.as_name()
+                .is_some_and(|ink| self.excluded_inks.contains(ink))
+        };
+        self.with_color_space(name, |space| {
+            let Some([family, inks, ..]) = space.as_array().map(Vec::as_slice) else {
+                return false;
+            };
+            // §7.3.10: the name or names may be an object of their own, which several
+            // spaces share. This is asked at every `Q`, so they are not copied.
+            let of_reference = match (inks.as_reference(), self.document) {
+                (Some(at), Some(document)) => document.load_object_shared(at).ok(),
+                _ => None,
+            };
+            let inks = of_reference.as_deref().unwrap_or(inks);
+            match family.as_name() {
+                Some("Separation") => is_excluded(inks),
+                // No more of them than a space may have (Annex C).
+                Some("DeviceN") => inks.as_array().is_some_and(|inks| {
+                    inks.iter()
+                        .take(crate::limits::MAX_COLOUR_COMPONENTS)
+                        .any(is_excluded)
+                }),
+                _ => false,
             }
-        }
-        false
+        })
+        .unwrap_or(false)
     }
 
     /// Get current ActualText from marked content stack (PDF Spec Section 14.9.4).
@@ -5285,7 +5513,7 @@ impl<'doc> TextExtractor<'doc> {
     /// represented non-standardly, such as ligatures (fi, fl, ffi, ffl) or
     /// decorated glyphs.
     #[cfg(test)]
-    fn get_current_actual_text(&self) -> Option<String> {
+    fn get_current_actual_text(&self) -> Option<Arc<str>> {
         self.peek_current_actual_text().0
     }
 
@@ -5308,7 +5536,7 @@ impl<'doc> TextExtractor<'doc> {
     ///   (no raw glyphs, no replacement). The text matrix advance
     ///   still runs so positioning stays consistent.
     /// - `(None, _)` when no `/ActualText` is active.
-    fn peek_current_actual_text(&self) -> (Option<String>, bool) {
+    fn peek_current_actual_text(&self) -> (Option<Arc<str>>, bool) {
         if let Some(top) = self.mark_inherit_top() {
             return top
                 .and_then(|m| m.actual_text_owner)
@@ -5318,7 +5546,7 @@ impl<'doc> TextExtractor<'doc> {
         }
         for ctx in &self.marked_content_stack {
             if let Some(ref text) = ctx.actual_text {
-                return (Some(text.clone()), ctx.actual_text_emitted);
+                return (Some(Arc::clone(text)), ctx.actual_text_emitted);
             }
         }
         (None, false)
@@ -5327,6 +5555,9 @@ impl<'doc> TextExtractor<'doc> {
     /// Mark the outermost scope's `/ActualText` as emitted. See
     /// [`Self::peek_current_actual_text`].
     fn mark_actual_text_emitted(&mut self) {
+        if let Some(texts) = &mut self.replaced_text {
+            texts.push(ReplacedText::default());
+        }
         self.set_actual_text_emitted(true);
     }
 
@@ -5449,7 +5680,7 @@ impl<'doc> TextExtractor<'doc> {
                 .unwrap_or(0);
 
             let state = self.state_stack.current_mut();
-            state.font_name = Some(font);
+            state.font_name = Some(crate::limits::name_in_state(font));
             state.font_size = size;
             state.text_wmode = new_wmode;
         }
@@ -5768,17 +5999,21 @@ impl<'doc> TextExtractor<'doc> {
         self.share_truetype_cmaps();
     }
 
-    /// The fonts the extractor holds and the ones it names to build, for a
-    /// font set the document caches.
-    pub(crate) fn font_slots(&self) -> Vec<(String, crate::document::FontSlot)> {
-        self.fonts
-            .iter()
-            .map(|(k, v)| (k.clone(), crate::document::FontSlot::Built(Arc::clone(v))))
-            .chain(
-                self.pending_fonts
-                    .iter()
-                    .map(|(k, r)| (k.clone(), crate::document::FontSlot::Named(*r))),
-            )
+    /// The fonts under `names`, those the extractor holds and the ones it names to
+    /// build, for a font set the document caches.
+    pub(crate) fn font_slots(
+        &self,
+        names: Vec<String>,
+    ) -> Vec<(String, crate::document::FontSlot)> {
+        use crate::document::FontSlot;
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let built = self.fonts.get(&name).cloned().map(FontSlot::Built);
+                let slot = built
+                    .or_else(|| self.pending_fonts.get(&name).copied().map(FontSlot::Named))?;
+                Some((name, slot))
+            })
             .collect()
     }
 
@@ -6426,6 +6661,25 @@ impl<'doc> TextExtractor<'doc> {
         !self.excluded_inks.is_empty() || !self.excluded_layers.is_empty()
     }
 
+    /// Run `op`, unless it is a form's and the page's text is at its limit: a
+    /// form may draw itself, moved, before it shows its own text. What the
+    /// form opened around its text is still closed: a hidden layer left open
+    /// would hide the page's own text after it.
+    fn execute_within_limit(&mut self, op: Operator) -> Result<()> {
+        let is_bracket = matches!(
+            op,
+            Operator::BeginMarkedContent { .. }
+                | Operator::BeginMarkedContentDict { .. }
+                | Operator::EndMarkedContent
+                | Operator::SaveState
+                | Operator::RestoreState
+        );
+        if self.xobject_depth > 0 && !is_bracket && self.is_text_of_forms_spent() {
+            return Ok(());
+        }
+        self.execute_operator(op)
+    }
+
     fn run_content_stream(&mut self, content_stream: &[u8]) -> Result<()> {
         // A filtered walk takes the full parser, an unfiltered one the text
         // parser (see `parse_and_execute_text_only`).
@@ -6435,18 +6689,18 @@ impl<'doc> TextExtractor<'doc> {
             // when the stream was read into a list first.
             if !crate::content::parser::may_reach_operator_bound(content_stream.len()) {
                 crate::content::parser::each_operator(content_stream, |op| {
-                    self.execute_operator(op)
+                    self.execute_within_limit(op)
                 })?;
                 return Ok(());
             }
             let operators = crate::content::parser::parse_content_stream(content_stream)?;
             crate::work::add(crate::work::Work::OperatorsCollected, operators.len());
             for op in operators {
-                self.execute_operator(op)?;
+                self.execute_within_limit(op)?;
             }
             Ok(())
         } else {
-            parse_and_execute_text_only(content_stream, |op| self.execute_operator(op))
+            parse_and_execute_text_only(content_stream, |op| self.execute_within_limit(op))
         }
     }
 
@@ -6521,6 +6775,17 @@ impl<'doc> TextExtractor<'doc> {
     pub fn extract_owned(&mut self, content_stream: &[u8]) -> Result<Vec<TextChar>> {
         self.extract_into_self(content_stream)?;
         Ok(std::mem::take(&mut self.chars))
+    }
+
+    /// The glyphs that each `/ActualText` of the content stands for, in the order of their
+    /// text.
+    pub(crate) fn extract_replaced_text(
+        &mut self,
+        content_stream: &[u8],
+    ) -> Result<Vec<ReplacedText>> {
+        self.replaced_text = Some(Vec::new());
+        self.extract_owned(content_stream)?;
+        Ok(self.replaced_text.take().unwrap_or_default())
     }
 
     /// Deduplicate overlapping characters on the same line.
@@ -8129,6 +8394,11 @@ impl<'doc> TextExtractor<'doc> {
     /// the copy lies on glyphs of the whole line. The longer run is kept, and
     /// of two runs of the same glyphs the one drawn first.
     fn drop_runs_drawn_over_glyph_for_glyph(&mut self) {
+        self.drop_runs_drawn_over_within(MAX_OVERDRAWN_GLYPH_STEPS);
+    }
+
+    /// [`Self::drop_runs_drawn_over_glyph_for_glyph`] in at most `most` comparisons.
+    fn drop_runs_drawn_over_within(&mut self, most: usize) {
         if self.spans.len() < 2 {
             return;
         }
@@ -8164,8 +8434,39 @@ impl<'doc> TextExtractor<'doc> {
                 by_band.entry(band(s)).or_default().push(i);
             }
         }
+        // What most pairs are told apart by, side by side: thousands of runs in one place
+        // are compared with each other.
+        struct Looks {
+            left: f32,
+            right: f32,
+            baseline: f32,
+            size: f32,
+            inked: usize,
+            /// A bit for each inked character, which some characters share.
+            characters: u64,
+        }
+        let looks: Vec<Looks> = self
+            .spans
+            .iter()
+            .map(|s| Looks {
+                left: s.bbox.x,
+                right: s.bbox.x + s.bbox.width,
+                baseline: s.bbox.y,
+                size: s.font_size.abs(),
+                inked: s.text.chars().filter(|c| !c.is_whitespace()).count(),
+                characters: s
+                    .text
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .fold(0, |bits, c| bits | 1 << (c as u32 % 64)),
+            })
+            .collect();
+        let steps = std::cell::Cell::new(0usize);
         let mut drop = vec![false; self.spans.len()];
         for (i, b) in self.spans.iter().enumerate() {
+            if steps.get() > most {
+                break;
+            }
             let key = band(b);
             // Alone on its line (no other inked run in its band or the
             // neighbouring ones): nothing can cover it.
@@ -8187,31 +8488,43 @@ impl<'doc> TextExtractor<'doc> {
             let size = b.font_size.abs().max(0.5);
             let tol = 0.15 * size;
             let covered_by = |j: usize| -> bool {
-                let a = &self.spans[j];
+                steps.set(steps.get() + 1);
+                let (a, own) = (&looks[j], &looks[i]);
                 if j == i
+                    || (a.size - size).abs() > 0.05 * size
+                    || (a.baseline - own.baseline).abs() > 0.1 * size
+                    || a.left > own.left + tol
+                    || a.right < own.right - tol
+                    // The longer run stays; of two equal ones, the first drawn.
+                    || a.inked < own.inked
+                    || (a.inked == own.inked && j > i)
+                    || own.characters & !a.characters != 0
                     || drop[j]
-                    || !a.advances_like(b)
-                    || (a.font_size.abs() - size).abs() > 0.05 * size
-                    || (a.bbox.y - b.bbox.y).abs() > 0.1 * size
-                    || a.bbox.x > b.bbox.x + tol
-                    || a.bbox.x + a.bbox.width < b.bbox.x + b.bbox.width - tol
+                    || !self.spans[j].advances_like(b)
                 {
                     return false;
                 }
                 let theirs = glyphs_of(j);
-                let a_inked = theirs.iter().filter(|&&(c, _)| !c.is_whitespace()).count();
-                // The longer run stays; of two equal ones, the first drawn.
-                if a_inked < inked.len() || (a_inked == inked.len() && j > i) {
-                    return false;
-                }
+                // Most often the next glyph is drawn over the next one.
+                let mut next = 0;
                 inked.iter().all(|&(c, x)| {
-                    theirs.iter().enumerate().any(|(k, &(d, y))| {
+                    let is_same = |k: usize| {
+                        let (d, y) = theirs[k];
                         // Within a quarter of the glyph's own advance: a
                         // glyph drawn again lies on itself, while the next
                         // dot of a leader is a whole advance away.
                         let adv = theirs.get(k + 1).map_or(4.0 * tol, |&(_, n)| (n - y).abs());
                         d == c && (x - y).abs() <= tol.min(0.25 * adv)
-                    })
+                    };
+                    let looked_at = std::cell::Cell::new(0);
+                    let same = (next..theirs.len()).chain(0..next).find(|&k| {
+                        looked_at.set(looked_at.get() + 1);
+                        is_same(k)
+                    });
+                    next = same.map_or(0, |k| k + 1);
+                    // Reaching another run's glyphs costs more than comparing one.
+                    steps.set(steps.get() + 8 + looked_at.get());
+                    same.is_some() && steps.get() <= most
                 })
             };
             let found = (key - 1..=key + 1)
@@ -8221,6 +8534,19 @@ impl<'doc> TextExtractor<'doc> {
             if found {
                 drop[i] = true;
             }
+        }
+        if steps.get() > most {
+            crate::extractors::warnings::push_global_warning(
+                crate::extractors::warnings::Warning {
+                    category: crate::extractors::warnings::WarningCategory::Layout,
+                    page: None,
+                    message: format!(
+                        "too many runs of text are drawn in one place: after {most} comparisons, \
+                         runs drawn over others of the same glyphs are kept"
+                    ),
+                    spec_section: None,
+                },
+            );
         }
         if drop.iter().any(|&d| d) {
             let mut k = 0;
@@ -8314,61 +8640,22 @@ impl<'doc> TextExtractor<'doc> {
     /// positions. Both passes surface as distinct spans; without this
     /// filter the downstream merge pass concatenates them.
     ///
-    /// Keyed by lowercased text + rounded (x, y) bucket to make the
-    /// lookup O(1) without quadratic bbox comparisons on large pages.
-    /// The actual overlap check falls through to a real IoU on collision.
-    ///
-    /// One flat map keyed by (text hash, cell) holds indices into the kept
-    /// spans; a hit compares the text itself, so a hash collision cannot
-    /// merge two different labels. The key is integers, hashed by a
-    /// multiply-mix rather than SipHash, and the text is hashed from its
-    /// bytes with no lowercased copy: the nested per-text maps and a String
-    /// per span were about 3.5 % of span extraction.
+    /// Boxes overlap that heavily only when they are of about one size and stand
+    /// at about one place, so a span is compared with those of its text whose
+    /// size and centre are near its own ([`OverlapCell`]). The text is compared
+    /// itself: two labels are not taken for one by their hash.
     fn dedup_stroke_fill_overlap(&mut self) {
+        use super::overlap::{hash_ignoring_ascii_case, overlap_share, OverlapCell};
+        use crate::fonts::int_hash::IntHashBuilder;
         use std::collections::HashMap;
-        use std::hash::{BuildHasherDefault, Hasher};
-
-        /// Multiply-mix hasher for a key of integers.
-        #[derive(Default)]
-        struct MixHasher(u64);
-        impl Hasher for MixHasher {
-            fn finish(&self) -> u64 {
-                self.0
-            }
-            fn write(&mut self, bytes: &[u8]) {
-                for &b in bytes {
-                    self.write_u64(u64::from(b));
-                }
-            }
-            fn write_u64(&mut self, n: u64) {
-                self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-            }
-            fn write_i32(&mut self, n: i32) {
-                self.write_u64(u64::from(n as u32));
-            }
-        }
-        /// FNV-1a over the ASCII-lowercased bytes, matching the equality the
-        /// map stands for (`eq_ignore_ascii_case`).
-        fn fold_hash(text: &str) -> u64 {
-            text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-                (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3)
-            })
-        }
 
         if self.spans.len() < 2 {
             return;
         }
         let old_len = self.spans.len();
         let spans = std::mem::take(&mut self.spans);
-        // Bucket each text key into a coarse (cx,cy) grid instead of one flat
-        // Vec (O(k²) when a short label repeats N times). The IoU ≥ 0.7 test is
-        // unchanged: a partner with that overlap is within ≈0.176·width, so it
-        // falls in this cell or a neighbour — querying the 3×3 neighbourhood
-        // finds every match the full scan would. Only runs for text ≥ 2 chars
-        // (shorter candidates rely on downstream positional dedup).
-        const CELL: f32 = 16.0;
-        let mut seen: HashMap<(u64, i32, i32), Vec<usize>, BuildHasherDefault<MixHasher>> =
-            HashMap::default();
+        let hasher = IntHashBuilder::default();
+        let mut seen: HashMap<(u64, OverlapCell), Vec<usize>, IntHashBuilder> = HashMap::default();
         let mut kept: Vec<TextSpan> = Vec::with_capacity(old_len);
         let mut skipped = 0usize;
         for span in spans {
@@ -8377,7 +8664,7 @@ impl<'doc> TextExtractor<'doc> {
                 kept.push(span);
                 continue;
             }
-            let text_hash = fold_hash(trimmed);
+            let text_hash = hash_ignoring_ascii_case(&hasher, trimmed);
             // Compare where runs sit on the page, not their run-frame boxes:
             // §9.4.4 turns a run's advance and height with its text matrix, so
             // a quarter-turned run is tall and one line wide, and two
@@ -8390,52 +8677,25 @@ impl<'doc> TextExtractor<'doc> {
                 b
             };
             let b = drawn(&span);
-            let cx = ((b.x + b.width * 0.5) / CELL).floor() as i32;
-            let cy = ((b.y + b.height * 0.5) / CELL).floor() as i32;
-            let mut is_dup = false;
-            // Saturating bounds: a span with an extreme/out-of-page bbox can
-            // push cx/cy to the i32 limits, where `cx + 1` would overflow in
-            // an overflow-checked build (observed on a real paper).
-            'outer: for gx in cx.saturating_sub(1)..=cx.saturating_add(1) {
-                for gy in cy.saturating_sub(1)..=cy.saturating_add(1) {
-                    let Some(others) = seen.get(&(text_hash, gx, gy)) else {
-                        continue;
-                    };
-                    for &k in others {
-                        let earlier = &kept[k];
-                        if !earlier.text.trim().eq_ignore_ascii_case(trimmed)
-                            || earlier.rotation_degrees != span.rotation_degrees
-                        {
-                            continue;
-                        }
-                        let other = &drawn(earlier);
-                        // IoU — intersection over union. >= 0.7 means the
-                        // two bboxes are almost the same rectangle, which is
-                        // what stroke+fill produces.
-                        let ix1 = b.x.max(other.x);
-                        let iy1 = b.y.max(other.y);
-                        let ix2 = (b.x + b.width).min(other.x + other.width);
-                        let iy2 = (b.y + b.height).min(other.y + other.height);
-                        if ix2 <= ix1 || iy2 <= iy1 {
-                            continue;
-                        }
-                        let inter = (ix2 - ix1) * (iy2 - iy1);
-                        let area_a = b.width * b.height;
-                        let area_b = other.width * other.height;
-                        let union = area_a + area_b - inter;
-                        if union > 0.0 && inter / union >= 0.7 {
-                            is_dup = true;
-                            break 'outer;
-                        }
-                    }
-                }
-            }
+            let rotation = span.rotation_degrees;
+            let Some(cell) = OverlapCell::of(&b, rotation) else {
+                // An empty box overlaps nothing.
+                kept.push(span);
+                continue;
+            };
+            let is_dup = OverlapCell::near(&b, rotation)
+                .filter_map(|near| seen.get(&(text_hash, near)))
+                .flatten()
+                .any(|&k| {
+                    let earlier = &kept[k];
+                    earlier.text.trim().eq_ignore_ascii_case(trimmed)
+                        && earlier.rotation_degrees == rotation
+                        && overlap_share(&b, &drawn(earlier)) >= OverlapCell::SHARE
+                });
             if is_dup {
                 skipped += 1;
             } else {
-                seen.entry((text_hash, cx, cy))
-                    .or_default()
-                    .push(kept.len());
+                seen.entry((text_hash, cell)).or_default().push(kept.len());
                 kept.push(span);
             }
         }
@@ -9575,6 +9835,7 @@ impl<'doc> TextExtractor<'doc> {
                 // A replacement keeps its mark through the join: its
                 // characters still stand for no glyph each.
                 current.replacement_text |= span.replacement_text;
+                current.past_pen.extend_from_slice(&span.past_pen);
                 // Where both parts were drawn, kept before the box joins
                 // them on one row (see `TextSpan::drawn_parts`).
                 current.join_drawn(&span);
@@ -10538,6 +10799,8 @@ impl<'doc> TextExtractor<'doc> {
             Operator::RestoreState => {
                 self.flush_tj_span_buffer()?;
                 self.state_stack.restore();
+                // A clip that no path was given for is not one of the state outside.
+                self.clip_asked_for = None;
                 // The font object saved with the restored state. A `Q` the
                 // floor refuses, or one of a level past the stack's bound,
                 // restores no state, and the font stays as it is.
@@ -11466,7 +11729,9 @@ impl<'doc> TextExtractor<'doc> {
                 let mut is_excluded_layer = false;
                 let mut pagination_by_position = false;
 
-                if let Some(props_dict) = self.resolve_bdc_properties(&properties) {
+                let resources = self.resources.clone();
+                let found = self.resolve_bdc_properties(&properties, resources.as_deref());
+                if let Some(props_dict) = found.as_deref().and_then(Object::as_dict) {
                     if let Some(mcid_obj) = props_dict.get("MCID") {
                         if let Some(mcid) = mcid_obj.as_integer() {
                             // A content id is a non-negative integer below
@@ -11505,8 +11770,11 @@ impl<'doc> TextExtractor<'doc> {
                     }
 
                     if let Some(actual_text_obj) = props_dict.get("ActualText") {
-                        if let Some(text_bytes) = actual_text_obj.as_string() {
-                            actual_text = Some(Self::decode_pdf_text_string(text_bytes));
+                        if let Some(text) = actual_text_obj
+                            .as_string()
+                            .and_then(|bytes| self.property_text(bytes))
+                        {
+                            actual_text = Some(Arc::from(text));
                             log::debug!("Marked content has ActualText: {:?}", actual_text);
                             // Record that this MCID's in-stream
                             // /ActualText is the authoritative
@@ -11520,21 +11788,24 @@ impl<'doc> TextExtractor<'doc> {
                     }
 
                     if let Some(expansion_obj) = props_dict.get("E") {
-                        if let Some(text_bytes) = expansion_obj.as_string() {
-                            expansion = Some(Self::decode_pdf_text_string(text_bytes));
+                        if let Some(text) = expansion_obj
+                            .as_string()
+                            .and_then(|bytes| self.property_text(bytes))
+                        {
+                            expansion = Some(text);
                             log::debug!("Marked content has expansion /E: {:?}", expansion);
                         }
                     }
 
                     if tag == "Artifact" {
-                        artifact_type = Self::parse_artifact_type(&props_dict);
+                        artifact_type = Self::parse_artifact_type(props_dict);
                         if artifact_type == Some(ArtifactType::Pagination(PaginationSubtype::Other))
-                            && Self::pagination_names_no_role(&props_dict)
+                            && Self::pagination_names_no_role(props_dict)
                         {
                             // The artifact's declared extent places the
                             // whole of it; without one, each run is placed
                             // where it is drawn.
-                            match (Self::artifact_bbox(&props_dict), self.pagination_page_box) {
+                            match (Self::artifact_bbox(props_dict), self.pagination_page_box) {
                                 (Some(extent), Some((page, rotate))) => {
                                     if let Some(role) =
                                         Self::pagination_role_at(&extent, &page, rotate)
@@ -11762,9 +12033,7 @@ impl<'doc> TextExtractor<'doc> {
             // Closing a subpath adds no point: after `re` it changes nothing.
             Operator::ClosePath => {},
             Operator::ClipNonZero | Operator::ClipEvenOdd => {
-                let even_odd = matches!(op, Operator::ClipEvenOdd);
-                self.flush_tj_span_buffer()?;
-                self.apply_clip_path(even_odd);
+                self.clip_asked_for = Some(matches!(op, Operator::ClipEvenOdd));
             },
             Operator::Stroke
             | Operator::Fill
@@ -11775,6 +12044,12 @@ impl<'doc> TextExtractor<'doc> {
             | Operator::FillStrokeEvenOdd
             | Operator::CloseFillStrokeEvenOdd
             | Operator::EndPath => {
+                // One without a path leaves the clip to the next, as where it is drawn.
+                let has_path = self.clip_path_other || !self.clip_path_rects.is_empty();
+                if let Some(even_odd) = self.clip_asked_for.take_if(|_| has_path) {
+                    self.flush_tj_span_buffer()?;
+                    self.apply_clip_path(even_odd);
+                }
                 self.clip_path_rects.clear();
                 self.clip_path_other = false;
                 self.clip_path_bounds = None;
@@ -12056,6 +12331,9 @@ impl<'doc> TextExtractor<'doc> {
     /// legibility judgement, it is a statement that nothing is there.
     const MIN_LEGIBLE_FONT_SIZE_PT: f32 = 0.01;
 
+    /// The most bytes of one `TJ` whose characters are kept one by one.
+    const MAX_TRACKED_TJ_BYTES: usize = 65_536;
+
     /// How many fonts the `TJ` pre-pass memo keeps before it is emptied.
     const TJ_PREPASS_MEMO_FONTS: usize = 64;
 
@@ -12077,7 +12355,7 @@ impl<'doc> TextExtractor<'doc> {
         let (current_at, already_emitted) = self.peek_current_actual_text();
         if let Some(actual_text) = current_at {
             // The replacement still to be opened at the array's first glyph.
-            let mut unopened: Option<String> = None;
+            let mut unopened: Option<Arc<str>> = None;
             if !already_emitted {
                 log::debug!(
                     "TJ operator: emitting MC-scope ActualText '{}' (replacing {} elements)",
@@ -12094,7 +12372,7 @@ impl<'doc> TextExtractor<'doc> {
                     // operators. It was flushed at once, before the array
                     // advanced, as a span of zero width.
                     self.flush_tj_span_buffer()?;
-                    unopened = Some(actual_text.clone());
+                    unopened = Some(Arc::clone(&actual_text));
                 }
             }
             // Character mode lays the replacement over the run the
@@ -12117,7 +12395,7 @@ impl<'doc> TextExtractor<'doc> {
                         if let Some(text) = unopened.take() {
                             self.open_actual_text_run(&text);
                         }
-                        let w = self.advance_position_for_string(s)?;
+                        let w = self.advance_over_replaced(s)?;
                         self.widen_actual_text_run(w);
                     },
                 }
@@ -12127,6 +12405,7 @@ impl<'doc> TextExtractor<'doc> {
             if let Some(text) = unopened.take() {
                 self.open_actual_text_run(&text);
             }
+            self.note_replaced_text_opens();
             if emit_chars {
                 let after = self.state_stack.current().text_matrix;
                 self.push_actual_text_chars(&actual_text, before, after);
@@ -12333,6 +12612,8 @@ impl<'doc> TextExtractor<'doc> {
                                 if !self.is_content_suppressed() {
                                     self.chars.push(space_char);
                                 }
+                                // More numbers widen the same gap.
+                                after_a_space = true;
                             }
 
                             // Route through advance_text_matrix so the
@@ -12368,7 +12649,7 @@ impl<'doc> TextExtractor<'doc> {
                 // that fired on the first Tj. Advance positioning so
                 // any later, OUTER-scope show-text lands correctly,
                 // but emit nothing.
-                let w = self.advance_position_for_string(text)?;
+                let w = self.advance_over_replaced(text)?;
                 self.widen_actual_text_run(w);
             } else {
                 log::debug!("Tj operator: emitting MC-scope ActualText '{}'", actual_text);
@@ -12403,7 +12684,7 @@ impl<'doc> TextExtractor<'doc> {
                     // ones `text` draws. Advance over those glyphs and
                     // lay the replacement's characters over their run.
                     let before = self.state_stack.current().text_matrix;
-                    self.advance_position_for_string(text)?;
+                    self.advance_over_replaced(text)?;
                     let after = self.state_stack.current().text_matrix;
                     self.push_actual_text_chars(&actual_text, before, after);
                 }
@@ -13305,6 +13586,14 @@ impl<'doc> TextExtractor<'doc> {
     }
 
     fn report_resource_cap(&mut self, which: &str, limit: u32) {
+        self.report_incomplete(format!(
+            "{which} limit of {limit} reached; form XObjects past it were not read, so this \
+             page's text is incomplete"
+        ));
+    }
+
+    /// Says `message`, unless another limit of the page was said before.
+    fn report_incomplete(&mut self, message: String) {
         crate::extractors::warnings::note_content_left_unread();
         if self.xobject_limit_reported {
             return;
@@ -13317,16 +13606,56 @@ impl<'doc> TextExtractor<'doc> {
         let warning = crate::extractors::warnings::Warning {
             category: crate::extractors::warnings::WarningCategory::OperatorCapExceeded,
             page,
-            message: format!(
-                "{which} limit of {limit} reached; form XObjects past it were not read, so \
-                 this page's text is incomplete"
-            ),
+            message,
             spec_section: Some("Annex C"),
         };
         match self.document {
             Some(doc) => doc.push_structured_warning(warning),
             None => crate::extractors::warnings::push_global_warning(warning),
         }
+    }
+
+    /// Whether the page holds as many pieces of text as one content stream may
+    /// have operators, or its forms as many bytes as they may; says so. Forms
+    /// read past that add no more: one of a million pieces, or with one of a
+    /// million characters, may be drawn hundreds of times.
+    fn is_text_of_forms_spent(&mut self) -> bool {
+        let limit = crate::content::parser::effective_max_operators();
+        if self.spans.len() + self.chars.len() >= limit {
+            self.report_resource_cap("text piece", u32::try_from(limit).unwrap_or(u32::MAX));
+            self.is_text_of_forms_cut = true;
+        } else if self.repeated_text.is_spent() {
+            self.report_repeated_text_spent();
+            self.is_text_of_forms_cut = true;
+        }
+        self.is_text_of_forms_cut
+    }
+
+    fn report_repeated_text_spent(&mut self) {
+        self.report_incomplete(format!(
+            "the page's form XObjects and replacement texts hold more than \
+             {MAX_REPEATED_TEXT_BYTES} bytes of text; those past them were not read, so this \
+             page's text is incomplete"
+        ));
+    }
+
+    /// The text string `bytes` of a property list, which any number of the
+    /// page's sequences may name; `None` once they have taken their share.
+    fn property_text(&mut self, bytes: &[u8]) -> Option<String> {
+        // Its characters are kept as a span's text and widths, or each alone.
+        let per_character = if self.extract_spans {
+            1 + std::mem::size_of::<f32>()
+        } else {
+            std::mem::size_of::<TextChar>()
+        };
+        if !self
+            .repeated_text
+            .take(bytes.len().saturating_mul(per_character))
+        {
+            self.report_repeated_text_spent();
+            return None;
+        }
+        Some(Self::decode_pdf_text_string(bytes))
     }
 
     /// Run a `Do` (§8.8). While glyphs are recorded, a form character mode
@@ -13345,6 +13674,10 @@ impl<'doc> TextExtractor<'doc> {
         }
         if self.xobject_decode_count >= Self::MAX_XOBJECT_DECODES {
             self.report_resource_cap("XObject decode count", Self::MAX_XOBJECT_DECODES);
+            self.xobject_skips.push(0);
+            return Ok(());
+        }
+        if self.is_text_of_forms_spent() {
             self.xobject_skips.push(0);
             return Ok(());
         }
@@ -13577,6 +13910,12 @@ impl<'doc> TextExtractor<'doc> {
                         },
                     }
                 };
+                let open_form_content = self.open_form_content.saturating_add(stream_data.len());
+                if open_form_content > crate::limits::MAX_OPEN_FORM_CONTENT {
+                    crate::extractors::warnings::note_content_left_unread();
+                    crate::limits::report_open_form_content();
+                    return Ok(());
+                }
                 let unread_at_entry = crate::extractors::warnings::content_left_unread();
                 doc.note_if_read_in_part(xobject_ref);
 
@@ -13838,7 +14177,10 @@ impl<'doc> TextExtractor<'doc> {
                 let mcid_before_form = self.current_mcid;
 
                 self.xobject_depth += 1;
+                let outer_content =
+                    std::mem::replace(&mut self.open_form_content, open_form_content);
                 let parse_result = self.run_content_stream(&stream_data);
+                self.open_form_content = outer_content;
                 // A run the form left open in its text object is the form's
                 // (§8.10.1: the form's content stream is a self-contained
                 // unit): emit it while the form's clip, marked-content scope
@@ -13987,6 +14329,7 @@ impl<'doc> TextExtractor<'doc> {
                         && crate::extractors::warnings::warnings_raised() == warnings_at_entry);
                 if has_own_resources
                     && self.extract_spans
+                    && !self.is_text_of_forms_cut
                     && recordable_under_filters
                     && self.resource_failures == failures_before_form
                     && self.xobject_skips[skips_at_entry..]
@@ -14127,9 +14470,7 @@ impl<'doc> TextExtractor<'doc> {
         }
 
         buffer.trim_taken_back_trailing_spacing();
-        // Use accumulated width from advance_position_for_string calls
-        // Convert from text space to user space using pre-computed horizontal scale
-        let total_width = buffer.accumulated_width * buffer.user_h_scale;
+        let (run_box, past_pen) = buffer.boxes();
 
         // Use pre-computed values from buffer creation (avoids
         // matrix multiply + sqrt + HashMap lookup + transform_point per flush)
@@ -14207,16 +14548,9 @@ impl<'doc> TextExtractor<'doc> {
         let span = TextSpan {
             provenance: None,
             text,
-            bbox: {
-                let mut b = run_box(
-                    buffer.user_pos_x,
-                    buffer.user_pos_y,
-                    total_width,
-                    effective_font_size,
-                    buffer.wmode,
-                );
-                b.y += hanging_shift;
-                b
+            bbox: Rect {
+                y: run_box.y + hanging_shift,
+                ..run_box
             },
             font_name: font_name_span,
             font_size: effective_font_size,
@@ -14248,6 +14582,7 @@ impl<'doc> TextExtractor<'doc> {
                 cw
             },
             char_x_offsets: drawn_x,
+            past_pen,
             heading_level: None,
             rotation_degrees: buffer.rotation_degrees,
             bidi_settled,
@@ -14323,7 +14658,14 @@ impl<'doc> TextExtractor<'doc> {
             self.current_mcid,
             self.cached_current_font.clone(),
         );
+        // Only the other mode reads the characters, and of an array longer than
+        // this it reads none: it is taken as this mode takes it. Each byte of
+        // the array is a record of its own.
+        let mut tracks_characters = self.word_boundary_mode == WordBoundaryMode::Primary;
         let mut _element_count = 0;
+        // Whether what the array has given so far ends in a space: a gap of
+        // several numbers, or one after a space, is one word gap.
+        let mut after_a_space = false;
         // A space span put in for an offset, by index, with the character
         // before it: taken out again when the next string opens with a
         // character that continues that one's cluster (see below).
@@ -14340,7 +14682,14 @@ impl<'doc> TextExtractor<'doc> {
                 TextElement::String(s) => {
                     // Collect character-level data before processing buffer
                     // Extract individual characters with their properties
-                    if let Some(ref name) = font_name {
+                    if tracks_characters
+                        && self.tj_character_array.len().saturating_add(s.len())
+                            > Self::MAX_TRACKED_TJ_BYTES
+                    {
+                        self.tj_character_array.clear();
+                        tracks_characters = false;
+                    }
+                    if let Some(name) = font_name.as_ref().filter(|_| tracks_characters) {
                         if let Some(font) = self.fonts.get(name) {
                             // The detector works on Unicode, so it records the
                             // code's character rather than the code.
@@ -14503,15 +14852,10 @@ impl<'doc> TextExtractor<'doc> {
                         // Check if buffer ends with space BEFORE flushing
                         // This prevents double spaces when TJ processor inserts space
                         // AND span merging would insert space at the same boundary.
-                        let buffer_ends_with_space = !buffer.unicode.is_empty()
-                            && buffer
-                                .unicode
-                                .chars()
-                                .next_back()
-                                .map(|c| c.is_whitespace())
-                                .unwrap_or(false);
-
                         let buffer_last = buffer.unicode.chars().next_back();
+                        let ends_with_space =
+                            buffer_last.map_or(after_a_space, char::is_whitespace);
+                        after_a_space = ends_with_space;
                         let buffer_base =
                             crate::text::script_class::base_before_last(&buffer.unicode);
                         // Flush buffer before space
@@ -14543,10 +14887,17 @@ impl<'doc> TextExtractor<'doc> {
                         // before punctuation (a contents line's leader dots)
                         // it is a gap and keeps its space.
                         let placing = buffer_last.is_none() && self.pen_stands_behind_drawn_text();
-                        if !buffer_ends_with_space && !next_element_starts_with_space {
+                        if buffer_last.is_none() {
+                            // One more number of the same gap.
+                            if let Some((_, _, _, gap_em)) = offset_space.as_mut() {
+                                *gap_em -= along_line / 1000.0;
+                            }
+                        }
+                        if !ends_with_space && !next_element_starts_with_space {
                             // Insert space character as separate span
                             let before = self.spans.len();
                             self.insert_space_as_span()?;
+                            after_a_space = true;
                             if placing && self.spans.len() == before + 1 {
                                 placing_space = Some(before);
                             }
@@ -14575,6 +14926,11 @@ impl<'doc> TextExtractor<'doc> {
                     } else if self.offset_leaves_the_run(&buffer, *offset) {
                         // The next string is placed as a `Tm` or `Td` there
                         // would place it, and is a run of its own.
+                        after_a_space = buffer
+                            .unicode
+                            .chars()
+                            .next_back()
+                            .map_or(after_a_space, char::is_whitespace);
                         self.flush_tj_buffer(buffer)?;
                         self.advance_position_for_offset(*offset)?;
                         buffer = TjBuffer::new(
@@ -14927,6 +15283,7 @@ impl<'doc> TextExtractor<'doc> {
             wmode: state.text_wmode,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: if state.font_size > 0.0 {
                 state.text_rise / state.font_size
             } else {
@@ -15938,6 +16295,7 @@ impl<'doc> TextExtractor<'doc> {
             wmode: state.text_wmode,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: if state.font_size > 0.0 {
                 state.text_rise / state.font_size
             } else {
@@ -16263,6 +16621,52 @@ impl<'doc> TextExtractor<'doc> {
             .map(|i| i + 1);
     }
 
+    /// Advance the pen over a string that an `/ActualText` stands for, and note where
+    /// its glyphs are if that is asked for. Returns the advance.
+    fn advance_over_replaced(&mut self, string: &[u8]) -> Result<f32> {
+        self.note_replaced_text_opens();
+        let run = self.run_at_pen_if_replaced();
+        let advance = self.advance_position_for_string(string)?;
+        let text = self
+            .replaced_text
+            .as_mut()
+            .and_then(|texts| texts.last_mut());
+        if let (Some(mut run), Some(text), false) = (run, text, string.is_empty()) {
+            run.accumulated_width = advance;
+            text.add(ReplacedRun::of(&run));
+        }
+        Ok(advance)
+    }
+
+    /// An empty run at the pen, if it is asked where the glyphs of replaced text are.
+    fn run_at_pen_if_replaced(&self) -> Option<TjBuffer> {
+        self.replaced_text.as_ref()?;
+        let state = self.state_stack.current();
+        Some(TjBuffer::new(state, None, self.cached_current_font.clone()))
+    }
+
+    /// Note that the text that stands for the current sequence is read at the pen, unless
+    /// it was read before.
+    fn note_replaced_text_opens(&mut self) {
+        let is_open = |text: &ReplacedText| text.opened.is_some();
+        if self
+            .replaced_text
+            .as_ref()
+            .and_then(|texts| texts.last())
+            .is_none_or(is_open)
+        {
+            return;
+        }
+        let run = self.run_at_pen_if_replaced();
+        if let Some(text) = self
+            .replaced_text
+            .as_mut()
+            .and_then(|texts| texts.last_mut())
+        {
+            text.opened = run.as_ref().map(ReplacedRun::of);
+        }
+    }
+
     /// Widen the open `/ActualText` run by a string's advance `w`, and by
     /// the `TJ` moves held since its last string, which a drawn glyph now
     /// follows (§9.4.3).
@@ -16293,9 +16697,7 @@ impl<'doc> TextExtractor<'doc> {
         if let Some(mut buffer) = self.tj_span_buffer.take() {
             if !buffer.is_empty() {
                 buffer.trim_taken_back_trailing_spacing();
-                // Use accumulated width from advance_position_for_string calls
-                // Convert from text space to user space using pre-computed horizontal scale
-                let total_width = buffer.accumulated_width * buffer.user_h_scale;
+                let (run_box, past_pen) = buffer.boxes();
 
                 // Use pre-computed values from buffer creation (avoids
                 // matrix multiply + sqrt + HashMap lookup per flush)
@@ -16375,16 +16777,9 @@ impl<'doc> TextExtractor<'doc> {
                 let span = TextSpan {
                     provenance: None,
                     text,
-                    bbox: {
-                        let mut b = run_box(
-                            buffer.user_pos_x,
-                            buffer.user_pos_y,
-                            total_width,
-                            effective_font_size,
-                            buffer.wmode,
-                        );
-                        b.y += hanging_shift;
-                        b
+                    bbox: Rect {
+                        y: run_box.y + hanging_shift,
+                        ..run_box
                     },
                     font_name: font_name_buf,
                     font_size: effective_font_size,
@@ -16416,6 +16811,7 @@ impl<'doc> TextExtractor<'doc> {
                         cw
                     },
                     char_x_offsets: drawn_x,
+                    past_pen,
                     heading_level: None,
                     rotation_degrees: buffer.rotation_degrees,
                     bidi_settled,
@@ -17276,8 +17672,10 @@ fn cut_span_at(
         x += w;
     }
     let run_end = span.bbox.x + span.bbox.width;
+    let drawn_by = span.past_pen_of(&starts);
     let piece = |from: usize, to: usize, trim: Option<f32>| {
         let mut p = span.clone();
+        p.past_pen = crate::model::text::of_glyphs(&drawn_by, from..to);
         p.text = chars[from..to].iter().collect();
         p.char_widths = span.char_widths[from..to].to_vec();
         // Each piece keeps the origins of its own glyphs.
@@ -17613,6 +18011,10 @@ impl GlyphPoints {
     }
 }
 
+/// The most comparisons that finding the runs drawn over others takes on a page. Only runs
+/// of one place are compared, so a page of text takes a few for each run.
+const MAX_OVERDRAWN_GLYPH_STEPS: usize = 400_000_000;
+
 /// Work counter for the spread-run cut: the pages the pass looked at.
 #[cfg(test)]
 #[path = "_tests/text__spread_cut_probe.rs"]
@@ -17666,14 +18068,19 @@ fn white_space_between_clipped_runs(spans: &[TextSpan]) -> Vec<bool> {
     let blank = |s: &TextSpan| s.text.trim().is_empty();
     let mut out = vec![false; spans.len()];
     let mut clipped_before = false;
-    for (i, span) in spans.iter().enumerate() {
+    for (span, is_hidden) in spans.iter().zip(&mut out) {
         if !blank(span) {
             clipped_before = span.clipped;
-        } else if clipped_before {
-            out[i] = spans[i + 1..]
-                .iter()
-                .find(|s| !blank(s))
-                .is_some_and(|s| s.clipped);
+        } else {
+            *is_hidden = clipped_before;
+        }
+    }
+    let mut clipped_after = false;
+    for (span, is_hidden) in spans.iter().zip(&mut out).rev() {
+        if !blank(span) {
+            clipped_after = span.clipped;
+        } else {
+            *is_hidden &= clipped_after;
         }
     }
     out
@@ -17838,7 +18245,7 @@ fn test_marked_content_context_with_actual_text() {
         artifact_type: None,
         tag: "Span".to_string(),
         is_artifact: false,
-        actual_text: Some("fi".to_string()), // Ligature expansion
+        actual_text: Some("fi".into()), // Ligature expansion
         expansion: None,
         is_excluded_layer: false,
         actual_text_emitted: false,
@@ -17846,7 +18253,7 @@ fn test_marked_content_context_with_actual_text() {
         bdc_seq: 0,
     };
 
-    assert_eq!(ctx.actual_text, Some("fi".to_string()));
+    assert_eq!(ctx.actual_text.as_deref(), Some("fi"));
     assert!(!ctx.is_artifact);
 }
 
@@ -17877,7 +18284,7 @@ fn test_marked_content_context_artifact_with_actual_text() {
         tag: "Artifact".to_string(),
         is_artifact: true,
         artifact_type: Some(ArtifactType::Pagination(PaginationSubtype::Header)),
-        actual_text: Some("Header text".to_string()),
+        actual_text: Some("Header text".into()),
         expansion: None,
         is_excluded_layer: false,
         actual_text_emitted: false,
@@ -17886,7 +18293,7 @@ fn test_marked_content_context_artifact_with_actual_text() {
     };
 
     assert!(ctx.is_artifact);
-    assert_eq!(ctx.actual_text, Some("Header text".to_string()));
+    assert_eq!(ctx.actual_text.as_deref(), Some("Header text"));
 }
 
 #[test]
@@ -17900,7 +18307,7 @@ fn test_get_current_actual_text_finds_first() {
         artifact_type: None,
         tag: "Span".to_string(),
         is_artifact: false,
-        actual_text: Some("outer text".to_string()),
+        actual_text: Some("outer text".into()),
         expansion: None,
         is_excluded_layer: false,
         actual_text_emitted: false,
@@ -17913,7 +18320,7 @@ fn test_get_current_actual_text_finds_first() {
         artifact_type: None,
         tag: "Span".to_string(),
         is_artifact: false,
-        actual_text: Some("inner text".to_string()),
+        actual_text: Some("inner text".into()),
         expansion: None,
         is_excluded_layer: false,
         actual_text_emitted: false,
@@ -17923,7 +18330,7 @@ fn test_get_current_actual_text_finds_first() {
 
     // The outer replacement stands for the inner sequence too (§14.9.4).
     let result = extractor.get_current_actual_text();
-    assert_eq!(result, Some("outer text".to_string()));
+    assert_eq!(result.as_deref(), Some("outer text"));
 }
 
 #[test]
@@ -17937,7 +18344,7 @@ fn test_get_current_actual_text_skips_none() {
         artifact_type: None,
         tag: "Span".to_string(),
         is_artifact: false,
-        actual_text: Some("replacement text".to_string()),
+        actual_text: Some("replacement text".into()),
         expansion: None,
         is_excluded_layer: false,
         actual_text_emitted: false,
@@ -17961,7 +18368,7 @@ fn test_get_current_actual_text_skips_none() {
 
     // Should find the ActualText from outer context
     let result = extractor.get_current_actual_text();
-    assert_eq!(result, Some("replacement text".to_string()));
+    assert_eq!(result.as_deref(), Some("replacement text"));
 }
 
 #[test]

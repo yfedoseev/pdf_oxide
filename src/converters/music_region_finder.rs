@@ -61,26 +61,25 @@ pub(crate) fn is_music_font_name(font_name: &str) -> bool {
 /// expand each cluster by 25 pt top/bottom to capture noteheads,
 /// stems, slurs above and below the staff, and union overlapping
 /// clusters into "music systems".
+///
+/// The regions go up the page, no two at one height.
 pub(crate) fn find_music_regions(doc: &PdfDocument, page_idx: usize) -> Vec<Rect> {
     // Signal 1: any span on the page using a music-notation font?
     // `span.font_name` is the PDF resource id (e.g. "TT0"); resolve
-    // through `page_font_face_lookups` to the actual BaseFont before
+    // through the page's fonts to the actual BaseFont before
     // checking. Without this step the music-font allowlist never
     // matches because resource ids look nothing like font names.
     let spans = match doc.visible_spans_in_rows(page_idx) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
-    let lookups = doc.page_font_face_lookups().unwrap_or_default();
-    let page_lookup = lookups.get(page_idx);
-    let resolve = |resource_id: &str| -> String {
-        page_lookup
-            .and_then(|m| m.get(resource_id).cloned())
-            .unwrap_or_else(|| resource_id.to_string())
-    };
+    let faces = doc.font_faces_of_page(page_idx);
     let has_music_font = spans
         .iter()
-        .any(|s| is_music_font_name(&resolve(&s.font_name)));
+        .map(|s| s.font_name.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .any(|name| is_music_font_name(faces.get(name).map_or(name, String::as_str)));
     if !has_music_font {
         return Vec::new();
     }
@@ -198,6 +197,13 @@ pub(crate) fn find_music_regions(doc: &PdfDocument, page_idx: usize) -> Vec<Rect
     merged
 }
 
+/// Whether `point` lies in one of `regions`, as [`find_music_regions`] gives them:
+/// only the last that begins at or below it can hold it.
+pub(crate) fn in_music_region(regions: &[Rect], point: &crate::geometry::Point) -> bool {
+    let begun = regions.partition_point(|region| region.y <= point.y);
+    begun > 0 && regions[begun - 1].contains_point(point)
+}
+
 /// Rasterise the music regions found on `page_idx` at 150 DPI as
 /// PNG bytes. Returns each region paired with its PDF user-space
 /// bbox `(x_pdf, y_pdf, w, h)` so callers can convert to
@@ -220,26 +226,18 @@ pub(crate) fn rasterize_music_regions(
         return Vec::new();
     }
 
-    // Re-open the source bytes as a mutable doc — `render_page`
-    // takes `&mut PdfDocument` because rendering mutates internal
-    // caches. Same pattern as the form-xobject rasterizer.
-    // A second document over the same bytes or file, shared, not copied.
-    if doc.source_len() == 0 {
-        return Vec::new();
-    }
-    let doc_mut = match doc.reopen() {
-        Ok(d) => d,
-        Err(_) => return Vec::new(),
-    };
     let dpi: u32 = 150;
     let opts = RenderOptions {
         dpi,
         format: RFmt::Png,
         ..Default::default()
     };
-    let full = match render_page(&doc_mut, page_idx, &opts) {
+    let full = match render_page(doc, page_idx, &opts) {
         Ok(i) => i,
-        Err(_) => return Vec::new(),
+        Err(error) => {
+            super::office_export::report_undrawn(doc, page_idx, &error);
+            return Vec::new();
+        },
     };
     let full_img = match image::load_from_memory(&full.data) {
         Ok(i) => i,

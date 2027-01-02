@@ -288,3 +288,23 @@ fn test_many_headers_inside_an_unterminated_string_are_read_once() {
         crate::test_clock::thread_cpu().saturating_sub(started)
     );
 }
+
+/// An element with very many attributes is read in time that grows with their
+/// number, not with its square.
+#[test]
+fn test_very_many_attributes_are_read_once() {
+    let many: String = (0..60_000).map(|i| format!(" a{i}=\"\"")).collect();
+    let started = crate::test_clock::thread_cpu();
+    let xfdf = format!(
+        "<xfdf><fields><field{many} name=\"last\"><value>x</value></field></fields></xfdf>"
+    );
+    assert_eq!(
+        read_xfdf(xfdf.as_bytes()).expect("xfdf"),
+        [FdfEntry {
+            name: "last".into(),
+            value: FdfValue::Text("x".into())
+        }]
+    );
+    let taken = crate::test_clock::thread_cpu().saturating_sub(started);
+    assert!(taken < std::time::Duration::from_secs(5), "{taken:?}");
+}

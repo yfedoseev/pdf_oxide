@@ -15,7 +15,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::options::RedactionOptions;
@@ -81,18 +81,18 @@ fn as_owned_dict(
     resolve: &impl Fn(u32) -> Option<Object>,
     roots: &mut Vec<u32>,
 ) -> Option<HashMap<String, Object>> {
-    match obj {
-        Object::Dictionary(d) => Some(d.clone()),
-        Object::Stream { dict, .. } => Some(dict.clone()),
-        Object::Reference(r) => {
-            roots.push(r.id);
-            match resolve(r.id) {
-                Some(Object::Dictionary(d)) => Some(d),
-                Some(Object::Stream { dict, .. }) => Some(dict),
-                _ => None,
-            }
-        },
-        _ => None,
+    let mut found = obj.clone();
+    let mut seen = HashSet::new();
+    loop {
+        match found {
+            Object::Dictionary(dict) | Object::Stream { dict, .. } => return Some(dict),
+            // An object may be a reference to another (§7.3.10).
+            Object::Reference(r) if seen.insert(r.id) => {
+                roots.push(r.id);
+                found = resolve(r.id)?;
+            },
+            _ => return None,
+        }
     }
 }
 
@@ -105,10 +105,9 @@ fn as_owned_dict(
 ///   `/Names/Renditions` and `/Names/AlternatePresentations`
 ///
 /// `/Names` is re-emitted inline with the scrubbed sub-entries removed;
-/// if it ends up empty it is dropped entirely. `resolve` dereferences an
-/// indirect `/Names` (or returns `None` if unavailable — then `/Names`
-/// is conservatively left untouched and only the directly-removable
-/// catalog keys are scrubbed).
+/// if it ends up empty it is dropped entirely, and so is one that is no
+/// dictionary or that `resolve`, which dereferences an indirect `/Names`,
+/// has no object for: what it may hold cannot be told.
 pub fn sanitize_catalog(
     catalog: &HashMap<String, Object>,
     opts: &RedactionOptions,
@@ -178,6 +177,8 @@ pub fn sanitize_catalog(
             } else {
                 out.insert("Names".to_string(), Object::Dictionary(names));
             }
+        } else {
+            out.remove("Names");
         }
     }
 

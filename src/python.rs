@@ -421,10 +421,10 @@ impl PyPdfDocument {
             return Ok(reread);
         }
         let _rereading = Rereading::by_this_thread(&self.rereading);
-        let mut document = RustPdfDocument::from_bytes(editor.snapshot_bytes()?)?;
+        let mut document = RustPdfDocument::from_bytes(editor.bytes_to_read()?)?;
         // Read with the options the caller chose (strict mode), not the
         // defaults a fresh open would give it.
-        document.set_parser_options(self.inner.parser_options());
+        document.read_as(&self.inner);
         // The regions erased from reads belong to the reader, not to the
         // edited bytes (the editor writes only a cover over them): they are
         // laid again on the rebuilt document from the editor's own record,

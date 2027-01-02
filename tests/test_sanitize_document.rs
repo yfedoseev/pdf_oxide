@@ -119,3 +119,42 @@ fn sanitize_document_all_toggles_off_is_noop_and_valid() {
         .unwrap_or_default()
         .contains("PUBLIC BODY TEXT"));
 }
+
+/// A trailer whose `/Info` names the catalog, a page or what is on one: what that leads
+/// to is the document, so nothing is taken out as its metadata.
+#[test]
+fn test_an_information_dictionary_that_is_the_document_is_refused() {
+    let file = |info: u32| {
+        format!(
+            "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+             2 0 obj\n<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>\nendobj\n\
+             3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n\
+             4 0 obj\n<< /Title (A title) >>\nendobj\n\
+             5 0 obj\n<< /Length 3 >>\nstream\nq Q\nendstream\nendobj\n\
+             6 0 obj\n<< /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 5 0 R >>\nendobj\n\
+             trailer\n<< /Root 1 0 R /Info {info} 0 R >>\n%%EOF\n"
+        )
+        .into_bytes()
+    };
+    let refused = |info: u32| {
+        format!(
+            "Invalid PDF: the trailer names object {info} as /Info, which is part of the \
+             document: its metadata cannot be removed"
+        )
+    };
+    for info in [1, 2, 3, 5, 6] {
+        let mut editor = DocumentEditor::from_bytes(file(info)).expect("opened");
+        let sanitized = editor.sanitize_document(RedactionOptions::default());
+        assert_eq!(sanitized.expect_err("refused").to_string(), refused(info));
+        let redacted = editor.apply_redactions_destructive(RedactionOptions::default());
+        assert_eq!(redacted.expect_err("refused").to_string(), refused(info));
+    }
+    let mut editor = DocumentEditor::from_bytes(file(4)).expect("opened");
+    editor
+        .sanitize_document(RedactionOptions::default())
+        .expect("sanitized");
+    let saved = editor.save_to_bytes().expect("saved");
+    assert!(!contains(&saved, "A title"));
+    let saved = PdfDocument::from_bytes(saved).expect("reopened");
+    assert_eq!(saved.page_count().expect("pages"), 2);
+}

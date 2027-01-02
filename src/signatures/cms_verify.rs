@@ -27,7 +27,7 @@ use super::crypto::{
     hash_with_oid, is_rsa_pkcs1v15_sig_oid, OID_ECDSA_SHA256, OID_ECDSA_SHA384, OID_ECDSA_SHA512,
     OID_EC_PUBLIC_KEY, OID_P256, OID_P384, OID_RSASSA_PSS, OID_RSA_ENCRYPTION,
 };
-use crate::crypto::{self, EcCurve, HashAlgorithm};
+use crate::crypto::{self, AlgorithmId, AlgorithmUse, EcCurve, HashAlgorithm};
 use crate::error::{Error, Result};
 use cms::cert::x509::Certificate;
 use cms::cert::CertificateChoices;
@@ -112,6 +112,16 @@ pub enum SignerVerify {
 // carries hash(content). Local to this module because no other
 // consumer looks at signed attributes by OID.
 const OID_MESSAGE_DIGEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4");
+
+/// The signed attribute that names the type of the content (RFC 5652 §11.1).
+const CONTENT_TYPE_ATTRIBUTE: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.3");
+
+/// `id-data` (RFC 5652 §4): bytes of no type of their own, such as a document.
+const PLAIN_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");
+
+/// `id-ct-TSTInfo` (RFC 3161 §2.4.2): what a time stamp token signs.
+const TIME_STAMP_INFO: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.4");
 
 /// The certificate the SignerInfo's `sid` names (RFC 5652 §5.3).
 ///
@@ -264,6 +274,36 @@ fn digest_len(hash: HashAlgorithm) -> Option<usize> {
     }
 }
 
+/// Fails when the active crypto policy does not let a signature made with
+/// `hash` be checked. A hash no policy can name is left to the provider.
+fn ensure_hash_may_be_checked(hash: HashAlgorithm) -> Result<()> {
+    let id = match hash {
+        HashAlgorithm::Md5 => AlgorithmId::HashMd5,
+        HashAlgorithm::Sha1 => AlgorithmId::HashSha1,
+        HashAlgorithm::Sha256 => AlgorithmId::HashSha256,
+        HashAlgorithm::Sha384 => AlgorithmId::HashSha384,
+        HashAlgorithm::Sha512 => AlgorithmId::HashSha512,
+    };
+    crypto::ensure_allowed(id, AlgorithmUse::Read)
+}
+
+/// The same for the scheme: one of `over_sha`, by the length of `hash`.
+/// `None` stands for a pair that is never verified.
+fn ensure_scheme_may_be_checked(
+    hash: HashAlgorithm,
+    over_sha: [Option<AlgorithmId>; 4],
+) -> Result<()> {
+    let [sha1, sha256, sha384, sha512] = over_sha;
+    let scheme = match hash {
+        HashAlgorithm::Md5 => None,
+        HashAlgorithm::Sha1 => sha1,
+        HashAlgorithm::Sha256 => sha256,
+        HashAlgorithm::Sha384 => sha384,
+        HashAlgorithm::Sha512 => sha512,
+    };
+    scheme.map_or(Ok(()), |id| crypto::ensure_allowed(id, AlgorithmUse::Read))
+}
+
 /// Whether the RSASSA-PSS parameters of a signature algorithm are the ones the
 /// providers check: the signature's hash is the SignerInfo's digest, the MGF1
 /// mask uses the same hash, and the salt is as long as the digest. Absent or
@@ -359,6 +399,7 @@ fn run_signer_crypto(sd: &SignedData) -> Result<(SignerVerify, Option<ObjectIden
     let Some(hash_algo) = digest_oid_to_hash(digest_oid) else {
         return Ok((SignerVerify::Unknown, Some(digest_oid)));
     };
+    ensure_hash_may_be_checked(hash_algo)?;
 
     // Encode the signed attributes once; every verifier receives the raw
     // message bytes (not a pre-computed digest) so providers that hash
@@ -414,6 +455,15 @@ fn run_signer_crypto(sd: &SignedData) -> Result<(SignerVerify, Option<ObjectIden
         };
         let outcome = match curve {
             Some(curve) => {
+                ensure_hash_may_be_checked(hash)?;
+                // The policy names a key with the digest of its strength.
+                crypto::ensure_allowed(
+                    match curve {
+                        EcCurve::P256 => AlgorithmId::SigEcdsaP256Sha256,
+                        EcCurve::P384 => AlgorithmId::SigEcdsaP384Sha384,
+                    },
+                    AlgorithmUse::Read,
+                )?;
                 verify_ecdsa_pairing(curve, hash, pub_key_bits, &signed_attrs_bytes, sig_bytes)
             },
             None => SignerVerify::Unknown,
@@ -455,6 +505,15 @@ fn run_signer_crypto(sd: &SignedData) -> Result<(SignerVerify, Option<ObjectIden
             Ok(k) => k,
             Err(_) => return Ok((SignerVerify::Unknown, Some(digest_oid))),
         };
+        ensure_scheme_may_be_checked(
+            hash_algo,
+            [
+                None,
+                Some(AlgorithmId::SigRsaPssSha256),
+                Some(AlgorithmId::SigRsaPssSha384),
+                Some(AlgorithmId::SigRsaPssSha512),
+            ],
+        )?;
         let outcome = verify_rsa_pss(pub_key, digest_oid, &signed_attrs_bytes, sig_bytes);
         return Ok((outcome, Some(digest_oid)));
     }
@@ -496,6 +555,15 @@ fn run_signer_crypto(sd: &SignedData) -> Result<(SignerVerify, Option<ObjectIden
         modulus_be: &n,
         exponent_be: &e,
     };
+    ensure_scheme_may_be_checked(
+        hash_algo,
+        [
+            Some(AlgorithmId::SigRsaPkcs1v15Sha1),
+            Some(AlgorithmId::SigRsaPkcs1v15Sha256),
+            Some(AlgorithmId::SigRsaPkcs1v15Sha384),
+            Some(AlgorithmId::SigRsaPkcs1v15Sha512),
+        ],
+    )?;
     // Pass the full message (signed_attrs bytes) — the provider hashes
     // internally, consistent with verify_rsa_pss and verify_ecdsa.
     let outcome = match crypto::active().verifier().verify_rsa_pkcs1v15(
@@ -509,6 +577,31 @@ fn run_signer_crypto(sd: &SignedData) -> Result<(SignerVerify, Option<ObjectIden
         Err(_) => SignerVerify::Unknown,
     };
     Ok((outcome, Some(digest_oid)))
+}
+
+/// Whether the blob signs content of type `expected`: its `eContentType` is
+/// that one, and the signed `contentType` attribute says the same (RFC 5652
+/// §11.1: it "MUST match" it). Without this, a signature the signer gave over
+/// something else, a time stamp token for one, would pass for one over a
+/// document made of those bytes.
+///
+/// `None` when the attribute, which a signature with signed attributes must
+/// have, is absent: then nothing signed says what the content is.
+fn signs_content_of_type(sd: &SignedData, expected: ObjectIdentifier) -> Option<bool> {
+    let signer = sd.signer_infos.0.iter().next()?;
+    let mut stated = signer
+        .signed_attrs
+        .as_ref()?
+        .iter()
+        .filter(|attr| attr.oid == CONTENT_TYPE_ATTRIBUTE)
+        .flat_map(|attr| attr.values.iter())
+        .map(|value| value.decode_as::<ObjectIdentifier>().ok())
+        .peekable();
+    stated.peek()?;
+    Some(
+        sd.encap_content_info.econtent_type == expected
+            && stated.all(|stated| stated == Some(expected)),
+    )
 }
 
 /// Extract the single-value `messageDigest` signed attribute from the
@@ -534,6 +627,7 @@ fn extract_message_digest(sd: &SignedData) -> Option<Vec<u8>> {
 /// ECDSA) of a CMS blob. Use [`verify_signer_detached`] when you also have the
 /// document bytes — a `Valid` result from this function only proves
 /// the attributes are authentic, not that they describe your document.
+/// Fails when the active crypto policy denies an algorithm of the signature.
 pub fn verify_signer(contents: &[u8]) -> Result<SignerVerify> {
     let sd = parse_signed_data(contents)?;
     Ok(run_signer_crypto(&sd)?.0)
@@ -560,8 +654,26 @@ pub fn verify_signer(contents: &[u8]) -> Result<SignerVerify> {
 ///   (unknown digest OID, SHA-1 with RSA-PSS, RSA-PSS with a salt length
 ///   other than the digest's or a different mask hash, an ECDSA curve
 ///   other than P-256 or P-384, no signer certificate) or the CMS blob
-///   lacks a `messageDigest` attribute in the first place.
+///   lacks a `messageDigest` or `contentType` attribute in the first place.
+///
+/// The blob must say that it signs plain data (`id-data`, RFC 5652 §4), which
+/// is what a document is; one that signs another type of content, such as a
+/// time stamp token, is [`SignerVerify::Invalid`] for a document.
 pub fn verify_signer_detached(contents: &[u8], content: &[u8]) -> Result<SignerVerify> {
+    verify_signer_of(contents, content, PLAIN_DATA)
+}
+
+/// [`verify_signer_detached`] for the token of a time stamp, which signs
+/// `content` as a TSTInfo.
+pub(crate) fn verify_time_stamp(token: &[u8], content: &[u8]) -> Result<SignerVerify> {
+    verify_signer_of(token, content, TIME_STAMP_INFO)
+}
+
+fn verify_signer_of(
+    contents: &[u8],
+    content: &[u8],
+    content_type: ObjectIdentifier,
+) -> Result<SignerVerify> {
     let sd = parse_signed_data(contents)?;
     let (crypto_outcome, digest_oid) = run_signer_crypto(&sd)?;
 
@@ -573,6 +685,11 @@ pub fn verify_signer_detached(contents: &[u8], content: &[u8]) -> Result<SignerV
     }
 
     let digest_oid = digest_oid_of_valid_outcome(digest_oid)?;
+    match signs_content_of_type(&sd, content_type) {
+        Some(true) => {},
+        Some(false) => return Ok(SignerVerify::Invalid),
+        None => return Ok(SignerVerify::Unknown),
+    }
 
     let Some(expected) = extract_message_digest(&sd) else {
         // Signer-attributes are authentic but the blob doesn't bind
@@ -584,19 +701,30 @@ pub fn verify_signer_detached(contents: &[u8], content: &[u8]) -> Result<SignerV
         return Ok(SignerVerify::Unknown);
     };
 
-    // Constant-time equality isn't strictly necessary for a non-secret
-    // hash comparison, but it costs nothing to use it.
-    if actual.len() == expected.len()
-        && actual
-            .iter()
-            .zip(expected.iter())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
-    {
-        Ok(SignerVerify::Valid)
+    Ok(if same_bytes(&actual, &expected) {
+        SignerVerify::Valid
     } else {
-        Ok(SignerVerify::Invalid)
-    }
+        SignerVerify::Invalid
+    })
+}
+
+/// Whether the digest in the signature `contents` is one of other bytes than `signed`,
+/// whoever made the signature. `false` also when it has no digest that can be compared.
+pub(crate) fn is_of_other_bytes(contents: &[u8], signed: &[u8]) -> bool {
+    let differs = || {
+        let sd = parse_signed_data(contents).ok()?;
+        let digest_oid = sd.signer_infos.0.iter().next()?.digest_alg.oid;
+        let stated = extract_message_digest(&sd)?;
+        let content = sd.encap_content_info.econtent.as_ref();
+        let content = content.and_then(|content| content.to_der().ok());
+        let content = content.and_then(|der| OctetString::from_der(&der).ok());
+        // `adbe.pkcs7.sha1` holds the digest of the bytes as its content (§12.8.3.3.1).
+        Some(match content {
+            Some(digest) => !same_bytes(digest.as_bytes(), &hash_with_oid(ID_SHA_1, signed)?),
+            None => !same_bytes(&stated, &hash_with_oid(digest_oid, signed)?),
+        })
+    };
+    differs().unwrap_or(false)
 }
 
 /// The digest OID that accompanies a `Valid` signer outcome. A `Valid` outcome
@@ -638,11 +766,17 @@ pub fn verify_signer_encapsulated_sha1(contents: &[u8], signed: &[u8]) -> Result
         other => return Ok(other),
     }
     let digest_oid = digest_oid_of_valid_outcome(digest_oid)?;
+    match signs_content_of_type(&sd, PLAIN_DATA) {
+        Some(true) => {},
+        Some(false) => return Ok(SignerVerify::Invalid),
+        None => return Ok(SignerVerify::Unknown),
+    }
     let (Some(expected), Some(actual)) =
         (extract_message_digest(&sd), hash_with_oid(digest_oid, &content))
     else {
         return Ok(SignerVerify::Unknown);
     };
+    ensure_hash_may_be_checked(HashAlgorithm::Sha1)?;
     let Some(range_digest) = hash_with_oid(ID_SHA_1, signed) else {
         return Ok(SignerVerify::Unknown);
     };
@@ -698,6 +832,8 @@ pub fn verify_x509_rsa_sha1(
         modulus_be: &n,
         exponent_be: &e,
     };
+    ensure_hash_may_be_checked(HashAlgorithm::Sha1)?;
+    crypto::ensure_allowed(AlgorithmId::SigRsaPkcs1v15Sha1, AlgorithmUse::Read)?;
     Ok(
         match crypto::active().verifier().verify_rsa_pkcs1v15(
             &pubkey,

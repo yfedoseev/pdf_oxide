@@ -30,7 +30,7 @@ pub struct ParentElement {
 }
 
 /// The most hops through the role map from a custom type to a standard one.
-const ROLE_MAP_HOPS: usize = 16;
+pub(super) const ROLE_MAP_HOPS: usize = 16;
 
 impl PdfDocument {
     /// The structure element a `/StructParent` key leads to through the parent

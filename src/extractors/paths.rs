@@ -192,13 +192,40 @@ impl PathGraphicsState {
 /// Graphics state stack using [`PathGraphicsState`] for allocation-free save/restore.
 pub(crate) struct PathGraphicsStateStack {
     stack: Vec<PathGraphicsState>,
+    /// The states a `Q` does not reach below: in a form, those of its caller.
+    floor: usize,
+}
+
+/// The states there were when a form was entered.
+pub(crate) struct StatesBeforeForm {
+    depth: usize,
+    floor: usize,
 }
 
 impl PathGraphicsStateStack {
     pub fn new() -> Self {
         Self {
             stack: vec![PathGraphicsState::new()],
+            floor: 1,
         }
+    }
+
+    /// Saves the state for a form, as `Do` does (§8.10.1). The form's own `Q`s
+    /// do not reach what was there before it (§8.4.2).
+    pub fn enter_form(&mut self) -> StatesBeforeForm {
+        let before = StatesBeforeForm {
+            depth: self.stack.len(),
+            floor: self.floor,
+        };
+        self.save();
+        self.floor = self.stack.len();
+        before
+    }
+
+    /// Gives back the state before the form, with every `q` it left open closed.
+    pub fn leave_form(&mut self, before: StatesBeforeForm) {
+        self.stack.truncate(before.depth);
+        self.floor = before.floor;
     }
 
     pub fn current(&self) -> &PathGraphicsState {
@@ -214,10 +241,13 @@ impl PathGraphicsStateStack {
         self.stack.push(state);
     }
 
-    pub fn restore(&mut self) {
-        if self.stack.len() > 1 {
+    /// Restores the state saved last, and says whether there was one.
+    pub fn restore(&mut self) -> bool {
+        let saved = self.stack.len() > self.floor;
+        if saved {
             self.stack.pop();
         }
+        saved
     }
 }
 
@@ -234,6 +264,9 @@ pub enum FillRule {
     /// Even-odd rule (f* operator)
     EvenOdd,
 }
+
+/// The most bytes the names of layers take in the paths of a page.
+const MAX_LAYER_BYTES: usize = 64 * 1024 * 1024;
 
 /// Path extractor for accumulating path operations from content streams.
 ///
@@ -314,7 +347,10 @@ pub struct PathExtractor {
     /// marked content (and `/OC` regions whose name did not resolve)
     /// inherits the layer already in effect. The top entry is therefore
     /// always the active layer, making `current_layer` O(1).
-    oc_layer_stack: Vec<Option<String>>,
+    oc_layer_stack: Vec<Option<std::sync::Arc<str>>>,
+    /// The bytes the names of layers may still take, each as often as it is
+    /// kept: a path holds the name of its layer.
+    layer_bytes_left: usize,
     /// The clipping region in the space of the extracted paths (§8.5.4):
     /// the bounding box of the clipping paths applied so far, `None` while
     /// nothing has clipped. A clip that is not a rectangle is held as its
@@ -382,6 +418,7 @@ impl PathExtractor {
             max_xobject_depth: 100,
             cached_xobject_dict: None,
             oc_layer_stack: Vec::new(),
+            layer_bytes_left: MAX_LAYER_BYTES,
             clip: None,
             clip_stack: Vec::new(),
             pending_clip: false,
@@ -480,8 +517,29 @@ impl PathExtractor {
         // `BDC`/`BMC`, or an `/OC` whose name did not resolve) inherits the
         // layer already in effect. Pre-resolving here keeps `current_layer`
         // O(1) instead of an O(depth) scan on every finalized path.
-        let effective = layer.or_else(|| self.oc_layer_stack.last().cloned().flatten());
+        let effective = match layer {
+            Some(name) => {
+                let name = crate::limits::name_in_state(name);
+                self.take_layer_bytes(name.len()).then(|| name.into())
+            },
+            None => self.oc_layer_stack.last().cloned().flatten(),
+        };
         self.oc_layer_stack.push(effective);
+    }
+
+    /// Takes `bytes` of those the names of layers may take. The first time
+    /// there are not as many, it says so, and refuses from then on.
+    fn take_layer_bytes(&mut self, bytes: usize) -> bool {
+        let left = self.layer_bytes_left;
+        let is_granted = bytes <= left && left > 0;
+        self.layer_bytes_left = if is_granted { left - bytes } else { 0 };
+        if !is_granted && left > 0 {
+            crate::extractors::warnings::report_content_skipped(format!(
+                "the names of the layers that the paths of the page are on take more than \
+                 {MAX_LAYER_BYTES} bytes; the other paths are listed without the name"
+            ));
+        }
+        is_granted
     }
 
     /// Pop the most recently pushed marked-content entry (called on `EMC`).
@@ -509,8 +567,9 @@ impl PathExtractor {
     /// Return the active Optional Content Group ("layer") name, or `None`
     /// if no `/OC` region is currently in effect. O(1): each stack entry is
     /// pre-resolved to its effective layer by [`push_oc_layer`].
-    fn current_layer(&self) -> Option<String> {
-        self.oc_layer_stack.last().cloned().flatten()
+    fn current_layer(&mut self) -> Option<String> {
+        let name = self.oc_layer_stack.last()?.clone()?;
+        self.take_layer_bytes(name.len()).then(|| name.to_string())
     }
 
     /// Set the page resources for XObject resolution (Issue #40).

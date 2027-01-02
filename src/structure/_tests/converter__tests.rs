@@ -245,3 +245,69 @@ fn test_calculate_bbox_with_children() {
     assert!(bbox.x + bbox.width >= 180.0); // 100 + 80
     assert!(bbox.y + bbox.height >= 64.0); // 50 + 14
 }
+
+/// Marked content that several elements name is that of the first: repeated in each, a
+/// small tree of many references made a page of any size.
+#[test]
+fn test_marked_content_is_that_of_the_first_element_that_names_it() {
+    let text = || {
+        ContentElement::Text(crate::elements::TextContent {
+            text: "once".to_string(),
+            ..Default::default()
+        })
+    };
+    let converter = StructureConverter::new(HashMap::from([(7, vec![text()])]));
+    let mut root = StructElem::new(StructType::Document);
+    for _ in 0..3 {
+        let mut paragraph = StructElem::new(StructType::P);
+        for _ in 0..2 {
+            paragraph.add_child(StructChild::MarkedContentRef {
+                mcid: 7,
+                page: 0,
+                scope: crate::structure::McidScope::Page(0),
+            });
+        }
+        root.add_child(StructChild::StructElem(Box::new(paragraph)));
+    }
+    let converted = converter.convert_struct_elem(&root).expect("convert");
+    let held: Vec<usize> = converted
+        .children
+        .iter()
+        .map(|child| match child {
+            ContentElement::Structure(paragraph) => paragraph.children.len(),
+            _ => usize::MAX,
+        })
+        .collect();
+    assert_eq!(held, [1, 0, 0]);
+}
+
+/// A marked-content number is of one page (§14.7.4.2): the element that has it on a page
+/// takes nothing from one that has the same number on another.
+#[test]
+fn test_one_number_on_two_pages_is_two_sequences() {
+    let text = ContentElement::Text(crate::elements::TextContent {
+        text: "words".to_string(),
+        ..Default::default()
+    });
+    let converter = StructureConverter::new(HashMap::from([(7, vec![text])]));
+    let mut root = StructElem::new(StructType::Document);
+    for page in [0, 1, 1] {
+        let mut paragraph = StructElem::new(StructType::P);
+        paragraph.add_child(StructChild::MarkedContentRef {
+            mcid: 7,
+            page,
+            scope: crate::structure::McidScope::Page(page),
+        });
+        root.add_child(StructChild::StructElem(Box::new(paragraph)));
+    }
+    let converted = converter.convert_struct_elem(&root).expect("convert");
+    let held: Vec<usize> = converted
+        .children
+        .iter()
+        .map(|child| match child {
+            ContentElement::Structure(paragraph) => paragraph.children.len(),
+            _ => usize::MAX,
+        })
+        .collect();
+    assert_eq!(held, [1, 1, 0]);
+}

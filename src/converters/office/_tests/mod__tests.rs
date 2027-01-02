@@ -57,7 +57,7 @@ fn test_converter_new() {
 fn test_ir_to_pdf_empty() {
     let ir = DocumentIR::default();
     let config = OfficeConfig::default();
-    let bytes = ir_to_pdf_bytes(&ir, &config, &[]).expect("ir_to_pdf_bytes");
+    let bytes = ir_to_pdf_bytes(&ir, &config, &[], usize::MAX).expect("ir_to_pdf_bytes");
     assert!(bytes.starts_with(b"%PDF-"), "output must be a PDF");
 }
 

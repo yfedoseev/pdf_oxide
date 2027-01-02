@@ -952,7 +952,7 @@ impl PdfDocument {
                         },
                         _ => object,
                     };
-                    let size = deep_size(&object);
+                    let size = object.deep_size();
                     let exempt = with_scope(|b| b.key_is_required())? && is_small_required(&object);
                     with_scope(|b| {
                         b.loaded_bytes = b.loaded_bytes.saturating_add(size);
@@ -1034,7 +1034,7 @@ impl PdfDocument {
             return None;
         }
         let object = self.load_object(reference).ok();
-        let size = object.as_ref().map_or(0, deep_size);
+        let size = object.as_ref().map_or(0, Object::deep_size);
         let fields = object.as_ref().and_then(build);
         with_scope(|b| {
             b.loaded_bytes = b.loaded_bytes.saturating_add(size);
@@ -2334,7 +2334,7 @@ pub(crate) fn stamp_label(name: &str) -> Option<&'static str> {
 mod stamp_label_tests;
 
 /// Bytes the indirect entries of one page's annotations may pull in all
-/// together (see `deep_size`): at least what one annotation with long entries
+/// together (see [`Object::deep_size`]): at least what one annotation with long entries
 /// needs, growing with the number of distinct annotations so that the count
 /// alone never uses it up, up to a ceiling that bounds the work whatever the
 /// count.
@@ -2377,7 +2377,20 @@ struct ParentFields {
 /// Charge the allowance for a value an annotation takes from its field's
 /// parent; false, and the value is not taken, when it does not fit.
 fn charge_inherited(value: &Object) -> bool {
-    let size = deep_size(value);
+    /// The most entries refused before the values are not even measured: any
+    /// number of annotations may have one large value from their field.
+    const MAX_REFUSED: usize = 64;
+    let gives_up = with_scope(|b| {
+        let many = b.refused_total >= MAX_REFUSED;
+        if many {
+            b.refuse();
+        }
+        many
+    });
+    if gives_up == Some(true) {
+        return false;
+    }
+    let size = value.deep_size();
     with_scope(|b| {
         if size <= b.left {
             b.left -= size;
@@ -2500,34 +2513,6 @@ fn holds_reference(object: &Object) -> bool {
         Object::Dictionary(dict) => dict.values().any(holds_reference),
         _ => false,
     }
-}
-
-/// The size of `object` in bytes, as cloning it costs: a fixed amount for
-/// every value, plus the bytes of its strings, names, stream data and
-/// dictionary keys, nested arrays and dictionaries included.
-fn deep_size(object: &Object) -> usize {
-    let node = std::mem::size_of::<Object>();
-    let mut size = 0usize;
-    let mut stack = vec![object];
-    while let Some(next) = stack.pop() {
-        size = size.saturating_add(node);
-        match next {
-            Object::String(bytes) => size = size.saturating_add(bytes.len()),
-            Object::Name(name) => size = size.saturating_add(name.len()),
-            Object::Array(items) => stack.extend(items.iter()),
-            Object::Dictionary(entries) => {
-                size = size.saturating_add(entries.keys().map(String::len).sum::<usize>());
-                stack.extend(entries.values());
-            },
-            Object::Stream { dict, data } => {
-                size = size.saturating_add(data.len());
-                size = size.saturating_add(dict.keys().map(String::len).sum::<usize>());
-                stack.extend(dict.values());
-            },
-            _ => {},
-        }
-    }
-    size
 }
 
 /// A /DA string's font size (`Tf`) and its colour operator (`g`, `rg` or

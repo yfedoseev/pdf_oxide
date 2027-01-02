@@ -6,6 +6,11 @@ fn empty_map() -> HashMap<String, Object> {
     HashMap::new()
 }
 
+fn shared(spaces: HashMap<String, Object>) -> std::sync::Arc<SharedSpaces> {
+    let spaces = spaces.into_iter();
+    std::sync::Arc::new(spaces.map(|(name, space)| (name, space.into())).collect())
+}
+
 /// `[/Indexed /DeviceRGB 1 <00 00 00 FF FF FF>]` as a direct array.
 fn direct_indexed_rgb() -> Object {
     Object::Array(vec![
@@ -210,7 +215,7 @@ fn decode_resolves_resource_name_cs() {
         &dict,
         crate::content::Matrix::identity(),
         0,
-        &map,
+        &shared(map),
     )
     .expect("handle builds");
 
@@ -236,7 +241,7 @@ fn xobject_direct_indexed_handle_reports_indexed_with_base() {
         &dict,
         crate::content::Matrix::identity(),
         0,
-        &empty_map(),
+        &shared(empty_map()),
     )
     .unwrap();
     assert_eq!(handle.color_space, ColorSpace::Indexed);

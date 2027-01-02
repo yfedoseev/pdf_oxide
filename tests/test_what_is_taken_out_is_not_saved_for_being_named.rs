@@ -64,8 +64,9 @@ fn outline_of(file: &[u8]) -> Vec<String> {
     items.map(|item| item.title).collect()
 }
 
-/// The page's content, object 4, is a form of its resources, its resources,
-/// or the document's information too, and its thumbnail in the first two.
+/// The page's content, object 4, is a form of its resources or its resources too,
+/// and its thumbnail. Where it is the document's information, which cannot be both
+/// emptied and kept, the redaction is refused.
 #[test]
 fn test_the_old_content_is_left_out_whatever_names_it() {
     let font = "/Font << /F1 5 0 R >>";
@@ -87,13 +88,25 @@ fn test_the_old_content_is_left_out_whatever_names_it() {
         .expect("a file of text")
         .replace("/Root 1 0 R", "/Root 1 0 R /Info 4 0 R")
         .into_bytes();
-    for file in [as_a_form, as_the_resources, as_the_information] {
+    for file in [as_a_form, as_the_resources] {
         for garbage_collect in [true, false] {
             let saved = redacted(file.clone(), garbage_collect);
             assert_eq!(place_of(b"SECRET", &saved), None);
             assert_eq!(text_of(&saved, 0), "PUBLIC");
         }
     }
+    let mut editor = DocumentEditor::from_bytes(as_the_information).expect("open");
+    editor
+        .add_redaction(0, [10.0, 690.0, 150.0, 720.0], None)
+        .expect("mark");
+    let refused = editor.apply_redactions_destructive(Default::default());
+    assert_eq!(
+        refused
+            .expect_err("its information is its content")
+            .to_string(),
+        "Invalid PDF: the trailer names object 4 as /Info, which is part of the document: its \
+         metadata cannot be removed"
+    );
 }
 
 /// The thumbnail of the redacted page is not saved for being one, and is
@@ -617,7 +630,7 @@ fn test_a_note_marked_free_is_read_the_first_time() {
 const WITH_AN_IMAGE: &str = "BT /F1 12 Tf 20 700 Td (SECRET) Tj ET q 9 0 0 9 50 60 cm /Im0 Do Q";
 
 /// Of the content of a page whose image was moved, a stream another page's
-/// redaction took out is left out; one two pages share is saved as edited.
+/// redaction took out is left out; of one that two pages share, each has its own.
 #[test]
 fn test_the_edited_contents_of_a_page_are_saved_once_and_never_when_taken_out() {
     let resources = "/Resources << /Font << /F1 5 0 R >> /XObject << /Im0 8 0 R >> >>";
@@ -666,10 +679,10 @@ fn test_the_edited_contents_of_a_page_are_saved_once_and_never_when_taken_out() 
         .reposition_image(0, "Im0", 200.0, 300.0)
         .expect("move");
     let mut saved = DocumentEditor::from_bytes(save(&mut editor, true)).expect("open again");
-    for page in [0, 1] {
+    for (page, place) in [(0, [200.0, 300.0]), (1, [50.0, 60.0])] {
         let images = saved.get_page_images(page).expect("images");
         let bounds: Vec<_> = images.iter().map(|image| image.bounds).collect();
-        assert_eq!(bounds, [[200.0, 300.0, 9.0, 9.0]]);
+        assert_eq!(bounds, [[place[0], place[1], 9.0, 9.0]]);
     }
 }
 

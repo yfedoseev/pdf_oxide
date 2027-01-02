@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::compliance::findings::{add_finding, finding_text};
 use std::fmt;
 
 /// PDF/A conformance level.
@@ -196,13 +197,16 @@ impl ValidationResult {
 
     /// Add an error to the result.
     pub fn add_error(&mut self, error: ComplianceError) {
-        self.errors.push(error);
+        add_finding(&mut self.errors, error, |rest| {
+            ComplianceError::new(ErrorCode::UnreadableContent, rest)
+        });
         self.is_compliant = false;
     }
 
     /// Add a warning to the result.
     pub fn add_warning(&mut self, warning: ComplianceWarning) {
-        self.warnings.push(warning);
+        let code = warning.code;
+        add_finding(&mut self.warnings, warning, |rest| ComplianceWarning::new(code, rest));
     }
 
     /// Check if there are any errors.
@@ -251,7 +255,7 @@ impl ComplianceError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
-            message: message.into(),
+            message: finding_text(message),
             location: None,
             clause: None,
         }
@@ -259,7 +263,7 @@ impl ComplianceError {
 
     /// Set the location.
     pub fn with_location(mut self, location: impl Into<String>) -> Self {
-        self.location = Some(location.into());
+        self.location = Some(finding_text(location));
         self
     }
 
@@ -465,14 +469,14 @@ impl ComplianceWarning {
     pub fn new(code: WarningCode, message: impl Into<String>) -> Self {
         Self {
             code,
-            message: message.into(),
+            message: finding_text(message),
             location: None,
         }
     }
 
     /// Set the location.
     pub fn with_location(mut self, location: impl Into<String>) -> Self {
-        self.location = Some(location.into());
+        self.location = Some(finding_text(location));
         self
     }
 }

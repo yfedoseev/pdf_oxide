@@ -477,9 +477,17 @@ pub struct GlyphTables {
     /// The decodes of codes past [`Self::unicode`]'s pages, up to
     /// [`TYPE0_UNICODE_MEMO_MAX`], keyed with the integer hasher of the
     /// font's code maps. Shared by clones, as the table is not.
-    unicode_overflow:
-        std::sync::Arc<std::sync::Mutex<crate::fonts::int_hash::IntMap<u32, (Option<String>, u8)>>>,
+    unicode_overflow: std::sync::Arc<
+        std::sync::Mutex<crate::fonts::int_hash::IntMap<u32, (Option<Box<str>>, u8)>>,
+    >,
+    /// The bytes of `/W`, `/W2` and a program's charset, counted in the font's document.
+    _held_cid_tables: Option<crate::cache::HeldBytes>,
 }
+
+/// Why a font is refused when those in memory hold all that
+/// `PdfDocument::hold_cid_tables` lets them.
+pub(crate) const TOO_MANY_WIDTHS_BY_CID: &str =
+    "the fonts of the document hold too many widths and glyphs by CID";
 
 /// One decode per code below 65,536 — its text and what the decode found to
 /// report — in 256 pages of 256 entries, each page made when a code in it is
@@ -515,8 +523,12 @@ thread_local! {
     static OWNED_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Codes one font's [`FontInfo::type0_unicode_memo`] keeps.
+/// Codes one font's [`GlyphTables::unicode_overflow`] keeps.
 const TYPE0_UNICODE_MEMO_MAX: usize = 4096;
+
+/// The longest text a font keeps for a code, which a `/ToUnicode` CMap gives in up to 512
+/// bytes (§9.10.3). That of a code that has a longer one is made each time.
+const MAX_KEPT_TEXT_BYTES: usize = 32;
 
 /// The most ligatures one font program is read for; a text face has some tens.
 const MAX_LIGATURES: usize = 1024;
@@ -524,6 +536,11 @@ const MAX_LIGATURES: usize = 1024;
 /// Unicode's Spacing Modifier Letters. They count as letters, but one beside a
 /// letter is its accent (`ď` is drawn as `d` and an apostrophe).
 const SPACING_MODIFIERS: std::ops::RangeInclusive<char> = '\u{02B0}'..='\u{02FF}';
+
+/// Whether `text` is one a font keeps for its code.
+fn is_short(text: Option<&str>) -> bool {
+    text.is_none_or(|text| text.len() <= MAX_KEPT_TEXT_BYTES)
+}
 
 /// A code's decode: its text and its report flags, set once.
 type DecodedCode = std::sync::OnceLock<(Option<Box<str>>, u8)>;
@@ -537,7 +554,7 @@ impl UnicodeTable {
     /// whether or not it is filled, so the charge never changes while the
     /// font is cached.
     const MAX_BYTES: usize = 256 * std::mem::size_of::<std::sync::OnceLock<Box<[DecodedCode]>>>()
-        + Self::MAX_CODE_PAGES * 256 * std::mem::size_of::<DecodedCode>();
+        + Self::MAX_CODE_PAGES * 256 * (std::mem::size_of::<DecodedCode>() + MAX_KEPT_TEXT_BYTES);
 
     /// The entry of `code`, or `None` above the table's codes or on a page
     /// past the table's limit.
@@ -1142,16 +1159,24 @@ impl<'a> EmbeddedNames<'a> {
             // read differently answer otherwise at its ends or middle, it
             // is asked glyph by glyph instead.
             let last = table.number_of_glyphs();
+            let short = |name: &&str| name.len() <= MAX_GLYPH_NAME_BYTES;
             [0, 1, last / 2, last.saturating_sub(1), last]
                 .into_iter()
-                .all(|g| names.name(g) == table.glyph_name(ttf_parser::GlyphId(g)))
+                .all(|g| names.name(g) == table.glyph_name(ttf_parser::GlyphId(g)).filter(short))
                 .then_some(names)
         });
         Self {
             post: raw(b"post").and_then(PostNames::parse),
             post_table: face.tables().post,
+            // Asked glyph by glyph, the table reads the whole name each time.
+            cff_table: cff_table.filter(|table| {
+                let glyphs = table.number_of_glyphs();
+                cff.is_none()
+                    && raw(b"CFF ").is_some_and(|data| {
+                        super::cff_encoding::strings_can_be_read_for_all(data, glyphs)
+                    })
+            }),
             cff,
-            cff_table,
         }
     }
 
@@ -1168,11 +1193,17 @@ impl<'a> EmbeddedNames<'a> {
         })
     }
 
-    /// [`Self::name`] when it names the glyph: not empty, not `.notdef`.
+    /// [`Self::name`] when it names the glyph: not empty, not `.notdef`, and
+    /// no longer than a name may be.
     fn usable_name(&self, gid: u16) -> Option<&'a str> {
-        self.name(gid).filter(|s| !s.is_empty() && *s != ".notdef")
+        self.name(gid)
+            .filter(|s| !s.is_empty() && *s != ".notdef" && s.len() <= MAX_GLYPH_NAME_BYTES)
     }
 }
+
+/// The longest glyph name kept, in bytes: a name is at most 127 (Annex C,
+/// Table C.1). Every glyph of a font may name one string of it.
+pub(super) const MAX_GLYPH_NAME_BYTES: usize = 127;
 
 /// A version 2.0 `post` table's glyph names, read once: each glyph's name
 /// index, and the table's own names in order.
@@ -1222,6 +1253,31 @@ impl<'a> PostNames<'a> {
     }
 }
 
+/// How many elements of a `/Differences` array are read: it names the glyphs of up to
+/// 256 codes (§9.6.6.1), and is read once for each font that has it.
+const MAX_DIFFERENCES: usize = 4096;
+
+fn report_differences_left_out(doc: &PdfDocument, stated: usize) {
+    use crate::extractors::warnings::{Warning, WarningCategory};
+    doc.push_structured_warning_once(Warning {
+        category: WarningCategory::SpecViolation,
+        page: None,
+        message: format!(
+            "a /Differences array has {stated} elements; those past the first \
+             {MAX_DIFFERENCES} are not read"
+        ),
+        spec_section: Some("9.6.6.1"),
+    });
+}
+
+/// The bytes the entries of `table` take: the map keeps an eighth free and a
+/// byte beside each.
+fn heap_bytes_of<V>(table: &Option<HashMap<u16, V>>) -> usize {
+    table
+        .as_ref()
+        .map_or(0, |table| table.capacity() * 8 / 7 * (std::mem::size_of::<(u16, V)>() + 1))
+}
+
 /// The `cfirst clast` ranges of one `/W` or `/W2` array (ISO 32000-1:2008
 /// §9.7.4.3), held to a number of CIDs in all: a font has 65,536, and an array
 /// repeating the whole range assigned them once per repeat.
@@ -1264,6 +1320,26 @@ impl CidRanges {
         self.left -= count;
         Some(start..=end)
     }
+}
+
+/// Whether an outline draws anything: a line or a curve. A bounding box is no test of that,
+/// since an outline builder may extend the box on a bare move — a CFF space written
+/// `100 0 rmoveto endchar` moves the pen and marks nothing.
+#[derive(Default)]
+struct Drawn(bool);
+
+impl ttf_parser::OutlineBuilder for Drawn {
+    fn move_to(&mut self, _: f32, _: f32) {}
+    fn line_to(&mut self, _: f32, _: f32) {
+        self.0 = true;
+    }
+    fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {
+        self.0 = true;
+    }
+    fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {
+        self.0 = true;
+    }
+    fn close(&mut self) {}
 }
 
 impl FontInfo {
@@ -1403,25 +1479,6 @@ impl FontInfo {
     /// glyph the program does not have is `None` too, so a caller cannot
     /// mistake "not there" for "blank".
     pub(crate) fn embedded_glyph_is_blank(&self, gid: u16) -> Option<bool> {
-        // A glyph is blank when its outline draws nothing: no line or curve
-        // segment. A bounding box is no test of that, since an outline
-        // builder may extend the box on a bare move — a CFF space written
-        // `100 0 rmoveto endchar` moves the pen and marks nothing.
-        #[derive(Default)]
-        struct Drawn(bool);
-        impl ttf_parser::OutlineBuilder for Drawn {
-            fn move_to(&mut self, _: f32, _: f32) {}
-            fn line_to(&mut self, _: f32, _: f32) {
-                self.0 = true;
-            }
-            fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {
-                self.0 = true;
-            }
-            fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {
-                self.0 = true;
-            }
-            fn close(&mut self) {}
-        }
         let data = self.embedded_font_data.as_ref()?;
         let mut drawn = Drawn::default();
         if let Ok(face) = counted_face_parse(data, 0) {
@@ -1485,17 +1542,7 @@ impl FontInfo {
         if self.names_font_program {
             return None;
         }
-        let byte = u8::try_from(code).ok()?;
-        let Encoding::Standard(encoding) = &self.encoding else {
-            return None;
-        };
-        let name = match encoding.as_str() {
-            "WinAnsiEncoding" => super::annex_d_names::win_ansi(byte)
-                .or_else(|| is_unused_in_win_ansi(byte).then_some("bullet"))?,
-            "StandardEncoding" => super::annex_d_names::standard(byte)?,
-            "MacRomanEncoding" => super::annex_d_names::mac_roman(byte)?,
-            _ => return None,
-        };
+        let name = self.latin_glyph_name(code)?;
         let face = self
             .base_font
             .split_once('+')
@@ -1512,6 +1559,101 @@ impl FontInfo {
         let high = f32::from(high) / 1000.0 + SUBSTITUTE_FACE_INK_MARGIN_EM;
         let built_in = stand_in_ink_extents(name);
         Some(built_in.fold((low, high), |(low, high), (l, h)| (low.min(l), high.max(h))))
+    }
+
+    /// The glyph that `code` selects in `face`, the embedded program; none where it has no
+    /// glyph for it.
+    fn glyph_in_face(&self, face: &ttf_parser::Face<'_>, code: u32) -> Option<u16> {
+        let gid = if self.subtype == "Type0" {
+            let cid = self.cid_of(code);
+            match (&self.cff_cid_to_gid, &self.cid_to_gid_map) {
+                // A CID the charset does not hold names no glyph to
+                // measure.
+                (Some(cff), _) => *cff.get(&cid)?,
+                (None, Some(map)) => map.get_gid(cid),
+                (None, None) => cid,
+            }
+        } else if let Some(map) = self.cff_gid_map() {
+            *map.get(&u8::try_from(code).ok()?)?
+        } else {
+            self.simple_truetype_gid(face, u8::try_from(code).ok()?)?
+        };
+        (gid != 0 && gid < face.number_of_glyphs()).then_some(gid)
+    }
+
+    /// Whether `code` is sure to mark nothing: its glyph in the embedded program has no
+    /// outline, or the font has no program and its encoding names the glyph a space. What
+    /// the font says its text is does not count, which the file may say of any glyph.
+    pub(crate) fn marks_nothing(&self, code: u32) -> bool {
+        if self.subtype == "Type3" {
+            return false;
+        }
+        let Some(data) = self.embedded_font_data.as_ref() else {
+            return !self.names_font_program && self.latin_glyph_name(code) == Some("space");
+        };
+        if self.subtype != "Type0" && super::type1_program::Type1Program::looks_like_type1(data) {
+            let draws_nothing = || {
+                let name = self.drawn_glyph_name(u8::try_from(code).ok()?)?;
+                let glyph = self.type1_program()?.shared_glyph(&name)?;
+                let is_move = |op: &super::type1_program::PathOp| {
+                    use super::type1_program::PathOp;
+                    matches!(op, PathOp::MoveTo(..) | PathOp::Close)
+                };
+                Some(glyph.path.iter().all(is_move))
+            };
+            return draws_nothing() == Some(true);
+        }
+        if let Ok(face) = counted_face_parse(data, 0) {
+            let gid = self.glyph_in_face(&face, code);
+            return gid.is_some_and(|gid| self.has_no_shape(&face, gid));
+        }
+        if self.subtype != "Type0" {
+            return false;
+        }
+        let cid = self.cid_of(code);
+        let map = self.cff_cid_to_gid.as_ref();
+        let gid = map.map_or(Some(cid), |map| map.get(&cid).copied());
+        gid.and_then(|gid| self.embedded_glyph_is_blank(gid)) == Some(true)
+    }
+
+    /// Whether glyph `gid` of `face`, the embedded program, is stated to have no shape. One
+    /// whose outline cannot be read is not: another reader may draw it.
+    fn has_no_shape(&self, face: &ttf_parser::Face<'_>, gid: u16) -> bool {
+        const PICTURES: [&[u8; 4]; 5] = [b"sbix", b"CBDT", b"EBDT", b"COLR", b"SVG "];
+        let has_table = |tag| {
+            let tag = ttf_parser::Tag::from_bytes(tag);
+            face.raw_face().table(tag).is_some()
+        };
+        if PICTURES.into_iter().any(has_table) {
+            return false;
+        }
+        let id = ttf_parser::GlyphId(gid);
+        let Some(cff) = face.tables().cff else {
+            let stated = super::outline_cost::stated_outline(face, gid);
+            return stated.is_some_and(<[u8]>::is_empty);
+        };
+        if !super::outline_cost::face_glyph_is_affordable(face, gid) {
+            return false;
+        }
+        let mut drawn = Drawn::default();
+        let read = cff.outline(id, &mut drawn);
+        matches!(read, Ok(_) | Err(ttf_parser::CFFError::ZeroBBox)) && !drawn.0
+    }
+
+    /// The name that the font's encoding gives the glyph of `code`, when it is one of the
+    /// three Latin ones of Annex D.
+    fn latin_glyph_name(&self, code: u32) -> Option<&'static str> {
+        let byte = u8::try_from(code).ok()?;
+        let Encoding::Standard(encoding) = &self.encoding else {
+            return None;
+        };
+        match encoding.as_str() {
+            "WinAnsiEncoding" => super::annex_d_names::win_ansi(byte)
+                .or_else(|| is_unused_in_win_ansi(byte).then_some("bullet")),
+            "StandardEncoding" => super::annex_d_names::standard(byte),
+            "MacRomanEncoding" => super::annex_d_names::mac_roman(byte),
+            _ => None,
+        }
     }
 
     /// [`Self::ink_extent`] from the embedded program: the lowest and
@@ -1593,23 +1735,7 @@ impl FontInfo {
             to_em,
         };
         let out = if let Ok(face) = counted_face_parse(data, 0) {
-            let gid = if self.subtype == "Type0" {
-                let cid = self.cid_of(code);
-                match (&self.cff_cid_to_gid, &self.cid_to_gid_map) {
-                    // A CID the charset does not hold names no glyph to
-                    // measure.
-                    (Some(cff), _) => *cff.get(&cid)?,
-                    (None, Some(map)) => map.get_gid(cid),
-                    (None, None) => cid,
-                }
-            } else if let Some(map) = self.cff_gid_map() {
-                *map.get(&u8::try_from(code).ok()?)?
-            } else {
-                self.simple_truetype_gid(&face, u8::try_from(code).ok()?)?
-            };
-            if gid == 0 || gid >= face.number_of_glyphs() {
-                return None;
-            }
+            let gid = self.glyph_in_face(&face, code)?;
             let upem = f32::from(face.units_per_em());
             // A CFF program draws in its own `/FontMatrix`; the outline is
             // in em units of `1 / upem` only when that matrix is the plain
@@ -2422,59 +2548,39 @@ impl FontInfo {
         // when no encoding object is present.
         let mut encoding_wmode: u8 = 0;
         let mut encoding_cmap: Option<std::sync::Arc<super::cmap::CidCMap>> = None;
-        // The embedded Encoding CMap's program, decoded (and decrypted) once
-        // for both its mappings and its writing mode.
-        let mut encoding_program: Option<Vec<u8>> = None;
+        // The writing mode that the program of an embedded Encoding CMap sets.
+        let mut program_wmode: Option<u8> = None;
         // Diagnostics a cache hit could not raise again from the font.
         let mut load_warnings: Vec<crate::extractors::warnings::Warning> = Vec::new();
         let (encoding, diff_multi_char_map, diff_glyph_names) = if let Some(enc_obj) =
             font_dict.get("Encoding")
         {
-            let resolved_enc_obj = if let Some(obj_ref) = enc_obj.as_reference() {
-                doc.load_object(obj_ref)?
-            } else {
-                enc_obj.clone()
-            };
+            let resolved_enc_obj = doc.resolve_shared(enc_obj)?;
+            let resolved_enc_obj: &Object = &resolved_enc_obj;
 
             // A Type0 font's embedded CMap stream is the code → CID mapping
             // (§9.7.5); keep it, so the renderer indexes /CIDToGIDMap and /W
             // by CID rather than by code.
             if subtype == "Type0" {
                 if let (Object::Stream { .. }, Some(enc_ref)) =
-                    (&resolved_enc_obj, enc_obj.as_reference())
+                    (resolved_enc_obj, enc_obj.as_reference())
                 {
-                    if let Ok(data) = doc.decode_stream_with_encryption(&resolved_enc_obj, enc_ref)
-                    {
-                        let mut parsed = Self::with_use_cmap_base(
-                            super::cmap::parse_cid_cmap(&data),
-                            &resolved_enc_obj,
-                            doc,
-                        );
-                        // The program's own `usecmap` names a predefined base
-                        // that the dictionary may leave out.
-                        if !parsed.has_base() {
-                            if let Some(base) = super::cmap::usecmap_operand(&data)
-                                .and_then(|name| super::predefined_cmap::predefined_cmap(&name))
-                            {
-                                parsed = parsed.with_shared_base(base);
-                            }
-                        }
+                    if let Some(read) = doc.encoding_cmap(enc_ref) {
                         log::debug!(
-                            "Font '{}': embedded /Encoding CMap stream read, {} bytes, \
+                            "Font '{}': embedded /Encoding CMap stream read, \
                              code→CID entries present: {}",
                             base_font,
-                            data.len(),
-                            !parsed.is_empty()
+                            !read.mappings.is_empty()
                         );
-                        if parsed.notdef_cut() {
+                        if read.mappings.notdef_cut() {
                             let warning = super::cmap::notdef_cut_warning(&base_font);
                             doc.push_structured_warning(warning.clone());
                             load_warnings.push(warning);
                         }
-                        if !parsed.is_empty() {
-                            encoding_cmap = Some(std::sync::Arc::new(parsed));
+                        if !read.mappings.is_empty() {
+                            encoding_cmap = Some(std::sync::Arc::clone(&read.mappings));
                         }
-                        encoding_program = Some(data);
+                        program_wmode = read.writing_mode;
                     }
                 }
             }
@@ -2485,7 +2591,7 @@ impl FontInfo {
             // CIDs, or matched through Unicode for widths: an approximation,
             // reported rather than silent.
             if subtype == "Type0" {
-                if let Object::Name(cmap_name) = &resolved_enc_obj {
+                if let Object::Name(cmap_name) = resolved_enc_obj {
                     if let Some(cmap) = super::predefined_cmap::predefined_cmap(cmap_name) {
                         encoding_cmap = Some(cmap);
                     } else if cmap_name != "Identity-H" && cmap_name != "Identity-V" {
@@ -2509,11 +2615,8 @@ impl FontInfo {
 
             // Inspect for `-V` predefined name or embedded `/WMode 1 def`
             // before parse_encoding flattens the variant.
-            let (_enc_name, wm) = Self::resolve_encoding_writing_mode(
-                &resolved_enc_obj,
-                encoding_program.as_deref(),
-                doc,
-            );
+            let (_enc_name, wm) =
+                Self::resolve_encoding_writing_mode(resolved_enc_obj, program_wmode, doc);
             encoding_wmode = wm;
 
             if is_symbolic_font(flags) {
@@ -2526,7 +2629,7 @@ impl FontInfo {
                 log::debug!("Font '{}' using /Encoding entry", base_font);
             }
             let (mut parsed_enc, mut multi_map, glyph_names) = Self::parse_encoding(
-                &resolved_enc_obj,
+                resolved_enc_obj,
                 doc,
                 font_program_enc_cache
                     .as_ref()
@@ -2679,13 +2782,10 @@ impl FontInfo {
         // does not keep.
         let encoding_entry = font_dict
             .get("Encoding")
-            .and_then(|o| match o.as_reference() {
-                Some(r) => doc.load_object(r).ok(),
-                None => Some(o.clone()),
-            });
+            .and_then(|o| doc.resolve_shared(o).ok());
         let names_win_ansi =
-            encoding_entry.as_ref().and_then(Object::as_name) == Some("WinAnsiEncoding");
-        let base_encoding = encoding_entry.as_ref().and_then(|o| {
+            encoding_entry.as_deref().and_then(Object::as_name) == Some("WinAnsiEncoding");
+        let base_encoding = encoding_entry.as_deref().and_then(|o| {
             o.as_dict()
                 .and_then(|d| d.get("BaseEncoding"))
                 .and_then(Object::as_name)
@@ -3057,6 +3157,17 @@ impl FontInfo {
             None
         };
 
+        let _held_cid_tables = match heap_bytes_of(&cid_widths)
+            + heap_bytes_of(&cid_vertical_metrics)
+            + heap_bytes_of(&cff_cid_to_gid)
+        {
+            0 => None,
+            bytes => Some(
+                doc.hold_cid_tables(bytes)
+                    .ok_or_else(|| Error::Font(TOO_MANY_WIDTHS_BY_CID.into()))?,
+            ),
+        };
+
         // The CFF glyph map of a simple font is read only where a code has
         // no other way to its glyph (a fallback of the text, the renderer, the
         // editor): it is built when first read, from the same program,
@@ -3255,6 +3366,7 @@ impl FontInfo {
             glyph_tables: GlyphTables {
                 cff_gid_lazy,
                 names_win_ansi,
+                _held_cid_tables,
                 ..Default::default()
             },
             type0_unicode_memo: std::sync::Arc::new(std::sync::Mutex::new(
@@ -4084,91 +4196,13 @@ fn wrap_cff_in_opentype(cff_data: &[u8]) -> Vec<u8> {
 }
 
 impl FontInfo {
-    /// Parse CIDFont /W array for glyph widths.
-    ///
-    /// Per PDF Spec ISO 32000-1:2008, Section 9.7.4.3, the /W array has two formats:
-    /// - `c [w1 w2 ... wn]` - CID c has width w1, c+1 has width w2, etc.
-    /// - `cfirst clast w` - CIDs from cfirst to clast all have width w
-    ///
-    /// These formats can be mixed in a single array.
-    ///
-    /// # Example /W array
-    /// ```pdf
-    /// /W [
-    ///   1 [500 600 700] % CID 1=500, CID 2=600, CID 3=700
-    ///   100 200 300 % CIDs 100-200 all have width 300
-    /// ]
-    /// ```
-    /// Inspect a Type0 font's `/Encoding` object and resolve the writing
-    /// mode it implies, plus the encoding name preserved for diagnostics.
-    ///
-    /// Returns a pair `(name, wmode)` where:
-    /// - `name` is the predefined-CMap name when `/Encoding` is a `/Name`
-    ///   atom (`Identity-H`, `Identity-V`, `UniJIS-UTF16-V`, …) or the
-    ///   embedded CMap stream's `/CMapName` value when `/Encoding` is a
-    ///   stream/dict reference.
-    /// - `wmode` is `1` when the resolved name ends in `-V` or equals the
-    ///   bare legacy `V`, or when the embedded CMap stream contains a
-    ///   `/WMode 1 def` directive. `0` otherwise (including unknown).
-    ///
-    /// The two signals are surfaced separately so callers can apply the
-    /// precedence rules from ISO 32000-1 §9.7.5.4: an embedded CMap stream's
-    /// explicit `/WMode` overrides what the name might suggest.
-    /// Put the base a CMap stream names with `/UseCMap` (Table 120) under
-    /// it. A base that is itself a stream may name its own; the chain is
-    /// followed a few links deep, which no producer exceeds and a cycle does.
-    /// A base named as a predefined CMap (Table 118) ends the chain.
-    fn with_use_cmap_base(
-        cmap: super::cmap::CidCMap,
-        cmap_obj: &Object,
-        doc: &PdfDocument,
-    ) -> super::cmap::CidCMap {
-        const MAX_USE_CMAP_DEPTH: usize = 8;
-        let mut chain = Vec::new();
-        // A predefined CMap (Table 118) named as a base ends the chain.
-        let mut predefined = None;
-        let mut current = cmap_obj.clone();
-        for _ in 0..MAX_USE_CMAP_DEPTH {
-            let base_ref = match current.as_dict().and_then(|d| d.get("UseCMap")) {
-                Some(Object::Reference(r)) => *r,
-                Some(Object::Name(name)) => {
-                    predefined = super::predefined_cmap::predefined_cmap(name);
-                    break;
-                },
-                _ => break,
-            };
-            let Ok(base_obj) = doc.load_object(base_ref) else {
-                break;
-            };
-            let Ok(data) = doc.decode_stream_with_encryption(&base_obj, base_ref) else {
-                break;
-            };
-            chain.push(super::cmap::parse_cid_cmap(&data));
-            current = base_obj;
-        }
-        // Innermost base first: each CMap sits over the one it names.
-        let mut base = predefined;
-        for over in chain.into_iter().rev() {
-            base = Some(std::sync::Arc::new(match base {
-                Some(b) => over.with_shared_base(b),
-                None => over,
-            }));
-        }
-        match base {
-            Some(base) => cmap.with_shared_base(base),
-            None => cmap,
-        }
-    }
-
     /// The writing mode an `/Encoding` gives a Type0 font: a predefined
     /// CMap's by its name, an embedded CMap's by its program's `/WMode`,
     /// else its dictionary's, else its name's (§9.7.5.3, Table 120).
-    /// `program` is the embedded CMap stream as the document decodes it —
-    /// decrypted in an encrypted file (§7.6.2), through its filters however
-    /// they are named — the bytes the CMap's mappings were read from.
+    /// `program_wmode` is what the program of the embedded CMap sets, if it does.
     fn resolve_encoding_writing_mode(
         enc_obj: &Object,
-        program: Option<&[u8]>,
+        program_wmode: Option<u8>,
         doc: &PdfDocument,
     ) -> (Option<String>, u8) {
         // Case 1: /Encoding is a /Name atom — predefined CMap name.
@@ -4185,12 +4219,6 @@ impl FontInfo {
             .and_then(|n| n.as_name())
             .map(|s| s.to_string());
 
-        // Scan the decoded program for /WMode. A stream that did not decode
-        // has none, and the dictionary or name decides.
-        let stream_wmode = program.and_then(|bytes| {
-            crate::fonts::cmap::parse_wmode_directive_public(&String::from_utf8_lossy(bytes))
-        });
-
         let name_wmode = name
             .as_deref()
             .map(wmode_from_predefined_cmap_name)
@@ -4201,7 +4229,7 @@ impl FontInfo {
             .and_then(|d| doc.entry_integer(d, "WMode"))
             .and_then(|w| u8::try_from(w).ok())
             .filter(|w| *w <= 1);
-        let wmode = stream_wmode.or(dict_wmode).unwrap_or(name_wmode);
+        let wmode = program_wmode.or(dict_wmode).unwrap_or(name_wmode);
         (name, wmode)
     }
 
@@ -4822,25 +4850,20 @@ impl FontInfo {
                 log::info!("Found /Differences array in encoding dictionary");
 
                 // Resolve indirect reference for /Differences itself
-                let resolved_diff = if let Some(obj_ref) = differences_obj.as_reference() {
-                    doc.load_object(obj_ref).ok()
-                } else {
-                    None
-                };
-                let diff_obj = resolved_diff.as_ref().unwrap_or(differences_obj);
+                let resolved_diff = doc.resolve_shared(differences_obj).ok();
+                let diff_obj = resolved_diff.as_deref().unwrap_or(differences_obj);
 
                 if let Some(diff_array) = diff_obj.as_array() {
                     log::info!("/Differences array has {} items", diff_array.len());
                     let mut current_code: u32 = 0;
+                    if diff_array.len() > MAX_DIFFERENCES {
+                        report_differences_left_out(doc, diff_array.len());
+                    }
 
-                    for item in diff_array {
+                    for item in diff_array.iter().take(MAX_DIFFERENCES) {
                         // Resolve indirect references within the array
-                        let resolved_item = if let Some(obj_ref) = item.as_reference() {
-                            doc.load_object(obj_ref).ok()
-                        } else {
-                            None
-                        };
-                        let actual_item = resolved_item.as_ref().unwrap_or(item);
+                        let resolved_item = doc.resolve_shared(item).ok();
+                        let actual_item = resolved_item.as_deref().unwrap_or(item);
 
                         match actual_item {
                             Object::Integer(code) => {
@@ -4909,8 +4932,8 @@ impl FontInfo {
                             _ => {
                                 // Invalid item in /Differences array - skip
                                 log::warn!(
-                                    "Unexpected item in /Differences array: {:?}",
-                                    actual_item
+                                    "Unexpected item in /Differences array: {}",
+                                    actual_item.type_name()
                                 );
                             },
                         }
@@ -4921,7 +4944,7 @@ impl FontInfo {
                         encoding_map.len()
                     );
                 } else {
-                    log::warn!("/Differences is not an array: {:?}", diff_obj);
+                    log::warn!("/Differences is not an array but {}", diff_obj.type_name());
                 }
             }
 
@@ -5026,9 +5049,23 @@ impl FontInfo {
         } else {
             0
         };
+        // The codes past the table are those of a font of many; a map keeps
+        // room for twice what it holds.
+        let overflow = if self.subtype == "Type0" {
+            TYPE0_UNICODE_MEMO_MAX
+                * (2 * std::mem::size_of::<(u32, (Option<Box<str>>, u8))>() + MAX_KEPT_TEXT_BYTES)
+        } else {
+            0
+        };
         // The struct itself and its small tables, and the per-code text
         // table at its fixed limit.
-        1024 + program + drawn + to_unicode + encoding_cmap + tables + UnicodeTable::MAX_BYTES
+        1024 + program
+            + drawn
+            + to_unicode
+            + encoding_cmap
+            + tables
+            + UnicodeTable::MAX_BYTES
+            + overflow
     }
 
     /// The CID a character code selects in a Type0 font (§9.7.5).
@@ -5384,6 +5421,11 @@ impl FontInfo {
             return w;
         }
         self.default_width
+    }
+
+    /// Whether the font is one whose widths a reader has without being told (§9.6.2.2).
+    pub(crate) fn has_built_in_widths(&self) -> bool {
+        self.get_standard_font_width(u16::from(b'A')).is_some()
     }
 
     /// Look up width from standard 14 font metrics when /Widths array is absent
@@ -6593,6 +6635,12 @@ impl FontInfo {
                     // same code again cannot wait on itself; a decode raced by
                     // another thread gives the same value.
                     let (text, flags) = self.decode_char_fresh(char_code);
+                    if !is_short(text.as_deref()) {
+                        if flags != 0 {
+                            record_decode_report(self, flags);
+                        }
+                        return text.map(std::borrow::Cow::Owned);
+                    }
                     let _ = entry.set((text.map(String::into_boxed_str), flags));
                     entry.get().expect("set above")
                 },
@@ -6617,22 +6665,24 @@ impl FontInfo {
                 return (text.as_deref().map(str::to_owned), *flags);
             }
             let (text, flags) = self.decode_char_fresh(char_code);
-            let _ = entry.set((text.clone().map(String::into_boxed_str), flags));
+            if is_short(text.as_deref()) {
+                let _ = entry.set((text.clone().map(String::into_boxed_str), flags));
+            }
             return (text, flags);
         }
         // Codes past the table: the font's overflow memo. Read and write are
         // separate lock scopes so the decode in between never holds the lock.
         if let Ok(memo) = self.glyph_tables.unicode_overflow.lock() {
             if let Some((cached, flags)) = memo.get(&char_code) {
-                return (cached.clone(), *flags);
+                return (cached.as_deref().map(str::to_owned), *flags);
             }
         }
         let (result, flags) = self.decode_char_fresh(char_code);
         if let Ok(mut memo) = self.glyph_tables.unicode_overflow.lock() {
             // Bounded: past the limit a code is decoded again each time,
             // which gives the same text.
-            if memo.len() < TYPE0_UNICODE_MEMO_MAX {
-                memo.insert(char_code, (result.clone(), flags));
+            if memo.len() < TYPE0_UNICODE_MEMO_MAX && is_short(result.as_deref()) {
+                memo.insert(char_code, (result.as_deref().map(Box::from), flags));
             }
         }
         (result, flags)

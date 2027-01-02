@@ -461,6 +461,22 @@ pub(crate) fn attribute_operator_cap_since(start: usize, page: usize) {
     });
 }
 
+thread_local! {
+    /// The document that this thread's sink is lent to, by its address; 0 for none.
+    static LENT_TO: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Lends this thread's sink to the document at address `document`, or to none (0), and gives
+/// the one it was lent to before.
+pub(crate) fn lend_sink_to(document: usize) -> usize {
+    LENT_TO.replace(document)
+}
+
+/// Whether this thread's sink is lent to the document at address `document`.
+pub(crate) fn sink_is_lent_to(document: usize) -> bool {
+    LENT_TO.get() == document
+}
+
 /// Put warnings back at the front of this thread's sink.
 ///
 /// Used to restore diagnostics belonging to a document that is mid-flight when

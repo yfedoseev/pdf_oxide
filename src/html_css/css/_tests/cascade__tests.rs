@@ -338,3 +338,88 @@ fn many_properties() {
     assert!(styles.get("font-size").is_some());
     assert!(styles.get("margin").is_some());
 }
+
+/// The conversion's cascade gives what the full one does for each property it reads, and
+/// nothing else, whatever order, importance and repeats the rules have.
+#[test]
+fn test_the_cascade_for_conversion_is_the_full_one_cut_down() {
+    let css = "
+            p { color: red; --mine: 1; margin: 1px !important; margin: 2px; cursor: help; }
+            .lead { color: green; color: blue; unknown: 3; margin: 3px; width: 1px !important; }
+            p { width: 2px !important; width: 3px; color: black; }
+            #main p { padding: 4px; padding: 5px; other: 6; }
+            body { font-size: 9px; quotes: none; text-shadow: none; }
+        ";
+    let ss = parse_stylesheet(css).unwrap();
+    let (d, ix) = build_dom();
+    let element = |at: usize| MockEl {
+        dom: &d,
+        idx: ix[at],
+    };
+    let listed = |styles: &ComputedStyles<'_>, all: bool| {
+        let mut listed: Vec<String> = styles
+            .iter()
+            .filter(|(name, _)| all || is_read_by_conversion(name))
+            .map(|(name, value)| format!("{name}: {value:?}"))
+            .collect();
+        listed.sort();
+        listed
+    };
+    let (mut full, mut cut): (Option<ComputedStyles<'_>>, Option<ComputedStyles<'_>>) =
+        (None, None);
+    for at in 0..ix.len() {
+        full = Some(cascade(&ss, element(at), full.as_ref()));
+        cut = Some(cascade_for_conversion(&ss, element(at), cut.as_ref()));
+        let (full, cut) = (full.as_ref().unwrap(), cut.as_ref().unwrap());
+        assert_eq!(listed(cut, true), listed(full, false));
+    }
+}
+
+#[test]
+fn test_the_properties_the_conversion_reads_are_sorted() {
+    assert!(READ_BY_CONVERSION.is_sorted());
+}
+
+/// Declarations of properties nobody reads, and repeats of one that is read, cost nothing
+/// for each element they match.
+#[test]
+fn test_an_element_does_not_pay_for_declarations_that_do_not_count() {
+    let mut css = String::from("p { ");
+    for i in 0..1_000 {
+        css += &format!("x{i}: 1; color: red; ");
+    }
+    css += "} p::before { content: 'a'; ";
+    css += &"content: 'b'; ".repeat(1_000);
+    css += "}";
+    let ss = parse_stylesheet(&css).unwrap();
+    let (d, ix) = build_dom();
+    let p = MockEl {
+        dom: &d,
+        idx: ix[3],
+    };
+    crate::work::reset();
+    for _ in 0..10 {
+        assert_eq!(cascade_for_conversion(&ss, p, None).len(), 1);
+    }
+    assert_eq!(crate::work::count(crate::work::Work::CascadeDeclarations), 10);
+    assert_eq!(pseudo_content_for(&ss, p, PseudoKind::Before), Some("b".to_string()));
+}
+
+/// The names of properties are read in any case for generated content, and the last of two
+/// spellings of one property wins (CSS Syntax 3 §9).
+#[test]
+fn test_generated_content_reads_property_names_in_any_case() {
+    let (d, ix) = build_dom();
+    let p = MockEl {
+        dom: &d,
+        idx: ix[3],
+    };
+    for (css, expected) in [
+        ("p::before { CONTENT: 'a' }", "a"),
+        ("p::before { content: 'a'; Content: 'b' }", "b"),
+        ("p::before { Content: 'a' !important; content: 'b' }", "a"),
+    ] {
+        let ss = parse_stylesheet(css).unwrap();
+        assert_eq!(pseudo_content_for(&ss, p, PseudoKind::Before), Some(expected.to_string()));
+    }
+}

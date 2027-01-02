@@ -26,7 +26,7 @@ fn big_integer_token() -> String {
     "9".repeat(400)
 }
 
-/// One page; the information dictionary and the trailer both carry `literal`.
+/// One page; it, the information dictionary and the trailer carry `literal`.
 fn document(literal: &str) -> Vec<u8> {
     let mut buf = b"%PDF-1.7\n".to_vec();
     let mut off = vec![0usize; 6];
@@ -36,7 +36,7 @@ fn document(literal: &str) -> Vec<u8> {
         &mut buf,
         &mut off,
         3,
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+        &format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Huge {literal} >>"),
     );
     stream(&mut buf, &mut off, 4, b"");
     obj(&mut buf, &mut off, 5, &format!("<< /Title (Doc) /Huge {literal} >>"));

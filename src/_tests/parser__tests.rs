@@ -672,3 +672,72 @@ fn test_parse_dictionary_with_extra_whitespace() {
     let dict = obj.as_dict().unwrap();
     assert_eq!(dict.get("Type").unwrap().as_name(), Some("Page"));
 }
+
+/// A `/Length` that is wrong costs a look at where it leads, not all it spans: any
+/// number of streams may each state one that reaches far into the file.
+#[test]
+fn test_streams_with_wrong_lengths_are_read_in_linear_time() {
+    const STREAMS: usize = 100_000;
+    let mut array = b"[".to_vec();
+    for _ in 0..STREAMS {
+        array.extend(b"<< /Length 2000000 >> stream\nx\nendstream ");
+    }
+    array.push(b']');
+    let start = crate::test_clock::thread_cpu();
+    let (rest, object) = parse_object(&array).expect("read");
+    let taken = crate::test_clock::thread_cpu().saturating_sub(start);
+    assert_eq!(rest, b"");
+    let streams = object.as_array().expect("an array");
+    assert_eq!(streams.len(), STREAMS);
+    let is_read =
+        |stream: &Object| matches!(stream, Object::Stream { data, .. } if data[..] == b"x"[..]);
+    assert!(streams.iter().all(is_read));
+    assert!(taken < std::time::Duration::from_secs(5), "{taken:?}");
+}
+
+/// Blanks after the data of a stream do not make its length wrong; text does.
+#[test]
+fn test_the_length_of_a_stream_leads_to_its_end() {
+    let data = |stream: &str| match parse_object(stream.as_bytes()).expect("read").1 {
+        Object::Stream { data, .. } => data.to_vec(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(data("<< /Length 3 >> stream\nabcendstream"), b"abc");
+    assert_eq!(data("<< /Length 3 >> stream\nabc \r\n \nendstream"), b"abc");
+    // A NUL is white space too (Table 1).
+    let holds_the_word = "<< /Length 12 >> stream\na endstream \0endstream";
+    assert_eq!(data(holds_the_word), b"a endstream ");
+    assert_eq!(data("<< /Length 2 >> stream\nabc\nendstream"), b"abc");
+    assert_eq!(data("<< /Length 0 >> stream\n% a\n1 0 R\nendstream"), b"% a\n1 0 R");
+}
+
+/// What an object keeps is counted over all its levels: past the limit its values are read
+/// and let go, which is said once, and the object ends where it does.
+#[test]
+fn test_an_object_keeps_a_limited_number_of_values() {
+    const LIMIT: usize = MAX_VALUES_OF_AN_OBJECT;
+    let kept_of = |input: &[u8]| {
+        crate::extractors::warnings::drain_global_warnings();
+        let (rest, object) = parse_object(input).expect("is read");
+        assert_eq!(rest, b" 7");
+        let warnings = crate::extractors::warnings::drain_global_warnings();
+        let messages: Vec<String> = warnings.into_iter().map(|w| w.message).collect();
+        (object, messages)
+    };
+    let names = |n: usize| "/".repeat(n);
+    let (object, messages) = kept_of(format!("[{}] 7", names(LIMIT)).as_bytes());
+    assert_eq!((object.as_array().map(|a| a.len()), messages), (Some(LIMIT), Vec::new()));
+    let said = "an object holds more than 2000000 values; the later ones are left out";
+    // The inner array and its first values are the limit's; the last ones are let go.
+    let (object, messages) = kept_of(format!("[[{}]/A/B] 7", names(LIMIT)).as_bytes());
+    let outer = object.as_array().expect("an array");
+    let inner = outer
+        .iter()
+        .filter_map(|value| value.as_array())
+        .map(|a| a.len());
+    assert_eq!((outer.len(), inner.collect::<Vec<_>>()), (0, Vec::<usize>::new()));
+    assert_eq!(messages, [said]);
+    // The count starts anew with the next object.
+    let (object, messages) = kept_of(b"[1 2] 7");
+    assert_eq!((object.as_array().map(|a| a.len()), messages), (Some(2), Vec::new()));
+}

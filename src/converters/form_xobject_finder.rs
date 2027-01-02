@@ -49,45 +49,7 @@ pub fn find_inline_image_invocations(
     doc: &crate::document::PdfDocument,
     page_idx: usize,
 ) -> Vec<FormInvocation> {
-    let content_bytes = match doc.cached_page_content(page_idx) {
-        Ok(b) => b,
-        Err(_) => return Vec::new(),
-    };
-    let ops = match parse_content_stream(&content_bytes) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut ctm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let mut stack: Vec<[f32; 6]> = Vec::new();
-    let mut out = Vec::new();
-    let mut inline_idx = 0usize;
-    for op in ops {
-        match op {
-            Operator::SaveState => {
-                stack.push(ctm);
-            },
-            Operator::RestoreState => {
-                if let Some(prev) = stack.pop() {
-                    ctm = prev;
-                }
-            },
-            Operator::Cm { a, b, c, d, e, f } => {
-                ctm = matrix_multiply(&[a, b, c, d, e, f], &ctm);
-            },
-            Operator::InlineImage { .. } => {
-                // Inline image source space is the unit square.
-                let bbox_pt = transform_bbox(&(0.0, 0.0, 1.0, 1.0), &ctm);
-                out.push(FormInvocation {
-                    name: format!("__inline_{inline_idx}"),
-                    bbox_pt,
-                });
-                inline_idx += 1;
-            },
-            _ => {},
-        }
-    }
-    out
+    drawn_on(doc, page_idx).1
 }
 
 /// Scan `page_idx`'s content stream for `Do` operators that invoke
@@ -97,82 +59,64 @@ pub fn find_form_xobject_invocations(
     doc: &crate::document::PdfDocument,
     page_idx: usize,
 ) -> Vec<FormInvocation> {
-    // Fetch page resources/XObject dict so we can filter Do operands
-    // to only Form-type XObjects (skip raster Images already handled
-    // by `extract_page_images`).
-    let xobject_dict = match get_page_xobjects(doc, page_idx) {
-        Some(d) => d,
-        None => return Vec::new(),
-    };
+    drawn_on(doc, page_idx).0
+}
 
-    // Map name → Form-XObject info (BBox, optional Matrix). Names
-    // not present here are either raster Images (skipped here) or
-    // unresolvable refs.
-    let mut form_info: HashMap<String, FormGeometry> = HashMap::new();
-    #[expect(
-        clippy::iter_over_hash_type,
-        reason = "each entry is inserted into a map under its own name"
-    )]
-    for (name, value) in &xobject_dict {
-        let obj_ref = match value.as_reference() {
-            Some(r) => r,
-            None => continue,
-        };
-        if let Some(geom) = load_form_geometry(doc, obj_ref) {
-            form_info.insert(name.clone(), geom);
-        }
-    }
-    if form_info.is_empty() {
-        return Vec::new();
-    }
-
-    // Pull the page's content stream bytes. `get_page_content_data`
-    // joins all stream parts in order and decompresses them.
-    let content_bytes = match doc.cached_page_content(page_idx) {
-        Ok(b) => b,
-        Err(_) => return Vec::new(),
+/// The places where the content of `page_idx` draws form XObjects, and those where it
+/// draws inline images.
+fn drawn_on(
+    doc: &crate::document::PdfDocument,
+    page_idx: usize,
+) -> (Vec<FormInvocation>, Vec<FormInvocation>) {
+    let (mut forms, mut inline) = (Vec::new(), Vec::new());
+    let Ok(content) = doc.cached_page_content(page_idx) else {
+        return (forms, inline);
     };
-    let ops = match parse_content_stream(&content_bytes) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
+    let Ok(operators) = parse_content_stream(&content) else {
+        return (forms, inline);
     };
+    let xobjects = page_xobjects(doc, page_idx);
+    let xobjects = xobjects.as_ref().and_then(|all| all.as_dict());
+    // What each name stands for: `None` for an image, which the caller has from
+    // elsewhere, and for what cannot be read.
+    let mut named: HashMap<String, Option<FormGeometry>> = HashMap::new();
 
-    // Walk the operator stream tracking the CTM. PDF spec §8.3.4:
-    //   - `q` saves graphics state; `Q` restores.
-    //   - `cm` concatenates a 6-element matrix to the current CTM.
-    //   - `Do` invokes the named XObject, transforming its own
-    //     coordinate system through the current CTM (and the form's
-    //     own `/Matrix` if present) before drawing.
+    // §8.3.4: `q` saves the matrix, `Q` restores it and `cm` is put before it. `Do`
+    // draws a form through it, and through the form's own `/Matrix` before.
     let mut ctm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut stack: Vec<[f32; 6]> = Vec::new();
-    let mut out = Vec::new();
-    for op in ops {
-        match op {
-            Operator::SaveState => {
-                stack.push(ctm);
-            },
-            Operator::RestoreState => {
-                if let Some(prev) = stack.pop() {
-                    ctm = prev;
-                }
-            },
+    for operator in operators {
+        match operator {
+            Operator::SaveState => stack.push(ctm),
+            Operator::RestoreState => ctm = stack.pop().unwrap_or(ctm),
             Operator::Cm { a, b, c, d, e, f } => {
                 ctm = matrix_multiply(&[a, b, c, d, e, f], &ctm);
             },
+            Operator::InlineImage { .. } => {
+                // An inline image fills the unit square.
+                inline.push(FormInvocation {
+                    name: format!("__inline_{}", inline.len()),
+                    bbox_pt: transform_bbox(&(0.0, 0.0, 1.0, 1.0), &ctm),
+                });
+            },
             Operator::Do { name } => {
-                if let Some(geom) = form_info.get(&name) {
-                    let mut effective = ctm;
-                    if let Some(form_matrix) = geom.matrix {
-                        effective = matrix_multiply(&form_matrix, &ctm);
-                    }
-                    let bbox_pt = transform_bbox(&geom.bbox, &effective);
-                    out.push(FormInvocation { name, bbox_pt });
+                if !named.contains_key(&name) {
+                    let form = xobjects
+                        .and_then(|all| all.get(&name)?.as_reference())
+                        .and_then(|form| load_form_geometry(doc, form));
+                    named.insert(name.clone(), form);
                 }
+                let Some(Some(form)) = named.get(&name) else {
+                    continue;
+                };
+                let matrix = form.matrix.map_or(ctm, |own| matrix_multiply(&own, &ctm));
+                let bbox_pt = transform_bbox(&form.bbox, &matrix);
+                forms.push(FormInvocation { name, bbox_pt });
             },
             _ => {},
         }
     }
-    out
+    (forms, inline)
 }
 
 struct FormGeometry {
@@ -186,7 +130,7 @@ fn load_form_geometry(
     doc: &crate::document::PdfDocument,
     obj_ref: ObjectRef,
 ) -> Option<FormGeometry> {
-    let obj = doc.load_object(obj_ref).ok()?;
+    let obj = doc.load_object_shared(obj_ref).ok()?;
     let dict = obj.as_dict()?;
     if dict.get("Subtype").and_then(|s| s.as_name()) != Some("Form") {
         return None;
@@ -220,29 +164,15 @@ fn load_form_geometry(
     Some(FormGeometry { bbox, matrix })
 }
 
-fn get_page_xobjects(
+/// The XObjects that the resources of a page name.
+fn page_xobjects(
     doc: &crate::document::PdfDocument,
     page_idx: usize,
-) -> Option<HashMap<String, Object>> {
+) -> Option<std::sync::Arc<Object>> {
     let page = doc.page_object(page_idx).ok()?;
-    let page_dict = page.as_dict()?;
-    let resources = {
-        let r = page_dict.get("Resources")?;
-        match r.as_reference() {
-            Some(rref) => doc.load_object(rref).ok()?,
-            None => r.clone(),
-        }
-    };
-    let res_dict = resources.as_dict()?;
-    let xobjects = {
-        let x = res_dict.get("XObject")?;
-        match x.as_reference() {
-            Some(xref) => doc.load_object(xref).ok()?,
-            None => x.clone(),
-        }
-    };
-    let dict = xobjects.as_dict()?;
-    Some(dict.clone())
+    let resources = doc.resolve_shared(page.as_dict()?.get("Resources")?).ok()?;
+    let xobjects = resources.as_dict()?.get("XObject")?;
+    Some(doc.resolve_shared(xobjects).ok()?.into_shared())
 }
 
 fn as_number(obj: &Object) -> Option<f32> {
@@ -292,10 +222,41 @@ pub fn rasterize_form_and_inline_regions(
     page_h_pt: f32,
     existing_rects_pdf: &[(f32, f32, f32, f32)],
 ) -> Vec<((f32, f32, f32, f32), Vec<u8>)> {
+    let pictures = super::office_export::Pictures::of(doc);
+    pictures.regions_on(page_idx, page_h_pt, existing_rects_pdf)
+}
+
+/// The most places of one page that are drawn as pictures of their own.
+#[cfg(feature = "rendering")]
+const MAX_REGIONS_OF_PAGE: usize = 4096;
+
+/// Each of `regions` once, in order.
+#[cfg(feature = "rendering")]
+fn distinct(regions: impl Iterator<Item = Region>) -> Vec<Region> {
+    let mut seen = std::collections::HashSet::new();
+    let bits = |&(x, y, w, h): &Region| [x, y, w, h].map(f32::to_bits);
+    regions.filter(|region| seen.insert(bits(region))).collect()
+}
+
+/// A place on a page: the lower left corner, the width and the height.
+#[cfg(feature = "rendering")]
+type Region = (f32, f32, f32, f32);
+
+/// [`rasterize_form_and_inline_regions`], as long as `keep` takes the pictures.
+///
+/// A place that is drawn again and again is one picture: it shows all that is there.
+#[cfg(feature = "rendering")]
+pub(crate) fn rasterize_regions(
+    doc: &crate::document::PdfDocument,
+    page_idx: usize,
+    page_h_pt: f32,
+    existing_rects_pdf: &[Region],
+    keep: impl Fn(&[u8]) -> bool,
+) -> Vec<(Region, Vec<u8>)> {
     use crate::rendering::{render_page, ImageFormat as RFmt, RenderOptions};
 
-    let mut invs = find_form_xobject_invocations(doc, page_idx);
-    invs.extend(find_inline_image_invocations(doc, page_idx));
+    let (forms, inline) = drawn_on(doc, page_idx);
+    let existing = distinct(existing_rects_pdf.iter().copied());
 
     // Same heuristics as `pdf_to_ir::extract_page_images`:
     // - drop pixel-tiny boxes (probably parser artefacts);
@@ -303,13 +264,24 @@ pub fn rasterize_form_and_inline_regions(
     //   page itself (extreme outliers, likely CTM noise);
     // - drop regions that significantly overlap an already-extracted
     //   raster Image (avoid rendering the seal twice).
-    invs.retain(|inv| {
-        let (_, _, w, h) = inv.bbox_pt;
-        w >= 4.0 && h >= 4.0 && w < page_h_pt * 1.5 && h < page_h_pt
-    });
+    let of_a_size =
+        |&(_, _, w, h): &Region| w >= 4.0 && h >= 4.0 && w < page_h_pt * 1.5 && h < page_h_pt;
+    let places = forms.iter().chain(&inline).map(|drawn| drawn.bbox_pt);
+    let mut regions = distinct(places.filter(of_a_size));
+    if regions.len() > MAX_REGIONS_OF_PAGE {
+        regions.truncate(MAX_REGIONS_OF_PAGE);
+        super::office_export::report_left_out(
+            doc,
+            page_idx,
+            format!(
+                "forms are drawn in more than {MAX_REGIONS_OF_PAGE} places; the rest of them \
+                 are not in the Office document"
+            ),
+        );
+    }
     let overlaps = |bbox: &(f32, f32, f32, f32)| -> bool {
         let (ix, iy, iw, ih) = *bbox;
-        existing_rects_pdf.iter().any(|(rx, ry, rw, rh)| {
+        existing.iter().any(|(rx, ry, rw, rh)| {
             let l = ix.max(*rx);
             let r = (ix + iw).min(rx + rw);
             let b = iy.max(*ry);
@@ -319,8 +291,8 @@ pub fn rasterize_form_and_inline_regions(
             area > 0.0 && inter / area > 0.5
         })
     };
-    invs.retain(|inv| !overlaps(&inv.bbox_pt));
-    if invs.is_empty() {
+    regions.retain(|region| !overlaps(region));
+    if regions.is_empty() {
         return Vec::new();
     }
 
@@ -330,23 +302,20 @@ pub fn rasterize_form_and_inline_regions(
     // page with N Form-XObjects re-rendered the page N times. On a
     // 10-page LaTeX paper with 12 Form-XObjects we saw 263 seconds
     // for PDF→DOCX; with this caching it should drop by ~Nx.
-    // A second document over the same bytes or file, shared, not copied.
-    if doc.source_len() == 0 {
-        return Vec::new();
-    }
-    let doc_mut = match doc.reopen() {
-        Ok(d) => d,
-        Err(_) => return Vec::new(),
-    };
+    // From `doc` itself: a document opened anew for each page reads the whole
+    // file again for each.
     let dpi: u32 = 150;
     let opts = RenderOptions {
         dpi,
         format: RFmt::Png,
         ..Default::default()
     };
-    let full = match render_page(&doc_mut, page_idx, &opts) {
+    let full = match render_page(doc, page_idx, &opts) {
         Ok(i) => i,
-        Err(_) => return Vec::new(),
+        Err(error) => {
+            super::office_export::report_undrawn(doc, page_idx, &error);
+            return Vec::new();
+        },
     };
     let full_img = match image::load_from_memory(&full.data) {
         Ok(i) => i,
@@ -356,9 +325,8 @@ pub fn rasterize_form_and_inline_regions(
     let img_w = full_img.width();
     let img_h = full_img.height();
 
-    let mut out = Vec::with_capacity(invs.len());
-    for inv in invs {
-        let (x_pdf, y_pdf, w, h) = inv.bbox_pt;
+    let mut out = Vec::new();
+    for (x_pdf, y_pdf, w, h) in regions {
         // PDF y-up → image y-down. Image origin is top-left.
         let top_y_pt = page_h_pt - (y_pdf + h);
         let cx = (x_pdf * scale).round().max(0.0) as u32;
@@ -376,6 +344,9 @@ pub fn rasterize_form_and_inline_regions(
         let Some(buf) = office_picture_png(&cropped) else {
             continue;
         };
+        if !keep(&buf) {
+            break;
+        }
         out.push(((x_pdf, y_pdf, w, h), buf));
     }
     out

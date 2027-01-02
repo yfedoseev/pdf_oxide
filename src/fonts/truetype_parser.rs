@@ -127,9 +127,14 @@ impl<'a> TrueTypeFont<'a> {
     fn build_width_table(&mut self) {
         let units_per_em = self.face.units_per_em();
 
+        // The advances as the table has them, which are those of the default
+        // instance of a variable font: asked for through the face, each is
+        // worked out again from the font's variation tables.
+        let advances = self.face.tables().hmtx;
         for glyph_id in 0..self.face.number_of_glyphs() {
-            let glyph = GlyphId(glyph_id);
-            let advance = self.face.glyph_hor_advance(glyph).unwrap_or(0);
+            let advance = advances
+                .and_then(|table| table.advance(GlyphId(glyph_id)))
+                .unwrap_or(0);
             // Store as width in units of 1/1000 of em
             let width_1000 = (advance as u32 * 1000 / units_per_em as u32) as u16;
             self.glyph_widths.insert(glyph_id, width_1000);

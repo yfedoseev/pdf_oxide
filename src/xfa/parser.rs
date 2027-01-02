@@ -37,6 +37,35 @@ const MAX_ELEMENT_DEPTH: usize = 256;
 /// ordinary form of a few thousand rows is past a multiple of its size.
 const BINDING_BYTES_FLOOR: usize = 64 * 1024 * 1024;
 
+/// The most bytes the packets of a form may have together, decoded. A form with its
+/// pictures is a few megabytes; the packets are held several times over while they are
+/// read, and a few hundred bytes of a file may decode to gigabytes of them.
+pub(super) const MAX_PACKET_BYTES: usize = 64 * 1024 * 1024;
+
+/// What the fields and choices of a form may take, as they are read and as they are
+/// converted: about 65,000 fields, or 260,000 choices. Each may be written in eight bytes.
+const MAX_FORM_BYTES: usize = 256 * 1024 * 1024;
+const BYTES_OF_A_FIELD: usize = 4096;
+const BYTES_OF_A_CHOICE: usize = 1024;
+
+/// Refuses a form whose packets have `bytes` in all, if these are too many.
+pub(super) fn check_packet_bytes(bytes: usize) -> Result<()> {
+    if bytes > MAX_PACKET_BYTES {
+        return Err(Error::InvalidPdf(format!(
+            "the packets of the XFA form have more than {} MB",
+            MAX_PACKET_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
+fn take_of_form(room: &mut usize, bytes: usize) -> Result<()> {
+    *room = room
+        .checked_sub(bytes)
+        .ok_or_else(|| Error::InvalidPdf("the XFA form has too many fields and choices".into()))?;
+    Ok(())
+}
+
 fn check_depth(open_elements: usize) -> Result<()> {
     if open_elements > MAX_ELEMENT_DEPTH {
         return Err(Error::InvalidPdf("XFA elements nest too deeply".into()));
@@ -228,6 +257,9 @@ pub struct XfaParser {
     /// The bindings of the data that are there without a value. The default of
     /// a field does not stand for one of them.
     emptied: HashSet<String>,
+    /// How many bytes the fields and choices of the form may still take, those of all its
+    /// packets together.
+    room: usize,
 }
 
 impl Default for XfaParser {
@@ -244,17 +276,24 @@ impl XfaParser {
             context_stack: Vec::new(),
             binding_parts: Vec::new(),
             emptied: HashSet::new(),
+            room: MAX_FORM_BYTES,
         }
+    }
+
+    /// Takes back all that a form parsed before has left, one that failed above all.
+    fn forget_last_form(&mut self) {
+        *self = Self::new();
     }
 
     /// Parse XFA data from raw bytes.
     ///
     /// The XFA data may be a single XML stream or an array of packets.
     pub fn parse(&mut self, xfa_data: &[u8]) -> Result<XfaForm> {
-        self.emptied.clear();
+        self.forget_last_form();
         // Try to parse as XML
         let xml_str = String::from_utf8_lossy(xfa_data);
-        self.form.template_xml = Some(xml_str.to_string());
+        // A byte that is no UTF-8 stands as three.
+        check_packet_bytes(xml_str.len())?;
 
         // Check if this is a complete XDP (XFA Data Package). A namespace
         // prefix is the writer's choice, so the packets are found by their
@@ -268,6 +307,7 @@ impl XfaParser {
             // Just a datasets packet
             self.parse_datasets(&xml_str)?;
         }
+        self.form.template_xml = Some(xml_str.into_owned());
 
         // Apply dataset values to fields
         self.apply_dataset_values()?;
@@ -279,9 +319,12 @@ impl XfaParser {
     ///
     /// XFA in PDFs can be an array: [name1, stream1, name2, stream2, ...]
     pub fn parse_packets(&mut self, packets: &[(String, Vec<u8>)]) -> Result<XfaForm> {
-        self.emptied.clear();
+        self.forget_last_form();
+        let mut read = 0;
         for (name, data) in packets {
             let xml_str = String::from_utf8_lossy(data);
+            read += xml_str.len();
+            check_packet_bytes(read)?;
 
             match name.as_str() {
                 "template" => {
@@ -415,6 +458,7 @@ impl XfaParser {
                             binding.push_str(&format!("{}[0]", name));
 
                             budget.take(&binding, 0)?;
+                            take_of_form(&mut self.room, BYTES_OF_A_FIELD)?;
 
                             let mut field = XfaField::new(&name, binding);
 
@@ -445,6 +489,7 @@ impl XfaParser {
                             }
                             binding.push_str(&format!("{name}[0]"));
                             budget.take(&binding, 0)?;
+                            take_of_form(&mut self.room, BYTES_OF_A_FIELD)?;
                             let mut group = XfaField::new(&name, binding);
                             group.field_type = XfaFieldType::RadioGroup;
                             let (ox, oy) = offset_of(&subforms);
@@ -548,6 +593,7 @@ impl XfaParser {
                         },
                         value if is_typed_value(value) => {
                             if let (Some(items), Some(field)) = (&mut items, &mut current_field) {
+                                take_of_form(&mut self.room, BYTES_OF_A_CHOICE)?;
                                 items.add_to(&mut field.options);
                             }
                         },
@@ -751,7 +797,9 @@ impl XfaParser {
         e: &'a quick_xml::events::BytesStart<'a>,
         name: &str,
     ) -> Option<String> {
-        for attr in e.attributes().flatten() {
+        // Without the check that no name is repeated, which compares each name
+        // with all before it.
+        for attr in e.attributes().with_checks(false).flatten() {
             if attr.key.as_ref() == name {
                 // One with a reference that stands for nothing is read as it
                 // is written.

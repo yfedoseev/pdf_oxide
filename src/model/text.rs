@@ -169,6 +169,14 @@ pub struct TextSpan {
     #[doc(hidden)]
     #[serde(skip)]
     pub drawn_parts: Vec<DrawnPart>,
+    /// The boxes of the glyphs of the run that the pen went back over after
+    /// drawing them (ISO 32000-1 §9.4.3), whose advance does not tell how far
+    /// they reach. [`Self::bbox`] may not have the last of them: it ends where
+    /// the pen was left, by which rows and columns are told apart. Each is in
+    /// the frame of `bbox`. Runtime metadata only, not serialized.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub past_pen: Vec<Rect>,
     /// True when this span's glyphs were drawn **right-to-left** — successive
     /// glyphs placed at decreasing x (the producer stored RTL text in LOGICAL
     /// order and positioned each glyph individually, ISO 32000-1 §14.8.2.3.3
@@ -349,6 +357,7 @@ impl Default for TextSpan {
             render_mode: 0,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             rtl_draw_logical: false,
             visual_order: false,
@@ -362,6 +371,17 @@ impl Default for TextSpan {
 }
 
 impl TextSpan {
+    /// The heap the span holds: its text and font name, its per-character
+    /// widths and origins and its parts, by their allocated capacity.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.text.capacity()
+            + self.font_name.capacity()
+            + std::mem::size_of::<f32>()
+                * (self.char_widths.capacity() + self.char_x_offsets.capacity())
+            + std::mem::size_of::<DrawnPart>() * self.drawn_parts.capacity()
+            + std::mem::size_of::<Rect>() * self.past_pen.capacity()
+    }
+
     /// The span's own drawn part when [`Self::drawn_parts`] is empty: its box
     /// with the baseline it was drawn on (`bbox.y + snap_shift`).
     pub(crate) fn drawn_part_of_self(&self) -> DrawnPart {
@@ -651,6 +671,96 @@ impl TextSpan {
     /// were drawn with (§9.4.3, §9.4.4): text search measures a match by
     /// them and by nothing less.
     pub(crate) fn recorded_glyph_advances(&self) -> Option<Vec<(f32, f32)>> {
+        self.recorded_advances_up_to(self.bbox.x + self.bbox.width)
+    }
+
+    /// [`Self::recorded_glyph_advances`] for a reader that knows of the glyphs
+    /// past the pen ([`Self::past_pen`]), one of which may begin there.
+    pub(crate) fn recorded_advances_past_the_pen(&self) -> Option<Vec<(f32, f32)>> {
+        let ends = self.past_pen.iter().map(|glyph| glyph.x + glyph.width);
+        self.recorded_advances_up_to(ends.fold(self.bbox.x + self.bbox.width, f32::max))
+    }
+
+    /// Those of [`Self::past_pen`] that are not in [`Self::bbox`]. A turned
+    /// run's box lies along its baseline, unturned about its origin.
+    pub(crate) fn boxes_past_the_end(&self) -> Vec<Rect> {
+        const BOX_ROUNDING: f32 = 0.01;
+        let own = self.bbox;
+        // The box of vertical writing is not laid along the baseline.
+        let angle = if self.wmode == 0 {
+            self.rotation_degrees
+        } else {
+            0.0
+        };
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let is_within = |from: f32, length: f32, whole: f32| {
+            from.min(from + length) >= whole.min(0.0) - BOX_ROUNDING
+                && from.max(from + length) <= whole.max(0.0) + BOX_ROUNDING
+        };
+        let is_in = |glyph: &Rect| {
+            let (dx, dy) = (glyph.x - own.x, glyph.y - own.y);
+            is_within(dx * cos + dy * sin, glyph.width, own.width)
+                && is_within(dy * cos - dx * sin, glyph.height, own.height)
+        };
+        let glyphs = self.past_pen.iter().copied();
+        glyphs.filter(|glyph| !is_in(glyph)).collect()
+    }
+
+    /// Each box of [`Self::past_pen`] with the glyph that drew it, by the
+    /// `origins` of the run's characters: the one that begins where the box
+    /// does, the first of several that do but a combining mark only where no
+    /// letter does, or else the nearest. In the order of the characters.
+    pub(crate) fn past_pen_of(&self, origins: &[f32]) -> Vec<(usize, Rect)> {
+        /// Glyphs looked at of many that begin in one place.
+        const MOST_IN_PLACE: usize = 8;
+        if self.past_pen.is_empty() || origins.is_empty() {
+            return Vec::new();
+        }
+        let mut by_place: Vec<usize> = (0..origins.len()).collect();
+        by_place.sort_by(|&a, &b| origins[a].total_cmp(&origins[b]));
+        let mut boxes: Vec<usize> = (0..self.past_pen.len()).collect();
+        boxes.sort_by(|&a, &b| self.past_pen[a].x.total_cmp(&self.past_pen[b].x));
+        let is_mark: Vec<bool> = self
+            .text
+            .chars()
+            .map(unicode_normalization::char::is_combining_mark)
+            .collect();
+        let is_mark = |of: usize| is_mark.get(of).copied().unwrap_or(false);
+        let mut is_taken = vec![false; origins.len()];
+        let mut found = Vec::with_capacity(boxes.len());
+        let mut at = 0;
+        for index in boxes {
+            let glyph = self.past_pen[index];
+            while at < by_place.len() && origins[by_place[at]] < glyph.x - Self::IN_PLACE {
+                at += 1;
+            }
+            let begin_there = by_place[at..]
+                .iter()
+                .take_while(|&&of| origins[of] <= glyph.x + Self::IN_PLACE)
+                .take(MOST_IN_PLACE);
+            let free = begin_there.copied().filter(|&of| !is_taken[of]);
+            let first = free.min_by_key(|&of| (is_mark(of), of));
+            let of = first.unwrap_or_else(|| {
+                let (before, after) = (at.saturating_sub(1), at.min(by_place.len() - 1));
+                let distance = |place: usize| (origins[by_place[place]] - glyph.x).abs();
+                let is_before = distance(before) < distance(after);
+                by_place[if is_before { before } else { after }]
+            });
+            is_taken[of] = true;
+            while at < by_place.len() && is_taken[by_place[at]] {
+                at += 1;
+            }
+            found.push((of, index, glyph));
+        }
+        found.sort_unstable_by_key(|&(of, index, _)| (of, index));
+        let boxes = found.into_iter();
+        boxes.map(|(of, _, glyph)| (of, glyph)).collect()
+    }
+
+    /// How far apart the origin of a glyph and its box may be by rounding.
+    pub(crate) const IN_PLACE: f32 = 0.02;
+
+    fn recorded_advances_up_to(&self, end: f32) -> Option<Vec<(f32, f32)>> {
         let char_count = self.text.chars().count();
 
         // Preferred path: accurate per-glyph x-origins captured from the
@@ -662,7 +772,7 @@ impl TextSpan {
         let offsets_fit_bbox = self.char_x_offsets.iter().all(|&x| {
             x.is_finite()
                 && x >= self.bbox.x - OFFSET_BBOX_TOLERANCE
-                && x <= self.bbox.x + self.bbox.width + OFFSET_BBOX_TOLERANCE
+                && x <= end + OFFSET_BBOX_TOLERANCE
         });
         if self.char_x_offsets.len() == char_count && offsets_fit_bbox {
             let has_widths = self.char_widths.len() == char_count;
@@ -1352,7 +1462,13 @@ pub(crate) fn into_drawn_frame(spans: Vec<TextSpan>) -> Vec<TextSpan> {
             continue;
         }
         let chars: Vec<char> = span.text.chars().collect();
-        let origins: Vec<(f32, f32)> = span.glyph_advances().unwrap_or_else(|| {
+        let advances = if span.past_pen.is_empty() {
+            span.glyph_advances()
+        } else {
+            let recorded = span.recorded_advances_past_the_pen();
+            recorded.or_else(|| span.glyph_advances())
+        };
+        let origins: Vec<(f32, f32)> = advances.unwrap_or_else(|| {
             let per = span.bbox.width / chars.len().max(1) as f32;
             (0..chars.len())
                 .map(|i| (span.bbox.x + per * i as f32, per))
@@ -1386,6 +1502,13 @@ pub(crate) fn into_drawn_frame(spans: Vec<TextSpan>) -> Vec<TextSpan> {
         // copies only its own slice of them, not the whole run's.
         let char_widths = std::mem::take(&mut span.char_widths);
         let char_x_offsets = std::mem::take(&mut span.char_x_offsets);
+        let drawn_by = if span.past_pen.is_empty() {
+            Vec::new()
+        } else {
+            let origins: Vec<f32> = origins.iter().map(|origin| origin.0).collect();
+            span.past_pen_of(&origins)
+        };
+        span.past_pen = Vec::new();
         span.text = String::new();
         let widths_in_step = char_widths.len() == chars.len();
         let offsets_in_step = char_x_offsets.len() == chars.len();
@@ -1427,6 +1550,7 @@ pub(crate) fn into_drawn_frame(spans: Vec<TextSpan>) -> Vec<TextSpan> {
                 .map(|o| o.0.max(o.0 + o.1))
                 .fold(f32::NEG_INFINITY, f32::max);
             let drawn = parts[part];
+            piece.past_pen = of_glyphs(&drawn_by, start..end);
             piece.bbox = Rect::new(left, drawn.rect.y, (right - left).max(0.0), drawn.rect.height);
             if drawn.font_size != 0.0 {
                 piece.font_size = drawn.font_size;
@@ -1437,3 +1561,14 @@ pub(crate) fn into_drawn_frame(spans: Vec<TextSpan>) -> Vec<TextSpan> {
     }
     out
 }
+
+/// The boxes of the glyphs in `range`, of those [`TextSpan::past_pen_of`] gave.
+pub(crate) fn of_glyphs(boxes: &[(usize, Rect)], range: std::ops::Range<usize>) -> Vec<Rect> {
+    let before = |end: usize| boxes.partition_point(|&(of, _)| of < end);
+    let of_range = &boxes[before(range.start)..before(range.end)];
+    of_range.iter().map(|&(_, glyph)| glyph).collect()
+}
+
+#[cfg(test)]
+#[path = "_tests/text__past_pen_tests.rs"]
+mod past_pen_tests;

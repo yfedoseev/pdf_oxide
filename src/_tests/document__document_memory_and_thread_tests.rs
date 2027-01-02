@@ -1066,3 +1066,122 @@ fn test_a_whole_document_read_on_threads_interprets_each_page_at_most_twice() {
         doc.content_interpretations()
     );
 }
+
+/// Each page has the resources its ancestor states as its own (§7.7.3.4): of pages that share
+/// large ones only as many are kept as fit, and the others are read again, the same.
+#[test]
+fn test_the_pages_kept_take_a_bounded_size_however_much_they_inherit() {
+    let pages = 200;
+    let kids: String = (0..pages).map(|i| format!("{} 0 R ", 3 + i)).collect();
+    let shared: String = (0..1000).map(|i| format!("/Name{i} {i} ")).collect();
+    let mut bodies = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!(
+            "<< /Type /Pages /Kids [{kids}] /Count {pages} /MediaBox [0 0 9 9] \
+             /Resources << /Properties << {shared} >> >> >>"
+        ),
+    ];
+    bodies.extend((0..pages).map(|i| format!("<< /Type /Page /Parent 2 0 R /UserUnit {i} >>")));
+    let pdf = build_pdf(&bodies);
+    let doc = PdfDocument::from_bytes(pdf.clone()).expect("opens");
+    let resources = doc.load_object(ObjectRef::new(2, 0)).expect("the node");
+    let resources = resources.as_dict().and_then(|d| d.get("Resources"));
+    for _ in 0..2 {
+        for i in 0..pages {
+            let page = doc.page_object(i).expect("the page");
+            let dict = page.as_dict().expect("a dictionary");
+            assert_eq!(dict.get("UserUnit"), Some(&Object::Integer(i as i64)));
+            assert_eq!(dict.get("Resources"), resources);
+            assert_eq!(dict.len(), 5);
+        }
+    }
+    let kept = doc.page_cache.lock_or_recover();
+    assert!(kept.len() > 1 && kept.len() < pages, "{} pages", kept.len());
+    assert!(kept.bytes() <= MAX_PAGE_CACHE_BYTES, "{} bytes", kept.bytes());
+}
+
+/// A page asks for its own beads (§12.4.3), not for all of the document.
+#[test]
+fn test_the_beads_of_a_page_are_found_by_the_page() {
+    let bead = |next: u32, page: u32, x: u32| {
+        format!("<< /Type /Bead /N {next} 0 R /P {page} 0 R /R [{x} 10 {} 20] >>", x + 5)
+    };
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] >>".to_string();
+    let doc = PdfDocument::from_bytes(build_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /Threads [6 0 R] >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_string(),
+        page.clone(),
+        page.clone(),
+        page,
+        "<< /Type /Thread /F 7 0 R >>".to_string(),
+        bead(8, 3, 40),
+        bead(9, 5, 60),
+        bead(7, 3, 20),
+    ]))
+    .unwrap();
+    let area = |x: f32| crate::geometry::Rect::new(x, 10.0, 5.0, 10.0);
+    let expected = HashMap::from([(0, vec![area(40.0), area(20.0)]), (2, vec![area(60.0)])]);
+    assert_eq!(*doc.article_beads_by_page(), expected);
+}
+
+/// A string that is not closed would take in the objects after it, up to a stray
+/// parenthesis: each of many such objects ends before the header of the next one.
+#[test]
+fn test_objects_with_unclosed_strings_do_not_read_one_another() {
+    let count = 2_000u32;
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [] /Count 0 >>".to_string(),
+    ];
+    objects.extend((0..count).map(|_| "<< /A (b( >>".to_string()));
+    objects.push(format!("<< >> {}", ")".repeat(4_096)));
+    let doc = PdfDocument::from_bytes(build_pdf(&objects)).unwrap();
+    for id in 3..3 + count {
+        let object = doc.load_object(ObjectRef::new(id, 0)).unwrap();
+        assert!(object.as_dict().is_some(), "object {id}");
+    }
+    assert_eq!(doc.bytes_past_values.lock_or_recover().bytes, 0);
+}
+
+/// What one reading raises within another of the same document is told once, in its place.
+#[test]
+fn test_a_reading_within_another_keeps_the_order_of_the_warnings() {
+    use crate::extractors::warnings::{push_global_warning_once, report_content_skipped, Warning};
+    let once = || {
+        push_global_warning_once(0x6f6e_6365, || Warning {
+            category: crate::extractors::warnings::WarningCategory::ContentSkipped,
+            page: None,
+            message: "once".to_string(),
+            spec_section: None,
+        });
+    };
+    let messages = |doc: &PdfDocument| -> Vec<String> {
+        let warnings = doc.structured_warnings().into_iter();
+        warnings.map(|warning| warning.message).collect()
+    };
+    let document = || {
+        let catalog = "<< /Type /Catalog /Pages 2 0 R >>".to_string();
+        let pages = "<< /Type /Pages /Kids [] /Count 0 >>".to_string();
+        PdfDocument::from_bytes(build_pdf(&[catalog, pages])).expect("document")
+    };
+    let (read, other) = (document(), document());
+    {
+        let _outer = read.sink_scope();
+        report_content_skipped("first".to_string());
+        once();
+        {
+            let _inner = read.sink_scope();
+            report_content_skipped("second".to_string());
+            once();
+        }
+        {
+            let _of_another = other.sink_scope();
+            report_content_skipped("of another".to_string());
+            let _again = read.sink_scope();
+            report_content_skipped("within another".to_string());
+        }
+        report_content_skipped("third".to_string());
+    }
+    assert_eq!(messages(&read), ["within another", "first", "once", "second", "third"]);
+    assert_eq!(messages(&other), ["of another"]);
+}

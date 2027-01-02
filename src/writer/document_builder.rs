@@ -519,20 +519,7 @@ impl<'a> FluentPageBuilder<'a> {
             .extend(annotations);
 
         // Append a fresh PageData with matching dimensions.
-        self.page_index = self.builder.pages.len();
-        self.builder.pages.push(PageData {
-            width,
-            height,
-            elements: Vec::new(),
-            annotations: Vec::new(),
-            form_fields: Vec::new(),
-            form_field_meta: Vec::new(),
-            tab_order: None,
-            page_open_script: None,
-            page_close_script: None,
-            pending_footnotes: Vec::new(),
-            inserts: Vec::new(),
-        });
+        self.page_index = self.builder.add_page(width, height);
 
         // Reset cursor to top-left (mirrors DocumentBuilder::page).
         self.cursor_x = 72.0;
@@ -1256,19 +1243,20 @@ impl<'a> FluentPageBuilder<'a> {
             }
 
             // Wrap run text to available line width
-            let words: Vec<&str> = run.text.split_whitespace().collect();
             let mut buf = String::new();
-            for word in words {
-                let candidate = if buf.is_empty() {
-                    word.to_string()
-                } else {
-                    format!("{} {}", buf, word)
+            // The width of `buf` in font units, to which each word is added: measured
+            // as a whole for each, a line that never fills costs its square.
+            let mut units = 0.0f32;
+            for word in run.text.split_whitespace() {
+                let fonts = self.text_layout.font_manager();
+                let after = match buf.is_empty() {
+                    true => fonts.add_units(0.0, word, &font_name),
+                    false => {
+                        let spaced = fonts.add_units(units, " ", &font_name);
+                        fonts.add_units(spaced, word, &font_name)
+                    },
                 };
-                let cw = self.text_layout.font_manager().text_width(
-                    &candidate,
-                    &font_name,
-                    self.text_config.size,
-                );
+                let cw = after * self.text_config.size / 1000.0;
                 if self.cursor_x + cw > max_right && !buf.is_empty() {
                     // Auto-paginate when next line would land below bottom margin.
                     let line_height = self.text_config.size * self.text_config.line_height;
@@ -1313,8 +1301,14 @@ impl<'a> FluentPageBuilder<'a> {
                     self.cursor_y -= line_height;
                     self.cursor_x = left_margin;
                     buf = word.to_string();
+                    let fonts = self.text_layout.font_manager();
+                    units = fonts.add_units(0.0, word, &font_name);
                 } else {
-                    buf = candidate;
+                    if !buf.is_empty() {
+                        buf.push(' ');
+                    }
+                    buf.push_str(word);
+                    units = after;
                 }
             }
             // Emit any remaining words
@@ -2810,6 +2804,9 @@ pub struct DocumentBuilder {
     object_streams: bool,
     /// Optional-content groups (layers) content can be marked into.
     layers: Option<super::layers::LayerBuilder>,
+    max_pages: usize,
+    /// Whether a page more than `max_pages` was asked for.
+    has_too_many_pages: bool,
 }
 
 impl DocumentBuilder {
@@ -2827,6 +2824,8 @@ impl DocumentBuilder {
             compress_streams: false,
             object_streams: false,
             layers: None,
+            max_pages: usize::MAX,
+            has_too_many_pages: false,
         }
     }
 
@@ -3181,10 +3180,15 @@ impl DocumentBuilder {
         &self.pages[idx].elements
     }
 
-    /// Add a page with the specified size and return a page builder.
-    pub fn page(&mut self, size: PageSize) -> FluentPageBuilder<'_> {
-        let (width, height) = size.dimensions();
-        let page_index = self.pages.len();
+    /// Adds an empty page, and tells its index.
+    ///
+    /// Past [`Self::max_pages`] the last page is emptied and taken again, so that what
+    /// is drawn goes somewhere and is not kept; [`Self::build`] then fails.
+    fn add_page(&mut self, width: f32, height: f32) -> usize {
+        if self.pages.len() >= self.max_pages {
+            self.has_too_many_pages = true;
+            self.pages.pop();
+        }
         self.pages.push(PageData {
             width,
             height,
@@ -3198,6 +3202,21 @@ impl DocumentBuilder {
             pending_footnotes: Vec::new(),
             inserts: Vec::new(),
         });
+        self.pages.len() - 1
+    }
+
+    /// The most pages the document may have: a source that says how many there are
+    /// would else decide how much memory they take.
+    #[cfg(feature = "office")]
+    pub(crate) fn max_pages(mut self, pages: usize) -> Self {
+        self.max_pages = pages;
+        self
+    }
+
+    /// Add a page with the specified size and return a page builder.
+    pub fn page(&mut self, size: PageSize) -> FluentPageBuilder<'_> {
+        let (width, height) = size.dimensions();
+        let page_index = self.add_page(width, height);
         FluentPageBuilder {
             builder: self,
             page_index,
@@ -3224,6 +3243,12 @@ impl DocumentBuilder {
 
     /// Build the PDF document and return the bytes.
     pub fn build(self) -> Result<Vec<u8>> {
+        if self.has_too_many_pages {
+            return Err(crate::error::Error::InvalidOperation(format!(
+                "the document has more than {} pages",
+                self.max_pages
+            )));
+        }
         let mut config = PdfWriterConfig::default();
         if let Some(version) = self.metadata.version.clone() {
             config.version = version;

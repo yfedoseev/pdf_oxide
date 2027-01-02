@@ -48,3 +48,44 @@ fn test_a_page_in_an_object_stream_marked_free_is_read() {
     assert_eq!(document.page_count().expect("pages"), 1);
     assert_eq!(document.extract_text(0).expect("text").trim(), "Still here");
 }
+
+/// What is left of an object that the only table has free or leaves out is read, and it is said:
+/// it may have been deleted, and is null for another reader (ISO 32000-1:2008 §7.3.10).
+#[test]
+fn test_an_object_read_past_the_table_is_told() {
+    let bodies = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 5 0 R \
+          /Resources << /Font << /F1 4 0 R >> >> >>"
+            .to_vec(),
+        HELVETICA.as_bytes().to_vec(),
+        stream_body("", b"BT /F1 12 Tf 20 200 Td (Kept) Tj ET"),
+    ];
+    let whole = raw_pdf(&bodies, 0);
+    let place = |of: &[u8]| {
+        let found = whole.windows(of.len()).position(|w| w == of);
+        found.expect("a part of the file")
+    };
+    let in_use = format!("{:010} 00000 n \n", place(b"5 0 obj"));
+    let warning = "the cross-reference table does not have an object in use that the document \
+                   names, and the file holds; it is read, and other readers may take it for null";
+    let listed = "xref\n0 6\n";
+    for (table, entry, warnings) in [
+        (listed, in_use.as_str(), vec![]),
+        (listed, "0000000000 00001 f \n", vec![warning]),
+        (listed, "0000000000 00000 f \n", vec![warning]),
+        ("xref\n0 5\n", "", vec![warning]),
+    ] {
+        let at = place(in_use.as_bytes());
+        let mut file = whole.clone();
+        file.splice(at..at + in_use.len(), entry.bytes());
+        let table_at = place(listed.as_bytes());
+        file.splice(table_at..table_at + listed.len(), table.bytes());
+        let document = PdfDocument::from_bytes(file).expect("open");
+        assert_eq!(document.extract_text(0).expect("text"), "Kept", "{entry}");
+        let told = document.structured_warnings();
+        let told: Vec<&str> = told.iter().map(|w| w.message.as_str()).collect();
+        assert_eq!(told, warnings, "{entry}");
+    }
+}

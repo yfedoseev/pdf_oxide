@@ -1589,3 +1589,36 @@ fn mixed_scopes_under_one_actualtext_use_per_namespace_rules() {
     // Form-scope emits independently of the page-first-page rule.
     assert_eq!(idx.mcid_to_actual_text.get(&formk).map(|s| &**s), Some("alt"));
 }
+
+/// Elements with an `/ActualText` that stand in each other around very many elements
+/// without content: each element is looked at once.
+#[test]
+fn test_nested_replacement_texts_are_indexed_in_linear_time() {
+    let mut inner = StructElem::new(StructType::Span);
+    for _ in 0..200_000 {
+        inner.add_child(StructChild::StructElem(Box::new(StructElem::new(StructType::Span))));
+    }
+    inner.add_child(StructChild::MarkedContentRef {
+        mcid: 7,
+        page: 2,
+        scope: crate::structure::McidScope::Page(2),
+    });
+    for level in 0..200 {
+        let mut outer = StructElem::new(StructType::Span);
+        outer.actual_text = Some(level.to_string());
+        outer.add_child(StructChild::StructElem(Box::new(inner)));
+        inner = outer;
+    }
+    let mut tree = StructTreeRoot::new();
+    tree.add_root_element(inner);
+    let start = crate::test_clock::thread_cpu();
+    let index = build_actualtext_index(&tree);
+    let taken = crate::test_clock::thread_cpu().saturating_sub(start);
+    let texts: Vec<_> = index
+        .mcid_to_actual_text
+        .iter()
+        .map(|((scope, mcid), text)| (scope.clone(), *mcid, text.to_string()))
+        .collect();
+    assert_eq!(texts, [(crate::structure::McidScope::Page(2), 7, "0".to_string())]);
+    assert!(taken < std::time::Duration::from_secs(2), "{taken:?}");
+}

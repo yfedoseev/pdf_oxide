@@ -26,7 +26,7 @@ fn test_a_tensor_patch_on_a_regular_grid_is_the_identity_map() {
 }
 
 use super::*;
-use crate::functions::pdf_function::{eval_type2, type2_power};
+use crate::functions::pdf_function::{eval_type2, type2_power, Stitching};
 
 /// Table 40: x^N is the ordinary power for an integer N, negative x
 /// included; a non-integer N or a zero base under a negative N gives 0
@@ -61,6 +61,26 @@ fn decode_value_maps_endpoints() {
     assert!((decode_value(0, 8, -2.0, 2.0) - (-2.0)).abs() < 1e-6);
     assert!((decode_value(255, 8, -2.0, 2.0) - 2.0).abs() < 1e-6);
     assert!((decode_value(128, 8, 0.0, 1.0) - 0.5019608).abs() < 1e-4);
+}
+
+/// The triangles of a Type 4 stream.
+fn decode_type4_stream(data: &[u8], p: &MeshParams, max_tris: usize) -> Vec<[RawVertex; 3]> {
+    let mut tris = Vec::new();
+    each_type4_triangle(data, p, max_tris, &mut |tri| {
+        tris.push(tri.clone());
+        true
+    });
+    tris
+}
+
+/// The triangles of a Type 5 stream.
+fn decode_type5_stream(data: &[u8], p: &MeshParams, max_tris: usize) -> Vec<[RawVertex; 3]> {
+    let mut tris = Vec::new();
+    each_type5_triangle(data, p, max_tris, &mut |tri| {
+        tris.push(tri.clone());
+        true
+    });
+    tris
 }
 
 /// §8.7.4.5.5: each vertex is padded to a whole byte, and a flag's two
@@ -176,7 +196,7 @@ fn gouraud_triangle_interpolates_colours() {
     let v0 = ((1.0, 1.0), (1.0, 0.0, 0.0, 1.0)); // red
     let v1 = ((8.0, 1.0), (0.0, 1.0, 0.0, 1.0)); // green
     let v2 = ((1.0, 8.0), (0.0, 0.0, 1.0, 1.0)); // blue
-    fill_gouraud_triangle(&mut pixmap, None, v0, v1, v2);
+    fill_gouraud_triangle(&mut pixmap, None, &MeshBudget::default(), v0, v1, v2);
     let data = pixmap.data();
     let px = |x: usize, y: usize| {
         let o = (y * 10 + x) * 4;
@@ -201,7 +221,7 @@ fn test_parametric_shade_colours_the_interpolated_t() {
             (0.0, 2.0 - 2.0 * t, 2.0 * t - 1.0, 1.0)
         }
     };
-    let shade = Shade::parametric([0.0, 1.0, 1.0].into_iter(), &rgb);
+    let shade = Shade::parametric((0.0, 1.0), &rgb);
     let (r, g, b, a) = shade.pixel(shade.vertex(&[0.5]));
     assert!(g > 0.95 && r < 0.05 && b < 0.05 && a == 1.0, "({r}, {g}, {b})");
 
@@ -209,6 +229,7 @@ fn test_parametric_shade_colours_the_interpolated_t() {
     fill_gouraud_triangle_shaded(
         &mut pixmap,
         None,
+        &MeshBudget::default(),
         ((0.0, 10.0), shade.vertex(&[0.0])),
         ((20.0, 0.0), shade.vertex(&[1.0])),
         ((20.0, 20.0), shade.vertex(&[1.0])),
@@ -223,7 +244,7 @@ fn test_parametric_shade_colours_the_interpolated_t() {
 #[test]
 fn test_parametric_shade_of_a_single_t() {
     let grey = |c: &[f32]| (c[0], c[0], c[0], 1.0);
-    let shade = Shade::parametric([0.3, 0.3].into_iter(), &grey);
+    let shade = Shade::parametric((0.3, 0.3), &grey);
     let (r, ..) = shade.pixel(shade.vertex(&[0.3]));
     assert!((r - 0.3).abs() < 1e-6, "{r}");
 }
@@ -233,7 +254,14 @@ fn test_parametric_shade_of_a_single_t() {
 fn degenerate_triangle_is_skipped() {
     let mut pixmap = Pixmap::new(8, 8).unwrap();
     let c = (1.0, 1.0, 1.0, 1.0);
-    fill_gouraud_triangle(&mut pixmap, None, ((0.0, 0.0), c), ((4.0, 4.0), c), ((8.0, 8.0), c));
+    fill_gouraud_triangle(
+        &mut pixmap,
+        None,
+        &MeshBudget::default(),
+        ((0.0, 0.0), c),
+        ((4.0, 4.0), c),
+        ((8.0, 8.0), c),
+    );
     assert!(pixmap.data().iter().all(|&b| b == 0), "no pixels painted");
 }
 
@@ -265,11 +293,12 @@ fn type4_renders_non_background_pixels() {
         let v = c.first().copied().unwrap_or(0.0);
         (v, 0.0, 0.0, 1.0)
     };
-    rasterize_raw_triangles(
+    rasterize_raw_triangle(
         &mut pixmap,
-        &tris,
+        &tris[0],
         Transform::identity(),
         None,
+        &MeshBudget::default(),
         &Shade::Colour(&to_rgba),
     );
 
@@ -579,13 +608,10 @@ fn test_uncompilable_type4_function_still_falls_back() {
 
     let prepared = prepare_function(&func, &doc);
     assert!(
-        matches!(prepared, PreparedFunction::Nothing),
-        "a program that does not compile prepares to Nothing"
+        matches!(prepared, PreparedFunction::Unusable),
+        "a program that does not compile is found so once"
     );
-    assert!(
-        eval_pdf_function(&func, &doc, &[0.5], &prepared).is_none(),
-        "and the evaluation still reports the failure"
-    );
+    assert!(eval_pdf_function(&func, &doc, &[0.5], &prepared).is_none(), "and has no value");
 }
 
 /// Type 2 has nothing to hoist, and must keep evaluating exactly as
@@ -680,7 +706,7 @@ fn test_stitched_pieces_are_prepared_when_first_reached() {
     let func = Object::Dictionary(dict);
 
     let prepared = prepare_function(&func, &doc);
-    let PreparedFunction::Stitched(entries) = &prepared else {
+    let PreparedFunction::Stitched(Stitching { entries, .. }) = &prepared else {
         panic!("a stitching function has an entry per piece");
     };
     assert_eq!(entries.len(), pieces);
@@ -775,10 +801,12 @@ fn type1_shading_renders_sampled_function_via_prepared_bytes() {
         &mut pixmap,
         &shading,
         &Object::Dictionary(shading.clone()),
+        ShadingFunction::read(&func, &doc, &Room::default()).as_ref(),
         1,
         Transform::identity(),
         &doc,
         None,
+        &MeshBudget::default(),
         &resolve,
     )
     .unwrap();
@@ -935,4 +963,387 @@ fn test_self_referential_functions_with_prepared_trees_are_bounded() {
         let prepared = prepare_function(&func, &doc);
         assert!(eval_pdf_function(&func, &doc, &[0.5], &prepared).is_none());
     }
+}
+
+/// A shading of `shading_type` whose stream holds `data`, of one byte for each flag,
+/// coordinate and component, over a square of 16 units.
+fn mesh_of(shading_type: i64, components: usize, data: Vec<u8>) -> Object {
+    let mut decode = [0, 16, 0, 16].map(Object::Integer).to_vec();
+    decode.extend((0..components).flat_map(|_| [0, 1]).map(Object::Integer));
+    Object::Stream {
+        dict: HashMap::from([
+            ("ShadingType".to_string(), Object::Integer(shading_type)),
+            ("BitsPerFlag".to_string(), Object::Integer(8)),
+            ("BitsPerCoordinate".to_string(), Object::Integer(8)),
+            ("BitsPerComponent".to_string(), Object::Integer(8)),
+            ("Decode".to_string(), Object::Array(decode)),
+        ]),
+        data: data.into(),
+    }
+}
+
+/// The pixels of a 16 by 16 canvas `mesh` was painted on within `budget`, grey for its
+/// first component, and what was said about it.
+fn painted(mesh: &Object, budget: &MeshBudget) -> (Vec<u8>, Vec<String>) {
+    crate::extractors::warnings::drain_global_warnings();
+    let mut pixmap = Pixmap::new(16, 16).expect("a small canvas");
+    let doc = fixture_doc();
+    let shading = mesh.as_dict().expect("a shading").clone();
+    let shading_type = shading["ShadingType"].as_integer().expect("a type");
+    let function = shading
+        .get("Function")
+        .and_then(|stated| ShadingFunction::read(stated, &doc, &Room::default()));
+    render_mesh_shading(
+        &mut pixmap,
+        &shading,
+        mesh,
+        function.as_ref(),
+        shading_type,
+        Transform::identity(),
+        &doc,
+        None,
+        budget,
+        &|c| Some((c[0], c[0], c[0], 1.0)),
+    )
+    .expect("paints");
+    let said = crate::extractors::warnings::drain_global_warnings()
+        .into_iter()
+        .map(|warning| warning.message)
+        .collect();
+    (pixmap.data().to_vec(), said)
+}
+
+/// Half of the square, in white.
+const HALF: [u8; 12] = [0, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255];
+/// The other half.
+const OTHER_HALF: [u8; 12] = [0, 255, 255, 255, 0, 255, 0, 255, 0, 0, 255, 255];
+
+/// The shadings of a page share what a page may cost: a mesh painted again and again is
+/// painted until that is spent, and the rest is left out and reported once.
+#[test]
+fn test_the_meshes_of_a_page_share_one_budget() {
+    let (half, other) = (mesh_of(4, 1, HALF.to_vec()), mesh_of(4, 1, OTHER_HALF.to_vec()));
+    let whole = MeshBudget::default();
+    let (pixels, said) = painted(&half, &whole);
+    assert_eq!((pixels[3], said), (255, Vec::new()));
+    let one_triangle = MAX_MESH_WORK - whole.left.load(Ordering::Relaxed);
+    let budget = MeshBudget::of(one_triangle + 1);
+    let (pixels, said) = painted(&half, &budget);
+    assert_eq!((pixels[3], said), (255, Vec::new()));
+    let (pixels, said) = painted(&other, &budget);
+    assert_eq!(pixels, vec![0; 16 * 16 * 4]);
+    assert_eq!(
+        said,
+        [
+            "the shadings and graphics states of the page cost more than a page's budget; not all \
+          of them are used"
+        ]
+    );
+    assert_eq!(painted(&half, &budget), (vec![0; 16 * 16 * 4], Vec::new()));
+}
+
+/// What a mesh costs is counted though it paints nothing: a stream without a filter,
+/// triangles that are off the canvas or have no area, and patches of them.
+#[test]
+fn test_a_mesh_that_paints_nothing_has_its_cost() {
+    let cost = |mesh: &Object| {
+        let budget = MeshBudget::default();
+        assert_eq!(painted(mesh, &budget), (vec![0; 16 * 16 * 4], Vec::new()));
+        MAX_MESH_WORK - budget.left.load(Ordering::Relaxed)
+    };
+    // Flag, x, y and one component for each corner, all in one place.
+    let flat = [0, 9, 9, 255].repeat(3);
+    assert_eq!(cost(&mesh_of(4, 1, flat)), 12 * 8 + 3 * COLOUR_WORK + TRIANGLE_WORK);
+    // A flag, twelve or sixteen points and four colours.
+    for (shading_type, points) in [(6, 12), (7, 16)] {
+        let length = 1 + 2 * points + 4;
+        let patch = mesh_of(shading_type, 1, [0].repeat(length));
+        let cells = TRIANGLE_WORK + CELL_WORK + 2 * TRIANGLE_WORK;
+        assert_eq!(cost(&patch), length as u64 * 8 + 4 * COLOUR_WORK + cells);
+    }
+}
+
+/// The steps of a calculator function are part of what its colours cost.
+#[test]
+fn test_a_long_function_costs_more_than_a_short_one() {
+    let numbers = |of: &[i64]| Object::Array(of.iter().copied().map(Object::Integer).collect());
+    let cost = |program: &str| {
+        let function = Object::Stream {
+            dict: HashMap::from([
+                ("FunctionType".to_string(), Object::Integer(4)),
+                ("Domain".to_string(), numbers(&[0, 1, 0, 1])),
+                ("Range".to_string(), numbers(&[0, 1])),
+            ]),
+            data: program.as_bytes().to_vec().into(),
+        };
+        let mesh = Object::Dictionary(HashMap::from([
+            ("ShadingType".to_string(), Object::Integer(1)),
+            ("Function".to_string(), function),
+        ]));
+        let budget = MeshBudget::default();
+        painted(&mesh, &budget);
+        MAX_MESH_WORK - budget.left.load(Ordering::Relaxed)
+    };
+    // The grid has nine points, and two steps more are run at each.
+    assert_eq!(cost("{ pop 1 pop }") - cost("{ pop }"), 9 * 2);
+}
+
+/// The reading of a mesh ends where its budget does, in each of the stream forms.
+#[test]
+fn test_a_mesh_is_read_no_further_than_it_is_painted() {
+    let params = |vertices_per_row| MeshParams {
+        bits_per_flag: 8,
+        bits_per_coord: 8,
+        bits_per_comp: 8,
+        vertices_per_row,
+        decode: vec![(0.0, 1.0); 3],
+    };
+    let data = vec![0u8; 4096];
+    let mut read = [0; 3];
+    each_type4_triangle(&data, &params(0), MAX_TRIANGLES, &mut |_| {
+        read[0] += 1;
+        read[0] < 3
+    });
+    each_type5_triangle(&data, &params(4), MAX_TRIANGLES, &mut |_| {
+        read[1] += 1;
+        read[1] < 3
+    });
+    each_mesh_patch(&data, true, &params(0), MAX_PATCHES, &mut |_| {
+        read[2] += 1;
+        read[2] < 3
+    });
+    assert_eq!(read, [3, 3, 3]);
+}
+
+/// A row of a lattice with more cells than are painted is not read: two rows are held.
+#[test]
+fn test_a_lattice_row_of_more_cells_than_are_painted_is_not_read() {
+    let params = MeshParams {
+        bits_per_flag: 8,
+        bits_per_coord: 8,
+        bits_per_comp: 8,
+        vertices_per_row: 6,
+        decode: vec![(0.0, 1.0); 3],
+    };
+    let data = vec![0u8; 3 * 6 * 2];
+    assert_eq!(decode_type5_stream(&data, &params, 10).len(), 10);
+    assert_eq!(decode_type5_stream(&data, &params, 9).len(), 0);
+}
+
+/// Annex C: a colour has at most 32 components.
+#[test]
+fn test_a_mesh_of_more_components_than_a_colour_has_is_not_painted() {
+    let triangle = |components: usize| {
+        let mut data = Vec::new();
+        for corner in HALF.as_chunks::<4>().0 {
+            data.extend_from_slice(&corner[..3]);
+            data.extend(std::iter::repeat_n(255, components));
+        }
+        mesh_of(4, components, data)
+    };
+    let budget = MeshBudget::default();
+    assert_eq!(painted(&triangle(32), &budget).0[..4], [255; 4]);
+    assert_eq!(painted(&triangle(33), &budget).0, vec![0; 16 * 16 * 4]);
+}
+
+/// A triangle with a corner that is no place, or with corners too far apart to weigh a
+/// pixel between them, paints nothing.
+#[test]
+fn test_a_triangle_without_an_area_to_weigh_paints_nothing() {
+    let white = (1.0, 1.0, 1.0, 1.0);
+    let corners = [
+        [(f32::NAN, 0.0), (8.0, 0.0), (0.0, 8.0)],
+        [(0.0, 0.0), (8.0, f32::INFINITY), (0.0, 8.0)],
+        [(f32::NAN, f32::NAN); 3],
+        [(-3e38, -3e38), (3e38, -3e38), (0.0, 3e38)],
+    ];
+    for [a, b, c] in corners {
+        let mut pixmap = Pixmap::new(8, 8).expect("a small canvas");
+        let budget = MeshBudget::default();
+        fill_gouraud_triangle(&mut pixmap, None, &budget, (a, white), (b, white), (c, white));
+        assert_eq!(pixmap.data(), [0; 8 * 8 * 4], "{a:?} {b:?} {c:?}");
+    }
+}
+
+/// Of an exponential function only the entries it has are held (Table 40), read through their
+/// references: it stays usable where there is no room, and is then cheap to read again.
+#[test]
+fn test_an_exponential_function_is_held_without_what_it_does_not_use() {
+    let doc = fixture_doc();
+    let of = |entries: &[(&str, Object)]| {
+        let entries = entries.iter().cloned();
+        Object::Dictionary(
+            entries
+                .map(|(key, value)| (key.to_string(), value))
+                .collect(),
+        )
+    };
+    let numbers = |values: &[i64]| {
+        Object::Array(values.iter().map(|value| Object::Integer(*value)).collect())
+    };
+    let used = [
+        ("FunctionType", Object::Integer(2)),
+        ("Domain", numbers(&[0, 1])),
+        ("C0", numbers(&[0, 4])),
+        ("C1", numbers(&[1, 2])),
+        ("N", Object::Integer(1)),
+    ];
+    let mut stated = used.to_vec();
+    stated.push(("Pad", numbers(&[0; 1000])));
+    let read = ShadingFunction::read(&of(&stated), &doc, &Room::of(0)).unwrap();
+    assert_eq!(*read.function, of(&used));
+    assert_eq!(read.eval(&[0.5], &doc), Some(vec![0.5, 3.0]));
+}
+
+/// A function that evaluation refuses has no places where it jumps: one of too many bounds, one
+/// of an array in an array, and one there is no room for.
+#[test]
+fn test_a_refused_function_has_no_breakpoints() {
+    let doc = fixture_doc();
+    let read = |text: &str, room: usize| {
+        let function = crate::parser::parse_object(text.as_bytes()).unwrap().1;
+        let read = ShadingFunction::read(&function, &doc, &Room::of(room)).unwrap();
+        (read.features, read.breakpoints(&doc, 0.0, 1.0).to_vec())
+    };
+    let piece = "<< /FunctionType 2 /Domain [0 1] /N 1 >>";
+    let halves = format!(
+        "<< /FunctionType 3 /Domain [0 1] /Bounds [0.5] /Encode [0 1 0 1] \
+         /Functions [{piece} {piece}] >>"
+    );
+    assert_eq!(read(&halves, 100_000), ((2, true), vec![0.5]));
+    assert_eq!(read(&format!("[{halves}]"), 100_000), ((2, true), vec![0.5]));
+    assert_eq!(read(&halves, 0), ((0, false), Vec::new()));
+    assert_eq!(read(&format!("[[{halves}]]"), 100_000), ((0, false), Vec::new()));
+    let many = format!("[{}]", halves.repeat(33));
+    assert_eq!(read(&many, 1_000_000), ((0, false), Vec::new()));
+    let long = halves.replace("[0.5]", &format!("[{}]", "0.5 ".repeat(5_000)));
+    assert_eq!(read(&long, 1_000_000).1, Vec::<f64>::new());
+}
+
+/// The stitching function that object 3 holds, whose every one of `pieces` pieces is object 4.
+fn nested_stitching(pieces: usize, piece: &str) -> (PdfDocument, ShadingFunction) {
+    let bounds: String = (1..pieces)
+        .map(|k| format!("{} ", k as f32 / pieces as f32))
+        .collect();
+    let outer = format!(
+        "<< /FunctionType 3 /Domain [0 1] /Bounds [{bounds}] /Encode [{}] /Functions [{}] >>",
+        "0 1 ".repeat(pieces),
+        "4 0 R ".repeat(pieces)
+    );
+    let bodies = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [] /Count 0 >>",
+        &outer,
+        piece,
+        "<< /FunctionType 2 /Domain [0 1] /N 1 >>",
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    for (at, body) in bodies.iter().enumerate() {
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", at + 1).as_bytes());
+    }
+    // No cross-reference table: the objects are found where they stand.
+    pdf.extend_from_slice(b"trailer\n<< /Size 6 /Root 1 0 R >>\n%%EOF\n");
+    let doc = PdfDocument::from_bytes(pdf).unwrap();
+    let named = Object::Reference(crate::object::ObjectRef::new(3, 0));
+    let read = ShadingFunction::read(&named, &doc, &Room::default()).unwrap();
+    (doc, read)
+}
+
+/// A stitching function of many pieces, each one more with few pieces and very long arrays:
+/// of the arrays no more is read than the pieces use, and that once however often it paints.
+#[test]
+fn test_the_breakpoints_of_nested_functions_are_read_once_and_as_far_as_they_are_used() {
+    let pieces = 4_000;
+    let inner = format!(
+        "<< /FunctionType 3 /Domain [0 1] /Bounds [{}] /Encode [{}] /Functions [5 0 R] >>",
+        "0.5 ".repeat(4_096),
+        "0 1 ".repeat(4_096)
+    );
+    let (doc, read) = nested_stitching(pieces, &inner);
+    crate::work::reset();
+    let found = read.breakpoints(&doc, 0.0, 1.0);
+    let expected: Vec<f64> = (1..pieces)
+        .map(|k| f64::from(k as f32 / pieces as f32))
+        .collect();
+    assert_eq!(found.to_vec(), expected);
+    let numbers = crate::work::count(crate::work::Work::BreakpointNumbers);
+    // Of the outer one its bounds and encodings, and of each piece one pair.
+    assert_eq!(numbers, pieces - 1 + 2 * pieces + 2 * pieces);
+    assert_eq!(read.breakpoints(&doc, 0.0, 1.0), found);
+    assert_eq!(crate::work::count(crate::work::Work::BreakpointNumbers), numbers);
+}
+
+/// Pieces that each pick a part of one more stitching function: the jumps of all of them are
+/// found, where each costs all the pieces of the function it picks from.
+#[test]
+fn test_the_jumps_of_hundreds_of_nested_functions_are_all_found() {
+    let inner = format!(
+        "<< /FunctionType 3 /Domain [0 1] /Bounds [0.5 {}] /Encode [{}] /Functions [{}] >>",
+        "1 ".repeat(48),
+        "0 1 ".repeat(50),
+        "5 0 R ".repeat(50)
+    );
+    let (doc, read) = nested_stitching(512, &inner);
+    let expected: Vec<f64> = (1..1_024).map(|k| f64::from(k) / 1_024.0).collect();
+    assert_eq!(read.breakpoints(&doc, 0.0, 1.0).to_vec(), expected);
+}
+
+/// The part of a row that is looked at holds every pixel the triangle has in it, for
+/// triangles of any shape, near the page and far from it.
+#[test]
+fn test_no_pixel_of_a_triangle_is_outside_the_part_of_its_row_looked_at() {
+    const SIDE: i32 = 48;
+    let mut state = 7u32;
+    let mut next = |spread: f32| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((state >> 8) as f32 / (1 << 24) as f32 - 0.5) * spread + SIDE as f32 / 2.0
+    };
+    let mut inside = 0;
+    for n in 0..3_000 {
+        let spread = [10.0, 60.0, 300.0, 20_000.0][n % 4];
+        let mut corners = [(); 3].map(|()| (next(spread), next(spread)));
+        if n % 5 == 0 {
+            corners[1].1 = corners[0].1;
+        }
+        let [p0, p1, p2] = corners;
+        let denom = (p1.1 - p2.1) * (p0.0 - p2.0) + (p2.0 - p1.0) * (p0.1 - p2.1);
+        let painted = painted_corners(corners);
+        for py in 0..SIDE {
+            let (from, to) = row_of_triangle(&painted, py, (0, SIDE));
+            for px in (0..SIDE).filter(|px| !(from..to).contains(px)) {
+                let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+                let w0 = ((p1.1 - p2.1) * (fx - p2.0) + (p2.0 - p1.0) * (fy - p2.1)) / denom;
+                let w1 = ((p2.1 - p0.1) * (fx - p2.0) + (p0.0 - p2.0) * (fy - p2.1)) / denom;
+                let is_inside = [w0, w1, 1.0 - w0 - w1]
+                    .iter()
+                    .all(|&w| w >= -EDGE_TOLERANCE);
+                assert!(!is_inside, "{corners:?}: {px} {py} is not in {from}..{to}");
+            }
+            inside += (to - from).max(0);
+        }
+    }
+    assert!(inside > 0);
+}
+
+/// A fan of triangles that covers the canvas once costs about what the canvas does, not
+/// the boxes around its triangles.
+#[test]
+fn test_a_fan_costs_the_area_it_covers() {
+    const SIDE: u32 = 400;
+    let mut canvas = Pixmap::new(SIDE, SIDE).expect("a canvas");
+    let budget = MeshBudget::default();
+    let centre = (SIDE as f32 / 2.0, SIDE as f32 / 2.0);
+    let corner = |n: u32| {
+        let angle = (n as f32).to_radians();
+        (centre.0 + 400.0 * angle.cos(), centre.1 + 400.0 * angle.sin())
+    };
+    let black = (0.0, 0.0, 0.0, 1.0);
+    for n in 0..360 {
+        let corners = [centre, corner(n), corner(n + 1)].map(|p| (p, black));
+        fill_gouraud_triangle(&mut canvas, None, &budget, corners[0], corners[1], corners[2]);
+    }
+    assert!(canvas.pixels().iter().all(|px| px.alpha() == 255));
+    let cost = MAX_MESH_WORK - budget.left.load(Ordering::Relaxed);
+    let canvas_once = PIXEL_WORK * u64::from(SIDE * SIDE);
+    assert!((canvas_once..4 * canvas_once).contains(&cost), "{cost} for {canvas_once}");
 }

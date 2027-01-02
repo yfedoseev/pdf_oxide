@@ -214,3 +214,19 @@ fn test_a_wanted_operator_after_unreadable_operands_is_still_read() {
     let (full, lean) = both_readings(data, TEXT_NAMES, text_and_marks);
     assert_eq!(lean, full);
 }
+
+/// Where each of very many strings, arrays and dictionaries has no end, the end is looked
+/// for once.
+#[test]
+fn test_operands_without_an_end_are_walked_in_linear_time() {
+    for unended in ["<g ", "<< ) ", "[ ) ", "<<<g "] {
+        let took = |count: usize| {
+            let data = unended.repeat(count);
+            let start = crate::test_clock::thread_cpu();
+            for_each_wanted_operator(data.as_bytes(), |_| false, |_| {});
+            crate::test_clock::thread_cpu().saturating_sub(start)
+        };
+        let (some, many) = (took(20_000), took(160_000));
+        assert!(many < some * 32, "{unended}: {some:?} for an eighth, {many:?} for all");
+    }
+}

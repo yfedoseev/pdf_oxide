@@ -22,6 +22,61 @@ pub struct PlainTextConverter {
     keep_columns: bool,
 }
 
+/// Finds the first of the rows begun so far that is near a height, without asking each:
+/// a page may have as many rows as runs.
+struct FirstRow {
+    /// Every height a row may have, in order.
+    heights: Vec<f32>,
+    /// The first row at each height, from the middle on; before it, the first of each
+    /// two, of each four and so on. `usize::MAX` where there is none.
+    first: Vec<usize>,
+}
+
+impl FirstRow {
+    fn among(mut heights: Vec<f32>) -> Self {
+        // A height that is no number is near none.
+        heights.retain(|height| height.is_finite());
+        heights.sort_unstable_by(f32::total_cmp);
+        heights.dedup();
+        let first = vec![usize::MAX; 2 * heights.len()];
+        Self { heights, first }
+    }
+
+    fn add(&mut self, row: usize, height: f32) {
+        let at = self.heights.partition_point(|&h| h < height);
+        if self.heights.get(at) != Some(&height) {
+            return;
+        }
+        let mut node = self.heights.len() + at;
+        while node > 0 {
+            self.first[node] = self.first[node].min(row);
+            node /= 2;
+        }
+    }
+
+    /// The first row that is less than `reach` above or below `height`.
+    fn nearer_than(&self, reach: f32, height: f32) -> Option<usize> {
+        let mut from = self.heights.partition_point(|&h| h - height <= -reach);
+        let mut to = self.heights.partition_point(|&h| h - height < reach);
+        from += self.heights.len();
+        to += self.heights.len();
+        let mut row = usize::MAX;
+        while from < to {
+            if from % 2 == 1 {
+                row = row.min(self.first[from]);
+                from += 1;
+            }
+            if to % 2 == 1 {
+                to -= 1;
+                row = row.min(self.first[to]);
+            }
+            from /= 2;
+            to /= 2;
+        }
+        (row != usize::MAX).then_some(row)
+    }
+}
+
 impl PlainTextConverter {
     /// Create a new plain text converter with default settings.
     pub fn new() -> Self {
@@ -356,6 +411,7 @@ impl PlainTextConverter {
         // each span to the first matching cluster (or create a new one).
         // Clusters are kept in top-to-bottom order (descending Y in PDF coords).
         let mut clusters: Vec<(f32, Vec<usize>)> = Vec::new(); // (representative_y, span_indices)
+        let mut rows = FirstRow::among(sorted.iter().map(|s| s.span.bbox.y).collect());
 
         for idx in 0..sorted.len() {
             if columnar_indices.contains(&idx) {
@@ -364,15 +420,10 @@ impl PlainTextConverter {
             let y = sorted[idx].span.bbox.y;
             let tol = sorted[idx].span.font_size.max(1.0) * 0.5;
 
-            let mut matched = false;
-            for cluster in clusters.iter_mut() {
-                if (cluster.0 - y).abs() < tol {
-                    cluster.1.push(idx);
-                    matched = true;
-                    break;
-                }
-            }
-            if !matched {
+            if let Some(row) = rows.nearer_than(tol, y) {
+                clusters[row].1.push(idx);
+            } else {
+                rows.add(clusters.len(), y);
                 clusters.push((y, vec![idx]));
             }
         }

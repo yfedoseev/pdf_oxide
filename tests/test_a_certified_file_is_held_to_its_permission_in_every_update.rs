@@ -582,3 +582,26 @@ fn test_a_signature_over_bars_a_value_or_a_turned_page_is_not_called_intact() {
         "over its top on a page read upside down"
     );
 }
+
+/// An edit that the certification forbids can be read back, to go on with; only saving
+/// it is refused.
+#[test]
+fn test_a_forbidden_edit_is_refused_when_it_is_saved_and_not_when_it_is_read() {
+    use pdf_oxide::editor::DocumentEditor;
+    let content = "BT /F1 12 Tf 40 100 Td (Pay 100) Tj ET";
+    let shown = format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len());
+    let certified = certify(&update(&form(""), &[(4, &shown)]), FormFill);
+    let mut editor = DocumentEditor::from_bytes(certified).expect("open");
+    assert_eq!(editor.replace_page_text(0, "Pay", "Get").expect("edit"), 1);
+    for _ in 0..2 {
+        editor.edit_page(0, |_| Ok(())).expect("read");
+    }
+    let refused = editor
+        .save_to_bytes()
+        .expect_err("a change the certification forbids");
+    assert_eq!(
+        refused.to_string(),
+        "Invalid operation: the document's DocMDP certification (P 2) does not permit changes \
+         beyond filling in fields, signing and annotations"
+    );
+}

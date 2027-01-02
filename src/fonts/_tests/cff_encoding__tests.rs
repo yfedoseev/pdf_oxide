@@ -1355,3 +1355,44 @@ fn test_naming_every_glyph_of_a_large_range_charset_is_linear() {
         crate::test_clock::thread_cpu().saturating_sub(started)
     );
 }
+
+/// Annex C, Table C.1: a name has at most 127 bytes. Every glyph of a font may
+/// name one string, so a longer one is no glyph's name.
+#[test]
+fn test_a_glyph_name_past_the_limit_is_none() {
+    let (longest, longer) = (vec![b'n'; 127], vec![b'n'; 128]);
+    let strings: Vec<&[u8]> = vec![&longest, &longer];
+    assert_eq!(resolve_glyph_name(391, &strings), Some("n".repeat(127)));
+    assert_eq!(resolve_glyph_name(392, &strings), None);
+}
+
+/// A real number that is not ended takes the rest of the dictionary: reading
+/// does not begin again at each byte of it.
+#[test]
+fn test_a_top_dict_of_unended_real_numbers_is_read_once() {
+    // charset 100, Encoding 7, then only the first byte of real numbers.
+    let mut dict = vec![239, 15, 146, 16];
+    dict.resize(4_000_000, 30);
+    let started = crate::test_clock::thread_cpu();
+    assert_eq!(parse_top_dict(&dict), (7, 100));
+    assert_eq!(parse_top_dict_with_charstrings(&dict), (0, 7, 100));
+    let taken = crate::test_clock::thread_cpu().saturating_sub(started);
+    assert!(taken < std::time::Duration::from_secs(5), "{taken:?}");
+}
+
+/// The number of glyphs is that of an INDEX, which has an offset for each of them: one
+/// that the program has no room for makes no table of that many entries.
+#[test]
+fn test_a_program_has_no_more_glyphs_than_it_has_room_for() {
+    const CHARSTRINGS: usize = 0xB6 - 139;
+    assert_eq!(CFF_CID_KEYED[CHARSTRINGS..CHARSTRINGS + 3], [0, 2, 1]);
+    let with = |bytes: [u8; 3]| {
+        let mut program = CFF_CID_KEYED.to_vec();
+        program[CHARSTRINGS..CHARSTRINGS + 3].copy_from_slice(&bytes);
+        parse_cff_cid_to_gid(&program).map(|map| map.len())
+    };
+    assert_eq!(with([0, 2, 1]), Some(2));
+    assert_eq!(with([0xFF, 0xFF, 1]), None);
+    assert_eq!(with([0, 2, 0]), None);
+    assert_eq!(with([0, 2, 200]), None);
+}

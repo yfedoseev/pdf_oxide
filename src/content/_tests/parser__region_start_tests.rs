@@ -95,3 +95,19 @@ fn test_region_starts_of_dense_text_positions_take_one_pass() {
         crate::test_clock::thread_cpu().saturating_sub(start)
     );
 }
+
+/// A name begins at the `/` before the operator, which ends the token before it too
+/// (§7.2.2).
+#[test]
+fn test_the_name_before_an_operator_is_the_nearest() {
+    let operand = |content: &'static str| {
+        let at = content.rfind("Do").expect("the operator");
+        &content[find_name_operand_start(content.as_bytes(), at)..]
+    };
+    assert_eq!(operand("q /Fm0 Do"), "/Fm0 Do");
+    assert_eq!(operand("1 0 0 1 5 5 cm/Fm0 Do"), "/Fm0 Do");
+    assert_eq!(operand("/Fm1/Fm0 Do"), "/Fm0 Do");
+    assert_eq!(operand("/ Do"), "/ Do");
+    assert_eq!(operand("(a)Do"), "Do");
+    assert_eq!(operand("cm Do"), "Do");
+}

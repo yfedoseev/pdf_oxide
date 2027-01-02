@@ -39,6 +39,31 @@ use crate::text::script_class::display_columns_of;
 /// allocation that would abort the process via `handle_alloc_error`.
 const MAX_PROJECTION_SIZE: usize = 100_000;
 
+/// What the projection profiles of one partition may cost together: 32 million bins,
+/// each of which is filled, smoothed over its neighbours and searched, and as many as
+/// that again sixteen times over that runs are added to. A page of a few thousand points
+/// cut into a thousand regions needs a tenth of it, but each region of a few runs may be
+/// [`MAX_PROJECTION_SIZE`] wide.
+const MAX_PROJECTION_WORK: usize = 32 * 1024 * 1024 * WORK_PER_BIN;
+const WORK_PER_BIN: usize = 16;
+
+/// Takes `work` from what the partition has left for its projections; `false`, and a
+/// warning the first time, when that is spent: the region is not cut, as one that is
+/// too large for a projection is not.
+fn take_projection_work(work: usize) -> bool {
+    let left = PROJECTION_WORK_LEFT.get();
+    let rest = left.and_then(|left| left.checked_sub(work));
+    if left.is_some() && rest.is_none() {
+        crate::extractors::warnings::report_content_skipped(
+            "XY-cut: the regions of the page are too many and too large to look for columns \
+             and rows in all of them"
+                .to_string(),
+        );
+    }
+    PROJECTION_WORK_LEFT.set(rest);
+    rest.is_some()
+}
+
 /// Coarse classification of a region for the multi-column-prose
 /// fix. Used to gate the tight-gutter cut: tight cuts are only accepted on
 /// regions that *positively* identify as prose, so the same XY-cut recursion
@@ -135,6 +160,9 @@ thread_local! {
     /// partition, not once per cut. `None` outside a partition, where
     /// nothing is kept.
     static PAGE_IS_RTL: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) };
+    /// What is left of [`MAX_PROJECTION_WORK`], until more is asked for than that.
+    static PROJECTION_WORK_LEFT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(Some(MAX_PROJECTION_WORK)) };
     /// How many times this thread has counted a page's letters for its
     /// direction.
     #[cfg(test)]
@@ -208,13 +236,20 @@ impl PageDirectionScope {
     fn enter() -> Self {
         #[cfg(test)]
         PARTITIONS.with(|n| n.set(n.get() + 1));
-        Self(PAGE_IS_RTL.with(|d| d.replace(Some(None))))
+        let outer = PAGE_IS_RTL.with(|d| d.replace(Some(None)));
+        if outer.is_none() {
+            PROJECTION_WORK_LEFT.set(Some(MAX_PROJECTION_WORK));
+        }
+        Self(outer)
     }
 }
 
 impl Drop for PageDirectionScope {
     fn drop(&mut self) {
         PAGE_IS_RTL.with(|d| d.set(self.0));
+        if self.0.is_none() {
+            PROJECTION_WORK_LEFT.set(Some(MAX_PROJECTION_WORK));
+        }
     }
 }
 
@@ -1510,27 +1545,22 @@ impl XYCutStrategy {
         const CLUSTER_RADIUS_PT: f32 = 10.0;
         let mut sorted_gaps = gap_positions.clone();
         sorted_gaps.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
-        let mut best_size = 0usize;
-        let mut best_center = 0.0_f32;
+        let mut best = 0..0;
         for &pivot in &sorted_gaps {
             let lo = pivot - CLUSTER_RADIUS_PT;
             let hi = pivot + CLUSTER_RADIUS_PT;
-            let mut count = 0usize;
-            let mut sum = 0.0_f32;
-            for &g in &sorted_gaps {
-                if g >= lo && g <= hi {
-                    count += 1;
-                    sum += g;
-                }
-            }
-            if count > best_size {
-                best_size = count;
-                best_center = sum / count as f32;
+            let first = sorted_gaps.partition_point(|&g| g < lo);
+            let end = sorted_gaps.partition_point(|&g| g <= hi);
+            if end.saturating_sub(first) > best.len() {
+                best = first..end;
             }
         }
+        let best_size = best.len();
         if best_size == 0 {
             return false;
         }
+        // Summed once: many a pivot may have been the best so far.
+        let best_center = sorted_gaps[best].iter().sum::<f32>() / best_size as f32;
 
         // Concentration ≥ 70 % of gap-bearing lines at one X.
         if best_size * 10 < gap_positions.len() * 7 {
@@ -1578,28 +1608,21 @@ impl XYCutStrategy {
         // corridor (not just each line's minimum) so multi-column cell
         // starts are not collapsed into one cluster.
         const LEFT_CLUSTER_RADIUS_PT: f32 = 30.0;
-        let mut clusters: Vec<(f32, usize)> = Vec::new();
+        // Singleton/noise clusters (< 2 lines) are not counted, so a lone
+        // outlier left-edge doesn't inflate the count.
+        let mut clusters = Clusters::default();
+        let mut dominant_left_clusters = 0usize;
         for line_spans in lines.values() {
             for &(l, _, _) in line_spans {
-                if l >= best_center {
-                    continue;
-                }
-                if let Some(c) = clusters
-                    .iter_mut()
-                    .find(|(c, _)| (*c - l).abs() <= LEFT_CLUSTER_RADIUS_PT)
-                {
-                    let count = c.1 as f32;
-                    c.0 = (c.0 * count + l) / (count + 1.0);
-                    c.1 += 1;
-                } else {
-                    clusters.push((l, 1));
+                if l < best_center && clusters.add(l, LEFT_CLUSTER_RADIUS_PT) == 2 {
+                    dominant_left_clusters += 1;
+                    if dominant_left_clusters == 3 {
+                        return false;
+                    }
                 }
             }
         }
-        // Drop singleton/noise clusters (< 2 lines) before counting, so a
-        // lone outlier left-edge doesn't inflate the count.
-        let dominant_left_clusters = clusters.iter().filter(|(_, n)| *n >= 2).count();
-        dominant_left_clusters < 3
+        true
     }
 
     /// Two-column-prose probe — does this region look like two
@@ -1738,6 +1761,9 @@ impl XYCutStrategy {
                 c.1 += 1;
             } else {
                 clusters.push((x, 1));
+                if clusters.len() > 2 {
+                    return None;
+                }
             }
         }
 
@@ -2783,14 +2809,9 @@ impl XYCutStrategy {
             // credited only a third of the rows such symbols sat on, and the
             // page was cut at the seam and read a phrase ending in a symbol
             // apart from the rest of its sentence.
-            let continues_the_row = runs.iter().any(|r| {
-                if !r.2 || r.0 >= corridor.1 || r.1 <= corridor.0 {
-                    return false;
-                }
-                let word_space = 1.5 * r.3;
-                runs.iter()
-                    .any(|l| l.1 <= r.0 + 0.5 && r.0 - l.1 <= word_space && l.0 < r.0)
-            });
+            let mut sorted: Vec<&RowRun> = runs.iter().collect();
+            sorted.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+            let continues_the_row = a_run_in_the_corridor_continues_another(&sorted, corridor);
             // Or a run of letters from the left whose own ink reaches a third
             // of the way into the corridor and whose sentence goes on within
             // an em of where it ends: a bold `Note 2.3.` ending a third of the
@@ -2813,13 +2834,18 @@ impl XYCutStrategy {
             // other; a speck the OCR read as `¯` four points left of the
             // second column's edge did the same on the one row a gutter
             // divided between the first two.
+            let letter_starts: Vec<f32> = sorted.iter().filter(|r| r.2).map(|r| r.0).collect();
             let reaches_in = !((at_column_edge || at_line_edge) && columns_beside)
                 && runs.iter().any(|l| {
                     l.2 && l.0 < corridor.0
                         && l.4 > corridor.0 + (corridor.1 - corridor.0) / 3.0
-                        && runs
-                            .iter()
-                            .any(|r| r.2 && r.0 > l.4 - 0.5 && r.0 - l.4 <= l.3)
+                        && {
+                            // The first letters that begin where it ends.
+                            let next = letter_starts.partition_point(|&start| start <= l.4 - 0.5);
+                            letter_starts
+                                .get(next)
+                                .is_some_and(|start| start - l.4 <= l.3)
+                        }
                 });
             let continues_the_row = continues_the_row || reaches_in;
             // Or the row's runs chain across the corridor a word space at a
@@ -2839,17 +2865,20 @@ impl XYCutStrategy {
             // past the ink on a justified line's trailing space, which made
             // every row of a two-column paper "chain" across its gutter.
             let bridges_the_corridor = {
-                let mut sorted: Vec<&(f32, f32, bool, f32, f32)> = runs.iter().collect();
-                sorted.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
                 let mut bridged = false;
+                // A chain begun at a link of one that broke ends no further on
+                // than it, and breaks where it did.
+                let mut broken_at = 0;
                 for (i, start) in sorted.iter().enumerate() {
-                    if !start.2 || start.1 > corridor.0 + 0.5 {
+                    if i < broken_at || !start.2 || start.1 > corridor.0 + 0.5 {
                         continue;
                     }
                     let mut end = start.4;
                     let mut fs = start.3;
-                    for link in &sorted[i + 1..] {
+                    broken_at = sorted.len();
+                    for (k, link) in sorted.iter().enumerate().skip(i + 1) {
                         if link.0 - end > 0.75 * fs.max(link.3) {
+                            broken_at = k;
                             break;
                         }
                         if link.2 && link.0 >= corridor.1 - 0.5 {
@@ -2919,13 +2948,14 @@ impl XYCutStrategy {
                     })
                     .map(|(&row, _)| row)
                     .collect();
+                let (lowest, highest) = (edge_rows.iter().min(), edge_rows.iter().max());
                 indices
                     .iter()
                     .zip(crosses.iter())
                     .filter(|(_, &c)| c)
                     .all(|(&i, _)| {
                         let row = band(all_spans[i].bbox.y);
-                        edge_rows.iter().any(|&e| e > row) && edge_rows.iter().any(|&e| e < row)
+                        highest.is_some_and(|&e| e > row) && lowest.is_some_and(|&e| e < row)
                     })
             };
         // Nor where the crossing runs are a block above or below the rows
@@ -3727,6 +3757,9 @@ impl XYCutStrategy {
             ));
             return None;
         }
+        if !take_projection_work(width * WORK_PER_BIN) {
+            return None;
+        }
         let mut density = vec![0.0; width];
 
         // Text extractors frequently over-estimate span bbox widths
@@ -3772,6 +3805,9 @@ impl XYCutStrategy {
             let x_start = (core_left - x_min).max(0.0).ceil() as usize;
             let x_end = (core_right - x_min).ceil() as usize;
 
+            if !take_projection_work(x_end.min(width).saturating_sub(x_start)) {
+                return None;
+            }
             for j in x_start..x_end.min(width) {
                 density[j] += height;
             }
@@ -3816,6 +3852,9 @@ impl XYCutStrategy {
             ));
             return None;
         }
+        if !take_projection_work(height * WORK_PER_BIN) {
+            return None;
+        }
         let mut density = vec![0.0; height];
 
         for &i in indices {
@@ -3824,6 +3863,9 @@ impl XYCutStrategy {
             let y_end = (span.bbox.bottom() - y_min).ceil() as usize;
             let w = span.bbox.right() - span.bbox.left();
 
+            if !take_projection_work(y_end.min(height).saturating_sub(y_start)) {
+                return None;
+            }
             for j in y_start..y_end.min(height) {
                 density[j] += w;
             }
@@ -4378,19 +4420,25 @@ fn rows_each_one_line_with_a_wide_space(
     let mut gaps = Vec::with_capacity(right.len());
     let mut starts = Vec::with_capacity(right.len());
     let mut em = f32::INFINITY;
-    for &r in right {
-        let rs = &all_spans[r];
+    // From left to right, so that the runs that end before each begins are those already met.
+    let mut right: Vec<&TextSpan> = right.iter().map(|&r| &all_spans[r]).collect();
+    right.sort_by(|a, b| a.bbox.left().total_cmp(&b.bbox.left()));
+    let heights: Vec<f32> = left.iter().map(|&l| all_spans[l].bbox.y).collect();
+    let mut ends = crate::layout::heights::NumbersByHeight::new(&heights);
+    let end_of = |l: usize| all_spans[left[l]].bbox.right();
+    let mut by_end: Vec<usize> = (0..left.len()).filter(|&l| !end_of(l).is_nan()).collect();
+    by_end.sort_by(|&a, &b| end_of(a).total_cmp(&end_of(b)));
+    let mut by_end = by_end.into_iter().peekable();
+    for rs in right {
         let band = 0.5 * rs.font_size.max(1.0);
+        while let Some(l) = by_end.next_if(|&l| end_of(l) <= rs.bbox.left()) {
+            ends.set(l, end_of(l));
+        }
         // The left run on its baseline that ends nearest before it.
-        let before = left
-            .iter()
-            .map(|&l| &all_spans[l])
-            .filter(|l| (l.bbox.y - rs.bbox.y).abs() <= band && l.bbox.right() <= rs.bbox.left())
-            .map(|l| rs.bbox.left() - l.bbox.right())
-            .min_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
-        let Some(gap) = before else {
+        let gap = rs.bbox.left() - ends.highest_near(rs.bbox.y, band);
+        if !gap.is_finite() {
             return false;
-        };
+        }
         gaps.push(gap);
         starts.push(rs.bbox.left());
         em = em.min(rs.font_size.max(1.0));
@@ -4482,15 +4530,19 @@ fn is_a_column_of_values(all_spans: &[TextSpan], left: &[usize], right: &[usize]
         return false;
     }
     // Each row's label: where the left-hand text on the value's baseline ends.
+    let labels: Vec<Rect> = left
+        .iter()
+        .filter(inked)
+        .map(|&l| all_spans[l].bbox)
+        .collect();
+    let heights: Vec<f32> = labels.iter().map(|b| b.y).collect();
+    let mut ends = crate::layout::heights::NumbersByHeight::new(&heights);
+    for (label, b) in labels.iter().enumerate() {
+        ends.set(label, b.x + b.width);
+    }
     let mut label_ends = Vec::with_capacity(rows.len());
     for &(y, _, _, row_size) in &rows {
-        let end = left
-            .iter()
-            .filter(inked)
-            .map(|&l| &all_spans[l].bbox)
-            .filter(|b| (b.y - y).abs() <= 0.2 * row_size)
-            .map(|b| b.x + b.width)
-            .fold(f32::NEG_INFINITY, f32::max);
+        let end = ends.highest_near(y, 0.2 * row_size);
         if !end.is_finite() {
             return false;
         }
@@ -6193,6 +6245,104 @@ fn row_heads_its_columns(all_spans: &[TextSpan], row: &[usize], below: &[usize],
         }
         !matches!(stretch, Some((s, e)) if s < from && e > head.left())
     })
+}
+
+/// A run of a row: its left edge, where its ink ends, whether it has letters, its font
+/// size, and where its ink ends by the chain test's measure.
+type RowRun = (f32, f32, bool, f32, f32);
+
+/// Whether a run of letters with ink in the corridor stands a word space or less after a
+/// run that begins before it. `row` is ordered by where its runs begin.
+fn a_run_in_the_corridor_continues_another(row: &[&RowRun], corridor: (f32, f32)) -> bool {
+    let mut by_end: Vec<usize> = (0..row.len()).collect();
+    by_end.sort_by(|&a, &b| crate::utils::safe_float_cmp(row[a].1, row[b].1));
+    let mut by_end = by_end.into_iter().peekable();
+    let mut begun = 0;
+    // Of each run, whether it is known to begin before the run looked at, or to end by
+    // its start; and the furthest end of those that do both.
+    let mut is_half_known = vec![false; row.len()];
+    let mut nearest_end: Option<f32> = None;
+    for run in row {
+        let mut know = |other: usize| {
+            if std::mem::replace(&mut is_half_known[other], true) {
+                let end = row[other].1;
+                nearest_end = Some(nearest_end.map_or(end, |nearest: f32| nearest.max(end)));
+            }
+        };
+        while begun < row.len() && row[begun].0 < run.0 {
+            know(begun);
+            begun += 1;
+        }
+        while let Some(other) = by_end.next_if(|&other| row[other].1 <= run.0 + 0.5) {
+            know(other);
+        }
+        let is_in_the_corridor = run.2 && run.0 < corridor.1 && run.1 > corridor.0;
+        if is_in_the_corridor && nearest_end.is_some_and(|end| run.0 - end <= 1.5 * run.3) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Positions gathered in clusters, each position in the first begun whose middle is near.
+#[derive(Default)]
+struct Clusters {
+    /// The middle of each cluster and how many positions it holds.
+    clusters: Vec<(f32, usize)>,
+    /// The clusters by their middles.
+    by_middle: std::collections::BTreeSet<(OrderedPlace, usize)>,
+}
+
+impl Clusters {
+    /// Put `x` in a cluster whose middle is at most `radius` from it, or in a new one.
+    /// Returns how many positions the cluster holds then.
+    fn add(&mut self, x: f32, radius: f32) -> usize {
+        // A little wider than asked, for the rounding of the ends.
+        let reach = radius * 1.001 + x.abs() * f32::EPSILON;
+        let range = (OrderedPlace(x - reach), 0)..=(OrderedPlace(x + reach), usize::MAX);
+        let near = x
+            .is_finite()
+            .then(|| self.by_middle.range(range))
+            .into_iter()
+            .flatten()
+            .map(|&(_, cluster)| cluster)
+            .filter(|&cluster| (self.clusters[cluster].0 - x).abs() <= radius)
+            .min();
+        let Some(cluster) = near else {
+            // A position without end is near none, and nothing is near it.
+            if x.is_finite() {
+                self.by_middle
+                    .insert((OrderedPlace(x), self.clusters.len()));
+            }
+            self.clusters.push((x, 1));
+            return 1;
+        };
+        let (middle, held) = self.clusters[cluster];
+        self.by_middle.remove(&(OrderedPlace(middle), cluster));
+        let count = held as f32;
+        let middle = (middle * count + x) / (count + 1.0);
+        self.by_middle.insert((OrderedPlace(middle), cluster));
+        self.clusters[cluster] = (middle, held + 1);
+        held + 1
+    }
+}
+
+/// A position with a total order.
+#[derive(Clone, Copy, PartialEq)]
+struct OrderedPlace(f32);
+
+impl Eq for OrderedPlace {}
+
+impl PartialOrd for OrderedPlace {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedPlace {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
 }
 
 #[cfg(test)]

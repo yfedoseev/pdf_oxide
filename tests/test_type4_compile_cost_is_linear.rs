@@ -29,5 +29,6 @@ fn cost(conditionals: usize, runs: usize) -> Duration {
 
 #[test]
 fn test_compiling_conditionals_costs_linear_time() {
-    common::cost::assert_linear(16, || cost(10_000, 1), || cost(160_000, 1));
+    // The longer one stays below the most instructions a program may have.
+    common::cost::assert_linear(16, || cost(1_800, 5), || cost(28_800, 3));
 }

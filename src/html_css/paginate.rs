@@ -22,6 +22,7 @@
 //!   splitting (we always break at a box boundary, never inside one).
 
 use crate::html_css::layout::{BoxId, BoxTree, LayoutBox, LayoutResult};
+use crate::limits::Allowance;
 
 /// Target page configuration in px.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -294,10 +295,17 @@ pub struct PaginatedDocument {
 /// limit, one `height` declaration decides how many pages are allocated.
 pub const MAX_HTML_PAGES: usize = 100_000;
 
+/// The most boxes the pages of one document may hold, a box counting once for each page
+/// it reaches, beside one for each box there is.
+///
+/// A few boxes are as tall as the document: it, its body, and a wrapper or two. Were
+/// each box so tall, a page of HTML would be painted thousands of times.
+const MAX_REPEATED_BOXES: usize = 1_000_000;
+
 /// Slice a positioned box tree into pages.
 ///
-/// Fails when the boxes reach past [`MAX_HTML_PAGES`] pages, or a box's extent is
-/// not a finite number.
+/// Fails when the boxes reach past [`MAX_HTML_PAGES`] pages, or too many of them reach
+/// over many pages, or a box's extent is not a finite number.
 pub fn paginate(
     tree: &BoxTree,
     layout: &LayoutResult,
@@ -438,6 +446,7 @@ pub fn paginate_with_styles<'sty>(
     }
 
     let mut pages: Vec<PageFragment> = Vec::new();
+    let repeated = Allowance::of(MAX_REPEATED_BOXES);
 
     let ensure_page = |pages: &mut Vec<PageFragment>, idx: usize| {
         while pages.len() <= idx {
@@ -459,6 +468,12 @@ pub fn paginate_with_styles<'sty>(
         let bottom_y = layout_box.y + layout_box.height;
         let bottom_page = (((bottom_y - 0.0001).max(0.0)) / content_h).floor() as usize;
         if bottom_page >= top_page {
+            if !repeated.take(bottom_page - top_page) {
+                return Err(crate::Error::InvalidOperation(format!(
+                    "HTML layout: the boxes that reach over several pages would be painted more \
+                     than {MAX_REPEATED_BOXES} times"
+                )));
+            }
             for page_idx in top_page..=bottom_page {
                 ensure_page(&mut pages, page_idx);
                 let page_y = layout_box.y - (page_idx as f32) * content_h;

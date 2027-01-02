@@ -280,6 +280,7 @@ fn make_span(text: &str, x: f32, y: f32, font_size: f32, weight: FontWeight) -> 
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: text.to_string(),
@@ -800,6 +801,7 @@ fn make_raw_span(
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: text.to_string(),
@@ -1815,6 +1817,18 @@ fn test_a_target_that_prefixes_another_is_not_its_equal() {
     assert_eq!(coalesce_adjacent_anchors(html), html);
 }
 
+fn opens_its_line(spans: &[&OrderedTextSpan], idx: usize) -> bool {
+    InkedRuns::of(spans).opens_its_line(idx)
+}
+
+fn follows_its_bullet(spans: &[&OrderedTextSpan], idx: usize) -> bool {
+    InkedRuns::of(spans).follows_its_bullet(idx)
+}
+
+fn is_a_marker_opening_a_line(spans: &[&OrderedTextSpan], idx: usize) -> bool {
+    InkedRuns::of(spans).is_a_marker_opening_a_line(idx)
+}
+
 /// A run is opened by a bullet glyph that opens its line just before it,
 /// whatever the bullet's size or the line's direction; not by one on
 /// another line, one behind a word between, or one drawn after other
@@ -2018,4 +2032,42 @@ fn test_an_origin_label_over_a_same_size_tick_is_no_script_of_it() {
     ];
     let html = converter.convert(&spans, &config).unwrap();
     assert!(!html.contains("010"), "the origin is not glued to the tick: {html}");
+}
+
+#[test]
+fn test_the_inked_runs_beside_each_run_are_those_a_search_finds() {
+    let blank = make_span(" ", 72.0, 500.0, 12.0, FontWeight::Normal);
+    let word = make_span("word", 84.0, 500.0, 12.0, FontWeight::Normal);
+    for pattern in 0..64u32 {
+        let spans: Vec<&OrderedTextSpan> = (0..6)
+            .map(|k| if pattern >> k & 1 == 1 { &word } else { &blank })
+            .collect();
+        let inked = |k: &usize| pattern >> k & 1 == 1;
+        let runs = InkedRuns::of(&spans);
+        let before: Vec<Option<usize>> = (0..6).map(|i| (0..i).rev().find(inked)).collect();
+        let after: Vec<Option<usize>> = (0..6).map(|i| (i + 1..6).find(inked)).collect();
+        assert_eq!((runs.before, runs.after), (before, after), "{pattern:06b}");
+    }
+}
+
+/// The text of a paragraph is kept as it grows, with where its last word ends.
+#[test]
+fn test_the_text_of_a_growing_paragraph_ends_at_its_last_word() {
+    let mut text = super::StripsTags::new();
+    let mut html = String::new();
+    let mut ends = Vec::new();
+    for piece in [
+        "<b>one</b> ",
+        " \u{3000}",
+        "<em> </em>",
+        " ",
+        "two<br>",
+        "\n",
+    ] {
+        html.push_str(piece);
+        ends.push(text.trimmed_end_of(&html).to_string());
+    }
+    let italic = "one  \u{3000}<em> </em>";
+    let two = "one  \u{3000}<em> </em> two";
+    assert_eq!(ends, ["one", "one", italic, italic, two, two]);
 }

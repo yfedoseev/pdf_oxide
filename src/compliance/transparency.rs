@@ -16,10 +16,12 @@
 //! page dictionary comes from `PdfDocument::get_page` (§7.7.3.4) — and the
 //! resources of every form XObject reachable from them, each form once.
 
-use crate::document::PdfDocument;
+use super::findings::MAX_FINDINGS;
+use crate::document::{PdfDocument, Resolved};
 use crate::error::Result;
-use crate::object::Object;
+use crate::object::{Object, ObjectRef};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 type Dictionary = HashMap<String, Object>;
 
@@ -64,23 +66,63 @@ impl TransparencyUse {
     }
 }
 
-/// Every way page `page_num`'s resources use transparency, in a stable order.
-pub(crate) fn page_transparency(
-    document: &PdfDocument,
-    page_num: usize,
-) -> Result<Vec<TransparencyUse>> {
-    let page = match document.get_page(page_num)? {
-        Object::Dictionary(d) => d,
-        _ => return Ok(Vec::new()),
-    };
-    let mut found = Vec::new();
-    if is_transparency_group(document, page.get("Group"))? {
-        found.push(TransparencyUse::PageGroup);
+/// Every way the pages of a document use transparency.
+pub(crate) struct PageTransparency<'a> {
+    document: &'a PdfDocument,
+    /// What resources that pages share were found to use.
+    of_shared: HashMap<ObjectRef, Rc<[TransparencyUse]>>,
+    /// How many uses are kept in all of them.
+    kept: usize,
+}
+
+impl<'a> PageTransparency<'a> {
+    pub(crate) fn of(document: &'a PdfDocument) -> Self {
+        Self {
+            document,
+            of_shared: HashMap::new(),
+            kept: 0,
+        }
     }
-    if let Some(resources) = resolve_dict(document, page.get("Resources"))? {
-        scan_resources(document, &resources, &mut found)?;
+
+    /// Hand every way page `page_num` uses transparency to `each`, in a stable order, as
+    /// long as that returns `true`. Returns whether it did to the end: whether to go on with
+    /// other pages.
+    pub(crate) fn each_on_page(
+        &mut self,
+        page_num: usize,
+        mut each: impl FnMut(&TransparencyUse) -> bool,
+    ) -> Result<bool> {
+        let page = self.document.get_page(page_num)?;
+        let Object::Dictionary(page) = &page else {
+            return Ok(true);
+        };
+        if is_transparency_group(self.document, page.get("Group"))?
+            && !each(&TransparencyUse::PageGroup)
+        {
+            return Ok(false);
+        }
+        let found = self.of_resources(page.get("Resources"))?;
+        Ok(found.iter().all(each))
     }
-    Ok(found)
+
+    fn of_resources(&mut self, resources: Option<&Object>) -> Result<Rc<[TransparencyUse]>> {
+        let shared = resources.and_then(Object::as_reference);
+        if let Some(known) = shared.and_then(|shared| self.of_shared.get(&shared)) {
+            return Ok(Rc::clone(known));
+        }
+        let mut found = Vec::new();
+        let resources = resolve(self.document, resources)?;
+        if let Some(resources) = resources.as_ref().and_then(|resources| resources.as_dict()) {
+            scan_resources(self.document, resources, &mut found)?;
+        }
+        let found: Rc<[TransparencyUse]> = found.into();
+        // What is not kept is found again, if a later page is asked about at all.
+        if let Some(shared) = shared.filter(|_| self.kept + found.len() <= MAX_FINDINGS) {
+            self.kept += found.len();
+            self.of_shared.insert(shared, Rc::clone(&found));
+        }
+        Ok(found)
+    }
 }
 
 /// Scan `resources` and those of every form below them.
@@ -93,9 +135,13 @@ fn scan_resources(
     found: &mut Vec<TransparencyUse>,
 ) -> Result<()> {
     let mut seen_forms = HashSet::new();
+    let mut seen_resources = HashSet::new();
     scan_graphics_states(document, resources, found)?;
     let mut open = vec![xobjects(document, resources)?];
     while let Some(entries) = open.last_mut() {
+        if found.len() > MAX_FINDINGS {
+            break;
+        }
         let Some((name, value)) = entries.next() else {
             open.pop();
             continue;
@@ -106,12 +152,13 @@ fn scan_resources(
                 continue;
             }
         }
-        let Some(Object::Stream { dict, .. }) = resolve(document, Some(&value))? else {
+        let xobject = document.resolve_shared(&value)?;
+        let Object::Stream { dict, .. } = &*xobject else {
             continue;
         };
         match dict.get("Subtype").and_then(Object::as_name) {
             Some("Image") => {
-                let key = soft_mask_entry(document, &dict)?;
+                let key = soft_mask_entry(document, dict)?;
                 found.extend(key.map(|key| TransparencyUse::ImageSoftMask { image: name, key }));
             },
             Some("Form") => {
@@ -119,9 +166,16 @@ fn scan_resources(
                 if is_transparency_group(document, dict.get("Group"))? {
                     found.push(TransparencyUse::FormGroup(name));
                 }
-                if let Some(inner) = resolve_dict(document, dict.get("Resources"))? {
-                    scan_graphics_states(document, &inner, found)?;
-                    open.push(xobjects(document, &inner)?);
+                // What the forms share holds the same for each of them.
+                let inner = dict.get("Resources");
+                let shared = inner.and_then(Object::as_reference);
+                if shared.is_some_and(|shared| !seen_resources.insert(shared)) {
+                    continue;
+                }
+                let inner = resolve(document, inner)?;
+                if let Some(inner) = inner.as_ref().and_then(|inner| inner.as_dict()) {
+                    scan_graphics_states(document, inner, found)?;
+                    open.push(xobjects(document, inner)?);
                 }
             },
             _ => {},
@@ -135,9 +189,15 @@ fn xobjects(
     document: &PdfDocument,
     resources: &Dictionary,
 ) -> Result<std::vec::IntoIter<(String, Object)>> {
-    let dict = resolve_dict(document, resources.get("XObject"))?;
-    let mut entries: Vec<_> = dict.unwrap_or_default().into_iter().collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let dict = resolve(document, resources.get("XObject"))?;
+    let entries: Vec<_> = dict
+        .as_ref()
+        .and_then(|dict| dict.as_dict())
+        .map(sorted)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
     Ok(entries.into_iter())
 }
 
@@ -162,7 +222,7 @@ fn has_jpx_data(document: &PdfDocument, image: &Dictionary) -> Result<bool> {
     };
     let filters = filter
         .as_array()
-        .map_or(std::slice::from_ref(&filter), Vec::as_slice);
+        .map_or(std::slice::from_ref(&*filter), Vec::as_slice);
     for filter in filters {
         let filter = resolve(document, Some(filter))?;
         if filter.is_some_and(|filter| filter.as_name() == Some("JPXDecode")) {
@@ -177,9 +237,11 @@ fn scan_graphics_states(
     resources: &Dictionary,
     found: &mut Vec<TransparencyUse>,
 ) -> Result<()> {
-    if let Some(gstates) = resolve_dict(document, resources.get("ExtGState"))? {
-        for (name, value) in sorted(&gstates) {
-            let Some(gs) = resolve_dict(document, Some(value))? else {
+    let gstates = resolve(document, resources.get("ExtGState"))?;
+    if let Some(gstates) = gstates.as_ref().and_then(|states| states.as_dict()) {
+        for (name, value) in sorted(gstates) {
+            let gs = document.resolve_shared(value)?;
+            let Some(gs) = gs.as_dict() else {
                 continue;
             };
             if let Some(smask) = gs.get("SMask") {
@@ -216,33 +278,24 @@ fn sorted(dict: &Dictionary) -> Vec<(&String, &Object)> {
     entries
 }
 
-fn resolve(document: &PdfDocument, value: Option<&Object>) -> Result<Option<Object>> {
-    Ok(match value {
-        Some(Object::Reference(r)) => Some(document.load_object(*r)?),
-        Some(other) => Some(other.clone()),
-        None => None,
-    })
-}
-
-fn resolve_dict(document: &PdfDocument, value: Option<&Object>) -> Result<Option<Dictionary>> {
-    Ok(match resolve(document, value)? {
-        Some(Object::Dictionary(d)) => Some(d),
-        Some(Object::Stream { dict, .. }) => Some(dict),
-        _ => None,
-    })
+fn resolve<'a>(document: &PdfDocument, value: Option<&'a Object>) -> Result<Option<Resolved<'a>>> {
+    value
+        .map(|value| document.resolve_shared(value))
+        .transpose()
 }
 
 fn number(document: &PdfDocument, value: Option<&Object>) -> Result<Option<f64>> {
-    Ok(match resolve(document, value)? {
-        Some(Object::Real(v)) => Some(v),
-        Some(Object::Integer(v)) => Some(v as f64),
+    Ok(match resolve(document, value)?.as_deref() {
+        Some(Object::Real(v)) => Some(*v),
+        Some(Object::Integer(v)) => Some(*v as f64),
         _ => None,
     })
 }
 
 fn is_transparency_group(document: &PdfDocument, value: Option<&Object>) -> Result<bool> {
-    Ok(resolve_dict(document, value)?
-        .is_some_and(|g| matches!(g.get("S"), Some(Object::Name(s)) if s == "Transparency")))
+    let group = resolve(document, value)?;
+    let subtype = group.as_ref().and_then(|group| group.as_dict()?.get("S"));
+    Ok(matches!(subtype, Some(Object::Name(s)) if s == "Transparency"))
 }
 
 /// The blend mode an ExtGState sets when it is not `Normal`/`Compatible`.
@@ -250,8 +303,8 @@ fn is_transparency_group(document: &PdfDocument, value: Option<&Object>) -> Resu
 /// (Table 58); any mode other than the two opaque names makes it a blend.
 fn blend_mode(document: &PdfDocument, value: Option<&Object>) -> Result<Option<String>> {
     let opaque = |m: &str| m == "Normal" || m == "Compatible";
-    Ok(match resolve(document, value)? {
-        Some(Object::Name(m)) if !opaque(&m) => Some(m),
+    Ok(match resolve(document, value)?.as_deref() {
+        Some(Object::Name(m)) if !opaque(m) => Some(m.clone()),
         Some(Object::Array(modes)) => match modes.first() {
             Some(Object::Name(m)) if !opaque(m) => Some(m.clone()),
             _ => None,

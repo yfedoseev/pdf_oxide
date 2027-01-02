@@ -8,9 +8,10 @@
 use crate::elements::{ContentElement, StructureElement};
 use crate::error::Result;
 use crate::geometry::Rect;
+use crate::model::McidScope;
 use crate::object::Object;
 use crate::structure::types::{StructChild, StructElem, StructType};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Converter from PDF structure elements to unified content elements.
 ///
@@ -52,7 +53,21 @@ impl StructureConverter {
     /// - ISO 32000-1:2008, Section 14.7.2 - Structure Hierarchy
     /// - ISO 32000-1:2008, Section 14.7.4 - Marked Content Identification
     /// - ISO 32000-1:2008, Section 14.9.3 - Accessibility Attributes
+    ///
+    /// A marked-content sequence belongs to one element (§14.7.4.4: the parent
+    /// tree names one for each), so where several references name one, the
+    /// content is that of the first.
     pub fn convert_struct_elem(&self, elem: &StructElem) -> Result<StructureElement> {
+        self.convert(elem, &mut HashSet::new())
+    }
+
+    /// [`Self::convert_struct_elem`] for an element of a tree whose earlier
+    /// elements have the sequences `taken`.
+    fn convert(
+        &self,
+        elem: &StructElem,
+        taken: &mut HashSet<(u32, McidScope, u32)>,
+    ) -> Result<StructureElement> {
         let mut children = Vec::new();
 
         // Process all children
@@ -60,13 +75,15 @@ impl StructureConverter {
             match child {
                 StructChild::StructElem(nested) => {
                     // Recursive structure element
-                    let nested_structure = self.convert_struct_elem(nested)?;
+                    let nested_structure = self.convert(nested, taken)?;
                     children.push(ContentElement::Structure(nested_structure));
                 },
-                StructChild::MarkedContentRef { mcid, .. } => {
+                StructChild::MarkedContentRef { mcid, page, scope } => {
                     // Lookup content by MCID
                     if let Some(content_elements) = self.mcid_map.get(mcid) {
-                        children.extend(content_elements.clone());
+                        if taken.insert((*page, scope.clone(), *mcid)) {
+                            children.extend_from_slice(content_elements);
+                        }
                     }
                     // If MCID not found, silently skip (per spec, missing MCIDs may occur)
                 },

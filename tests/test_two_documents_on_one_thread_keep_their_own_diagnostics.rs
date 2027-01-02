@@ -18,7 +18,9 @@
 //! that holds no document — so it covers the path the font fix could not.
 
 use pdf_oxide::extractors::warnings::WarningCategory;
+use pdf_oxide::object::ObjectRef;
 use pdf_oxide::PdfDocument;
+use std::collections::HashSet;
 
 /// ISO 32000-1:2008 §7.3.8.1 requires the `stream` keyword to be followed by
 /// CRLF or a single LF, never by CR alone. A bare CR raises `SpecViolation`
@@ -122,4 +124,49 @@ fn test_first_documents_diagnostics_survive_the_second_document() {
         "the first document's diagnostic must survive an intervening document — \
          scoping the sink must set entries aside, not discard them; got {a_cats:?}"
     );
+}
+
+/// Nor what was raised before the other document failed to open, or while one was opened.
+#[test]
+fn test_what_opening_a_file_raises_is_of_that_file() {
+    // Its catalog, which opening reads, is a stream with a bare CR.
+    let broken = b"%PDF-1.7\n1 0 obj\n<< /Length 2 >>\nstream\rhi\nendstream\nendobj\n";
+    assert!(PdfDocument::from_bytes(broken.to_vec()).is_err());
+    let clean = PdfDocument::from_bytes(clean_pdf()).expect("open");
+    let _ = clean.extract_text(0);
+    assert_eq!(cats(&clean), []);
+}
+
+/// Every way to read a page keeps to its own document, not only its text.
+#[test]
+fn test_each_reading_reports_to_its_own_document() {
+    type Read = fn(&PdfDocument);
+    let reads: [(&str, Read); 14] = [
+        ("spans", |doc| drop(doc.extract_spans(0))),
+        ("visible spans", |doc| drop(doc.extract_visible_spans(0))),
+        ("characters", |doc| drop(doc.extract_chars(0))),
+        ("words", |doc| drop(doc.extract_words(0))),
+        ("lines", |doc| drop(doc.extract_text_lines(0))),
+        ("page text", |doc| drop(doc.extract_page_text(0))),
+        ("structure", |doc| drop(doc.extract_structured(0))),
+        ("tables", |doc| drop(doc.extract_tables(0))),
+        ("text without layers", |doc| {
+            drop(doc.extract_text_filtered(0, HashSet::new(), HashSet::new()));
+        }),
+        ("characters without layers", |doc| {
+            drop(doc.extract_chars_filtered(0, HashSet::new(), HashSet::new()));
+        }),
+        ("font sizes", |doc| drop(doc.page_font_stats(0))),
+        ("kind of page", |doc| drop(doc.classify_page(0))),
+        ("content", |doc| drop(doc.get_page_content_data(0))),
+        ("object", |doc| drop(doc.load_object(ObjectRef::new(4, 0)))),
+    ];
+    for (name, read) in reads {
+        let malformed = PdfDocument::from_bytes(pdf_with_a_bare_cr_after_stream()).expect("open");
+        read(&malformed);
+        let clean = PdfDocument::from_bytes(clean_pdf()).expect("open");
+        read(&clean);
+        assert_eq!(cats(&clean), [], "{name}");
+        assert_eq!(cats(&malformed), [WarningCategory::SpecViolation], "{name}");
+    }
 }
